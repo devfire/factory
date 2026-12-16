@@ -1,0 +1,104 @@
+# Factory
+
+**Factory** is a durable, PostgreSQL-backed workflow orchestrator for sandboxed autonomous coding agents (`omp`) with human-in-the-loop plan approvals, a REST API, an embedded Web UI, and a CLI.
+
+## Unique & Non-Obvious Details
+
+- **PostgreSQL is the only infrastructure dependency**: No Redis, Kafka, or message broker. Active-active workers coordinate via `FOR UPDATE SKIP LOCKED`, lease TTLs with monotonic fencing epochs (`LeaseEpoch`), and an append-only `run_events` log that powers both paginated API queries and resumable Server-Sent Events (`Last-Event-ID`).
+- **Ephemeral Bubblewrap (`bwrap`) sandboxes**: Every agent or verification task runs inside an unprivileged Linux namespace (`--die-with-parent`) with a fresh scratch directory and bounded stdout/stderr/artifact capture. LLM API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OMP_API_KEY`) are forwarded *only* to states that explicitly request network access.
+- **Fail-closed security posture**:
+  - The server refuses to start without `FACTORY_API_KEYS` (`principal:token` pairs) and verifies tokens in constant time (SHA-256 + `subtle`).
+  - Submitter and approval reviewer identities are derived exclusively from the authenticated API key principal—never trusted from request payloads.
+  - Local filesystem paths / `file://` repository URLs are rejected unless `--allow-local-repos` is explicitly enabled.
+  - Binds to `127.0.0.1:8080` by default and logs a warning if bound to a non-loopback address without TLS termination.
+- **Type-enforced XSS defense & zero-JS Web UI**: The embedded UI (`askama`) serves plain HTML with a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`). Agent-generated Markdown (`plan.md`) can only be rendered via a `SanitizedHtml` newtype whose sole constructor pipes `pulldown-cmark` through `ammonia::clean`.
+- **Canonical, content-addressed workflow DSL**: Workflows are defined in YAML (with a built-in `walking-skeleton` default), strictly bounded on input size, statically validated, and snapshotted per run with a canonical JSON SHA-256 hash.
+- **Compiler-enforced defensive Rust**: Workspace-wide `#![forbid(unsafe_code)]`, `overflow-checks = true` in release builds, and Clippy lints guarding against `unwrap`/`expect`, slice indexing, wildcard enum matches, ignored `Result`s, and lossy casts.
+
+## Architecture
+
+Factory uses a ports-and-adapters (hexagonal) workspace layout so domain logic, storage, sandboxing, and transport stay decoupled:
+
+| Crate | Responsibility |
+| --- | --- |
+| [`factory-dsl`](crates/factory-dsl) | Workflow YAML AST, bounded parser, static validator, choice evaluator, canonical SHA-256 hashing |
+| [`factory-core`](crates/factory-core) | Domain models, strongly typed IDs, `RunStore` / `ArtifactStore` / `HarnessRunner` / `Clock` traits, worker loop & lease heartbeats |
+| [`factory-store-pg`](crates/factory-store-pg) | PostgreSQL implementation of `RunStore` & `ArtifactStore`, embedded SQLx migrations, idempotent mutations & fenced transitions |
+| [`factory-harness`](crates/factory-harness) | `BubblewrapRunner` (`bwrap` namespace isolation, git checkout, `omp` invocation, bounded artifact I/O) |
+| [`factory-api`](crates/factory-api) | Axum REST API (`/v1/...`), OpenAPI (`utoipa`), constant-time Bearer auth, body/concurrency/timeout/load-shedding layers, HTTP client |
+| [`factory-web`](crates/factory-web) | Embedded HTML UI (`/ui`), Bearer/Basic auth, `SanitizedHtml` Markdown rendering, resumable SSE stream, Prometheus RED & domain metrics (`/metrics`) |
+| [`factory-cli`](crates/factory-cli) | Single `factory` binary exposing `dev`, `serve`, `worker`, `migrate`, and client subcommands (`run`, `status`, `plan`, `approve`, `reject`, `events`, `validate`) |
+
+### Operational Highlights
+- **Single binary, three runtime roles**: Run `factory dev` locally (HTTP API + Web UI + worker in one process with a shared `CancellationToken` and deadline-bounded drain), or split `factory serve` and `factory worker` replicas in production.
+- **Resilience built into the HTTP stack**: Request body limits, per-request timeouts, concurrency limiting with `503` load-shedding, readiness vs. liveness probes (`/health/live`, `/health/ready`), and graceful shutdown draining.
+- **Low-cardinality observability**: Structured JSON logs (`tracing`) and Prometheus metrics (`/metrics`) using matched route templates rather than raw paths (`factory_http_requests_total`, `factory_http_request_duration_seconds`, `factory_worker_tasks_total`, `factory_worker_task_active_seconds`, `factory_approvals_total`, `factory_sse_connections_active`).
+
+## Running Locally
+
+### Prerequisites
+- **Rust 1.89+** (Edition 2024)
+- **Docker** (for PostgreSQL 16 via `docker-compose.yml`) or a local PostgreSQL instance
+- **Linux `bwrap` (`/usr/bin/bwrap`) and `omp`** (required by workers to execute agent/verification tasks; override paths with `--bwrap-bin` and `--omp-bin`)
+
+### 1. Start PostgreSQL
+```bash
+docker compose up -d
+export DATABASE_URL="postgres://factory:factory_dev_password@127.0.0.1:5432/factory"
+```
+
+### 2. Run Database Migrations
+```bash
+cargo run -p factory-cli -- migrate
+```
+
+### 3. Start the Local Control Plane & Worker
+`factory dev` runs the REST API, embedded Web UI, Prometheus `/metrics`, and a worker in one process:
+```bash
+export FACTORY_API_KEYS="alice:dev-secret-token"
+
+cargo run -p factory-cli -- dev \
+  --bind 127.0.0.1:8080 \
+  --allow-local-repos
+```
+
+> To run the server and worker separately, use `factory serve` and `factory worker` in two terminals.
+
+### 4. Interact via Web UI or CLI
+
+- **Web UI**: Open [http://127.0.0.1:8080/ui](http://127.0.0.1:8080/ui) and sign in with HTTP Basic Auth (username `alice`, password `dev-secret-token`—or pass `Authorization: Bearer dev-secret-token`).
+- **Health & Metrics**:
+  - `GET /health/live` (liveness)
+  - `GET /health/ready` (DB readiness; returns `503` while draining)
+  - `GET /metrics` (Prometheus scrape endpoint)
+- **Submit and manage a run from the CLI**:
+  ```bash
+  export FACTORY_API_URL="http://127.0.0.1:8080"
+  export FACTORY_API_KEY="dev-secret-token"
+
+  # Submit a run against a local repo (requires --allow-local-repos on the server)
+  cargo run -p factory-cli -- run \
+    --repo /path/to/your/repo \
+    --base-commit HEAD \
+    --prompt "Add input validation to the config loader" \
+    --verify cargo --verify test
+
+  # Inspect status, generated plan, and event log
+  cargo run -p factory-cli -- status <RUN_ID>
+  cargo run -p factory-cli -- plan <RUN_ID>
+  cargo run -p factory-cli -- events <RUN_ID>
+
+  # Approve or reject a pending plan gate
+  cargo run -p factory-cli -- approve <RUN_ID> --comment "Looks good"
+  cargo run -p factory-cli -- reject <RUN_ID> --feedback "Please cover empty inputs"
+  ```
+
+### Running Tests
+```bash
+# Unit & doc tests (no DB required)
+cargo test -p factory-dsl -p factory-core -p factory-harness -p factory-web
+cargo test --workspace --doc
+
+# Full workspace tests (requires PostgreSQL at DATABASE_URL)
+cargo test --workspace
+```
