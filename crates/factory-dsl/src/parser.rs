@@ -1,10 +1,34 @@
 use crate::ast::WorkflowDef;
 use crate::error::DslError;
 use crate::validate::validate;
+use serde_saphyr::options::DuplicateKeyPolicy;
 use std::io::Read;
 
 /// Maximum accepted workflow YAML size (64 KiB).
 pub const MAX_WORKFLOW_YAML_BYTES: usize = 64 * 1024;
+
+fn workflow_parse_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        budget: serde_saphyr::budget! {
+            max_reader_input_bytes: Some(MAX_WORKFLOW_YAML_BYTES),
+            max_documents: 1,
+            max_depth: 32,
+            flow_nesting_limit: 32,
+            max_events: 8_192,
+            max_nodes: 4_096,
+            max_anchors: 64,
+            max_aliases: 128,
+            max_recorded_anchor_events: 4_096,
+            max_recorded_anchor_bytes: MAX_WORKFLOW_YAML_BYTES,
+            max_total_scalar_bytes: MAX_WORKFLOW_YAML_BYTES * 2,
+            max_merge_keys: 64,
+            max_inclusion_depth: 0,
+        },
+        duplicate_keys: DuplicateKeyPolicy::Error,
+        strict_booleans: true,
+        emit_comments: false,
+    }
+}
 
 /// Parses a workflow YAML string after enforcing `MAX_WORKFLOW_YAML_BYTES`.
 pub fn parse_str(yaml: &str) -> Result<WorkflowDef, DslError> {
@@ -13,7 +37,7 @@ pub fn parse_str(yaml: &str) -> Result<WorkflowDef, DslError> {
             max_bytes: MAX_WORKFLOW_YAML_BYTES,
         });
     }
-    let def: WorkflowDef = serde_norway::from_str(yaml)?;
+    let def: WorkflowDef = serde_saphyr::from_str_with_options(yaml, workflow_parse_options())?;
     Ok(def)
 }
 

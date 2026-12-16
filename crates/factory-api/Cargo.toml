@@ -20,6 +20,7 @@ reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde-saphyr.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
@@ -34,5 +35,6 @@ utoipa-axum.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-factory-core = { workspace = true, features = ["test-support"] }
+factory-store-pg.workspace = true
+sqlx.workspace = true
 wiremock.workspace = true

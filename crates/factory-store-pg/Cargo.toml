@@ -21,4 +21,4 @@ uuid.workspace = true
 [dev-dependencies]
 factory-dsl.workspace = true
 tokio.workspace = true
-factory-core = { path = "../factory-core", features = ["test-support"] }
+tokio-util.workspace = true

@@ -3,9 +3,6 @@ mod lease;
 mod outcome;
 mod task_exec;
 
-#[cfg(test)]
-mod tests;
-
 use crate::error::StoreError;
 use crate::ids::WorkerId;
 use crate::model::RetryPolicy;

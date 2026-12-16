@@ -142,3 +142,71 @@ states:
         "Failed"
     );
 }
+
+#[test]
+fn rejects_duplicate_state_keys() {
+    let dup_states = r#"
+version: "1"
+name: dup-states
+start_at: Done
+states:
+  Done:
+    type: pass
+    next: Done
+  Done:
+    type: succeed
+"#;
+    let err = parse_str(dup_states).unwrap_err();
+    assert!(
+        matches!(err, DslError::YamlParse(_)),
+        "expected YamlParse for duplicate state keys, got: {err}"
+    );
+}
+
+#[test]
+fn enforces_strict_yaml_1_2_booleans() {
+    let yaml_1_1_bool = r#"
+version: "1"
+name: strict-bool
+start_at: Plan
+states:
+  Plan:
+    type: pass
+    end: yes
+"#;
+    let err = parse_str(yaml_1_1_bool).unwrap_err();
+    assert!(
+        matches!(err, DslError::YamlParse(_)),
+        "expected YamlParse for YAML 1.1 boolean `yes`, got: {err}"
+    );
+}
+
+#[test]
+fn enforces_parser_budget_against_nesting_and_alias_bombs() {
+    // Deeply nested choice condition exceeding max_depth (32) well under 64 KiB.
+    let mut deeply_nested = String::from(
+        "version: \"1\"\nname: deep\nstart_at: R\nstates:\n  Done:\n    type: succeed\n  R:\n    type: choice\n    default: Done\n    choices:\n      - next: Done\n        condition:\n",
+    );
+    for depth in 0..40 {
+        let indent = "  ".repeat(depth + 5);
+        deeply_nested.push_str(&format!("{indent}not:\n"));
+    }
+    let leaf_indent = "  ".repeat(45);
+    deeply_nested.push_str(&format!(
+        "{leaf_indent}boolean_equals:\n{leaf_indent}  variable: $.ok\n{leaf_indent}  value: true\n"
+    ));
+    assert!(deeply_nested.len() < MAX_WORKFLOW_YAML_BYTES);
+    let err = parse_str(&deeply_nested).unwrap_err();
+    assert!(
+        matches!(err, DslError::YamlParse(_)),
+        "expected YamlParse for excessive nesting depth, got: {err}"
+    );
+
+    // Multi-document stream exceeding max_documents (1).
+    let multi_doc = "version: \"1\"\nname: a\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n---\nversion: \"1\"\nname: b\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    let err = parse_str(multi_doc).unwrap_err();
+    assert!(
+        matches!(err, DslError::YamlParse(_)),
+        "expected YamlParse for multi-document YAML, got: {err}"
+    );
+}

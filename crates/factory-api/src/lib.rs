@@ -116,8 +116,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .route_layer(axum_mw::from_fn_with_state(api_keys, require_bearer_auth));
 
     let spec_yaml = Arc::new(
-        openapi
-            .to_yaml()
+        serde_saphyr::to_string(&openapi)
             .unwrap_or_else(|e| format!("# OpenAPI YAML serialization failed: {e}\n")),
     );
     let spec_json = Arc::new(

@@ -11,7 +11,7 @@ pub enum DslError {
     Io(#[from] std::io::Error),
 
     #[error("invalid workflow YAML: {0}")]
-    YamlParse(#[from] serde_norway::Error),
+    YamlParse(#[from] serde_saphyr::Error),
 
     #[error("unsupported workflow version `{version}` (expected `{expected}`)")]
     UnsupportedVersion { version: String, expected: String },

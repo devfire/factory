@@ -8,10 +8,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = []
-test-support = []
-
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
