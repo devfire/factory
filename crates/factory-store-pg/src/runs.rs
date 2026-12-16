@@ -1,0 +1,145 @@
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use factory_core::error::StoreError;
+use factory_core::ids::{IdempotencyKey, RevisionId, RunId, Sha256Hex, TaskId};
+use factory_core::model::{CreateRunRequest, RunStatus, StepKind, WorkflowRun};
+
+use crate::PgStore;
+use crate::db::{
+    IdempotencyClaim, claim_idempotency_tx, complete_idempotency_tx, fingerprint_json,
+    map_sqlx_err, push_event_tx,
+};
+
+impl PgStore {
+    pub(crate) async fn create_run_idempotent_impl(
+        &self,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateRunRequest,
+        now: DateTime<Utc>,
+    ) -> Result<WorkflowRun, StoreError> {
+        let scope = "create_run";
+        let fingerprint = fingerprint_json(req)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        match claim_idempotency_tx::<WorkflowRun>(
+            &mut tx,
+            scope,
+            idempotency_key,
+            &fingerprint,
+            now,
+            "run",
+        )
+        .await?
+        {
+            IdempotencyClaim::Replay(run) => {
+                tx.rollback().await.map_err(map_sqlx_err)?;
+                return Ok(run);
+            }
+            IdempotencyClaim::Claimed => {}
+        }
+
+        let run_id = RunId::new();
+        let workflow_sha256 = Sha256Hex::digest_bytes(req.workflow_yaml.as_bytes());
+        let wall_secs = i64::try_from(req.limits.max_wall_clock_seconds).unwrap_or(i64::MAX);
+        let wall_clock_deadline_at = now + ChronoDuration::seconds(wall_secs);
+        let limits_json = serde_json::to_value(&req.limits).map_err(|e| StoreError::Backend {
+            message: format!("limits serialize failed: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+        let verify_json =
+            serde_json::to_value(&req.verify_command).map_err(|e| StoreError::Backend {
+                message: format!("verify_command serialize failed: {e}"),
+                source: Some(Box::new(e)),
+            })?;
+
+        sqlx::query(
+            "INSERT INTO workflow_runs ( \
+                id, workflow_name, workflow_yaml, workflow_sha256, repo_url, base_commit_sha, \
+                prompt, verify_command_json, model, status, status_detail_json, limits_json, \
+                transitions_count, active_seconds, cost_usd, created_at, updated_at, wall_clock_deadline_at \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', '{}'::jsonb, $10, 0, 0, 0.0, $11, $11, $12)",
+        )
+        .bind(run_id.as_uuid())
+        .bind(&req.workflow_name)
+        .bind(&req.workflow_yaml)
+        .bind(workflow_sha256.as_str())
+        .bind(&req.repo_url)
+        .bind(&req.base_commit_sha)
+        .bind(&req.prompt)
+        .bind(verify_json)
+        .bind(&req.model)
+        .bind(limits_json)
+        .bind(now)
+        .bind(wall_clock_deadline_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let base_rev_id = RevisionId::new();
+        sqlx::query(
+            "INSERT INTO workspace_revisions ( \
+                id, run_id, repo_url, base_commit_sha, revision_ref, created_at \
+             ) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(base_rev_id.as_uuid())
+        .bind(run_id.as_uuid())
+        .bind(&req.repo_url)
+        .bind(&req.base_commit_sha)
+        .bind(&req.base_commit_sha)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let task_id = TaskId::new();
+        sqlx::query(
+            "INSERT INTO workflow_tasks ( \
+                id, run_id, state_name, visit_index, status, idempotency_policy, \
+                input_revision_id, input_json, lease_epoch, created_at, updated_at \
+             ) VALUES ($1, $2, $3, 1, 'ready', $4, $5, $6, 0, $7, $7)",
+        )
+        .bind(task_id.as_uuid())
+        .bind(run_id.as_uuid())
+        .bind(StepKind::DraftPlan.as_state_name())
+        .bind(StepKind::DraftPlan.idempotency_policy().as_db_str())
+        .bind(base_rev_id.as_uuid())
+        .bind(serde_json::json!({ "prompt": req.prompt }))
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        push_event_tx(
+            &mut tx,
+            run_id,
+            Some(task_id),
+            "RunCreated",
+            serde_json::json!({ "workflow_name": req.workflow_name }),
+            now,
+        )
+        .await?;
+
+        let run = WorkflowRun {
+            id: run_id,
+            workflow_name: req.workflow_name.clone(),
+            workflow_sha256,
+            repo_url: req.repo_url.clone(),
+            base_commit_sha: req.base_commit_sha.clone(),
+            prompt: req.prompt.clone(),
+            verify_command: req.verify_command.clone(),
+            model: req.model.clone(),
+            status: RunStatus::Pending,
+            limits: req.limits.clone(),
+            transitions_count: 0,
+            active_seconds: 0,
+            cost_usd: 0.0,
+            created_at: now,
+            updated_at: now,
+            wall_clock_deadline_at,
+        };
+
+        complete_idempotency_tx(&mut tx, scope, idempotency_key, &run, "run").await?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(run)
+    }
+}
