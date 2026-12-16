@@ -1,0 +1,431 @@
+use crate::ids::{
+    ApprovalId, ArtifactId, AttemptId, ExternalExecutionId, LeaseEpoch, RelativeArtifactPath,
+    RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Maximum single artifact size stored in PostgreSQL BYTEA (10 MiB).
+pub const MAX_ARTIFACT_BYTES: usize = 10 * 1024 * 1024;
+
+/// High-level status of a workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunStatus {
+    Pending,
+    Running,
+    WaitingApproval { approval_id: ApprovalId },
+    Succeeded,
+    Failed { error_code: String, message: String },
+    Cancelled,
+    TimedOut,
+}
+
+impl RunStatus {
+    #[must_use]
+    pub const fn as_db_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::WaitingApproval { .. } => "waiting_approval",
+            Self::Succeeded => "succeeded",
+            Self::Failed { .. } => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+/// Durable task status in PostgreSQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStatus {
+    Blocked,
+    Ready,
+    Running,
+    WaitingApproval,
+    Succeeded,
+    Failed,
+    RetryScheduled,
+    Recovering,
+    OutcomeUnknown,
+    Cancelled,
+}
+
+impl TaskStatus {
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::WaitingApproval => "waiting_approval",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::RetryScheduled => "retry_scheduled",
+            Self::Recovering => "recovering",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "blocked" => Some(Self::Blocked),
+            "ready" => Some(Self::Ready),
+            "running" => Some(Self::Running),
+            "waiting_approval" => Some(Self::WaitingApproval),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "retry_scheduled" => Some(Self::RetryScheduled),
+            "recovering" => Some(Self::Recovering),
+            "outcome_unknown" => Some(Self::OutcomeUnknown),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a task can be safely re-executed if a worker crashes mid-attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdempotencyPolicy {
+    /// Safe to repeat if a worker crashes (e.g., planning, implementing on a fresh worktree, verifying).
+    SafeToRepeat,
+    /// External side effect that cannot be blindly repeated (e.g., publishing a PR).
+    RequiresReconciliation,
+}
+
+impl IdempotencyPolicy {
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::SafeToRepeat => "safe_to_repeat",
+            Self::RequiresReconciliation => "requires_reconciliation",
+        }
+    }
+}
+
+/// How the input workspace revision is mounted into the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkspaceMode {
+    /// Read-only mount of the input revision; outputs go to `/out`.
+    ReadOnly,
+    /// Ephemeral writable git worktree checked out from the input revision; commits become an output revision.
+    WritableWorktree,
+}
+
+/// Network isolation policy for the bubblewrap sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NetworkAccess {
+    /// `--unshare-net` (offline: verification/lint/test steps).
+    Disabled,
+    /// Shared host network namespace (needed for LLM API calls in `omp` or `git push`).
+    Enabled,
+}
+
+/// Concrete step kind in the Phase 1 walking-skeleton pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepKind {
+    /// Run `omp` in YOLO mode to produce a plan artifact (`plan.md`) on a read-only workspace.
+    DraftPlan,
+    /// Human-in-the-loop approval gate bound to the generated plan artifact.
+    WaitForApproval,
+    /// Run `omp` in YOLO mode on a writable worktree using the approved plan.
+    Implement,
+    /// Run an offline verification command (e.g., `cargo test`) on the candidate revision.
+    Verify,
+    /// Publish the verified candidate revision to a Git branch/ref.
+    Publish,
+}
+
+impl StepKind {
+    #[must_use]
+    pub const fn as_state_name(&self) -> &'static str {
+        match self {
+            Self::DraftPlan => "DraftPlan",
+            Self::WaitForApproval => "WaitForApproval",
+            Self::Implement => "Implement",
+            Self::Verify => "Verify",
+            Self::Publish => "Publish",
+        }
+    }
+
+    pub fn from_state_name(name: &str) -> Option<Self> {
+        match name {
+            "DraftPlan" => Some(Self::DraftPlan),
+            "WaitForApproval" => Some(Self::WaitForApproval),
+            "Implement" => Some(Self::Implement),
+            "Verify" => Some(Self::Verify),
+            "Publish" => Some(Self::Publish),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn idempotency_policy(&self) -> IdempotencyPolicy {
+        match self {
+            Self::DraftPlan | Self::WaitForApproval | Self::Implement | Self::Verify => {
+                IdempotencyPolicy::SafeToRepeat
+            }
+            Self::Publish => IdempotencyPolicy::RequiresReconciliation,
+        }
+    }
+}
+
+/// Finite resource budgets enforced per workflow run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunLimits {
+    pub max_transitions: u32,
+    pub max_agent_invocations: u32,
+    pub max_repair_iterations: u32,
+    pub max_cost_usd: f64,
+    pub max_active_seconds: u64,
+    pub max_wall_clock_seconds: u64,
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            max_transitions: 50,
+            max_agent_invocations: 10,
+            max_repair_iterations: 3,
+            max_cost_usd: 25.0,
+            max_active_seconds: 7200,
+            max_wall_clock_seconds: 172_800,
+        }
+    }
+}
+
+/// Durable workflow run record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowRun {
+    pub id: RunId,
+    pub workflow_name: String,
+    pub workflow_sha256: Sha256Hex,
+    pub repo_url: String,
+    pub base_commit_sha: String,
+    pub prompt: String,
+    pub verify_command: Vec<String>,
+    pub model: Option<String>,
+    pub status: RunStatus,
+    pub limits: RunLimits,
+    pub transitions_count: u32,
+    pub active_seconds: u64,
+    pub cost_usd: f64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub wall_clock_deadline_at: DateTime<Utc>,
+}
+
+/// Request to create a new workflow run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateRunRequest {
+    pub workflow_name: String,
+    pub workflow_yaml: String,
+    pub repo_url: String,
+    pub base_commit_sha: String,
+    pub prompt: String,
+    pub verify_command: Vec<String>,
+    pub model: Option<String>,
+    pub limits: RunLimits,
+}
+
+/// Durable schedulable task belonging to a workflow run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowTask {
+    pub id: TaskId,
+    pub run_id: RunId,
+    pub state_name: StateName,
+    pub visit_index: u32,
+    pub status: TaskStatus,
+    pub idempotency_policy: IdempotencyPolicy,
+    pub input_revision_id: Option<RevisionId>,
+    pub output_revision_id: Option<RevisionId>,
+    pub input_json: serde_json::Value,
+    pub output_json: Option<serde_json::Value>,
+    pub lease_owner: Option<WorkerId>,
+    pub lease_epoch: LeaseEpoch,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Claimed task handed to a worker along with its fencing lease.
+#[derive(Debug, Clone)]
+pub struct ClaimedTask {
+    pub run: WorkflowRun,
+    pub task: WorkflowTask,
+    pub input_revision: Option<WorkspaceRevision>,
+    pub lease_owner: WorkerId,
+    pub lease_epoch: LeaseEpoch,
+}
+
+/// Persisted execution intent & outcome for a single attempt of a task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskAttempt {
+    pub id: AttemptId,
+    pub task_id: TaskId,
+    pub attempt_number: u32,
+    pub external_execution_id: ExternalExecutionId,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub cost_usd: Option<f64>,
+    pub error_kind: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Cryptographic binding of an approval to exact plan + repo + workflow inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalBinding {
+    pub plan_artifact_id: ArtifactId,
+    pub plan_sha256: Sha256Hex,
+    pub base_commit_sha: String,
+    pub workflow_sha256: Sha256Hex,
+}
+
+/// Status of a human-in-the-loop approval gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    TimedOut,
+}
+
+impl ApprovalStatus {
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "timed_out" => Some(Self::TimedOut),
+            _ => None,
+        }
+    }
+}
+
+/// Decision submitted by an approver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    Approve { comment: Option<String> },
+    Reject { feedback: String },
+}
+
+/// Durable human approval gate record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub id: ApprovalId,
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub binding: ApprovalBinding,
+    pub prompt: String,
+    pub status: ApprovalStatus,
+    pub reviewer: Option<String>,
+    pub feedback: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+/// Immutable workspace revision (Git ref / commit SHA).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRevision {
+    pub id: RevisionId,
+    pub run_id: RunId,
+    pub repo_url: String,
+    pub base_commit_sha: String,
+    pub revision_ref: String,
+    pub parent_revision_id: Option<RevisionId>,
+    pub created_by_task_id: Option<TaskId>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Metadata + payload of a content-addressed immutable artifact.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Artifact {
+    pub id: ArtifactId,
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub logical_path: RelativeArtifactPath,
+    pub content_type: String,
+    pub sha256: Sha256Hex,
+    pub body: Vec<u8>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Append-only transactional audit/history event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunEvent {
+    pub seq: i64,
+    pub run_id: RunId,
+    pub task_id: Option<TaskId>,
+    pub event_type: String,
+    pub payload_json: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What a harness invocation should execute inside the sandbox.
+#[derive(Debug, Clone)]
+pub enum HarnessCommand {
+    /// Run `omp` in headless YOLO mode (`omp -p --approval-mode=yolo --mode=json --no-pty ...`).
+    OmpYolo {
+        prompt: String,
+        model: Option<String>,
+        max_cost_usd: f64,
+        max_time: Duration,
+        output_schema: Option<String>,
+    },
+    /// Run a direct command array (e.g., `["cargo", "test", "--all-targets"]`).
+    Command { argv: Vec<String> },
+}
+
+/// Input specification passed to `HarnessRunner::execute`.
+#[derive(Debug, Clone)]
+pub struct HarnessRequest {
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub external_id: ExternalExecutionId,
+    pub repo_url: String,
+    pub input_commit_or_ref: String,
+    pub workspace_mode: WorkspaceMode,
+    pub network_access: NetworkAccess,
+    pub command: HarnessCommand,
+    /// Optional read-only input files materialized into `/in/<path>` (e.g. approved `plan.md`).
+    pub input_files: Vec<(RelativeArtifactPath, Vec<u8>)>,
+    /// Relative paths expected inside `/out` to collect as artifacts.
+    pub expected_output_artifacts: Vec<RelativeArtifactPath>,
+    /// If set, push resulting commits to this Git ref on `repo_url` (for `WritableWorktree`).
+    pub publish_revision_ref: Option<String>,
+}
+
+/// Output collected from a completed sandbox invocation (distinguished from `HarnessError`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub cost_usd: Option<f64>,
+    pub structured_output: Option<serde_json::Value>,
+    pub collected_artifacts: Vec<(RelativeArtifactPath, Vec<u8>)>,
+    /// Set when `WritableWorktree` produced a new commit and pushed it to a revision ref.
+    pub output_revision_ref: Option<String>,
+    pub output_commit_sha: Option<String>,
+}
+
+/// Observed state of an external execution (for crash recovery / orphan sweeping).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalExecutionState {
+    Running { external_id: ExternalExecutionId },
+    Exited { external_id: ExternalExecutionId, exit_code: i32 },
+}

@@ -1,0 +1,213 @@
+use crate::error::{HarnessError, StoreError};
+use crate::ids::{
+    ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch,
+    RelativeArtifactPath, RevisionId, RunId, StateName, TaskId, WorkerId,
+};
+use crate::model::{
+    ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ClaimedTask, CreateRunRequest,
+    ExternalExecutionState, HarnessRequest, RunEvent, RunStatus, TaskAttempt, TaskOutcome,
+    TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// Clock port for deterministic testing (never call `Utc::now()` directly inside business logic).
+pub trait Clock: Send + Sync + 'static {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// Production wall-clock implementation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+/// Parameters for atomically completing a task and scheduling the next state.
+#[derive(Debug, Clone)]
+pub struct CompleteTaskTransition {
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub lease_owner: WorkerId,
+    pub lease_epoch: LeaseEpoch,
+    pub output_json: serde_json::Value,
+    pub output_revision: Option<NewWorkspaceRevision>,
+    pub cost_delta_usd: f64,
+    pub active_seconds_delta: u64,
+    pub next: NextRunAction,
+}
+
+/// New immutable workspace revision produced by a task.
+#[derive(Debug, Clone)]
+pub struct NewWorkspaceRevision {
+    pub repo_url: String,
+    pub base_commit_sha: String,
+    pub revision_ref: String,
+    pub parent_revision_id: Option<RevisionId>,
+}
+
+/// Parameters for atomically failing a fenced task.
+#[derive(Debug, Clone)]
+pub struct FailTaskTransition {
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub lease_owner: WorkerId,
+    pub lease_epoch: LeaseEpoch,
+    pub task_status: TaskStatus,
+    pub error_code: String,
+    pub message: String,
+}
+
+/// Atomic next action committed alongside task completion.
+#[derive(Debug, Clone)]
+pub enum NextRunAction {
+    /// Schedule a follow-up task in `Ready` state.
+    ScheduleTask {
+        state_name: StateName,
+        input_json: serde_json::Value,
+        use_output_revision: bool,
+    },
+    /// Pause the run at a human approval gate bound to the generated plan artifact.
+    WaitForApproval {
+        binding: ApprovalBinding,
+        prompt: String,
+        timeout: Duration,
+    },
+    /// Finish the workflow run with a terminal status.
+    FinishRun { status: RunStatus },
+}
+
+/// Consumer-owned persistence and coordination port.
+#[async_trait]
+pub trait RunStore: Send + Sync + 'static {
+    /// Atomically creates a workflow run and its initial `DraftPlan` task under `(scope, key)`.
+    async fn create_run_idempotent(
+        &self,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateRunRequest,
+        now: DateTime<Utc>,
+    ) -> Result<WorkflowRun, StoreError>;
+
+    /// Atomically claims the next `Ready` task using `FOR UPDATE SKIP LOCKED`,
+    /// incrementing `lease_epoch` and setting `lease_expires_at`.
+    async fn claim_next_task(
+        &self,
+        worker_id: &WorkerId,
+        lease_ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ClaimedTask>, StoreError>;
+
+    /// Renews a task's lease if `(lease_owner, lease_epoch)` still match.
+    async fn renew_lease(
+        &self,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        lease_ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Persists execution intent before launching an external harness.
+    async fn record_attempt_started(
+        &self,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        external_id: &ExternalExecutionId,
+        now: DateTime<Utc>,
+    ) -> Result<TaskAttempt, StoreError>;
+
+    /// Records the completion of a `TaskAttempt`.
+    async fn record_attempt_finished(
+        &self,
+        attempt_id: AttemptId,
+        status: &str,
+        exit_code: Option<i32>,
+        cost_usd: Option<f64>,
+        error_kind: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Atomically commits a fenced task completion, optional output revision,
+    /// next task / approval gate / run finish, and appends `run_events`.
+    async fn complete_task_fenced(
+        &self,
+        transition: CompleteTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Atomically fails a fenced task and marks the run failed (or `OutcomeUnknown`).
+    async fn fail_task_fenced(
+        &self,
+        failure: FailTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Atomically resolves a pending approval gate under `(scope, key)` and schedules
+    /// either `Implement` (on approve) or a new `DraftPlan` visit with feedback (on reject).
+    async fn decide_approval_idempotent(
+        &self,
+        idempotency_key: &IdempotencyKey,
+        run_id: RunId,
+        reviewer: &str,
+        decision: &ApprovalDecision,
+        now: DateTime<Utc>,
+    ) -> Result<ApprovalRequest, StoreError>;
+
+    async fn get_run(&self, run_id: RunId) -> Result<WorkflowRun, StoreError>;
+    async fn list_runs(&self, limit: u32) -> Result<Vec<WorkflowRun>, StoreError>;
+    async fn list_tasks(&self, run_id: RunId) -> Result<Vec<WorkflowTask>, StoreError>;
+    async fn get_latest_approval(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<ApprovalRequest>, StoreError>;
+    async fn list_events(
+        &self,
+        run_id: RunId,
+        after_seq: i64,
+    ) -> Result<Vec<RunEvent>, StoreError>;
+    async fn get_revision(&self, revision_id: RevisionId) -> Result<WorkspaceRevision, StoreError>;
+}
+
+/// Content-addressed artifact storage port (PostgreSQL `BYTEA` in v1, swappable to S3 later).
+#[async_trait]
+pub trait ArtifactStore: Send + Sync + 'static {
+    async fn put_artifact(
+        &self,
+        run_id: RunId,
+        task_id: TaskId,
+        logical_path: RelativeArtifactPath,
+        content_type: &str,
+        body: Vec<u8>,
+        now: DateTime<Utc>,
+    ) -> Result<Artifact, StoreError>;
+
+    async fn get_artifact(&self, artifact_id: ArtifactId) -> Result<Artifact, StoreError>;
+    async fn list_artifacts(&self, run_id: RunId) -> Result<Vec<Artifact>, StoreError>;
+}
+
+/// Isolated execution harness port (`BubblewrapRunner` in v1; locked by Phase 0 findings).
+#[async_trait]
+pub trait HarnessRunner: Send + Sync + 'static {
+    async fn execute(
+        &self,
+        req: HarnessRequest,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<TaskOutcome, HarnessError>;
+
+    async fn inspect(
+        &self,
+        external_id: &ExternalExecutionId,
+    ) -> Result<Option<ExternalExecutionState>, HarnessError>;
+
+    async fn cleanup(&self, external_id: &ExternalExecutionId) -> Result<(), HarnessError>;
+
+    async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError>;
+}

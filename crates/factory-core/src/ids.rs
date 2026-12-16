@@ -1,0 +1,332 @@
+use crate::error::DomainError;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use uuid::Uuid;
+
+macro_rules! uuid_newtype {
+    ($name:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        pub struct $name(Uuid);
+
+        impl $name {
+            #[must_use]
+            pub fn new() -> Self {
+                Self(Uuid::new_v4())
+            }
+
+            #[must_use]
+            pub const fn from_uuid(id: Uuid) -> Self {
+                Self(id)
+            }
+
+            #[must_use]
+            pub const fn as_uuid(&self) -> Uuid {
+                self.0
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
+}
+
+uuid_newtype!(RunId);
+uuid_newtype!(TaskId);
+uuid_newtype!(AttemptId);
+uuid_newtype!(ApprovalId);
+uuid_newtype!(RevisionId);
+uuid_newtype!(ArtifactId);
+
+/// Monotonically increasing lease fencing token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LeaseEpoch(i64);
+
+impl LeaseEpoch {
+    pub const ZERO: Self = Self(0);
+
+    #[must_use]
+    pub const fn from_i64(val: i64) -> Self {
+        Self(val)
+    }
+
+    #[must_use]
+    pub const fn as_i64(&self) -> i64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for LeaseEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Validated workflow state name (`[a-zA-Z0-9_-]`, 1..=64 chars).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StateName(String);
+
+impl StateName {
+    pub const MAX_LEN: usize = 64;
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        validate_ident("StateName", raw, Self::MAX_LEN)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for StateName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated worker identifier (`[a-zA-Z0-9_.-]`, 1..=128 chars).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WorkerId(String);
+
+impl WorkerId {
+    pub const MAX_LEN: usize = 128;
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        if raw.is_empty() {
+            return Err(DomainError::EmptyIdentifier { kind: "WorkerId" });
+        }
+        if raw.len() > Self::MAX_LEN {
+            return Err(DomainError::IdentifierTooLong {
+                kind: "WorkerId",
+                max: Self::MAX_LEN,
+            });
+        }
+        for ch in raw.chars() {
+            if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.') {
+                return Err(DomainError::InvalidIdentifierChar {
+                    kind: "WorkerId",
+                    ch,
+                });
+            }
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WorkerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated client-supplied idempotency key (1..=128 printable ASCII chars).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IdempotencyKey(String);
+
+impl IdempotencyKey {
+    pub const MAX_LEN: usize = 128;
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        if raw.is_empty() {
+            return Err(DomainError::EmptyIdentifier {
+                kind: "IdempotencyKey",
+            });
+        }
+        if raw.len() > Self::MAX_LEN {
+            return Err(DomainError::IdentifierTooLong {
+                kind: "IdempotencyKey",
+                max: Self::MAX_LEN,
+            });
+        }
+        for ch in raw.chars() {
+            if !ch.is_ascii_graphic() {
+                return Err(DomainError::InvalidIdentifierChar {
+                    kind: "IdempotencyKey",
+                    ch,
+                });
+            }
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IdempotencyKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Deterministic external execution handle persisted before launching a harness.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExternalExecutionId(String);
+
+impl ExternalExecutionId {
+    pub const MAX_LEN: usize = 128;
+
+    #[must_use]
+    pub fn for_attempt(run_id: RunId, task_id: TaskId, attempt_number: u32) -> Self {
+        Self(format!("factory-{run_id}-{task_id}-a{attempt_number}"))
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        validate_ident("ExternalExecutionId", raw, Self::MAX_LEN)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ExternalExecutionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Lowercase 64-character hex SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Sha256Hex(String);
+
+impl Sha256Hex {
+    #[must_use]
+    pub fn digest_bytes(bytes: &[u8]) -> Self {
+        let hash = Sha256::digest(bytes);
+        Self(hex::encode(hash))
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(DomainError::InvalidSha256);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Sha256Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated relative artifact path containing only `Component::Normal` segments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RelativeArtifactPath(PathBuf);
+
+impl RelativeArtifactPath {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        if raw.is_empty() || raw.contains('\0') {
+            return Err(DomainError::InvalidArtifactPath {
+                path: raw.to_owned(),
+            });
+        }
+        let path = Path::new(raw);
+        let mut count = 0usize;
+        for comp in path.components() {
+            match comp {
+                Component::Normal(_) => {
+                    count = count.saturating_add(1);
+                }
+                Component::Prefix(_)
+                | Component::RootDir
+                | Component::CurDir
+                | Component::ParentDir => {
+                    return Err(DomainError::InvalidArtifactPath {
+                        path: raw.to_owned(),
+                    });
+                }
+            }
+        }
+        if count == 0 {
+            return Err(DomainError::InvalidArtifactPath {
+                path: raw.to_owned(),
+            });
+        }
+        Ok(Self(path.to_path_buf()))
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> String {
+        self.0.to_string_lossy().into_owned()
+    }
+}
+
+fn validate_ident(kind: &'static str, raw: &str, max: usize) -> Result<(), DomainError> {
+    if raw.is_empty() {
+        return Err(DomainError::EmptyIdentifier { kind });
+    }
+    if raw.len() > max {
+        return Err(DomainError::IdentifierTooLong { kind, max });
+    }
+    for ch in raw.chars() {
+        if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+            return Err(DomainError::InvalidIdentifierChar { kind, ch });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_artifact_path_rejects_traversal_and_absolute() {
+        assert!(RelativeArtifactPath::parse("../etc/passwd").is_err());
+        assert!(RelativeArtifactPath::parse("/etc/passwd").is_err());
+        assert!(RelativeArtifactPath::parse("./plan.md").is_err());
+        assert!(RelativeArtifactPath::parse("a/../b").is_err());
+        assert!(RelativeArtifactPath::parse("").is_err());
+
+        let valid = RelativeArtifactPath::parse("plan.md").unwrap();
+        assert_eq!(valid.as_path(), Path::new("plan.md"));
+        let nested = RelativeArtifactPath::parse("reports/plan.md").unwrap();
+        assert_eq!(nested.as_path(), Path::new("reports/plan.md"));
+    }
+
+    #[test]
+    fn sha256_roundtrips() {
+        let digest = Sha256Hex::digest_bytes(b"hello factory");
+        assert_eq!(digest.as_str().len(), 64);
+        assert_eq!(Sha256Hex::parse(digest.as_str()).unwrap(), digest);
+        assert!(Sha256Hex::parse("not-a-hash").is_err());
+    }
+}

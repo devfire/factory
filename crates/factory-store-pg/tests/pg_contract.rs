@@ -1,0 +1,163 @@
+use chrono::{TimeZone, Utc};
+use factory_core::error::StoreError;
+use factory_core::ids::{
+    ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
+};
+use factory_core::model::{
+    ApprovalBinding, ApprovalDecision, ApprovalStatus, CreateRunRequest, RunLimits, RunStatus,
+    StepKind,
+};
+use factory_core::ports::{ArtifactStore, CompleteTaskTransition, NextRunAction, RunStore};
+use factory_store_pg::PgStore;
+use sqlx::PgPool;
+use std::time::Duration;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+
+    let key = IdempotencyKey::parse("pg-run-1").unwrap();
+    let req = CreateRunRequest {
+        workflow_name: "walking-skeleton".to_owned(),
+        workflow_yaml: "version: 1".to_owned(),
+        repo_url: "/tmp/repo".to_owned(),
+        base_commit_sha: "abc1234".to_owned(),
+        prompt: "Build feature".to_owned(),
+        verify_command: vec!["cargo".to_owned(), "test".to_owned()],
+        model: None,
+        limits: RunLimits::default(),
+    };
+
+    // Idempotent create returns identical run on retry and conflicts on changed payload.
+    let run = store.create_run_idempotent(&key, &req, now).await.unwrap();
+    let run_dup = store.create_run_idempotent(&key, &req, now).await.unwrap();
+    assert_eq!(run.id, run_dup.id);
+
+    let mut req_diff = req.clone();
+    req_diff.prompt = "Different prompt".to_owned();
+    let conflict = store.create_run_idempotent(&key, &req_diff, now).await;
+    assert!(matches!(conflict, Err(StoreError::IdempotencyConflict { .. })));
+
+    // Two workers concurrently claim: exactly one wins via FOR UPDATE SKIP LOCKED.
+    let w1 = WorkerId::parse("worker-a").unwrap();
+    let w2 = WorkerId::parse("worker-b").unwrap();
+    let (c1, c2) = tokio::join!(
+        store.claim_next_task(&w1, Duration::from_secs(60), now),
+        store.claim_next_task(&w2, Duration::from_secs(60), now),
+    );
+    let claimed = match (c1.unwrap(), c2.unwrap()) {
+        (Some(c), None) | (None, Some(c)) => c,
+        (Some(_), Some(_)) => panic!("both workers claimed the same task!"),
+        (None, None) => panic!("neither worker claimed the ready task!"),
+    };
+    assert_eq!(claimed.lease_epoch.as_i64(), 1);
+
+    // Record attempt intent + artifact.
+    let ext_id = ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1);
+    let attempt = store
+        .record_attempt_started(
+            claimed.task.id,
+            &claimed.lease_owner,
+            claimed.lease_epoch,
+            &ext_id,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(attempt.attempt_number, 1);
+
+    let artifact = store
+        .put_artifact(
+            run.id,
+            claimed.task.id,
+            RelativeArtifactPath::parse("plan.md").unwrap(),
+            "text/markdown",
+            b"# Initial Plan\nStep 1".to_vec(),
+            now,
+        )
+        .await
+        .unwrap();
+    let fetched = store.get_artifact(artifact.id).await.unwrap();
+    assert_eq!(fetched.sha256, artifact.sha256);
+
+    // Stale lease epoch must be fenced out!
+    let stale_err = store
+        .complete_task_fenced(
+            CompleteTaskTransition {
+                run_id: run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch.next(),
+                output_json: serde_json::json!({}),
+                output_revision: None,
+                cost_delta_usd: 0.1,
+                active_seconds_delta: 5,
+                next: NextRunAction::FinishRun {
+                    status: RunStatus::Succeeded,
+                },
+            },
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_err, StoreError::StaleLease { .. }));
+
+    // Valid fenced commit transitions DraftPlan -> WaitForApproval.
+    store
+        .complete_task_fenced(
+            CompleteTaskTransition {
+                run_id: run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+                output_json: serde_json::json!({ "exit_code": 0 }),
+                output_revision: None,
+                cost_delta_usd: 0.1,
+                active_seconds_delta: 5,
+                next: NextRunAction::WaitForApproval {
+                    binding: ApprovalBinding {
+                        plan_artifact_id: artifact.id,
+                        plan_sha256: artifact.sha256.clone(),
+                        base_commit_sha: run.base_commit_sha.clone(),
+                        workflow_sha256: run.workflow_sha256.clone(),
+                    },
+                    prompt: "Approve plan?".to_owned(),
+                    timeout: Duration::from_secs(3600),
+                },
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let waiting = store.get_run(run.id).await.unwrap();
+    assert!(matches!(waiting.status, RunStatus::WaitingApproval { .. }));
+
+    // Approve idempotently -> schedules Implement task.
+    let approve_key = IdempotencyKey::parse("approve-pg-1").unwrap();
+    let approval = store
+        .decide_approval_idempotent(
+            &approve_key,
+            run.id,
+            "igor",
+            &ApprovalDecision::Approve { comment: None },
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(approval.status, ApprovalStatus::Approved);
+
+    let tasks = store.list_tasks(run.id).await.unwrap();
+    assert!(tasks
+        .iter()
+        .any(|t| t.state_name == StateName::parse(StepKind::Implement.as_state_name()).unwrap()));
+
+    let events = store.list_events(run.id, 0).await.unwrap();
+    let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert!(types.contains(&"RunCreated"));
+    assert!(types.contains(&"TaskClaimed"));
+    assert!(types.contains(&"ArtifactCreated"));
+    assert!(types.contains(&"ApprovalRequested"));
+    assert!(types.contains(&"ApprovalGranted"));
+}
