@@ -1,0 +1,240 @@
+use super::WorkerDeps;
+use super::lease::LeaseHeartbeater;
+use super::outcome::{
+    CatchTransition, OutcomeContext, fail_claimed, handle_task_outcome, transition_to_catch,
+};
+use crate::dsl_exec;
+use crate::error::{HarnessError, StoreError};
+use crate::ids::ExternalExecutionId;
+use crate::model::{ClaimedTask, IdempotencyPolicy, TaskAttempt, TaskStatus};
+use crate::ports::ScheduleRetryTransition;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use factory_dsl::{TaskState, WorkflowDef};
+use std::sync::Arc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+/// Executes a DSL `Task` state inside the isolated harness under a renewable lease.
+pub(super) async fn execute_dsl_task_state(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    workflow: &WorkflowDef,
+    task_state: &TaskState,
+    cancel: CancellationToken,
+) -> Result<(), StoreError> {
+    let run_id = claimed.run.id;
+    let task_id = claimed.task.id;
+    let state_name = &claimed.task.state_name;
+    let started_at = deps.clock.now();
+    let external_id = ExternalExecutionId::for_attempt(run_id, task_id, claimed.task.visit_index);
+    let attempt = deps
+        .store
+        .record_attempt_started(
+            task_id,
+            &claimed.lease_owner,
+            claimed.lease_epoch,
+            &external_id,
+            started_at,
+        )
+        .await?;
+
+    let req = match dsl_exec::build_task_harness_request(
+        deps.config.step_timeout,
+        deps.artifacts.as_ref(),
+        claimed,
+        task_state,
+        &external_id,
+    )
+    .await
+    {
+        Ok(req) => req,
+        Err(err) => {
+            deps.store
+                .record_attempt_finished(
+                    attempt.id,
+                    "failed",
+                    None,
+                    None,
+                    Some("PrepareFailed"),
+                    deps.clock.now(),
+                )
+                .await?;
+            return fail_claimed(
+                deps.store.as_ref(),
+                claimed,
+                TaskStatus::Failed,
+                "PrepareFailed",
+                err.to_string(),
+                deps.clock.now(),
+            )
+            .await;
+        }
+    };
+
+    info!(
+        run_id = %run_id,
+        task_id = %task_id,
+        state = %state_name,
+        external_id = %external_id,
+        "executing task in isolated harness"
+    );
+
+    let deadline = Instant::now() + deps.config.step_timeout;
+    let exec_cancel = cancel.child_token();
+    let heartbeater = LeaseHeartbeater::spawn(
+        Arc::clone(&deps.store),
+        Arc::clone(&deps.clock),
+        claimed,
+        deps.config.lease_ttl,
+        exec_cancel.clone(),
+    );
+
+    let outcome_res = deps.harness.execute(req, deadline, exec_cancel).await;
+    if heartbeater.stop_and_check_lost().await {
+        warn!(
+            run_id = %run_id,
+            task_id = %task_id,
+            "lease lost during execution; aborting commit"
+        );
+        return Ok(());
+    }
+
+    let finished_at = deps.clock.now();
+    let active_delta = u64::try_from((finished_at - started_at).num_seconds().max(0)).unwrap_or(0);
+
+    match outcome_res {
+        Ok(outcome) => {
+            deps.store
+                .record_attempt_finished(
+                    attempt.id,
+                    "completed",
+                    Some(outcome.exit_code),
+                    outcome.cost_usd,
+                    None,
+                    finished_at,
+                )
+                .await?;
+            handle_task_outcome(
+                deps,
+                claimed,
+                OutcomeContext {
+                    workflow,
+                    task_state,
+                    active_delta,
+                    now: finished_at,
+                },
+                outcome,
+            )
+            .await
+        }
+        Err(herr) => {
+            handle_harness_error(
+                deps,
+                claimed,
+                OutcomeContext {
+                    workflow,
+                    task_state,
+                    active_delta,
+                    now: finished_at,
+                },
+                &attempt,
+                herr,
+            )
+            .await
+        }
+    }
+}
+
+async fn handle_harness_error(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    ctx: OutcomeContext<'_>,
+    attempt: &TaskAttempt,
+    herr: HarnessError,
+) -> Result<(), StoreError> {
+    let run_id = claimed.run.id;
+    let task_id = claimed.task.id;
+    let finished_at: DateTime<Utc> = ctx.now;
+
+    warn!(
+        run_id = %run_id,
+        task_id = %task_id,
+        attempt = attempt.attempt_number,
+        error = %herr,
+        "harness execution failed"
+    );
+    deps.store
+        .record_attempt_finished(
+            attempt.id,
+            "failed",
+            None,
+            None,
+            Some("HarnessError"),
+            finished_at,
+        )
+        .await?;
+
+    let retry_policy = dsl_exec::matching_retry_policy(&ctx.task_state.retry, "HarnessError")
+        .unwrap_or_else(|| deps.config.retry_policy.clone());
+
+    if herr.is_retryable()
+        && claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
+        && attempt.attempt_number < retry_policy.max_attempts
+    {
+        let delay_ms =
+            i64::try_from(retry_policy.next_delay(attempt.attempt_number).as_millis())
+                .unwrap_or(60_000);
+        let next_run_at = finished_at + ChronoDuration::milliseconds(delay_ms);
+        if next_run_at < claimed.run.wall_clock_deadline_at {
+            return deps
+                .store
+                .schedule_retry_fenced(
+                    ScheduleRetryTransition {
+                        run_id,
+                        task_id,
+                        lease_owner: claimed.lease_owner.clone(),
+                        lease_epoch: claimed.lease_epoch,
+                        next_run_at,
+                        error_code: "HarnessError".to_owned(),
+                        message: herr.to_string(),
+                    },
+                    finished_at,
+                )
+                .await;
+        }
+    }
+
+    if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
+        && let Some(catch_target) = dsl_exec::matching_catch_target(ctx.task_state, "HarnessError")
+    {
+        return transition_to_catch(
+            deps,
+            claimed,
+            ctx.workflow,
+            CatchTransition {
+                target: catch_target,
+                error_code: "HarnessError",
+                message: herr.to_string(),
+                cost_delta_usd: 0.0,
+                active_seconds_delta: ctx.active_delta,
+            },
+            finished_at,
+        )
+        .await;
+    }
+
+    let task_status = match claimed.task.idempotency_policy {
+        IdempotencyPolicy::SafeToRepeat => TaskStatus::Failed,
+        IdempotencyPolicy::RequiresReconciliation => TaskStatus::OutcomeUnknown,
+    };
+    fail_claimed(
+        deps.store.as_ref(),
+        claimed,
+        task_status,
+        "HarnessError",
+        herr.to_string(),
+        finished_at,
+    )
+    .await
+}

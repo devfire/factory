@@ -1,0 +1,250 @@
+use super::WorkerDeps;
+use crate::dsl_exec;
+use crate::error::StoreError;
+use crate::model::{ClaimedTask, TaskOutcome, TaskStatus};
+use crate::ports::{
+    CompleteTaskTransition, FailTaskTransition, NewWorkspaceRevision, NextRunAction, RunStore,
+};
+use chrono::{DateTime, Utc};
+use factory_dsl::{TaskState, WorkflowDef};
+
+/// Shared context for recording the outcome or failure of a DSL task state.
+pub(super) struct OutcomeContext<'a> {
+    pub(super) workflow: &'a WorkflowDef,
+    pub(super) task_state: &'a TaskState,
+    pub(super) active_delta: u64,
+    pub(super) now: DateTime<Utc>,
+}
+
+/// Payload required to commit a fenced task completion transition.
+pub(super) struct TaskCompletion {
+    pub(super) output_json: serde_json::Value,
+    pub(super) output_revision: Option<NewWorkspaceRevision>,
+    pub(super) cost_delta_usd: f64,
+    pub(super) active_seconds_delta: u64,
+    pub(super) next: NextRunAction,
+}
+
+/// Parameters for routing a caught task error to a DSL `Catch` target state.
+pub(super) struct CatchTransition<'a> {
+    pub(super) target: &'a str,
+    pub(super) error_code: &'a str,
+    pub(super) message: String,
+    pub(super) cost_delta_usd: f64,
+    pub(super) active_seconds_delta: u64,
+}
+
+/// Processes a completed harness outcome: handles non-zero exit codes, persists artifacts,
+/// resolves the next DSL action, and commits the fenced completion transition.
+pub(super) async fn handle_task_outcome(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    ctx: OutcomeContext<'_>,
+    outcome: TaskOutcome,
+) -> Result<(), StoreError> {
+    let cost_delta = outcome.cost_usd.unwrap_or(0.0);
+
+    if outcome.exit_code != 0 {
+        let error_code = match outcome.exit_code {
+            3 => "CostBudgetExceeded",
+            4 => "OutputSchemaViolation",
+            _ => "NonZeroExitCode",
+        };
+        let message = format!(
+            "step `{}` exited with code {}: {}",
+            claimed.task.state_name, outcome.exit_code, outcome.stderr
+        );
+        if let Some(catch_target) = dsl_exec::matching_catch_target(ctx.task_state, error_code) {
+            return transition_to_catch(
+                deps,
+                claimed,
+                ctx.workflow,
+                CatchTransition {
+                    target: catch_target,
+                    error_code,
+                    message,
+                    cost_delta_usd: cost_delta,
+                    active_seconds_delta: ctx.active_delta,
+                },
+                ctx.now,
+            )
+            .await;
+        }
+        return fail_claimed(
+            deps.store.as_ref(),
+            claimed,
+            TaskStatus::Failed,
+            error_code,
+            message,
+            ctx.now,
+        )
+        .await;
+    }
+
+    let mut stored_artifacts = Vec::with_capacity(outcome.collected_artifacts.len());
+    for (rel_path, body) in outcome.collected_artifacts {
+        let content_type = infer_content_type(&rel_path.as_str());
+        let saved = deps
+            .artifacts
+            .put_artifact(
+                claimed.run.id,
+                claimed.task.id,
+                rel_path,
+                content_type,
+                body,
+                ctx.now,
+            )
+            .await?;
+        stored_artifacts.push(saved);
+    }
+
+    let output_revision =
+        outcome
+            .output_revision_ref
+            .clone()
+            .map(|rev_ref| NewWorkspaceRevision {
+                repo_url: claimed.run.repo_url.clone(),
+                base_commit_sha: outcome
+                    .output_commit_sha
+                    .clone()
+                    .unwrap_or_else(|| claimed.run.base_commit_sha.clone()),
+                revision_ref: rev_ref,
+                parent_revision_id: claimed.task.input_revision_id,
+            });
+    let use_output_revision = output_revision.is_some();
+
+    let output_json = serde_json::json!({
+        "exit_code": outcome.exit_code,
+        "cost_usd": outcome.cost_usd,
+        "structured_output": outcome.structured_output,
+        "output_revision_ref": outcome.output_revision_ref,
+        "output_commit_sha": outcome.output_commit_sha,
+    });
+
+    let next = dsl_exec::resolve_next_action(
+        ctx.workflow,
+        deps.artifacts.as_ref(),
+        claimed,
+        dsl_exec::NextTransitionInput {
+            next_target: ctx.task_state.next.as_deref(),
+            end: ctx.task_state.end,
+            output_json: output_json.clone(),
+            use_output_revision,
+            just_stored: &stored_artifacts,
+        },
+    )
+    .await?;
+
+    complete_claimed(
+        deps.store.as_ref(),
+        claimed,
+        TaskCompletion {
+            output_json,
+            output_revision,
+            cost_delta_usd: cost_delta,
+            active_seconds_delta: ctx.active_delta,
+            next,
+        },
+        ctx.now,
+    )
+    .await
+}
+
+/// Completes the current task by routing its error payload to a DSL `Catch` target state.
+pub(super) async fn transition_to_catch(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    workflow: &WorkflowDef,
+    catch: CatchTransition<'_>,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let payload = serde_json::json!({
+        "error_code": catch.error_code,
+        "message": catch.message,
+        "caught_from": claimed.task.state_name.as_str(),
+    });
+    let next = dsl_exec::resolve_next_action(
+        workflow,
+        deps.artifacts.as_ref(),
+        claimed,
+        dsl_exec::NextTransitionInput {
+            next_target: Some(catch.target),
+            end: false,
+            output_json: payload.clone(),
+            use_output_revision: false,
+            just_stored: &[],
+        },
+    )
+    .await?;
+    complete_claimed(
+        deps.store.as_ref(),
+        claimed,
+        TaskCompletion {
+            output_json: payload,
+            output_revision: None,
+            cost_delta_usd: catch.cost_delta_usd,
+            active_seconds_delta: catch.active_seconds_delta,
+            next,
+        },
+        now,
+    )
+    .await
+}
+
+pub(super) async fn complete_claimed(
+    store: &dyn RunStore,
+    claimed: &ClaimedTask,
+    completion: TaskCompletion,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    store
+        .complete_task_fenced(
+            CompleteTaskTransition {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+                output_json: completion.output_json,
+                output_revision: completion.output_revision,
+                cost_delta_usd: completion.cost_delta_usd,
+                active_seconds_delta: completion.active_seconds_delta,
+                next: completion.next,
+            },
+            now,
+        )
+        .await
+}
+
+pub(super) async fn fail_claimed(
+    store: &dyn RunStore,
+    claimed: &ClaimedTask,
+    task_status: TaskStatus,
+    error_code: &str,
+    message: String,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    store
+        .fail_task_fenced(
+            FailTaskTransition {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+                task_status,
+                error_code: error_code.to_owned(),
+                message,
+            },
+            now,
+        )
+        .await
+}
+
+fn infer_content_type(path: &str) -> &'static str {
+    if path.ends_with(".md") {
+        "text/markdown"
+    } else if path.ends_with(".json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    }
+}

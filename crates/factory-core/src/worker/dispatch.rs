@@ -1,0 +1,241 @@
+use super::WorkerDeps;
+use super::outcome::{TaskCompletion, complete_claimed, fail_claimed};
+use super::task_exec;
+use crate::dsl_exec;
+use crate::error::StoreError;
+use crate::ids::RelativeArtifactPath;
+use crate::model::{ApprovalBinding, ClaimedTask, RunStatus, TaskStatus};
+use crate::ports::NextRunAction;
+use factory_dsl::{ChoiceState, PassState, StateDef, WaitForApprovalState, WorkflowDef};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Validates transition budgets and workflow definitions, then dispatches a claimed task by state type.
+pub(super) async fn execute_claimed_task(
+    deps: &WorkerDeps,
+    claimed: ClaimedTask,
+    cancel: CancellationToken,
+) -> Result<(), StoreError> {
+    let state_name = claimed.task.state_name.clone();
+
+    // Enforce transition budget before executing.
+    if claimed.run.transitions_count >= claimed.run.limits.max_transitions {
+        return fail_claimed(
+            deps.store.as_ref(),
+            &claimed,
+            TaskStatus::Failed,
+            "BudgetExceeded",
+            "max_transitions exceeded".to_owned(),
+            deps.clock.now(),
+        )
+        .await;
+    }
+
+    let (workflow, _) = match dsl_exec::parse_workflow(&claimed.run.workflow_yaml) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return fail_claimed(
+                deps.store.as_ref(),
+                &claimed,
+                TaskStatus::Failed,
+                "InvalidWorkflow",
+                err.to_string(),
+                deps.clock.now(),
+            )
+            .await;
+        }
+    };
+
+    let Some(state_def) = workflow.states.get(state_name.as_str()) else {
+        return fail_claimed(
+            deps.store.as_ref(),
+            &claimed,
+            TaskStatus::Failed,
+            "UnknownState",
+            format!("unsupported state `{state_name}`"),
+            deps.clock.now(),
+        )
+        .await;
+    };
+
+    match state_def {
+        StateDef::Task(task_state) => {
+            task_exec::execute_dsl_task_state(deps, &claimed, &workflow, task_state, cancel).await
+        }
+        StateDef::Pass(pass) => execute_pass_state(deps, &claimed, &workflow, pass).await,
+        StateDef::Choice(choice) => execute_choice_state(deps, &claimed, &workflow, choice).await,
+        StateDef::WaitForApproval(wait) => {
+            execute_wait_for_approval_state(deps, &claimed, wait).await
+        }
+        StateDef::Succeed(_) => {
+            complete_claimed(
+                deps.store.as_ref(),
+                &claimed,
+                TaskCompletion {
+                    output_json: claimed.task.input_json.clone(),
+                    output_revision: None,
+                    cost_delta_usd: 0.0,
+                    active_seconds_delta: 0,
+                    next: NextRunAction::FinishRun {
+                        status: RunStatus::Succeeded,
+                    },
+                },
+                deps.clock.now(),
+            )
+            .await
+        }
+        StateDef::Fail(fail) => {
+            fail_claimed(
+                deps.store.as_ref(),
+                &claimed,
+                TaskStatus::Failed,
+                &fail.error_code,
+                fail.cause.clone(),
+                deps.clock.now(),
+            )
+            .await
+        }
+    }
+}
+
+async fn execute_pass_state(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    workflow: &WorkflowDef,
+    pass: &PassState,
+) -> Result<(), StoreError> {
+    let output_json = pass
+        .result
+        .clone()
+        .unwrap_or_else(|| claimed.task.input_json.clone());
+    let next = dsl_exec::resolve_next_action(
+        workflow,
+        deps.artifacts.as_ref(),
+        claimed,
+        dsl_exec::NextTransitionInput {
+            next_target: pass.next.as_deref(),
+            end: pass.end,
+            output_json: output_json.clone(),
+            use_output_revision: false,
+            just_stored: &[],
+        },
+    )
+    .await?;
+    complete_claimed(
+        deps.store.as_ref(),
+        claimed,
+        TaskCompletion {
+            output_json,
+            output_revision: None,
+            cost_delta_usd: 0.0,
+            active_seconds_delta: 0,
+            next,
+        },
+        deps.clock.now(),
+    )
+    .await
+}
+
+async fn execute_choice_state(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    workflow: &WorkflowDef,
+    choice: &ChoiceState,
+) -> Result<(), StoreError> {
+    let ctx = {
+        let mut ctx = claimed.task.input_json.clone();
+        if let Some(obj) = ctx.as_object_mut() {
+            obj.insert(
+                "visit_index".to_owned(),
+                serde_json::json!(claimed.task.visit_index),
+            );
+        }
+        ctx
+    };
+    match factory_dsl::eval_choice(claimed.task.state_name.as_str(), choice, &ctx) {
+        Ok(target) => {
+            let next = dsl_exec::resolve_next_action(
+                workflow,
+                deps.artifacts.as_ref(),
+                claimed,
+                dsl_exec::NextTransitionInput {
+                    next_target: Some(&target),
+                    end: false,
+                    output_json: claimed.task.input_json.clone(),
+                    use_output_revision: false,
+                    just_stored: &[],
+                },
+            )
+            .await?;
+            complete_claimed(
+                deps.store.as_ref(),
+                claimed,
+                TaskCompletion {
+                    output_json: serde_json::json!({ "chosen": target }),
+                    output_revision: None,
+                    cost_delta_usd: 0.0,
+                    active_seconds_delta: 0,
+                    next,
+                },
+                deps.clock.now(),
+            )
+            .await
+        }
+        Err(err) => {
+            fail_claimed(
+                deps.store.as_ref(),
+                claimed,
+                TaskStatus::Failed,
+                "NoMatchingChoice",
+                err.to_string(),
+                deps.clock.now(),
+            )
+            .await
+        }
+    }
+}
+
+async fn execute_wait_for_approval_state(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    wait: &WaitForApprovalState,
+) -> Result<(), StoreError> {
+    let summaries = deps.artifacts.list_artifact_summaries(claimed.run.id).await?;
+    let rel = RelativeArtifactPath::parse(&wait.plan_artifact)?;
+    let Some(summary) = summaries.iter().rev().find(|s| s.logical_path == rel) else {
+        return fail_claimed(
+            deps.store.as_ref(),
+            claimed,
+            TaskStatus::Failed,
+            "MissingArtifact",
+            format!("wait_for_approval artifact `{}` not found", wait.plan_artifact),
+            deps.clock.now(),
+        )
+        .await;
+    };
+    let binding = ApprovalBinding {
+        plan_artifact_id: summary.id,
+        plan_sha256: summary.sha256.clone(),
+        base_commit_sha: claimed.run.base_commit_sha.clone(),
+        workflow_sha256: claimed.run.workflow_sha256.clone(),
+    };
+    let next = NextRunAction::WaitForApproval {
+        state_name: claimed.task.state_name.clone(),
+        binding,
+        prompt: wait.prompt.clone(),
+        timeout: Duration::from_secs(wait.timeout_secs),
+    };
+    complete_claimed(
+        deps.store.as_ref(),
+        claimed,
+        TaskCompletion {
+            output_json: serde_json::json!({}),
+            output_revision: None,
+            cost_delta_usd: 0.0,
+            active_seconds_delta: 0,
+            next,
+        },
+        deps.clock.now(),
+    )
+    .await
+}
