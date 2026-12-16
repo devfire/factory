@@ -7,8 +7,10 @@ states:
     action:
       kind: omp_yolo
       prompt: |
-        Analyze the repository at /workspace (read-only) and write a clear, actionable
-        implementation plan to /out/plan.md.
+        Analyze the repository at /workspace (read-only) and create the file
+        /out/plan.md containing a clear, actionable implementation plan.
+        You MUST write the plan to /out/plan.md using your file-writing tools;
+        do not only describe the plan in your reply text.
 
         Request:
         {{run.prompt}}{{input.approval_feedback_section}}

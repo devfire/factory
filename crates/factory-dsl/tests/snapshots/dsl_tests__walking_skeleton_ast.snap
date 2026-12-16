@@ -11,7 +11,7 @@ expression: def
       "type": "task",
       "action": {
         "kind": "omp_yolo",
-        "prompt": "Analyze the repository at /workspace (read-only) and write a clear, actionable\nimplementation plan to /out/plan.md.\n\nRequest:\n{{run.prompt}}{{input.approval_feedback_section}}\n",
+        "prompt": "Analyze the repository at /workspace (read-only) and create the file\n/out/plan.md containing a clear, actionable implementation plan.\nYou MUST write the plan to /out/plan.md using your file-writing tools;\ndo not only describe the plan in your reply text.\n\nRequest:\n{{run.prompt}}{{input.approval_feedback_section}}\n",
         "model": null,
         "output_schema": null,
         "workspace": "read_only",
