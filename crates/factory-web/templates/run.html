@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Run {{ run_id }} — Dark Software Factory</title>
+<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem}table{width:100%;border-collapse:collapse;margin:1rem 0}th,td{border:1px solid #ddd;padding:.4rem .6rem;text-align:left}.plan{border:1px solid #ddd;padding:1rem;background:#fafafa}form{margin:1rem 0;display:flex;gap:.5rem;flex-wrap:wrap}</style>
+</head>
+<body>
+<p><a href="/ui">&larr; All Runs</a> | <a href="/ui/runs/{{ run_id }}/events">Live SSE Stream</a></p>
+<h1>Run <code>{{ run_id }}</code></h1>
+<p><strong>Workflow:</strong> {{ workflow_name }} | <strong>Status:</strong> {{ status }} | <strong>Cost:</strong> ${{ cost_usd }} | <strong>Transitions:</strong> {{ transitions_count }}</p>
+<p><strong>Repo:</strong> <code>{{ repo_url }}</code> @ <code>{{ base_commit_sha }}</code></p>
+{% if let Some(plan) = plan_html %}
+<h2>Plan</h2>
+<div class="plan">{{ plan.as_str()|safe }}</div>
+{% endif %}
+{% if pending_approval %}
+<h2>Pending Approval</h2>
+<p>Plan SHA-256: <code>{{ approval_plan_sha256 }}</code></p>
+<form method="post" action="/ui/runs/{{ run_id }}/decision">
+<input type="text" name="comment" placeholder="Comment or rejection feedback" maxlength="4000">
+<button type="submit" name="decision" value="approve">Approve</button>
+<button type="submit" name="decision" value="reject">Reject</button>
+</form>
+{% endif %}
+<h2>Tasks</h2>
+<table>
+<thead><tr><th>State</th><th>Visit</th><th>Status</th><th>Lease Owner</th></tr></thead>
+<tbody>
+{% for t in tasks %}
+<tr><td>{{ t.state_name }}</td><td>{{ t.visit_index }}</td><td>{{ t.status }}</td><td>{{ t.lease_owner }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+<h2>Recent Events</h2>
+<table>
+<thead><tr><th>Seq</th><th>Type</th><th>Created</th></tr></thead>
+<tbody>
+{% for e in events %}
+<tr><td>{{ e.seq }}</td><td>{{ e.event_type }}</td><td>{{ e.created_at }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</body>
+</html>

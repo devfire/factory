@@ -35,6 +35,37 @@ pub(crate) struct ApiClientArgs {
     pub api_key: String,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct ServeArgs {
+    /// Socket address to bind (defaults to loopback; remote exposure requires a TLS terminator).
+    #[arg(long, env = "FACTORY_BIND", default_value = "127.0.0.1:8080")]
+    pub bind: SocketAddr,
+    /// Comma-separated `principal:token` API key pairs (fail-closed if empty).
+    #[arg(long, env = "FACTORY_API_KEYS")]
+    pub api_keys: String,
+    /// Allow local paths and `file://` in `repo_url` (dev/testing only; leading `-` still rejected).
+    #[arg(long, default_value_t = false)]
+    pub allow_local_repos: bool,
+    /// Maximum concurrent in-flight HTTP requests before load-shedding with 503.
+    #[arg(long, default_value_t = 128)]
+    pub max_concurrency: usize,
+    /// Graceful shutdown drain deadline in seconds before truncating remaining connections.
+    #[arg(long, default_value_t = 15)]
+    pub drain_timeout_secs: u64,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct WorkerArgs {
+    #[arg(long)]
+    pub worker_id: Option<String>,
+    #[arg(long, default_value_t = 4)]
+    pub concurrency: usize,
+    #[arg(long)]
+    pub omp_bin: Option<PathBuf>,
+    #[arg(long, default_value = "/usr/bin/bwrap")]
+    pub bwrap_bin: PathBuf,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Run embedded PostgreSQL schema migrations (requires DATABASE_URL).
@@ -42,38 +73,28 @@ enum Commands {
         #[command(flatten)]
         db: DbArgs,
     },
-    /// Start the HTTP control-plane API server (requires DATABASE_URL and FACTORY_API_KEYS).
+    /// Start an all-in-one local instance (`serve` + embedded Web UI + `worker`).
+    Dev {
+        #[command(flatten)]
+        db: DbArgs,
+        #[command(flatten)]
+        serve: ServeArgs,
+        #[command(flatten)]
+        worker: WorkerArgs,
+    },
+    /// Start the HTTP control-plane API & Web UI server (requires DATABASE_URL and FACTORY_API_KEYS).
     Serve {
         #[command(flatten)]
         db: DbArgs,
-        /// Socket address to bind (defaults to loopback; remote exposure requires a TLS terminator).
-        #[arg(long, env = "FACTORY_BIND", default_value = "127.0.0.1:8080")]
-        bind: SocketAddr,
-        /// Comma-separated `principal:token` API key pairs (fail-closed if empty).
-        #[arg(long, env = "FACTORY_API_KEYS")]
-        api_keys: String,
-        /// Allow local paths and `file://` in `repo_url` (dev/testing only; leading `-` still rejected).
-        #[arg(long, default_value_t = false)]
-        allow_local_repos: bool,
-        /// Maximum concurrent in-flight HTTP requests before load-shedding with 503.
-        #[arg(long, default_value_t = 128)]
-        max_concurrency: usize,
-        /// Graceful shutdown drain deadline in seconds before truncating remaining connections.
-        #[arg(long, default_value_t = 15)]
-        drain_timeout_secs: u64,
+        #[command(flatten)]
+        serve: ServeArgs,
     },
     /// Start an active-active task worker replica (requires DATABASE_URL).
     Worker {
         #[command(flatten)]
         db: DbArgs,
-        #[arg(long)]
-        worker_id: Option<String>,
-        #[arg(long, default_value_t = 4)]
-        concurrency: usize,
-        #[arg(long)]
-        omp_bin: Option<PathBuf>,
-        #[arg(long, default_value = "/usr/bin/bwrap")]
-        bwrap_bin: PathBuf,
+        #[command(flatten)]
+        worker: WorkerArgs,
     },
     /// Submit a new workflow run via the control-plane API.
     Run {
@@ -166,31 +187,11 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Migrate { db } => ops::run_migrate(&db.database_url).await,
-        Commands::Serve {
-            db,
-            bind,
-            api_keys,
-            allow_local_repos,
-            max_concurrency,
-            drain_timeout_secs,
-        } => {
-            ops::run_serve(ops::ServeOptions {
-                database_url: db.database_url,
-                bind,
-                api_keys,
-                allow_local_repos,
-                max_concurrency,
-                drain_timeout_secs,
-            })
-            .await
+        Commands::Dev { db, serve, worker } => {
+            ops::run_dev(&db.database_url, serve, worker).await
         }
-        Commands::Worker {
-            db,
-            worker_id,
-            concurrency,
-            omp_bin,
-            bwrap_bin,
-        } => ops::run_worker(&db.database_url, worker_id, concurrency, omp_bin, bwrap_bin).await,
+        Commands::Serve { db, serve } => ops::run_serve(&db.database_url, serve).await,
+        Commands::Worker { db, worker } => ops::run_worker(&db.database_url, worker).await,
         Commands::Run {
             api,
             repo,

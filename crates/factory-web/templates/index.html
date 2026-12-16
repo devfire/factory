@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dark Software Factory</title>
+<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem}table{width:100%;border-collapse:collapse}th,td{border:1px solid #ddd;padding:.4rem .6rem;text-align:left}code{font-size:.9em}</style>
+</head>
+<body>
+<h1>Workflow Runs</h1>
+<table>
+<thead><tr><th>Run</th><th>Workflow</th><th>Status</th><th>Cost (USD)</th><th>Created</th></tr></thead>
+<tbody>
+{% for run in runs %}
+<tr>
+<td><a href="/ui/runs/{{ run.id }}"><code>{{ run.id }}</code></a></td>
+<td>{{ run.workflow_name }}</td>
+<td>{{ run.status }}</td>
+<td>{{ run.cost_usd }}</td>
+<td>{{ run.created_at }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</body>
+</html>

@@ -1,6 +1,4 @@
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -22,14 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-pub(crate) struct ServeOptions {
-    pub database_url: String,
-    pub bind: SocketAddr,
-    pub api_keys: String,
-    pub allow_local_repos: bool,
-    pub max_concurrency: usize,
-    pub drain_timeout_secs: u64,
-}
+use crate::{ServeArgs, WorkerArgs};
 
 struct PgStoreReadiness(Arc<PgStore>);
 
@@ -57,32 +48,27 @@ pub(crate) async fn run_migrate(database_url: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn run_serve(opts: ServeOptions) -> Result<()> {
-    let api_keys_secret = SecretString::from(opts.api_keys);
+fn build_http_router(
+    opts: &ServeArgs,
+    store: Arc<PgStore>,
+    clock: Arc<SystemClock>,
+    draining: Arc<AtomicBool>,
+    cancel: CancellationToken,
+) -> Result<axum::Router> {
     let api_keys = Arc::new(
-        ApiKeyStore::from_spec(&api_keys_secret)
+        ApiKeyStore::from_spec(&SecretString::from(opts.api_keys.clone()))
             .context("invalid or empty FACTORY_API_KEYS (refusing to start fail-open)")?,
     );
-
     if !opts.bind.ip().is_loopback() {
-        warn!(
-            bind = %opts.bind,
-            "binding plaintext HTTP server to a non-loopback address; terminate TLS in front of this server so Bearer tokens are never exposed on the wire"
-        );
+        warn!(bind = %opts.bind, "binding plaintext HTTP server to non-loopback; terminate TLS in front");
     }
-
-    let store = connect_pg_store(&opts.database_url).await?;
-    let clock = Arc::new(SystemClock);
-    let draining = Arc::new(AtomicBool::new(false));
-    let drain_timeout = Duration::from_secs(opts.drain_timeout_secs.max(1));
 
     let config = ApiConfig {
         allow_local_repos: opts.allow_local_repos,
         max_concurrency: opts.max_concurrency.max(1),
-        drain_timeout,
+        drain_timeout: Duration::from_secs(opts.drain_timeout_secs.max(1)),
         ..ApiConfig::default()
     };
-
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
@@ -90,66 +76,102 @@ pub(crate) async fn run_serve(opts: ServeOptions) -> Result<()> {
         readiness: Arc::new(PgStoreReadiness(store)),
         api_keys,
         config,
-        draining: Arc::clone(&draining),
+        draining,
     };
+    let metrics_handle = factory_web::install_prometheus_recorder()
+        .context("failed to install Prometheus metrics recorder")?;
+    Ok(factory_web::mount_web_and_metrics(
+        build_router(state.clone()),
+        state,
+        Some(metrics_handle),
+        cancel,
+    ))
+}
 
-    let router = build_router(state);
-    let listener = TcpListener::bind(opts.bind)
-        .await
-        .with_context(|| format!("failed to bind HTTP listener on {}", opts.bind))?;
+fn build_worker(
+    opts: WorkerArgs,
+    store: Arc<PgStore>,
+    clock: Arc<SystemClock>,
+) -> Result<(Worker, WorkerId)> {
+    let wid_raw = opts.worker_id.unwrap_or_else(|| format!("worker-{}", Uuid::new_v4()));
+    let wid = WorkerId::parse(&wid_raw).context("invalid worker_id")?;
+    let max_concurrent_tasks = NonZeroUsize::new(opts.concurrency).context("concurrency must be >= 1")?;
 
+    let mut bwrap_cfg = BubblewrapConfig { bwrap_bin: opts.bwrap_bin, ..BubblewrapConfig::default() };
+    if let Some(omp) = opts.omp_bin {
+        bwrap_cfg.omp_bin = omp;
+    }
+    let mut wcfg = WorkerConfig::default_for(wid.clone());
+    wcfg.max_concurrent_tasks = max_concurrent_tasks;
+
+    Ok((Worker::new(wcfg, store.clone(), store, Arc::new(BubblewrapRunner::new(bwrap_cfg)), clock), wid))
+}
+
+pub(crate) async fn run_serve(database_url: &str, opts: ServeArgs) -> Result<()> {
+    let store = connect_pg_store(database_url).await?;
+    let draining = Arc::new(AtomicBool::new(false));
+    let drain_timeout = Duration::from_secs(opts.drain_timeout_secs.max(1));
     let cancel = CancellationToken::new();
+
+    let router = build_http_router(&opts, store, Arc::new(SystemClock), Arc::clone(&draining), cancel.clone())?;
+    let listener = TcpListener::bind(opts.bind).await.with_context(|| format!("failed to bind {}", opts.bind))?;
     spawn_shutdown_signal_listener(cancel.clone());
 
-    info!(
-        bind = %opts.bind,
-        allow_local_repos = opts.allow_local_repos,
-        max_concurrency = opts.max_concurrency,
-        drain_timeout_secs = opts.drain_timeout_secs,
-        "starting factory control-plane HTTP API server"
-    );
-
+    info!(bind = %opts.bind, "starting factory control-plane HTTP API & Web UI server");
     serve_with_graceful_shutdown(listener, router, draining, drain_timeout, cancel)
         .await
         .context("control-plane HTTP server exited with error")
 }
 
-pub(crate) async fn run_worker(
-    database_url: &str,
-    worker_id: Option<String>,
-    concurrency: usize,
-    omp_bin: Option<PathBuf>,
-    bwrap_bin: PathBuf,
-) -> Result<()> {
+pub(crate) async fn run_dev(database_url: &str, serve_opts: ServeArgs, worker_opts: WorkerArgs) -> Result<()> {
     let store = connect_pg_store(database_url).await?;
     let clock = Arc::new(SystemClock);
+    let draining = Arc::new(AtomicBool::new(false));
+    let drain_timeout = Duration::from_secs(serve_opts.drain_timeout_secs.max(1));
+    let cancel = CancellationToken::new();
 
-    let wid_raw = worker_id.unwrap_or_else(|| format!("worker-{}", Uuid::new_v4()));
-    let wid = WorkerId::parse(&wid_raw).context("invalid worker_id")?;
-    let max_concurrent_tasks =
-        NonZeroUsize::new(concurrency).context("concurrency must be >= 1")?;
+    let router = build_http_router(&serve_opts, Arc::clone(&store), Arc::clone(&clock), Arc::clone(&draining), cancel.clone())?;
+    let (worker, wid) = build_worker(worker_opts, store, clock)?;
+    let listener = TcpListener::bind(serve_opts.bind).await.with_context(|| format!("failed to bind {}", serve_opts.bind))?;
+    spawn_shutdown_signal_listener(cancel.clone());
 
-    let mut bwrap_cfg = BubblewrapConfig {
-        bwrap_bin,
-        ..BubblewrapConfig::default()
+    info!(bind = %serve_opts.bind, worker_id = %wid, "starting factory dev (API + Web UI + worker)");
+
+    let srv_cancel = cancel.clone();
+    let srv_fut = async move {
+        let res = serve_with_graceful_shutdown(listener, router, draining, drain_timeout, srv_cancel.clone()).await;
+        srv_cancel.cancel();
+        res.context("HTTP server exited with error")
     };
-    if let Some(omp) = omp_bin {
-        bwrap_cfg.omp_bin = omp;
-    }
-    let harness = Arc::new(BubblewrapRunner::new(bwrap_cfg));
+    let wrk_cancel = cancel.clone();
+    let wrk_fut = async move {
+        let mut run_fut = Box::pin(worker.run_until_cancelled(wrk_cancel.clone()));
+        let res = tokio::select! {
+            r = &mut run_fut => r.context("worker loop failed"),
+            () = wrk_cancel.cancelled() => tokio::time::timeout(drain_timeout, run_fut)
+                .await
+                .context("worker drain deadline expired")?
+                .context("worker loop failed during drain"),
+        };
+        wrk_cancel.cancel();
+        res
+    };
 
-    let mut wcfg = WorkerConfig::default_for(wid.clone());
-    wcfg.max_concurrent_tasks = max_concurrent_tasks;
+    let (srv_res, wrk_res) = tokio::join!(srv_fut, wrk_fut);
+    srv_res?;
+    wrk_res?;
+    info!("factory dev drained cleanly");
+    Ok(())
+}
 
-    let worker = Worker::new(wcfg, store.clone(), store.clone(), harness, clock);
+pub(crate) async fn run_worker(database_url: &str, opts: WorkerArgs) -> Result<()> {
+    let store = connect_pg_store(database_url).await?;
+    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock))?;
     let cancel = CancellationToken::new();
     spawn_shutdown_signal_listener(cancel.clone());
 
-    info!(worker_id = %wid, concurrency, "starting factory worker");
-    worker
-        .run_until_cancelled(cancel)
-        .await
-        .context("worker loop failed")?;
+    info!(worker_id = %wid, "starting factory worker");
+    worker.run_until_cancelled(cancel).await.context("worker loop failed")?;
     info!("worker drained cleanly");
     Ok(())
 }

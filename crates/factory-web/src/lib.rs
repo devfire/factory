@@ -1,0 +1,136 @@
+pub mod auth;
+pub mod sse;
+pub mod ui;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::Router;
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use factory_api::{ApiState, handlers::health, middleware::MAX_JSON_BODY_BYTES};
+use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
+use tokio_util::sync::CancellationToken;
+use tower_http::limit::RequestBodyLimitLayer;
+
+static CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
+static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
+static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
+const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+/// Shared state for embedded Web UI and SSE handlers.
+#[derive(Clone)]
+pub struct WebState {
+    pub api: ApiState,
+    pub cancel: CancellationToken,
+}
+
+/// Installs the process-global Prometheus metrics recorder and returns its scrape handle.
+pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
+    PrometheusBuilder::new().install_recorder()
+}
+
+/// Mounts the embedded Web UI, SSE event stream, `/health/live`, `/health/ready`,
+/// optional `/metrics`, and low-cardinality RED metrics middleware onto `api_router`.
+pub fn mount_web_and_metrics(
+    api_router: Router,
+    api_state: ApiState,
+    metrics_handle: Option<PrometheusHandle>,
+    cancel: CancellationToken,
+) -> Router {
+    let api_keys = Arc::clone(&api_state.api_keys);
+    let ui_routes = Router::new()
+        .route("/ui", get(ui::index))
+        .route("/ui/runs/{run_id}", get(ui::run_detail))
+        .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
+        .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
+        .with_state(WebState { api: api_state.clone(), cancel })
+        .route_layer(middleware::from_fn(security_headers_middleware))
+        .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
+        .route_layer(middleware::from_fn_with_state(api_keys, auth::require_ui_auth));
+
+    let mut router = api_router
+        .route("/", get(|| async { Redirect::to("/ui") }))
+        .route("/health/live", get(health::healthz))
+        .route("/health/ready", get(health::readyz).with_state(api_state))
+        .merge(ui_routes);
+
+    if let Some(handle) = metrics_handle {
+        router = router.route("/metrics", get(prometheus_metrics).with_state(handle));
+    }
+    router.route_layer(middleware::from_fn(red_metrics_middleware))
+}
+
+async fn prometheus_metrics(State(handle): State<PrometheusHandle>) -> Response {
+    let mut res = (StatusCode::OK, handle.render()).into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"));
+    res
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(CSP_HEADER.clone(), HeaderValue::from_static(STRICT_UI_CSP));
+    headers.insert(X_CONTENT_TYPE_OPTIONS.clone(), HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY.clone(), HeaderValue::from_static("no-referrer"));
+    res
+}
+
+/// Records low-cardinality RED metrics (`method`, `route` template, `status_class`).
+async fn red_metrics_middleware(req: Request, next: Next) -> Response {
+    let method = req.method().as_str().to_owned();
+    let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
+    let start = Instant::now();
+    let res = next.run(req).await;
+    let status_class = match res.status().as_u16() {
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    };
+    metrics::counter!("factory_http_requests_total", "method" => method.clone(), "route" => route.clone(), "status_class" => status_class).increment(1);
+    metrics::histogram!("factory_http_request_duration_seconds", "method" => method, "route" => route).record(start.elapsed().as_secs_f64());
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use factory_api::auth::ApiKeyStore;
+    use secrecy::SecretString;
+    use tower::ServiceExt;
+
+    #[test]
+    fn markdown_sanitizer_strips_xss_and_javascript_urls() {
+        let md = "# Plan\n\n<script>alert(1)</script>\n\n[click](javascript:alert(2))\n\n<img src=x onerror=alert(3)>";
+        let html = ui::SanitizedHtml::from_markdown(md);
+        assert!(html.as_str().contains("<h1>Plan</h1>"));
+        assert!(!html.as_str().contains("<script"));
+        assert!(!html.as_str().contains("javascript:"));
+        assert!(!html.as_str().contains("onerror"));
+    }
+
+    #[tokio::test]
+    async fn ui_auth_and_security_headers_enforced() {
+        let keys = Arc::new(ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token")).unwrap());
+        let app = Router::new()
+            .route("/ui", get(|| async { "ok" }))
+            .route_layer(middleware::from_fn(security_headers_middleware))
+            .route_layer(middleware::from_fn_with_state(keys, auth::require_ui_auth));
+
+        let unauth = app.clone().oneshot(Request::builder().uri("/ui").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert!(unauth.headers().contains_key(header::WWW_AUTHENTICATE));
+
+        let basic = format!("Basic {}", STANDARD.encode("ignored:super-secret-token"));
+        let ok = app.oneshot(Request::builder().uri("/ui").header(header::AUTHORIZATION, basic).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
+        assert_eq!(ok.headers().get(&X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    }
+}

@@ -43,6 +43,8 @@ pub(super) async fn handle_task_outcome(
     outcome: TaskOutcome,
 ) -> Result<(), StoreError> {
     let cost_delta = outcome.cost_usd.unwrap_or(0.0);
+    metrics::histogram!("factory_worker_task_active_seconds")
+        .record(f64::from(u32::try_from(ctx.active_delta).unwrap_or(u32::MAX)));
 
     if outcome.exit_code != 0 {
         let error_code = match outcome.exit_code {
@@ -50,6 +52,7 @@ pub(super) async fn handle_task_outcome(
             4 => "OutputSchemaViolation",
             _ => "NonZeroExitCode",
         };
+        metrics::counter!("factory_worker_tasks_total", "outcome" => error_code).increment(1);
         let message = format!(
             "step `{}` exited with code {}: {}",
             claimed.task.state_name, outcome.exit_code, outcome.stderr
@@ -81,6 +84,7 @@ pub(super) async fn handle_task_outcome(
         .await;
     }
 
+    metrics::counter!("factory_worker_tasks_total", "outcome" => "succeeded").increment(1);
     let mut stored_artifacts = Vec::with_capacity(outcome.collected_artifacts.len());
     for (rel_path, body) in outcome.collected_artifacts {
         let content_type = infer_content_type(&rel_path.as_str());
