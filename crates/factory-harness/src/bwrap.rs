@@ -43,6 +43,7 @@ impl Default for BubblewrapConfig {
                 "OPENAI_API_KEY".to_owned(),
                 "GEMINI_API_KEY".to_owned(),
                 "OMP_API_KEY".to_owned(),
+                "OPENROUTER_API_KEY".to_owned(),
             ],
         }
     }

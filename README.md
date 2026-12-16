@@ -5,7 +5,7 @@
 ## Unique & Non-Obvious Details
 
 - **PostgreSQL is the only infrastructure dependency**: No Redis, Kafka, or message broker. Multiple workers can run side by side and safely pick up jobs without stepping on each other. If a worker crashes or freezes, its temporary claim expires so another worker can take over—and the old worker is automatically blocked from overwriting results if it wakes back up. Every step is recorded in an append-only event log, letting both the API and live UI streams pick up right where they left off after a disconnect.
-- **Ephemeral Bubblewrap (`bwrap`) sandboxes**: Every agent or verification task runs inside an unprivileged Linux namespace (`--die-with-parent`) with a fresh scratch directory and bounded stdout/stderr/artifact capture. LLM API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OMP_API_KEY`) are forwarded *only* to states that explicitly request network access.
+- **Ephemeral Bubblewrap (`bwrap`) sandboxes**: Every agent or verification task runs inside an unprivileged Linux namespace (`--die-with-parent`) with a fresh scratch directory and bounded stdout/stderr/artifact capture. LLM API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OMP_API_KEY`, `OPENROUTER_API_KEY`) are forwarded *only* to states that explicitly request network access.
 - **Fail-closed security posture**:
   - The server refuses to start without `FACTORY_API_KEYS` (`principal:token` pairs) and verifies tokens in constant time (SHA-256 + `subtle`).
   - Submitter and approval reviewer identities are derived exclusively from the authenticated API key principal—never trusted from request payloads.
