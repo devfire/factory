@@ -89,7 +89,7 @@ expression: def
       "action": {
         "kind": "command",
         "argv": [],
-        "workspace": "read_only",
+        "workspace": "writable_worktree",
         "network": "disabled",
         "inputs": [],
         "outputs": [],

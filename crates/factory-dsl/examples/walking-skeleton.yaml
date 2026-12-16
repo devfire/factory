@@ -64,7 +64,7 @@ states:
     action:
       kind: command
       argv: []
-      workspace: read_only
+      workspace: writable_worktree
       network: disabled
     idempotency: safe_to_repeat
     next: Publish
