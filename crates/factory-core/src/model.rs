@@ -429,3 +429,45 @@ pub enum ExternalExecutionState {
     Running { external_id: ExternalExecutionId },
     Exited { external_id: ExternalExecutionId, exit_code: i32 },
 }
+
+/// Bounded exponential-backoff retry policy with full jitter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub initial_interval: Duration,
+    pub max_interval: Duration,
+    pub backoff_multiplier: f64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_interval: Duration::from_secs(5),
+            max_interval: Duration::from_secs(60),
+            backoff_multiplier: 2.0,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Computes capped exponential backoff with full jitter (`unit_random` in `[0.0, 1.0]`).
+    #[must_use]
+    pub fn backoff_with_unit_jitter(&self, attempt_number: u32, unit_random: f64) -> Duration {
+        let exp = i32::try_from(attempt_number.saturating_sub(1)).unwrap_or(i32::MAX);
+        let mult = self.backoff_multiplier.max(1.0).powi(exp);
+        let base_secs = (self.initial_interval.as_secs_f64() * mult)
+            .min(self.max_interval.as_secs_f64())
+            .max(0.0);
+        let jittered = base_secs * unit_random.clamp(0.0, 1.0);
+        Duration::from_secs_f64(if jittered.is_finite() { jittered } else { 0.0 })
+    }
+
+    /// Computes capped exponential backoff using OS-backed entropy (`Uuid::new_v4`).
+    #[must_use]
+    pub fn next_delay(&self, attempt_number: u32) -> Duration {
+        let raw = u32::try_from(uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF).unwrap_or(0);
+        let unit = f64::from(raw) / f64::from(u32::MAX);
+        self.backoff_with_unit_jitter(attempt_number, unit)
+    }
+}

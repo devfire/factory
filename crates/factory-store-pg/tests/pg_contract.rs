@@ -161,3 +161,66 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     assert!(types.contains(&"ApprovalRequested"));
     assert!(types.contains(&"ApprovalGranted"));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let run = store.create_run_idempotent(&IdempotencyKey::parse("p2-run").unwrap(), &CreateRunRequest {
+        workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
+        base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
+    }, t0).await.unwrap();
+
+    // 1. SafeToRepeat lease expiry -> reclaimed to Ready, old worker fenced out.
+    let w1 = WorkerId::parse("w1").unwrap();
+    let w2 = WorkerId::parse("w2").unwrap();
+    let c1 = store.claim_next_task(&w1, Duration::from_secs(30), t0).await.unwrap().unwrap();
+    let t1 = t0 + chrono::Duration::seconds(31);
+    assert_eq!(store.sweep_maintenance(t1, 50).await.unwrap().reclaimed_ready, 1);
+
+    let stale = store.complete_task_fenced(CompleteTaskTransition {
+        run_id: run.id, task_id: c1.task.id, lease_owner: w1, lease_epoch: c1.lease_epoch,
+        output_json: serde_json::json!({}), output_revision: None, cost_delta_usd: 0.0, active_seconds_delta: 1,
+        next: NextRunAction::FinishRun { status: RunStatus::Succeeded },
+    }, t1).await.unwrap_err();
+    assert!(matches!(stale, StoreError::StaleLease { .. }));
+
+    // 2. Worker 2 claims reclaimed task and transitions to WaitForApproval, then approval-vs-timeout race.
+    let c2 = store.claim_next_task(&w2, Duration::from_secs(60), t1).await.unwrap().unwrap();
+    assert!(c2.lease_epoch.as_i64() > c1.lease_epoch.as_i64());
+    let art = store.put_artifact(run.id, c2.task.id, RelativeArtifactPath::parse("plan.md").unwrap(), "text/markdown", b"# Plan".to_vec(), t1).await.unwrap();
+    store.complete_task_fenced(CompleteTaskTransition {
+        run_id: run.id, task_id: c2.task.id, lease_owner: w2.clone(), lease_epoch: c2.lease_epoch,
+        output_json: serde_json::json!({}), output_revision: None, cost_delta_usd: 0.0, active_seconds_delta: 1,
+        next: NextRunAction::WaitForApproval {
+            binding: ApprovalBinding { plan_artifact_id: art.id, plan_sha256: art.sha256, base_commit_sha: run.base_commit_sha.clone(), workflow_sha256: run.workflow_sha256.clone() },
+            prompt: "Approve?".to_owned(), timeout: Duration::from_secs(60),
+        },
+    }, t1).await.unwrap();
+
+    let t_exp = t1 + chrono::Duration::seconds(60);
+    let approve_key = IdempotencyKey::parse("race-approve").unwrap();
+    let (dec_res, sweep_res) = tokio::join!(
+        store.decide_approval_idempotent(&approve_key, run.id, "igor", &ApprovalDecision::Approve { comment: None }, t_exp),
+        store.sweep_maintenance(t_exp, 50),
+    );
+    assert!(dec_res.is_err(), "expired approval must not succeed");
+    assert_eq!(sweep_res.unwrap().expired_approvals, 1);
+    assert_eq!(store.get_run(run.id).await.unwrap().status, RunStatus::TimedOut);
+
+    // 3. RequiresReconciliation (Publish) lease expiry -> OutcomeUnknown (never auto-retried).
+    let run2 = store.create_run_idempotent(&IdempotencyKey::parse("p2-pub").unwrap(), &CreateRunRequest {
+        workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
+        base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
+    }, t1).await.unwrap();
+    let d = store.claim_next_task(&w2, Duration::from_secs(60), t1).await.unwrap().unwrap();
+    store.complete_task_fenced(CompleteTaskTransition {
+        run_id: run2.id, task_id: d.task.id, lease_owner: w2.clone(), lease_epoch: d.lease_epoch,
+        output_json: serde_json::json!({}), output_revision: None, cost_delta_usd: 0.0, active_seconds_delta: 1,
+        next: NextRunAction::ScheduleTask { state_name: StateName::parse(StepKind::Publish.as_state_name()).unwrap(), input_json: serde_json::json!({}), use_output_revision: false },
+    }, t1).await.unwrap();
+    let _pub_task = store.claim_next_task(&w2, Duration::from_secs(30), t1).await.unwrap().unwrap();
+    let report = store.sweep_maintenance(t1 + chrono::Duration::seconds(31), 50).await.unwrap();
+    assert_eq!(report.marked_outcome_unknown, 1);
+    assert!(matches!(store.get_run(run2.id).await.unwrap().status, RunStatus::Failed { ref error_code, .. } if error_code == "OutcomeUnknown"));
+}

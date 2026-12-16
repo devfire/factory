@@ -64,6 +64,28 @@ pub struct FailTaskTransition {
     pub message: String,
 }
 
+/// Parameters for atomically scheduling a fenced retry with persisted `next_run_at`.
+#[derive(Debug, Clone)]
+pub struct ScheduleRetryTransition {
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub lease_owner: WorkerId,
+    pub lease_epoch: LeaseEpoch,
+    pub next_run_at: DateTime<Utc>,
+    pub error_code: String,
+    pub message: String,
+}
+
+/// Counts of state transitions performed during a lock-free maintenance sweep.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SweepReport {
+    pub reclaimed_ready: u64,
+    pub marked_outcome_unknown: u64,
+    pub promoted_retries: u64,
+    pub expired_approvals: u64,
+    pub timed_out_runs: u64,
+}
+
 /// Atomic next action committed alongside task completion.
 #[derive(Debug, Clone)]
 pub enum NextRunAction {
@@ -148,6 +170,21 @@ pub trait RunStore: Send + Sync + 'static {
         failure: FailTaskTransition,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
+
+    /// Atomically transitions a fenced running task to `RetryScheduled` with `next_run_at`.
+    async fn schedule_retry_fenced(
+        &self,
+        retry: ScheduleRetryTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Runs atomic maintenance sweeps (no leader election): reclaim expired leases, promote
+    /// due retries, expire pending approvals, and enforce `wall_clock_deadline_at`.
+    async fn sweep_maintenance(
+        &self,
+        now: DateTime<Utc>,
+        batch_limit: u32,
+    ) -> Result<SweepReport, StoreError>;
 
     /// Atomically resolves a pending approval gate under `(scope, key)` and schedules
     /// either `Implement` (on approve) or a new `DraftPlan` visit with feedback (on reject).

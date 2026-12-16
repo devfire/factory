@@ -5,11 +5,12 @@ use crate::ids::{
 };
 use crate::model::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, Artifact, ClaimedTask, CreateRunRequest,
-    MAX_ARTIFACT_BYTES, RunEvent, RunStatus, StepKind, TaskAttempt, TaskStatus, WorkflowRun,
-    WorkflowTask, WorkspaceRevision,
+    IdempotencyPolicy, MAX_ARTIFACT_BYTES, RunEvent, RunStatus, StepKind, TaskAttempt, TaskStatus,
+    WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use crate::ports::{
     ArtifactStore, CompleteTaskTransition, FailTaskTransition, NextRunAction, RunStore,
+    ScheduleRetryTransition, SweepReport,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -633,6 +634,102 @@ impl RunStore for FakeStore {
         Ok(())
     }
 
+    async fn schedule_retry_fenced(
+        &self,
+        retry: ScheduleRetryTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock_state()?;
+        let task = state.tasks.get_mut(&retry.task_id).ok_or(StoreError::TaskNotFound(retry.task_id))?;
+        if task.status != TaskStatus::Running
+            || task.lease_owner.as_ref() != Some(&retry.lease_owner)
+            || task.lease_epoch != retry.lease_epoch
+        {
+            return Err(StoreError::StaleLease { task_id: retry.task_id, expected: retry.lease_epoch });
+        }
+        task.status = TaskStatus::RetryScheduled;
+        task.lease_owner = None;
+        task.lease_expires_at = None;
+        task.next_run_at = Some(retry.next_run_at);
+        task.updated_at = now;
+        Self::push_event(
+            &mut state, retry.run_id, Some(retry.task_id), "TaskRetryScheduled",
+            serde_json::json!({ "next_run_at": retry.next_run_at, "error_code": retry.error_code, "message": retry.message }),
+            now,
+        );
+        Ok(())
+    }
+
+    async fn sweep_maintenance(&self, now: DateTime<Utc>, batch_limit: u32) -> Result<SweepReport, StoreError> {
+        let mut state = self.lock_state()?;
+        let limit = usize::try_from(batch_limit).unwrap_or(50);
+        let mut r = SweepReport::default();
+
+        // 1. Reclaim expired running leases.
+        let expired: Vec<_> = state.tasks.values()
+            .filter(|t| t.status == TaskStatus::Running && t.lease_expires_at.is_some_and(|e| e <= now))
+            .take(limit).map(|t| (t.id, t.run_id, t.idempotency_policy)).collect();
+        for (tid, rid, policy) in expired {
+            for a in state.attempts.values_mut().filter(|a| a.task_id == tid && a.status == "running") {
+                a.status = "lease_expired".to_owned();
+                a.finished_at = Some(now);
+            }
+            if let Some(t) = state.tasks.get_mut(&tid) {
+                t.lease_owner = None; t.lease_expires_at = None; t.lease_epoch = t.lease_epoch.next(); t.updated_at = now;
+                t.status = if policy == IdempotencyPolicy::RequiresReconciliation { r.marked_outcome_unknown += 1; TaskStatus::OutcomeUnknown } else { r.reclaimed_ready += 1; TaskStatus::Ready };
+            }
+            if policy == IdempotencyPolicy::RequiresReconciliation {
+                if let Some(run) = state.runs.get_mut(&rid) { run.status = RunStatus::Failed { error_code: "OutcomeUnknown".to_owned(), message: "lease expired on non-idempotent task".to_owned() }; run.updated_at = now; }
+                Self::push_event(&mut state, rid, Some(tid), "TaskOutcomeUnknown", serde_json::json!({}), now);
+            } else {
+                Self::push_event(&mut state, rid, Some(tid), "TaskLeaseExpired", serde_json::json!({"action": "requeued_ready"}), now);
+            }
+        }
+
+        // 2. Promote due retries.
+        let due: Vec<_> = state.tasks.values()
+            .filter(|t| t.status == TaskStatus::RetryScheduled && t.next_run_at.is_some_and(|n| n <= now))
+            .take(limit).map(|t| (t.id, t.run_id)).collect();
+        for (tid, rid) in due {
+            if let Some(t) = state.tasks.get_mut(&tid) { t.status = TaskStatus::Ready; t.next_run_at = None; t.updated_at = now; r.promoted_retries += 1; }
+            Self::push_event(&mut state, rid, Some(tid), "TaskRetryPromoted", serde_json::json!({}), now);
+        }
+
+        // 3. Expire pending approvals.
+        let approvals: Vec<_> = state.approvals.values()
+            .filter(|a| a.status == ApprovalStatus::Pending && a.expires_at <= now)
+            .take(limit).map(|a| (a.id, a.run_id, a.task_id)).collect();
+        for (aid, rid, tid) in approvals {
+            if let Some(a) = state.approvals.get_mut(&aid) { a.status = ApprovalStatus::TimedOut; a.resolved_at = Some(now); }
+            if let Some(t) = state.tasks.get_mut(&tid).filter(|t| t.status == TaskStatus::WaitingApproval) { t.status = TaskStatus::Cancelled; t.updated_at = now; }
+            if let Some(run) = state.runs.get_mut(&rid).filter(|run| matches!(run.status, RunStatus::WaitingApproval { .. })) { run.status = RunStatus::TimedOut; run.updated_at = now; }
+            r.expired_approvals += 1;
+            Self::push_event(&mut state, rid, Some(tid), "ApprovalTimedOut", serde_json::json!({"approval_id": aid}), now);
+        }
+
+        // 4. Enforce wall_clock_deadline_at.
+        let overdue: Vec<_> = state.runs.values()
+            .filter(|run| matches!(run.status, RunStatus::Pending | RunStatus::Running | RunStatus::WaitingApproval { .. }) && run.wall_clock_deadline_at <= now)
+            .take(limit).map(|run| run.id).collect();
+        for rid in overdue {
+            if let Some(run) = state.runs.get_mut(&rid) { run.status = RunStatus::TimedOut; run.updated_at = now; }
+            for t in state.tasks.values_mut().filter(|t| t.run_id == rid && matches!(t.status, TaskStatus::Blocked | TaskStatus::Ready | TaskStatus::Running | TaskStatus::WaitingApproval | TaskStatus::RetryScheduled)) {
+                t.status = TaskStatus::Cancelled;
+                t.lease_owner = None;
+                t.lease_expires_at = None;
+                t.lease_epoch = t.lease_epoch.next();
+                t.updated_at = now;
+            }
+            for a in state.approvals.values_mut().filter(|a| a.run_id == rid && a.status == ApprovalStatus::Pending) {
+                a.status = ApprovalStatus::TimedOut;
+                a.resolved_at = Some(now);
+            }
+            r.timed_out_runs += 1;
+            Self::push_event(&mut state, rid, None, "RunTimedOut", serde_json::json!({"reason": "wall_clock_deadline_exceeded"}), now);
+        }
+        Ok(r)
+    }
+
     async fn decide_approval_idempotent(
         &self,
         idempotency_key: &IdempotencyKey,
@@ -682,6 +779,11 @@ impl RunStore for FakeStore {
                 .approvals
                 .get_mut(&approval_id)
                 .ok_or(StoreError::ApprovalNotFound(approval_id))?;
+            if approval.expires_at <= now {
+                return Err(StoreError::InvalidTransition {
+                    reason: format!("approval {approval_id} has expired"),
+                });
+            }
             match decision {
                 ApprovalDecision::Approve { comment } => {
                     approval.status = ApprovalStatus::Approved;

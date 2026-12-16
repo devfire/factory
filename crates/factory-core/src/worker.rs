@@ -3,14 +3,14 @@ use crate::ids::{
     ExternalExecutionId, RelativeArtifactPath, StateName, WorkerId,
 };
 use crate::model::{
-    ApprovalBinding, ClaimedTask, HarnessCommand, HarnessRequest, NetworkAccess, RunStatus,
-    StepKind, TaskOutcome, TaskStatus, WorkspaceMode,
+    ApprovalBinding, ClaimedTask, HarnessCommand, HarnessRequest, IdempotencyPolicy,
+    NetworkAccess, RetryPolicy, RunStatus, StepKind, TaskOutcome, TaskStatus, WorkspaceMode,
 };
 use crate::ports::{
     ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, HarnessRunner,
-    NewWorkspaceRevision, NextRunAction, RunStore,
+    NewWorkspaceRevision, NextRunAction, RunStore, ScheduleRetryTransition, SweepReport,
 };
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,9 +26,11 @@ pub struct WorkerConfig {
     pub worker_id: WorkerId,
     pub max_concurrent_tasks: NonZeroUsize,
     pub poll_interval: Duration,
+    pub sweep_interval: Duration,
     pub lease_ttl: Duration,
     pub step_timeout: Duration,
     pub approval_timeout: Duration,
+    pub retry_policy: RetryPolicy,
 }
 
 impl WorkerConfig {
@@ -38,9 +40,11 @@ impl WorkerConfig {
             worker_id,
             max_concurrent_tasks: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
             poll_interval: Duration::from_millis(500),
+            sweep_interval: Duration::from_secs(5),
             lease_ttl: Duration::from_secs(60),
             step_timeout: Duration::from_secs(900),
             approval_timeout: Duration::from_secs(86_400),
+            retry_policy: RetryPolicy::default(),
         }
     }
 }
@@ -76,11 +80,19 @@ impl Worker {
     pub async fn run_until_cancelled(&self, cancel: CancellationToken) -> Result<(), StoreError> {
         let semaphore = Arc::new(Semaphore::new(self.config.max_concurrent_tasks.get()));
         let mut join_set: JoinSet<Result<(), StoreError>> = JoinSet::new();
+        let mut last_sweep = Instant::now() - self.config.sweep_interval;
 
         loop {
             // Reap any completed tasks without blocking the loop.
             while let Some(joined) = join_set.try_join_next() {
                 handle_join_result(joined)?;
+            }
+
+            if last_sweep.elapsed() >= self.config.sweep_interval {
+                if let Err(err) = self.sweep_once().await {
+                    warn!(error = %err, "maintenance sweep failed");
+                }
+                last_sweep = Instant::now();
             }
 
             // Acquire a concurrency permit *before* claiming/spawning so queued tasks stay bounded.
@@ -110,10 +122,10 @@ impl Worker {
                         let _permit = permit;
                         execute_claimed_task(
                             &config,
-                            store.as_ref(),
+                            store,
                             artifacts.as_ref(),
                             harness.as_ref(),
-                            clock.as_ref(),
+                            clock,
                             claimed,
                             task_cancel,
                         )
@@ -137,6 +149,11 @@ impl Worker {
         Ok(())
     }
 
+    /// Runs a single lock-free maintenance sweep (reclaim expired leases, promote retries, expire approvals/runs).
+    pub async fn sweep_once(&self) -> Result<SweepReport, StoreError> {
+        self.store.sweep_maintenance(self.clock.now(), 50).await
+    }
+
     /// Claims and executes at most one ready task (useful in tests and single-shot CLI runs).
     pub async fn step_once(&self, cancel: CancellationToken) -> Result<bool, StoreError> {
         let now = self.clock.now();
@@ -150,10 +167,10 @@ impl Worker {
 
         execute_claimed_task(
             &self.config,
-            self.store.as_ref(),
+            Arc::clone(&self.store),
             self.artifacts.as_ref(),
             self.harness.as_ref(),
-            self.clock.as_ref(),
+            Arc::clone(&self.clock),
             claimed,
             cancel,
         )
@@ -180,10 +197,10 @@ fn handle_join_result(
 
 async fn execute_claimed_task(
     config: &WorkerConfig,
-    store: &dyn RunStore,
+    store: Arc<dyn RunStore>,
     artifacts: &dyn ArtifactStore,
     harness: &dyn HarnessRunner,
-    clock: &dyn Clock,
+    clock: Arc<dyn Clock>,
     claimed: ClaimedTask,
     cancel: CancellationToken,
 ) -> Result<(), StoreError> {
@@ -283,71 +300,72 @@ async fn execute_claimed_task(
     );
 
     let deadline = Instant::now() + config.step_timeout;
-    let outcome_res = harness.execute(req, deadline, cancel).await;
+    let exec_cancel = cancel.child_token();
+    let hb_stop = CancellationToken::new();
+    let lease_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hb_handle = {
+        let (store_hb, clock_hb, owner_hb) = (Arc::clone(&store), Arc::clone(&clock), claimed.lease_owner.clone());
+        let (stop, exec_c, lost) = (hb_stop.clone(), exec_cancel.clone(), Arc::clone(&lease_lost));
+        let (ttl, epoch) = (config.lease_ttl, claimed.lease_epoch);
+        let interval = (ttl / 3).max(Duration::from_millis(100));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(interval) => match store_hb.renew_lease(task_id, &owner_hb, epoch, ttl, clock_hb.now()).await {
+                        Ok(()) => {}
+                        Err(StoreError::StaleLease { .. }) => { lost.store(true, std::sync::atomic::Ordering::Release); exec_c.cancel(); break; }
+                        Err(err) => warn!(task_id = %task_id, error = %err, "transient lease renewal error"),
+                    }
+                }
+            }
+        })
+    };
+
+    let outcome_res = harness.execute(req, deadline, exec_cancel).await;
+    hb_stop.cancel();
+    if let Err(err) = hb_handle.await {
+        warn!(task_id = %task_id, error = %err, "lease heartbeater join error");
+    }
+    if lease_lost.load(std::sync::atomic::Ordering::Acquire) {
+        warn!(run_id = %run_id, task_id = %task_id, "lease lost during execution; aborting commit");
+        return Ok(());
+    }
+
     let finished_at = clock.now();
     let active_delta = u64::try_from((finished_at - started_at).num_seconds().max(0)).unwrap_or(0);
 
     match outcome_res {
         Ok(outcome) => {
-            store
-                .record_attempt_finished(
-                    attempt.id,
-                    "completed",
-                    Some(outcome.exit_code),
-                    outcome.cost_usd,
-                    None,
-                    finished_at,
-                )
-                .await?;
-            handle_step_outcome(
-                config,
-                store,
-                artifacts,
-                &claimed,
-                &step_kind,
-                outcome,
-                active_delta,
-                finished_at,
-            )
-            .await
+            store.record_attempt_finished(attempt.id, "completed", Some(outcome.exit_code), outcome.cost_usd, None, finished_at).await?;
+            handle_step_outcome(config, store.as_ref(), artifacts, &claimed, &step_kind, outcome, active_delta, finished_at).await
         }
         Err(herr) => {
-            warn!(
-                run_id = %run_id,
-                task_id = %task_id,
-                error = %herr,
-                "harness execution failed"
-            );
-            store
-                .record_attempt_finished(
-                    attempt.id,
-                    "failed",
-                    None,
-                    None,
-                    Some("HarnessError"),
-                    finished_at,
-                )
-                .await?;
-            let fail_status = match claimed.task.idempotency_policy {
-                crate::model::IdempotencyPolicy::SafeToRepeat => TaskStatus::Failed,
-                crate::model::IdempotencyPolicy::RequiresReconciliation => {
-                    TaskStatus::OutcomeUnknown
+            warn!(run_id = %run_id, task_id = %task_id, attempt = attempt.attempt_number, error = %herr, "harness execution failed");
+            store.record_attempt_finished(attempt.id, "failed", None, None, Some("HarnessError"), finished_at).await?;
+
+            if herr.is_retryable()
+                && claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
+                && attempt.attempt_number < config.retry_policy.max_attempts
+            {
+                let delay_ms = i64::try_from(config.retry_policy.next_delay(attempt.attempt_number).as_millis()).unwrap_or(60_000);
+                let next_run_at = finished_at + ChronoDuration::milliseconds(delay_ms);
+                if next_run_at < claimed.run.wall_clock_deadline_at {
+                    return store.schedule_retry_fenced(ScheduleRetryTransition {
+                        run_id, task_id, lease_owner: claimed.lease_owner.clone(), lease_epoch: claimed.lease_epoch,
+                        next_run_at, error_code: "HarnessError".to_owned(), message: herr.to_string(),
+                    }, finished_at).await;
                 }
+            }
+
+            let task_status = match claimed.task.idempotency_policy {
+                IdempotencyPolicy::SafeToRepeat => TaskStatus::Failed,
+                IdempotencyPolicy::RequiresReconciliation => TaskStatus::OutcomeUnknown,
             };
-            store
-                .fail_task_fenced(
-                    FailTaskTransition {
-                        run_id,
-                        task_id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
-                        task_status: fail_status,
-                        error_code: "HarnessError".to_owned(),
-                        message: herr.to_string(),
-                    },
-                    finished_at,
-                )
-                .await
+            store.fail_task_fenced(FailTaskTransition {
+                run_id, task_id, lease_owner: claimed.lease_owner.clone(), lease_epoch: claimed.lease_epoch,
+                task_status, error_code: "HarnessError".to_owned(), message: herr.to_string(),
+            }, finished_at).await
         }
     }
 }
@@ -887,5 +905,51 @@ mod tests {
         req2.prompt = "Do B".to_owned();
         let err = store.create_run_idempotent(&key, &req2, now).await.unwrap_err();
         assert!(matches!(err, StoreError::IdempotencyConflict { .. }));
+    }
+
+    #[tokio::test]
+    async fn transient_timeout_schedules_durable_retry_and_sweep_promotes() {
+        struct FailOnceHarness(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl HarnessRunner for FailOnceHarness {
+            async fn execute(&self, req: HarnessRequest, _: Instant, _: CancellationToken) -> Result<TaskOutcome, HarnessError> {
+                if !self.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    return Err(HarnessError::Timeout);
+                }
+                let collected = req.expected_output_artifacts.into_iter().map(|p| (p, b"# Plan".to_vec())).collect();
+                Ok(TaskOutcome { exit_code: 0, stdout: String::new(), stderr: String::new(), cost_usd: Some(0.1), structured_output: None, collected_artifacts: collected, output_revision_ref: None, output_commit_sha: None })
+            }
+            async fn inspect(&self, _: &ExternalExecutionId) -> Result<Option<ExternalExecutionState>, HarnessError> { Ok(None) }
+            async fn cleanup(&self, _: &ExternalExecutionId) -> Result<(), HarnessError> { Ok(()) }
+            async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError> { Ok(vec![]) }
+        }
+
+        let policy = RetryPolicy::default();
+        assert!(policy.backoff_with_unit_jitter(10, 1.0) <= policy.max_interval);
+
+        let store = Arc::new(FakeStore::new());
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+        let clock_state = Arc::new(Mutex::new(t0));
+        struct MovableClock(Arc<Mutex<chrono::DateTime<Utc>>>);
+        impl Clock for MovableClock {
+            fn now(&self) -> chrono::DateTime<Utc> { *self.0.lock().unwrap() }
+        }
+        let clock = Arc::new(MovableClock(Arc::clone(&clock_state)));
+        let worker = Worker::new(
+            WorkerConfig::default_for(WorkerId::parse("w-retry").unwrap()),
+            store.clone(), store.clone(), Arc::new(FailOnceHarness(std::sync::atomic::AtomicBool::new(false))), clock,
+        );
+        let run = store.create_run_idempotent(&IdempotencyKey::parse("retry-run").unwrap(), &CreateRunRequest {
+            workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
+            base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
+        }, t0).await.unwrap();
+
+        assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+        assert_eq!(store.list_tasks(run.id).await.unwrap()[0].status, TaskStatus::RetryScheduled);
+
+        *clock_state.lock().unwrap() = t0 + ChronoDuration::seconds(120);
+        assert_eq!(worker.sweep_once().await.unwrap().promoted_retries, 1);
+        assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+        assert!(matches!(store.get_run(run.id).await.unwrap().status, RunStatus::WaitingApproval { .. }));
     }
 }
