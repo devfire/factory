@@ -139,6 +139,14 @@ impl HarnessRunner for BubblewrapRunner {
         if PathBuf::from("/lib64").exists() {
             cmd.args(["--ro-bind", "/lib64", "/lib64"]);
         }
+        // /etc/resolv.conf is commonly a symlink into /run (systemd-resolved
+        // stub); bind its target too or DNS resolution fails in the sandbox.
+        if let Ok(target) = std::fs::canonicalize("/etc/resolv.conf")
+            && target != PathBuf::from("/etc/resolv.conf")
+            && let Some(target_str) = target.to_str()
+        {
+            cmd.args(["--ro-bind", target_str, target_str]);
+        }
         if matches!(req.command, HarnessCommand::OmpYolo { .. }) {
             cmd.arg("--ro-bind")
                 .arg(&self.config.omp_bin)
