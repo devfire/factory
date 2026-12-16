@@ -1,6 +1,7 @@
 use factory_core::error::StoreError;
 use factory_core::ids::{RevisionId, RunId};
 use factory_core::model::{ApprovalRequest, RunEvent, WorkflowRun, WorkflowTask, WorkspaceRevision};
+use factory_core::ports::MAX_EVENTS_PAGE_QUERY;
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
@@ -56,13 +57,16 @@ impl PgStore {
         &self,
         run_id: RunId,
         after_seq: i64,
+        limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
+        let limit_i64 = i64::from(limit.clamp(1, MAX_EVENTS_PAGE_QUERY));
         let rows = sqlx::query(
             "SELECT seq, run_id, task_id, event_type, payload_json, created_at \
-             FROM run_events WHERE run_id = $1 AND seq > $2 ORDER BY seq ASC",
+             FROM run_events WHERE run_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3",
         )
         .bind(run_id.as_uuid())
         .bind(after_seq)
+        .bind(limit_i64)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

@@ -808,6 +808,7 @@ mod tests {
         let key = IdempotencyKey::parse("run-req-1").unwrap();
         let run = store
             .create_run_idempotent(
+                "test-principal",
                 &key,
                 &CreateRunRequest {
                     workflow_name: "walking-skeleton".to_owned(),
@@ -822,7 +823,8 @@ mod tests {
                 clock.now(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .into_inner();
 
         // Step 1: DraftPlan -> pauses at WaitForApproval
         assert!(worker.step_once(CancellationToken::new()).await.unwrap());
@@ -876,7 +878,7 @@ mod tests {
 
         let final_run = store.get_run(run.id).await.unwrap();
         assert_eq!(final_run.status, RunStatus::Succeeded);
-        let events = store.list_events(run.id, 0).await.unwrap();
+        let events = store.list_events(run.id, 0, 100).await.unwrap();
         assert!(events.iter().any(|e| e.event_type == "ApprovalRejected"));
         assert!(events.iter().any(|e| e.event_type == "ApprovalGranted"));
         assert!(events.iter().any(|e| e.event_type == "RunCompleted"));
@@ -897,13 +899,15 @@ mod tests {
             model: None,
             limits: RunLimits::default(),
         };
-        let r1 = store.create_run_idempotent(&key, &req1, now).await.unwrap();
-        let r2 = store.create_run_idempotent(&key, &req1, now).await.unwrap();
-        assert_eq!(r1.id, r2.id);
+        let r1 = store.create_run_idempotent("alice", &key, &req1, now).await.unwrap();
+        let r2 = store.create_run_idempotent("alice", &key, &req1, now).await.unwrap();
+        assert!(matches!(r1, crate::model::IdempotentOutcome::Created(_)));
+        assert!(matches!(r2, crate::model::IdempotentOutcome::Replayed(_)));
+        assert_eq!(r1.into_inner().id, r2.into_inner().id);
 
         let mut req2 = req1;
         req2.prompt = "Do B".to_owned();
-        let err = store.create_run_idempotent(&key, &req2, now).await.unwrap_err();
+        let err = store.create_run_idempotent("alice", &key, &req2, now).await.unwrap_err();
         assert!(matches!(err, StoreError::IdempotencyConflict { .. }));
     }
 
@@ -939,10 +943,10 @@ mod tests {
             WorkerConfig::default_for(WorkerId::parse("w-retry").unwrap()),
             store.clone(), store.clone(), Arc::new(FailOnceHarness(std::sync::atomic::AtomicBool::new(false))), clock,
         );
-        let run = store.create_run_idempotent(&IdempotencyKey::parse("retry-run").unwrap(), &CreateRunRequest {
+        let run = store.create_run_idempotent("test-principal", &IdempotencyKey::parse("retry-run").unwrap(), &CreateRunRequest {
             workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
             base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
-        }, t0).await.unwrap();
+        }, t0).await.unwrap().into_inner();
 
         assert!(worker.step_once(CancellationToken::new()).await.unwrap());
         assert_eq!(store.list_tasks(run.id).await.unwrap()[0].status, TaskStatus::RetryScheduled);

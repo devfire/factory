@@ -1,38 +1,71 @@
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
-use factory_core::ids::{IdempotencyKey, RunId, WorkerId};
-use factory_core::model::{ApprovalDecision, CreateRunRequest, RunLimits};
-use factory_core::ports::{ArtifactStore, Clock, RunStore, SystemClock};
-use factory_core::worker::{Worker, WorkerConfig};
-use factory_harness::{BubblewrapConfig, BubblewrapRunner};
-use factory_store_pg::PgStore;
-use sqlx::postgres::PgPoolOptions;
-use std::num::NonZeroUsize;
+mod client_cmds;
+mod ops;
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio_util::sync::CancellationToken;
-use tracing::info;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
-#[command(name = "factory", about = "Dark Software Factory single binary")]
+#[command(
+    name = "factory",
+    about = "Dark Software Factory control-plane server, worker, and HTTP client"
+)]
 struct Cli {
-    /// PostgreSQL connection string (or DATABASE_URL env var).
-    #[arg(long, env = "DATABASE_URL")]
-    database_url: String,
-
     #[command(subcommand)]
     command: Commands,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct DbArgs {
+    /// PostgreSQL connection string (or DATABASE_URL env var).
+    #[arg(long, env = "DATABASE_URL")]
+    pub database_url: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ApiClientArgs {
+    /// Control-plane HTTP API base URL (or FACTORY_API_URL env var).
+    #[arg(long, env = "FACTORY_API_URL", default_value = "http://127.0.0.1:8080")]
+    pub api_url: String,
+    /// Bearer API key for authenticating to the control-plane API (or FACTORY_API_KEY env var).
+    #[arg(long, env = "FACTORY_API_KEY")]
+    pub api_key: String,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run embedded PostgreSQL schema migrations.
-    Migrate,
-    /// Start an active-active task worker replica.
+    /// Run embedded PostgreSQL schema migrations (requires DATABASE_URL).
+    Migrate {
+        #[command(flatten)]
+        db: DbArgs,
+    },
+    /// Start the HTTP control-plane API server (requires DATABASE_URL and FACTORY_API_KEYS).
+    Serve {
+        #[command(flatten)]
+        db: DbArgs,
+        /// Socket address to bind (defaults to loopback; remote exposure requires a TLS terminator).
+        #[arg(long, env = "FACTORY_BIND", default_value = "127.0.0.1:8080")]
+        bind: SocketAddr,
+        /// Comma-separated `principal:token` API key pairs (fail-closed if empty).
+        #[arg(long, env = "FACTORY_API_KEYS")]
+        api_keys: String,
+        /// Allow local paths and `file://` in `repo_url` (dev/testing only; leading `-` still rejected).
+        #[arg(long, default_value_t = false)]
+        allow_local_repos: bool,
+        /// Maximum concurrent in-flight HTTP requests before load-shedding with 503.
+        #[arg(long, default_value_t = 128)]
+        max_concurrency: usize,
+        /// Graceful shutdown drain deadline in seconds before truncating remaining connections.
+        #[arg(long, default_value_t = 15)]
+        drain_timeout_secs: u64,
+    },
+    /// Start an active-active task worker replica (requires DATABASE_URL).
     Worker {
+        #[command(flatten)]
+        db: DbArgs,
         #[arg(long)]
         worker_id: Option<String>,
         #[arg(long, default_value_t = 4)]
@@ -42,8 +75,10 @@ enum Commands {
         #[arg(long, default_value = "/usr/bin/bwrap")]
         bwrap_bin: PathBuf,
     },
-    /// Submit a new workflow run.
+    /// Submit a new workflow run via the control-plane API.
     Run {
+        #[command(flatten)]
+        api: ApiClientArgs,
         #[arg(long)]
         repo: String,
         #[arg(long)]
@@ -57,42 +92,56 @@ enum Commands {
         /// Verification command tokens (e.g. --verify cargo --verify test).
         #[arg(long)]
         verify: Vec<String>,
+        /// Client idempotency key. Generated once per CLI invocation if omitted;
+        /// resumable CI/automation MUST pass `--idempotency-key` explicitly to prevent duplicates across crashes.
         #[arg(long)]
         idempotency_key: Option<String>,
         #[arg(long, default_value_t = 25.0)]
         max_cost_usd: f64,
     },
-    /// Show run status, tasks, and pending approval metadata.
+    /// Show run status, tasks, and pending approval metadata via the control-plane API.
     Status {
+        #[command(flatten)]
+        api: ApiClientArgs,
         run_id: Uuid,
     },
-    /// Print the latest generated plan.md artifact for a run.
+    /// Print the latest generated plan.md artifact for a run via the control-plane API.
     Plan {
+        #[command(flatten)]
+        api: ApiClientArgs,
         run_id: Uuid,
     },
-    /// Approve a pending plan gate.
+    /// Approve a pending plan gate (reviewer identity is derived from the API key principal).
     Approve {
+        #[command(flatten)]
+        api: ApiClientArgs,
         run_id: Uuid,
-        #[arg(long)]
-        reviewer: String,
         #[arg(long)]
         comment: Option<String>,
+        /// Client idempotency key (pass explicitly in resumable CI/automation).
         #[arg(long)]
         idempotency_key: Option<String>,
     },
-    /// Reject a pending plan gate with feedback (loops back to DraftPlan).
+    /// Reject a pending plan gate with feedback (reviewer identity is derived from the API key principal).
     Reject {
+        #[command(flatten)]
+        api: ApiClientArgs,
         run_id: Uuid,
-        #[arg(long)]
-        reviewer: String,
         #[arg(long)]
         feedback: String,
+        /// Client idempotency key (pass explicitly in resumable CI/automation).
         #[arg(long)]
         idempotency_key: Option<String>,
     },
-    /// Print the append-only run_events timeline for a run.
+    /// Print paginated append-only run_events for a run via the control-plane API.
     Events {
+        #[command(flatten)]
+        api: ApiClientArgs,
         run_id: Uuid,
+        #[arg(long, default_value_t = 0)]
+        after_seq: i64,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
     },
 }
 
@@ -106,62 +155,36 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let pool = PgPoolOptions::new()
-        .max_connections(16)
-        .acquire_timeout(Duration::from_secs(10))
-        .connect(&cli.database_url)
-        .await
-        .context("failed to connect to PostgreSQL")?;
-    let store = Arc::new(PgStore::new(pool));
-    let clock = Arc::new(SystemClock);
 
     match cli.command {
-        Commands::Migrate => {
-            store.migrate().await.context("migration failed")?;
-            info!("migrations applied successfully");
+        Commands::Migrate { db } => ops::run_migrate(&db.database_url).await,
+        Commands::Serve {
+            db,
+            bind,
+            api_keys,
+            allow_local_repos,
+            max_concurrency,
+            drain_timeout_secs,
+        } => {
+            ops::run_serve(ops::ServeOptions {
+                database_url: db.database_url,
+                bind,
+                api_keys,
+                allow_local_repos,
+                max_concurrency,
+                drain_timeout_secs,
+            })
+            .await
         }
         Commands::Worker {
+            db,
             worker_id,
             concurrency,
             omp_bin,
             bwrap_bin,
-        } => {
-            let wid_raw = worker_id.unwrap_or_else(|| format!("worker-{}", Uuid::new_v4()));
-            let wid = WorkerId::parse(&wid_raw).context("invalid worker_id")?;
-            let max_concurrent_tasks =
-                NonZeroUsize::new(concurrency).context("concurrency must be >= 1")?;
-
-            let mut bwrap_cfg = BubblewrapConfig {
-                bwrap_bin,
-                ..BubblewrapConfig::default()
-            };
-            if let Some(omp) = omp_bin {
-                bwrap_cfg.omp_bin = omp;
-            }
-            let harness = Arc::new(BubblewrapRunner::new(bwrap_cfg));
-
-            let mut wcfg = WorkerConfig::default_for(wid.clone());
-            wcfg.max_concurrent_tasks = max_concurrent_tasks;
-
-            let worker = Worker::new(wcfg, store.clone(), store.clone(), harness, clock);
-            let cancel = CancellationToken::new();
-            let shutdown_token = cancel.clone();
-
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    info!("shutdown signal received; draining in-flight tasks");
-                    shutdown_token.cancel();
-                }
-            });
-
-            info!(worker_id = %wid, concurrency, "starting factory worker");
-            worker
-                .run_until_cancelled(cancel)
-                .await
-                .context("worker loop failed")?;
-            info!("worker drained cleanly");
-        }
+        } => ops::run_worker(&db.database_url, worker_id, concurrency, omp_bin, bwrap_bin).await,
         Commands::Run {
+            api,
             repo,
             base_commit,
             prompt,
@@ -171,103 +194,40 @@ async fn main() -> Result<()> {
             idempotency_key,
             max_cost_usd,
         } => {
-            let key_raw = idempotency_key.unwrap_or_else(|| format!("cli-{}", Uuid::new_v4()));
-            let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
-            let limits = RunLimits {
-                max_cost_usd,
-                ..RunLimits::default()
-            };
-            let run = store
-                .create_run_idempotent(
-                    &key,
-                    &CreateRunRequest {
-                        workflow_name,
-                        workflow_yaml: "version: '1'\nmode: walking-skeleton\n".to_owned(),
-                        repo_url: repo,
-                        base_commit_sha: base_commit,
-                        prompt,
-                        verify_command: verify,
-                        model,
-                        limits,
-                    },
-                    clock.now(),
-                )
-                .await
-                .context("failed to create run")?;
-            println!("{}", serde_json::to_string_pretty(&run)?);
+            client_cmds::cmd_run(
+                &api,
+                client_cmds::RunCmdArgs {
+                    repo,
+                    base_commit,
+                    prompt,
+                    workflow_name,
+                    model,
+                    verify,
+                    idempotency_key,
+                    max_cost_usd,
+                },
+            )
+            .await
         }
-        Commands::Status { run_id } => {
-            let id = RunId::from_uuid(run_id);
-            let run = store.get_run(id).await?;
-            let tasks = store.list_tasks(id).await?;
-            let approval = store.get_latest_approval(id).await?;
-            let out = serde_json::json!({
-                "run": run,
-                "tasks": tasks,
-                "latest_approval": approval,
-            });
-            println!("{}", serde_json::to_string_pretty(&out)?);
-        }
-        Commands::Plan { run_id } => {
-            let id = RunId::from_uuid(run_id);
-            let Some(approval) = store.get_latest_approval(id).await? else {
-                bail!("no approval request / plan artifact found for run {id}");
-            };
-            let artifact = store.get_artifact(approval.binding.plan_artifact_id).await?;
-            println!(
-                "# Approval {} (status: {}, sha256: {})\n",
-                approval.id,
-                approval.status.as_db_str(),
-                artifact.sha256
-            );
-            println!("{}", String::from_utf8_lossy(&artifact.body));
-        }
+        Commands::Status { api, run_id } => client_cmds::cmd_status(&api, run_id).await,
+        Commands::Plan { api, run_id } => client_cmds::cmd_plan(&api, run_id).await,
         Commands::Approve {
+            api,
             run_id,
-            reviewer,
             comment,
             idempotency_key,
-        } => {
-            let id = RunId::from_uuid(run_id);
-            let key_raw = idempotency_key.unwrap_or_else(|| format!("approve-{}", Uuid::new_v4()));
-            let key = IdempotencyKey::parse(&key_raw)?;
-            let approval = store
-                .decide_approval_idempotent(
-                    &key,
-                    id,
-                    &reviewer,
-                    &ApprovalDecision::Approve { comment },
-                    clock.now(),
-                )
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&approval)?);
-        }
+        } => client_cmds::cmd_approve(&api, run_id, comment, idempotency_key).await,
         Commands::Reject {
+            api,
             run_id,
-            reviewer,
             feedback,
             idempotency_key,
-        } => {
-            let id = RunId::from_uuid(run_id);
-            let key_raw = idempotency_key.unwrap_or_else(|| format!("reject-{}", Uuid::new_v4()));
-            let key = IdempotencyKey::parse(&key_raw)?;
-            let approval = store
-                .decide_approval_idempotent(
-                    &key,
-                    id,
-                    &reviewer,
-                    &ApprovalDecision::Reject { feedback },
-                    clock.now(),
-                )
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&approval)?);
-        }
-        Commands::Events { run_id } => {
-            let id = RunId::from_uuid(run_id);
-            let events = store.list_events(id, 0).await?;
-            println!("{}", serde_json::to_string_pretty(&events)?);
-        }
+        } => client_cmds::cmd_reject(&api, run_id, feedback, idempotency_key).await,
+        Commands::Events {
+            api,
+            run_id,
+            after_seq,
+            limit,
+        } => client_cmds::cmd_events(&api, run_id, after_seq, limit).await,
     }
-
-    Ok(())
 }

@@ -4,8 +4,8 @@ use factory_core::ids::{
     StateName, TaskId, WorkerId,
 };
 use factory_core::model::{
-    ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, IdempotencyPolicy, RunEvent,
-    RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, IdempotencyPolicy,
+    RunEvent, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -251,6 +251,29 @@ pub(crate) fn row_to_artifact(row: &PgRow) -> Result<Artifact, StoreError> {
         content_type: row.try_get("content_type").map_err(map_sqlx_err)?,
         sha256: Sha256Hex::parse(&sha_str)?,
         body: row.try_get("body").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+    })
+}
+
+pub(crate) fn row_to_artifact_summary(row: &PgRow) -> Result<ArtifactSummary, StoreError> {
+    let id_uuid: Uuid = row.try_get("id").map_err(map_sqlx_err)?;
+    let run_uuid: Uuid = row.try_get("run_id").map_err(map_sqlx_err)?;
+    let task_uuid: Uuid = row.try_get("task_id").map_err(map_sqlx_err)?;
+    let path_str: String = row.try_get("logical_path").map_err(map_sqlx_err)?;
+    let sha_str: String = row.try_get("sha256").map_err(map_sqlx_err)?;
+    let size_i32: i32 = row.try_get("size_bytes").map_err(map_sqlx_err)?;
+    let size_bytes = u64::try_from(size_i32).map_err(|_| StoreError::Backend {
+        message: format!("negative artifact size_bytes: {size_i32}"),
+        source: None,
+    })?;
+    Ok(ArtifactSummary {
+        id: ArtifactId::from_uuid(id_uuid),
+        run_id: RunId::from_uuid(run_uuid),
+        task_id: TaskId::from_uuid(task_uuid),
+        logical_path: RelativeArtifactPath::parse(&path_str)?,
+        content_type: row.try_get("content_type").map_err(map_sqlx_err)?,
+        sha256: Sha256Hex::parse(&sha_str)?,
+        size_bytes,
         created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
     })
 }

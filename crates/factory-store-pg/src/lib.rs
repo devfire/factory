@@ -17,8 +17,8 @@ use factory_core::ids::{
     AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, TaskId, WorkerId,
 };
 use factory_core::model::{
-    ApprovalDecision, ApprovalRequest, ClaimedTask, CreateRunRequest, RunEvent, TaskAttempt,
-    WorkflowRun, WorkflowTask, WorkspaceRevision,
+    ApprovalDecision, ApprovalRequest, ClaimedTask, CreateRunRequest, IdempotentOutcome, RunEvent,
+    TaskAttempt, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, RunStore, ScheduleRetryTransition, SweepReport,
@@ -69,11 +69,12 @@ impl PgStore {
 impl RunStore for PgStore {
     async fn create_run_idempotent(
         &self,
+        principal: &str,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
-    ) -> Result<WorkflowRun, StoreError> {
-        self.create_run_idempotent_impl(idempotency_key, req, now)
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+        self.create_run_idempotent_impl(principal, idempotency_key, req, now)
             .await
     }
 
@@ -190,8 +191,9 @@ impl RunStore for PgStore {
         &self,
         run_id: RunId,
         after_seq: i64,
+        limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
-        self.list_events_impl(run_id, after_seq).await
+        self.list_events_impl(run_id, after_seq, limit).await
     }
 
     async fn get_revision(&self, revision_id: RevisionId) -> Result<WorkspaceRevision, StoreError> {

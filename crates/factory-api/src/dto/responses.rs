@@ -1,0 +1,307 @@
+use chrono::{DateTime, Utc};
+use factory_core::model::{
+    ApprovalBinding, ApprovalRequest, ApprovalStatus, ArtifactSummary, RunEvent, RunLimits,
+    RunStatus, WorkflowRun, WorkflowTask,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+/// Wire representation of `RunStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RunStatusResponse {
+    Pending,
+    Running,
+    WaitingApproval { approval_id: Uuid },
+    Succeeded,
+    Failed { error_code: String, message: String },
+    Cancelled,
+    TimedOut,
+}
+
+impl From<RunStatus> for RunStatusResponse {
+    fn from(value: RunStatus) -> Self {
+        match value {
+            RunStatus::Pending => Self::Pending,
+            RunStatus::Running => Self::Running,
+            RunStatus::WaitingApproval { approval_id } => Self::WaitingApproval {
+                approval_id: approval_id.as_uuid(),
+            },
+            RunStatus::Succeeded => Self::Succeeded,
+            RunStatus::Failed {
+                error_code,
+                message,
+            } => Self::Failed {
+                error_code,
+                message,
+            },
+            RunStatus::Cancelled => Self::Cancelled,
+            RunStatus::TimedOut => Self::TimedOut,
+        }
+    }
+}
+
+/// Wire representation of `RunLimits`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct RunLimitsResponse {
+    pub max_transitions: u32,
+    pub max_agent_invocations: u32,
+    pub max_repair_iterations: u32,
+    pub max_cost_usd: f64,
+    pub max_active_seconds: u64,
+    pub max_wall_clock_seconds: u64,
+}
+
+impl From<RunLimits> for RunLimitsResponse {
+    fn from(value: RunLimits) -> Self {
+        Self {
+            max_transitions: value.max_transitions,
+            max_agent_invocations: value.max_agent_invocations,
+            max_repair_iterations: value.max_repair_iterations,
+            max_cost_usd: value.max_cost_usd,
+            max_active_seconds: value.max_active_seconds,
+            max_wall_clock_seconds: value.max_wall_clock_seconds,
+        }
+    }
+}
+
+/// Wire representation of a `WorkflowRun`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RunResponse {
+    pub id: Uuid,
+    pub workflow_name: String,
+    pub workflow_sha256: String,
+    pub repo_url: String,
+    pub base_commit_sha: String,
+    pub prompt: String,
+    pub verify_command: Vec<String>,
+    pub model: Option<String>,
+    pub status: RunStatusResponse,
+    pub limits: RunLimitsResponse,
+    pub transitions_count: u32,
+    pub active_seconds: u64,
+    pub cost_usd: f64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub wall_clock_deadline_at: DateTime<Utc>,
+}
+
+impl From<WorkflowRun> for RunResponse {
+    fn from(run: WorkflowRun) -> Self {
+        Self {
+            id: run.id.as_uuid(),
+            workflow_name: run.workflow_name,
+            workflow_sha256: run.workflow_sha256.as_str().to_owned(),
+            repo_url: run.repo_url,
+            base_commit_sha: run.base_commit_sha,
+            prompt: run.prompt,
+            verify_command: run.verify_command,
+            model: run.model,
+            status: run.status.into(),
+            limits: run.limits.into(),
+            transitions_count: run.transitions_count,
+            active_seconds: run.active_seconds,
+            cost_usd: run.cost_usd,
+            created_at: run.created_at,
+            updated_at: run.updated_at,
+            wall_clock_deadline_at: run.wall_clock_deadline_at,
+        }
+    }
+}
+
+/// Response body for `GET /v1/runs`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RunListResponse {
+    pub runs: Vec<RunResponse>,
+}
+
+/// Wire representation of a `WorkflowTask`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TaskResponse {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub state_name: String,
+    pub visit_index: u32,
+    pub status: String,
+    pub idempotency_policy: String,
+    pub input_revision_id: Option<Uuid>,
+    pub output_revision_id: Option<Uuid>,
+    pub lease_owner: Option<String>,
+    pub lease_epoch: i64,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<WorkflowTask> for TaskResponse {
+    fn from(task: WorkflowTask) -> Self {
+        Self {
+            id: task.id.as_uuid(),
+            run_id: task.run_id.as_uuid(),
+            state_name: task.state_name.as_str().to_owned(),
+            visit_index: task.visit_index,
+            status: task.status.as_db_str().to_owned(),
+            idempotency_policy: task.idempotency_policy.as_db_str().to_owned(),
+            input_revision_id: task.input_revision_id.map(|r| r.as_uuid()),
+            output_revision_id: task.output_revision_id.map(|r| r.as_uuid()),
+            lease_owner: task.lease_owner.map(|w| w.as_str().to_owned()),
+            lease_epoch: task.lease_epoch.as_i64(),
+            lease_expires_at: task.lease_expires_at,
+            next_run_at: task.next_run_at,
+            created_at: task.created_at,
+            updated_at: task.updated_at,
+        }
+    }
+}
+
+/// Wire representation of `ApprovalBinding`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApprovalBindingResponse {
+    pub plan_artifact_id: Uuid,
+    pub plan_sha256: String,
+    pub base_commit_sha: String,
+    pub workflow_sha256: String,
+}
+
+impl From<ApprovalBinding> for ApprovalBindingResponse {
+    fn from(b: ApprovalBinding) -> Self {
+        Self {
+            plan_artifact_id: b.plan_artifact_id.as_uuid(),
+            plan_sha256: b.plan_sha256.as_str().to_owned(),
+            base_commit_sha: b.base_commit_sha,
+            workflow_sha256: b.workflow_sha256.as_str().to_owned(),
+        }
+    }
+}
+
+/// Wire representation of `ApprovalRequest`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApprovalResponse {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub task_id: Uuid,
+    pub binding: ApprovalBindingResponse,
+    pub prompt: String,
+    pub status: String,
+    pub reviewer: Option<String>,
+    pub feedback: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+impl From<ApprovalRequest> for ApprovalResponse {
+    fn from(a: ApprovalRequest) -> Self {
+        let status = match a.status {
+            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::Approved => "approved",
+            ApprovalStatus::Rejected => "rejected",
+            ApprovalStatus::TimedOut => "timed_out",
+        };
+        Self {
+            id: a.id.as_uuid(),
+            run_id: a.run_id.as_uuid(),
+            task_id: a.task_id.as_uuid(),
+            binding: a.binding.into(),
+            prompt: a.prompt,
+            status: status.to_owned(),
+            reviewer: a.reviewer,
+            feedback: a.feedback,
+            created_at: a.created_at,
+            expires_at: a.expires_at,
+            resolved_at: a.resolved_at,
+        }
+    }
+}
+
+/// Response body for `GET /v1/runs/{run_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RunDetailResponse {
+    pub run: RunResponse,
+    pub tasks: Vec<TaskResponse>,
+    pub latest_approval: Option<ApprovalResponse>,
+}
+
+/// Response body for `GET /v1/runs/{run_id}/plan`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PlanResponse {
+    pub approval: ApprovalResponse,
+    pub sha256: String,
+    pub content_type: String,
+    /// Lossy UTF-8 rendering of `plan.md`; exact raw bytes are available via the artifact download endpoint.
+    pub body_utf8: String,
+}
+
+/// Wire representation of an `ArtifactSummary` (no binary payload).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ArtifactSummaryResponse {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub task_id: Uuid,
+    pub logical_path: String,
+    pub content_type: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<ArtifactSummary> for ArtifactSummaryResponse {
+    fn from(a: ArtifactSummary) -> Self {
+        Self {
+            id: a.id.as_uuid(),
+            run_id: a.run_id.as_uuid(),
+            task_id: a.task_id.as_uuid(),
+            logical_path: a.logical_path.as_str(),
+            content_type: a.content_type,
+            sha256: a.sha256.as_str().to_owned(),
+            size_bytes: a.size_bytes,
+            created_at: a.created_at,
+        }
+    }
+}
+
+/// Response body for `GET /v1/runs/{run_id}/artifacts`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ArtifactListResponse {
+    pub artifacts: Vec<ArtifactSummaryResponse>,
+}
+
+/// Wire representation of a `RunEvent`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EventResponse {
+    pub seq: i64,
+    pub run_id: Uuid,
+    pub task_id: Option<Uuid>,
+    pub event_type: String,
+    pub payload_json: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<RunEvent> for EventResponse {
+    fn from(e: RunEvent) -> Self {
+        Self {
+            seq: e.seq,
+            run_id: e.run_id.as_uuid(),
+            task_id: e.task_id.map(|t| t.as_uuid()),
+            event_type: e.event_type,
+            payload_json: e.payload_json,
+            created_at: e.created_at,
+        }
+    }
+}
+
+/// Response body for `GET /v1/runs/{run_id}/events`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EventListResponse {
+    pub events: Vec<EventResponse>,
+    pub next_after_seq: i64,
+    pub has_more: bool,
+}
+
+/// Health probe response body for `/healthz` and `/readyz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HealthResponse {
+    pub status: String,
+}

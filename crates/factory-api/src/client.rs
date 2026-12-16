@@ -1,0 +1,393 @@
+use std::fmt;
+use std::time::Duration;
+
+use factory_core::ids::IdempotencyKey;
+use factory_core::model::MAX_ARTIFACT_BYTES;
+use reqwest::header::{AUTHORIZATION, RETRY_AFTER};
+use reqwest::{Method, Response, StatusCode};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use thiserror::Error;
+use tokio::time::Instant;
+use url::Url;
+use uuid::Uuid;
+
+use crate::dto::{
+    ApprovalResponse, ArtifactListResponse, CreateRunApiRequest, DecideApprovalApiRequest,
+    EventListResponse, PlanResponse, RunDetailResponse, RunListResponse, RunResponse,
+};
+use crate::error::ProblemDetails;
+use crate::middleware::IDEMPOTENCY_KEY_HEADER;
+
+const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const IDEMPOTENCY_IN_PROGRESS_URN: &str = "urn:factory:error:idempotency-in-progress";
+
+/// Client-grade retry & timeout configuration (separate from worker `RetryPolicy`).
+#[derive(Debug, Clone)]
+pub struct ClientRetryPolicy {
+    pub max_attempts: u32,
+    pub initial_interval: Duration,
+    pub max_interval: Duration,
+    pub connect_timeout: Duration,
+    pub per_attempt_timeout: Duration,
+    pub overall_deadline: Duration,
+}
+
+impl Default for ClientRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_interval: Duration::from_millis(200),
+            max_interval: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(5),
+            per_attempt_timeout: Duration::from_secs(15),
+            overall_deadline: Duration::from_secs(45),
+        }
+    }
+}
+
+impl ClientRetryPolicy {
+    fn backoff_delay(&self, attempt_number: u32) -> Duration {
+        let exp = i32::try_from(attempt_number.saturating_sub(1)).unwrap_or(i32::MAX);
+        let mult = 2.0_f64.powi(exp);
+        let base_secs = (self.initial_interval.as_secs_f64() * mult)
+            .min(self.max_interval.as_secs_f64())
+            .max(0.0);
+        let raw = u32::try_from(Uuid::new_v4().as_u128() & 0xFFFF_FFFF).unwrap_or(0);
+        let unit = f64::from(raw) / f64::from(u32::MAX);
+        let jittered = base_secs * unit.clamp(0.0, 1.0);
+        Duration::from_secs_f64(if jittered.is_finite() { jittered } else { 0.0 })
+    }
+}
+
+/// Errors returned by [`FactoryClient`].
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("invalid API base URL: {0}")]
+    InvalidUrl(String),
+    #[error("HTTP client configuration error: {0}")]
+    Config(String),
+    #[error("API returned HTTP {status}: {problem:?}")]
+    Api {
+        status: StatusCode,
+        problem: ProblemDetails,
+    },
+    #[error("API returned HTTP {status}: {body}")]
+    UnexpectedStatus { status: StatusCode, body: String },
+    #[error("HTTP transport error: {0}")]
+    Transport(#[from] reqwest::Error),
+    #[error("response exceeded maximum allowed size of {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
+    #[error("failed to decode JSON response: {0}")]
+    Decode(#[from] serde_json::Error),
+    #[error("overall request deadline exceeded")]
+    DeadlineExceeded,
+}
+
+/// Typed HTTP client for the Dark Software Factory control plane, reusing [`crate::dto`] wire types.
+pub struct FactoryClient {
+    http: reqwest::Client,
+    base_url: Url,
+    api_key: SecretString,
+    policy: ClientRetryPolicy,
+}
+
+impl fmt::Debug for FactoryClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FactoryClient")
+            .field("base_url", &self.base_url.as_str())
+            .field("api_key", &"[REDACTED]")
+            .field("policy", &self.policy)
+            .finish()
+    }
+}
+
+impl FactoryClient {
+    pub fn new(base_url: &str, api_key: SecretString) -> Result<Self, ClientError> {
+        Self::with_policy(base_url, api_key, ClientRetryPolicy::default())
+    }
+
+    pub fn with_policy(
+        base_url: &str,
+        api_key: SecretString,
+        policy: ClientRetryPolicy,
+    ) -> Result<Self, ClientError> {
+        let mut parsed =
+            Url::parse(base_url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ClientError::InvalidUrl(
+                "base_url scheme must be http or https".to_owned(),
+            ));
+        }
+        // Ensure trailing slash so relative `Url::join` appends cleanly.
+        if !parsed.path().ends_with('/') {
+            let with_slash = format!("{}/", parsed.path());
+            parsed.set_path(&with_slash);
+        }
+
+        let http = reqwest::Client::builder()
+            .connect_timeout(policy.connect_timeout)
+            .build()
+            .map_err(|e| ClientError::Config(e.to_string()))?;
+
+        Ok(Self {
+            http,
+            base_url: parsed,
+            api_key,
+            policy,
+        })
+    }
+
+    pub async fn create_run(
+        &self,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateRunApiRequest,
+    ) -> Result<RunResponse, ClientError> {
+        self.request_json(Method::POST, "v1/runs", Some(idempotency_key), Some(req))
+            .await
+    }
+
+    pub async fn list_runs(&self, limit: Option<u32>) -> Result<RunListResponse, ClientError> {
+        let path = match limit {
+            Some(l) => format!("v1/runs?limit={l}"),
+            None => "v1/runs".to_owned(),
+        };
+        self.request_json::<(), RunListResponse>(Method::GET, &path, None, None)
+            .await
+    }
+
+    pub async fn get_run_detail(&self, run_id: Uuid) -> Result<RunDetailResponse, ClientError> {
+        let path = format!("v1/runs/{run_id}");
+        self.request_json::<(), RunDetailResponse>(Method::GET, &path, None, None)
+            .await
+    }
+
+    pub async fn get_plan(&self, run_id: Uuid) -> Result<PlanResponse, ClientError> {
+        let path = format!("v1/runs/{run_id}/plan");
+        self.request_json::<(), PlanResponse>(Method::GET, &path, None, None)
+            .await
+    }
+
+    pub async fn decide_approval(
+        &self,
+        run_id: Uuid,
+        idempotency_key: &IdempotencyKey,
+        req: &DecideApprovalApiRequest,
+    ) -> Result<ApprovalResponse, ClientError> {
+        let path = format!("v1/runs/{run_id}/approvals/decision");
+        self.request_json(Method::POST, &path, Some(idempotency_key), Some(req))
+            .await
+    }
+
+    pub async fn list_events(
+        &self,
+        run_id: Uuid,
+        after_seq: Option<i64>,
+        limit: Option<u32>,
+    ) -> Result<EventListResponse, ClientError> {
+        let mut params = Vec::new();
+        if let Some(seq) = after_seq {
+            params.push(format!("after_seq={seq}"));
+        }
+        if let Some(lim) = limit {
+            params.push(format!("limit={lim}"));
+        }
+        let path = if params.is_empty() {
+            format!("v1/runs/{run_id}/events")
+        } else {
+            format!("v1/runs/{run_id}/events?{}", params.join("&"))
+        };
+        self.request_json::<(), EventListResponse>(Method::GET, &path, None, None)
+            .await
+    }
+
+    pub async fn list_artifacts(&self, run_id: Uuid) -> Result<ArtifactListResponse, ClientError> {
+        let path = format!("v1/runs/{run_id}/artifacts");
+        self.request_json::<(), ArtifactListResponse>(Method::GET, &path, None, None)
+            .await
+    }
+
+    pub async fn download_artifact(
+        &self,
+        run_id: Uuid,
+        artifact_id: Uuid,
+    ) -> Result<Vec<u8>, ClientError> {
+        let path = format!("v1/runs/{run_id}/artifacts/{artifact_id}");
+        let url = self
+            .base_url
+            .join(&path)
+            .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        let resp = self
+            .execute_with_retry(Method::GET, &url, None, None::<&()>)
+            .await?;
+        read_bounded_bytes(resp, MAX_ARTIFACT_BYTES).await
+    }
+
+    async fn request_json<Req, Resp>(
+        &self,
+        method: Method,
+        rel_path: &str,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: Option<&Req>,
+    ) -> Result<Resp, ClientError>
+    where
+        Req: Serialize + ?Sized,
+        Resp: DeserializeOwned,
+    {
+        let url = self
+            .base_url
+            .join(rel_path)
+            .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        let resp = self
+            .execute_with_retry(method, &url, idempotency_key, body)
+            .await?;
+        let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn execute_with_retry<Req>(
+        &self,
+        method: Method,
+        url: &Url,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: Option<&Req>,
+    ) -> Result<Response, ClientError>
+    where
+        Req: Serialize + ?Sized,
+    {
+        let retry_allowed = method == Method::GET || idempotency_key.is_some();
+        let max_attempts = if retry_allowed {
+            self.policy.max_attempts.max(1)
+        } else {
+            1
+        };
+        let deadline = Instant::now() + self.policy.overall_deadline;
+
+        for attempt in 1..=max_attempts {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ClientError::DeadlineExceeded);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let attempt_timeout = self.policy.per_attempt_timeout.min(remaining);
+
+            let mut req_builder = self
+                .http
+                .request(method.clone(), url.clone())
+                .timeout(attempt_timeout)
+                .header(
+                    AUTHORIZATION,
+                    format!("Bearer {}", self.api_key.expose_secret()),
+                );
+
+            if let Some(key) = idempotency_key {
+                req_builder = req_builder.header(IDEMPOTENCY_KEY_HEADER.as_str(), key.as_str());
+            }
+            if let Some(payload) = body {
+                req_builder = req_builder.json(payload);
+            }
+
+            match req_builder.send().await {
+                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) => {
+                    let status = resp.status();
+                    let retry_after = parse_retry_after(&resp);
+                    let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES)
+                        .await
+                        .unwrap_or_default();
+                    let problem = serde_json::from_slice::<ProblemDetails>(&bytes).ok();
+
+                    let is_retryable = is_retryable_status(status, problem.as_ref());
+                    if is_retryable && attempt < max_attempts {
+                        let delay = retry_after.unwrap_or_else(|| self.policy.backoff_delay(attempt));
+                        if !sleep_within_deadline(delay, deadline).await {
+                            return Err(ClientError::DeadlineExceeded);
+                        }
+                        continue;
+                    }
+
+                    return match problem {
+                        Some(p) => Err(ClientError::Api { status, problem: p }),
+                        None => Err(ClientError::UnexpectedStatus {
+                            status,
+                            body: String::from_utf8_lossy(&bytes).into_owned(),
+                        }),
+                    };
+                }
+                Err(err) => {
+                    let is_retryable = err.is_timeout() || err.is_connect() || err.is_request();
+                    if is_retryable && attempt < max_attempts {
+                        let delay = self.policy.backoff_delay(attempt);
+                        if !sleep_within_deadline(delay, deadline).await {
+                            return Err(ClientError::DeadlineExceeded);
+                        }
+                        continue;
+                    }
+                    return Err(ClientError::Transport(err));
+                }
+            }
+        }
+
+        Err(ClientError::DeadlineExceeded)
+    }
+}
+
+fn is_retryable_status(status: StatusCode, problem: Option<&ProblemDetails>) -> bool {
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        return true;
+    }
+    if status == StatusCode::CONFLICT
+        && let Some(p) = problem
+        && p.error_type == IDEMPOTENCY_IN_PROGRESS_URN
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_retry_after(resp: &Response) -> Option<Duration> {
+    let raw = resp.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs))
+}
+
+async fn sleep_within_deadline(delay: Duration, deadline: Instant) -> bool {
+    let now = Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    if delay >= remaining {
+        return false;
+    }
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    Instant::now() < deadline
+}
+
+async fn read_bounded_bytes(
+    mut resp: Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ClientError> {
+    if let Some(declared) = resp.content_length()
+        && usize::try_from(declared).is_ok_and(|n| n > max_bytes)
+    {
+        return Err(ClientError::ResponseTooLarge { max_bytes });
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ClientError::ResponseTooLarge { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}

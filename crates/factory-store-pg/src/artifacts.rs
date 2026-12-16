@@ -2,12 +2,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::{DomainError, StoreError};
 use factory_core::ids::{ArtifactId, RelativeArtifactPath, RunId, Sha256Hex, TaskId};
-use factory_core::model::{Artifact, MAX_ARTIFACT_BYTES};
+use factory_core::model::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES};
 use factory_core::ports::ArtifactStore;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
-use crate::mapping::row_to_artifact;
+use crate::mapping::{row_to_artifact, row_to_artifact_summary};
 
 #[async_trait]
 impl ArtifactStore for PgStore {
@@ -102,5 +102,21 @@ impl ArtifactStore for PgStore {
                 .map_err(map_sqlx_err)?;
 
         rows.iter().map(row_to_artifact).collect()
+    }
+
+    async fn list_artifact_summaries(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<ArtifactSummary>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, run_id, task_id, logical_path, content_type, sha256, size_bytes, created_at \
+             FROM artifacts WHERE run_id = $1 ORDER BY created_at ASC, id ASC",
+        )
+        .bind(run_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_artifact_summary).collect()
     }
 }

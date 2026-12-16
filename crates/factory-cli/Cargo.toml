@@ -14,10 +14,13 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 clap.workspace = true
+factory-api.workspace = true
 factory-core.workspace = true
 factory-harness.workspace = true
 factory-store-pg.workspace = true
+secrecy.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

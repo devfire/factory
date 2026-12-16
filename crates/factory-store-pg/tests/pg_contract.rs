@@ -30,13 +30,16 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     };
 
     // Idempotent create returns identical run on retry and conflicts on changed payload.
-    let run = store.create_run_idempotent(&key, &req, now).await.unwrap();
-    let run_dup = store.create_run_idempotent(&key, &req, now).await.unwrap();
-    assert_eq!(run.id, run_dup.id);
+    let run_outcome = store.create_run_idempotent("alice", &key, &req, now).await.unwrap();
+    let run_dup = store.create_run_idempotent("alice", &key, &req, now).await.unwrap();
+    assert!(matches!(run_outcome, factory_core::model::IdempotentOutcome::Created(_)));
+    assert!(matches!(run_dup, factory_core::model::IdempotentOutcome::Replayed(_)));
+    let run = run_outcome.into_inner();
+    assert_eq!(run.id, run_dup.into_inner().id);
 
     let mut req_diff = req.clone();
     req_diff.prompt = "Different prompt".to_owned();
-    let conflict = store.create_run_idempotent(&key, &req_diff, now).await;
+    let conflict = store.create_run_idempotent("alice", &key, &req_diff, now).await;
     assert!(matches!(conflict, Err(StoreError::IdempotencyConflict { .. })));
 
     // Two workers concurrently claim: exactly one wins via FOR UPDATE SKIP LOCKED.
@@ -153,7 +156,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
         .iter()
         .any(|t| t.state_name == StateName::parse(StepKind::Implement.as_state_name()).unwrap()));
 
-    let events = store.list_events(run.id, 0).await.unwrap();
+    let events = store.list_events(run.id, 0, 100).await.unwrap();
     let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
     assert!(types.contains(&"RunCreated"));
     assert!(types.contains(&"TaskClaimed"));
@@ -166,10 +169,10 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
 async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: PgPool) {
     let store = PgStore::new(pool);
     let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
-    let run = store.create_run_idempotent(&IdempotencyKey::parse("p2-run").unwrap(), &CreateRunRequest {
+    let run = store.create_run_idempotent("alice", &IdempotencyKey::parse("p2-run").unwrap(), &CreateRunRequest {
         workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
-    }, t0).await.unwrap();
+    }, t0).await.unwrap().into_inner();
 
     // 1. SafeToRepeat lease expiry -> reclaimed to Ready, old worker fenced out.
     let w1 = WorkerId::parse("w1").unwrap();
@@ -209,10 +212,10 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     assert_eq!(store.get_run(run.id).await.unwrap().status, RunStatus::TimedOut);
 
     // 3. RequiresReconciliation (Publish) lease expiry -> OutcomeUnknown (never auto-retried).
-    let run2 = store.create_run_idempotent(&IdempotencyKey::parse("p2-pub").unwrap(), &CreateRunRequest {
+    let run2 = store.create_run_idempotent("alice", &IdempotencyKey::parse("p2-pub").unwrap(), &CreateRunRequest {
         workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
-    }, t1).await.unwrap();
+    }, t1).await.unwrap().into_inner();
     let d = store.claim_next_task(&w2, Duration::from_secs(60), t1).await.unwrap().unwrap();
     store.complete_task_fenced(CompleteTaskTransition {
         run_id: run2.id, task_id: d.task.id, lease_owner: w2.clone(), lease_epoch: d.lease_epoch,

@@ -216,6 +216,29 @@ pub struct WorkflowRun {
     pub wall_clock_deadline_at: DateTime<Utc>,
 }
 
+/// Outcome of an idempotent creation operation, distinguishing a fresh write from a replay.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IdempotentOutcome<T> {
+    Created(T),
+    Replayed(T),
+}
+
+impl<T> IdempotentOutcome<T> {
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Created(v) | Self::Replayed(v) => v,
+        }
+    }
+
+    #[must_use]
+    pub const fn inner(&self) -> &T {
+        match self {
+            Self::Created(v) | Self::Replayed(v) => v,
+        }
+    }
+}
+
 /// Request to create a new workflow run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRunRequest {
@@ -348,6 +371,19 @@ pub struct WorkspaceRevision {
     pub revision_ref: String,
     pub parent_revision_id: Option<RevisionId>,
     pub created_by_task_id: Option<TaskId>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Metadata of a content-addressed immutable artifact without its binary payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactSummary {
+    pub id: ArtifactId,
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub logical_path: RelativeArtifactPath,
+    pub content_type: String,
+    pub sha256: Sha256Hex,
+    pub size_bytes: u64,
     pub created_at: DateTime<Utc>,
 }
 

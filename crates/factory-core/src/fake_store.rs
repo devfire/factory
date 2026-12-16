@@ -4,13 +4,13 @@ use crate::ids::{
     RelativeArtifactPath, RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
 };
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, ApprovalStatus, Artifact, ClaimedTask, CreateRunRequest,
-    IdempotencyPolicy, MAX_ARTIFACT_BYTES, RunEvent, RunStatus, StepKind, TaskAttempt, TaskStatus,
-    WorkflowRun, WorkflowTask, WorkspaceRevision,
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, ClaimedTask,
+    CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent,
+    RunStatus, StepKind, TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use crate::ports::{
-    ArtifactStore, CompleteTaskTransition, FailTaskTransition, NextRunAction, RunStore,
-    ScheduleRetryTransition, SweepReport,
+    ArtifactStore, CompleteTaskTransition, FailTaskTransition, MAX_EVENTS_PAGE_QUERY,
+    NextRunAction, RunStore, ScheduleRetryTransition, SweepReport,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -80,12 +80,13 @@ impl FakeStore {
 impl RunStore for FakeStore {
     async fn create_run_idempotent(
         &self,
+        principal: &str,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
-    ) -> Result<WorkflowRun, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
         let fingerprint = fingerprint_json(req)?;
-        let scope = "create_run".to_owned();
+        let scope = format!("create_run:{principal}");
         let key_pair = (scope.clone(), idempotency_key.as_str().to_owned());
 
         let mut state = self.lock_state()?;
@@ -103,7 +104,7 @@ impl RunStore for FakeStore {
                         source: Some(Box::new(e)),
                     }
                 })?;
-            return Ok(run);
+            return Ok(IdempotentOutcome::Replayed(run));
         }
 
         let run_id = RunId::new();
@@ -186,7 +187,7 @@ impl RunStore for FakeStore {
                 response_json,
             },
         );
-        Ok(run)
+        Ok(IdempotentOutcome::Created(run))
     }
 
     async fn claim_next_task(
@@ -938,12 +939,15 @@ impl RunStore for FakeStore {
         &self,
         run_id: RunId,
         after_seq: i64,
+        limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
         let state = self.lock_state()?;
+        let cap = usize::try_from(limit.clamp(1, MAX_EVENTS_PAGE_QUERY)).unwrap_or(501);
         Ok(state
             .events
             .iter()
             .filter(|e| e.run_id == run_id && e.seq > after_seq)
+            .take(cap)
             .cloned()
             .collect())
     }
@@ -1021,6 +1025,30 @@ impl ArtifactStore for FakeStore {
             .values()
             .filter(|a| a.run_id == run_id)
             .cloned()
+            .collect();
+        items.sort_by_key(|a| (a.created_at, a.id));
+        Ok(items)
+    }
+
+    async fn list_artifact_summaries(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<ArtifactSummary>, StoreError> {
+        let state = self.lock_state()?;
+        let mut items: Vec<ArtifactSummary> = state
+            .artifacts
+            .values()
+            .filter(|a| a.run_id == run_id)
+            .map(|a| ArtifactSummary {
+                id: a.id,
+                run_id: a.run_id,
+                task_id: a.task_id,
+                logical_path: a.logical_path.clone(),
+                content_type: a.content_type.clone(),
+                sha256: a.sha256.clone(),
+                size_bytes: u64::try_from(a.body.len()).unwrap_or(u64::MAX),
+                created_at: a.created_at,
+            })
             .collect();
         items.sort_by_key(|a| (a.created_at, a.id));
         Ok(items)

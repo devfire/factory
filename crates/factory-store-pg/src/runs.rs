@@ -1,7 +1,9 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{IdempotencyKey, RevisionId, RunId, Sha256Hex, TaskId};
-use factory_core::model::{CreateRunRequest, RunStatus, StepKind, WorkflowRun};
+use factory_core::model::{
+    CreateRunRequest, IdempotentOutcome, RunStatus, StepKind, WorkflowRun,
+};
 
 use crate::PgStore;
 use crate::db::{
@@ -12,17 +14,18 @@ use crate::db::{
 impl PgStore {
     pub(crate) async fn create_run_idempotent_impl(
         &self,
+        principal: &str,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
-    ) -> Result<WorkflowRun, StoreError> {
-        let scope = "create_run";
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+        let scope = format!("create_run:{principal}");
         let fingerprint = fingerprint_json(req)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
         match claim_idempotency_tx::<WorkflowRun>(
             &mut tx,
-            scope,
+            &scope,
             idempotency_key,
             &fingerprint,
             now,
@@ -32,7 +35,7 @@ impl PgStore {
         {
             IdempotencyClaim::Replay(run) => {
                 tx.rollback().await.map_err(map_sqlx_err)?;
-                return Ok(run);
+                return Ok(IdempotentOutcome::Replayed(run));
             }
             IdempotencyClaim::Claimed => {}
         }
@@ -137,9 +140,9 @@ impl PgStore {
             wall_clock_deadline_at,
         };
 
-        complete_idempotency_tx(&mut tx, scope, idempotency_key, &run, "run").await?;
+        complete_idempotency_tx(&mut tx, &scope, idempotency_key, &run, "run").await?;
 
         tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(run)
+        Ok(IdempotentOutcome::Created(run))
     }
 }

@@ -4,9 +4,9 @@ use crate::ids::{
     RelativeArtifactPath, RevisionId, RunId, StateName, TaskId, WorkerId,
 };
 use crate::model::{
-    ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ClaimedTask, CreateRunRequest,
-    ExternalExecutionState, HarnessRequest, RunEvent, RunStatus, TaskAttempt, TaskOutcome,
-    TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, ClaimedTask,
+    CreateRunRequest, ExternalExecutionState, HarnessRequest, IdempotentOutcome, RunEvent,
+    RunStatus, TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -105,16 +105,24 @@ pub enum NextRunAction {
     FinishRun { status: RunStatus },
 }
 
+/// Maximum number of events returned by a single `RunStore::list_events` query.
+///
+/// Set to `501` so callers with a max public page size of `500` can request `limit + 1`
+/// and accurately determine `has_more` even when `limit == 500`.
+pub const MAX_EVENTS_PAGE_QUERY: u32 = 501;
+
 /// Consumer-owned persistence and coordination port.
 #[async_trait]
 pub trait RunStore: Send + Sync + 'static {
-    /// Atomically creates a workflow run and its initial `DraftPlan` task under `(scope, key)`.
+    /// Atomically creates a workflow run and its initial `DraftPlan` task under
+    /// `(create_run:{principal}, idempotency_key)`.
     async fn create_run_idempotent(
         &self,
+        principal: &str,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
-    ) -> Result<WorkflowRun, StoreError>;
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError>;
 
     /// Atomically claims the next `Ready` task using `FOR UPDATE SKIP LOCKED`,
     /// incrementing `lease_epoch` and setting `lease_expires_at`.
@@ -204,10 +212,12 @@ pub trait RunStore: Send + Sync + 'static {
         &self,
         run_id: RunId,
     ) -> Result<Option<ApprovalRequest>, StoreError>;
+    /// Lists append-only run events strictly after `after_seq`, bounded to `1..=MAX_EVENTS_PAGE_QUERY`.
     async fn list_events(
         &self,
         run_id: RunId,
         after_seq: i64,
+        limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError>;
     async fn get_revision(&self, revision_id: RevisionId) -> Result<WorkspaceRevision, StoreError>;
 }
@@ -227,6 +237,11 @@ pub trait ArtifactStore: Send + Sync + 'static {
 
     async fn get_artifact(&self, artifact_id: ArtifactId) -> Result<Artifact, StoreError>;
     async fn list_artifacts(&self, run_id: RunId) -> Result<Vec<Artifact>, StoreError>;
+    /// Lists artifact metadata for a run without loading binary payloads.
+    async fn list_artifact_summaries(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<ArtifactSummary>, StoreError>;
 }
 
 /// Isolated execution harness port (`BubblewrapRunner` in v1; locked by Phase 0 findings).

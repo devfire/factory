@@ -1,0 +1,372 @@
+use factory_core::model::{ApprovalDecision, CreateRunRequest, RunLimits};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+use utoipa::ToSchema;
+
+pub const DEFAULT_WORKFLOW_NAME: &str = "walking-skeleton";
+pub const DEFAULT_WORKFLOW_YAML: &str = "version: '1'\nmode: walking-skeleton\n";
+pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
+pub const MAX_WORKFLOW_YAML_BYTES: usize = 64 * 1024;
+pub const MAX_WORKFLOW_NAME_BYTES: usize = 128;
+pub const MAX_MODEL_BYTES: usize = 128;
+pub const MAX_REPO_URL_BYTES: usize = 2048;
+pub const MAX_VERIFY_ARGS: usize = 64;
+pub const MAX_VERIFY_ARG_BYTES: usize = 1024;
+pub const MAX_FEEDBACK_BYTES: usize = 16 * 1024;
+pub const MAX_RUNS_LIST_LIMIT: u32 = 200;
+pub const DEFAULT_RUNS_LIST_LIMIT: u32 = 50;
+pub const MAX_EVENTS_LIST_LIMIT: u32 = 500;
+pub const DEFAULT_EVENTS_LIST_LIMIT: u32 = 100;
+
+/// Validation errors returned as `422 Unprocessable Entity`.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ValidationError {
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// Optional per-run budget overrides on `POST /v1/runs`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunLimitsApiDto {
+    pub max_transitions: Option<u32>,
+    pub max_agent_invocations: Option<u32>,
+    pub max_repair_iterations: Option<u32>,
+    pub max_cost_usd: Option<f64>,
+    pub max_active_seconds: Option<u64>,
+    pub max_wall_clock_seconds: Option<u64>,
+}
+
+/// Request body for `POST /v1/runs`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRunApiRequest {
+    pub repo_url: String,
+    pub base_commit_sha: String,
+    pub prompt: String,
+    /// Workflow name; defaults server-side to `"walking-skeleton"`.
+    #[serde(default)]
+    pub workflow_name: Option<String>,
+    /// Workflow definition YAML; defaults server-side to the walking-skeleton definition.
+    #[serde(default)]
+    pub workflow_yaml: Option<String>,
+    #[serde(default)]
+    pub verify_command: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub limits: Option<RunLimitsApiDto>,
+}
+
+impl CreateRunApiRequest {
+    pub fn into_domain(self, allow_local_repos: bool) -> Result<CreateRunRequest, ValidationError> {
+        validate_repo_url(&self.repo_url, allow_local_repos)?;
+        validate_base_commit_sha(&self.base_commit_sha)?;
+
+        if self.prompt.trim().is_empty() {
+            return Err(ValidationError::Invalid(
+                "prompt must not be empty".to_owned(),
+            ));
+        }
+        if self.prompt.len() > MAX_PROMPT_BYTES {
+            return Err(ValidationError::Invalid(format!(
+                "prompt exceeds max size of {MAX_PROMPT_BYTES} bytes"
+            )));
+        }
+
+        let workflow_name = self
+            .workflow_name
+            .unwrap_or_else(|| DEFAULT_WORKFLOW_NAME.to_owned());
+        if workflow_name.trim().is_empty() || workflow_name.len() > MAX_WORKFLOW_NAME_BYTES {
+            return Err(ValidationError::Invalid(format!(
+                "workflow_name must be 1..={MAX_WORKFLOW_NAME_BYTES} bytes"
+            )));
+        }
+
+        let workflow_yaml = self
+            .workflow_yaml
+            .unwrap_or_else(|| DEFAULT_WORKFLOW_YAML.to_owned());
+        if workflow_yaml.trim().is_empty() || workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
+            return Err(ValidationError::Invalid(format!(
+                "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"
+            )));
+        }
+
+        if let Some(ref model) = self.model
+            && (model.trim().is_empty() || model.len() > MAX_MODEL_BYTES)
+        {
+            return Err(ValidationError::Invalid(format!(
+                "model must be 1..={MAX_MODEL_BYTES} bytes"
+            )));
+        }
+
+        if self.verify_command.len() > MAX_VERIFY_ARGS {
+            return Err(ValidationError::Invalid(format!(
+                "verify_command exceeds max {MAX_VERIFY_ARGS} arguments"
+            )));
+        }
+        for arg in &self.verify_command {
+            if arg.is_empty() || arg.len() > MAX_VERIFY_ARG_BYTES || arg.contains('\0') {
+                return Err(ValidationError::Invalid(format!(
+                    "verify_command argument must be 1..={MAX_VERIFY_ARG_BYTES} non-NUL bytes"
+                )));
+            }
+        }
+
+        let limits = resolve_limits(self.limits)?;
+
+        Ok(CreateRunRequest {
+            workflow_name,
+            workflow_yaml,
+            repo_url: self.repo_url,
+            base_commit_sha: self.base_commit_sha,
+            prompt: self.prompt,
+            verify_command: self.verify_command,
+            model: self.model,
+            limits,
+        })
+    }
+}
+
+fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationError> {
+    let defaults = RunLimits::default();
+    let Some(overrides) = dto else {
+        return Ok(defaults);
+    };
+
+    let max_transitions = overrides.max_transitions.unwrap_or(defaults.max_transitions);
+    let max_agent_invocations = overrides
+        .max_agent_invocations
+        .unwrap_or(defaults.max_agent_invocations);
+    let max_repair_iterations = overrides
+        .max_repair_iterations
+        .unwrap_or(defaults.max_repair_iterations);
+    let max_cost_usd = overrides.max_cost_usd.unwrap_or(defaults.max_cost_usd);
+    let max_active_seconds = overrides
+        .max_active_seconds
+        .unwrap_or(defaults.max_active_seconds);
+    let max_wall_clock_seconds = overrides
+        .max_wall_clock_seconds
+        .unwrap_or(defaults.max_wall_clock_seconds);
+
+    if max_transitions == 0 || max_transitions > 1000 {
+        return Err(ValidationError::Invalid(
+            "limits.max_transitions must be in 1..=1000".to_owned(),
+        ));
+    }
+    if max_agent_invocations == 0 || max_agent_invocations > 200 {
+        return Err(ValidationError::Invalid(
+            "limits.max_agent_invocations must be in 1..=200".to_owned(),
+        ));
+    }
+    if max_repair_iterations > 50 {
+        return Err(ValidationError::Invalid(
+            "limits.max_repair_iterations must be in 0..=50".to_owned(),
+        ));
+    }
+    if !max_cost_usd.is_finite() || max_cost_usd <= 0.0 || max_cost_usd > 10_000.0 {
+        return Err(ValidationError::Invalid(
+            "limits.max_cost_usd must be finite and in (0.0, 10000.0]".to_owned(),
+        ));
+    }
+    if max_active_seconds == 0 || max_active_seconds > 86_400 {
+        return Err(ValidationError::Invalid(
+            "limits.max_active_seconds must be in 1..=86400".to_owned(),
+        ));
+    }
+    if max_wall_clock_seconds == 0 || max_wall_clock_seconds > 2_592_000 {
+        return Err(ValidationError::Invalid(
+            "limits.max_wall_clock_seconds must be in 1..=2592000".to_owned(),
+        ));
+    }
+
+    Ok(RunLimits {
+        max_transitions,
+        max_agent_invocations,
+        max_repair_iterations,
+        max_cost_usd,
+        max_active_seconds,
+        max_wall_clock_seconds,
+    })
+}
+
+/// Validates `repo_url` against option injection, control characters, embedded HTTPS credentials,
+/// and (unless `allow_local_repos` is enabled) remote scheme allowlisting.
+pub fn validate_repo_url(repo_url: &str, allow_local_repos: bool) -> Result<(), ValidationError> {
+    if repo_url.is_empty() || repo_url.len() > MAX_REPO_URL_BYTES {
+        return Err(ValidationError::Invalid(format!(
+            "repo_url must be 1..={MAX_REPO_URL_BYTES} bytes"
+        )));
+    }
+    if repo_url.starts_with('-') {
+        return Err(ValidationError::Invalid(
+            "repo_url must not start with '-'".to_owned(),
+        ));
+    }
+    if repo_url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ValidationError::Invalid(
+            "repo_url must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+
+    if let Ok(parsed) = Url::parse(repo_url) {
+        match parsed.scheme() {
+            "https" => {
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(ValidationError::Invalid(
+                        "https repo_url must not embed userinfo credentials".to_owned(),
+                    ));
+                }
+                if parsed.host_str().is_none_or(str::is_empty) {
+                    return Err(ValidationError::Invalid(
+                        "https repo_url must include a host".to_owned(),
+                    ));
+                }
+                return Ok(());
+            }
+            "ssh" => {
+                if parsed.password().is_some() {
+                    return Err(ValidationError::Invalid(
+                        "ssh repo_url must not embed a password".to_owned(),
+                    ));
+                }
+                if parsed.host_str().is_none_or(str::is_empty) {
+                    return Err(ValidationError::Invalid(
+                        "ssh repo_url must include a host".to_owned(),
+                    ));
+                }
+                return Ok(());
+            }
+            "file" if allow_local_repos => return Ok(()),
+            scheme => {
+                return Err(ValidationError::Invalid(format!(
+                    "unsupported repo_url scheme `{scheme}` (allowed: https, ssh)"
+                )));
+            }
+        }
+    }
+
+    if is_valid_scp_ssh_remote(repo_url) {
+        return Ok(());
+    }
+
+    if allow_local_repos {
+        return Ok(());
+    }
+
+    Err(ValidationError::Invalid(
+        "repo_url must be an https://, ssh://, or scp-like git@host:path remote".to_owned(),
+    ))
+}
+
+fn is_valid_scp_ssh_remote(raw: &str) -> bool {
+    let Some((user_host, path)) = raw.split_once(':') else {
+        return false;
+    };
+    let Some((user, host)) = user_host.split_once('@') else {
+        return false;
+    };
+    if user.is_empty() || host.is_empty() || path.is_empty() || path.starts_with('/') {
+        return false;
+    }
+    if path.contains("..") {
+        return false;
+    }
+    let valid_user = user
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let valid_host = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && !host.starts_with('-')
+        && !host.starts_with('.');
+    let valid_path = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+    valid_user && valid_host && valid_path
+}
+
+/// Validates `base_commit_sha` as a 40/64-char ASCII hex SHA or a safe `refs/...` name.
+pub fn validate_base_commit_sha(commit: &str) -> Result<(), ValidationError> {
+    if commit.is_empty() || commit.len() > 256 || commit.starts_with('-') {
+        return Err(ValidationError::Invalid(
+            "base_commit_sha must be a 40/64-char hex SHA or a valid refs/... ref".to_owned(),
+        ));
+    }
+
+    let is_hex_sha =
+        (commit.len() == 40 || commit.len() == 64) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hex_sha {
+        return Ok(());
+    }
+
+    if let Some(rest) = commit.strip_prefix("refs/") {
+        if rest.is_empty()
+            || rest.contains("..")
+            || rest.starts_with('/')
+            || rest.ends_with('/')
+            || rest.ends_with('.')
+            || rest.contains("//")
+        {
+            return Err(ValidationError::Invalid(
+                "invalid git ref in base_commit_sha".to_owned(),
+            ));
+        }
+        let valid_chars = rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+        if valid_chars {
+            return Ok(());
+        }
+    }
+
+    Err(ValidationError::Invalid(
+        "base_commit_sha must be a 40/64-char hex SHA or a safe refs/... ref".to_owned(),
+    ))
+}
+
+/// Request body for `POST /v1/runs/{run_id}/approvals/decision`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DecideApprovalApiRequest {
+    Approve {
+        #[serde(default)]
+        comment: Option<String>,
+    },
+    Reject {
+        feedback: String,
+    },
+}
+
+impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
+    type Error = ValidationError;
+
+    fn try_from(value: DecideApprovalApiRequest) -> Result<Self, Self::Error> {
+        match value {
+            DecideApprovalApiRequest::Approve { comment } => {
+                if let Some(ref c) = comment
+                    && c.len() > MAX_FEEDBACK_BYTES
+                {
+                    return Err(ValidationError::Invalid(format!(
+                        "comment exceeds max size of {MAX_FEEDBACK_BYTES} bytes"
+                    )));
+                }
+                Ok(Self::Approve { comment })
+            }
+            DecideApprovalApiRequest::Reject { feedback } => {
+                if feedback.trim().is_empty() {
+                    return Err(ValidationError::Invalid(
+                        "feedback must not be empty when rejecting".to_owned(),
+                    ));
+                }
+                if feedback.len() > MAX_FEEDBACK_BYTES {
+                    return Err(ValidationError::Invalid(format!(
+                        "feedback exceeds max size of {MAX_FEEDBACK_BYTES} bytes"
+                    )));
+                }
+                Ok(Self::Reject { feedback })
+            }
+        }
+    }
+}

@@ -1,0 +1,1002 @@
+openapi: 3.1.0
+info:
+  title: Dark Software Factory Control Plane API
+  description: Versioned HTTP control plane for submitting workflow runs, inspecting status/events/artifacts, and resolving human-in-the-loop approval gates.
+  license:
+    name: MIT
+    identifier: MIT
+  version: 1.0.0
+paths:
+  /v1/runs:
+    get:
+      tags:
+      - runs
+      summary: List recent workflow runs.
+      operationId: list_runs
+      parameters:
+      - name: limit
+        in: query
+        description: Maximum number of runs to return (1..=200, default 50).
+        required: false
+        schema:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
+      responses:
+        '200':
+          description: Workflow runs list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunListResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '422':
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
+    post:
+      tags:
+      - runs
+      summary: Submit a new workflow run idempotently under `(principal, Idempotency-Key)`.
+      operationId: create_run
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: Client-generated idempotency key scoped per authenticated principal
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRunApiRequest'
+        required: true
+      responses:
+        '200':
+          description: Idempotent replay of an existing workflow run
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunResponse'
+        '201':
+          description: Workflow run created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunResponse'
+        '400':
+          description: Bad request or missing Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Idempotency payload conflict or request in progress
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int64
+                minimum: 0
+              description: Seconds to wait when an identical idempotency key is still in progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '413':
+          description: Request body exceeds maximum size
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
+  /v1/runs/{run_id}:
+    get:
+      tags:
+      - runs
+      summary: Fetch a workflow run together with its tasks and latest approval gate.
+      operationId: get_run_detail
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Workflow run detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunDetailResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Workflow run not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
+  /v1/runs/{run_id}/approvals/decision:
+    post:
+      tags:
+      - approvals
+      summary: Approve or reject the pending approval gate for a workflow run.
+      description: The reviewer identity is always derived from the authenticated Bearer principal.
+      operationId: decide_approval
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        description: Client-generated idempotency key
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecideApprovalApiRequest'
+        required: true
+      responses:
+        '200':
+          description: Approval decision recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalResponse'
+        '400':
+          description: Bad request or missing Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Workflow run not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: No pending approval gate, idempotency conflict, or request in progress
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int64
+                minimum: 0
+              description: Seconds to wait when an identical idempotency key is still in progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
+  /v1/runs/{run_id}/artifacts:
+    get:
+      tags:
+      - artifacts
+      summary: List artifact metadata for a workflow run without loading binary bodies.
+      operationId: list_artifacts
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Artifact metadata summaries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactListResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Workflow run not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
+  /v1/runs/{run_id}/artifacts/{artifact_id}:
+    get:
+      tags:
+      - artifacts
+      summary: Download raw artifact bytes for a workflow run.
+      operationId: download_artifact
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: artifact_id
+        in: path
+        description: Artifact UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Raw artifact payload
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: Attachment disposition with sanitized filename
+            ETag:
+              schema:
+                type: string
+              description: SHA-256 content digest
+            X-Content-Type-Options:
+              schema:
+                type: string
+              description: Always `nosniff`
+          content:
+            application/octet-stream:
+              schema:
+                type: array
+                items:
+                  type: integer
+                  format: int32
+                  minimum: 0
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Artifact not found for this run
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
+  /v1/runs/{run_id}/events:
+    get:
+      tags:
+      - runs
+      summary: Fetch paginated append-only events for a workflow run.
+      operationId: list_events
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: after_seq
+        in: query
+        description: Return events with `seq > after_seq` (default 0).
+        required: false
+        schema:
+          type:
+          - integer
+          - 'null'
+          format: int64
+      - name: limit
+        in: query
+        description: Maximum number of events per page (1..=500, default 100).
+        required: false
+        schema:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
+      responses:
+        '200':
+          description: Paginated run events
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventListResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Workflow run not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '422':
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
+  /v1/runs/{run_id}/plan:
+    get:
+      tags:
+      - approvals
+      summary: Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for a run.
+      operationId: get_plan
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Latest plan artifact and approval metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Workflow run or plan approval not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
+components:
+  schemas:
+    ApprovalBindingResponse:
+      type: object
+      description: Wire representation of `ApprovalBinding`.
+      required:
+      - plan_artifact_id
+      - plan_sha256
+      - base_commit_sha
+      - workflow_sha256
+      properties:
+        base_commit_sha:
+          type: string
+        plan_artifact_id:
+          type: string
+          format: uuid
+        plan_sha256:
+          type: string
+        workflow_sha256:
+          type: string
+    ApprovalResponse:
+      type: object
+      description: Wire representation of `ApprovalRequest`.
+      required:
+      - id
+      - run_id
+      - task_id
+      - binding
+      - prompt
+      - status
+      - created_at
+      - expires_at
+      properties:
+        binding:
+          $ref: '#/components/schemas/ApprovalBindingResponse'
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        feedback:
+          type:
+          - string
+          - 'null'
+        id:
+          type: string
+          format: uuid
+        prompt:
+          type: string
+        resolved_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        reviewer:
+          type:
+          - string
+          - 'null'
+        run_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+        task_id:
+          type: string
+          format: uuid
+    ArtifactListResponse:
+      type: object
+      description: Response body for `GET /v1/runs/{run_id}/artifacts`.
+      required:
+      - artifacts
+      properties:
+        artifacts:
+          type: array
+          items:
+            $ref: '#/components/schemas/ArtifactSummaryResponse'
+    ArtifactSummaryResponse:
+      type: object
+      description: Wire representation of an `ArtifactSummary` (no binary payload).
+      required:
+      - id
+      - run_id
+      - task_id
+      - logical_path
+      - content_type
+      - sha256
+      - size_bytes
+      - created_at
+      properties:
+        content_type:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        id:
+          type: string
+          format: uuid
+        logical_path:
+          type: string
+        run_id:
+          type: string
+          format: uuid
+        sha256:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        task_id:
+          type: string
+          format: uuid
+    CreateRunApiRequest:
+      type: object
+      description: Request body for `POST /v1/runs`.
+      required:
+      - repo_url
+      - base_commit_sha
+      - prompt
+      properties:
+        base_commit_sha:
+          type: string
+        limits:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/RunLimitsApiDto'
+        model:
+          type:
+          - string
+          - 'null'
+        prompt:
+          type: string
+        repo_url:
+          type: string
+        verify_command:
+          type: array
+          items:
+            type: string
+        workflow_name:
+          type:
+          - string
+          - 'null'
+          description: Workflow name; defaults server-side to `"walking-skeleton"`.
+        workflow_yaml:
+          type:
+          - string
+          - 'null'
+          description: Workflow definition YAML; defaults server-side to the walking-skeleton definition.
+      additionalProperties: false
+    DecideApprovalApiRequest:
+      oneOf:
+      - type: object
+        required:
+        - decision
+        properties:
+          comment:
+            type:
+            - string
+            - 'null'
+          decision:
+            type: string
+            enum:
+            - approve
+      - type: object
+        required:
+        - feedback
+        - decision
+        properties:
+          decision:
+            type: string
+            enum:
+            - reject
+          feedback:
+            type: string
+      description: Request body for `POST /v1/runs/{run_id}/approvals/decision`.
+    EventListResponse:
+      type: object
+      description: Response body for `GET /v1/runs/{run_id}/events`.
+      required:
+      - events
+      - next_after_seq
+      - has_more
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/EventResponse'
+        has_more:
+          type: boolean
+        next_after_seq:
+          type: integer
+          format: int64
+    EventResponse:
+      type: object
+      description: Wire representation of a `RunEvent`.
+      required:
+      - seq
+      - run_id
+      - event_type
+      - payload_json
+      - created_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        event_type:
+          type: string
+        payload_json: {}
+        run_id:
+          type: string
+          format: uuid
+        seq:
+          type: integer
+          format: int64
+        task_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    HealthResponse:
+      type: object
+      description: Health probe response body for `/healthz` and `/readyz`.
+      required:
+      - status
+      properties:
+        status:
+          type: string
+    PlanResponse:
+      type: object
+      description: Response body for `GET /v1/runs/{run_id}/plan`.
+      required:
+      - approval
+      - sha256
+      - content_type
+      - body_utf8
+      properties:
+        approval:
+          $ref: '#/components/schemas/ApprovalResponse'
+        body_utf8:
+          type: string
+          description: Lossy UTF-8 rendering of `plan.md`; exact raw bytes are available via the artifact download endpoint.
+        content_type:
+          type: string
+        sha256:
+          type: string
+    ProblemDetails:
+      type: object
+      description: RFC 9457 Problem Details response body (`application/problem+json`).
+      required:
+      - type
+      - title
+      - status
+      - detail
+      properties:
+        detail:
+          type: string
+          description: Human-readable explanation specific to this occurrence.
+        request_id:
+          type:
+          - string
+          - 'null'
+          description: Correlating request ID when available.
+        status:
+          type: integer
+          format: int32
+          description: HTTP status code.
+          minimum: 0
+        title:
+          type: string
+          description: Short, human-readable summary of the error type.
+        type:
+          type: string
+          description: Stable URN identifying the error category.
+    RunDetailResponse:
+      type: object
+      description: Response body for `GET /v1/runs/{run_id}`.
+      required:
+      - run
+      - tasks
+      properties:
+        latest_approval:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ApprovalResponse'
+        run:
+          $ref: '#/components/schemas/RunResponse'
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaskResponse'
+    RunLimitsApiDto:
+      type: object
+      description: Optional per-run budget overrides on `POST /v1/runs`.
+      properties:
+        max_active_seconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        max_agent_invocations:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
+        max_cost_usd:
+          type:
+          - number
+          - 'null'
+          format: double
+        max_repair_iterations:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
+        max_transitions:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
+        max_wall_clock_seconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+      additionalProperties: false
+    RunLimitsResponse:
+      type: object
+      description: Wire representation of `RunLimits`.
+      required:
+      - max_transitions
+      - max_agent_invocations
+      - max_repair_iterations
+      - max_cost_usd
+      - max_active_seconds
+      - max_wall_clock_seconds
+      properties:
+        max_active_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        max_agent_invocations:
+          type: integer
+          format: int32
+          minimum: 0
+        max_cost_usd:
+          type: number
+          format: double
+        max_repair_iterations:
+          type: integer
+          format: int32
+          minimum: 0
+        max_transitions:
+          type: integer
+          format: int32
+          minimum: 0
+        max_wall_clock_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+    RunListResponse:
+      type: object
+      description: Response body for `GET /v1/runs`.
+      required:
+      - runs
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: '#/components/schemas/RunResponse'
+    RunResponse:
+      type: object
+      description: Wire representation of a `WorkflowRun`.
+      required:
+      - id
+      - workflow_name
+      - workflow_sha256
+      - repo_url
+      - base_commit_sha
+      - prompt
+      - verify_command
+      - status
+      - limits
+      - transitions_count
+      - active_seconds
+      - cost_usd
+      - created_at
+      - updated_at
+      - wall_clock_deadline_at
+      properties:
+        active_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        base_commit_sha:
+          type: string
+        cost_usd:
+          type: number
+          format: double
+        created_at:
+          type: string
+          format: date-time
+        id:
+          type: string
+          format: uuid
+        limits:
+          $ref: '#/components/schemas/RunLimitsResponse'
+        model:
+          type:
+          - string
+          - 'null'
+        prompt:
+          type: string
+        repo_url:
+          type: string
+        status:
+          $ref: '#/components/schemas/RunStatusResponse'
+        transitions_count:
+          type: integer
+          format: int32
+          minimum: 0
+        updated_at:
+          type: string
+          format: date-time
+        verify_command:
+          type: array
+          items:
+            type: string
+        wall_clock_deadline_at:
+          type: string
+          format: date-time
+        workflow_name:
+          type: string
+        workflow_sha256:
+          type: string
+    RunStatusResponse:
+      oneOf:
+      - type: object
+        required:
+        - state
+        properties:
+          state:
+            type: string
+            enum:
+            - pending
+      - type: object
+        required:
+        - state
+        properties:
+          state:
+            type: string
+            enum:
+            - running
+      - type: object
+        required:
+        - approval_id
+        - state
+        properties:
+          approval_id:
+            type: string
+            format: uuid
+          state:
+            type: string
+            enum:
+            - waiting_approval
+      - type: object
+        required:
+        - state
+        properties:
+          state:
+            type: string
+            enum:
+            - succeeded
+      - type: object
+        required:
+        - error_code
+        - message
+        - state
+        properties:
+          error_code:
+            type: string
+          message:
+            type: string
+          state:
+            type: string
+            enum:
+            - failed
+      - type: object
+        required:
+        - state
+        properties:
+          state:
+            type: string
+            enum:
+            - cancelled
+      - type: object
+        required:
+        - state
+        properties:
+          state:
+            type: string
+            enum:
+            - timed_out
+      description: Wire representation of `RunStatus`.
+    TaskResponse:
+      type: object
+      description: Wire representation of a `WorkflowTask`.
+      required:
+      - id
+      - run_id
+      - state_name
+      - visit_index
+      - status
+      - idempotency_policy
+      - lease_epoch
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        id:
+          type: string
+          format: uuid
+        idempotency_policy:
+          type: string
+        input_revision_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        lease_epoch:
+          type: integer
+          format: int64
+        lease_expires_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        lease_owner:
+          type:
+          - string
+          - 'null'
+        next_run_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        output_revision_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        state_name:
+          type: string
+        status:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        visit_index:
+          type: integer
+          format: int32
+          minimum: 0
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: API Key
+      description: 'Bearer API key mapped to an authenticated principal (`Authorization: Bearer <token>`).'
+tags:
+- name: runs
+  description: Workflow run submission, inspection, and event pagination
+- name: approvals
+  description: Plan inspection and human-in-the-loop approval decisions
+- name: artifacts
+  description: Artifact metadata listing and raw downloads

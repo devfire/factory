@@ -1,0 +1,211 @@
+pub mod auth;
+pub mod client;
+pub mod dto;
+pub mod error;
+pub mod handlers;
+pub mod middleware;
+pub mod openapi;
+
+use std::iter::once;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::error_handling::HandleErrorLayer;
+use axum::http::header;
+use axum::middleware as axum_mw;
+use axum::routing::get;
+use factory_core::error::StoreError;
+use factory_core::ports::{ArtifactStore, Clock, RunStore};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceBuilder;
+use tower::limit::ConcurrencyLimitLayer;
+use tower::load_shed::LoadShedLayer;
+use tower::timeout::TimeoutLayer;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
+use tower_http::trace::TraceLayer;
+use tracing::{error, info};
+use utoipa::OpenApi;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+
+use crate::auth::{ApiKeyStore, require_bearer_auth};
+use crate::handlers::{approvals, artifacts, health, runs};
+use crate::middleware::{
+    MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
+};
+pub use crate::openapi::ApiDoc;
+
+/// Storage readiness probe abstraction so `factory-api` remains decoupled from `sqlx`.
+#[async_trait]
+pub trait ReadinessCheck: Send + Sync + 'static {
+    async fn check_ready(&self) -> Result<(), StoreError>;
+}
+
+/// Server configuration for `factory-api`.
+#[derive(Debug, Clone)]
+pub struct ApiConfig {
+    /// Whether `repo_url` may reference local paths / `file://` (default: `false`).
+    pub allow_local_repos: bool,
+    /// Global maximum concurrent in-flight HTTP requests before load-shedding with `503`.
+    pub max_concurrency: usize,
+    /// Per-request handler timeout before returning `504 Gateway Timeout`.
+    pub request_timeout: Duration,
+    /// Maximum time to wait for in-flight requests to finish during shutdown before truncating.
+    pub drain_timeout: Duration,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            allow_local_repos: false,
+            max_concurrency: 128,
+            request_timeout: Duration::from_secs(30),
+            drain_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Shared state injected into Axum handlers.
+#[derive(Clone)]
+pub struct ApiState {
+    pub run_store: Arc<dyn RunStore>,
+    pub artifact_store: Arc<dyn ArtifactStore>,
+    pub clock: Arc<dyn Clock>,
+    pub readiness: Arc<dyn ReadinessCheck>,
+    pub api_keys: Arc<ApiKeyStore>,
+    pub config: ApiConfig,
+    pub draining: Arc<AtomicBool>,
+}
+
+/// Errors returned by [`serve_with_graceful_shutdown`].
+#[derive(Debug, Error)]
+pub enum ServeError {
+    #[error("HTTP server I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("graceful shutdown drain exceeded {timeout:?}; remaining connections were truncated")]
+    DrainTimeout { timeout: Duration },
+}
+
+/// Builds the Axum router and the generated OpenAPI 3.1.0 specification atomically via `utoipa-axum`.
+pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::OpenApi) {
+    let api_keys = Arc::clone(&state.api_keys);
+    let max_concurrency = state.config.max_concurrency.max(1);
+    let request_timeout = state.config.request_timeout;
+
+    let (v1_router, mut openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(runs::create_run, runs::list_runs))
+        .routes(routes!(runs::get_run_detail))
+        .routes(routes!(runs::list_events))
+        .routes(routes!(approvals::get_plan))
+        .routes(routes!(approvals::decide_approval))
+        .routes(routes!(artifacts::list_artifacts))
+        .routes(routes!(artifacts::download_artifact))
+        .split_for_parts();
+
+    openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;
+
+    let v1_protected = v1_router
+        .with_state(state.clone())
+        .route_layer(axum_mw::from_fn_with_state(api_keys, require_bearer_auth));
+
+    let spec_yaml = Arc::new(
+        openapi
+            .to_yaml()
+            .unwrap_or_else(|e| format!("# OpenAPI YAML serialization failed: {e}\n")),
+    );
+    let spec_json = Arc::new(
+        serde_json::to_string_pretty(&openapi)
+            .unwrap_or_else(|e| format!("{{\"error\":\"OpenAPI JSON serialization failed: {e}\"}}")),
+    );
+
+    let public_routes = Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
+        .with_state(state)
+        .route(
+            "/openapi.yaml",
+            get(health::openapi_yaml).with_state(spec_yaml),
+        )
+        .route(
+            "/openapi.json",
+            get(health::openapi_json).with_state(spec_json),
+        );
+
+    let router = public_routes
+        .merge(v1_protected)
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(handle_tower_error))
+                .layer(LoadShedLayer::new())
+                .layer(ConcurrencyLimitLayer::new(max_concurrency))
+                .layer(TimeoutLayer::new(request_timeout))
+                .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
+        )
+        .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .layer(SetSensitiveRequestHeadersLayer::new(once(
+            header::AUTHORIZATION,
+        )))
+        .layer(axum_mw::from_fn(request_id_middleware));
+
+    (router, openapi)
+}
+
+/// Builds the Axum router without returning the OpenAPI struct.
+pub fn build_router(state: ApiState) -> Router {
+    build_router_and_openapi(state).0
+}
+
+/// Runs the Axum HTTP server until `cancel` triggers, then flips `/readyz` to `503` and waits up to
+/// `drain_timeout` for in-flight requests to finish.
+///
+/// If `drain_timeout` expires before in-flight requests finish, the server future is dropped—truncating
+/// remaining connections—and [`ServeError::DrainTimeout`] is returned so the process exits non-zero.
+pub async fn serve_with_graceful_shutdown(
+    listener: TcpListener,
+    router: Router,
+    draining: Arc<AtomicBool>,
+    drain_timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(), ServeError> {
+    let shutdown_draining = Arc::clone(&draining);
+    let shutdown_cancel = cancel.clone();
+
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        shutdown_cancel.cancelled().await;
+        shutdown_draining.store(true, Ordering::Release);
+        info!("shutdown signal received; readiness flipped to 503, draining in-flight requests");
+    });
+
+    let mut server_fut = Box::pin(std::future::IntoFuture::into_future(server));
+
+    tokio::select! {
+        res = &mut server_fut => {
+            res.map_err(ServeError::Io)
+        }
+        () = cancel.cancelled() => {
+            draining.store(true, Ordering::Release);
+            match tokio::time::timeout(drain_timeout, server_fut).await {
+                Ok(Ok(())) => {
+                    info!("HTTP server drained cleanly");
+                    Ok(())
+                }
+                Ok(Err(err)) => Err(ServeError::Io(err)),
+                Err(_) => {
+                    error!(
+                        drain_timeout_ms = drain_timeout.as_millis(),
+                        "HTTP server drain deadline expired; truncating remaining in-flight connections"
+                    );
+                    Err(ServeError::DrainTimeout {
+                        timeout: drain_timeout,
+                    })
+                }
+            }
+        }
+    }
+}
