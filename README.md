@@ -27,7 +27,7 @@ Factory uses a ports-and-adapters (hexagonal) workspace layout so domain logic, 
 | [`factory-harness`](crates/factory-harness) | `BubblewrapRunner` (`bwrap` namespace isolation, git checkout, `omp` invocation, bounded artifact I/O) |
 | [`factory-api`](crates/factory-api) | Axum REST API (`/v1/...`), OpenAPI (`utoipa`), constant-time Bearer auth, body/concurrency/timeout/load-shedding layers, HTTP client |
 | [`factory-web`](crates/factory-web) | Embedded HTML UI (`/ui`), Bearer/Basic auth, `SanitizedHtml` Markdown rendering, resumable SSE stream, Prometheus RED & domain metrics (`/metrics`) |
-| [`factory-cli`](crates/factory-cli) | Single `factory` binary exposing `dev`, `serve`, `worker`, `migrate`, and client subcommands (`run`, `status`, `plan`, `approve`, `reject`, `events`, `validate`) |
+| [`factory`](crates/factory) | Single `factory` binary exposing `dev`, `serve`, `worker`, `migrate`, and client subcommands (`run`, `status`, `plan`, `approve`, `reject`, `events`, `validate`) |
 
 ### Operational Highlights
 - **Single binary, three runtime roles**: Run `factory dev` locally (HTTP API + Web UI + worker in one process with a shared `CancellationToken` and deadline-bounded drain), or split `factory serve` and `factory worker` replicas in production.
@@ -49,7 +49,7 @@ export DATABASE_URL="postgres://factory:factory_dev_password@127.0.0.1:5432/fact
 
 ### 2. Run Database Migrations
 ```bash
-cargo run -p factory-cli -- migrate
+cargo run -p factory -- migrate
 ```
 
 ### 3. Start the Local Control Plane & Worker
@@ -57,7 +57,7 @@ cargo run -p factory-cli -- migrate
 ```bash
 export FACTORY_API_KEYS="alice:dev-secret-token"
 
-cargo run -p factory-cli -- dev \
+cargo run -p factory -- dev \
   --bind 127.0.0.1:8080 \
   --allow-local-repos
 ```
@@ -77,20 +77,20 @@ cargo run -p factory-cli -- dev \
   export FACTORY_API_KEY="dev-secret-token"
 
   # Submit a run against a local repo (requires --allow-local-repos on the server)
-  cargo run -p factory-cli -- run \
+  cargo run -p factory -- run \
     --repo /path/to/your/repo \
     --base-commit HEAD \
     --prompt "Add input validation to the config loader" \
     --verify cargo --verify test
 
   # Inspect status, generated plan, and event log
-  cargo run -p factory-cli -- status <RUN_ID>
-  cargo run -p factory-cli -- plan <RUN_ID>
-  cargo run -p factory-cli -- events <RUN_ID>
+  cargo run -p factory -- status <RUN_ID>
+  cargo run -p factory -- plan <RUN_ID>
+  cargo run -p factory -- events <RUN_ID>
 
   # Approve or reject a pending plan gate
-  cargo run -p factory-cli -- approve <RUN_ID> --comment "Looks good"
-  cargo run -p factory-cli -- reject <RUN_ID> --feedback "Please cover empty inputs"
+  cargo run -p factory -- approve <RUN_ID> --comment "Looks good"
+  cargo run -p factory -- reject <RUN_ID> --feedback "Please cover empty inputs"
   ```
 
 ### Running Tests

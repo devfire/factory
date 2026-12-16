@@ -1,5 +1,5 @@
 [package]
-name = "factory-cli"
+name = "factory"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

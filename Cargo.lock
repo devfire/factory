@@ -702,6 +702,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "clap",
+ "factory-api",
+ "factory-core",
+ "factory-dsl",
+ "factory-harness",
+ "factory-store-pg",
+ "factory-web",
+ "secrecy",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "factory-api"
 version = "0.1.0"
 dependencies = [
@@ -732,30 +756,6 @@ dependencies = [
  "utoipa-axum",
  "uuid",
  "wiremock",
-]
-
-[[package]]
-name = "factory-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "clap",
- "factory-api",
- "factory-core",
- "factory-dsl",
- "factory-harness",
- "factory-store-pg",
- "factory-web",
- "secrecy",
- "serde_json",
- "sqlx",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

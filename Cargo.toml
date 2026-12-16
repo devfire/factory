@@ -7,7 +7,7 @@ members = [
     "crates/factory-harness",
     "crates/factory-api",
     "crates/factory-web",
-    "crates/factory-cli",
+    "crates/factory",
 ]
 exclude = ["crates/factory-dsl/fuzz"]
 
