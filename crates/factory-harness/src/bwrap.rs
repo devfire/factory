@@ -142,7 +142,7 @@ impl HarnessRunner for BubblewrapRunner {
         // /etc/resolv.conf is commonly a symlink into /run (systemd-resolved
         // stub); bind its target too or DNS resolution fails in the sandbox.
         if let Ok(target) = std::fs::canonicalize("/etc/resolv.conf")
-            && target != PathBuf::from("/etc/resolv.conf")
+            && target.as_os_str() != std::ffi::OsStr::new("/etc/resolv.conf")
             && let Some(target_str) = target.to_str()
         {
             cmd.args(["--ro-bind", target_str, target_str]);
@@ -152,6 +152,27 @@ impl HarnessRunner for BubblewrapRunner {
                 .arg(&self.config.omp_bin)
                 .arg(OMP_SANDBOX_PATH);
         }
+
+        // Verify (Command) steps run the principal-supplied verify command,
+        // which commonly needs the host Rust toolchain (cargo/rustc are
+        // rustup shims under ~/.cargo with toolchains in ~/.rustup).
+        let is_command = matches!(req.command, HarnessCommand::Command { .. });
+        let host_home = std::env::var_os("HOME").map(PathBuf::from);
+        let cargo_bind = if is_command {
+            host_home.as_ref().map(|h| h.join(".cargo")).filter(|p| p.is_dir())
+        } else {
+            None
+        };
+        let rustup_bind = if is_command {
+            host_home.as_ref().map(|h| h.join(".rustup")).filter(|p| p.is_dir())
+        } else {
+            None
+        };
+        let path_env = if cargo_bind.is_some() {
+            "/home/sandbox/.cargo/bin:/opt/factory/bin:/usr/bin:/bin"
+        } else {
+            "/opt/factory/bin:/usr/bin:/bin"
+        };
 
         let ws_bind_flag = match req.workspace_mode {
             WorkspaceMode::ReadOnly => "--ro-bind",
@@ -182,8 +203,14 @@ impl HarnessRunner for BubblewrapRunner {
             "/home/sandbox",
             "--setenv",
             "PATH",
-            "/opt/factory/bin:/usr/bin:/bin",
+            path_env,
         ]);
+        if let Some(cargo_dir) = &cargo_bind {
+            cmd.arg("--bind").arg(cargo_dir).arg("/home/sandbox/.cargo");
+        }
+        if let Some(rustup_dir) = &rustup_bind {
+            cmd.arg("--bind").arg(rustup_dir).arg("/home/sandbox/.rustup");
+        }
 
         match req.network_access {
             NetworkAccess::Disabled => {
