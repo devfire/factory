@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
-use factory_core::model::{ApprovalBinding, IdempotencyPolicy, RunStatus, StepKind};
+use factory_core::model::{ApprovalBinding, IdempotencyPolicy, RunStatus};
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, NextRunAction, ScheduleRetryTransition,
 };
@@ -109,6 +109,7 @@ impl PgStore {
         match transition.next {
             NextRunAction::ScheduleTask {
                 state_name: next_state,
+                idempotency_policy,
                 input_json,
                 use_output_revision,
             } => {
@@ -117,10 +118,19 @@ impl PgStore {
                 } else {
                     prev_input_rev
                 };
-                schedule_next_task_tx(&mut tx, &metrics, &next_state, next_rev, input_json, now)
-                    .await?;
+                schedule_next_task_tx(
+                    &mut tx,
+                    &metrics,
+                    &next_state,
+                    idempotency_policy,
+                    next_rev,
+                    input_json,
+                    now,
+                )
+                .await?;
             }
             NextRunAction::WaitForApproval {
+                state_name: gate_state,
                 binding,
                 prompt,
                 timeout,
@@ -128,6 +138,7 @@ impl PgStore {
                 enter_approval_wait_tx(
                     &mut tx,
                     &metrics,
+                    &gate_state,
                     prev_input_rev,
                     binding,
                     &prompt,
@@ -259,6 +270,7 @@ async fn schedule_next_task_tx(
     tx: &mut Transaction<'_, Postgres>,
     metrics: &RunMetricsDelta,
     next_state: &StateName,
+    policy: IdempotencyPolicy,
     next_rev: Option<Uuid>,
     input_json: serde_json::Value,
     now: DateTime<Utc>,
@@ -273,8 +285,6 @@ async fn schedule_next_task_tx(
     .await
     .map_err(map_sqlx_err)?;
     let cnt: i32 = count_row.try_get("cnt").map_err(map_sqlx_err)?;
-    let policy = StepKind::from_state_name(next_state.as_str())
-        .map_or(IdempotencyPolicy::SafeToRepeat, |k| k.idempotency_policy());
     let next_task_id = TaskId::new();
 
     sqlx::query(
@@ -313,9 +323,11 @@ async fn schedule_next_task_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enter_approval_wait_tx(
     tx: &mut Transaction<'_, Postgres>,
     metrics: &RunMetricsDelta,
+    gate_state: &StateName,
     prev_input_rev: Option<Uuid>,
     binding: ApprovalBinding,
     prompt: &str,
@@ -335,7 +347,7 @@ async fn enter_approval_wait_tx(
     )
     .bind(gate_task_id.as_uuid())
     .bind(metrics.run_id.as_uuid())
-    .bind(StepKind::WaitForApproval.as_state_name())
+    .bind(gate_state.as_str())
     .bind(prev_input_rev)
     .bind(serde_json::json!({ "approval_id": approval_id }))
     .bind(now)

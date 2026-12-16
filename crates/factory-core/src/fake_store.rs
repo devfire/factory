@@ -1,12 +1,13 @@
+use crate::dsl_exec;
 use crate::error::{DomainError, StoreError};
 use crate::ids::{
     ApprovalId, ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch,
-    RelativeArtifactPath, RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
+    RelativeArtifactPath, RevisionId, RunId, Sha256Hex, TaskId, WorkerId,
 };
 use crate::model::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, ClaimedTask,
     CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent,
-    RunStatus, StepKind, TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    RunStatus, TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use crate::ports::{
     ArtifactStore, CompleteTaskTransition, FailTaskTransition, MAX_EVENTS_PAGE_QUERY,
@@ -107,14 +108,17 @@ impl RunStore for FakeStore {
             return Ok(IdempotentOutcome::Replayed(run));
         }
 
+        let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&req.workflow_yaml)?;
+        let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
+
         let run_id = RunId::new();
-        let workflow_sha256 = Sha256Hex::digest_bytes(req.workflow_yaml.as_bytes());
         let wall_secs = i64::try_from(req.limits.max_wall_clock_seconds).unwrap_or(i64::MAX);
         let wall_clock_deadline_at = now + ChronoDuration::seconds(wall_secs);
 
         let run = WorkflowRun {
             id: run_id,
             workflow_name: req.workflow_name.clone(),
+            workflow_yaml: req.workflow_yaml.clone(),
             workflow_sha256,
             repo_url: req.repo_url.clone(),
             base_commit_sha: req.base_commit_sha.clone(),
@@ -144,14 +148,13 @@ impl RunStore for FakeStore {
         };
 
         let task_id = TaskId::new();
-        let draft_state = StateName::parse(StepKind::DraftPlan.as_state_name())?;
         let task = WorkflowTask {
             id: task_id,
             run_id,
-            state_name: draft_state,
+            state_name: initial_state,
             visit_index: 1,
             status: TaskStatus::Ready,
-            idempotency_policy: StepKind::DraftPlan.idempotency_policy(),
+            idempotency_policy: initial_policy,
             input_revision_id: Some(base_rev_id),
             output_revision_id: None,
             input_json: serde_json::json!({ "prompt": req.prompt }),
@@ -432,6 +435,7 @@ impl RunStore for FakeStore {
         match transition.next {
             NextRunAction::ScheduleTask {
                 state_name: next_state,
+                idempotency_policy: policy,
                 input_json,
                 use_output_revision,
             } => {
@@ -441,10 +445,6 @@ impl RunStore for FakeStore {
                     .filter(|t| t.run_id == transition.run_id && t.state_name == next_state)
                     .count();
                 let visit_index = u32::try_from(prior_visits.saturating_add(1)).unwrap_or(u32::MAX);
-                let policy = StepKind::from_state_name(next_state.as_str())
-                    .map_or(crate::model::IdempotencyPolicy::SafeToRepeat, |k| {
-                        k.idempotency_policy()
-                    });
                 let next_task_id = TaskId::new();
                 state.tasks.insert(
                     next_task_id,
@@ -483,13 +483,13 @@ impl RunStore for FakeStore {
                 run.updated_at = now;
             }
             NextRunAction::WaitForApproval {
+                state_name: gate_state,
                 binding,
                 prompt,
                 timeout,
             } => {
                 let approval_id = ApprovalId::new();
                 let approval_task_id = TaskId::new();
-                let gate_state = StateName::parse(StepKind::WaitForApproval.as_state_name())?;
                 let timeout_secs = i64::try_from(timeout.as_secs()).unwrap_or(86_400);
                 let expires_at = now + ChronoDuration::seconds(timeout_secs);
 
@@ -501,7 +501,7 @@ impl RunStore for FakeStore {
                         state_name: gate_state,
                         visit_index: 1,
                         status: TaskStatus::WaitingApproval,
-                        idempotency_policy: StepKind::WaitForApproval.idempotency_policy(),
+                        idempotency_policy: IdempotencyPolicy::SafeToRepeat,
                         input_revision_id: prev_input_rev_id,
                         output_revision_id: None,
                         input_json: serde_json::json!({ "approval_id": approval_id }),
@@ -806,14 +806,24 @@ impl RunStore for FakeStore {
             (snap, task_id, rev_id)
         };
 
-        if let Some(gate_task) = state.tasks.get_mut(&approval_task_id) {
+        let gate_state_name = if let Some(gate_task) = state.tasks.get_mut(&approval_task_id) {
             gate_task.status = TaskStatus::Succeeded;
             gate_task.updated_at = now;
-        }
+            gate_task.state_name.as_str().to_owned()
+        } else {
+            return Err(StoreError::TaskNotFound(approval_task_id));
+        };
 
-        let (next_step, input_json, event_type) = match decision {
+        let workflow_yaml = state
+            .runs
+            .get(&run_id)
+            .ok_or(StoreError::RunNotFound(run_id))?
+            .workflow_yaml
+            .clone();
+        let (workflow, _) = dsl_exec::parse_workflow(&workflow_yaml)?;
+        let (approved, input_json, event_type) = match decision {
             ApprovalDecision::Approve { .. } => (
-                StepKind::Implement,
+                true,
                 serde_json::json!({
                     "approval_id": approval_snapshot.id,
                     "binding": approval_snapshot.binding,
@@ -821,7 +831,7 @@ impl RunStore for FakeStore {
                 "ApprovalGranted",
             ),
             ApprovalDecision::Reject { feedback } => (
-                StepKind::DraftPlan,
+                false,
                 serde_json::json!({
                     "approval_feedback": feedback,
                     "rejected_approval_id": approval_snapshot.id,
@@ -829,8 +839,8 @@ impl RunStore for FakeStore {
                 "ApprovalRejected",
             ),
         };
-
-        let next_state_name = StateName::parse(next_step.as_state_name())?;
+        let (next_state_name, next_policy) =
+            dsl_exec::approval_decision_target(&workflow, &gate_state_name, approved)?;
         let prior_visits = state
             .tasks
             .values()
@@ -845,7 +855,7 @@ impl RunStore for FakeStore {
                 state_name: next_state_name,
                 visit_index: u32::try_from(prior_visits.saturating_add(1)).unwrap_or(u32::MAX),
                 status: TaskStatus::Ready,
-                idempotency_policy: next_step.idempotency_policy(),
+                idempotency_policy: next_policy,
                 input_revision_id: input_rev_id,
                 output_revision_id: None,
                 input_json,

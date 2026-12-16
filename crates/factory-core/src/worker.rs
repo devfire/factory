@@ -1,16 +1,16 @@
-use crate::error::{DomainError, StoreError};
-use crate::ids::{
-    ExternalExecutionId, RelativeArtifactPath, StateName, WorkerId,
-};
+use crate::dsl_exec;
+use crate::error::StoreError;
+use crate::ids::{ExternalExecutionId, WorkerId};
 use crate::model::{
-    ApprovalBinding, ClaimedTask, HarnessCommand, HarnessRequest, IdempotencyPolicy,
-    NetworkAccess, RetryPolicy, RunStatus, StepKind, TaskOutcome, TaskStatus, WorkspaceMode,
+    ApprovalBinding, ClaimedTask, IdempotencyPolicy, RetryPolicy, RunStatus, TaskOutcome,
+    TaskStatus,
 };
 use crate::ports::{
     ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, HarnessRunner,
     NewWorkspaceRevision, NextRunAction, RunStore, ScheduleRetryTransition, SweepReport,
 };
 use chrono::{Duration as ChronoDuration, Utc};
+use factory_dsl::{StateDef, TaskState, WorkflowDef};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -205,48 +205,214 @@ async fn execute_claimed_task(
     cancel: CancellationToken,
 ) -> Result<(), StoreError> {
     let run_id = claimed.run.id;
-    let task_id = claimed.task.id;
     let state_name = claimed.task.state_name.clone();
-    let step_kind = match StepKind::from_state_name(state_name.as_str()) {
-        Some(kind) => kind,
-        None => {
-            store
-                .fail_task_fenced(
-                    FailTaskTransition {
-                        run_id,
-                        task_id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
-                        task_status: TaskStatus::Failed,
-                        error_code: "UnknownState".to_owned(),
-                        message: format!("unsupported state `{state_name}`"),
-                    },
-                    clock.now(),
-                )
-                .await?;
-            return Ok(());
-        }
-    };
 
     // Enforce transition budget before executing.
     if claimed.run.transitions_count >= claimed.run.limits.max_transitions {
-        store
-            .fail_task_fenced(
-                FailTaskTransition {
-                    run_id,
-                    task_id,
-                    lease_owner: claimed.lease_owner.clone(),
-                    lease_epoch: claimed.lease_epoch,
-                    task_status: TaskStatus::Failed,
-                    error_code: "BudgetExceeded".to_owned(),
-                    message: "max_transitions exceeded".to_owned(),
+        return fail_claimed(
+            store.as_ref(),
+            &claimed,
+            TaskStatus::Failed,
+            "BudgetExceeded",
+            "max_transitions exceeded".to_owned(),
+            clock.now(),
+        )
+        .await;
+    }
+
+    let (workflow, _) = match dsl_exec::parse_workflow(&claimed.run.workflow_yaml) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return fail_claimed(
+                store.as_ref(),
+                &claimed,
+                TaskStatus::Failed,
+                "InvalidWorkflow",
+                err.to_string(),
+                clock.now(),
+            )
+            .await;
+        }
+    };
+
+    let Some(state_def) = workflow.states.get(state_name.as_str()) else {
+        return fail_claimed(
+            store.as_ref(),
+            &claimed,
+            TaskStatus::Failed,
+            "UnknownState",
+            format!("unsupported state `{state_name}`"),
+            clock.now(),
+        )
+        .await;
+    };
+
+    match state_def {
+        StateDef::Task(task_state) => {
+            execute_dsl_task_state(
+                config,
+                store,
+                artifacts,
+                harness,
+                clock,
+                &claimed,
+                &workflow,
+                task_state,
+                cancel,
+            )
+            .await
+        }
+        StateDef::Pass(pass) => {
+            let output_json = pass
+                .result
+                .clone()
+                .unwrap_or_else(|| claimed.task.input_json.clone());
+            let next = dsl_exec::resolve_next_action(
+                &workflow,
+                artifacts,
+                &claimed,
+                dsl_exec::NextTransitionInput {
+                    next_target: pass.next.as_deref(),
+                    end: pass.end,
+                    output_json: output_json.clone(),
+                    use_output_revision: false,
+                    just_stored: &[],
+                },
+            )
+            .await?;
+            complete_claimed(store.as_ref(), &claimed, output_json, None, 0.0, 0, next, clock.now())
+                .await
+        }
+        StateDef::Choice(choice) => {
+            let mut ctx = claimed.task.input_json.clone();
+            if let Some(obj) = ctx.as_object_mut() {
+                obj.insert(
+                    "visit_index".to_owned(),
+                    serde_json::json!(claimed.task.visit_index),
+                );
+            }
+            match factory_dsl::eval_choice(state_name.as_str(), choice, &ctx) {
+                Ok(target) => {
+                    let next = dsl_exec::resolve_next_action(
+                        &workflow,
+                        artifacts,
+                        &claimed,
+                        dsl_exec::NextTransitionInput {
+                            next_target: Some(&target),
+                            end: false,
+                            output_json: claimed.task.input_json.clone(),
+                            use_output_revision: false,
+                            just_stored: &[],
+                        },
+                    )
+                    .await?;
+                    complete_claimed(
+                        store.as_ref(),
+                        &claimed,
+                        serde_json::json!({ "chosen": target }),
+                        None,
+                        0.0,
+                        0,
+                        next,
+                        clock.now(),
+                    )
+                    .await
+                }
+                Err(err) => {
+                    fail_claimed(
+                        store.as_ref(),
+                        &claimed,
+                        TaskStatus::Failed,
+                        "NoMatchingChoice",
+                        err.to_string(),
+                        clock.now(),
+                    )
+                    .await
+                }
+            }
+        }
+        StateDef::WaitForApproval(wait) => {
+            let summaries = artifacts.list_artifact_summaries(run_id).await?;
+            let rel = crate::ids::RelativeArtifactPath::parse(&wait.plan_artifact)?;
+            let Some(summary) = summaries.iter().rev().find(|s| s.logical_path == rel) else {
+                return fail_claimed(
+                    store.as_ref(),
+                    &claimed,
+                    TaskStatus::Failed,
+                    "MissingArtifact",
+                    format!("wait_for_approval artifact `{}` not found", wait.plan_artifact),
+                    clock.now(),
+                )
+                .await;
+            };
+            let binding = ApprovalBinding {
+                plan_artifact_id: summary.id,
+                plan_sha256: summary.sha256.clone(),
+                base_commit_sha: claimed.run.base_commit_sha.clone(),
+                workflow_sha256: claimed.run.workflow_sha256.clone(),
+            };
+            let next = NextRunAction::WaitForApproval {
+                state_name: state_name.clone(),
+                binding,
+                prompt: wait.prompt.clone(),
+                timeout: Duration::from_secs(wait.timeout_secs),
+            };
+            complete_claimed(
+                store.as_ref(),
+                &claimed,
+                serde_json::json!({}),
+                None,
+                0.0,
+                0,
+                next,
+                clock.now(),
+            )
+            .await
+        }
+        StateDef::Succeed(_) => {
+            complete_claimed(
+                store.as_ref(),
+                &claimed,
+                claimed.task.input_json.clone(),
+                None,
+                0.0,
+                0,
+                NextRunAction::FinishRun {
+                    status: RunStatus::Succeeded,
                 },
                 clock.now(),
             )
-            .await?;
-        return Ok(());
+            .await
+        }
+        StateDef::Fail(fail) => {
+            fail_claimed(
+                store.as_ref(),
+                &claimed,
+                TaskStatus::Failed,
+                &fail.error_code,
+                fail.cause.clone(),
+                clock.now(),
+            )
+            .await
+        }
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_dsl_task_state(
+    config: &WorkerConfig,
+    store: Arc<dyn RunStore>,
+    artifacts: &dyn ArtifactStore,
+    harness: &dyn HarnessRunner,
+    clock: Arc<dyn Clock>,
+    claimed: &ClaimedTask,
+    workflow: &WorkflowDef,
+    task_state: &TaskState,
+    cancel: CancellationToken,
+) -> Result<(), StoreError> {
+    let run_id = claimed.run.id;
+    let task_id = claimed.task.id;
+    let state_name = &claimed.task.state_name;
     let started_at = clock.now();
     let external_id = ExternalExecutionId::for_attempt(run_id, task_id, claimed.task.visit_index);
     let attempt = store
@@ -259,7 +425,14 @@ async fn execute_claimed_task(
         )
         .await?;
 
-    let req = match build_harness_request(config, artifacts, &claimed, &step_kind, &external_id).await
+    let req = match dsl_exec::build_task_harness_request(
+        config.step_timeout,
+        artifacts,
+        claimed,
+        task_state,
+        &external_id,
+    )
+    .await
     {
         Ok(req) => req,
         Err(err) => {
@@ -273,21 +446,15 @@ async fn execute_claimed_task(
                     clock.now(),
                 )
                 .await?;
-            store
-                .fail_task_fenced(
-                    FailTaskTransition {
-                        run_id,
-                        task_id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
-                        task_status: TaskStatus::Failed,
-                        error_code: "PrepareFailed".to_owned(),
-                        message: err.to_string(),
-                    },
-                    clock.now(),
-                )
-                .await?;
-            return Ok(());
+            return fail_claimed(
+                store.as_ref(),
+                claimed,
+                TaskStatus::Failed,
+                "PrepareFailed",
+                err.to_string(),
+                clock.now(),
+            )
+            .await;
         }
     };
 
@@ -304,7 +471,11 @@ async fn execute_claimed_task(
     let hb_stop = CancellationToken::new();
     let lease_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hb_handle = {
-        let (store_hb, clock_hb, owner_hb) = (Arc::clone(&store), Arc::clone(&clock), claimed.lease_owner.clone());
+        let (store_hb, clock_hb, owner_hb) = (
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            claimed.lease_owner.clone(),
+        );
         let (stop, exec_c, lost) = (hb_stop.clone(), exec_cancel.clone(), Arc::clone(&lease_lost));
         let (ttl, epoch) = (config.lease_ttl, claimed.lease_epoch);
         let interval = (ttl / 3).max(Duration::from_millis(100));
@@ -337,384 +508,310 @@ async fn execute_claimed_task(
 
     match outcome_res {
         Ok(outcome) => {
-            store.record_attempt_finished(attempt.id, "completed", Some(outcome.exit_code), outcome.cost_usd, None, finished_at).await?;
-            handle_step_outcome(config, store.as_ref(), artifacts, &claimed, &step_kind, outcome, active_delta, finished_at).await
+            store
+                .record_attempt_finished(
+                    attempt.id,
+                    "completed",
+                    Some(outcome.exit_code),
+                    outcome.cost_usd,
+                    None,
+                    finished_at,
+                )
+                .await?;
+            handle_task_outcome(
+                store.as_ref(),
+                artifacts,
+                claimed,
+                workflow,
+                task_state,
+                outcome,
+                active_delta,
+                finished_at,
+            )
+            .await
         }
         Err(herr) => {
             warn!(run_id = %run_id, task_id = %task_id, attempt = attempt.attempt_number, error = %herr, "harness execution failed");
-            store.record_attempt_finished(attempt.id, "failed", None, None, Some("HarnessError"), finished_at).await?;
+            store
+                .record_attempt_finished(
+                    attempt.id,
+                    "failed",
+                    None,
+                    None,
+                    Some("HarnessError"),
+                    finished_at,
+                )
+                .await?;
+
+            let retry_policy = dsl_exec::matching_retry_policy(&task_state.retry, "HarnessError")
+                .unwrap_or_else(|| config.retry_policy.clone());
 
             if herr.is_retryable()
                 && claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
-                && attempt.attempt_number < config.retry_policy.max_attempts
+                && attempt.attempt_number < retry_policy.max_attempts
             {
-                let delay_ms = i64::try_from(config.retry_policy.next_delay(attempt.attempt_number).as_millis()).unwrap_or(60_000);
+                let delay_ms = i64::try_from(retry_policy.next_delay(attempt.attempt_number).as_millis())
+                    .unwrap_or(60_000);
                 let next_run_at = finished_at + ChronoDuration::milliseconds(delay_ms);
                 if next_run_at < claimed.run.wall_clock_deadline_at {
-                    return store.schedule_retry_fenced(ScheduleRetryTransition {
-                        run_id, task_id, lease_owner: claimed.lease_owner.clone(), lease_epoch: claimed.lease_epoch,
-                        next_run_at, error_code: "HarnessError".to_owned(), message: herr.to_string(),
-                    }, finished_at).await;
+                    return store
+                        .schedule_retry_fenced(
+                            ScheduleRetryTransition {
+                                run_id,
+                                task_id,
+                                lease_owner: claimed.lease_owner.clone(),
+                                lease_epoch: claimed.lease_epoch,
+                                next_run_at,
+                                error_code: "HarnessError".to_owned(),
+                                message: herr.to_string(),
+                            },
+                            finished_at,
+                        )
+                        .await;
                 }
+            }
+
+            if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
+                && let Some(catch_target) = dsl_exec::matching_catch_target(task_state, "HarnessError")
+            {
+                return transition_to_catch(
+                    store.as_ref(),
+                    artifacts,
+                    claimed,
+                    workflow,
+                    catch_target,
+                    "HarnessError",
+                    herr.to_string(),
+                    0.0,
+                    active_delta,
+                    finished_at,
+                )
+                .await;
             }
 
             let task_status = match claimed.task.idempotency_policy {
                 IdempotencyPolicy::SafeToRepeat => TaskStatus::Failed,
                 IdempotencyPolicy::RequiresReconciliation => TaskStatus::OutcomeUnknown,
             };
-            store.fail_task_fenced(FailTaskTransition {
-                run_id, task_id, lease_owner: claimed.lease_owner.clone(), lease_epoch: claimed.lease_epoch,
-                task_status, error_code: "HarnessError".to_owned(), message: herr.to_string(),
-            }, finished_at).await
+            fail_claimed(
+                store.as_ref(),
+                claimed,
+                task_status,
+                "HarnessError",
+                herr.to_string(),
+                finished_at,
+            )
+            .await
         }
-    }
-}
-
-async fn build_harness_request(
-    config: &WorkerConfig,
-    artifacts: &dyn ArtifactStore,
-    claimed: &ClaimedTask,
-    step_kind: &StepKind,
-    external_id: &ExternalExecutionId,
-) -> Result<HarnessRequest, StoreError> {
-    let input_commit_or_ref = claimed
-        .input_revision
-        .as_ref()
-        .map_or_else(|| claimed.run.base_commit_sha.clone(), |r| r.revision_ref.clone());
-
-    let remaining_budget = (claimed.run.limits.max_cost_usd - claimed.run.cost_usd).max(0.01);
-
-    match step_kind {
-        StepKind::DraftPlan => {
-            let feedback_suffix = claimed
-                .task
-                .input_json
-                .get("approval_feedback")
-                .and_then(serde_json::Value::as_str)
-                .map(|fb| format!("\n\nReviewer feedback on previous plan:\n{fb}"))
-                .unwrap_or_default();
-
-            let prompt = format!(
-                "Analyze the repository at /workspace (read-only) and write a clear, actionable \
-                 implementation plan to /out/plan.md.\n\nRequest:\n{}{}",
-                claimed.run.prompt, feedback_suffix
-            );
-            Ok(HarnessRequest {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                external_id: external_id.clone(),
-                repo_url: claimed.run.repo_url.clone(),
-                input_commit_or_ref,
-                workspace_mode: WorkspaceMode::ReadOnly,
-                network_access: NetworkAccess::Enabled,
-                command: HarnessCommand::OmpYolo {
-                    prompt,
-                    model: claimed.run.model.clone(),
-                    max_cost_usd: remaining_budget,
-                    max_time: config.step_timeout,
-                    output_schema: None,
-                },
-                input_files: Vec::new(),
-                expected_output_artifacts: vec![RelativeArtifactPath::parse("plan.md")?],
-                publish_revision_ref: None,
-            })
-        }
-        StepKind::Implement => {
-            let binding_val = claimed
-                .task
-                .input_json
-                .get("binding")
-                .cloned()
-                .ok_or_else(|| {
-                    StoreError::Domain(DomainError::ApprovalBindingMismatch {
-                        reason: "missing approval binding on Implement task".to_owned(),
-                    })
-                })?;
-            let binding: ApprovalBinding =
-                serde_json::from_value(binding_val).map_err(|e| StoreError::Backend {
-                    message: format!("invalid approval binding json: {e}"),
-                    source: Some(Box::new(e)),
-                })?;
-
-            // Cryptographically verify that repo base commit, workflow hash, and plan artifact match the approval.
-            if binding.base_commit_sha != claimed.run.base_commit_sha {
-                return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-                    reason: "base_commit_sha changed since approval".to_owned(),
-                }));
-            }
-            if binding.workflow_sha256 != claimed.run.workflow_sha256 {
-                return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-                    reason: "workflow_sha256 changed since approval".to_owned(),
-                }));
-            }
-            let plan_artifact = artifacts.get_artifact(binding.plan_artifact_id).await?;
-            if plan_artifact.sha256 != binding.plan_sha256 {
-                return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-                    reason: "plan artifact sha256 does not match approval binding".to_owned(),
-                }));
-            }
-
-            let prompt = format!(
-                "Implement the approved plan located at /in/plan.md inside /workspace.\n\
-                 Original request:\n{}\n\
-                 Commit your changes cleanly when finished.",
-                claimed.run.prompt
-            );
-            let candidate_ref = format!(
-                "refs/factory/runs/{}/{}",
-                claimed.run.id, claimed.task.id
-            );
-
-            Ok(HarnessRequest {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                external_id: external_id.clone(),
-                repo_url: claimed.run.repo_url.clone(),
-                input_commit_or_ref,
-                workspace_mode: WorkspaceMode::WritableWorktree,
-                network_access: NetworkAccess::Enabled,
-                command: HarnessCommand::OmpYolo {
-                    prompt,
-                    model: claimed.run.model.clone(),
-                    max_cost_usd: remaining_budget,
-                    max_time: config.step_timeout,
-                    output_schema: None,
-                },
-                input_files: vec![(
-                    RelativeArtifactPath::parse("plan.md")?,
-                    plan_artifact.body,
-                )],
-                expected_output_artifacts: Vec::new(),
-                publish_revision_ref: Some(candidate_ref),
-            })
-        }
-        StepKind::Verify => {
-            let argv = if claimed.run.verify_command.is_empty() {
-                vec!["cargo".to_owned(), "test".to_owned(), "--all-targets".to_owned()]
-            } else {
-                claimed.run.verify_command.clone()
-            };
-            Ok(HarnessRequest {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                external_id: external_id.clone(),
-                repo_url: claimed.run.repo_url.clone(),
-                input_commit_or_ref,
-                workspace_mode: WorkspaceMode::ReadOnly,
-                network_access: NetworkAccess::Disabled,
-                command: HarnessCommand::Command { argv },
-                input_files: Vec::new(),
-                expected_output_artifacts: Vec::new(),
-                publish_revision_ref: None,
-            })
-        }
-        StepKind::Publish => {
-            let publish_branch = format!("refs/heads/factory/{}", claimed.run.id);
-            Ok(HarnessRequest {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                external_id: external_id.clone(),
-                repo_url: claimed.run.repo_url.clone(),
-                input_commit_or_ref,
-                workspace_mode: WorkspaceMode::WritableWorktree,
-                network_access: NetworkAccess::Enabled,
-                command: HarnessCommand::Command {
-                    argv: vec!["git".to_owned(), "status".to_owned(), "--short".to_owned()],
-                },
-                input_files: Vec::new(),
-                expected_output_artifacts: Vec::new(),
-                publish_revision_ref: Some(publish_branch),
-            })
-        }
-        StepKind::WaitForApproval => Err(StoreError::InvalidTransition {
-            reason: "WaitForApproval is not an executable harness step".to_owned(),
-        }),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_step_outcome(
-    config: &WorkerConfig,
+async fn handle_task_outcome(
     store: &dyn RunStore,
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
-    step_kind: &StepKind,
+    workflow: &WorkflowDef,
+    task_state: &TaskState,
     outcome: TaskOutcome,
     active_delta: u64,
     now: chrono::DateTime<Utc>,
 ) -> Result<(), StoreError> {
     let cost_delta = outcome.cost_usd.unwrap_or(0.0);
 
-    // Non-zero exit codes fail the step cleanly (distinct from infrastructure HarnessError).
     if outcome.exit_code != 0 {
         let error_code = match outcome.exit_code {
             3 => "CostBudgetExceeded",
             4 => "OutputSchemaViolation",
             _ => "NonZeroExitCode",
         };
-        store
-            .fail_task_fenced(
-                FailTaskTransition {
-                    run_id: claimed.run.id,
-                    task_id: claimed.task.id,
-                    lease_owner: claimed.lease_owner.clone(),
-                    lease_epoch: claimed.lease_epoch,
-                    task_status: TaskStatus::Failed,
-                    error_code: error_code.to_owned(),
-                    message: format!(
-                        "step `{}` exited with code {}: {}",
-                        claimed.task.state_name, outcome.exit_code, outcome.stderr
-                    ),
-                },
+        if let Some(catch_target) = dsl_exec::matching_catch_target(task_state, error_code) {
+            return transition_to_catch(
+                store,
+                artifacts,
+                claimed,
+                workflow,
+                catch_target,
+                error_code,
+                format!(
+                    "step `{}` exited with code {}: {}",
+                    claimed.task.state_name, outcome.exit_code, outcome.stderr
+                ),
+                cost_delta,
+                active_delta,
+                now,
+            )
+            .await;
+        }
+        return fail_claimed(
+            store,
+            claimed,
+            TaskStatus::Failed,
+            error_code,
+            format!(
+                "step `{}` exited with code {}: {}",
+                claimed.task.state_name, outcome.exit_code, outcome.stderr
+            ),
+            now,
+        )
+        .await;
+    }
+
+    let mut stored_artifacts = Vec::with_capacity(outcome.collected_artifacts.len());
+    for (rel_path, body) in outcome.collected_artifacts {
+        let content_type = if rel_path.as_str().ends_with(".md") {
+            "text/markdown"
+        } else if rel_path.as_str().ends_with(".json") {
+            "application/json"
+        } else {
+            "application/octet-stream"
+        };
+        let saved = artifacts
+            .put_artifact(
+                claimed.run.id,
+                claimed.task.id,
+                rel_path,
+                content_type,
+                body,
                 now,
             )
             .await?;
-        return Ok(());
+        stored_artifacts.push(saved);
     }
+
+    let output_revision = outcome.output_revision_ref.clone().map(|rev_ref| {
+        NewWorkspaceRevision {
+            repo_url: claimed.run.repo_url.clone(),
+            base_commit_sha: outcome
+                .output_commit_sha
+                .clone()
+                .unwrap_or_else(|| claimed.run.base_commit_sha.clone()),
+            revision_ref: rev_ref,
+            parent_revision_id: claimed.task.input_revision_id,
+        }
+    });
+    let use_output_revision = output_revision.is_some();
 
     let output_json = serde_json::json!({
         "exit_code": outcome.exit_code,
         "cost_usd": outcome.cost_usd,
+        "structured_output": outcome.structured_output,
         "output_revision_ref": outcome.output_revision_ref,
         "output_commit_sha": outcome.output_commit_sha,
     });
 
-    match step_kind {
-        StepKind::DraftPlan => {
-            let plan_path = RelativeArtifactPath::parse("plan.md")?;
-            let plan_body = outcome
-                .collected_artifacts
-                .into_iter()
-                .find(|(p, _)| p == &plan_path)
-                .map(|(_, body)| body)
-                .ok_or_else(|| {
-                    StoreError::InvalidTransition {
-                        reason: "DraftPlan did not produce /out/plan.md".to_owned(),
-                    }
-                })?;
+    let next = dsl_exec::resolve_next_action(
+        workflow,
+        artifacts,
+        claimed,
+        dsl_exec::NextTransitionInput {
+            next_target: task_state.next.as_deref(),
+            end: task_state.end,
+            output_json: output_json.clone(),
+            use_output_revision,
+            just_stored: &stored_artifacts,
+        },
+    )
+    .await?;
 
-            let artifact = artifacts
-                .put_artifact(
-                    claimed.run.id,
-                    claimed.task.id,
-                    plan_path,
-                    "text/markdown",
-                    plan_body,
-                    now,
-                )
-                .await?;
+    complete_claimed(
+        store,
+        claimed,
+        output_json,
+        output_revision,
+        cost_delta,
+        active_delta,
+        next,
+        now,
+    )
+    .await
+}
 
-            let binding = ApprovalBinding {
-                plan_artifact_id: artifact.id,
-                plan_sha256: artifact.sha256,
-                base_commit_sha: claimed.run.base_commit_sha.clone(),
-                workflow_sha256: claimed.run.workflow_sha256.clone(),
-            };
+#[allow(clippy::too_many_arguments)]
+async fn transition_to_catch(
+    store: &dyn RunStore,
+    artifacts: &dyn ArtifactStore,
+    claimed: &ClaimedTask,
+    workflow: &WorkflowDef,
+    catch_target: &str,
+    error_code: &str,
+    message: String,
+    cost_delta: f64,
+    active_delta: u64,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let payload = serde_json::json!({
+        "error_code": error_code,
+        "message": message,
+        "caught_from": claimed.task.state_name.as_str(),
+    });
+    let next = dsl_exec::resolve_next_action(
+        workflow,
+        artifacts,
+        claimed,
+        dsl_exec::NextTransitionInput {
+            next_target: Some(catch_target),
+            end: false,
+            output_json: payload.clone(),
+            use_output_revision: false,
+            just_stored: &[],
+        },
+    )
+    .await?;
+    complete_claimed(store, claimed, payload, None, cost_delta, active_delta, next, now).await
+}
 
-            store
-                .complete_task_fenced(
-                    CompleteTaskTransition {
-                        run_id: claimed.run.id,
-                        task_id: claimed.task.id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
-                        output_json,
-                        output_revision: None,
-                        cost_delta_usd: cost_delta,
-                        active_seconds_delta: active_delta,
-                        next: NextRunAction::WaitForApproval {
-                            binding,
-                            prompt: "Review the proposed implementation plan before code generation."
-                                .to_owned(),
-                            timeout: config.approval_timeout,
-                        },
-                    },
-                    now,
-                )
-                .await
-        }
-        StepKind::Implement => {
-            let output_revision = outcome.output_revision_ref.map(|rev_ref| NewWorkspaceRevision {
-                repo_url: claimed.run.repo_url.clone(),
-                base_commit_sha: outcome
-                    .output_commit_sha
-                    .unwrap_or_else(|| claimed.run.base_commit_sha.clone()),
-                revision_ref: rev_ref,
-                parent_revision_id: claimed.task.input_revision_id,
-            });
-            store
-                .complete_task_fenced(
-                    CompleteTaskTransition {
-                        run_id: claimed.run.id,
-                        task_id: claimed.task.id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
-                        output_json,
-                        output_revision,
-                        cost_delta_usd: cost_delta,
-                        active_seconds_delta: active_delta,
-                        next: NextRunAction::ScheduleTask {
-                            state_name: StateName::parse(StepKind::Verify.as_state_name())?,
-                            input_json: serde_json::json!({}),
-                            use_output_revision: true,
-                        },
-                    },
-                    now,
-                )
-                .await
-        }
-        StepKind::Verify => {
-            store
-                .complete_task_fenced(
-                    CompleteTaskTransition {
-                        run_id: claimed.run.id,
-                        task_id: claimed.task.id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
-                        output_json,
-                        output_revision: None,
-                        cost_delta_usd: cost_delta,
-                        active_seconds_delta: active_delta,
-                        next: NextRunAction::ScheduleTask {
-                            state_name: StateName::parse(StepKind::Publish.as_state_name())?,
-                            input_json: serde_json::json!({}),
-                            use_output_revision: false,
-                        },
-                    },
-                    now,
-                )
-                .await
-        }
-        StepKind::Publish => {
-            let output_revision = outcome.output_revision_ref.map(|rev_ref| NewWorkspaceRevision {
-                repo_url: claimed.run.repo_url.clone(),
-                base_commit_sha: outcome
-                    .output_commit_sha
-                    .unwrap_or_else(|| claimed.run.base_commit_sha.clone()),
-                revision_ref: rev_ref,
-                parent_revision_id: claimed.task.input_revision_id,
-            });
-            store
-                .complete_task_fenced(
-                    CompleteTaskTransition {
-                        run_id: claimed.run.id,
-                        task_id: claimed.task.id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
-                        output_json,
-                        output_revision,
-                        cost_delta_usd: cost_delta,
-                        active_seconds_delta: active_delta,
-                        next: NextRunAction::FinishRun {
-                            status: RunStatus::Succeeded,
-                        },
-                    },
-                    now,
-                )
-                .await
-        }
-        StepKind::WaitForApproval => Ok(()),
-    }
+#[allow(clippy::too_many_arguments)]
+async fn complete_claimed(
+    store: &dyn RunStore,
+    claimed: &ClaimedTask,
+    output_json: serde_json::Value,
+    output_revision: Option<NewWorkspaceRevision>,
+    cost_delta_usd: f64,
+    active_seconds_delta: u64,
+    next: NextRunAction,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), StoreError> {
+    store
+        .complete_task_fenced(
+            CompleteTaskTransition {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+                output_json,
+                output_revision,
+                cost_delta_usd,
+                active_seconds_delta,
+                next,
+            },
+            now,
+        )
+        .await
+}
+
+async fn fail_claimed(
+    store: &dyn RunStore,
+    claimed: &ClaimedTask,
+    task_status: TaskStatus,
+    error_code: &str,
+    message: String,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), StoreError> {
+    store
+        .fail_task_fenced(
+            FailTaskTransition {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+                task_status,
+                error_code: error_code.to_owned(),
+                message,
+            },
+            now,
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -724,7 +821,8 @@ mod tests {
     use crate::fake_store::FakeStore;
     use crate::ids::IdempotencyKey;
     use crate::model::{
-        ApprovalDecision, ApprovalStatus, CreateRunRequest, ExternalExecutionState, RunLimits,
+        ApprovalDecision, ApprovalStatus, CreateRunRequest, ExternalExecutionState, HarnessCommand,
+        HarnessRequest, RunLimits,
     };
     use async_trait::async_trait;
     use chrono::TimeZone;
@@ -812,7 +910,7 @@ mod tests {
                 &key,
                 &CreateRunRequest {
                     workflow_name: "walking-skeleton".to_owned(),
-                    workflow_yaml: "version: 1".to_owned(),
+                    workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(),
                     repo_url: "/tmp/repo".to_owned(),
                     base_commit_sha: "abc1234".to_owned(),
                     prompt: "Add a health endpoint".to_owned(),
@@ -891,7 +989,7 @@ mod tests {
         let key = IdempotencyKey::parse("same-key").unwrap();
         let req1 = CreateRunRequest {
             workflow_name: "w1".to_owned(),
-            workflow_yaml: "v1".to_owned(),
+            workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(),
             repo_url: "/repo".to_owned(),
             base_commit_sha: "abc".to_owned(),
             prompt: "Do A".to_owned(),
@@ -944,7 +1042,7 @@ mod tests {
             store.clone(), store.clone(), Arc::new(FailOnceHarness(std::sync::atomic::AtomicBool::new(false))), clock,
         );
         let run = store.create_run_idempotent("test-principal", &IdempotencyKey::parse("retry-run").unwrap(), &CreateRunRequest {
-            workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
+            workflow_name: "w".to_owned(), workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(), repo_url: "/r".to_owned(),
             base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
         }, t0).await.unwrap().into_inner();
 

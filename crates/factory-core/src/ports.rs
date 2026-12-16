@@ -92,11 +92,13 @@ pub enum NextRunAction {
     /// Schedule a follow-up task in `Ready` state.
     ScheduleTask {
         state_name: StateName,
+        idempotency_policy: crate::model::IdempotencyPolicy,
         input_json: serde_json::Value,
         use_output_revision: bool,
     },
     /// Pause the run at a human approval gate bound to the generated plan artifact.
     WaitForApproval {
+        state_name: StateName,
         binding: ApprovalBinding,
         prompt: String,
         timeout: Duration,

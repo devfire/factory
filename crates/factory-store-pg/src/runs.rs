@@ -1,9 +1,8 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use factory_core::dsl_exec;
 use factory_core::error::StoreError;
-use factory_core::ids::{IdempotencyKey, RevisionId, RunId, Sha256Hex, TaskId};
-use factory_core::model::{
-    CreateRunRequest, IdempotentOutcome, RunStatus, StepKind, WorkflowRun,
-};
+use factory_core::ids::{IdempotencyKey, RevisionId, RunId, TaskId};
+use factory_core::model::{CreateRunRequest, IdempotentOutcome, RunStatus, WorkflowRun};
 
 use crate::PgStore;
 use crate::db::{
@@ -40,8 +39,10 @@ impl PgStore {
             IdempotencyClaim::Claimed => {}
         }
 
+        let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&req.workflow_yaml)?;
+        let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
+
         let run_id = RunId::new();
-        let workflow_sha256 = Sha256Hex::digest_bytes(req.workflow_yaml.as_bytes());
         let wall_secs = i64::try_from(req.limits.max_wall_clock_seconds).unwrap_or(i64::MAX);
         let wall_clock_deadline_at = now + ChronoDuration::seconds(wall_secs);
         let limits_json = serde_json::to_value(&req.limits).map_err(|e| StoreError::Backend {
@@ -102,8 +103,8 @@ impl PgStore {
         )
         .bind(task_id.as_uuid())
         .bind(run_id.as_uuid())
-        .bind(StepKind::DraftPlan.as_state_name())
-        .bind(StepKind::DraftPlan.idempotency_policy().as_db_str())
+        .bind(initial_state.as_str())
+        .bind(initial_policy.as_db_str())
         .bind(base_rev_id.as_uuid())
         .bind(serde_json::json!({ "prompt": req.prompt }))
         .bind(now)
@@ -124,6 +125,7 @@ impl PgStore {
         let run = WorkflowRun {
             id: run_id,
             workflow_name: req.workflow_name.clone(),
+            workflow_yaml: req.workflow_yaml.clone(),
             workflow_sha256,
             repo_url: req.repo_url.clone(),
             base_commit_sha: req.base_commit_sha.clone(),

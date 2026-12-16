@@ -87,6 +87,9 @@ enum Commands {
         prompt: String,
         #[arg(long, default_value = "walking-skeleton")]
         workflow_name: String,
+        /// Optional path to a workflow DSL YAML file (defaults to built-in walking-skeleton).
+        #[arg(long)]
+        workflow_file: Option<PathBuf>,
         #[arg(long)]
         model: Option<String>,
         /// Verification command tokens (e.g. --verify cargo --verify test).
@@ -143,6 +146,11 @@ enum Commands {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// Validate a workflow DSL YAML file locally and print its canonical SHA-256 hash.
+    Validate {
+        /// Path to the workflow YAML file to validate.
+        file: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -189,6 +197,7 @@ async fn main() -> Result<()> {
             base_commit,
             prompt,
             workflow_name,
+            workflow_file,
             model,
             verify,
             idempotency_key,
@@ -201,6 +210,7 @@ async fn main() -> Result<()> {
                     base_commit,
                     prompt,
                     workflow_name,
+                    workflow_file,
                     model,
                     verify,
                     idempotency_key,
@@ -229,5 +239,6 @@ async fn main() -> Result<()> {
             after_seq,
             limit,
         } => client_cmds::cmd_events(&api, run_id, after_seq, limit).await,
+        Commands::Validate { file } => client_cmds::cmd_validate(&file),
     }
 }

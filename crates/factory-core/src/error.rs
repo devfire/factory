@@ -19,6 +19,8 @@ pub enum DomainError {
     ArtifactTooLarge { path: String, max_bytes: usize },
     #[error("approval binding mismatch: {reason}")]
     ApprovalBindingMismatch { reason: String },
+    #[error("invalid workflow definition: {reason}")]
+    InvalidWorkflow { reason: String },
 }
 
 /// Persistence and coordination errors returned by `RunStore` and `ArtifactStore`.

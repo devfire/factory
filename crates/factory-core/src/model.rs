@@ -102,6 +102,14 @@ impl IdempotencyPolicy {
             Self::RequiresReconciliation => "requires_reconciliation",
         }
     }
+
+    #[must_use]
+    pub const fn from_dsl(mode: factory_dsl::IdempotencyMode) -> Self {
+        match mode {
+            factory_dsl::IdempotencyMode::SafeToRepeat => Self::SafeToRepeat,
+            factory_dsl::IdempotencyMode::RequiresReconciliation => Self::RequiresReconciliation,
+        }
+    }
 }
 
 /// How the input workspace revision is mounted into the sandbox.
@@ -200,6 +208,7 @@ impl Default for RunLimits {
 pub struct WorkflowRun {
     pub id: RunId,
     pub workflow_name: String,
+    pub workflow_yaml: String,
     pub workflow_sha256: Sha256Hex,
     pub repo_url: String,
     pub base_commit_sha: String,

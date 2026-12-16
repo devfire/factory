@@ -1,0 +1,434 @@
+use crate::error::{DomainError, StoreError};
+use crate::ids::{
+    ExternalExecutionId, RelativeArtifactPath, Sha256Hex, StateName,
+};
+use crate::model::{
+    ApprovalBinding, Artifact, ClaimedTask, HarnessCommand, HarnessRequest, IdempotencyPolicy,
+    NetworkAccess, RetryPolicy, RunStatus, WorkspaceMode,
+};
+use crate::ports::{ArtifactStore, NextRunAction};
+use factory_dsl::{
+    NetworkPolicy, RetryRule, StateDef, TaskAction, TaskState, WorkflowDef, WorkspaceAccess,
+};
+use std::time::Duration;
+
+/// Parses and validates a workflow YAML string, returning its AST and canonical SHA-256 digest.
+pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), StoreError> {
+    let def = factory_dsl::parse_and_validate(yaml).map_err(|err| {
+        StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: err.to_string(),
+        })
+    })?;
+    let hex = factory_dsl::canonical_sha256(&def).map_err(|err| {
+        StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: err.to_string(),
+        })
+    })?;
+    let sha = Sha256Hex::parse(&hex)?;
+    Ok((def, sha))
+}
+
+/// Returns the initial state name and idempotency policy for a validated workflow.
+pub fn initial_state_for(
+    workflow: &WorkflowDef,
+) -> Result<(StateName, IdempotencyPolicy), StoreError> {
+    let start_state = workflow.states.get(&workflow.start_at).ok_or_else(|| {
+        StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: format!("start_at `{}` missing from states", workflow.start_at),
+        })
+    })?;
+    let name = StateName::parse(&workflow.start_at)?;
+    let policy = IdempotencyPolicy::from_dsl(start_state.effective_idempotency());
+    Ok((name, policy))
+}
+
+/// Resolves the next state name and idempotency policy when an approval gate is decided.
+pub fn approval_decision_target(
+    workflow: &WorkflowDef,
+    gate_state_name: &str,
+    approved: bool,
+) -> Result<(StateName, IdempotencyPolicy), StoreError> {
+    let Some(StateDef::WaitForApproval(wait)) = workflow.states.get(gate_state_name) else {
+        return Err(StoreError::InvalidTransition {
+            reason: format!(
+                "state `{gate_state_name}` is not a wait_for_approval state in workflow `{}`",
+                workflow.name
+            ),
+        });
+    };
+    let target_name = if approved {
+        wait.on_approve.as_str()
+    } else {
+        wait.on_reject.as_str()
+    };
+    let target_state = workflow.states.get(target_name).ok_or_else(|| {
+        StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: format!("approval target state `{target_name}` missing from workflow"),
+        })
+    })?;
+    Ok((
+        StateName::parse(target_name)?,
+        IdempotencyPolicy::from_dsl(target_state.effective_idempotency()),
+    ))
+}
+
+/// Builds a [`HarnessRequest`] for a DSL [`TaskState`].
+pub async fn build_task_harness_request(
+    step_timeout: Duration,
+    artifacts: &dyn ArtifactStore,
+    claimed: &ClaimedTask,
+    task_state: &TaskState,
+    external_id: &ExternalExecutionId,
+) -> Result<HarnessRequest, StoreError> {
+    let input_commit_or_ref = claimed
+        .input_revision
+        .as_ref()
+        .map_or_else(|| claimed.run.base_commit_sha.clone(), |r| r.revision_ref.clone());
+    let remaining_budget = (claimed.run.limits.max_cost_usd - claimed.run.cost_usd).max(0.01);
+
+    match &task_state.action {
+        TaskAction::OmpYolo {
+            prompt,
+            model,
+            output_schema,
+            workspace,
+            network,
+            inputs,
+            outputs,
+            require_approval_binding,
+            publish_revision,
+        } => {
+            let mut input_files = Vec::new();
+            if *require_approval_binding {
+                let plan_artifact = verify_approval_binding(artifacts, claimed).await?;
+                input_files.push((plan_artifact.logical_path, plan_artifact.body));
+            }
+            load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
+
+            let rendered_prompt = render_prompt_template(prompt, claimed);
+            let expected_output_artifacts = parse_artifact_paths(outputs)?;
+            let publish_revision_ref = if *publish_revision {
+                Some(format!(
+                    "refs/factory/runs/{}/{}",
+                    claimed.run.id, claimed.task.id
+                ))
+            } else {
+                None
+            };
+
+            Ok(HarnessRequest {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                external_id: external_id.clone(),
+                repo_url: claimed.run.repo_url.clone(),
+                input_commit_or_ref,
+                workspace_mode: map_workspace(*workspace),
+                network_access: map_network(*network),
+                command: HarnessCommand::OmpYolo {
+                    prompt: rendered_prompt,
+                    model: model.clone().or_else(|| claimed.run.model.clone()),
+                    max_cost_usd: remaining_budget,
+                    max_time: step_timeout,
+                    output_schema: output_schema.clone(),
+                },
+                input_files,
+                expected_output_artifacts,
+                publish_revision_ref,
+            })
+        }
+        TaskAction::Command {
+            argv,
+            workspace,
+            network,
+            inputs,
+            outputs,
+            publish_revision,
+        } => {
+            let mut input_files = Vec::new();
+            load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
+            let resolved_argv = if !argv.is_empty() {
+                argv.clone()
+            } else if !claimed.run.verify_command.is_empty() {
+                claimed.run.verify_command.clone()
+            } else {
+                vec![
+                    "cargo".to_owned(),
+                    "test".to_owned(),
+                    "--all-targets".to_owned(),
+                ]
+            };
+            let expected_output_artifacts = parse_artifact_paths(outputs)?;
+            let publish_revision_ref = if *publish_revision {
+                Some(format!(
+                    "refs/factory/runs/{}/{}",
+                    claimed.run.id, claimed.task.id
+                ))
+            } else {
+                None
+            };
+            Ok(HarnessRequest {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                external_id: external_id.clone(),
+                repo_url: claimed.run.repo_url.clone(),
+                input_commit_or_ref,
+                workspace_mode: map_workspace(*workspace),
+                network_access: map_network(*network),
+                command: HarnessCommand::Command {
+                    argv: resolved_argv,
+                },
+                input_files,
+                expected_output_artifacts,
+                publish_revision_ref,
+            })
+        }
+        TaskAction::GitPublish { network, .. } => {
+            let publish_branch = format!("refs/heads/factory/{}", claimed.run.id);
+            Ok(HarnessRequest {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                external_id: external_id.clone(),
+                repo_url: claimed.run.repo_url.clone(),
+                input_commit_or_ref,
+                workspace_mode: WorkspaceMode::WritableWorktree,
+                network_access: map_network(*network),
+                command: HarnessCommand::Command {
+                    argv: vec!["git".to_owned(), "status".to_owned(), "--short".to_owned()],
+                },
+                input_files: Vec::new(),
+                expected_output_artifacts: Vec::new(),
+                publish_revision_ref: Some(publish_branch),
+            })
+        }
+    }
+}
+
+/// Transition target parameters passed into [`resolve_next_action`].
+pub struct NextTransitionInput<'a> {
+    pub next_target: Option<&'a str>,
+    pub end: bool,
+    pub output_json: serde_json::Value,
+    pub use_output_revision: bool,
+    pub just_stored: &'a [Artifact],
+}
+
+/// Resolves the [`NextRunAction`] for a state transition (`next` target or `end: true`).
+pub async fn resolve_next_action(
+    workflow: &WorkflowDef,
+    artifacts: &dyn ArtifactStore,
+    claimed: &ClaimedTask,
+    input: NextTransitionInput<'_>,
+) -> Result<NextRunAction, StoreError> {
+    if input.end {
+        return Ok(NextRunAction::FinishRun {
+            status: RunStatus::Succeeded,
+        });
+    }
+    let Some(target_name) = input.next_target else {
+        return Err(StoreError::InvalidTransition {
+            reason: format!("state `{}` has neither `next` nor `end`", claimed.task.state_name),
+        });
+    };
+    let target_state = workflow.states.get(target_name).ok_or_else(|| {
+        StoreError::InvalidTransition {
+            reason: format!("unknown next state `{target_name}`"),
+        }
+    })?;
+
+    match target_state {
+        StateDef::WaitForApproval(wait) => {
+            let plan_artifact = find_artifact_by_path(
+                artifacts,
+                claimed.run.id,
+                &wait.plan_artifact,
+                input.just_stored,
+            )
+            .await?;
+            let binding = ApprovalBinding {
+                plan_artifact_id: plan_artifact.id,
+                plan_sha256: plan_artifact.sha256,
+                base_commit_sha: claimed.run.base_commit_sha.clone(),
+                workflow_sha256: claimed.run.workflow_sha256.clone(),
+            };
+            Ok(NextRunAction::WaitForApproval {
+                state_name: StateName::parse(target_name)?,
+                binding,
+                prompt: wait.prompt.clone(),
+                timeout: Duration::from_secs(wait.timeout_secs),
+            })
+        }
+        StateDef::Task(_)
+        | StateDef::Choice(_)
+        | StateDef::Pass(_)
+        | StateDef::Succeed(_)
+        | StateDef::Fail(_) => Ok(NextRunAction::ScheduleTask {
+            state_name: StateName::parse(target_name)?,
+            idempotency_policy: IdempotencyPolicy::from_dsl(target_state.effective_idempotency()),
+            input_json: input.output_json,
+            use_output_revision: input.use_output_revision,
+        }),
+    }
+}
+
+/// Finds the first matching [`RetryRule`] for `error_code` and converts it into a [`RetryPolicy`].
+#[must_use]
+pub fn matching_retry_policy(rules: &[RetryRule], error_code: &str) -> Option<RetryPolicy> {
+    let rule = rules.iter().find(|r| {
+        r.error_equals
+            .iter()
+            .any(|pattern| pattern == "States.ALL" || pattern == error_code)
+    })?;
+    Some(RetryPolicy {
+        max_attempts: rule.max_attempts,
+        initial_interval: Duration::from_secs(rule.initial_interval_secs),
+        max_interval: Duration::from_secs(rule.max_interval_secs),
+        backoff_multiplier: rule.backoff_rate,
+    })
+}
+
+/// Finds the first matching `Catch` target state for `error_code`.
+#[must_use]
+pub fn matching_catch_target<'a>(
+    task_state: &'a TaskState,
+    error_code: &str,
+) -> Option<&'a str> {
+    task_state
+        .catch
+        .iter()
+        .find(|rule| {
+            rule.error_equals
+                .iter()
+                .any(|pattern| pattern == "States.ALL" || pattern == error_code)
+        })
+        .map(|rule| rule.next.as_str())
+}
+
+async fn verify_approval_binding(
+    artifacts: &dyn ArtifactStore,
+    claimed: &ClaimedTask,
+) -> Result<Artifact, StoreError> {
+    let binding_val = claimed
+        .task
+        .input_json
+        .get("binding")
+        .cloned()
+        .ok_or_else(|| {
+            StoreError::Domain(DomainError::ApprovalBindingMismatch {
+                reason: format!(
+                    "missing approval binding on task `{}`",
+                    claimed.task.state_name
+                ),
+            })
+        })?;
+    let binding: ApprovalBinding =
+        serde_json::from_value(binding_val).map_err(|e| StoreError::Backend {
+            message: format!("invalid approval binding json: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+
+    if binding.base_commit_sha != claimed.run.base_commit_sha {
+        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            reason: "base_commit_sha changed since approval".to_owned(),
+        }));
+    }
+    if binding.workflow_sha256 != claimed.run.workflow_sha256 {
+        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            reason: "workflow_sha256 changed since approval".to_owned(),
+        }));
+    }
+    let plan_artifact = artifacts.get_artifact(binding.plan_artifact_id).await?;
+    if plan_artifact.sha256 != binding.plan_sha256 {
+        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            reason: "plan artifact sha256 does not match approval binding".to_owned(),
+        }));
+    }
+    Ok(plan_artifact)
+}
+
+async fn load_extra_inputs(
+    artifacts: &dyn ArtifactStore,
+    claimed: &ClaimedTask,
+    inputs: &[String],
+    out: &mut Vec<(RelativeArtifactPath, Vec<u8>)>,
+) -> Result<(), StoreError> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let summaries = artifacts.list_artifact_summaries(claimed.run.id).await?;
+    for path_str in inputs {
+        let rel = RelativeArtifactPath::parse(path_str)?;
+        if out.iter().any(|(existing, _)| existing == &rel) {
+            continue;
+        }
+        let summary = summaries
+            .iter()
+            .rev()
+            .find(|s| s.logical_path == rel)
+            .ok_or_else(|| StoreError::InvalidTransition {
+                reason: format!("required input artifact `{path_str}` not found for run"),
+            })?;
+        let full = artifacts.get_artifact(summary.id).await?;
+        out.push((full.logical_path, full.body));
+    }
+    Ok(())
+}
+
+async fn find_artifact_by_path(
+    artifacts: &dyn ArtifactStore,
+    run_id: crate::ids::RunId,
+    path_str: &str,
+    just_stored: &[Artifact],
+) -> Result<Artifact, StoreError> {
+    let rel = RelativeArtifactPath::parse(path_str)?;
+    if let Some(found) = just_stored.iter().rev().find(|a| a.logical_path == rel) {
+        return Ok(found.clone());
+    }
+    let summaries = artifacts.list_artifact_summaries(run_id).await?;
+    let summary = summaries
+        .iter()
+        .rev()
+        .find(|s| s.logical_path == rel)
+        .ok_or_else(|| StoreError::InvalidTransition {
+            reason: format!("wait_for_approval artifact `{path_str}` was not produced"),
+        })?;
+    artifacts.get_artifact(summary.id).await
+}
+
+fn parse_artifact_paths(paths: &[String]) -> Result<Vec<RelativeArtifactPath>, StoreError> {
+    paths
+        .iter()
+        .map(|p| RelativeArtifactPath::parse(p).map_err(StoreError::from))
+        .collect()
+}
+
+fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
+    let feedback_raw = claimed
+        .task
+        .input_json
+        .get("approval_feedback")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let feedback_section = if feedback_raw.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nReviewer feedback on previous plan:\n{feedback_raw}")
+    };
+    template
+        .replace("{{run.prompt}}", &claimed.run.prompt)
+        .replace("{{input.approval_feedback_section}}", &feedback_section)
+        .replace("{{input.approval_feedback}}", feedback_raw)
+}
+
+const fn map_workspace(mode: WorkspaceAccess) -> WorkspaceMode {
+    match mode {
+        WorkspaceAccess::ReadOnly => WorkspaceMode::ReadOnly,
+        WorkspaceAccess::WritableWorktree => WorkspaceMode::WritableWorktree,
+    }
+}
+
+const fn map_network(policy: NetworkPolicy) -> NetworkAccess {
+    match policy {
+        NetworkPolicy::Disabled => NetworkAccess::Disabled,
+        NetworkPolicy::Enabled => NetworkAccess::Enabled,
+    }
+}

@@ -103,6 +103,7 @@ pub(crate) fn row_to_run(row: &PgRow) -> Result<WorkflowRun, StoreError> {
     Ok(WorkflowRun {
         id: RunId::from_uuid(id),
         workflow_name: row.try_get("workflow_name").map_err(map_sqlx_err)?,
+        workflow_yaml: row.try_get("workflow_yaml").map_err(map_sqlx_err)?,
         workflow_sha256: Sha256Hex::parse(&workflow_sha_str)?,
         repo_url: row.try_get("repo_url").map_err(map_sqlx_err)?,
         base_commit_sha: row.try_get("base_commit_sha").map_err(map_sqlx_err)?,

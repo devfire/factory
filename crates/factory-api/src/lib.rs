@@ -35,7 +35,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::{ApiKeyStore, require_bearer_auth};
-use crate::handlers::{approvals, artifacts, health, runs};
+use crate::handlers::{approvals, artifacts, health, runs, workflows};
 use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
 };
@@ -106,6 +106,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(approvals::decide_approval))
         .routes(routes!(artifacts::list_artifacts))
         .routes(routes!(artifacts::download_artifact))
+        .routes(routes!(workflows::validate_workflow))
         .split_for_parts();
 
     openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;

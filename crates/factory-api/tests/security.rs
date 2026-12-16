@@ -244,7 +244,7 @@ async fn artifact_download_enforces_run_consistency_and_sanitizes_disposition() 
 
     let req = CreateRunRequest {
         workflow_name: "w".to_owned(),
-        workflow_yaml: "version: '1'".to_owned(),
+        workflow_yaml: factory_api::dto::DEFAULT_WORKFLOW_YAML.to_owned(),
         repo_url: "https://github.com/org/repo.git".to_owned(),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "p".to_owned(),

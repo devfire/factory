@@ -416,6 +416,51 @@ paths:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
       - bearer: []
+  /v1/workflows/validate:
+    post:
+      tags:
+      - workflows
+      summary: Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
+      operationId: validate_workflow
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidateWorkflowApiRequest'
+        required: true
+      responses:
+        '200':
+          description: Workflow definition is valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidateWorkflowApiResponse'
+        '400':
+          description: Malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '413':
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '422':
+          description: Workflow DSL validation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - bearer: []
 components:
   schemas:
     ApprovalBindingResponse:
@@ -987,6 +1032,36 @@ components:
           type: integer
           format: int32
           minimum: 0
+    ValidateWorkflowApiRequest:
+      type: object
+      description: Request body for `POST /v1/workflows/validate`.
+      required:
+      - workflow_yaml
+      properties:
+        workflow_yaml:
+          type: string
+      additionalProperties: false
+    ValidateWorkflowApiResponse:
+      type: object
+      description: Response body for `POST /v1/workflows/validate`.
+      required:
+      - valid
+      - name
+      - start_at
+      - state_count
+      - canonical_sha256
+      properties:
+        canonical_sha256:
+          type: string
+        name:
+          type: string
+        start_at:
+          type: string
+        state_count:
+          type: integer
+          minimum: 0
+        valid:
+          type: boolean
   securitySchemes:
     bearer:
       type: http
@@ -1000,3 +1075,5 @@ tags:
   description: Plan inspection and human-in-the-loop approval decisions
 - name: artifacts
   description: Artifact metadata listing and raw downloads
+- name: workflows
+  description: Workflow DSL validation and canonical hashing

@@ -365,7 +365,7 @@ async fn pagination_at_limit_500_artifact_summaries_and_404_prechecks() {
             &IdempotencyKey::parse("page-500-run").unwrap(),
             &CreateRunRequest {
                 workflow_name: "w".to_owned(),
-                workflow_yaml: "v1".to_owned(),
+                workflow_yaml: factory_api::dto::DEFAULT_WORKFLOW_YAML.to_owned(),
                 repo_url: "https://github.com/org/repo.git".to_owned(),
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "p".to_owned(),
@@ -524,7 +524,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error() {
             &IdempotencyKey::parse("shut-run").unwrap(),
             &CreateRunRequest {
                 workflow_name: "w".to_owned(),
-                workflow_yaml: "v1".to_owned(),
+                workflow_yaml: factory_api::dto::DEFAULT_WORKFLOW_YAML.to_owned(),
                 repo_url: "https://github.com/org/repo.git".to_owned(),
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "p".to_owned(),

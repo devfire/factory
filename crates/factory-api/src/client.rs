@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::dto::{
     ApprovalResponse, ArtifactListResponse, CreateRunApiRequest, DecideApprovalApiRequest,
     EventListResponse, PlanResponse, RunDetailResponse, RunListResponse, RunResponse,
+    ValidateWorkflowApiRequest, ValidateWorkflowApiResponse,
 };
 use crate::error::ProblemDetails;
 use crate::middleware::IDEMPOTENCY_KEY_HEADER;
@@ -222,6 +223,15 @@ impl FactoryClient {
             .execute_with_retry(Method::GET, &url, None, None::<&()>)
             .await?;
         read_bounded_bytes(resp, MAX_ARTIFACT_BYTES).await
+    }
+
+    pub async fn validate_workflow(
+        &self,
+        workflow_yaml: String,
+    ) -> Result<ValidateWorkflowApiResponse, ClientError> {
+        let req = ValidateWorkflowApiRequest { workflow_yaml };
+        self.request_json(Method::POST, "v1/workflows/validate", None, Some(&req))
+            .await
     }
 
     async fn request_json<Req, Resp>(

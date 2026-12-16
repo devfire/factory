@@ -1,0 +1,5 @@
+---
+source: crates/factory-dsl/tests/dsl_tests.rs
+expression: hash
+---
+5ba3a9aaa579d4a94af025429af0c4e5c00b4c1d7d904ea0b01a6dddd573d029

@@ -149,7 +149,7 @@ async fn openapi_endpoints_and_problem_details_smoke() {
             &IdempotencyKey::parse("art-smoke-run").unwrap(),
             &CreateRunRequest {
                 workflow_name: "walking-skeleton".to_owned(),
-                workflow_yaml: "version: '1'".to_owned(),
+                workflow_yaml: factory_api::dto::DEFAULT_WORKFLOW_YAML.to_owned(),
                 repo_url: "https://github.com/org/repo.git".to_owned(),
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "smoke".to_owned(),
@@ -202,4 +202,77 @@ async fn openapi_endpoints_and_problem_details_smoke() {
         "attachment; filename=\"plan.md\""
     );
     assert!(dl_resp.headers().get(header::ETAG).is_some());
+}
+
+#[tokio::test]
+async fn workflow_validate_endpoint_and_invalid_run_yaml() {
+    let store = Arc::new(FakeStore::new());
+    let (router, _) = build_router_and_openapi(test_state(store));
+
+    // Valid workflow -> 200 OK with canonical_sha256.
+    let valid_body = serde_json::json!({
+        "workflow_yaml": factory_api::dto::DEFAULT_WORKFLOW_YAML,
+    });
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/workflows/validate")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let parsed: factory_api::dto::ValidateWorkflowApiResponse =
+        serde_json::from_slice(&bytes).unwrap();
+    assert!(parsed.valid);
+    assert_eq!(parsed.name, "walking-skeleton");
+    assert_eq!(parsed.start_at, "DraftPlan");
+    assert_eq!(parsed.state_count, 5);
+    assert_eq!(parsed.canonical_sha256.len(), 64);
+
+    // Invalid workflow -> 422 ProblemDetails on both /v1/workflows/validate and /v1/runs.
+    let invalid_body = serde_json::json!({
+        "workflow_yaml": "version: '1'\nname: bad\nstart_at: Missing\nstates:\n  Done:\n    type: succeed\n",
+    });
+    let bad_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/workflows/validate")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(invalid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_run_body = serde_json::json!({
+        "repo_url": "https://github.com/org/repo.git",
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "prompt": "test",
+        "workflow_yaml": "version: '99'\nname: bad\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n",
+    });
+    let bad_run_resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header("idempotency-key", "bad-dsl-run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_run_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_run_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }

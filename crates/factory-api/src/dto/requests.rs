@@ -5,7 +5,7 @@ use url::Url;
 use utoipa::ToSchema;
 
 pub const DEFAULT_WORKFLOW_NAME: &str = "walking-skeleton";
-pub const DEFAULT_WORKFLOW_YAML: &str = "version: '1'\nmode: walking-skeleton\n";
+pub const DEFAULT_WORKFLOW_YAML: &str = factory_dsl::default_walking_skeleton_yaml();
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_YAML_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_NAME_BYTES: usize = 128;
@@ -24,6 +24,13 @@ pub const DEFAULT_EVENTS_LIST_LIMIT: u32 = 100;
 pub enum ValidationError {
     #[error("{0}")]
     Invalid(String),
+}
+
+/// Request body for `POST /v1/workflows/validate`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateWorkflowApiRequest {
+    pub workflow_yaml: String,
 }
 
 /// Optional per-run budget overrides on `POST /v1/runs`.
@@ -92,6 +99,8 @@ impl CreateRunApiRequest {
                 "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"
             )));
         }
+        factory_dsl::parse_and_validate(&workflow_yaml)
+            .map_err(|err| ValidationError::Invalid(err.to_string()))?;
 
         if let Some(ref model) = self.model
             && (model.trim().is_empty() || model.len() > MAX_MODEL_BYTES)

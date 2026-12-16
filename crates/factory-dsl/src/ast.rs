@@ -1,0 +1,281 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Current supported workflow DSL schema version.
+pub const SUPPORTED_VERSION: &str = "1";
+
+/// Top-level Step Functions-inspired workflow definition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowDef {
+    pub version: String,
+    pub name: String,
+    pub start_at: String,
+    /// States keyed by name in a `BTreeMap` for deterministic canonical hashing.
+    pub states: BTreeMap<String, StateDef>,
+}
+
+/// Discriminated union of supported workflow states.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum StateDef {
+    Task(TaskState),
+    WaitForApproval(WaitForApprovalState),
+    Choice(ChoiceState),
+    Pass(PassState),
+    Succeed(SucceedState),
+    Fail(FailState),
+}
+
+impl StateDef {
+    /// Returns the effective idempotency policy for this state when scheduled as a task.
+    #[must_use]
+    pub const fn effective_idempotency(&self) -> IdempotencyMode {
+        match self {
+            Self::Task(task) => task.effective_idempotency(),
+            Self::WaitForApproval(_)
+            | Self::Choice(_)
+            | Self::Pass(_)
+            | Self::Succeed(_)
+            | Self::Fail(_) => IdempotencyMode::SafeToRepeat,
+        }
+    }
+
+    /// Returns `true` if executing this state can directly terminate the workflow run.
+    #[must_use]
+    pub const fn is_terminal(&self) -> bool {
+        match self {
+            Self::Succeed(_) | Self::Fail(_) => true,
+            Self::Task(t) => t.end,
+            Self::Pass(p) => p.end,
+            Self::WaitForApproval(_) | Self::Choice(_) => false,
+        }
+    }
+}
+
+/// Whether a state can be safely re-executed if a worker crashes mid-attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdempotencyMode {
+    SafeToRepeat,
+    RequiresReconciliation,
+}
+
+/// Workspace mount mode for a `Task` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAccess {
+    #[default]
+    ReadOnly,
+    WritableWorktree,
+}
+
+/// Network isolation mode for a `Task` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkPolicy {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+/// Action executed by a `Task` state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum TaskAction {
+    /// Headless `omp` agent invocation inside Bubblewrap.
+    OmpYolo {
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        output_schema: Option<String>,
+        #[serde(default)]
+        workspace: WorkspaceAccess,
+        #[serde(default = "default_network_enabled")]
+        network: NetworkPolicy,
+        #[serde(default)]
+        inputs: Vec<String>,
+        #[serde(default)]
+        outputs: Vec<String>,
+        #[serde(default)]
+        require_approval_binding: bool,
+        #[serde(default)]
+        publish_revision: bool,
+    },
+    /// Direct command execution inside Bubblewrap (empty `argv` falls back to `run.verify_command`).
+    Command {
+        #[serde(default)]
+        argv: Vec<String>,
+        #[serde(default)]
+        workspace: WorkspaceAccess,
+        #[serde(default)]
+        network: NetworkPolicy,
+        #[serde(default)]
+        inputs: Vec<String>,
+        #[serde(default)]
+        outputs: Vec<String>,
+        #[serde(default)]
+        publish_revision: bool,
+    },
+    /// Publish the current candidate revision to a Git branch/ref.
+    GitPublish {
+        #[serde(default)]
+        workspace: WorkspaceAccess,
+        #[serde(default = "default_network_enabled")]
+        network: NetworkPolicy,
+    },
+}
+
+const fn default_network_enabled() -> NetworkPolicy {
+    NetworkPolicy::Enabled
+}
+
+/// Executable task state with optional retry and catch policies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskState {
+    pub action: TaskAction,
+    #[serde(default)]
+    pub idempotency: Option<IdempotencyMode>,
+    #[serde(default)]
+    pub retry: Vec<RetryRule>,
+    #[serde(default)]
+    pub catch: Vec<CatchRule>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub end: bool,
+}
+
+impl TaskState {
+    #[must_use]
+    pub const fn effective_idempotency(&self) -> IdempotencyMode {
+        if let Some(mode) = self.idempotency {
+            return mode;
+        }
+        match self.action {
+            TaskAction::OmpYolo { .. } | TaskAction::Command { .. } => {
+                IdempotencyMode::SafeToRepeat
+            }
+            TaskAction::GitPublish { .. } => IdempotencyMode::RequiresReconciliation,
+        }
+    }
+}
+
+/// Retry policy rule attached to a `Task` state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryRule {
+    pub error_equals: Vec<String>,
+    #[serde(default = "default_retry_max_attempts")]
+    pub max_attempts: u32,
+    #[serde(default = "default_retry_initial_secs")]
+    pub initial_interval_secs: u64,
+    #[serde(default = "default_retry_max_secs")]
+    pub max_interval_secs: u64,
+    #[serde(default = "default_retry_backoff_rate")]
+    pub backoff_rate: f64,
+}
+
+const fn default_retry_max_attempts() -> u32 {
+    3
+}
+const fn default_retry_initial_secs() -> u64 {
+    5
+}
+const fn default_retry_max_secs() -> u64 {
+    60
+}
+const fn default_retry_backoff_rate() -> f64 {
+    2.0
+}
+
+/// Catch rule routing matching task errors to a fallback state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatchRule {
+    pub error_equals: Vec<String>,
+    pub next: String,
+}
+
+/// Human-in-the-loop approval gate bound to a plan artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitForApprovalState {
+    pub prompt: String,
+    #[serde(default = "default_plan_artifact")]
+    pub plan_artifact: String,
+    #[serde(default = "default_approval_timeout_secs")]
+    pub timeout_secs: u64,
+    pub on_approve: String,
+    pub on_reject: String,
+}
+
+fn default_plan_artifact() -> String {
+    "plan.md".to_owned()
+}
+
+const fn default_approval_timeout_secs() -> u64 {
+    86_400
+}
+
+/// Conditional branching state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceState {
+    pub choices: Vec<ChoiceRule>,
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+/// Single branch inside a `Choice` state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceRule {
+    pub condition: ChoiceCondition,
+    pub next: String,
+}
+
+/// Recursive boolean expression for `Choice` rules (bounded depth enforced by validator).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum ChoiceCondition {
+    And(Vec<ChoiceCondition>),
+    Or(Vec<ChoiceCondition>),
+    Not(Box<ChoiceCondition>),
+    StringEquals { variable: String, value: String },
+    NumericEquals { variable: String, value: f64 },
+    NumericLessThan { variable: String, value: f64 },
+    NumericGreaterThan { variable: String, value: f64 },
+    BooleanEquals { variable: String, value: bool },
+    IsPresent { variable: String, value: bool },
+}
+
+/// No-op / data-injection state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassState {
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub end: bool,
+}
+
+/// Terminal success state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SucceedState {}
+
+/// Terminal failure state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailState {
+    pub error_code: String,
+    pub cause: String,
+}

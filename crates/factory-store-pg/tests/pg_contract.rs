@@ -20,7 +20,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     let key = IdempotencyKey::parse("pg-run-1").unwrap();
     let req = CreateRunRequest {
         workflow_name: "walking-skeleton".to_owned(),
-        workflow_yaml: "version: 1".to_owned(),
+        workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(),
         repo_url: "/tmp/repo".to_owned(),
         base_commit_sha: "abc1234".to_owned(),
         prompt: "Build feature".to_owned(),
@@ -119,6 +119,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                 cost_delta_usd: 0.1,
                 active_seconds_delta: 5,
                 next: NextRunAction::WaitForApproval {
+                    state_name: StateName::parse("WaitForApproval").unwrap(),
                     binding: ApprovalBinding {
                         plan_artifact_id: artifact.id,
                         plan_sha256: artifact.sha256.clone(),
@@ -170,7 +171,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     let store = PgStore::new(pool);
     let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
     let run = store.create_run_idempotent("alice", &IdempotencyKey::parse("p2-run").unwrap(), &CreateRunRequest {
-        workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
+        workflow_name: "w".to_owned(), workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(), repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
     }, t0).await.unwrap().into_inner();
 
@@ -196,6 +197,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
         run_id: run.id, task_id: c2.task.id, lease_owner: w2.clone(), lease_epoch: c2.lease_epoch,
         output_json: serde_json::json!({}), output_revision: None, cost_delta_usd: 0.0, active_seconds_delta: 1,
         next: NextRunAction::WaitForApproval {
+            state_name: StateName::parse("WaitForApproval").unwrap(),
             binding: ApprovalBinding { plan_artifact_id: art.id, plan_sha256: art.sha256, base_commit_sha: run.base_commit_sha.clone(), workflow_sha256: run.workflow_sha256.clone() },
             prompt: "Approve?".to_owned(), timeout: Duration::from_secs(60),
         },
@@ -213,14 +215,14 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
 
     // 3. RequiresReconciliation (Publish) lease expiry -> OutcomeUnknown (never auto-retried).
     let run2 = store.create_run_idempotent("alice", &IdempotencyKey::parse("p2-pub").unwrap(), &CreateRunRequest {
-        workflow_name: "w".to_owned(), workflow_yaml: "v1".to_owned(), repo_url: "/r".to_owned(),
+        workflow_name: "w".to_owned(), workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(), repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
     }, t1).await.unwrap().into_inner();
     let d = store.claim_next_task(&w2, Duration::from_secs(60), t1).await.unwrap().unwrap();
     store.complete_task_fenced(CompleteTaskTransition {
         run_id: run2.id, task_id: d.task.id, lease_owner: w2.clone(), lease_epoch: d.lease_epoch,
         output_json: serde_json::json!({}), output_revision: None, cost_delta_usd: 0.0, active_seconds_delta: 1,
-        next: NextRunAction::ScheduleTask { state_name: StateName::parse(StepKind::Publish.as_state_name()).unwrap(), input_json: serde_json::json!({}), use_output_revision: false },
+        next: NextRunAction::ScheduleTask { state_name: StateName::parse(StepKind::Publish.as_state_name()).unwrap(), idempotency_policy: factory_core::model::IdempotencyPolicy::RequiresReconciliation, input_json: serde_json::json!({}), use_output_revision: false },
     }, t1).await.unwrap();
     let _pub_task = store.claim_next_task(&w2, Duration::from_secs(30), t1).await.unwrap().unwrap();
     let report = store.sweep_maintenance(t1 + chrono::Duration::seconds(31), 50).await.unwrap();

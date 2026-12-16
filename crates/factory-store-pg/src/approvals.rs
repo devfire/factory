@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
+use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::ids::{IdempotencyKey, RunId, TaskId};
-use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus, StepKind};
+use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -100,19 +101,29 @@ impl PgStore {
 
         let gate_rev_row = sqlx::query(
             "UPDATE workflow_tasks SET status = 'succeeded', updated_at = $1 \
-             WHERE id = $2 RETURNING input_revision_id",
+             WHERE id = $2 RETURNING state_name, input_revision_id",
         )
         .bind(now)
         .bind(approval.task_id.as_uuid())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        let gate_state_name: String =
+            gate_rev_row.try_get("state_name").map_err(map_sqlx_err)?;
         let input_rev_id: Option<Uuid> =
             gate_rev_row.try_get("input_revision_id").map_err(map_sqlx_err)?;
 
-        let (next_step, input_json, event_type) = match decision {
+        let run_yaml_row = sqlx::query("SELECT workflow_yaml FROM workflow_runs WHERE id = $1")
+            .bind(run_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        let workflow_yaml: String = run_yaml_row.try_get("workflow_yaml").map_err(map_sqlx_err)?;
+        let (workflow, _) = dsl_exec::parse_workflow(&workflow_yaml)?;
+
+        let (approved, input_json, event_type) = match decision {
             ApprovalDecision::Approve { .. } => (
-                StepKind::Implement,
+                true,
                 serde_json::json!({
                     "approval_id": approval.id,
                     "binding": approval.binding,
@@ -120,7 +131,7 @@ impl PgStore {
                 "ApprovalGranted",
             ),
             ApprovalDecision::Reject { feedback } => (
-                StepKind::DraftPlan,
+                false,
                 serde_json::json!({
                     "approval_feedback": feedback,
                     "rejected_approval_id": approval.id,
@@ -128,13 +139,15 @@ impl PgStore {
                 "ApprovalRejected",
             ),
         };
+        let (next_state_name, next_policy) =
+            dsl_exec::approval_decision_target(&workflow, &gate_state_name, approved)?;
 
         let count_row = sqlx::query(
             "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
              WHERE run_id = $1 AND state_name = $2",
         )
         .bind(run_id.as_uuid())
-        .bind(next_step.as_state_name())
+        .bind(next_state_name.as_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -149,9 +162,9 @@ impl PgStore {
         )
         .bind(next_task_id.as_uuid())
         .bind(run_id.as_uuid())
-        .bind(next_step.as_state_name())
+        .bind(next_state_name.as_str())
         .bind(cnt.saturating_add(1))
-        .bind(next_step.idempotency_policy().as_db_str())
+        .bind(next_policy.as_db_str())
         .bind(input_rev_id)
         .bind(input_json)
         .bind(now)

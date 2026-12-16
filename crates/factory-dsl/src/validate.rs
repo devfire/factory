@@ -1,0 +1,444 @@
+use crate::ast::{
+    ChoiceCondition, ChoiceState, PassState, SUPPORTED_VERSION, StateDef, TaskAction, TaskState,
+    WaitForApprovalState, WorkflowDef,
+};
+use crate::error::DslError;
+use std::collections::{BTreeSet, VecDeque};
+
+pub const MAX_STATES: usize = 128;
+pub const MAX_NAME_LEN: usize = 128;
+pub const MAX_CHOICE_DEPTH: usize = 8;
+pub const MAX_CHOICE_RULES: usize = 32;
+pub const MAX_RETRY_RULES: usize = 8;
+pub const MAX_CATCH_RULES: usize = 8;
+pub const MAX_ARTIFACT_REFS: usize = 32;
+pub const MAX_ARGV_LEN: usize = 64;
+
+/// Validates a parsed [`WorkflowDef`] for schema version, bounds, safety, and graph soundness.
+pub fn validate(def: &WorkflowDef) -> Result<(), DslError> {
+    if def.version != SUPPORTED_VERSION {
+        return Err(DslError::UnsupportedVersion {
+            version: def.version.clone(),
+            expected: SUPPORTED_VERSION.to_owned(),
+        });
+    }
+
+    let mut issues = Vec::new();
+    validate_name("workflow name", &def.name, &mut issues);
+
+    if def.states.is_empty() {
+        issues.push("workflow must define at least one state".to_owned());
+    } else if def.states.len() > MAX_STATES {
+        issues.push(format!(
+            "workflow defines {} states (maximum {MAX_STATES})",
+            def.states.len()
+        ));
+    }
+
+    if !def.states.contains_key(&def.start_at) {
+        issues.push(format!(
+            "start_at `{}` does not match any defined state",
+            def.start_at
+        ));
+    }
+
+    for (name, state) in &def.states {
+        validate_state_name(name, &mut issues);
+        validate_state(name, state, def, &mut issues);
+    }
+
+    if def.states.contains_key(&def.start_at) {
+        validate_graph_reachability(def, &mut issues);
+    }
+
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(DslError::Validation { issues })
+    }
+}
+
+fn validate_name(label: &str, value: &str, issues: &mut Vec<String>) {
+    if value.trim().is_empty() || value.len() > MAX_NAME_LEN {
+        issues.push(format!("{label} must be 1..={MAX_NAME_LEN} bytes"));
+    }
+    if value.chars().any(char::is_control) {
+        issues.push(format!("{label} must not contain control characters"));
+    }
+}
+
+fn validate_state_name(name: &str, issues: &mut Vec<String>) {
+    if name.is_empty() || name.len() > MAX_NAME_LEN {
+        issues.push(format!(
+            "state name `{name}` must be 1..={MAX_NAME_LEN} bytes"
+        ));
+        return;
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        issues.push(format!(
+            "state name `{name}` may only contain ASCII alphanumeric, `_`, or `-`"
+        ));
+    }
+}
+
+fn validate_state(name: &str, state: &StateDef, def: &WorkflowDef, issues: &mut Vec<String>) {
+    match state {
+        StateDef::Task(task) => validate_task_state(name, task, def, issues),
+        StateDef::WaitForApproval(wait) => validate_wait_state(name, wait, def, issues),
+        StateDef::Choice(choice) => validate_choice_state(name, choice, def, issues),
+        StateDef::Pass(pass) => validate_pass_state(name, pass, def, issues),
+        StateDef::Succeed(_) => {}
+        StateDef::Fail(fail) => {
+            if fail.error_code.trim().is_empty() || fail.error_code.len() > MAX_NAME_LEN {
+                issues.push(format!(
+                    "state `{name}`: fail.error_code must be 1..={MAX_NAME_LEN} bytes"
+                ));
+            }
+            if fail.cause.trim().is_empty() {
+                issues.push(format!("state `{name}`: fail.cause must not be empty"));
+            }
+        }
+    }
+}
+
+fn validate_transition(
+    state_name: &str,
+    next: Option<&str>,
+    end: bool,
+    def: &WorkflowDef,
+    issues: &mut Vec<String>,
+) {
+    match (next, end) {
+        (Some(target), false) => validate_target_exists(state_name, "next", target, def, issues),
+        (None, true) => {}
+        (Some(_), true) => issues.push(format!(
+            "state `{state_name}` cannot set both `next` and `end: true`"
+        )),
+        (None, false) => issues.push(format!(
+            "state `{state_name}` must set either `next` or `end: true`"
+        )),
+    }
+}
+
+fn validate_target_exists(
+    state_name: &str,
+    field: &str,
+    target: &str,
+    def: &WorkflowDef,
+    issues: &mut Vec<String>,
+) {
+    if !def.states.contains_key(target) {
+        issues.push(format!(
+            "state `{state_name}`: `{field}` references unknown state `{target}`"
+        ));
+    }
+}
+
+fn validate_task_state(
+    name: &str,
+    task: &TaskState,
+    def: &WorkflowDef,
+    issues: &mut Vec<String>,
+) {
+    validate_transition(name, task.next.as_deref(), task.end, def, issues);
+    validate_task_action(name, &task.action, issues);
+
+    if task.retry.len() > MAX_RETRY_RULES {
+        issues.push(format!(
+            "state `{name}`: retry has {} rules (maximum {MAX_RETRY_RULES})",
+            task.retry.len()
+        ));
+    }
+    for (idx, rule) in task.retry.iter().enumerate() {
+        if rule.error_equals.is_empty() {
+            issues.push(format!(
+                "state `{name}`: retry[{idx}].error_equals must not be empty"
+            ));
+        }
+        if rule.max_attempts == 0 || rule.max_attempts > 20 {
+            issues.push(format!(
+                "state `{name}`: retry[{idx}].max_attempts must be in 1..=20"
+            ));
+        }
+        if rule.initial_interval_secs == 0 || rule.max_interval_secs < rule.initial_interval_secs {
+            issues.push(format!(
+                "state `{name}`: retry[{idx}] must have 0 < initial_interval_secs <= max_interval_secs"
+            ));
+        }
+        if !rule.backoff_rate.is_finite() || rule.backoff_rate < 1.0 || rule.backoff_rate > 10.0 {
+            issues.push(format!(
+                "state `{name}`: retry[{idx}].backoff_rate must be finite in 1.0..=10.0"
+            ));
+        }
+    }
+
+    if task.catch.len() > MAX_CATCH_RULES {
+        issues.push(format!(
+            "state `{name}`: catch has {} rules (maximum {MAX_CATCH_RULES})",
+            task.catch.len()
+        ));
+    }
+    for (idx, rule) in task.catch.iter().enumerate() {
+        if rule.error_equals.is_empty() {
+            issues.push(format!(
+                "state `{name}`: catch[{idx}].error_equals must not be empty"
+            ));
+        }
+        validate_target_exists(name, "catch.next", &rule.next, def, issues);
+    }
+}
+
+fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String>) {
+    match action {
+        TaskAction::OmpYolo {
+            prompt,
+            inputs,
+            outputs,
+            ..
+        } => {
+            if prompt.trim().is_empty() {
+                issues.push(format!(
+                    "state `{name}`: omp_yolo.prompt must not be empty"
+                ));
+            }
+            validate_artifact_paths(name, "inputs", inputs, issues);
+            validate_artifact_paths(name, "outputs", outputs, issues);
+        }
+        TaskAction::Command {
+            argv,
+            inputs,
+            outputs,
+            ..
+        } => {
+            if argv.len() > MAX_ARGV_LEN {
+                issues.push(format!(
+                    "state `{name}`: command.argv exceeds maximum {MAX_ARGV_LEN} arguments"
+                ));
+            }
+            for arg in argv {
+                if arg.is_empty() || arg.contains('\0') {
+                    issues.push(format!(
+                        "state `{name}`: command.argv entries must be non-empty and NUL-free"
+                    ));
+                }
+            }
+            validate_artifact_paths(name, "inputs", inputs, issues);
+            validate_artifact_paths(name, "outputs", outputs, issues);
+        }
+        TaskAction::GitPublish { .. } => {}
+    }
+}
+
+fn validate_artifact_paths(
+    state_name: &str,
+    field: &str,
+    paths: &[String],
+    issues: &mut Vec<String>,
+) {
+    if paths.len() > MAX_ARTIFACT_REFS {
+        issues.push(format!(
+            "state `{state_name}`: `{field}` has {} entries (maximum {MAX_ARTIFACT_REFS})",
+            paths.len()
+        ));
+    }
+    for path in paths {
+        validate_relative_artifact_path(state_name, field, path, issues);
+    }
+}
+
+fn validate_relative_artifact_path(
+    state_name: &str,
+    field: &str,
+    path: &str,
+    issues: &mut Vec<String>,
+) {
+    let invalid = path.is_empty()
+        || path.len() > 256
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..");
+    if invalid {
+        issues.push(format!(
+            "state `{state_name}`: `{field}` contains invalid relative artifact path `{path}`"
+        ));
+    }
+}
+
+fn validate_wait_state(
+    name: &str,
+    wait: &WaitForApprovalState,
+    def: &WorkflowDef,
+    issues: &mut Vec<String>,
+) {
+    if wait.prompt.trim().is_empty() {
+        issues.push(format!(
+            "state `{name}`: wait_for_approval.prompt must not be empty"
+        ));
+    }
+    validate_relative_artifact_path(name, "plan_artifact", &wait.plan_artifact, issues);
+    if wait.timeout_secs == 0 {
+        issues.push(format!(
+            "state `{name}`: wait_for_approval.timeout_secs must be > 0"
+        ));
+    }
+    validate_target_exists(name, "on_approve", &wait.on_approve, def, issues);
+    validate_target_exists(name, "on_reject", &wait.on_reject, def, issues);
+}
+
+fn validate_choice_state(
+    name: &str,
+    choice: &ChoiceState,
+    def: &WorkflowDef,
+    issues: &mut Vec<String>,
+) {
+    if choice.choices.is_empty() {
+        issues.push(format!(
+            "state `{name}`: choice must have at least one rule"
+        ));
+    } else if choice.choices.len() > MAX_CHOICE_RULES {
+        issues.push(format!(
+            "state `{name}`: choice has {} rules (maximum {MAX_CHOICE_RULES})",
+            choice.choices.len()
+        ));
+    }
+    for rule in &choice.choices {
+        validate_target_exists(name, "choices.next", &rule.next, def, issues);
+        validate_condition(name, &rule.condition, 1, issues);
+    }
+    if let Some(ref default_target) = choice.default {
+        validate_target_exists(name, "default", default_target, def, issues);
+    }
+}
+
+fn validate_condition(
+    state_name: &str,
+    cond: &ChoiceCondition,
+    depth: usize,
+    issues: &mut Vec<String>,
+) {
+    if depth > MAX_CHOICE_DEPTH {
+        issues.push(format!(
+            "state `{state_name}`: choice condition exceeds max nesting depth {MAX_CHOICE_DEPTH}"
+        ));
+        return;
+    }
+    match cond {
+        ChoiceCondition::And(children) | ChoiceCondition::Or(children) => {
+            if children.is_empty() {
+                issues.push(format!(
+                    "state `{state_name}`: boolean combinator must have at least one child"
+                ));
+            }
+            for child in children {
+                validate_condition(state_name, child, depth + 1, issues);
+            }
+        }
+        ChoiceCondition::Not(inner) => {
+            validate_condition(state_name, inner, depth + 1, issues);
+        }
+        ChoiceCondition::StringEquals { variable, .. }
+        | ChoiceCondition::BooleanEquals { variable, .. }
+        | ChoiceCondition::IsPresent { variable, .. } => {
+            validate_json_path(state_name, variable, issues);
+        }
+        ChoiceCondition::NumericEquals { variable, value }
+        | ChoiceCondition::NumericLessThan { variable, value }
+        | ChoiceCondition::NumericGreaterThan { variable, value } => {
+            validate_json_path(state_name, variable, issues);
+            if !value.is_finite() {
+                issues.push(format!(
+                    "state `{state_name}`: numeric comparison value must be finite"
+                ));
+            }
+        }
+    }
+}
+
+fn validate_json_path(state_name: &str, variable: &str, issues: &mut Vec<String>) {
+    let valid = variable == "$"
+        || variable
+            .strip_prefix("$.")
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.split('.').all(|seg| {
+                        !seg.is_empty()
+                            && seg
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    })
+            });
+    if !valid {
+        issues.push(format!(
+            "state `{state_name}`: invalid variable path `{variable}` (expected `$` or `$.field.subfield`)"
+        ));
+    }
+}
+
+fn validate_pass_state(name: &str, pass: &PassState, def: &WorkflowDef, issues: &mut Vec<String>) {
+    validate_transition(name, pass.next.as_deref(), pass.end, def, issues);
+}
+
+fn validate_graph_reachability(def: &WorkflowDef, issues: &mut Vec<String>) {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let mut reached_terminal = false;
+
+    visited.insert(def.start_at.as_str());
+    queue.push_back(def.start_at.as_str());
+
+    while let Some(curr) = queue.pop_front() {
+        let Some(state) = def.states.get(curr) else {
+            continue;
+        };
+        if state.is_terminal() {
+            reached_terminal = true;
+        }
+        for neighbor in outgoing_targets(state) {
+            if def.states.contains_key(neighbor) && visited.insert(neighbor) {
+                queue.push_back(neighbor);
+            }
+        }
+    }
+
+    for state_name in def.states.keys() {
+        if !visited.contains(state_name.as_str()) {
+            issues.push(format!("state `{state_name}` is unreachable from `{}`", def.start_at));
+        }
+    }
+
+    if !reached_terminal {
+        issues.push(
+            "workflow has no reachable terminal state (`succeed`, `fail`, or `end: true`)"
+                .to_owned(),
+        );
+    }
+}
+
+fn outgoing_targets(state: &StateDef) -> Vec<&str> {
+    match state {
+        StateDef::Task(t) => {
+            let mut out = Vec::new();
+            if let Some(ref next) = t.next {
+                out.push(next.as_str());
+            }
+            for catch in &t.catch {
+                out.push(catch.next.as_str());
+            }
+            out
+        }
+        StateDef::WaitForApproval(w) => vec![w.on_approve.as_str(), w.on_reject.as_str()],
+        StateDef::Choice(c) => {
+            let mut out: Vec<&str> = c.choices.iter().map(|r| r.next.as_str()).collect();
+            if let Some(ref default) = c.default {
+                out.push(default.as_str());
+            }
+            out
+        }
+        StateDef::Pass(p) => p.next.as_deref().into_iter().collect(),
+        StateDef::Succeed(_) | StateDef::Fail(_) => Vec::new(),
+    }
+}

@@ -305,3 +305,13 @@ pub struct EventListResponse {
 pub struct HealthResponse {
     pub status: String,
 }
+
+/// Response body for `POST /v1/workflows/validate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ValidateWorkflowApiResponse {
+    pub valid: bool,
+    pub name: String,
+    pub start_at: String,
+    pub state_count: usize,
+    pub canonical_sha256: String,
+}

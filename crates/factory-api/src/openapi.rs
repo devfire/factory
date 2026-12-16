@@ -5,7 +5,8 @@ use crate::dto::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
     CreateRunApiRequest, DecideApprovalApiRequest, EventListResponse, EventResponse,
     HealthResponse, PlanResponse, RunDetailResponse, RunLimitsApiDto, RunLimitsResponse,
-    RunListResponse, RunResponse, RunStatusResponse, TaskResponse,
+    RunListResponse, RunResponse, RunStatusResponse, TaskResponse, ValidateWorkflowApiRequest,
+    ValidateWorkflowApiResponse,
 };
 use crate::error::ProblemDetails;
 
@@ -57,12 +58,15 @@ impl Modify for SecurityAddon {
         EventResponse,
         EventListResponse,
         HealthResponse,
+        ValidateWorkflowApiRequest,
+        ValidateWorkflowApiResponse,
         ProblemDetails,
     )),
     tags(
         (name = "runs", description = "Workflow run submission, inspection, and event pagination"),
         (name = "approvals", description = "Plan inspection and human-in-the-loop approval decisions"),
         (name = "artifacts", description = "Artifact metadata listing and raw downloads"),
+        (name = "workflows", description = "Workflow DSL validation and canonical hashing"),
     )
 )]
 pub struct ApiDoc;
