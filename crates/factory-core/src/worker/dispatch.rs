@@ -74,6 +74,7 @@ pub(super) async fn execute_claimed_task(
                 TaskCompletion {
                     output_json: claimed.task.input_json.clone(),
                     output_revision: None,
+                    artifacts: Vec::new(),
                     cost_delta_usd: 0.0,
                     active_seconds_delta: 0,
                     next: NextRunAction::FinishRun {
@@ -117,7 +118,7 @@ async fn execute_pass_state(
             end: pass.end,
             output_json: output_json.clone(),
             use_output_revision: false,
-            just_stored: &[],
+            pending_artifacts: &[],
         },
     )
     .await?;
@@ -127,6 +128,7 @@ async fn execute_pass_state(
         TaskCompletion {
             output_json,
             output_revision: None,
+            artifacts: Vec::new(),
             cost_delta_usd: 0.0,
             active_seconds_delta: 0,
             next,
@@ -163,7 +165,7 @@ async fn execute_choice_state(
                     end: false,
                     output_json: claimed.task.input_json.clone(),
                     use_output_revision: false,
-                    just_stored: &[],
+                    pending_artifacts: &[],
                 },
             )
             .await?;
@@ -173,6 +175,7 @@ async fn execute_choice_state(
                 TaskCompletion {
                     output_json: serde_json::json!({ "chosen": target }),
                     output_revision: None,
+                    artifacts: Vec::new(),
                     cost_delta_usd: 0.0,
                     active_seconds_delta: 0,
                     next,
@@ -231,6 +234,7 @@ async fn execute_wait_for_approval_state(
         TaskCompletion {
             output_json: serde_json::json!({}),
             output_revision: None,
+            artifacts: Vec::new(),
             cost_delta_usd: 0.0,
             active_seconds_delta: 0,
             next,

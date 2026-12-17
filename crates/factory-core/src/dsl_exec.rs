@@ -1,12 +1,12 @@
 use crate::error::{DomainError, StoreError};
 use crate::ids::{
-    ExternalExecutionId, RelativeArtifactPath, Sha256Hex, StateName,
+    ArtifactId, ExternalExecutionId, RelativeArtifactPath, Sha256Hex, StateName,
 };
 use crate::model::{
     ApprovalBinding, Artifact, ClaimedTask, HarnessCommand, HarnessRequest, IdempotencyPolicy,
     NetworkAccess, RetryPolicy, RunStatus, WorkspaceMode,
 };
-use crate::ports::{ArtifactStore, NextRunAction};
+use crate::ports::{ArtifactStore, NewArtifact, NextRunAction};
 use factory_dsl::{
     NetworkPolicy, RetryRule, StateDef, TaskAction, TaskState, WorkflowDef, WorkspaceAccess,
 };
@@ -209,7 +209,7 @@ pub struct NextTransitionInput<'a> {
     pub end: bool,
     pub output_json: serde_json::Value,
     pub use_output_revision: bool,
-    pub just_stored: &'a [Artifact],
+    pub pending_artifacts: &'a [NewArtifact],
 }
 
 /// Resolves the [`NextRunAction`] for a state transition (`next` target or `end: true`).
@@ -237,16 +237,16 @@ pub async fn resolve_next_action(
 
     match target_state {
         StateDef::WaitForApproval(wait) => {
-            let plan_artifact = find_artifact_by_path(
+            let (plan_artifact_id, plan_sha256) = find_artifact_ref_by_path(
                 artifacts,
                 claimed.run.id,
                 &wait.plan_artifact,
-                input.just_stored,
+                input.pending_artifacts,
             )
             .await?;
             let binding = ApprovalBinding {
-                plan_artifact_id: plan_artifact.id,
-                plan_sha256: plan_artifact.sha256,
+                plan_artifact_id,
+                plan_sha256,
                 base_commit_sha: claimed.run.base_commit_sha.clone(),
                 workflow_sha256: claimed.run.workflow_sha256.clone(),
             };
@@ -373,15 +373,19 @@ async fn load_extra_inputs(
     Ok(())
 }
 
-async fn find_artifact_by_path(
+async fn find_artifact_ref_by_path(
     artifacts: &dyn ArtifactStore,
     run_id: crate::ids::RunId,
     path_str: &str,
-    just_stored: &[Artifact],
-) -> Result<Artifact, StoreError> {
+    pending_artifacts: &[NewArtifact],
+) -> Result<(ArtifactId, Sha256Hex), StoreError> {
     let rel = RelativeArtifactPath::parse(path_str)?;
-    if let Some(found) = just_stored.iter().rev().find(|a| a.logical_path == rel) {
-        return Ok(found.clone());
+    if let Some(found) = pending_artifacts
+        .iter()
+        .rev()
+        .find(|a| a.logical_path() == &rel)
+    {
+        return Ok((found.id(), found.sha256().clone()));
     }
     let summaries = artifacts.list_artifact_summaries(run_id).await?;
     let summary = summaries
@@ -391,7 +395,7 @@ async fn find_artifact_by_path(
         .ok_or_else(|| StoreError::InvalidTransition {
             reason: format!("wait_for_approval artifact `{path_str}` was not produced"),
         })?;
-    artifacts.get_artifact(summary.id).await
+    Ok((summary.id, summary.sha256.clone()))
 }
 
 fn parse_artifact_paths(paths: &[String]) -> Result<Vec<RelativeArtifactPath>, StoreError> {

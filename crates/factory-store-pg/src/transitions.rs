@@ -11,6 +11,7 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
+use crate::artifacts::insert_artifact_tx;
 use crate::db::{map_sqlx_err, push_event_tx};
 use crate::mapping::encode_run_status;
 
@@ -51,6 +52,11 @@ impl PgStore {
         let state_name: String = task_row.try_get("state_name").map_err(map_sqlx_err)?;
         let prev_input_rev: Option<Uuid> =
             task_row.try_get("input_revision_id").map_err(map_sqlx_err)?;
+
+        for artifact in &transition.artifacts {
+            insert_artifact_tx(&mut tx, transition.run_id, transition.task_id, artifact, now)
+                .await?;
+        }
 
         let output_rev_id = if let Some(new_rev) = transition.output_revision {
             let rev_id = RevisionId::new();

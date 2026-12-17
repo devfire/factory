@@ -2,13 +2,13 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
-use factory_core::error::HarnessError;
+use factory_core::error::{HarnessError, StoreError};
 use factory_core::ids::{ExternalExecutionId, IdempotencyKey, WorkerId};
 use factory_core::model::{
     ApprovalDecision, ApprovalStatus, CreateRunRequest, ExternalExecutionState, HarnessCommand,
     HarnessRequest, RetryPolicy, RunLimits, RunStatus, TaskOutcome, TaskStatus,
 };
-use factory_core::ports::{Clock, HarnessRunner, RunStore};
+use factory_core::ports::{ArtifactStore, Clock, HarnessRunner, RunStore};
 use factory_core::worker::{Worker, WorkerConfig};
 use factory_store_pg::PgStore;
 use sqlx::PgPool;
@@ -34,6 +34,11 @@ enum StubMode {
     Succeed,
     FailOnceTimeout(AtomicBool),
     ExitCode(i32),
+    ExpireLeaseOnce {
+        fired: AtomicBool,
+        store: Arc<PgStore>,
+        clock_cell: Arc<Mutex<DateTime<Utc>>>,
+    },
 }
 
 struct StubHarness {
@@ -70,6 +75,22 @@ impl HarnessRunner for StubHarness {
                 0
             }
             StubMode::ExitCode(code) => *code,
+            StubMode::ExpireLeaseOnce {
+                fired,
+                store,
+                clock_cell,
+            } => {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    let expired_at = {
+                        let mut ts = clock_cell.lock().unwrap();
+                        *ts += ChronoDuration::seconds(120);
+                        *ts
+                    };
+                    let report = store.sweep_maintenance(expired_at, 50).await.unwrap();
+                    assert_eq!(report.reclaimed_ready, 1);
+                }
+                0
+            }
         };
         let collected_artifacts = req
             .expected_output_artifacts
@@ -309,4 +330,54 @@ states:
     }
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
     assert_eq!(store.get_run(run.id).await.unwrap().status, RunStatus::Succeeded);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
+    let (clock, clock_cell) = MovableClock::at(t0);
+    let harness = Arc::new(StubHarness::new(StubMode::ExpireLeaseOnce {
+        fired: AtomicBool::new(false),
+        store: store.clone(),
+        clock_cell: clock_cell.clone(),
+    }));
+    let worker = Worker::new(
+        WorkerConfig::default_for(WorkerId::parse("w-atomic").unwrap()),
+        store.clone(),
+        store.clone(),
+        harness,
+        clock.clone(),
+    );
+
+    let run = store
+        .create_run_idempotent(
+            "alice",
+            &IdempotencyKey::parse("atomic-art-1").unwrap(),
+            &base_req(
+                "walking-skeleton",
+                include_str!("../../../examples/walking-skeleton.yaml"),
+            ),
+            t0,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+    // First attempt loses its lease right before fenced completion: must persist zero artifacts.
+    let err = worker
+        .step_once(CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::StaleLease { .. }));
+    assert!(store.list_artifacts(run.id).await.unwrap().is_empty());
+
+    // Reclaimed retry completes atomically with exactly one plan.md bound to approval.
+    assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+    let artifacts = store.list_artifacts(run.id).await.unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].logical_path.as_str(), "plan.md");
+    let approval = store.get_latest_approval(run.id).await.unwrap().unwrap();
+    assert_eq!(approval.binding.plan_artifact_id, artifacts[0].id);
+    assert_eq!(approval.binding.plan_sha256, artifacts[0].sha256);
 }

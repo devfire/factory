@@ -3,7 +3,8 @@ use crate::dsl_exec;
 use crate::error::StoreError;
 use crate::model::{ClaimedTask, TaskOutcome, TaskStatus};
 use crate::ports::{
-    CompleteTaskTransition, FailTaskTransition, NewWorkspaceRevision, NextRunAction, RunStore,
+    CompleteTaskTransition, FailTaskTransition, NewArtifact, NewWorkspaceRevision, NextRunAction,
+    RunStore,
 };
 use chrono::{DateTime, Utc};
 use factory_dsl::{TaskState, WorkflowDef};
@@ -20,6 +21,7 @@ pub(super) struct OutcomeContext<'a> {
 pub(super) struct TaskCompletion {
     pub(super) output_json: serde_json::Value,
     pub(super) output_revision: Option<NewWorkspaceRevision>,
+    pub(super) artifacts: Vec<NewArtifact>,
     pub(super) cost_delta_usd: f64,
     pub(super) active_seconds_delta: u64,
     pub(super) next: NextRunAction,
@@ -85,22 +87,14 @@ pub(super) async fn handle_task_outcome(
     }
 
     metrics::counter!("factory_worker_tasks_total", "outcome" => "succeeded").increment(1);
-    let mut stored_artifacts = Vec::with_capacity(outcome.collected_artifacts.len());
-    for (rel_path, body) in outcome.collected_artifacts {
-        let content_type = infer_content_type(&rel_path.as_str());
-        let saved = deps
-            .artifacts
-            .put_artifact(
-                claimed.run.id,
-                claimed.task.id,
-                rel_path,
-                content_type,
-                body,
-                ctx.now,
-            )
-            .await?;
-        stored_artifacts.push(saved);
-    }
+    let pending_artifacts = {
+        let mut staged = Vec::with_capacity(outcome.collected_artifacts.len());
+        for (rel_path, body) in outcome.collected_artifacts {
+            let content_type = infer_content_type(&rel_path.as_str());
+            staged.push(NewArtifact::new(rel_path, content_type, body)?);
+        }
+        staged
+    };
 
     let output_revision =
         outcome
@@ -134,7 +128,7 @@ pub(super) async fn handle_task_outcome(
             end: ctx.task_state.end,
             output_json: output_json.clone(),
             use_output_revision,
-            just_stored: &stored_artifacts,
+            pending_artifacts: &pending_artifacts,
         },
     )
     .await?;
@@ -145,6 +139,7 @@ pub(super) async fn handle_task_outcome(
         TaskCompletion {
             output_json,
             output_revision,
+            artifacts: pending_artifacts,
             cost_delta_usd: cost_delta,
             active_seconds_delta: ctx.active_delta,
             next,
@@ -176,7 +171,7 @@ pub(super) async fn transition_to_catch(
             end: false,
             output_json: payload.clone(),
             use_output_revision: false,
-            just_stored: &[],
+            pending_artifacts: &[],
         },
     )
     .await?;
@@ -186,6 +181,7 @@ pub(super) async fn transition_to_catch(
         TaskCompletion {
             output_json: payload,
             output_revision: None,
+            artifacts: Vec::new(),
             cost_delta_usd: catch.cost_delta_usd,
             active_seconds_delta: catch.active_seconds_delta,
             next,
@@ -210,6 +206,7 @@ pub(super) async fn complete_claimed(
                 lease_epoch: claimed.lease_epoch,
                 output_json: completion.output_json,
                 output_revision: completion.output_revision,
+                artifacts: completion.artifacts,
                 cost_delta_usd: completion.cost_delta_usd,
                 active_seconds_delta: completion.active_seconds_delta,
                 next: completion.next,

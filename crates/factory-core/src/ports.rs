@@ -1,12 +1,13 @@
-use crate::error::{HarnessError, StoreError};
+use crate::error::{DomainError, HarnessError, StoreError};
 use crate::ids::{
     ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch,
-    RelativeArtifactPath, RevisionId, RunId, StateName, TaskId, WorkerId,
+    RelativeArtifactPath, RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
 };
 use crate::model::{
     ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, ClaimedTask,
-    CreateRunRequest, ExternalExecutionState, HarnessRequest, IdempotentOutcome, RunEvent,
-    RunStatus, TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    CreateRunRequest, ExternalExecutionState, HarnessRequest, IdempotentOutcome,
+    MAX_ARTIFACT_BYTES, RunEvent, RunStatus, TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun,
+    WorkflowTask, WorkspaceRevision,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -38,9 +39,85 @@ pub struct CompleteTaskTransition {
     pub lease_epoch: LeaseEpoch,
     pub output_json: serde_json::Value,
     pub output_revision: Option<NewWorkspaceRevision>,
+    pub artifacts: Vec<NewArtifact>,
     pub cost_delta_usd: f64,
     pub active_seconds_delta: u64,
     pub next: NextRunAction,
+}
+
+/// Validated, pre-hashed artifact staged for atomic persistence during task completion.
+#[derive(Debug, Clone)]
+pub struct NewArtifact {
+    id: ArtifactId,
+    logical_path: RelativeArtifactPath,
+    content_type: String,
+    sha256: Sha256Hex,
+    body: Vec<u8>,
+}
+
+impl NewArtifact {
+    /// Validates payload size against [`MAX_ARTIFACT_BYTES`], assigns an [`ArtifactId`],
+    /// and computes the content SHA-256 digest.
+    pub fn new(
+        logical_path: RelativeArtifactPath,
+        content_type: impl Into<String>,
+        body: Vec<u8>,
+    ) -> Result<Self, DomainError> {
+        if body.len() > MAX_ARTIFACT_BYTES || i32::try_from(body.len()).is_err() {
+            return Err(DomainError::ArtifactTooLarge {
+                path: logical_path.as_str(),
+                max_bytes: MAX_ARTIFACT_BYTES,
+            });
+        }
+        let sha256 = Sha256Hex::digest_bytes(&body);
+        Ok(Self {
+            id: ArtifactId::new(),
+            logical_path,
+            content_type: content_type.into(),
+            sha256,
+            body,
+        })
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> ArtifactId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn logical_path(&self) -> &RelativeArtifactPath {
+        &self.logical_path
+    }
+
+    #[must_use]
+    pub fn content_type(&self) -> &str {
+        &self.content_type
+    }
+
+    #[must_use]
+    pub const fn sha256(&self) -> &Sha256Hex {
+        &self.sha256
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Converts this staged artifact into a persisted [`Artifact`] record.
+    #[must_use]
+    pub fn into_artifact(self, run_id: RunId, task_id: TaskId, created_at: DateTime<Utc>) -> Artifact {
+        Artifact {
+            id: self.id,
+            run_id,
+            task_id,
+            logical_path: self.logical_path,
+            content_type: self.content_type,
+            sha256: self.sha256,
+            body: self.body,
+            created_at,
+        }
+    }
 }
 
 /// New immutable workspace revision produced by a task.
