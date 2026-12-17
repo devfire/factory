@@ -79,6 +79,7 @@ impl fmt::Display for LeaseEpoch {
 
 /// Validated workflow state name (`[a-zA-Z0-9_-]`, 1..=64 chars).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct StateName(String);
 
 impl StateName {
@@ -95,6 +96,14 @@ impl StateName {
     }
 }
 
+impl TryFrom<String> for StateName {
+    type Error = DomainError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
 impl fmt::Display for StateName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -103,6 +112,7 @@ impl fmt::Display for StateName {
 
 /// Validated worker identifier (`[a-zA-Z0-9_.-]`, 1..=128 chars).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct WorkerId(String);
 
 impl WorkerId {
@@ -135,6 +145,14 @@ impl WorkerId {
     }
 }
 
+impl TryFrom<String> for WorkerId {
+    type Error = DomainError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
 impl fmt::Display for WorkerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -143,6 +161,7 @@ impl fmt::Display for WorkerId {
 
 /// Validated client-supplied idempotency key (1..=128 printable ASCII chars).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct IdempotencyKey(String);
 
 impl IdempotencyKey {
@@ -177,6 +196,14 @@ impl IdempotencyKey {
     }
 }
 
+impl TryFrom<String> for IdempotencyKey {
+    type Error = DomainError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
 impl fmt::Display for IdempotencyKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -185,6 +212,7 @@ impl fmt::Display for IdempotencyKey {
 
 /// Deterministic external execution handle persisted before launching a harness.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct ExternalExecutionId(String);
 
 impl ExternalExecutionId {
@@ -206,6 +234,14 @@ impl ExternalExecutionId {
     }
 }
 
+impl TryFrom<String> for ExternalExecutionId {
+    type Error = DomainError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
 impl fmt::Display for ExternalExecutionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -214,6 +250,7 @@ impl fmt::Display for ExternalExecutionId {
 
 /// Lowercase 64-character hex SHA-256 digest.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Sha256Hex(String);
 
 impl Sha256Hex {
@@ -236,6 +273,14 @@ impl Sha256Hex {
     }
 }
 
+impl TryFrom<String> for Sha256Hex {
+    type Error = DomainError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
 impl fmt::Display for Sha256Hex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -244,6 +289,7 @@ impl fmt::Display for Sha256Hex {
 
 /// Validated relative artifact path containing only `Component::Normal` segments.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct RelativeArtifactPath(PathBuf);
 
 impl RelativeArtifactPath {
@@ -289,6 +335,14 @@ impl RelativeArtifactPath {
     }
 }
 
+impl TryFrom<String> for RelativeArtifactPath {
+    type Error = DomainError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
 fn validate_ident(kind: &'static str, raw: &str, max: usize) -> Result<(), DomainError> {
     if raw.is_empty() {
         return Err(DomainError::EmptyIdentifier { kind });
@@ -328,5 +382,83 @@ mod tests {
         assert_eq!(digest.as_str().len(), 64);
         assert_eq!(Sha256Hex::parse(digest.as_str()).unwrap(), digest);
         assert!(Sha256Hex::parse("not-a-hash").is_err());
+    }
+
+    #[test]
+    fn validated_newtypes_serde_roundtrip() {
+        let state = StateName::parse("plan_review-1").unwrap();
+        let worker = WorkerId::parse("worker-1.prod").unwrap();
+        let key = IdempotencyKey::parse("req:123/abc").unwrap();
+        let ext = ExternalExecutionId::parse("factory-exec_1").unwrap();
+        let sha = Sha256Hex::digest_bytes(b"factory");
+        let path = RelativeArtifactPath::parse("reports/plan.md").unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<StateName>(&serde_json::to_string(&state).unwrap()).unwrap(),
+            state
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkerId>(&serde_json::to_string(&worker).unwrap()).unwrap(),
+            worker
+        );
+        assert_eq!(
+            serde_json::from_str::<IdempotencyKey>(&serde_json::to_string(&key).unwrap()).unwrap(),
+            key
+        );
+        assert_eq!(
+            serde_json::from_str::<ExternalExecutionId>(&serde_json::to_string(&ext).unwrap())
+                .unwrap(),
+            ext
+        );
+        assert_eq!(
+            serde_json::from_str::<Sha256Hex>(&serde_json::to_string(&sha).unwrap()).unwrap(),
+            sha
+        );
+        assert_eq!(
+            serde_json::from_str::<RelativeArtifactPath>(&serde_json::to_string(&path).unwrap())
+                .unwrap(),
+            path
+        );
+    }
+
+    #[test]
+    fn validated_newtypes_serde_rejects_invalid_values() {
+        let over_64 = serde_json::to_string(&"a".repeat(65)).unwrap();
+        let over_128 = serde_json::to_string(&"a".repeat(129)).unwrap();
+
+        for bad in [r#""""#, r#""bad name""#, &over_64] {
+            assert!(serde_json::from_str::<StateName>(bad).is_err(), "{bad}");
+        }
+        for bad in [r#""""#, r#""bad/worker""#, &over_128] {
+            assert!(serde_json::from_str::<WorkerId>(bad).is_err(), "{bad}");
+        }
+        for bad in [r#""""#, r#""has space""#, &over_128] {
+            assert!(
+                serde_json::from_str::<IdempotencyKey>(bad).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in [r#""""#, r#""bad.exec""#, &over_128] {
+            assert!(
+                serde_json::from_str::<ExternalExecutionId>(bad).is_err(),
+                "{bad}"
+            );
+        }
+        let upper_sha = serde_json::to_string(&"A".repeat(64)).unwrap();
+        for bad in [r#""""#, r#""not-a-hash""#, &upper_sha] {
+            assert!(serde_json::from_str::<Sha256Hex>(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            r#""""#,
+            r#""../etc/passwd""#,
+            r#""/etc/passwd""#,
+            r#""./plan.md""#,
+            r#""a\u0000b""#,
+        ] {
+            assert!(
+                serde_json::from_str::<RelativeArtifactPath>(bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
