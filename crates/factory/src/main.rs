@@ -119,6 +119,8 @@ enum Commands {
         api: ApiClientArgs,
         #[arg(long)]
         repo: String,
+        /// Commit SHA, `refs/...` ref, or (for a local --repo) any git revision
+        /// such as HEAD, a branch/tag or short SHA — resolved to a full SHA before submitting.
         #[arg(long)]
         base_commit: String,
         #[arg(long)]
@@ -205,9 +207,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Migrate { db } => ops::run_migrate(&db.database_url).await,
-        Commands::Dev { db, serve, worker } => {
-            ops::run_dev(&db.database_url, serve, worker).await
-        }
+        Commands::Dev { db, serve, worker } => ops::run_dev(&db.database_url, serve, worker).await,
         Commands::Serve { db, serve } => ops::run_serve(&db.database_url, serve).await,
         Commands::Worker { db, worker } => ops::run_worker(&db.database_url, worker).await,
         Commands::Run {

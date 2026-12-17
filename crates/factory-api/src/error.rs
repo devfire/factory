@@ -1,3 +1,5 @@
+use std::fmt;
+
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
@@ -20,6 +22,17 @@ pub struct ProblemDetails {
     /// Correlating request ID when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+}
+
+impl fmt::Display for ProblemDetails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.title, self.detail)?;
+        write!(f, " [type={}, status={}", self.error_type, self.status)?;
+        if let Some(request_id) = &self.request_id {
+            write!(f, ", request_id={request_id}")?;
+        }
+        write!(f, "]")
+    }
 }
 
 /// Request ID stored in request extensions by middleware.

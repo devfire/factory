@@ -69,13 +69,24 @@ pub enum ClientError {
     InvalidUrl(String),
     #[error("HTTP client configuration error: {0}")]
     Config(String),
-    #[error("API returned HTTP {status}: {problem:?}")]
+    #[error("API returned HTTP {status} for {method} {url}: {problem}")]
     Api {
         status: StatusCode,
-        problem: ProblemDetails,
+        method: String,
+        url: String,
+        problem: Box<ProblemDetails>,
     },
-    #[error("API returned HTTP {status}: {body}")]
-    UnexpectedStatus { status: StatusCode, body: String },
+    #[error(
+        "API returned HTTP {status} for {method} {url}: response was not a Factory problem-details body (body: {body}); \
+         the responding service may not be a Factory control plane — check that --api-url / FACTORY_API_URL \
+         points at a running `factory dev` or `factory serve` and that any URL path prefix is correct"
+    )]
+    UnexpectedStatus {
+        status: StatusCode,
+        method: String,
+        url: String,
+        body: String,
+    },
     #[error("HTTP transport error: {0}")]
     Transport(#[from] reqwest::Error),
     #[error("response exceeded maximum allowed size of {max_bytes} bytes")]
@@ -420,10 +431,17 @@ impl FactoryClient {
                     }
 
                     return match problem {
-                        Some(p) => Err(ClientError::Api { status, problem: p }),
+                        Some(p) => Err(ClientError::Api {
+                            status,
+                            method: method.as_str().to_owned(),
+                            url: url.to_string(),
+                            problem: Box::new(p),
+                        }),
                         None => Err(ClientError::UnexpectedStatus {
                             status,
-                            body: String::from_utf8_lossy(&bytes).into_owned(),
+                            method: method.as_str().to_owned(),
+                            url: url.to_string(),
+                            body: summarize_body(&bytes),
                         }),
                     };
                 }
@@ -443,6 +461,20 @@ impl FactoryClient {
 
         Err(ClientError::DeadlineExceeded)
     }
+}
+
+/// Bounds a non-problem response body for inclusion in an error message.
+fn summarize_body(bytes: &[u8]) -> String {
+    const MAX_BODY_CHARS: usize = 512;
+    if bytes.is_empty() {
+        return "<empty body>".to_owned();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    if text.chars().count() <= MAX_BODY_CHARS {
+        return text.into_owned();
+    }
+    let truncated: String = text.chars().take(MAX_BODY_CHARS).collect();
+    format!("{truncated}… (truncated)")
 }
 
 fn is_retryable_status(status: StatusCode, problem: Option<&ProblemDetails>) -> bool {

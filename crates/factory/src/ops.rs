@@ -6,7 +6,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use factory_api::auth::ApiKeyStore;
-use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router, serve_with_graceful_shutdown};
+use factory_api::{
+    ApiConfig, ApiState, ReadinessCheck, build_router, serve_with_graceful_shutdown,
+};
 use factory_core::error::StoreError;
 use factory_core::ids::WorkerId;
 use factory_core::ports::SystemClock;
@@ -96,11 +98,17 @@ fn build_worker(
     store: Arc<PgStore>,
     clock: Arc<SystemClock>,
 ) -> Result<(Worker, WorkerId)> {
-    let wid_raw = opts.worker_id.unwrap_or_else(|| format!("worker-{}", Uuid::new_v4()));
+    let wid_raw = opts
+        .worker_id
+        .unwrap_or_else(|| format!("worker-{}", Uuid::new_v4()));
     let wid = WorkerId::parse(&wid_raw).context("invalid worker_id")?;
-    let max_concurrent_tasks = NonZeroUsize::new(opts.concurrency).context("concurrency must be >= 1")?;
+    let max_concurrent_tasks =
+        NonZeroUsize::new(opts.concurrency).context("concurrency must be >= 1")?;
 
-    let mut bwrap_cfg = BubblewrapConfig { bwrap_bin: opts.bwrap_bin, ..BubblewrapConfig::default() };
+    let mut bwrap_cfg = BubblewrapConfig {
+        bwrap_bin: opts.bwrap_bin,
+        ..BubblewrapConfig::default()
+    };
     if let Some(omp) = opts.omp_bin {
         bwrap_cfg.omp_bin = omp;
     }
@@ -119,7 +127,16 @@ fn build_worker(
     let mut wcfg = WorkerConfig::default_for(wid.clone());
     wcfg.max_concurrent_tasks = max_concurrent_tasks;
 
-    Ok((Worker::new(wcfg, store.clone(), store, Arc::new(BubblewrapRunner::new(bwrap_cfg)), clock), wid))
+    Ok((
+        Worker::new(
+            wcfg,
+            store.clone(),
+            store,
+            Arc::new(BubblewrapRunner::new(bwrap_cfg)),
+            clock,
+        ),
+        wid,
+    ))
 }
 
 pub(crate) async fn run_serve(database_url: &str, opts: ServeArgs) -> Result<()> {
@@ -128,8 +145,16 @@ pub(crate) async fn run_serve(database_url: &str, opts: ServeArgs) -> Result<()>
     let drain_timeout = Duration::from_secs(opts.drain_timeout_secs.max(1));
     let cancel = CancellationToken::new();
 
-    let router = build_http_router(&opts, store, Arc::new(SystemClock), Arc::clone(&draining), cancel.clone())?;
-    let listener = TcpListener::bind(opts.bind).await.with_context(|| format!("failed to bind {}", opts.bind))?;
+    let router = build_http_router(
+        &opts,
+        store,
+        Arc::new(SystemClock),
+        Arc::clone(&draining),
+        cancel.clone(),
+    )?;
+    let listener = TcpListener::bind(opts.bind)
+        .await
+        .with_context(|| format!("failed to bind {}", opts.bind))?;
     spawn_shutdown_signal_listener(cancel.clone());
 
     info!(bind = %opts.bind, "starting factory control-plane HTTP API & Web UI server");
@@ -138,23 +163,42 @@ pub(crate) async fn run_serve(database_url: &str, opts: ServeArgs) -> Result<()>
         .context("control-plane HTTP server exited with error")
 }
 
-pub(crate) async fn run_dev(database_url: &str, serve_opts: ServeArgs, worker_opts: WorkerArgs) -> Result<()> {
+pub(crate) async fn run_dev(
+    database_url: &str,
+    serve_opts: ServeArgs,
+    worker_opts: WorkerArgs,
+) -> Result<()> {
     let store = connect_pg_store(database_url).await?;
     let clock = Arc::new(SystemClock);
     let draining = Arc::new(AtomicBool::new(false));
     let drain_timeout = Duration::from_secs(serve_opts.drain_timeout_secs.max(1));
     let cancel = CancellationToken::new();
 
-    let router = build_http_router(&serve_opts, Arc::clone(&store), Arc::clone(&clock), Arc::clone(&draining), cancel.clone())?;
+    let router = build_http_router(
+        &serve_opts,
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        Arc::clone(&draining),
+        cancel.clone(),
+    )?;
     let (worker, wid) = build_worker(worker_opts, store, clock)?;
-    let listener = TcpListener::bind(serve_opts.bind).await.with_context(|| format!("failed to bind {}", serve_opts.bind))?;
+    let listener = TcpListener::bind(serve_opts.bind)
+        .await
+        .with_context(|| format!("failed to bind {}", serve_opts.bind))?;
     spawn_shutdown_signal_listener(cancel.clone());
 
     info!(bind = %serve_opts.bind, worker_id = %wid, "starting factory dev (API + Web UI + worker)");
 
     let srv_cancel = cancel.clone();
     let srv_fut = async move {
-        let res = serve_with_graceful_shutdown(listener, router, draining, drain_timeout, srv_cancel.clone()).await;
+        let res = serve_with_graceful_shutdown(
+            listener,
+            router,
+            draining,
+            drain_timeout,
+            srv_cancel.clone(),
+        )
+        .await;
         srv_cancel.cancel();
         res.context("HTTP server exited with error")
     };
@@ -186,7 +230,10 @@ pub(crate) async fn run_worker(database_url: &str, opts: WorkerArgs) -> Result<(
     spawn_shutdown_signal_listener(cancel.clone());
 
     info!(worker_id = %wid, "starting factory worker");
-    worker.run_until_cancelled(cancel).await.context("worker loop failed")?;
+    worker
+        .run_until_cancelled(cancel)
+        .await
+        .context("worker loop failed")?;
     info!("worker drained cleanly");
     Ok(())
 }

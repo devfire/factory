@@ -497,3 +497,73 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
     let deadline_err = client.list_runs(None).await.unwrap_err();
     assert!(matches!(deadline_err, ClientError::DeadlineExceeded));
 }
+
+#[tokio::test]
+async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
+    let mock_server = MockServer::start().await;
+
+    // A non-Factory service (or proxy) answering on the base URL: its 404 body
+    // is not problem-details JSON, so the client must say what it actually hit
+    // and that the responder may not be a Factory control plane at all.
+    Mock::given(method("POST"))
+        .and(path("/v1/runs"))
+        .and(wm_header("idempotency-key", "wm-foreign-404"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": {"code": "not_found", "message": "not found"}
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let client = FactoryClient::new(
+        &mock_server.uri(),
+        SecretString::from("alice-secret-token".to_owned()),
+    )
+    .unwrap();
+    let req = CreateRunApiRequest {
+        repo_url: "https://github.com/org/repo.git".to_owned(),
+        base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        prompt: "foreign 404 test".to_owned(),
+        workflow_name: "walking-skeleton".to_owned(),
+        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        verify_command: vec![],
+        model: None,
+        limits: None,
+    };
+
+    let err = client
+        .create_run(&IdempotencyKey::parse("wm-foreign-404").unwrap(), &req)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, ClientError::UnexpectedStatus { status, .. } if status == StatusCode::NOT_FOUND), "got: {msg}");
+    assert!(msg.contains("POST"), "method missing: {msg}");
+    assert!(msg.contains("/v1/runs"), "URL missing: {msg}");
+    assert!(msg.contains(r#"{"error":{"code":"not_found","message":"not found"}}"#), "foreign body missing: {msg}");
+    assert!(msg.contains("FACTORY_API_URL"), "actionable hint missing: {msg}");
+
+    // A genuine Factory problem-details 404 renders title, detail and request_id.
+    Mock::given(method("POST"))
+        .and(path("/v1/runs"))
+        .and(wm_header("idempotency-key", "wm-factory-404"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "type": "urn:factory:error:not-found",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "workflow run 00000000-0000-0000-0000-000000000000 not found",
+            "request_id": "req-404"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let err = client
+        .create_run(&IdempotencyKey::parse("wm-factory-404").unwrap(), &req)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, ClientError::Api { status, .. } if status == StatusCode::NOT_FOUND), "got: {msg}");
+    assert!(msg.contains("workflow run 00000000-0000-0000-0000-000000000000 not found"), "detail missing: {msg}");
+    assert!(msg.contains("request_id=req-404"), "request_id missing: {msg}");
+}

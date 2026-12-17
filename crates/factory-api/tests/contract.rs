@@ -45,6 +45,38 @@ async fn openapi_yaml_snapshot_matches_generated_spec() {
 }
 
 #[tokio::test]
+async fn unmatched_route_404_names_method_and_path() {
+    let (router, _) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/runs")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header("x-request-id", "req-unmatched-404")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/problem+json"
+    );
+    let problem: ProblemDetails =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert!(
+        problem.detail.contains("POST /api/v1/runs"),
+        "detail must name the attempted route, got: {}",
+        problem.detail
+    );
+    assert_eq!(problem.request_id.as_deref(), Some("req-unmatched-404"));
+}
+
+#[tokio::test]
 async fn workflow_validate_endpoint_and_invalid_run_yaml() {
     let (router, _) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
 

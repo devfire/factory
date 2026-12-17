@@ -7,6 +7,7 @@ use secrecy::SecretString;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
@@ -36,12 +37,13 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
     let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
 
     let workflow_yaml = read_bounded_workflow_file(&args.workflow_file)?;
+    let base_commit_sha = resolve_base_commit(&args.repo, &args.base_commit)?;
 
     let max_cost_usd =
         CostUsd::try_from_usd_f64(args.max_cost_usd).context("invalid max_cost_usd")?;
     let req = CreateRunApiRequest {
         repo_url: args.repo,
-        base_commit_sha: args.base_commit,
+        base_commit_sha,
         prompt: args.prompt,
         workflow_name: args.workflow_name,
         workflow_yaml,
@@ -152,6 +154,108 @@ pub(crate) fn cmd_validate(path: &Path) -> Result<()> {
         }))?
     );
     Ok(())
+}
+
+fn is_full_sha(value: &str) -> bool {
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The control-plane API only accepts an immutable 40/64-char SHA or a `refs/...`
+/// ref (see `factory_api::dto::validate_base_commit_sha`), so symbolic revisions
+/// like `HEAD`, branch/tag names and short SHAs must be resolved locally first.
+fn resolve_base_commit(repo: &str, base_commit: &str) -> Result<String> {
+    if is_full_sha(base_commit) {
+        return Ok(base_commit.to_owned());
+    }
+    if base_commit.starts_with('-') {
+        anyhow::bail!("--base-commit `{base_commit}` must not start with `-`");
+    }
+    let repo_path = Path::new(repo);
+    if !repo_path.is_dir() {
+        if base_commit.starts_with("refs/") {
+            return Ok(base_commit.to_owned());
+        }
+        anyhow::bail!(
+            "--base-commit `{base_commit}` is not a full SHA or `refs/...` ref and \
+             repo `{repo}` is not a local directory to resolve it in; \
+             pass a full commit SHA or a `refs/...` ref"
+        );
+    }
+    let rev = format!("{base_commit}^{{commit}}");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["rev-parse", "--verify"])
+        .arg(&rev)
+        .output()
+        .with_context(|| format!("failed to run git in local repo `{repo}`"))?;
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || !is_full_sha(&sha) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        anyhow::bail!(
+            "could not resolve --base-commit `{base_commit}` in local repo `{repo}`\
+             {detail}: if the repo has no commits yet, make an initial commit \
+             (`git -C {repo} add -A && git -C {repo} commit -m init`) or pass a full commit SHA",
+            detail = if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(" ({stderr})")
+            }
+        );
+    }
+    Ok(sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_base_commit;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn full_sha_and_remote_refs_pass_through() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            resolve_base_commit("https://example.com/repo.git", sha).unwrap(),
+            sha
+        );
+        assert_eq!(
+            resolve_base_commit("https://example.com/repo.git", "refs/heads/main").unwrap(),
+            "refs/heads/main"
+        );
+        assert!(
+            resolve_base_commit("https://example.com/repo.git", "HEAD").is_err(),
+            "symbolic rev for a remote repo must fail fast, not reach the API as 422"
+        );
+    }
+
+    #[test]
+    fn head_resolves_in_local_repo_and_fails_clearly_when_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "--quiet"]);
+        // No commits yet: HEAD does not exist.
+        let err = resolve_base_commit(dir.path().to_str().unwrap(), "HEAD")
+            .expect_err("empty repo must fail");
+        assert!(format!("{err:#}").contains("no commits yet"), "{err:#}");
+
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(dir.path(), &["commit", "--quiet", "-m", "init"]);
+        let sha = resolve_base_commit(dir.path().to_str().unwrap(), "HEAD").unwrap();
+        assert_eq!(sha.len(), 40);
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 }
 
 fn read_bounded_workflow_file(path: &Path) -> Result<String> {

@@ -14,8 +14,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::Router;
 use axum::error_handling::HandleErrorLayer;
+use axum::extract::Request;
 use axum::http::header;
 use axum::middleware as axum_mw;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use factory_core::error::StoreError;
 use factory_core::ports::{ArtifactStore, Clock, RunStore};
@@ -35,6 +37,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::{ApiKeyStore, require_bearer_auth};
+use crate::error::{ApiError, RequestId};
 use crate::handlers::{approvals, artifacts, health, runs, workflows};
 use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
@@ -139,6 +142,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
 
     let router = public_routes
         .merge(v1_protected)
+        .fallback(route_not_found)
         .layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(handle_tower_error))
@@ -156,7 +160,21 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
     (router, openapi)
 }
 
-/// Builds the Axum router without returning the `OpenAPI` struct.
+/// Fallback for unmatched routes: a bare Axum 404 names neither the route
+/// attempted nor the request, so render the same problem-details body as
+/// handler errors with both.
+async fn route_not_found(req: Request) -> Response {
+    let request_id = req.extensions().get::<RequestId>().map(|r| r.0.clone());
+    ApiError::not_found(format!(
+        "no Factory route matches {} {}; check the request path and any base-URL path prefix",
+        req.method(),
+        req.uri().path()
+    ))
+    .with_request_id(request_id)
+    .into_response()
+}
+
+/// Builds the Axum router without returning the OpenAPI struct.
 pub fn build_router(state: ApiState) -> Router {
     build_router_and_openapi(state).0
 }
