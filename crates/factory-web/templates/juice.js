@@ -3,6 +3,12 @@
 
   const workflow = document.getElementById('workflow');
   const drawer = document.querySelector('dialog');
+
+  // Highlight the nav entry for the page actually being shown.
+  const navPage = location.pathname.startsWith('/ui/workflows') ? '/ui/workflows' : '/ui';
+  for (const item of document.querySelectorAll('.nav-item')) {
+    item.classList.toggle('active', item.getAttribute('href') === navPage);
+  }
   const rows = document.querySelectorAll('tr[data-run-id]');
   const search = document.getElementById('searchInput');
   const filters = document.querySelectorAll('[data-filter]');
@@ -31,6 +37,7 @@
 
   if (!drawer) {
     const details = document.getElementById('details');
+    if (!details) return;
     const update = () => {
       showSection(details, location.hash);
       if (location.hash && location.hash !== '#workflow') details.scrollIntoView();
@@ -78,11 +85,15 @@
     setFilter('waiting');
     search.scrollIntoView({ block: 'nearest' });
   }
-  document.querySelector('a[href="/ui#approvals"]').addEventListener('click', event => {
-    event.preventDefault();
-    approvals();
-  });
-  if (location.hash === '#approvals') approvals();
+  // Only intercept on the runs page, which owns the search/filter UI; elsewhere
+  // (e.g. /ui/workflows) the link must navigate to /ui#approvals normally.
+  if (search) {
+    document.querySelector('a[href="/ui#approvals"]').addEventListener('click', event => {
+      event.preventDefault();
+      approvals();
+    });
+    if (location.hash === '#approvals') approvals();
+  }
 
   // Select one run at a time. A slower, earlier response must never replace a newer selection.
   let request;

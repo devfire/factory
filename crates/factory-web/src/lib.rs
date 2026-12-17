@@ -44,6 +44,8 @@ pub fn mount_web_and_metrics(
     let api_keys = Arc::clone(&api_state.api_keys);
     let ui_routes = Router::new()
         .route("/ui", get(ui::index))
+        .route("/ui/workflows", get(ui::workflows))
+        .route("/ui/workflows/{sha256}", get(ui::workflow_detail))
         .route("/ui/dashboard.js", get(|| async {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/juice.js"))
         }))

@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Workflows{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">Workflows</h1>
+          <span class="env-badge">
+            <span class="status-dot" style="background: var(--teal-ink);"></span>
+            Production Line
+          </span>
+        </div>
+        <div class="topbar-actions">
+          <a class="btn btn-primary" href="/ui/workflows">Refresh</a>
+        </div>
+      </header>
+
+      <section class="kpi-grid" aria-label="Summary metrics">
+        <div class="kpi-card">
+          <span class="kpi-label">Workflows Loaded</span>
+          <span class="kpi-value">{{ workflows.len() }}</span>
+        </div>
+      </section>
+
+      <section class="table-card" aria-label="Loaded workflows">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Workflow</th>
+                <th>Version</th>
+                <th>Start At</th>
+                <th>States</th>
+                <th>SHA-256</th>
+                <th>Source</th>
+                <th>Runs</th>
+                <th>Latest Run</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for workflow in workflows %}
+              <tr>
+                <td class="workflow-cell"><a href="/ui/workflows/{{ workflow.sha256 }}" title="Show workflow details">{{ workflow.name }}</a></td>
+                <td>{{ workflow.version }}</td>
+                <td>{{ workflow.start_at }}</td>
+                <td title="{{ workflow.states }}">{{ workflow.states_count }}: {{ workflow.states }}</td>
+                <td class="font-mono" title="{{ workflow.sha256 }}">{{ workflow.sha_short }}…</td>
+                <td>{{ workflow.source }}</td>
+                <td>{{ workflow.runs_count }}</td>
+                <td>
+                  {% if let Some(run_id) = workflow.latest_run_id %}
+                  <a class="run-id-link" href="/ui/runs/{{ run_id }}">{{ workflow.latest_run_created }}</a>
+                  {% else %}
+                  —
+                  {% endif %}
+                </td>
+              </tr>
+              {% else %}
+              <tr>
+                <td colspan="8" class="empty-state">No workflows loaded.</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% endblock %}

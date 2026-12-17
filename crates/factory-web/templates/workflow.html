@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block title %}{{ name }}{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">{{ name }}</h1>
+          <span class="env-badge">
+            <span class="status-dot" style="background: var(--teal-ink);"></span>
+            {{ source }}
+          </span>
+        </div>
+        <div class="topbar-actions">
+          <a class="btn btn-ghost" href="/ui/workflows">← All Workflows</a>
+        </div>
+      </header>
+
+      <section class="kpi-grid" aria-label="Workflow summary">
+        <div class="kpi-card">
+          <span class="kpi-label">Version</span>
+          <span class="kpi-value">{{ version }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Start At</span>
+          <span class="kpi-value">{{ start_at }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">States</span>
+          <span class="kpi-value">{{ states.len() }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Runs</span>
+          <span class="kpi-value accent-teal">{{ runs.len() }}</span>
+        </div>
+      </section>
+
+      <section class="table-card" aria-label="Workflow definition">
+        <div class="detail-sub">SHA-256: <code class="font-mono">{{ sha256 }}</code></div>
+      </section>
+
+      <section class="table-card" aria-label="Workflow states">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>State</th>
+                <th>Type</th>
+                <th>Transitions To</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for state in states %}
+              <tr>
+                <td class="workflow-cell">{{ state.name }}{% if state.is_start %} <span class="status-pill status-pending"><span class="status-dot"></span>start</span>{% endif %}</td>
+                <td>{{ state.kind }}</td>
+                <td>{{ state.targets }}</td>
+                <td>{{ state.details }}</td>
+              </tr>
+              {% else %}
+              <tr>
+                <td colspan="4" class="empty-state">Workflow definition unavailable or no longer validates.</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="table-card" aria-label="Runs using this workflow">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Run ID</th>
+                <th>Status</th>
+                <th>Cost USD</th>
+                <th>Created</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for run in runs %}
+              <tr>
+                <td><a class="run-id-link" href="/ui/runs/{{ run.id }}" title="{{ run.id }}">{{ run.display_id }}</a></td>
+                <td><span class="status-pill status-{{ run.status.class }}"><span class="status-dot"></span>{{ run.status.label }}</span></td>
+                <td class="cost-cell">${{ run.cost_usd }}</td>
+                <td class="created-cell">{{ run.created }}</td>
+              </tr>
+              {% else %}
+              <tr>
+                <td colspan="4" class="empty-state">No runs have used this workflow yet.</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="plan-box" aria-label="Workflow definition YAML">
+        <h2 class="detail-title">Definition</h2>
+        <pre>{{ yaml }}</pre>
+      </section>
+{% endblock %}

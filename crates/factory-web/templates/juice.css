@@ -1040,6 +1040,11 @@ body:has(dialog[open]) { overflow: hidden; }
 .detail-header, .detail-tabs { flex-shrink: 0; }
 .detail-screen .detail-header { max-height: 40vh; overflow-y: auto; }
 #workflow[aria-busy="true"] { cursor: progress; }
+.workflow-flash { animation: workflow-flash 900ms ease-out; }
+@keyframes workflow-flash {
+  0% { box-shadow: 0 0 0 3px var(--cobalt); border-radius: var(--r-lg); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
 .detail-tabs { overflow-x: auto; }
 .detail-sub { row-gap: 4px; }
 .detail-body > section { flex-shrink: 0; }

@@ -4,8 +4,9 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use factory_api::auth::Principal;
 use factory_api::error::ApiError;
-use factory_core::ids::{IdempotencyKey, RunId};
+use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex};
 use factory_core::model::{ApprovalDecision, ApprovalStatus, RunStatus, WorkflowRun};
+use factory_dsl::{IdempotencyMode, NetworkPolicy, StateDef, TaskAction, WorkflowDef, WorkspaceAccess};
 use pulldown_cmark::{Options, Parser, html};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -16,6 +17,9 @@ mod workflow;
 use workflow::{Pipeline, Status};
 
 const MAX_UI_RUNS: u32 = 50;
+/// `PgStore::list_runs` caps at 500; scanning that window finds every distinct
+/// workflow definition the factory has loaded via a run.
+const MAX_UI_WORKFLOW_RUNS: u32 = 500;
 const MAX_UI_EVENTS: u32 = 100;
 const MAX_COMMENT_BYTES: usize = 4096;
 
@@ -78,6 +82,47 @@ struct IndexTemplate {
     selected: Option<Pipeline>,
 }
 
+struct WorkflowRow {
+    name: String,
+    version: String,
+    start_at: String,
+    states: String,
+    states_count: usize,
+    sha256: String,
+    sha_short: String,
+    source: &'static str,
+    runs_count: usize,
+    latest_run_id: Option<String>,
+    latest_run_created: String,
+}
+
+#[derive(Template)]
+#[template(path = "workflows.html")]
+struct WorkflowsTemplate {
+    workflows: Vec<WorkflowRow>,
+}
+
+struct WorkflowStateRow {
+    name: String,
+    kind: &'static str,
+    is_start: bool,
+    targets: String,
+    details: String,
+}
+
+#[derive(Template)]
+#[template(path = "workflow.html")]
+struct WorkflowDetailTemplate {
+    name: String,
+    version: String,
+    start_at: String,
+    sha256: String,
+    source: &'static str,
+    states: Vec<WorkflowStateRow>,
+    runs: Vec<RunRow>,
+    yaml: String,
+}
+
 #[derive(Template)]
 #[template(path = "pipeline.html")]
 struct PipelineTemplate<'a> {
@@ -123,6 +168,226 @@ fn internal_error(detail: &str) -> ApiError {
 fn render_html<T: Template>(tmpl: &T) -> Result<Response, ApiError> {
     let body = tmpl.render().map_err(|_| internal_error("failed to render HTML template"))?;
     Ok((StatusCode::OK, Html(body)).into_response())
+}
+
+fn state_kind(state: &StateDef) -> &'static str {
+    match state {
+        StateDef::Task(_) => "task",
+        StateDef::WaitForApproval(_) => "wait_for_approval",
+        StateDef::Choice(_) => "choice",
+        StateDef::Pass(_) => "pass",
+        StateDef::Succeed(_) => "succeed",
+        StateDef::Fail(_) => "fail",
+    }
+}
+
+fn workflow_row(def: &WorkflowDef, sha256: String, source: &'static str) -> WorkflowRow {
+    WorkflowRow {
+        name: def.name.clone(),
+        version: def.version.clone(),
+        start_at: def.start_at.clone(),
+        states: def
+            .states
+            .iter()
+            .map(|(name, state)| format!("{name} ({})", state_kind(state)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        states_count: def.states.len(),
+        sha_short: sha256.chars().take(12).collect(),
+        sha256,
+        source,
+        runs_count: 0,
+        latest_run_id: None,
+        latest_run_created: String::new(),
+    }
+}
+
+/// Lists every workflow loaded into the factory: the compiled-in default plus
+/// each distinct definition (by canonical SHA-256) carried by a stored run.
+pub async fn workflows(State(state): State<WebState>) -> Result<Response, ApiError> {
+    let runs = state
+        .api
+        .run_store
+        .list_runs(MAX_UI_WORKFLOW_RUNS)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
+
+    let mut workflows: Vec<WorkflowRow> = Vec::new();
+    let mut by_sha: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    if let Ok(def) = factory_dsl::parse_and_validate(factory_dsl::default_walking_skeleton_yaml())
+        && let Ok(sha) = factory_dsl::canonical_sha256(&def)
+    {
+        by_sha.insert(sha.clone(), 0);
+        workflows.push(workflow_row(&def, sha, "Built-in"));
+    }
+
+    // `list_runs` is newest-first, so the first run seen per workflow is its latest.
+    for run in &runs {
+        let sha = run.workflow_sha256.as_str().to_owned();
+        if let Some(&idx) = by_sha.get(&sha) {
+            if let Some(row) = workflows.get_mut(idx) {
+                row.runs_count += 1;
+                if row.latest_run_id.is_none() {
+                    row.latest_run_id = Some(run.id.to_string());
+                    row.latest_run_created = run.created_at.format("%b %d, %Y · %H:%M UTC").to_string();
+                }
+            }
+            continue;
+        }
+        let mut row = match factory_dsl::parse_and_validate(&run.workflow_yaml) {
+            Ok(def) => workflow_row(&def, sha.clone(), "From runs"),
+            Err(_) => WorkflowRow {
+                name: run.workflow_name.clone(),
+                version: "—".to_owned(),
+                start_at: "—".to_owned(),
+                states: "Definition no longer validates".to_owned(),
+                states_count: 0,
+                sha_short: sha.chars().take(12).collect(),
+                sha256: sha.clone(),
+                source: "From runs",
+                runs_count: 0,
+                latest_run_id: None,
+                latest_run_created: String::new(),
+            },
+        };
+        row.runs_count = 1;
+        row.latest_run_id = Some(run.id.to_string());
+        row.latest_run_created = run.created_at.format("%b %d, %Y · %H:%M UTC").to_string();
+        by_sha.insert(sha, workflows.len());
+        workflows.push(row);
+    }
+
+    render_html(&WorkflowsTemplate { workflows })
+}
+
+fn workspace_label(workspace: WorkspaceAccess) -> &'static str {
+    match workspace {
+        WorkspaceAccess::ReadOnly => "read_only",
+        WorkspaceAccess::WritableWorktree => "writable_worktree",
+    }
+}
+
+fn network_label(network: NetworkPolicy) -> &'static str {
+    match network {
+        NetworkPolicy::Disabled => "disabled",
+        NetworkPolicy::Enabled => "enabled",
+    }
+}
+
+fn idempotency_label(mode: IdempotencyMode) -> &'static str {
+    match mode {
+        IdempotencyMode::SafeToRepeat => "safe_to_repeat",
+        IdempotencyMode::RequiresReconciliation => "requires_reconciliation",
+    }
+}
+
+fn state_details(state: &StateDef) -> String {
+    match state {
+        StateDef::Task(task) => {
+            let (action, workspace, network) = match task.action {
+                TaskAction::OmpYolo { workspace, network, .. } => ("omp_yolo", workspace, network),
+                TaskAction::Command { workspace, network, .. } => ("command", workspace, network),
+                TaskAction::GitPublish { workspace, network } => ("git_publish", workspace, network),
+            };
+            let mut parts = vec![
+                format!("action: {action}"),
+                format!("workspace: {}", workspace_label(workspace)),
+                format!("network: {}", network_label(network)),
+                format!("idempotency: {}", idempotency_label(task.effective_idempotency())),
+            ];
+            if !task.retry.is_empty() {
+                parts.push(format!("retry: {} rule(s)", task.retry.len()));
+            }
+            if !task.catch.is_empty() {
+                parts.push(format!("catch: {} rule(s)", task.catch.len()));
+            }
+            if task.end {
+                parts.push("end: true".to_owned());
+            }
+            parts.join(" · ")
+        }
+        StateDef::WaitForApproval(gate) => {
+            format!("plan: {} · timeout: {}s · prompt: {}", gate.plan_artifact, gate.timeout_secs, gate.prompt)
+        }
+        StateDef::Choice(choice) => match &choice.default {
+            Some(default) => format!("{} choice(s) · default: {default}", choice.choices.len()),
+            None => format!("{} choice(s) · no default", choice.choices.len()),
+        },
+        StateDef::Pass(pass) => {
+            if pass.end { "end: true".to_owned() } else { "—".to_owned() }
+        }
+        StateDef::Succeed(_) => "terminal success".to_owned(),
+        StateDef::Fail(fail) => format!("{}: {}", fail.error_code, fail.cause),
+    }
+}
+
+/// Detail view for one loaded workflow, addressed by its canonical SHA-256:
+/// the built-in default, or any distinct definition carried by a stored run.
+pub async fn workflow_detail(
+    State(state): State<WebState>,
+    Path(sha256): Path<String>,
+) -> Result<Response, ApiError> {
+    let sha = Sha256Hex::parse(&sha256).map_err(|_| ApiError::not_found("workflow not found"))?;
+    let runs = state
+        .api
+        .run_store
+        .list_runs(MAX_UI_WORKFLOW_RUNS)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
+
+    let builtin_def = factory_dsl::parse_and_validate(factory_dsl::default_walking_skeleton_yaml()).ok();
+    let builtin_sha = builtin_def.as_ref().and_then(|def| factory_dsl::canonical_sha256(def).ok());
+
+    let (def, source, yaml, fallback_name) = if builtin_sha.as_deref() == Some(sha.as_str()) {
+        (
+            builtin_def.clone(),
+            "Built-in",
+            factory_dsl::default_walking_skeleton_yaml().to_owned(),
+            "walking-skeleton".to_owned(),
+        )
+    } else {
+        let Some(run) = runs.iter().find(|run| run.workflow_sha256 == sha) else {
+            return Err(ApiError::not_found("workflow not found"));
+        };
+        (
+            factory_dsl::parse_and_validate(&run.workflow_yaml).ok(),
+            "From runs",
+            run.workflow_yaml.clone(),
+            run.workflow_name.clone(),
+        )
+    };
+
+    let states = def.as_ref().map_or_else(Vec::new, |def| {
+        def.states
+            .iter()
+            .map(|(name, state)| WorkflowStateRow {
+                name: name.clone(),
+                kind: state_kind(state),
+                is_start: *name == def.start_at,
+                targets: {
+                    let targets = factory_dsl::validate::outgoing_targets(state);
+                    if targets.is_empty() { "— (terminal)".to_owned() } else { targets.join(", ") }
+                },
+                details: state_details(state),
+            })
+            .collect()
+    });
+
+    render_html(&WorkflowDetailTemplate {
+        name: def.as_ref().map_or(fallback_name, |def| def.name.clone()),
+        version: def.as_ref().map_or_else(|| "—".to_owned(), |def| def.version.clone()),
+        start_at: def.as_ref().map_or_else(|| "—".to_owned(), |def| def.start_at.clone()),
+        sha256,
+        source,
+        states,
+        runs: runs
+            .into_iter()
+            .filter(|run| run.workflow_sha256 == sha)
+            .map(RunRow::from)
+            .collect(),
+        yaml,
+    })
 }
 
 pub async fn index(State(state): State<WebState>) -> Result<Response, ApiError> {
