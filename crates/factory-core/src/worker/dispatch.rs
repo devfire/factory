@@ -26,6 +26,8 @@ pub(super) async fn execute_claimed_task(
             TaskStatus::Failed,
             "BudgetExceeded",
             reason,
+            CostUsd::ZERO,
+            0,
             deps.clock.now(),
         )
         .await;
@@ -40,6 +42,8 @@ pub(super) async fn execute_claimed_task(
                 TaskStatus::Failed,
                 "InvalidWorkflow",
                 err.to_string(),
+                CostUsd::ZERO,
+                0,
                 deps.clock.now(),
             )
             .await;
@@ -53,6 +57,8 @@ pub(super) async fn execute_claimed_task(
             TaskStatus::Failed,
             "UnknownState",
             format!("unsupported state `{state_name}`"),
+            CostUsd::ZERO,
+            0,
             deps.clock.now(),
         )
         .await;
@@ -92,6 +98,8 @@ pub(super) async fn execute_claimed_task(
                 TaskStatus::Failed,
                 &fail.error_code,
                 fail.cause.clone(),
+                CostUsd::ZERO,
+                0,
                 deps.clock.now(),
             )
             .await
@@ -112,16 +120,16 @@ fn pre_dispatch_budget_exceeded(claimed: &ClaimedTask) -> Option<String> {
             limits.max_repair_iterations().saturating_add(1)
         ));
     }
-    if claimed.run.active_seconds > limits.max_active_seconds() {
+    if claimed.run.active_seconds >= limits.max_active_seconds() {
         return Some(format!(
-            "max_active_seconds exceeded ({} > {})",
+            "max_active_seconds exceeded ({} >= {})",
             claimed.run.active_seconds,
             limits.max_active_seconds()
         ));
     }
-    if claimed.run.cost_usd > limits.max_cost_usd() {
+    if claimed.run.cost_usd >= limits.max_cost_usd() {
         return Some(format!(
-            "max_cost_usd exceeded ({} > {})",
+            "max_cost_usd exceeded ({} >= {})",
             claimed.run.cost_usd,
             limits.max_cost_usd()
         ));
@@ -221,6 +229,8 @@ async fn execute_choice_state(
                 TaskStatus::Failed,
                 "NoMatchingChoice",
                 err.to_string(),
+                CostUsd::ZERO,
+                0,
                 deps.clock.now(),
             )
             .await
@@ -242,6 +252,8 @@ async fn execute_wait_for_approval_state(
             TaskStatus::Failed,
             "MissingArtifact",
             format!("wait_for_approval artifact `{}` not found", wait.plan_artifact),
+            CostUsd::ZERO,
+            0,
             deps.clock.now(),
         )
         .await;
@@ -272,4 +284,75 @@ async fn execute_wait_for_approval_state(
         deps.clock.now(),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId};
+    use crate::model::{IdempotencyPolicy, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask};
+    use chrono::Utc;
+
+    fn claimed(limits: RunLimits, active_seconds: u64, cost_usd: CostUsd) -> ClaimedTask {
+        let now = Utc::now();
+        let run_id = RunId::new();
+        let run = WorkflowRun {
+            id: run_id,
+            workflow_name: "test".to_owned(),
+            workflow_yaml: "version: \"1\"\n".to_owned(),
+            workflow_sha256: Sha256Hex::digest_bytes(b"yaml"),
+            repo_url: "https://example.invalid/repo.git".to_owned(),
+            base_commit_sha: "deadbeef".to_owned(),
+            prompt: "noop".to_owned(),
+            verify_command: Vec::new(),
+            model: None,
+            status: RunStatus::Running,
+            limits,
+            transitions_count: 0,
+            active_seconds,
+            cost_usd,
+            created_at: now,
+            updated_at: now,
+            wall_clock_deadline_at: now + chrono::Duration::hours(1),
+        };
+        let task = WorkflowTask {
+            id: TaskId::new(),
+            run_id,
+            state_name: StateName::parse("Done").unwrap(),
+            visit_index: 1,
+            status: TaskStatus::Running,
+            idempotency_policy: IdempotencyPolicy::SafeToRepeat,
+            input_revision_id: None,
+            output_revision_id: None,
+            input_json: serde_json::json!({}),
+            output_json: None,
+            lease_owner: None,
+            lease_epoch: LeaseEpoch::from_i64(1),
+            lease_expires_at: None,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        ClaimedTask {
+            run,
+            task,
+            input_revision: None,
+            lease_owner: WorkerId::parse("worker-1.prod").unwrap(),
+            lease_epoch: LeaseEpoch::from_i64(1),
+        }
+    }
+
+    #[test]
+    fn budget_at_limit_blocks_dispatch() {
+        let limits = RunLimits::new(50, 10, 3, CostUsd::from_usd_whole(25), 7200, 172_800).unwrap();
+        // Just below both limits: dispatch proceeds.
+        let below = claimed(limits.clone(), 7199, CostUsd::from_usd_whole(24));
+        assert!(pre_dispatch_budget_exceeded(&below).is_none());
+        // At the limits nothing further can be billed, so dispatch stops —
+        // consistent with max_transitions (>=) and the post-step check.
+        let at_active = pre_dispatch_budget_exceeded(&claimed(limits.clone(), 7200, CostUsd::ZERO));
+        assert!(at_active.as_deref().unwrap().contains("max_active_seconds"));
+        let at_cost = pre_dispatch_budget_exceeded(&claimed(limits, 0, CostUsd::from_usd_whole(25)));
+        assert!(at_cost.as_deref().unwrap().contains("max_cost_usd"));
+    }
 }

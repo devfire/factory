@@ -4,9 +4,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
 use factory_core::model::{ApprovalBinding, CostUsd, IdempotencyPolicy, RunLimits, RunStatus};
-use factory_core::ports::{
-    CompleteTaskTransition, FailTaskTransition, NextRunAction, ScheduleRetryTransition,
-};
+use factory_core::ports::{CompleteTaskTransition, NextRunAction};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -15,13 +13,13 @@ use crate::artifacts::insert_artifact_tx;
 use crate::db::{map_sqlx_err, push_event_tx};
 use crate::mapping::{RunBudgetsRow, TaskStateInputRow, encode_run_status};
 
-struct RunMetricsDelta {
-    run_id: RunId,
-    active_seconds_delta: i64,
-    cost_delta_usd: CostUsd,
+pub(crate) struct RunMetricsDelta {
+    pub(crate) run_id: RunId,
+    pub(crate) active_seconds_delta: i64,
+    pub(crate) cost_delta_usd: CostUsd,
 }
 
-struct UpdatedRunBudgets {
+pub(crate) struct UpdatedRunBudgets {
     limits: RunLimits,
     active_seconds: u64,
     cost_usd: CostUsd,
@@ -209,128 +207,9 @@ impl PgStore {
         Ok(())
     }
 
-    pub(crate) async fn fail_task_fenced_impl(
-        &self,
-        failure: FailTaskTransition,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-
-        let updated = sqlx::query(
-            "UPDATE workflow_tasks \
-             SET status = $1, lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 \
-             WHERE id = $3 AND status = 'running' AND lease_owner = $4 AND lease_epoch = $5",
-        )
-        .bind(failure.task_status.as_db_str())
-        .bind(now)
-        .bind(failure.task_id.as_uuid())
-        .bind(failure.lease_owner.as_str())
-        .bind(failure.lease_epoch.as_i64())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        if updated.rows_affected() == 0 {
-            tx.rollback().await.map_err(map_sqlx_err)?;
-            return Err(StoreError::StaleLease {
-                task_id: failure.task_id,
-                expected: failure.lease_epoch,
-            });
-        }
-
-        let (status_str, detail_json) = encode_run_status(&RunStatus::Failed {
-            error_code: failure.error_code.clone(),
-            message: failure.message.clone(),
-        });
-        sqlx::query(
-            "UPDATE workflow_runs SET status = $1, status_detail_json = $2, updated_at = $3 \
-             WHERE id = $4",
-        )
-        .bind(status_str)
-        .bind(detail_json)
-        .bind(now)
-        .bind(failure.run_id.as_uuid())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        push_event_tx(
-            &mut tx,
-            failure.run_id,
-            Some(failure.task_id),
-            "TaskFailed",
-            serde_json::json!({
-                "task_status": failure.task_status.as_db_str(),
-                "error_code": failure.error_code,
-                "message": failure.message,
-            }),
-            now,
-        )
-        .await?;
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(())
-    }
-
-    pub(crate) async fn schedule_retry_fenced_impl(
-        &self,
-        retry: ScheduleRetryTransition,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let updated = sqlx::query(
-            "UPDATE workflow_tasks SET status = 'retry_scheduled', lease_owner = NULL, \
-             lease_expires_at = NULL, next_run_at = $1, updated_at = $2 \
-             WHERE id = $3 AND status = 'running' AND lease_owner = $4 AND lease_epoch = $5",
-        )
-        .bind(retry.next_run_at)
-        .bind(now)
-        .bind(retry.task_id.as_uuid())
-        .bind(retry.lease_owner.as_str())
-        .bind(retry.lease_epoch.as_i64())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        if updated.rows_affected() == 0 {
-            tx.rollback().await.map_err(map_sqlx_err)?;
-            return Err(StoreError::StaleLease {
-                task_id: retry.task_id,
-                expected: retry.lease_epoch,
-            });
-        }
-
-        push_event_tx(
-            &mut tx,
-            retry.run_id,
-            Some(retry.task_id),
-            "TaskRetryScheduled",
-            serde_json::json!({
-                "next_run_at": retry.next_run_at,
-                "error_code": retry.error_code,
-                "message": retry.message,
-            }),
-            now,
-        )
-        .await?;
-
-        // Debit spend observed before the failure (e.g. proxy-tracked LLM
-        // cost on a timed-out attempt) so retries are not free.
-        if retry.cost_delta_usd > CostUsd::ZERO {
-            let metrics = RunMetricsDelta {
-                run_id: retry.run_id,
-                active_seconds_delta: 0,
-                cost_delta_usd: retry.cost_delta_usd,
-            };
-            let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
-        }
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(())
-    }
 }
 
-async fn apply_run_metrics_tx(
+pub(crate) async fn apply_run_metrics_tx(
     tx: &mut Transaction<'_, Postgres>,
     metrics: &RunMetricsDelta,
     now: DateTime<Utc>,

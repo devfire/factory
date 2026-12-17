@@ -144,6 +144,12 @@ pub struct FailTaskTransition {
     pub task_status: TaskStatus,
     pub error_code: String,
     pub message: String,
+    /// Spend observed before the failure; debited from the run so a
+    /// failed attempt is not free.
+    pub cost_delta_usd: CostUsd,
+    /// Active harness time before the failure, in whole seconds (rounded
+    /// up); charged against the run so it cannot be evaded by failing.
+    pub active_seconds_delta: u64,
 }
 
 /// Parameters for atomically scheduling a fenced retry with persisted `next_run_at`.
@@ -159,6 +165,9 @@ pub struct ScheduleRetryTransition {
     /// Spend observed before the failure; debited from the run so a
     /// retried attempt is not free.
     pub cost_delta_usd: CostUsd,
+    /// Active harness time before the failure, in whole seconds (rounded
+    /// up); charged against the run so retries consume `max_active_seconds`.
+    pub active_seconds_delta: u64,
 }
 
 /// Counts of state transitions performed during a lock-free maintenance sweep.

@@ -81,6 +81,8 @@ pub(super) async fn handle_task_outcome(
             TaskStatus::Failed,
             error_code,
             message,
+            cost_delta,
+            ctx.active_delta,
             ctx.now,
         )
         .await;
@@ -216,12 +218,15 @@ pub(super) async fn complete_claimed(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed(
     store: &dyn RunStore,
     claimed: &ClaimedTask,
     task_status: TaskStatus,
     error_code: &str,
     message: String,
+    cost_delta_usd: CostUsd,
+    active_seconds_delta: u64,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     store
@@ -234,6 +239,8 @@ pub(super) async fn fail_claimed(
                 task_status,
                 error_code: error_code.to_owned(),
                 message,
+                cost_delta_usd,
+                active_seconds_delta,
             },
             now,
         )

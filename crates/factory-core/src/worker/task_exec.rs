@@ -89,6 +89,8 @@ pub(super) async fn execute_dsl_task_state(
                 TaskStatus::Failed,
                 error_kind.as_db_str(),
                 message,
+                CostUsd::ZERO,
+                0,
                 deps.clock.now(),
             )
             .await;
@@ -124,7 +126,13 @@ pub(super) async fn execute_dsl_task_state(
     }
 
     let finished_at = deps.clock.now();
-    let active_delta = u64::try_from((finished_at - started_at).num_seconds().max(0)).unwrap_or(0);
+    // Round up so sub-second executions still consume active time; the
+    // wall clock may run slightly backwards on skew, so clamp at zero.
+    let elapsed = finished_at - started_at;
+    let whole_secs = elapsed.num_seconds().max(0);
+    let active_delta =
+        u64::try_from(whole_secs + i64::from(elapsed > ChronoDuration::seconds(whole_secs)))
+            .unwrap_or(0);
 
     match outcome_res {
         Ok(outcome) => {
@@ -225,6 +233,7 @@ async fn handle_harness_error(
                         error_code: "HarnessError".to_owned(),
                         message: herr.to_string(),
                         cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
+                        active_seconds_delta: ctx.active_delta,
                     },
                     finished_at,
                 )
@@ -261,6 +270,8 @@ async fn handle_harness_error(
         task_status,
         "HarnessError",
         herr.to_string(),
+        observed_cost.unwrap_or(CostUsd::ZERO),
+        ctx.active_delta,
         finished_at,
     )
     .await

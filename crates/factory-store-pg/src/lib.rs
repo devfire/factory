@@ -1,6 +1,7 @@
 mod approvals;
 mod artifacts;
 mod db;
+mod failures;
 mod leases;
 mod maintenance;
 mod mapping;
