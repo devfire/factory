@@ -799,6 +799,8 @@ dependencies = [
  "axum",
  "factory-core",
  "hex",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "secrecy",
  "serde_json",

@@ -64,6 +64,7 @@ async fn omp_completes_through_credential_proxy() {
             vec![Provider::Anthropic],
             Some("claude-sonnet-4-5".to_owned()),
             CostUsd::from_usd_whole(5),
+            Vec::new(),
             Duration::from_secs(120),
             "e2e/run".to_owned(),
         )

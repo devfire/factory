@@ -9,7 +9,7 @@ use factory_core::model::{
     CostUsd, HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode,
 };
 use factory_core::ports::HarnessRunner;
-use factory_harness::proxy::{Provider, ProviderConfig};
+use factory_harness::proxy::{EgressHost, Provider, ProviderConfig};
 use factory_harness::{BubblewrapConfig, BubblewrapRunner};
 use secrecy::SecretString;
 use std::path::Path;
@@ -95,12 +95,29 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
         .mount(&upstream)
         .await;
 
+    // Allowlisted egress endpoint for the CONNECT check below (the mock
+    // upstream host itself, reached through the proxy tunnel).
+    Mock::given(method("GET"))
+        .and(path("/egress-check"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("EGRESS_OK"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let upstream_port = Url::parse(&upstream.uri())
+        .expect("wiremock uri")
+        .port()
+        .expect("wiremock port");
+
     let omp_bin = std::env::var("OMP_BIN").unwrap_or_else(|_| {
         let home = std::env::var("HOME").expect("HOME");
         format!("{home}/.local/bin/omp")
     });
     let config = BubblewrapConfig {
         omp_bin: omp_bin.into(),
+        bridge_bin: std::path::PathBuf::from(env!("CARGO_BIN_EXE_factory-netbridge")),
+        egress_allowlist: vec![
+            EgressHost::parse(&format!("127.0.0.1:{upstream_port}")).expect("egress entry"),
+        ],
         proxy_providers: Some(vec![ProviderConfig {
             provider: Provider::Anthropic,
             upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
@@ -166,6 +183,66 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
         assert!(
             !outcome.stdout.contains(needle),
             "command state leaked {needle}: {}",
+            outcome.stdout
+        );
+    }
+    // The only network path offered to the sandbox is the bridged proxy port.
+    assert!(
+        outcome.stdout.contains("HTTPS_PROXY=http://127.0.0.1:"),
+        "expected proxy env: {}",
+        outcome.stdout
+    );
+
+    // Allowlisted egress works through the proxy CONNECT tunnel.
+    let outcome = runner
+        .execute(
+            request(
+                repo.path(),
+                HarnessCommand::Command {
+                    argv: vec![
+                        "curl".to_owned(),
+                        "-sS".to_owned(),
+                        "--noproxy".to_owned(),
+                        "".to_owned(),
+                        "--proxytunnel".to_owned(),
+                        "-x".to_owned(),
+                        "http://127.0.0.1:43117".to_owned(),
+                        format!("http://127.0.0.1:{upstream_port}/egress-check"),
+                    ],
+                },
+                NetworkAccess::Enabled,
+            ),
+            deadline,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("allowlisted egress execution");
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert!(outcome.stdout.contains("EGRESS_OK"), "stdout: {}", outcome.stdout);
+
+    // Non-allowlisted egress is refused (via proxy CONNECT denial), and a
+    // direct connection bypassing the proxy is impossible (severed netns).
+    for argv in [
+        vec!["curl", "-sS", "-m", "8", "https://example.com"],
+        vec!["curl", "-sS", "-m", "8", "--noproxy", "*", "https://1.1.1.1"],
+    ] {
+        let outcome = runner
+            .execute(
+                request(
+                    repo.path(),
+                    HarnessCommand::Command {
+                        argv: argv.iter().map(ToString::to_string).collect(),
+                    },
+                    NetworkAccess::Enabled,
+                ),
+                deadline,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("denied egress execution");
+        assert_ne!(
+            outcome.exit_code, 0,
+            "egress {argv:?} unexpectedly succeeded: {}",
             outcome.stdout
         );
     }

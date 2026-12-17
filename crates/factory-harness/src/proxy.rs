@@ -12,6 +12,13 @@
 //! impossible), and `omp` itself enforces `--max-cost` with the remaining run
 //! budget the harness passes it. The proxy additionally rejects any request
 //! once the grant is gone.
+//!
+//! The sandbox itself has no network namespace access (see `bwrap` harness):
+//! its only route out is a per-task Unix socket served by
+//! [`TokenGuard::serve_task_socket`], bridged to a loopback port inside the
+//! sandbox. On that socket, provider routes are implicitly authenticated by
+//! the socket's grant, and `CONNECT` tunnels are opened only to the grant's
+//! egress allowlist (e.g. MCP server endpoints) — everything else is refused.
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -24,10 +31,73 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use url::Url;
+
+/// One allowlisted egress endpoint for `CONNECT` tunnels: an exact host or
+/// a `*.suffix` wildcard, with an optional port (default 443).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EgressHost {
+    host: String,
+    port: Option<u16>,
+    wildcard: bool,
+}
+
+impl EgressHost {
+    /// Parses `host`, `host:port`, `*.suffix`, or `*.suffix:port`.
+    pub fn parse(raw: &str) -> Result<Self, ProxyError> {
+        let raw = raw.trim();
+        let invalid = || ProxyError::InvalidEgress(raw.to_owned());
+        if raw.is_empty() || raw.contains('/') || raw.contains(char::is_whitespace) {
+            return Err(invalid());
+        }
+        let (wildcard, rest) = match raw.strip_prefix("*.") {
+            Some(suffix) => (true, suffix),
+            None => (false, raw),
+        };
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((h, p)) => (
+                h,
+                Some(p.parse::<u16>().map_err(|_| invalid())?),
+            ),
+            None => (rest, None),
+        };
+        if host.is_empty() || host.contains('*') {
+            return Err(invalid());
+        }
+        Ok(Self {
+            host: host.to_ascii_lowercase(),
+            port,
+            wildcard,
+        })
+    }
+
+    /// Whether a `CONNECT` to `host:port` is allowed by this entry.
+    #[must_use]
+    pub fn matches(&self, host: &str, port: u16) -> bool {
+        if self.port.unwrap_or(443) != port {
+            return false;
+        }
+        let host = host.to_ascii_lowercase();
+        if self.wildcard {
+            host.len() > self.host.len() + 1 && host.ends_with(&format!(".{}", self.host))
+        } else {
+            host == self.host
+        }
+    }
+}
+
+/// Parses a comma-separated egress allowlist (`host[:port]` entries).
+pub fn parse_egress_allowlist(csv: &str) -> Result<Vec<EgressHost>, ProxyError> {
+    csv.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(EgressHost::parse)
+        .collect()
+}
 
 /// Maximum LLM request body the proxy buffers to inspect the `model` field.
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -227,6 +297,8 @@ struct Grant {
     /// Remaining run budget bound to the token (enforced client-side by
     /// `omp --max-cost`; recorded here for logging/audit).
     budget_usd: CostUsd,
+    /// Endpoints this task may reach via `CONNECT` tunnels (e.g. MCP servers).
+    egress_hosts: Vec<EgressHost>,
     expires_at: Instant,
     task_label: String,
 }
@@ -236,6 +308,7 @@ pub struct TokenGuard {
     state: Arc<ProxyState>,
     digest: [u8; 32],
     token: String,
+    socket_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for TokenGuard {
@@ -252,10 +325,75 @@ impl TokenGuard {
     pub fn token(&self) -> &str {
         &self.token
     }
+
+    /// Serves this grant on a per-task Unix socket at `path` until the guard
+    /// is dropped. Connections are implicitly authenticated as this grant
+    /// (the socket only exists inside one task's sandbox mount namespace);
+    /// provider routes and allowlisted `CONNECT` tunnels are served exactly
+    /// as on the shared listener, without needing the token header.
+    pub fn serve_task_socket(&mut self, path: &Path) -> Result<(), ProxyError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ProxyError::SocketBind {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        let _ = std::fs::remove_file(path);
+        let listener =
+            tokio::net::UnixListener::bind(path).map_err(|source| ProxyError::SocketBind {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let state = Arc::clone(&self.state);
+        let digest = self.digest;
+        self.socket_task = Some(tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let conn_state = Arc::clone(&state);
+                        tokio::spawn(handle_task_connection(conn_state, digest, stream));
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "task proxy socket accept failed");
+                        break;
+                    }
+                }
+            }
+        }));
+        Ok(())
+    }
+}
+
+/// Serves one bridged sandbox connection (HTTP/1.1, incl. `CONNECT` upgrades).
+async fn handle_task_connection(
+    state: Arc<ProxyState>,
+    digest: [u8; 32],
+    stream: tokio::net::UnixStream,
+) {
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+        let conn_state = Arc::clone(&state);
+        async move {
+            let req = req.map(axum::body::Body::new);
+            Ok::<Response<Body>, std::convert::Infallible>(
+                process_request(conn_state, Some(digest), req).await,
+            )
+        }
+    });
+    if let Err(err) = hyper::server::conn::http1::Builder::new()
+        .serve_connection(io, service)
+        .with_upgrades()
+        .await
+    {
+        tracing::debug!(error = %err, "task proxy socket connection closed");
+    }
 }
 
 impl Drop for TokenGuard {
     fn drop(&mut self) {
+        if let Some(task) = &self.socket_task {
+            task.abort();
+        }
         if let Ok(mut grants) = self.state.grants.lock() {
             grants.remove(&self.digest);
         }
@@ -281,6 +419,13 @@ pub enum ProxyError {
     },
     #[error("failed to read randomness for proxy token: {0}")]
     Random(std::io::Error),
+    #[error("invalid egress allowlist entry: {0:?}")]
+    InvalidEgress(String),
+    #[error("failed to bind task proxy socket at {path}: {source}")]
+    SocketBind {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }
 
 /// A running credential proxy bound to loopback.
@@ -302,7 +447,7 @@ impl CredentialProxy {
             client: reqwest::Client::builder().build()?,
         });
         let router = Router::new()
-            .route("/{*path}", any(handle_request))
+            .fallback(any(handle_request))
             .with_state(Arc::clone(&state));
         let listener = TcpListener::bind(bind)
             .await
@@ -352,6 +497,7 @@ impl CredentialProxy {
         providers: Vec<Provider>,
         allowed_model: Option<String>,
         budget_usd: CostUsd,
+        egress_hosts: Vec<EgressHost>,
         ttl: Duration,
         task_label: String,
     ) -> Result<TokenGuard, ProxyError> {
@@ -368,6 +514,7 @@ impl CredentialProxy {
                 .collect(),
             allowed_model,
             budget_usd,
+            egress_hosts,
             expires_at: Instant::now() + ttl,
             task_label,
         };
@@ -384,6 +531,7 @@ impl CredentialProxy {
             state: Arc::clone(&self.state),
             digest,
             token,
+            socket_task: None,
         })
     }
 }
@@ -401,13 +549,12 @@ fn token_digest(token: &str) -> [u8; 32] {
 }
 
 fn extract_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(v) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let t = v.strip_prefix("Bearer ").unwrap_or(v).trim();
-        if !t.is_empty() {
-            return Some(t.to_owned());
+    for name in ["authorization", "proxy-authorization"] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let t = v.strip_prefix("Bearer ").unwrap_or(v).trim();
+            if !t.is_empty() {
+                return Some(t.to_owned());
+            }
         }
     }
     for name in ["x-api-key", "x-goog-api-key", "api-key"] {
@@ -418,6 +565,109 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+/// Clones the live grant for `digest` out of the map under a short lock
+/// (never held across an `.await`); expired grants are reaped.
+fn lookup_grant(state: &ProxyState, digest: &[u8; 32]) -> Result<Grant, Response<Body>> {
+    let Ok(mut grants) = state.grants.lock() else {
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "proxy state poisoned",
+        ));
+    };
+    match grants.get(digest) {
+        Some(g) if g.expires_at > Instant::now() => Ok(g.clone()),
+        Some(_) => {
+            grants.remove(digest);
+            Err(error_response(
+                StatusCode::UNAUTHORIZED,
+                "proxy token expired",
+            ))
+        }
+        None => Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid proxy token",
+        )),
+    }
+}
+
+fn authenticate(
+    state: &ProxyState,
+    preauth: Option<[u8; 32]>,
+    headers: &HeaderMap,
+) -> Result<Grant, Response<Body>> {
+    let digest = match preauth {
+        Some(digest) => digest,
+        None => {
+            let Some(token) = extract_token(headers) else {
+                return Err(error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "missing proxy token",
+                ));
+            };
+            token_digest(&token)
+        }
+    };
+    lookup_grant(state, &digest)
+}
+
+/// Handles `CONNECT`: opens a raw TCP tunnel only to the grant's egress
+/// allowlist (e.g. MCP server endpoints). Everything else about the sandbox's
+/// network is unreachable by construction (isolated net namespace).
+async fn handle_connect(
+    state: Arc<ProxyState>,
+    preauth: Option<[u8; 32]>,
+    req: Request<Body>,
+) -> Response<Body> {
+    let Some(authority) = req.uri().authority().cloned() else {
+        return error_response(StatusCode::BAD_REQUEST, "CONNECT requires an authority");
+    };
+    let grant = match authenticate(&state, preauth, req.headers()) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let host = authority.host();
+    let port = authority.port_u16().unwrap_or(443);
+    if !grant.egress_hosts.iter().any(|e| e.matches(host, port)) {
+        tracing::warn!(
+            task = %grant.task_label,
+            egress_host = host,
+            egress_port = port,
+            "credential proxy refused non-allowlisted CONNECT"
+        );
+        return error_response(StatusCode::FORBIDDEN, "egress host not allowlisted");
+    }
+    let mut upstream = match tokio::net::TcpStream::connect((host, port)).await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                task = %grant.task_label,
+                egress_host = host,
+                error = %err,
+                "credential proxy CONNECT upstream failed"
+            );
+            return error_response(StatusCode::BAD_GATEWAY, "egress connect failed");
+        }
+    };
+    tracing::info!(
+        task = %grant.task_label,
+        egress_host = host,
+        egress_port = port,
+        "credential proxy CONNECT tunnel opened"
+    );
+    tokio::spawn(async move {
+        match hyper::upgrade::on(req).await {
+            Ok(upgraded) => {
+                let mut client = hyper_util::rt::TokioIo::new(upgraded);
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "CONNECT upgrade failed");
+            }
+        }
+    });
+    Response::new(Body::empty())
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response<Body> {
@@ -435,6 +685,19 @@ async fn handle_request(
     State(state): State<Arc<ProxyState>>,
     req: Request<Body>,
 ) -> Response<Body> {
+    process_request(state, None, req).await
+}
+
+/// Shared request path for the loopback listener (token-authenticated) and
+/// per-task Unix sockets (`preauth` = the socket's grant digest).
+async fn process_request(
+    state: Arc<ProxyState>,
+    preauth: Option<[u8; 32]>,
+    req: Request<Body>,
+) -> Response<Body> {
+    if req.method() == Method::CONNECT {
+        return handle_connect(state, preauth, req).await;
+    }
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
     let mut segments = path.splitn(3, '/');
@@ -450,24 +713,12 @@ async fn handle_request(
         return error_response(StatusCode::NOT_FOUND, "provider not configured");
     };
 
-    // Authenticate + authorize the ephemeral token. The grant is cloned out
-    // under a short std Mutex; the guard is never held across an await.
-    let Some(token) = extract_token(&parts.headers) else {
-        return error_response(StatusCode::UNAUTHORIZED, "missing proxy token");
-    };
-    let digest = token_digest(&token);
-    let grant = {
-        let Ok(mut grants) = state.grants.lock() else {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "proxy state poisoned");
-        };
-        match grants.get(&digest) {
-            Some(g) if g.expires_at > Instant::now() => g.clone(),
-            Some(_) => {
-                grants.remove(&digest);
-                return error_response(StatusCode::UNAUTHORIZED, "proxy token expired");
-            }
-            None => return error_response(StatusCode::UNAUTHORIZED, "invalid proxy token"),
-        }
+    // Authenticate + authorize the ephemeral token (or the task socket's
+    // implicit grant). The grant is cloned out under a short std Mutex; the
+    // guard is never held across an await.
+    let grant = match authenticate(&state, preauth, &parts.headers) {
+        Ok(g) => g,
+        Err(resp) => return resp,
     };
     if !grant.providers.contains(&provider) {
         return error_response(StatusCode::FORBIDDEN, "provider not allowed for this task");
@@ -670,6 +921,7 @@ mod tests {
                 vec![Provider::OpenAi],
                 Some("gpt-5.2".to_owned()),
                 CostUsd::from_usd_whole(5),
+                Vec::new(),
                 Duration::from_secs(60),
                 "run/task".to_owned(),
             )
@@ -763,6 +1015,7 @@ mod tests {
                 vec![Provider::OpenAi],
                 None,
                 CostUsd::ZERO,
+                Vec::new(),
                 Duration::ZERO,
                 "run/task".to_owned(),
             )
@@ -817,6 +1070,143 @@ mod tests {
         let (providers, model) = resolve_grant_scope(None, &available);
         assert_eq!(providers, available);
         assert_eq!(model, None);
+    }
+
+    #[test]
+    fn egress_allowlist_parses_and_matches() {
+        let entries = parse_egress_allowlist("mcp.example.com, *.mcp.internal:8443, api.other.dev")
+            .expect("allowlist parses");
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].matches("mcp.example.com", 443));
+        assert!(!entries[0].matches("mcp.example.com", 8443));
+        assert!(entries[1].matches("a.mcp.internal", 8443));
+        assert!(!entries[1].matches("mcp.internal", 8443));
+        assert!(!entries[1].matches("a.mcp.internal", 443));
+        assert!(EgressHost::parse("https://mcp.example.com").is_err());
+        assert!(EgressHost::parse("mcp.example.com:notaport").is_err());
+        assert!(EgressHost::parse("").is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_only_to_allowlisted_egress() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Fake egress endpoint: after the tunnel opens, answer one request.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("egress listener");
+        let egress_port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi")
+                .await
+                .expect("write");
+        });
+
+        let upstream = MockServer::start().await;
+        let (proxy, _guard) = start_proxy(&upstream).await;
+        let mut guard = proxy
+            .mint(
+                Vec::new(),
+                None,
+                CostUsd::ZERO,
+                vec![
+                    EgressHost::parse(&format!("127.0.0.1:{egress_port}"))
+                        .expect("egress entry"),
+                ],
+                Duration::from_secs(60),
+                "run/task".to_owned(),
+            )
+            .expect("mint egress grant");
+        let proxy_addr = proxy.base_url().trim_start_matches("http://").to_owned();
+
+        // Denied host: refused before any upstream connection.
+        let mut denied = tokio::net::TcpStream::connect(&proxy_addr)
+            .await
+            .expect("connect proxy");
+        denied
+            .write_all(
+                format!(
+                    "CONNECT example.com:443 HTTP/1.1\r\nhost: example.com:443\r\nauthorization: Bearer {}\r\n\r\n",
+                    guard.token()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write connect");
+        let mut buf = Vec::new();
+        denied.read_buf(&mut buf).await.expect("read");
+        let denied_text = String::from_utf8_lossy(&buf);
+        assert!(denied_text.contains("403"), "denied response: {denied_text}");
+
+        // Allowlisted host: tunnel opens and bytes flow through.
+        let mut tunnel = tokio::net::TcpStream::connect(&proxy_addr)
+            .await
+            .expect("connect proxy");
+        tunnel
+            .write_all(
+                format!(
+                    "CONNECT 127.0.0.1:{egress_port} HTTP/1.1\r\nhost: 127.0.0.1:{egress_port}\r\nauthorization: Bearer {}\r\n\r\n",
+                    guard.token()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write connect");
+        tunnel
+            .write_all(b"GET / HTTP/1.1\r\nhost: egress\r\n\r\n")
+            .await
+            .expect("write through tunnel");
+        let mut out = Vec::new();
+        tunnel.read_to_end(&mut out).await.expect("read tunnel");
+        let out_text = String::from_utf8_lossy(&out);
+        assert!(out_text.contains("200"), "tunnel response: {out_text}");
+        assert!(out_text.ends_with("hi"), "tunnel body: {out_text}");
+        drop(&mut guard);
+    }
+
+    #[tokio::test]
+    async fn task_socket_serves_preauthenticated_provider_route() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(header("authorization", format!("Bearer {REAL_KEY}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": "resp_sock", "usage": { "total_tokens": 1 } }),
+            ))
+            .mount(&upstream)
+            .await;
+        let (proxy, mut guard) = start_proxy(&upstream).await;
+        let dir = tempfile::tempdir().expect("socket dir");
+        let socket_path = dir.path().join("proxy.sock");
+        guard.serve_task_socket(&socket_path).expect("serve socket");
+
+        // No token header at all: the socket itself authenticates the grant.
+        let mut stream = tokio::net::UnixStream::connect(&socket_path)
+            .await
+            .expect("connect task socket");
+        let body = chat_body("gpt-5.2");
+        stream
+            .write_all(
+                format!(
+                    "POST /openai/v1/responses HTTP/1.1\r\nhost: proxy\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write request");
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.expect("read response");
+        let out_text = String::from_utf8_lossy(&out);
+        assert!(out_text.contains("200"), "socket response: {out_text}");
+        assert!(out_text.contains("resp_sock"), "socket body: {out_text}");
+        drop(guard);
     }
 
     #[test]

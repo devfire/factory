@@ -104,6 +104,13 @@ fn build_worker(
     if let Some(omp) = opts.omp_bin {
         bwrap_cfg.omp_bin = omp;
     }
+    if let Some(bridge) = opts.bridge_bin {
+        bwrap_cfg.bridge_bin = bridge;
+    }
+    if let Some(allowlist) = &opts.egress_allowlist {
+        bwrap_cfg.egress_allowlist = factory_harness::parse_egress_allowlist(allowlist)
+            .context("invalid FACTORY_EGRESS_ALLOWLIST")?;
+    }
     let mut wcfg = WorkerConfig::default_for(wid.clone());
     wcfg.max_concurrent_tasks = max_concurrent_tasks;
 

@@ -147,9 +147,11 @@ pub enum WorkspaceMode {
 /// Network isolation policy for the bubblewrap sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkAccess {
-    /// `--unshare-net` (offline: verification/lint/test steps).
+    /// `--unshare-net` with no proxy bridge (offline: verification/lint/test steps).
     Disabled,
-    /// Shared host network namespace (needed for LLM API calls in `omp` or `git push`).
+    /// `--unshare-net` plus a bridged credential-proxy port: LLM provider
+    /// routes and operator-allowlisted egress endpoints only; no direct
+    /// network access from the sandbox.
     Enabled,
 }
 

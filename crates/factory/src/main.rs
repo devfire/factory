@@ -64,6 +64,15 @@ pub(crate) struct WorkerArgs {
     pub omp_bin: Option<PathBuf>,
     #[arg(long, default_value = "/usr/bin/bwrap")]
     pub bwrap_bin: PathBuf,
+    /// Path to the `factory-netbridge` binary bound into network-enabled
+    /// sandboxes (defaults to a sibling of the factory executable).
+    #[arg(long)]
+    pub bridge_bin: Option<PathBuf>,
+    /// Comma-separated extra egress endpoints (host[:port], `*.suffix`
+    /// wildcards allowed) sandboxed tasks may reach through the credential
+    /// proxy, e.g. MCP server endpoints (or FACTORY_EGRESS_ALLOWLIST).
+    #[arg(long, env = "FACTORY_EGRESS_ALLOWLIST")]
+    pub egress_allowlist: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

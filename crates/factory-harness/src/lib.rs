@@ -5,4 +5,7 @@ pub mod path;
 pub mod proxy;
 
 pub use bwrap::{BubblewrapConfig, BubblewrapRunner};
-pub use proxy::{CredentialProxy, Provider, ProviderConfig, TokenGuard};
+pub use proxy::{
+    CredentialProxy, EgressHost, Provider, ProviderConfig, ProxyError, TokenGuard,
+    parse_egress_allowlist,
+};

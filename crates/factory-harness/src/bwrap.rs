@@ -2,15 +2,15 @@ use crate::git;
 use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
 use crate::path::{read_bounded_artifact, write_input_file};
 use crate::proxy::{
-    CredentialProxy, Provider, ProviderConfig, TokenGuard, redact_json_value, redact_secrets,
-    render_models_yml, resolve_grant_scope,
+    CredentialProxy, EgressHost, Provider, ProviderConfig, TokenGuard, redact_json_value,
+    redact_secrets, render_models_yml, resolve_grant_scope,
 };
 use async_trait::async_trait;
 use factory_core::error::HarnessError;
 use factory_core::ids::ExternalExecutionId;
 use factory_core::model::{
-    ExternalExecutionState, HarnessCommand, HarnessRequest, MAX_ARTIFACT_BYTES, NetworkAccess,
-    TaskOutcome, WorkspaceMode,
+    CostUsd, ExternalExecutionState, HarnessCommand, HarnessRequest, MAX_ARTIFACT_BYTES,
+    NetworkAccess, TaskOutcome, WorkspaceMode,
 };
 use factory_core::ports::HarnessRunner;
 use std::path::PathBuf;
@@ -26,6 +26,11 @@ use tokio_util::sync::CancellationToken;
 /// Maximum captured stdout/stderr bytes per stream (4 MiB).
 const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const OMP_SANDBOX_PATH: &str = "/opt/factory/bin/omp";
+const BRIDGE_SANDBOX_PATH: &str = "/opt/factory/bin/factory-netbridge";
+/// Loopback port inside the sandbox that the netbridge listens on; the only
+/// network endpoint a network-enabled sandbox can reach.
+const SANDBOX_PROXY_PORT: u16 = 43117;
+const PROXY_SOCKET_SANDBOX_PATH: &str = "/home/sandbox/.factory/proxy.sock";
 
 /// Configuration for the Bubblewrap (`bwrap`) sandbox harness.
 #[derive(Debug, Clone)]
@@ -39,6 +44,13 @@ pub struct BubblewrapConfig {
     /// Explicit proxy provider credentials; `None` loads them from the
     /// worker process environment (`ProviderConfig::from_env`).
     pub proxy_providers: Option<Vec<ProviderConfig>>,
+    /// Path to the `factory-netbridge` binary bound into network-enabled
+    /// sandboxes (defaults to a sibling of the current executable).
+    pub bridge_bin: PathBuf,
+    /// Extra egress endpoints (e.g. MCP servers) sandboxed tasks may reach
+    /// through proxy `CONNECT` tunnels. Provider APIs are always reachable
+    /// via the credential-proxy routes; everything else is refused.
+    pub egress_allowlist: Vec<EgressHost>,
 }
 
 impl Default for BubblewrapConfig {
@@ -51,8 +63,18 @@ impl Default for BubblewrapConfig {
             omp_bin: default_omp,
             llm_proxy_enabled: true,
             proxy_providers: None,
+            bridge_bin: default_bridge_bin(),
+            egress_allowlist: Vec::new(),
         }
     }
+}
+
+fn default_bridge_bin() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("factory-netbridge")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("factory-netbridge"))
 }
 
 /// Bubblewrap-based `HarnessRunner` executing `omp` YOLO and verification commands
@@ -152,35 +174,50 @@ impl HarnessRunner for BubblewrapRunner {
             }
         };
 
-        // Credential proxy: only `OmpYolo` states with network access get a
-        // per-task ephemeral token (via a read-only `models.yml`); `Command`
-        // states and offline states receive no credential material at all.
-        // The guard revokes the token on every exit path of this function.
+        // Credential proxy + severed network: network-enabled states get a
+        // per-task grant served on a Unix socket bind-mounted into the
+        // sandbox (the sandbox itself is always `--unshare-net`; the only
+        // reachable endpoint is the bridged proxy port). `OmpYolo` states
+        // additionally get the ephemeral token in a read-only `models.yml`;
+        // `Command` states get an egress-only grant with no token material.
+        // The guard revokes the grant on every exit path of this function.
         let mut token_guard: Option<TokenGuard> = None;
         let mut redaction_secrets: Vec<String> = Vec::new();
         let mut models_yml_path: Option<PathBuf> = None;
+        let mut proxy_socket_host_path: Option<PathBuf> = None;
         if self.config.llm_proxy_enabled
             && matches!(req.network_access, NetworkAccess::Enabled)
-            && let HarnessCommand::OmpYolo {
-                model,
-                max_cost_usd,
-                ..
-            } = &req.command
         {
             let proxy = self.credential_proxy().await?;
-            if proxy.providers().is_empty() {
+            let (grant_providers, allowed_model, max_cost) = match &req.command {
+                HarnessCommand::OmpYolo {
+                    model, max_cost_usd, ..
+                } => {
+                    let (providers, allowed) =
+                        resolve_grant_scope(model.as_deref(), proxy.providers());
+                    (providers, allowed, *max_cost_usd)
+                }
+                HarnessCommand::Command { .. } => (Vec::new(), None, CostUsd::ZERO),
+            };
+            if grant_providers.is_empty() && self.config.egress_allowlist.is_empty() {
                 tracing::warn!(
-                    "no LLM provider keys in worker environment; sandboxed omp runs without credentials"
+                    "network-enabled task has no proxy providers or egress allowlist; sandbox will have no outbound network"
                 );
             } else {
-                let (grant_providers, allowed_model) =
-                    resolve_grant_scope(model.as_deref(), proxy.providers());
+                if matches!(req.command, HarnessCommand::OmpYolo { .. })
+                    && grant_providers.is_empty()
+                {
+                    tracing::warn!(
+                        "no LLM provider keys in worker environment; sandboxed omp runs without credentials"
+                    );
+                }
                 let ttl = deadline.saturating_duration_since(Instant::now());
-                let guard = proxy
+                let mut guard = proxy
                     .mint(
                         grant_providers.clone(),
                         allowed_model,
-                        *max_cost_usd,
+                        max_cost,
+                        self.config.egress_allowlist.clone(),
                         ttl,
                         format!("{}/{}", req.run_id, req.task_id),
                     )
@@ -188,25 +225,41 @@ impl HarnessRunner for BubblewrapRunner {
                         message: format!("failed to mint LLM proxy token: {e}"),
                         retryable: true,
                     })?;
-                let agent_dir = scratch.path().join("omp_agent");
-                std::fs::create_dir_all(&agent_dir).map_err(|e| {
-                    HarnessError::WorkspaceFailed {
-                        message: format!("failed to create omp agent dir: {e}"),
+                let socket_path = scratch.path().join("proxy.sock");
+                guard.serve_task_socket(&socket_path).map_err(|e| {
+                    HarnessError::LaunchFailed {
+                        message: format!("failed to serve task proxy socket: {e}"),
                         retryable: true,
                     }
                 })?;
-                let models_path = agent_dir.join("models.yml");
-                std::fs::write(
-                    &models_path,
-                    render_models_yml(&proxy.base_url(), guard.token(), &grant_providers),
-                )
-                .map_err(|e| HarnessError::WorkspaceFailed {
-                    message: format!("failed to write omp models.yml: {e}"),
-                    retryable: true,
-                })?;
-                redaction_secrets = proxy.secret_values();
-                redaction_secrets.push(guard.token().to_owned());
-                models_yml_path = Some(models_path);
+                proxy_socket_host_path = Some(socket_path);
+                if matches!(req.command, HarnessCommand::OmpYolo { .. })
+                    && !grant_providers.is_empty()
+                {
+                    let agent_dir = scratch.path().join("omp_agent");
+                    std::fs::create_dir_all(&agent_dir).map_err(|e| {
+                        HarnessError::WorkspaceFailed {
+                            message: format!("failed to create omp agent dir: {e}"),
+                            retryable: true,
+                        }
+                    })?;
+                    let models_path = agent_dir.join("models.yml");
+                    std::fs::write(
+                        &models_path,
+                        render_models_yml(
+                            &format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}"),
+                            guard.token(),
+                            &grant_providers,
+                        ),
+                    )
+                    .map_err(|e| HarnessError::WorkspaceFailed {
+                        message: format!("failed to write omp models.yml: {e}"),
+                        retryable: true,
+                    })?;
+                    redaction_secrets = proxy.secret_values();
+                    redaction_secrets.push(guard.token().to_owned());
+                    models_yml_path = Some(models_path);
+                }
                 token_guard = Some(guard);
             }
         }
@@ -313,25 +366,42 @@ impl HarnessRunner for BubblewrapRunner {
             cmd.arg("--bind").arg(rustup_dir).arg("/home/sandbox/.rustup");
         }
 
-        match req.network_access {
-            NetworkAccess::Disabled => {
-                cmd.arg("--unshare-net");
+        // The sandbox network namespace is always severed: no direct egress
+        // to arbitrary hosts, cloud metadata, or host loopback services.
+        cmd.arg("--unshare-net");
+        let proxied = matches!(req.network_access, NetworkAccess::Enabled)
+            && proxy_socket_host_path.is_some();
+        if proxied && let Some(socket_path) = &proxy_socket_host_path {
+            cmd.arg("--dir").arg("/home/sandbox/.factory");
+            cmd.arg("--bind")
+                .arg(socket_path)
+                .arg(PROXY_SOCKET_SANDBOX_PATH);
+            cmd.arg("--ro-bind")
+                .arg(&self.config.bridge_bin)
+                .arg(BRIDGE_SANDBOX_PATH);
+            if let Some(models_path) = &models_yml_path {
+                cmd.arg("--dir").arg("/home/sandbox/.omp");
+                cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
+                cmd.arg("--ro-bind")
+                    .arg(models_path)
+                    .arg("/home/sandbox/.omp/agent/models.yml");
             }
-            NetworkAccess::Enabled => {
-                // No raw provider keys are forwarded. `OmpYolo` reaches the
-                // host credential proxy over the shared loopback; `Command`
-                // states get network (e.g. git) but no credential material.
-                if let Some(models_path) = &models_yml_path {
-                    cmd.arg("--dir").arg("/home/sandbox/.omp");
-                    cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
-                    cmd.arg("--ro-bind")
-                        .arg(models_path)
-                        .arg("/home/sandbox/.omp/agent/models.yml");
-                }
+            let proxy_env = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
+            for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                cmd.arg("--setenv").arg(var).arg(&proxy_env);
+            }
+            for var in ["NO_PROXY", "no_proxy"] {
+                cmd.arg("--setenv").arg(var).arg("127.0.0.1,localhost");
             }
         }
 
         cmd.arg("--");
+        if proxied {
+            cmd.arg(BRIDGE_SANDBOX_PATH);
+            cmd.arg("--socket").arg(PROXY_SOCKET_SANDBOX_PATH);
+            cmd.arg("--port").arg(SANDBOX_PROXY_PORT.to_string());
+            cmd.arg("--");
+        }
         cmd.args(&inner_argv);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
