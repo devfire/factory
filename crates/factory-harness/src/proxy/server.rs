@@ -44,6 +44,15 @@ pub(crate) async fn process_request(
     if req.method() == Method::CONNECT {
         return handle_connect(state, preauth, req).await;
     }
+    // Only CONNECT tunnels and origin-form provider routes are served.
+    // Plain-HTTP forward-proxy requests (absolute-URI, e.g.
+    // `GET http://example.com/...`) are refused, never relayed.
+    if req.uri().scheme().is_some() || req.uri().authority().is_some() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "forward-proxy requests are not supported; use CONNECT",
+        );
+    }
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
     // Reject encoded or traversal path tricks outright (`%2f`, `%2e`, `..`,

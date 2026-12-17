@@ -21,12 +21,30 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
 
     let upstream = MockServer::start().await;
     let (proxy, _guard) = start_proxy(&upstream).await;
+    // The fake endpoint is reached three ways below: by allowlisted name
+    // through the test stand-in (playing a validated public endpoint), and
+    // directly by loopback/mapped targets that must be refused despite
+    // being allowlisted (SSRF / DNS-rebinding gate).
+    proxy.register_test_egress_dial(
+        "tunnel.example.test",
+        egress_port,
+        format!("127.0.0.1:{egress_port}")
+            .parse()
+            .expect("listener addr"),
+    );
     let guard = proxy
         .mint(
             Vec::new(),
             None,
             CostUsd::ZERO,
-            vec![EgressHost::parse(&format!("127.0.0.1:{egress_port}")).expect("egress entry")],
+            vec![
+                EgressHost::parse(&format!("127.0.0.1:{egress_port}")).expect("egress entry"),
+                EgressHost::parse(&format!("localhost:{egress_port}")).expect("egress entry"),
+                EgressHost::parse(&format!("[::ffff:127.0.0.1]:{egress_port}"))
+                    .expect("egress entry"),
+                EgressHost::parse(&format!("tunnel.example.test:{egress_port}"))
+                    .expect("egress entry"),
+            ],
             GrantLimits::default(),
             Duration::from_secs(60),
             "run/task".to_owned(),
@@ -34,36 +52,52 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
         .expect("mint egress grant");
     let proxy_addr = proxy.base_url().trim_start_matches("http://").to_owned();
 
-    // Denied host: refused before any upstream connection.
-    let mut denied = tokio::net::TcpStream::connect(&proxy_addr)
-        .await
-        .expect("connect proxy");
-    denied
+    // Sends one raw CONNECT and returns the proxy's first response chunk.
+    async fn connect_attempt(proxy_addr: &str, target: &str, token: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(proxy_addr)
+            .await
+            .expect("connect proxy");
+        stream
             .write_all(
                 format!(
-                    "CONNECT example.com:443 HTTP/1.1\r\nhost: example.com:443\r\nauthorization: Bearer {}\r\n\r\n",
-                    guard.token()
+                    "CONNECT {target} HTTP/1.1\r\nhost: {target}\r\nauthorization: Bearer {token}\r\n\r\n"
                 )
                 .as_bytes(),
             )
             .await
             .expect("write connect");
-    let mut buf = Vec::new();
-    denied.read_buf(&mut buf).await.expect("read");
-    let denied_text = String::from_utf8_lossy(&buf);
+        let mut buf = Vec::new();
+        stream.read_buf(&mut buf).await.expect("read");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    // Denied host: refused before any upstream connection.
+    let denied_text = connect_attempt(&proxy_addr, "example.com:443", guard.token()).await;
     assert!(
         denied_text.contains("403"),
         "denied response: {denied_text}"
     );
 
-    // Allowlisted host: tunnel opens and bytes flow through.
+    // Allowlisted but non-public targets: refused after resolution, before
+    // any connection to the fake endpoint — a loopback literal, a name
+    // resolving to loopback, and an IPv4-mapped IPv6 loopback.
+    for target in [
+        format!("127.0.0.1:{egress_port}"),
+        format!("localhost:{egress_port}"),
+        format!("[::ffff:127.0.0.1]:{egress_port}"),
+    ] {
+        let text = connect_attempt(&proxy_addr, &target, guard.token()).await;
+        assert!(text.contains("403"), "SSRF target {target}: {text}");
+    }
+
+    // Allowlisted public host (test stand-in): tunnel opens, bytes flow.
     let mut tunnel = tokio::net::TcpStream::connect(&proxy_addr)
         .await
         .expect("connect proxy");
     tunnel
             .write_all(
                 format!(
-                    "CONNECT 127.0.0.1:{egress_port} HTTP/1.1\r\nhost: 127.0.0.1:{egress_port}\r\nauthorization: Bearer {}\r\n\r\n",
+                    "CONNECT tunnel.example.test:{egress_port} HTTP/1.1\r\nhost: tunnel.example.test:{egress_port}\r\nauthorization: Bearer {}\r\n\r\n",
                     guard.token()
                 )
                 .as_bytes(),
@@ -79,6 +113,36 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
     let out_text = String::from_utf8_lossy(&out);
     assert!(out_text.contains("200"), "tunnel response: {out_text}");
     assert!(out_text.ends_with("hi"), "tunnel body: {out_text}");
+    drop(guard);
+}
+
+#[tokio::test]
+async fn absolute_uri_forward_proxy_request_is_rejected() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let upstream = MockServer::start().await;
+    let (proxy, guard) = start_proxy(&upstream).await;
+    let proxy_addr = proxy.base_url().trim_start_matches("http://").to_owned();
+
+    // Plain-HTTP forward-proxy form must be refused, not relayed to the
+    // named host (nor reinterpreted as a provider route).
+    let mut stream = tokio::net::TcpStream::connect(&proxy_addr)
+        .await
+        .expect("connect proxy");
+    stream
+        .write_all(
+            format!(
+                "GET http://example.com/openai/v1/responses HTTP/1.1\r\nhost: example.com\r\nauthorization: Bearer {}\r\ncontent-length: 0\r\n\r\n",
+                guard.token()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    stream.read_buf(&mut buf).await.expect("read");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.contains("400"), "forward-proxy response: {text}");
     drop(guard);
 }
 

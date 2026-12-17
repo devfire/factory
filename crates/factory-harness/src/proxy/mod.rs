@@ -33,6 +33,11 @@
 //! sandbox. On that socket, provider routes are implicitly authenticated by
 //! the socket's grant, and `CONNECT` tunnels are opened only to the grant's
 //! egress allowlist (e.g. MCP server endpoints) — everything else is refused.
+//! Allowlisted targets are additionally resolved once and refused if they
+//! resolve to a non-public address (loopback, private, link-local/metadata,
+//! IPv4-mapped forms, …); the tunnel dials the validated `SocketAddr`, never
+//! a re-resolved hostname, and plain-HTTP absolute-URI forward-proxy
+//! requests are rejected outright.
 
 mod connect;
 mod egress;
@@ -79,6 +84,12 @@ pub(crate) struct ProxyState {
     pub(crate) configs: HashMap<Provider, ProviderConfig>,
     pub(crate) grants: Mutex<HashMap<[u8; 32], Grant>>,
     pub(crate) client: reqwest::Client,
+    /// Test stand-in for DNS+ dial of an allowlisted egress host: maps
+    /// `(host, port)` to the loopback listener playing the (already
+    /// validated, public) endpoint, since test machines have no public
+    /// interface to bind. Never populated outside `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) test_egress_dial: Mutex<HashMap<(String, u16), SocketAddr>>,
 }
 
 /// Errors starting the credential proxy.
@@ -118,6 +129,8 @@ impl CredentialProxy {
         let state = Arc::new(ProxyState {
             configs: configs.into_iter().map(|c| (c.provider, c)).collect(),
             grants: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_egress_dial: Mutex::new(HashMap::new()),
             // Never follow redirects: a redirected request would carry the
             // injected real provider key to an attacker-chosen host.
             client: reqwest::Client::builder()
@@ -150,6 +163,15 @@ impl CredentialProxy {
     #[must_use]
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Registers the loopback listener standing in for an allowlisted
+    /// egress host in tests (see `ProxyState::test_egress_dial`).
+    #[cfg(test)]
+    pub(crate) fn register_test_egress_dial(&self, host: &str, port: u16, addr: SocketAddr) {
+        if let Ok(mut map) = self.state.test_egress_dial.lock() {
+            map.insert((host.to_ascii_lowercase(), port), addr);
+        }
     }
 
     /// Providers that have a real credential configured.

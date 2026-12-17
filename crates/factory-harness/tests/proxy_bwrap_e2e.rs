@@ -95,14 +95,9 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
         .mount(&upstream)
         .await;
 
-    // Allowlisted egress endpoint for the CONNECT check below (the mock
-    // upstream host itself, reached through the proxy tunnel).
-    Mock::given(method("GET"))
-        .and(path("/egress-check"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("EGRESS_OK"))
-        .expect(1)
-        .mount(&upstream)
-        .await;
+    // Egress target for the CONNECT checks below: the mock upstream's own
+    // loopback address, allowlisted — and still refused by the proxy's
+    // non-public-address gate, so no tunnel to it may ever open.
     let upstream_port = Url::parse(&upstream.uri())
         .expect("wiremock uri")
         .port()
@@ -193,7 +188,9 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
         outcome.stdout
     );
 
-    // Allowlisted egress works through the proxy CONNECT tunnel.
+    // Even allowlisted loopback egress is refused: the CONNECT target
+    // resolves to a non-public address, so the proxy opens no tunnel back
+    // to host services (SSRF / DNS-rebinding gate).
     let outcome = runner
         .execute(
             request(
@@ -216,9 +213,12 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             CancellationToken::new(),
         )
         .await
-        .expect("allowlisted egress execution");
-    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
-    assert!(outcome.stdout.contains("EGRESS_OK"), "stdout: {}", outcome.stdout);
+        .expect("loopback egress execution");
+    assert_ne!(
+        outcome.exit_code, 0,
+        "loopback egress unexpectedly succeeded: {}",
+        outcome.stdout
+    );
 
     // Non-allowlisted egress is refused (via proxy CONNECT denial), and a
     // direct connection bypassing the proxy is impossible (severed netns).
