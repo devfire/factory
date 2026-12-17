@@ -21,6 +21,8 @@ pub enum DomainError {
     ApprovalBindingMismatch { reason: String },
     #[error("invalid workflow definition: {reason}")]
     InvalidWorkflow { reason: String },
+    #[error("invalid run limits: {reason}")]
+    InvalidRunLimits { reason: String },
 }
 
 /// Persistence and coordination errors returned by `RunStore` and `ArtifactStore`.

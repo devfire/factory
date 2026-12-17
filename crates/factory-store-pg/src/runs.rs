@@ -43,7 +43,7 @@ impl PgStore {
         let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
 
         let run_id = RunId::new();
-        let wall_secs = i64::try_from(req.limits.max_wall_clock_seconds).unwrap_or(i64::MAX);
+        let wall_secs = i64::try_from(req.limits.max_wall_clock_seconds()).unwrap_or(i64::MAX);
         let wall_clock_deadline_at = now + ChronoDuration::seconds(wall_secs);
         let limits_json = serde_json::to_value(&req.limits).map_err(|e| StoreError::Backend {
             message: format!("limits serialize failed: {e}"),

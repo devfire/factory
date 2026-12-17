@@ -84,7 +84,7 @@ pub async fn build_task_harness_request(
         .input_revision
         .as_ref()
         .map_or_else(|| claimed.run.base_commit_sha.clone(), |r| r.revision_ref.clone());
-    let remaining_budget = (claimed.run.limits.max_cost_usd - claimed.run.cost_usd).max(0.01);
+    let remaining_budget = (claimed.run.limits.max_cost_usd() - claimed.run.cost_usd).max(0.01);
 
     match &task_state.action {
         TaskAction::OmpYolo {

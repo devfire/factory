@@ -136,60 +136,73 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
         return Ok(defaults);
     };
 
-    let max_transitions = overrides.max_transitions.unwrap_or(defaults.max_transitions);
+    let max_transitions = overrides
+        .max_transitions
+        .unwrap_or_else(|| defaults.max_transitions());
     let max_agent_invocations = overrides
         .max_agent_invocations
-        .unwrap_or(defaults.max_agent_invocations);
+        .unwrap_or_else(|| defaults.max_agent_invocations());
     let max_repair_iterations = overrides
         .max_repair_iterations
-        .unwrap_or(defaults.max_repair_iterations);
-    let max_cost_usd = overrides.max_cost_usd.unwrap_or(defaults.max_cost_usd);
+        .unwrap_or_else(|| defaults.max_repair_iterations());
+    let max_cost_usd = overrides
+        .max_cost_usd
+        .unwrap_or_else(|| defaults.max_cost_usd());
     let max_active_seconds = overrides
         .max_active_seconds
-        .unwrap_or(defaults.max_active_seconds);
+        .unwrap_or_else(|| defaults.max_active_seconds());
     let max_wall_clock_seconds = overrides
         .max_wall_clock_seconds
-        .unwrap_or(defaults.max_wall_clock_seconds);
+        .unwrap_or_else(|| defaults.max_wall_clock_seconds());
 
-    if max_transitions == 0 || max_transitions > 1000 {
-        return Err(ValidationError::Invalid(
-            "limits.max_transitions must be in 1..=1000".to_owned(),
-        ));
+    if max_transitions == 0 || max_transitions > RunLimits::MAX_TRANSITIONS_CAP {
+        return Err(ValidationError::Invalid(format!(
+            "limits.max_transitions must be in 1..={}",
+            RunLimits::MAX_TRANSITIONS_CAP
+        )));
     }
-    if max_agent_invocations == 0 || max_agent_invocations > 200 {
-        return Err(ValidationError::Invalid(
-            "limits.max_agent_invocations must be in 1..=200".to_owned(),
-        ));
+    if max_agent_invocations == 0 || max_agent_invocations > RunLimits::MAX_AGENT_INVOCATIONS_CAP {
+        return Err(ValidationError::Invalid(format!(
+            "limits.max_agent_invocations must be in 1..={}",
+            RunLimits::MAX_AGENT_INVOCATIONS_CAP
+        )));
     }
-    if max_repair_iterations > 50 {
-        return Err(ValidationError::Invalid(
-            "limits.max_repair_iterations must be in 0..=50".to_owned(),
-        ));
+    if max_repair_iterations > RunLimits::MAX_REPAIR_ITERATIONS_CAP {
+        return Err(ValidationError::Invalid(format!(
+            "limits.max_repair_iterations must be in 0..={}",
+            RunLimits::MAX_REPAIR_ITERATIONS_CAP
+        )));
     }
-    if !max_cost_usd.is_finite() || max_cost_usd <= 0.0 || max_cost_usd > 10_000.0 {
-        return Err(ValidationError::Invalid(
-            "limits.max_cost_usd must be finite and in (0.0, 10000.0]".to_owned(),
-        ));
+    if !max_cost_usd.is_finite() || max_cost_usd <= 0.0 || max_cost_usd > RunLimits::MAX_COST_USD_CAP
+    {
+        return Err(ValidationError::Invalid(format!(
+            "limits.max_cost_usd must be finite and in (0.0, {:.1}]",
+            RunLimits::MAX_COST_USD_CAP
+        )));
     }
-    if max_active_seconds == 0 || max_active_seconds > 86_400 {
-        return Err(ValidationError::Invalid(
-            "limits.max_active_seconds must be in 1..=86400".to_owned(),
-        ));
+    if max_active_seconds == 0 || max_active_seconds > RunLimits::MAX_ACTIVE_SECONDS_CAP {
+        return Err(ValidationError::Invalid(format!(
+            "limits.max_active_seconds must be in 1..={}",
+            RunLimits::MAX_ACTIVE_SECONDS_CAP
+        )));
     }
-    if max_wall_clock_seconds == 0 || max_wall_clock_seconds > 2_592_000 {
-        return Err(ValidationError::Invalid(
-            "limits.max_wall_clock_seconds must be in 1..=2592000".to_owned(),
-        ));
+    if max_wall_clock_seconds == 0 || max_wall_clock_seconds > RunLimits::MAX_WALL_CLOCK_SECONDS_CAP
+    {
+        return Err(ValidationError::Invalid(format!(
+            "limits.max_wall_clock_seconds must be in 1..={}",
+            RunLimits::MAX_WALL_CLOCK_SECONDS_CAP
+        )));
     }
 
-    Ok(RunLimits {
+    RunLimits::new(
         max_transitions,
         max_agent_invocations,
         max_repair_iterations,
         max_cost_usd,
         max_active_seconds,
         max_wall_clock_seconds,
-    })
+    )
+    .map_err(|err| ValidationError::Invalid(err.to_string()))
 }
 
 /// Validates `repo_url` against option injection, control characters, embedded HTTPS credentials,

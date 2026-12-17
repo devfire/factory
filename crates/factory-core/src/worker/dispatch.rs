@@ -19,7 +19,7 @@ pub(super) async fn execute_claimed_task(
     let state_name = claimed.task.state_name.clone();
 
     // Enforce transition budget before executing.
-    if claimed.run.transitions_count >= claimed.run.limits.max_transitions {
+    if claimed.run.transitions_count >= claimed.run.limits.max_transitions() {
         return fail_claimed(
             deps.store.as_ref(),
             &claimed,

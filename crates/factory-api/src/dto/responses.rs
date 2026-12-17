@@ -56,12 +56,12 @@ pub struct RunLimitsResponse {
 impl From<RunLimits> for RunLimitsResponse {
     fn from(value: RunLimits) -> Self {
         Self {
-            max_transitions: value.max_transitions,
-            max_agent_invocations: value.max_agent_invocations,
-            max_repair_iterations: value.max_repair_iterations,
-            max_cost_usd: value.max_cost_usd,
-            max_active_seconds: value.max_active_seconds,
-            max_wall_clock_seconds: value.max_wall_clock_seconds,
+            max_transitions: value.max_transitions(),
+            max_agent_invocations: value.max_agent_invocations(),
+            max_repair_iterations: value.max_repair_iterations(),
+            max_cost_usd: value.max_cost_usd(),
+            max_active_seconds: value.max_active_seconds(),
+            max_wall_clock_seconds: value.max_wall_clock_seconds(),
         }
     }
 }

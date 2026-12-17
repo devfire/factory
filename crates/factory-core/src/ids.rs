@@ -11,6 +11,9 @@ macro_rules! uuid_newtype {
         pub struct $name(Uuid);
 
         impl $name {
+            // Intentionally no `Default`: fabricating a random primary key silently via
+            // `..Default::default()` or `#[derive(Default)]` is a bug.
+            #[allow(clippy::new_without_default)]
             #[must_use]
             pub fn new() -> Self {
                 Self(Uuid::new_v4())
@@ -24,12 +27,6 @@ macro_rules! uuid_newtype {
             #[must_use]
             pub const fn as_uuid(&self) -> Uuid {
                 self.0
-            }
-        }
-
-        impl Default for $name {
-            fn default() -> Self {
-                Self::new()
             }
         }
 
