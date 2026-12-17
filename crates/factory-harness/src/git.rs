@@ -83,6 +83,7 @@ pub async fn checkout_revision(
         return Err(HarnessError::WorkspaceFailed {
             message: "repo_url or commit_or_ref cannot start with '-'".to_owned(),
             retryable: false,
+            cost_usd: None,
         });
     }
 
@@ -130,6 +131,7 @@ pub async fn publish_revision(
         return Err(HarnessError::WorkspaceFailed {
             message: "target_ref cannot start with '-'".to_owned(),
             retryable: false,
+            cost_usd: None,
         });
     }
 
@@ -170,6 +172,7 @@ async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String, HarnessErr
     let output = cmd.output().await.map_err(|e| HarnessError::WorkspaceFailed {
         message: format!("failed to spawn git: {e}"),
         retryable: true,
+        cost_usd: None,
     })?;
 
     if !output.status.success() {
@@ -177,6 +180,7 @@ async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String, HarnessErr
         return Err(HarnessError::WorkspaceFailed {
             message: format!("git {args:?} failed: {stderr}"),
             retryable: false,
+            cost_usd: None,
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())

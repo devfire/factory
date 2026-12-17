@@ -119,6 +119,25 @@ impl GrantUsageSnapshot {
     }
 }
 
+/// Saturating counter increment: token/cost counters must never wrap
+/// (a wrap would silently understate spend).
+pub(crate) fn add_saturating(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let next = current.saturating_add(delta);
+        if next == current {
+            return; // already saturated
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 impl GrantUsage {
     pub(crate) fn snapshot(&self) -> GrantUsageSnapshot {
         let micros = |v: u64| {

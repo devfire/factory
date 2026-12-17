@@ -78,6 +78,16 @@ impl TokenGuard {
         self.usage.snapshot()
     }
 
+    /// Revokes the grant (dropping the guard: cancel + socket abort +
+    /// grant removal) and returns the live usage counters, so the caller
+    /// can snapshot *after* in-flight response pumps have flushed their
+    /// final usage on teardown instead of racing them.
+    pub(crate) fn revoke(self) -> Arc<GrantUsage> {
+        let usage = Arc::clone(&self.usage);
+        drop(self);
+        usage
+    }
+
     /// Serves this grant on a per-task Unix socket at `path` until the guard
     /// is dropped — the proxy's only transport (no shared TCP listener).
     /// Connections are implicitly authenticated as this grant (the socket

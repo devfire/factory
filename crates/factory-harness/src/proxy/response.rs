@@ -6,11 +6,29 @@ use std::sync::atomic::Ordering;
 
 use super::pricing::{price_usage_micros, pricing_for};
 use super::provider::Provider;
-use super::usage::{GrantUsage, InFlightGuard, TokenUsage};
+use super::usage::{GrantUsage, InFlightGuard, TokenUsage, add_saturating};
 
 /// Cap on response bytes retained (rolling tail) for usage/cost extraction.
 /// Final SSE usage chunks live at the end; streaming is never buffered whole.
 const MAX_COST_SCAN_BYTES: usize = 512 * 1024;
+/// Cap on one buffered SSE line while parsing usage incrementally: a
+/// longer line is dropped (it cannot be a usage event worth pricing).
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+
+/// Usage carried by one SSE `data:` line, if it parses as JSON.
+fn usage_from_data_line(line: &[u8]) -> ResponseUsage {
+    let text = String::from_utf8_lossy(line);
+    let Some(data) = text.trim().strip_prefix("data:") else {
+        return ResponseUsage::default();
+    };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return ResponseUsage::default();
+    }
+    serde_json::from_str::<serde_json::Value>(data)
+        .map(|value| usage_from_json(&value))
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ResponseUsage {
@@ -67,6 +85,9 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
     let Some(usage) = value
         .get("usage")
         .or_else(|| value.get("message").and_then(|m| m.get("usage")))
+        // OpenAI Responses API: `response.completed` carries the final
+        // `response.usage` (input/output tokens, incl. cached/reasoning).
+        .or_else(|| value.get("response").and_then(|r| r.get("usage")))
     else {
         return ResponseUsage::default();
     };
@@ -147,7 +168,9 @@ fn usd_f64_to_micros(usd: f64) -> u64 {
 /// without buffering the body, holding the grant's in-flight slot until
 /// the stream ends, aborting promptly on grant cancellation, and retaining
 /// a bounded scan *tail* (final SSE usage chunks live at the end) to price
-/// the response once it completes.
+/// the response once it completes, and parsing SSE usage incrementally
+/// (`accumulated`) so early events (Anthropic `message_start` input/cache
+/// counts) survive long streams that evict them from the tail.
 struct ResponsePump {
     stream: Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     usage: Arc<GrantUsage>,
@@ -155,54 +178,78 @@ struct ResponsePump {
     model: Option<String>,
     _in_flight: InFlightGuard,
     scan: Vec<u8>,
+    line: Vec<u8>,
+    accumulated: ResponseUsage,
     finished: bool,
 }
 
 impl ResponsePump {
+    /// Feeds one upstream chunk through the incremental SSE usage parser:
+    /// every complete `data:` line is priced into `accumulated` as it
+    /// arrives, so usage survives even if the stream is cut short or the
+    /// rolling tail later evicts it.
+    fn feed(&mut self, chunk: &[u8]) {
+        self.line.extend_from_slice(chunk);
+        while let Some(pos) = self.line.iter().position(|b| *b == b'\n') {
+            let complete: Vec<u8> = self.line.drain(..=pos).collect();
+            self.accumulated.merge(&usage_from_data_line(&complete));
+        }
+        if self.line.len() > MAX_SSE_LINE_BYTES {
+            // One over-long line: drop the buffered prefix; the remainder
+            // will not parse as a usage event (see `usage_from_data_line`).
+            self.line.clear();
+        }
+    }
+
     fn finish(&mut self) {
         if self.finished {
             return;
         }
         self.finished = true;
-        let response = extract_response_usage(&self.scan);
+        // Incremental usage first, then the tail scan as a fallback for
+        // non-streamed JSON bodies (merge is per-field max, so a usage
+        // sighting both ways is never double-counted).
+        let mut response = self.accumulated;
+        response.merge(&extract_response_usage(&self.scan));
         if !response.has_usage {
             return;
         }
-        self.usage
-            .input_tokens
-            .fetch_add(response.tokens.input_tokens, Ordering::SeqCst);
-        self.usage
-            .output_tokens
-            .fetch_add(response.tokens.output_tokens, Ordering::SeqCst);
-        self.usage
-            .cache_read_tokens
-            .fetch_add(response.tokens.cache_read_tokens, Ordering::SeqCst);
-        self.usage
-            .cache_write_tokens
-            .fetch_add(response.tokens.cache_write_tokens, Ordering::SeqCst);
-        self.usage
-            .reasoning_tokens
-            .fetch_add(response.tokens.reasoning_tokens, Ordering::SeqCst);
-        if response.reported_cost_micros > 0 {
-            self.usage
-                .reported_cost_micros
-                .fetch_add(response.reported_cost_micros, Ordering::SeqCst);
-        }
+        add_saturating(&self.usage.input_tokens, response.tokens.input_tokens);
+        add_saturating(&self.usage.output_tokens, response.tokens.output_tokens);
+        add_saturating(
+            &self.usage.cache_read_tokens,
+            response.tokens.cache_read_tokens,
+        );
+        add_saturating(
+            &self.usage.cache_write_tokens,
+            response.tokens.cache_write_tokens,
+        );
+        add_saturating(
+            &self.usage.reasoning_tokens,
+            response.tokens.reasoning_tokens,
+        );
+        add_saturating(
+            &self.usage.reported_cost_micros,
+            response.reported_cost_micros,
+        );
         // Provider-reported USD wins; otherwise price from the table.
         // Usage that can be priced neither way marks the grant's known
         // cost as partial (non-authoritative) rather than silently zero.
+        // A priced model whose usage truncates to 0 micro-USD is still
+        // *known* cost (not unknown): only an unpriced-and-unreported
+        // response sets `cost_unknown`.
+        let pricing = self.model.as_deref().and_then(pricing_for);
+        let priced_or_reported = response.reported_cost_micros > 0 || pricing.is_some();
         let known = if response.reported_cost_micros > 0 {
             response.reported_cost_micros
-        } else if let Some(pricing) = self.model.as_deref().and_then(pricing_for) {
+        } else if let Some(pricing) = pricing {
             price_usage_micros(self.provider, pricing, &response.tokens)
         } else {
             0
         };
         if known > 0 {
-            self.usage
-                .known_cost_micros
-                .fetch_add(known, Ordering::SeqCst);
-        } else {
+            add_saturating(&self.usage.known_cost_micros, known);
+        } else if !priced_or_reported {
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
         }
     }
@@ -222,6 +269,8 @@ pub(crate) fn pump_body(
         model,
         _in_flight: in_flight,
         scan: Vec::new(),
+        line: Vec::new(),
+        accumulated: ResponseUsage::default(),
         finished: false,
     };
     let stream = futures_util::stream::unfold(initial, |mut pump| async move {
@@ -235,8 +284,10 @@ pub(crate) fn pump_body(
             }
             item = pump.stream.next() => match item {
                 Some(Ok(chunk)) => {
-                    // Retain a rolling tail: usage is reported in final
+                    // Price SSE usage incrementally as chunks arrive, and
+                    // retain a rolling tail: usage is reported in final
                     // chunks, however long the stream runs.
+                    pump.feed(&chunk);
                     pump.scan.extend_from_slice(&chunk);
                     if pump.scan.len() > MAX_COST_SCAN_BYTES {
                         let drain = pump.scan.len() - MAX_COST_SCAN_BYTES;
@@ -256,4 +307,14 @@ pub(crate) fn pump_body(
         }
     });
     Body::from_stream(stream)
+}
+
+/// Dropping the pump (client disconnect before EOF, grant revocation,
+/// stream teardown) flushes whatever usage was already seen: without
+/// this, closing the sandbox socket right after the last SSE chunk
+/// would record zero tokens/cost for a fully-billed response.
+impl Drop for ResponsePump {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }

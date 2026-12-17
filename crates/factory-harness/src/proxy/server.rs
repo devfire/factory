@@ -1,6 +1,5 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
-use factory_core::model::CostUsd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -193,8 +192,9 @@ pub(crate) async fn process_request(
     // Hard v1 caps: request count + concurrency (body size is enforced by
     // the bounded read below). USD budget here is soft/post-hoc: it only
     // reflects proxy-known cost observed from completed responses so far.
-    if grant.budget_usd > CostUsd::ZERO && grant.usage.snapshot().known_cost_usd > grant.budget_usd
-    {
+    // `>=` (not `>`): a request arriving exactly at budget is refused, and
+    // a zero budget is *no* budget (fail closed), never unlimited.
+    if grant.usage.snapshot().known_cost_usd >= grant.budget_usd {
         return error_response(
             StatusCode::FORBIDDEN,
             "run budget exceeded (proxy-known cost)",
@@ -271,8 +271,13 @@ pub(crate) async fn process_request(
     let mut upstream_headers = HeaderMap::new();
     for (name, value) in &parts.headers {
         let lower = name.as_str();
+        // `accept-encoding` is stripped too: the proxy client cannot
+        // decompress (no gzip/brotli/deflate features), so a compressed
+        // upstream response would pass through unpriced. Forcing identity
+        // keeps usage parsing (and the sandbox client) on plain bytes.
         if Provider::is_credential_header(lower)
             || is_hop_by_hop_header(lower)
+            || lower == "accept-encoding"
             || connection_headers.iter().any(|listed| listed == lower)
             || matches!(lower, "openai-organization" | "openai-project")
         {
@@ -327,7 +332,9 @@ pub(crate) async fn process_request(
     );
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream.headers() {
-        if is_hop_by_hop_header(name.as_str()) {
+        // `content-encoding` goes with the stripped `accept-encoding`:
+        // the body relayed below is always identity.
+        if is_hop_by_hop_header(name.as_str()) || name.as_str() == "content-encoding" {
             continue;
         }
         builder = builder.header(name, value);

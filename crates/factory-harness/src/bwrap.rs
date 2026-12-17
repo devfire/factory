@@ -2,8 +2,8 @@ use crate::git;
 use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
 use crate::path::{read_bounded_artifact, write_input_file};
 use crate::proxy::{
-    CredentialProxy, EgressHost, GrantLimits, Provider, ProviderConfig, TokenGuard,
-    reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
+    CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, Provider, ProviderConfig,
+    TokenGuard, reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
     resolve_grant_scope,
 };
 use async_trait::async_trait;
@@ -16,6 +16,7 @@ use factory_core::model::{
 use factory_core::ports::HarnessRunner;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -126,6 +127,7 @@ impl BubblewrapRunner {
                 .map_err(|e| HarnessError::LaunchFailed {
                     message: format!("failed to start LLM credential proxy: {e}"),
                     retryable: true,
+                    cost_usd: None,
                 })
             })
             .await
@@ -146,6 +148,7 @@ impl HarnessRunner for BubblewrapRunner {
         let scratch = tempdir().map_err(|e| HarnessError::WorkspaceFailed {
             message: format!("failed to create scratch dir: {e}"),
             retryable: true,
+            cost_usd: None,
         })?;
         let workspace_dir = scratch.path().join("workspace");
         let out_dir = scratch.path().join("out");
@@ -154,10 +157,12 @@ impl HarnessRunner for BubblewrapRunner {
         std::fs::create_dir_all(&out_dir).map_err(|e| HarnessError::WorkspaceFailed {
             message: format!("failed to create /out dir: {e}"),
             retryable: true,
+            cost_usd: None,
         })?;
         std::fs::create_dir_all(&in_dir).map_err(|e| HarnessError::WorkspaceFailed {
             message: format!("failed to create /in dir: {e}"),
             retryable: true,
+            cost_usd: None,
         })?;
 
         git::checkout_revision(&req.repo_url, &req.input_commit_or_ref, &workspace_dir).await?;
@@ -186,6 +191,7 @@ impl HarnessRunner for BubblewrapRunner {
                     return Err(HarnessError::LaunchFailed {
                         message: "empty command argv".to_owned(),
                         retryable: false,
+                        cost_usd: None,
                     });
                 }
                 argv.clone()
@@ -243,12 +249,14 @@ impl HarnessRunner for BubblewrapRunner {
                     .map_err(|e| HarnessError::LaunchFailed {
                         message: format!("failed to mint LLM proxy token: {e}"),
                         retryable: true,
+                        cost_usd: None,
                     })?;
                 let socket_path = scratch.path().join("proxy.sock");
                 guard.serve_task_socket(&socket_path).map_err(|e| {
                     HarnessError::LaunchFailed {
                         message: format!("failed to serve task proxy socket: {e}"),
                         retryable: true,
+                        cost_usd: None,
                     }
                 })?;
                 proxy_socket_host_path = Some(socket_path);
@@ -260,6 +268,7 @@ impl HarnessRunner for BubblewrapRunner {
                         HarnessError::WorkspaceFailed {
                             message: format!("failed to create omp agent dir: {e}"),
                             retryable: true,
+                            cost_usd: None,
                         }
                     })?;
                     let models_path = agent_dir.join("models.yml");
@@ -274,6 +283,7 @@ impl HarnessRunner for BubblewrapRunner {
                     .map_err(|e| HarnessError::WorkspaceFailed {
                         message: format!("failed to write omp models.yml: {e}"),
                         retryable: true,
+                        cost_usd: None,
                     })?;
                     redaction_secrets = proxy.secret_values();
                     redaction_secrets.push(guard.token().to_owned());
@@ -435,6 +445,7 @@ impl HarnessRunner for BubblewrapRunner {
         let mut child = cmd.spawn().map_err(|e| HarnessError::LaunchFailed {
             message: format!("failed to spawn bwrap: {e}"),
             retryable: true,
+            cost_usd: None,
         })?;
 
         let stdout_handle = child.stdout.take();
@@ -452,40 +463,59 @@ impl HarnessRunner for BubblewrapRunner {
             }
         });
 
-        // Proxy-observed spend is carried on the failure paths too, so a
-        // timed-out/cancelled attempt still debits the run (the snapshot
-        // must be taken before the guard drops and revokes the grant).
-        let observed_cost = |guard: &Option<TokenGuard>| -> Option<CostUsd> {
-            guard.as_ref().and_then(|g| {
-                let known = g.usage_snapshot().known_cost_usd;
-                (known > CostUsd::ZERO).then_some(known)
-            })
-        };
+        // Proxy-observed spend is carried on every failure path too, so a
+        // timed-out/cancelled attempt still debits the run. The snapshot is
+        // taken *after* revoking the grant (see `revoke_and_snapshot`):
+        // in-flight response pumps flush their final usage only when the
+        // revocation tears their streams down, so snapshotting first
+        // would race them and lose the spend.
         let status = tokio::select! {
             () = cancel.cancelled() => {
                 kill_and_reap(&mut child).await;
-                return Err(HarnessError::Cancelled { cost_usd: observed_cost(&token_guard) });
+                let snapshot = revoke_and_snapshot(token_guard).await;
+                return Err(HarnessError::Cancelled {
+                    cost_usd: proxy_known_cost(snapshot.as_ref()),
+                });
             }
             () = tokio::time::sleep_until(deadline) => {
                 kill_and_reap(&mut child).await;
-                return Err(HarnessError::Timeout { cost_usd: observed_cost(&token_guard) });
+                let snapshot = revoke_and_snapshot(token_guard).await;
+                return Err(HarnessError::Timeout {
+                    cost_usd: proxy_known_cost(snapshot.as_ref()),
+                });
             }
             wait_res = child.wait() => {
                 wait_res.map_err(|e| HarnessError::LaunchFailed {
                     message: format!("failed waiting for bwrap child: {e}"),
                     retryable: true,
+                    cost_usd: None,
                 })?
             }
         };
 
-        let stdout_bytes = stdout_task.await.map_err(|e| HarnessError::LaunchFailed {
-            message: format!("stdout task failed: {e}"),
-            retryable: false,
-        })??;
-        let stderr_bytes = stderr_task.await.map_err(|e| HarnessError::LaunchFailed {
-            message: format!("stderr task failed: {e}"),
-            retryable: false,
-        })??;
+        // The child is gone and no new proxy requests can arrive: revoke
+        // the grant and snapshot its final usage (draining in-flight
+        // pumps) before reading captured output, so every error path
+        // below can carry the proxy-observed spend.
+        let usage_snapshot = revoke_and_snapshot(token_guard).await;
+        let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
+
+        let stdout_bytes = stdout_task
+            .await
+            .map_err(|e| HarnessError::LaunchFailed {
+                message: format!("stdout task failed: {e}"),
+                retryable: false,
+                cost_usd: proxy_cost,
+            })?
+            .map_err(|e| e.with_observed_cost(proxy_cost))?;
+        let stderr_bytes = stderr_task
+            .await
+            .map_err(|e| HarnessError::LaunchFailed {
+                message: format!("stderr task failed: {e}"),
+                retryable: false,
+                cost_usd: proxy_cost,
+            })?
+            .map_err(|e| e.with_observed_cost(proxy_cost))?;
 
         let stdout = redact_secrets(
             &String::from_utf8_lossy(&stdout_bytes),
@@ -506,9 +536,8 @@ impl HarnessRunner for BubblewrapRunner {
             HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
             HarnessCommand::Command { .. } => (None, None),
         };
-        let cost_usd = match &token_guard {
-            Some(guard) => {
-                let usage = guard.usage_snapshot();
+        let cost_usd = match &usage_snapshot {
+            Some(usage) => {
                 tracing::info!(
                     run_id = %req.run_id,
                     task_id = %req.task_id,
@@ -519,16 +548,13 @@ impl HarnessRunner for BubblewrapRunner {
                     proxy_cost_authoritative = usage.cost_authoritative,
                     "credential proxy grant usage at task end"
                 );
-                reconcile_task_cost(&usage, omp_cost)
+                reconcile_task_cost(usage, omp_cost)
             }
             None => omp_cost,
         };
         if let Some(value) = &mut structured_output {
             redact_json_value(value, &redaction_secrets);
         }
-        // Token stays valid until the outcome is fully built, then revokes
-        // (dropping also cancels any in-flight upstream requests).
-        drop(token_guard);
 
         // Artifact reads are synchronous file I/O: run them on a blocking
         // thread bounded by a timeout so a stuck read cannot stall a Tokio
@@ -557,11 +583,17 @@ impl HarnessRunner for BubblewrapRunner {
             .map_err(|_| HarnessError::LaunchFailed {
                 message: "artifact collection timed out".to_owned(),
                 retryable: true,
+                cost_usd: proxy_cost,
             })?
             .map_err(|e| HarnessError::LaunchFailed {
                 message: format!("artifact collection task failed: {e}"),
                 retryable: true,
-            })??;
+                cost_usd: proxy_cost,
+            })?
+            .map_err(|e| HarnessError::ArtifactCollection {
+                source: e,
+                cost_usd: proxy_cost,
+            })?;
         }
 
         let (output_revision_ref, output_commit_sha) = if exit_code == 0
@@ -573,7 +605,8 @@ impl HarnessRunner for BubblewrapRunner {
                     target_ref,
                     &format!("factory: run {} task {}", req.run_id, req.task_id),
                 )
-                .await?;
+                .await
+                .map_err(|e| e.with_observed_cost(proxy_cost))?;
                 (Some(target_ref.clone()), Some(sha))
             } else {
                 (None, None)
@@ -646,6 +679,24 @@ fn toolchain_binds(
     binds
 }
 
+/// Proxy-known spend from a grant snapshot, if any was observed.
+fn proxy_known_cost(snapshot: Option<&GrantUsageSnapshot>) -> Option<CostUsd> {
+    snapshot.and_then(|s| (s.known_cost_usd > CostUsd::ZERO).then_some(s.known_cost_usd))
+}
+
+/// Revokes the token grant (if any) and snapshots its usage *after*
+/// revocation, waiting a bounded moment for in-flight response pumps to
+/// flush their final usage as their streams are torn down. Snapshotting
+/// before revocation would race those pumps and lose their spend.
+async fn revoke_and_snapshot(guard: Option<TokenGuard>) -> Option<GrantUsageSnapshot> {
+    let usage = guard?.revoke();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    while usage.in_flight.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    Some(usage.snapshot())
+}
+
 async fn kill_and_reap(child: &mut tokio::process::Child) {
     if let Err(err) = child.kill().await {
         tracing::warn!(error = %err, "failed to kill bwrap child process");
@@ -668,9 +719,10 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
         .map_err(|e| HarnessError::LaunchFailed {
             message: format!("failed reading harness stream: {e}"),
             retryable: false,
+            cost_usd: None,
         })?;
     if buf.len() > max_bytes {
-        return Err(HarnessError::OutputTooLarge { max_bytes });
+        return Err(HarnessError::OutputTooLarge { max_bytes, cost_usd: None });
     }
     Ok(buf)
 }

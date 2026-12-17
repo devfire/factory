@@ -71,13 +71,42 @@ const PRICING_TABLE: &[(&str, ModelPricing)] = &[
     ("gemini-2.0-flash", price(100_000, 400_000, 25_000, 100_000)),
 ];
 
+/// Strips a trailing dated-snapshot suffix (`-20250929`, `-2025-09-29`)
+/// so dated pins price like their base model.
+fn strip_date_suffix(model: &str) -> &str {
+    // `-YYYY-MM-DD` (11 chars incl. the leading dash).
+    if model.len() > 11 {
+        let (base, suffix) = model.split_at(model.len() - 11);
+        let bytes = suffix.as_bytes();
+        let dashed = bytes.first() == Some(&b'-')
+            && bytes.get(5) == Some(&b'-')
+            && bytes.get(8) == Some(&b'-');
+        let numeric = [1, 2, 3, 4, 6, 7, 9, 10]
+            .iter()
+            .all(|i| bytes.get(*i).is_some_and(|b| b.is_ascii_digit()));
+        if dashed && numeric {
+            return base;
+        }
+    }
+    // `-YYYYMMDD`.
+    if let Some((base, suffix)) = model.rsplit_once('-')
+        && suffix.len() == 8
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base;
+    }
+    model
+}
+
 /// Table pricing for a request model id, tolerating provider prefixes
+/// and dated snapshot suffixes (`claude-sonnet-4-5-20250929`).
 /// (`openrouter/anthropic/claude-sonnet-4.5`, `models/gemini-2.5-flash`).
 pub(crate) fn pricing_for(model: &str) -> Option<ModelPricing> {
     let normalized = model
         .trim()
         .trim_start_matches("models/")
         .to_ascii_lowercase();
+    let normalized = strip_date_suffix(&normalized);
     PRICING_TABLE.iter().find_map(|(id, pricing)| {
         (normalized == *id || normalized.ends_with(&format!("/{id}"))).then_some(*pricing)
     })

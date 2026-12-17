@@ -137,6 +137,28 @@ fn usage_extraction_covers_provider_dialects() {
 }
 
 #[test]
+fn usage_extraction_covers_openai_responses_completed() {
+    // OpenAI Responses API: final usage lives under `response.usage` in
+    // the `response.completed` SSE event (not top-level `usage`).
+    let completed = extract_response_usage(
+        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"input_tokens_details\":{\"cached_tokens\":90},\"output_tokens_details\":{\"reasoning_tokens\":10}}}}\n\n",
+    );
+    assert_eq!(completed.tokens.input_tokens, 120);
+    assert_eq!(completed.tokens.output_tokens, 30);
+    assert_eq!(completed.tokens.cache_read_tokens, 90);
+    assert_eq!(completed.tokens.reasoning_tokens, 10);
+}
+
+#[test]
+fn pricing_tolerates_dated_snapshot_suffixes() {
+    // Dated pins price like their base model; non-date suffixes are kept.
+    assert!(pricing_for("claude-sonnet-4-5-20250929").is_some());
+    assert!(pricing_for("gpt-4o-2024-05-13").is_some());
+    assert!(pricing_for("gpt-4o-mini").is_some());
+    assert!(pricing_for("gpt-4o-2024").is_none());
+}
+
+#[test]
 fn reconcile_never_lets_omp_undercut_proxy() {
     let snap = |known_micros: i64, authoritative: bool| GrantUsageSnapshot {
         requests: 1,
