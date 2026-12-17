@@ -73,6 +73,14 @@ pub(crate) struct WorkerArgs {
     /// proxy, e.g. MCP server endpoints (or FACTORY_EGRESS_ALLOWLIST).
     #[arg(long, env = "FACTORY_EGRESS_ALLOWLIST")]
     pub egress_allowlist: Option<String>,
+    /// Hard per-task cap on LLM requests through the credential proxy
+    /// (or FACTORY_PROXY_MAX_REQUESTS).
+    #[arg(long, env = "FACTORY_PROXY_MAX_REQUESTS", default_value_t = 512)]
+    pub proxy_max_requests: u64,
+    /// Hard per-task cap on concurrent in-flight LLM requests through the
+    /// credential proxy (or FACTORY_PROXY_MAX_CONCURRENT).
+    #[arg(long, env = "FACTORY_PROXY_MAX_CONCURRENT", default_value_t = 8)]
+    pub proxy_max_concurrent: u32,
 }
 
 #[derive(Debug, Subcommand)]

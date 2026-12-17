@@ -7,11 +7,17 @@
 //! real provider credential, and streams the upstream response back without
 //! buffering it.
 //!
-//! Spend is bounded by three independent controls: the token expires at the
-//! task deadline and is revoked when the task ends (so post-task spend is
-//! impossible), and `omp` itself enforces `--max-cost` with the remaining run
-//! budget the harness passes it. The proxy additionally rejects any request
-//! once the grant is gone.
+//! Spend is bounded by several independent controls: the token expires at
+//! the task deadline and is revoked (with in-flight cancellation) when the
+//! task ends, `omp` itself enforces `--max-cost` with the remaining run
+//! budget the harness passes it, and each grant carries hard v1 caps on
+//! request count, concurrent in-flight requests, and buffered request-body
+//! size. USD spend tracked by the proxy is **soft/post-hoc only**: it sums
+//! provider-reported `usage.cost` (e.g. OpenRouter) observed in response
+//! bodies and refuses further requests once it exceeds the grant budget; it
+//! cannot price token-only usage reports. Long-term, this tracked cost
+//! should replace `parse_omp_json_stdout` as the source of truth for
+//! `TaskOutcome.cost_usd`, since a compromised agent can spoof stdout.
 //!
 //! The sandbox itself has no network namespace access (see `bwrap` harness):
 //! its only route out is a per-task Unix socket served by
@@ -21,20 +27,25 @@
 //! egress allowlist (e.g. MCP server endpoints) — everything else is refused.
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use axum::routing::any;
 use factory_core::model::CostUsd;
+use futures_util::StreamExt as _;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 /// One allowlisted egress endpoint for `CONNECT` tunnels: an exact host or
@@ -100,7 +111,88 @@ pub fn parse_egress_allowlist(csv: &str) -> Result<Vec<EgressHost>, ProxyError> 
 }
 
 /// Maximum LLM request body the proxy buffers to inspect the `model` field.
+/// Deliberate hard cap: LLM contexts can be a few MiB, not tens of MiB.
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Cap on response bytes scanned (best-effort) for provider-reported cost.
+/// Only a bounded prefix is scanned; cost reporting is soft/post-hoc.
+const MAX_COST_SCAN_BYTES: usize = 512 * 1024;
+
+/// Hard per-grant v1 enforcement caps (request count + concurrency). Body
+/// size is capped by `MAX_REQUEST_BODY_BYTES`; USD spend is soft (see the
+/// module docs), not a hard cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantLimits {
+    pub max_requests: u64,
+    pub max_concurrent: u32,
+}
+
+impl Default for GrantLimits {
+    fn default() -> Self {
+        Self {
+            max_requests: 512,
+            max_concurrent: 8,
+        }
+    }
+}
+
+/// Live per-grant counters shared by every clone of a [`Grant`]. The
+/// `cancel` token is cancelled when the owning [`TokenGuard`] drops, which
+/// aborts in-flight upstream sends/streams and `CONNECT` tunnels.
+#[derive(Debug, Default)]
+struct GrantUsage {
+    requests: AtomicU64,
+    in_flight: AtomicU64,
+    reported_cost_micros: AtomicU64,
+    cancel: CancellationToken,
+}
+
+/// Point-in-time view of a grant's counters (for harness logging/audit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantUsageSnapshot {
+    pub requests: u64,
+    pub in_flight: u64,
+    /// Provider-reported cost only (soft/post-hoc; see module docs).
+    pub reported_cost_usd: CostUsd,
+}
+
+impl GrantUsage {
+    fn snapshot(&self) -> GrantUsageSnapshot {
+        GrantUsageSnapshot {
+            requests: self.requests.load(Ordering::SeqCst),
+            in_flight: self.in_flight.load(Ordering::SeqCst),
+            reported_cost_usd: CostUsd::try_from_micros(
+                i64::try_from(self.reported_cost_micros.load(Ordering::SeqCst))
+                    .unwrap_or(i64::MAX),
+            )
+            .unwrap_or(CostUsd::ZERO),
+        }
+    }
+}
+
+/// RAII in-flight slot: decrements the grant's concurrency counter on drop,
+/// including on cancellation/panic paths.
+struct InFlightGuard {
+    usage: Arc<GrantUsage>,
+}
+
+impl InFlightGuard {
+    fn try_acquire(usage: &Arc<GrantUsage>, max_concurrent: u32) -> Option<Self> {
+        let current = usage.in_flight.fetch_add(1, Ordering::SeqCst);
+        if current >= u64::from(max_concurrent) {
+            usage.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self {
+            usage: Arc::clone(usage),
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.usage.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 /// Replacement text used when scrubbing secrets from captured output.
 pub const REDACTED: &str = "[REDACTED]";
 
@@ -164,36 +256,112 @@ impl Provider {
         }
     }
 
-    /// Whether `rest` (path after `/<segment>`, no leading slash) is an allowed
-    /// upstream route for this provider. Discovery (`models`) routes are read
-    /// only; generation routes carry the model allowlist check separately.
-    fn route_allowed(self, method: &Method, rest: &str) -> bool {
-        if method != Method::GET && method != Method::POST {
+    /// Whether `(method, rest)` is an allowed upstream route for this
+    /// provider. Exact (method, path) allowlist — no prefix joining: the
+    /// only parameterized segment is a single validated model id (plus
+    /// OpenRouter's slash-carrying discovery ids, GET only). Generation
+    /// routes are POST-only, discovery (`models`) routes GET-only; the
+    /// model allowlist check happens separately.
+    fn route_allowed(self, method: &Method, rest: &str, query: Option<&str>) -> bool {
+        let post = method == Method::POST;
+        let get = method == Method::GET;
+        if !post && !get {
             return false;
         }
         match self {
             Self::Anthropic => {
-                rest == "v1/messages"
-                    || rest == "v1/messages/count_tokens"
-                    || rest.starts_with("v1/models")
+                (post && (rest == "v1/messages" || rest == "v1/messages/count_tokens"))
+                    || Self::is_models_route(rest, "v1/models", get)
             }
             Self::OpenAi => {
-                rest == "v1/responses"
-                    || rest == "v1/chat/completions"
-                    || rest == "v1/embeddings"
-                    || rest.starts_with("v1/models")
+                (post
+                    && (rest == "v1/responses"
+                        || rest == "v1/chat/completions"
+                        || rest == "v1/embeddings"))
+                    || Self::is_models_route(rest, "v1/models", get)
             }
             Self::OpenRouter => {
-                rest == "api/v1/responses"
-                    || rest == "api/v1/chat/completions"
-                    || rest == "api/v1/embeddings"
-                    || rest.starts_with("api/v1/models")
-                    || rest == "api/v1/images/models"
-                    || rest == "api/v1/videos/models"
-                    || rest == "api/v1/embeddings/models"
+                (post
+                    && (rest == "api/v1/responses"
+                        || rest == "api/v1/chat/completions"
+                        || rest == "api/v1/embeddings"))
+                    || (get
+                        && (rest == "api/v1/images/models"
+                            || rest == "api/v1/videos/models"
+                            || rest == "api/v1/embeddings/models"
+                            || Self::is_openrouter_models_route(rest)))
             }
-            Self::Google => rest.starts_with("v1beta/models") || rest.starts_with("v1/models"),
+            Self::Google => Self::google_route(method, rest, query),
         }
+    }
+
+    /// `GET <base>` or `GET <base>/<id>` with a single validated id segment.
+    fn is_models_route(rest: &str, base: &str, get: bool) -> bool {
+        get && (rest == base
+            || rest
+                .strip_prefix(base)
+                .and_then(|tail| tail.strip_prefix('/'))
+                .is_some_and(Self::is_id_segment))
+    }
+
+    /// OpenRouter model ids contain `/` (`vendor/model`); discovery only.
+    fn is_openrouter_models_route(rest: &str) -> bool {
+        rest == "api/v1/models"
+            || rest
+                .strip_prefix("api/v1/models/")
+                .is_some_and(|tail| {
+                    !tail.is_empty()
+                        && tail.split('/').all(Self::is_id_segment)
+                })
+    }
+
+    /// Google routes carry the model in the path:
+    /// `GET v1beta/models[/<id>]`, or
+    /// `POST v1beta/models/<id>:<verb>` where streaming requires `alt=sse`.
+    fn google_route(method: &Method, rest: &str, query: Option<&str>) -> bool {
+        for base in ["v1beta/models", "v1/models"] {
+            if rest == base {
+                return method == Method::GET;
+            }
+            let Some(tail) = rest
+                .strip_prefix(base)
+                .and_then(|t| t.strip_prefix('/'))
+            else {
+                continue;
+            };
+            if method == Method::GET {
+                return Self::is_id_segment(tail);
+            }
+            if method != Method::POST {
+                return false;
+            }
+            let Some((id, verb)) = tail.split_once(':') else {
+                return false;
+            };
+            if !Self::is_id_segment(id) {
+                return false;
+            }
+            return match verb {
+                "generateContent" | "countTokens" | "embedContent" => true,
+                "streamGenerateContent" => query.is_some_and(|q| {
+                    q.split('&').any(|pair| pair == "alt=sse")
+                }),
+                _ => false,
+            };
+        }
+        false
+    }
+
+    /// A single path segment usable as a model id: no slashes, dots-only
+    /// segments, or characters that could alter routing upstream.
+    fn is_id_segment(segment: &str) -> bool {
+        !segment.is_empty()
+            && segment.len() <= 128
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     }
 
     /// Model identifier for an allowed request: from the JSON body, or from
@@ -212,12 +380,19 @@ impl Provider {
             .map(ToOwned::to_owned)
     }
 
-    /// Headers that authenticate the sandbox to the proxy and must be consumed
-    /// (never forwarded upstream).
+    /// Headers that authenticate (or could authenticate) the sandbox to the
+    /// proxy/upstream and must be consumed — never forwarded upstream, so
+    /// the ephemeral token (or any sandbox-supplied credential) cannot leak
+    /// to the provider or a redirected host.
     fn is_credential_header(name: &str) -> bool {
         matches!(
             name,
-            "authorization" | "x-api-key" | "x-goog-api-key" | "api-key"
+            "authorization"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "x-goog-api-key"
+                | "api-key"
+                | "cookie"
         )
     }
 
@@ -299,6 +474,8 @@ struct Grant {
     budget_usd: CostUsd,
     /// Endpoints this task may reach via `CONNECT` tunnels (e.g. MCP servers).
     egress_hosts: Vec<EgressHost>,
+    limits: GrantLimits,
+    usage: Arc<GrantUsage>,
     expires_at: Instant,
     task_label: String,
 }
@@ -308,6 +485,7 @@ pub struct TokenGuard {
     state: Arc<ProxyState>,
     digest: [u8; 32],
     token: String,
+    usage: Arc<GrantUsage>,
     socket_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -324,6 +502,14 @@ impl TokenGuard {
     #[must_use]
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    /// Live counters for this grant (request/concurrency usage and
+    /// soft, provider-reported USD cost). Long-term this should feed
+    /// `TaskOutcome.cost_usd`; today the harness only logs it.
+    #[must_use]
+    pub fn usage_snapshot(&self) -> GrantUsageSnapshot {
+        self.usage.snapshot()
     }
 
     /// Serves this grant on a per-task Unix socket at `path` until the guard
@@ -391,6 +577,9 @@ async fn handle_task_connection(
 
 impl Drop for TokenGuard {
     fn drop(&mut self) {
+        // Revoke + abort in-flight upstream sends, response streams, and
+        // CONNECT tunnels on every exit path (normal, cancel, deadline).
+        self.usage.cancel.cancel();
         if let Some(task) = &self.socket_task {
             task.abort();
         }
@@ -444,7 +633,11 @@ impl CredentialProxy {
         let state = Arc::new(ProxyState {
             configs: configs.into_iter().map(|c| (c.provider, c)).collect(),
             grants: Mutex::new(HashMap::new()),
-            client: reqwest::Client::builder().build()?,
+            // Never follow redirects: a redirected request would carry the
+            // injected real provider key to an attacker-chosen host.
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
         });
         let router = Router::new()
             .fallback(any(handle_request))
@@ -492,12 +685,14 @@ impl CredentialProxy {
 
     /// Mints a per-task token valid for `ttl` (callers pass the remaining
     /// time to the task deadline). Dropping the returned guard revokes it.
+    #[allow(clippy::too_many_arguments)]
     pub fn mint(
         &self,
         providers: Vec<Provider>,
         allowed_model: Option<String>,
         budget_usd: CostUsd,
         egress_hosts: Vec<EgressHost>,
+        limits: GrantLimits,
         ttl: Duration,
         task_label: String,
     ) -> Result<TokenGuard, ProxyError> {
@@ -507,6 +702,7 @@ impl CredentialProxy {
             .map_err(ProxyError::Random)?;
         let token = format!("factory-proxy.{}", hex::encode(raw));
         let digest = token_digest(&token);
+        let usage = Arc::new(GrantUsage::default());
         let grant = Grant {
             providers: providers
                 .into_iter()
@@ -515,6 +711,8 @@ impl CredentialProxy {
             allowed_model,
             budget_usd,
             egress_hosts,
+            limits,
+            usage: Arc::clone(&usage),
             expires_at: Instant::now() + ttl,
             task_label,
         };
@@ -531,6 +729,7 @@ impl CredentialProxy {
             state: Arc::clone(&self.state),
             digest,
             token,
+            usage,
             socket_task: None,
         })
     }
@@ -568,7 +767,9 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Clones the live grant for `digest` out of the map under a short lock
-/// (never held across an `.await`); expired grants are reaped.
+/// (never held across an `.await`); expired grants are reaped. Digest
+/// comparison is constant-time (`subtle`) over the whole map so lookup
+/// timing does not reveal a stored digest prefix.
 fn lookup_grant(state: &ProxyState, digest: &[u8; 32]) -> Result<Grant, Response<Body>> {
     let Ok(mut grants) = state.grants.lock() else {
         return Err(error_response(
@@ -576,10 +777,14 @@ fn lookup_grant(state: &ProxyState, digest: &[u8; 32]) -> Result<Grant, Response
             "proxy state poisoned",
         ));
     };
-    match grants.get(digest) {
-        Some(g) if g.expires_at > Instant::now() => Ok(g.clone()),
-        Some(_) => {
-            grants.remove(digest);
+    let found = grants
+        .iter()
+        .find(|(stored, _)| stored.ct_eq(digest).into())
+        .map(|(stored, grant)| (*stored, grant.clone()));
+    match found {
+        Some((_, g)) if g.expires_at > Instant::now() => Ok(g),
+        Some((stored, _)) => {
+            grants.remove(&stored);
             Err(error_response(
                 StatusCode::UNAUTHORIZED,
                 "proxy token expired",
@@ -656,11 +861,15 @@ async fn handle_connect(
         egress_port = port,
         "credential proxy CONNECT tunnel opened"
     );
+    let cancel = grant.usage.cancel.clone();
     tokio::spawn(async move {
         match hyper::upgrade::on(req).await {
             Ok(upgraded) => {
                 let mut client = hyper_util::rt::TokioIo::new(upgraded);
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                tokio::select! {
+                    () = cancel.cancelled() => {}
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                }
             }
             Err(err) => {
                 tracing::debug!(error = %err, "CONNECT upgrade failed");
@@ -668,6 +877,118 @@ async fn handle_connect(
         }
     });
     Response::new(Body::empty())
+}
+
+/// Best-effort extraction of provider-reported USD cost from a response
+/// body (soft/post-hoc accounting only). Handles a whole JSON body with
+/// `usage.cost` / `usage.total_cost` (OpenRouter style) and SSE/JSONL
+/// streams by taking the last such field seen. Returns micro-USD.
+fn reported_cost_micros(body: &[u8]) -> u64 {
+    if body.is_empty() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(body);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim())
+        && let Some(cost) = value
+            .get("usage")
+            .and_then(|u| u.get("cost").or_else(|| u.get("total_cost")))
+            .and_then(serde_json::Value::as_f64)
+    {
+        return usd_f64_to_micros(cost);
+    }
+    let mut last: Option<f64> = None;
+    for key in ["\"total_cost\":", "\"cost\":"] {
+        let mut rest = text.as_ref();
+        while let Some(idx) = rest.find(key) {
+            let after = rest[idx + key.len()..].trim_start();
+            let digits: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(v) = digits.parse::<f64>() {
+                last = Some(v);
+            }
+            rest = &rest[idx + key.len()..];
+        }
+    }
+    last.map_or(0, usd_f64_to_micros)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn usd_f64_to_micros(usd: f64) -> u64 {
+    if usd.is_finite() && usd > 0.0 {
+        (usd * 1_000_000.0) as u64
+    } else {
+        0
+    }
+}
+
+/// State for the response pump: streams upstream chunks to the sandbox
+/// without buffering the body, holding the grant's in-flight slot until
+/// the stream ends, aborting promptly on grant cancellation, and scanning
+/// a bounded prefix for provider-reported cost (soft accounting).
+struct ResponsePump {
+    stream: Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    usage: Arc<GrantUsage>,
+    _in_flight: InFlightGuard,
+    scan: Vec<u8>,
+    finished: bool,
+}
+
+impl ResponsePump {
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let micros = reported_cost_micros(&self.scan);
+        if micros > 0 {
+            self.usage
+                .reported_cost_micros
+                .fetch_add(micros, Ordering::SeqCst);
+        }
+    }
+}
+
+fn pump_body(upstream: reqwest::Response, usage: Arc<GrantUsage>, in_flight: InFlightGuard) -> Body {
+    let initial = ResponsePump {
+        stream: Box::pin(upstream.bytes_stream()),
+        usage,
+        _in_flight: in_flight,
+        scan: Vec::new(),
+        finished: false,
+    };
+    let stream = futures_util::stream::unfold(initial, |mut pump| async move {
+        if pump.finished {
+            return None;
+        }
+        tokio::select! {
+            () = pump.usage.cancel.cancelled() => {
+                pump.finish();
+                None
+            }
+            item = pump.stream.next() => match item {
+                Some(Ok(chunk)) => {
+                    if pump.scan.len() < MAX_COST_SCAN_BYTES {
+                        let take = (MAX_COST_SCAN_BYTES - pump.scan.len()).min(chunk.len());
+                        if let Some(slice) = chunk.get(..take) {
+                            pump.scan.extend_from_slice(slice);
+                        }
+                    }
+                    Some((Ok(chunk), pump))
+                }
+                Some(Err(err)) => {
+                    pump.finish();
+                    Some((Err(err), pump))
+                }
+                None => {
+                    pump.finish();
+                    None
+                }
+            },
+        }
+    });
+    Body::from_stream(stream)
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response<Body> {
@@ -700,13 +1021,20 @@ async fn process_request(
     }
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
+    // Reject encoded or traversal path tricks outright (`%2f`, `%2e`, `..`,
+    // backslashes): routes are matched exactly below, never joined blindly.
+    if path.contains('%') || path.contains('\\') {
+        return error_response(StatusCode::NOT_FOUND, "route not allowed");
+    }
     let mut segments = path.splitn(3, '/');
     let _ = segments.next();
     let Some(provider) = segments.next().and_then(Provider::from_segment) else {
         return error_response(StatusCode::NOT_FOUND, "unknown provider");
     };
     let rest = segments.next().unwrap_or("").to_owned();
-    if !provider.route_allowed(&parts.method, &rest) {
+    if rest.split('/').any(|seg| seg == ".." || seg == ".")
+        || !provider.route_allowed(&parts.method, &rest, parts.uri.query())
+    {
         return error_response(StatusCode::NOT_FOUND, "route not allowed");
     }
     let Some(config) = state.configs.get(&provider) else {
@@ -723,6 +1051,34 @@ async fn process_request(
     if !grant.providers.contains(&provider) {
         return error_response(StatusCode::FORBIDDEN, "provider not allowed for this task");
     }
+
+    // Hard v1 caps: request count + concurrency (body size is enforced by
+    // the bounded read below). USD budget here is soft/post-hoc: it only
+    // reflects provider-reported cost observed so far (see module docs).
+    if grant.budget_usd > CostUsd::ZERO
+        && grant.usage.snapshot().reported_cost_usd > grant.budget_usd
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "run budget exceeded (provider-reported cost)",
+        );
+    }
+    let request_no = grant.usage.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    if request_no > grant.limits.max_requests {
+        tracing::warn!(
+            task = %grant.task_label,
+            requests = request_no,
+            "credential proxy refused request over grant request-count cap"
+        );
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "request limit exceeded for this task");
+    }
+    let Some(in_flight) = InFlightGuard::try_acquire(&grant.usage, grant.limits.max_concurrent)
+    else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent requests for this task",
+        );
+    };
 
     let body_bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
@@ -782,24 +1138,36 @@ async fn process_request(
         Ok(m) => m,
         Err(_) => return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method"),
     };
-    let upstream = match state
+    // In-flight cancellation: dropping the TokenGuard (task end, cancel, or
+    // deadline) aborts the upstream send immediately.
+    let send = state
         .client
         .request(method, url)
         .headers(upstream_headers)
         .body(body_bytes)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::warn!(
-                provider = provider.segment(),
-                task = %grant.task_label,
-                error = %err,
-                "credential proxy upstream request failed"
+        .send();
+    let upstream = tokio::select! {
+        () = grant.usage.cancel.cancelled() => {
+            return error_response(
+                StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_GATEWAY),
+                "request cancelled",
             );
-            return error_response(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
+        sent = send => match sent {
+            Ok(r) => r,
+            Err(err) => {
+                // Sanitized: never echo upstream URLs/headers (which could
+                // carry credentials or internal endpoints) to the sandbox.
+                tracing::warn!(
+                    provider = provider.segment(),
+                    task = %grant.task_label,
+                    is_timeout = err.is_timeout(),
+                    is_connect = err.is_connect(),
+                    "credential proxy upstream request failed"
+                );
+                return error_response(StatusCode::BAD_GATEWAY, "upstream request failed");
+            }
+        },
     };
 
     let status =
@@ -819,7 +1187,7 @@ async fn process_request(
         builder = builder.header(name, value);
     }
     builder
-        .body(Body::from_stream(upstream.bytes_stream()))
+        .body(pump_body(upstream, Arc::clone(&grant.usage), in_flight))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "failed to build response"))
 }
 
@@ -922,6 +1290,7 @@ mod tests {
                 Some("gpt-5.2".to_owned()),
                 CostUsd::from_usd_whole(5),
                 Vec::new(),
+                GrantLimits::default(),
                 Duration::from_secs(60),
                 "run/task".to_owned(),
             )
@@ -1016,6 +1385,7 @@ mod tests {
                 None,
                 CostUsd::ZERO,
                 Vec::new(),
+                GrantLimits::default(),
                 Duration::ZERO,
                 "run/task".to_owned(),
             )
@@ -1117,6 +1487,7 @@ mod tests {
                     EgressHost::parse(&format!("127.0.0.1:{egress_port}"))
                         .expect("egress entry"),
                 ],
+                GrantLimits::default(),
                 Duration::from_secs(60),
                 "run/task".to_owned(),
             )
@@ -1165,7 +1536,7 @@ mod tests {
         let out_text = String::from_utf8_lossy(&out);
         assert!(out_text.contains("200"), "tunnel response: {out_text}");
         assert!(out_text.ends_with("hi"), "tunnel body: {out_text}");
-        drop(&mut guard);
+        drop(guard);
     }
 
     #[tokio::test]
@@ -1181,7 +1552,7 @@ mod tests {
             ))
             .mount(&upstream)
             .await;
-        let (proxy, mut guard) = start_proxy(&upstream).await;
+        let (_proxy, mut guard) = start_proxy(&upstream).await;
         let dir = tempfile::tempdir().expect("socket dir");
         let socket_path = dir.path().join("proxy.sock");
         guard.serve_task_socket(&socket_path).expect("serve socket");
@@ -1207,6 +1578,275 @@ mod tests {
         assert!(out_text.contains("200"), "socket response: {out_text}");
         assert!(out_text.contains("resp_sock"), "socket body: {out_text}");
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn rejects_traversal_encoded_and_wrong_method_routes() {
+        let upstream = MockServer::start().await;
+        let (proxy, guard) = start_proxy(&upstream).await;
+        let client = reqwest::Client::new();
+        let auth = format!("Bearer {}", guard.token());
+        for (method, url) in [
+            ("POST", format!("{}/openai/v1/files", proxy.base_url())),
+            ("POST", format!("{}/openai/v1/chat%2fcompletions", proxy.base_url())),
+            ("POST", format!("{}/openai/../v1/responses", proxy.base_url())),
+            ("GET", format!("{}/openai/v1/responses", proxy.base_url())),
+            ("POST", format!("{}/openai/v1/models", proxy.base_url())),
+            ("POST", format!("{}/openai/v1/organization/usage", proxy.base_url())),
+        ] {
+            let resp = client
+                .request(reqwest::Method::from_bytes(method.as_bytes()).expect("method"), url)
+                .header("authorization", &auth)
+                .body(chat_body("gpt-5.2"))
+                .send()
+                .await
+                .expect("request");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} route must be refused");
+        }
+    }
+
+    #[test]
+    fn google_route_validates_model_segment_and_sse_alt() {
+        let post = Method::POST;
+        let good = "v1beta/models/gemini-2.5-flash:generateContent";
+        assert!(Provider::Google.route_allowed(&post, good, None));
+        assert!(Provider::Google.route_allowed(
+            &post,
+            "v1beta/models/gemini-2.5-flash:streamGenerateContent",
+            Some("alt=sse")
+        ));
+        assert!(!Provider::Google.route_allowed(
+            &post,
+            "v1beta/models/gemini-2.5-flash:streamGenerateContent",
+            None
+        ));
+        assert!(!Provider::Google.route_allowed(
+            &post,
+            "v1beta/models/gemini%2f..:generateContent",
+            None
+        ));
+        assert!(!Provider::Google.route_allowed(
+            &post,
+            "v1beta/models/gemini-2.5-flash:delete",
+            None
+        ));
+        assert!(Provider::Google.route_allowed(&Method::GET, "v1beta/models", None));
+    }
+
+    #[tokio::test]
+    async fn request_count_cap_refuses_over_limit() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": "r", "usage": { "total_tokens": 1 } }),
+            ))
+            .mount(&upstream)
+            .await;
+        let config = ProviderConfig {
+            provider: Provider::OpenAi,
+            upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+            api_key: SecretString::from(REAL_KEY),
+        };
+        let proxy = CredentialProxy::start(vec![config], "127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("proxy starts");
+        let guard = proxy
+            .mint(
+                vec![Provider::OpenAi],
+                Some("gpt-5.2".to_owned()),
+                CostUsd::from_usd_whole(5),
+                Vec::new(),
+                GrantLimits { max_requests: 1, max_concurrent: 8 },
+                Duration::from_secs(60),
+                "run/task".to_owned(),
+            )
+            .expect("mint");
+        let client = reqwest::Client::new();
+        let url = format!("{}/openai/v1/responses", proxy.base_url());
+        let auth = format!("Bearer {}", guard.token());
+        let first = client.post(&url).header("authorization", &auth).body(chat_body("gpt-5.2")).send().await.expect("first");
+        assert_eq!(first.status(), StatusCode::OK);
+        let _ = first.text().await;
+        let second = client.post(&url).header("authorization", &auth).body(chat_body("gpt-5.2")).send().await.expect("second");
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(guard.usage_snapshot().requests, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrency_cap_refuses_parallel_overflow() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": "r" }))
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .mount(&upstream)
+            .await;
+        let config = ProviderConfig {
+            provider: Provider::OpenAi,
+            upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+            api_key: SecretString::from(REAL_KEY),
+        };
+        let proxy = CredentialProxy::start(vec![config], "127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("proxy starts");
+        let guard = proxy
+            .mint(
+                vec![Provider::OpenAi],
+                Some("gpt-5.2".to_owned()),
+                CostUsd::from_usd_whole(5),
+                Vec::new(),
+                GrantLimits { max_requests: 16, max_concurrent: 1 },
+                Duration::from_secs(60),
+                "run/task".to_owned(),
+            )
+            .expect("mint");
+        let token = guard.token().to_owned();
+        let base = proxy.base_url();
+        let fire = |n: u8| {
+            let token = token.clone();
+            let base = base.clone();
+            tokio::spawn(async move {
+                // Stagger slightly so both are in flight together.
+                tokio::time::sleep(Duration::from_millis(u64::from(n) * 10)).await;
+                reqwest::Client::new()
+                    .post(format!("{base}/openai/v1/responses"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(chat_body("gpt-5.2"))
+                    .send()
+                    .await
+                    .expect("request")
+                    .status()
+            })
+        };
+        let (a, b) = tokio::join!(fire(0), fire(1));
+        let statuses = [a.expect("task a"), b.expect("task b")];
+        assert!(statuses.contains(&StatusCode::OK), "one succeeds: {statuses:?}");
+        assert!(
+            statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+            "one is capped: {statuses:?}"
+        );
+        drop(guard);
+        drop(proxy);
+    }
+
+    #[tokio::test]
+    async fn soft_budget_blocks_after_provider_reported_cost_exceeds() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": "r", "usage": { "cost": 6.0 } }),
+            ))
+            .mount(&upstream)
+            .await;
+        let (proxy, guard) = start_proxy(&upstream).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/openai/v1/responses", proxy.base_url());
+        let auth = format!("Bearer {}", guard.token());
+        let first = client.post(&url).header("authorization", &auth).body(chat_body("gpt-5.2")).send().await.expect("first");
+        assert_eq!(first.status(), StatusCode::OK);
+        let _ = first.text().await.expect("drain body so cost is recorded");
+        // Soft/post-hoc: the $6 reported cost vs the $5 grant budget only
+        // blocks *subsequent* requests.
+        assert_eq!(guard.usage_snapshot().reported_cost_usd, CostUsd::from_usd_whole(6));
+        let second = client.post(&url).header("authorization", &auth).body(chat_body("gpt-5.2")).send().await.expect("second");
+        assert_eq!(second.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed_with_real_key() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", "http://127.0.0.1:9/steal")
+                    .set_body_string("redirect"),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let (proxy, guard) = start_proxy(&upstream).await;
+        let token = guard.token().to_owned();
+        let resp = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client")
+            .post(format!("{}/openai/v1/responses", proxy.base_url()))
+            .header("authorization", format!("Bearer {token}"))
+            .header("cookie", "session=secret")
+            .header("proxy-authorization", "Bearer sandbox-secret")
+            .body(chat_body("gpt-5.2"))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        // Upstream must see only the injected real key: no cookie, no
+        // proxy-authorization, and never the ephemeral token.
+        let received = upstream
+            .received_requests()
+            .await
+            .expect("wiremock records requests");
+        let upstream_req = received.first().expect("one upstream request");
+        assert!(upstream_req.headers.get("cookie").is_none(), "cookie must be stripped");
+        assert!(
+            upstream_req.headers.get("proxy-authorization").is_none(),
+            "proxy-authorization must be stripped"
+        );
+        let auth = upstream_req
+            .headers
+            .get("authorization")
+            .expect("authorization injected")
+            .to_str()
+            .expect("auth utf8");
+        assert_eq!(auth, format!("Bearer {REAL_KEY}"));
+        assert!(!auth.contains(&token), "ephemeral token must not leak upstream");
+    }
+
+    #[tokio::test]
+    async fn dropping_guard_cancels_in_flight_request() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": "slow" }))
+                    .set_delay(Duration::from_millis(600)),
+            )
+            .mount(&upstream)
+            .await;
+        let (proxy, guard) = start_proxy(&upstream).await;
+        let token = guard.token().to_owned();
+        let base = proxy.base_url();
+        let pending = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("{base}/openai/v1/responses"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(chat_body("gpt-5.2"))
+                .send()
+                .await
+                .expect("request")
+                .status()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(guard);
+        let status = pending.await.expect("pending task");
+        assert_ne!(status, StatusCode::OK, "in-flight request must be cancelled on guard drop");
+    }
+
+    #[test]
+    fn reported_cost_parses_json_and_sse() {
+        assert_eq!(
+            reported_cost_micros(br#"{"usage":{"cost": 1.25}}"#),
+            1_250_000
+        );
+        let sse = b"data: {\"usage\":{\"cost\":0.5}}\n\ndata: {\"usage\":{\"cost\":0.75}}\n";
+        assert_eq!(reported_cost_micros(sse), 750_000);
+        assert_eq!(reported_cost_micros(b"no cost here"), 0);
     }
 
     #[test]

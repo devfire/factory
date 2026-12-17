@@ -2,8 +2,8 @@ use crate::git;
 use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
 use crate::path::{read_bounded_artifact, write_input_file};
 use crate::proxy::{
-    CredentialProxy, EgressHost, Provider, ProviderConfig, TokenGuard, redact_json_value,
-    redact_secrets, render_models_yml, resolve_grant_scope,
+    CredentialProxy, EgressHost, GrantLimits, Provider, ProviderConfig, TokenGuard,
+    redact_json_value, redact_secrets, render_models_yml, resolve_grant_scope,
 };
 use async_trait::async_trait;
 use factory_core::error::HarnessError;
@@ -51,6 +51,10 @@ pub struct BubblewrapConfig {
     /// through proxy `CONNECT` tunnels. Provider APIs are always reachable
     /// via the credential-proxy routes; everything else is refused.
     pub egress_allowlist: Vec<EgressHost>,
+    /// Hard per-task proxy caps (request count + concurrency) minted into
+    /// every grant. Request-body size is capped inside the proxy; USD
+    /// enforcement there is soft/post-hoc (provider-reported cost only).
+    pub proxy_grant_limits: GrantLimits,
 }
 
 impl Default for BubblewrapConfig {
@@ -65,6 +69,7 @@ impl Default for BubblewrapConfig {
             proxy_providers: None,
             bridge_bin: default_bridge_bin(),
             egress_allowlist: Vec::new(),
+            proxy_grant_limits: GrantLimits::default(),
         }
     }
 }
@@ -84,14 +89,24 @@ pub struct BubblewrapRunner {
     config: BubblewrapConfig,
     /// Lazily started per-worker credential proxy (loopback only).
     proxy: Arc<OnceCell<Arc<CredentialProxy>>>,
+    /// Real provider key values present in the worker environment, loaded
+    /// once at runner construction (for output redaction only — never
+    /// placed in a sandbox, argv, or log).
+    env_secret_values: Vec<String>,
 }
 
 impl BubblewrapRunner {
     #[must_use]
     pub fn new(config: BubblewrapConfig) -> Self {
+        let env_secret_values = Provider::ALL
+            .iter()
+            .filter_map(|p| std::env::var(p.env_var()).ok())
+            .filter(|v| !v.is_empty())
+            .collect();
         Self {
             config,
             proxy: Arc::new(OnceCell::new()),
+            env_secret_values,
         }
     }
 
@@ -218,6 +233,7 @@ impl HarnessRunner for BubblewrapRunner {
                         allowed_model,
                         max_cost,
                         self.config.egress_allowlist.clone(),
+                        self.config.proxy_grant_limits,
                         ttl,
                         format!("{}/{}", req.run_id, req.task_id),
                     )
@@ -264,17 +280,19 @@ impl HarnessRunner for BubblewrapRunner {
             }
         }
         // Defence in depth: also scrub any real provider key present in the
-        // worker environment from captured output, proxy or not.
-        for provider in Provider::ALL {
-            if let Ok(value) = std::env::var(provider.env_var())
-                && !value.is_empty()
-                && !redaction_secrets.contains(&value)
-            {
-                redaction_secrets.push(value);
+        // worker environment (loaded once at runner construction) from
+        // captured output, proxy or not.
+        for value in &self.env_secret_values {
+            if !redaction_secrets.contains(value) {
+                redaction_secrets.push(value.clone());
             }
         }
 
         let mut cmd = Command::new(&self.config.bwrap_bin);
+        // The host-side bwrap process itself must never inherit the real
+        // provider keys (visible via /proc/<pid>/environ to same-user
+        // processes); the sandbox additionally runs under `--clearenv`.
+        cmd.env_clear();
         cmd.args([
             "--clearenv",
             "--ro-bind",
@@ -463,6 +481,10 @@ impl HarnessRunner for BubblewrapRunner {
         );
         let exit_code = status.code().unwrap_or(1);
 
+        // NOTE (long-term): `cost_usd` still comes from omp's stdout, which
+        // a compromised agent can spoof. The credential proxy's tracked,
+        // provider-reported cost (TokenGuard::usage_snapshot) should become
+        // the source of truth; today it is only logged for audit.
         let (cost_usd, mut structured_output) = match req.command {
             HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
             HarnessCommand::Command { .. } => (None, None),
@@ -470,7 +492,18 @@ impl HarnessRunner for BubblewrapRunner {
         if let Some(value) = &mut structured_output {
             redact_json_value(value, &redaction_secrets);
         }
-        // Token stays valid until the outcome is fully built, then revokes.
+        if let Some(guard) = &token_guard {
+            let usage = guard.usage_snapshot();
+            tracing::info!(
+                run_id = %req.run_id,
+                task_id = %req.task_id,
+                proxy_requests = usage.requests,
+                proxy_reported_cost_micros = usage.reported_cost_usd.as_micros(),
+                "credential proxy grant usage at task end (soft USD, provider-reported only)"
+            );
+        }
+        // Token stays valid until the outcome is fully built, then revokes
+        // (dropping also cancels any in-flight upstream requests).
         drop(token_guard);
 
         let mut collected_artifacts = Vec::new();

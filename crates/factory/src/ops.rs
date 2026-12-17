@@ -111,6 +111,10 @@ fn build_worker(
         bwrap_cfg.egress_allowlist = factory_harness::parse_egress_allowlist(allowlist)
             .context("invalid FACTORY_EGRESS_ALLOWLIST")?;
     }
+    bwrap_cfg.proxy_grant_limits = factory_harness::GrantLimits {
+        max_requests: opts.proxy_max_requests.max(1),
+        max_concurrent: opts.proxy_max_concurrent.max(1),
+    };
     let mut wcfg = WorkerConfig::default_for(wid.clone());
     wcfg.max_concurrent_tasks = max_concurrent_tasks;
 

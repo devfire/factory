@@ -3,7 +3,7 @@
 //! run with `cargo test -p factory-harness --test proxy_omp_e2e -- --ignored`.
 
 use factory_harness::proxy::{
-    CredentialProxy, Provider, ProviderConfig, render_models_yml,
+    CredentialProxy, GrantLimits, Provider, ProviderConfig, render_models_yml,
 };
 use factory_core::model::CostUsd;
 use secrecy::SecretString;
@@ -65,6 +65,7 @@ async fn omp_completes_through_credential_proxy() {
             Some("claude-sonnet-4-5".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),
+            GrantLimits::default(),
             Duration::from_secs(120),
             "e2e/run".to_owned(),
         )
