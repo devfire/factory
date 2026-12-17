@@ -1,0 +1,273 @@
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+use secrecy::{ExposeSecret as _, SecretString};
+use url::Url;
+
+use super::REDACTED;
+
+/// LLM provider reachable through the proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Provider {
+    Anthropic,
+    OpenAi,
+    OpenRouter,
+    Google,
+}
+
+impl Provider {
+    pub const ALL: [Self; 4] = [
+        Self::Anthropic,
+        Self::OpenAi,
+        Self::OpenRouter,
+        Self::Google,
+    ];
+
+    /// Path segment identifying this provider in proxy URLs (`/<segment>/...`).
+    #[must_use]
+    pub const fn segment(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::Google => "google",
+        }
+    }
+
+    pub(crate) fn from_segment(segment: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|p| p.segment() == segment)
+    }
+
+    /// Environment variable holding the real key in the worker process.
+    #[must_use]
+    pub const fn env_var(self) -> &'static str {
+        match self {
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::OpenRouter => "OPENROUTER_API_KEY",
+            Self::Google => "GEMINI_API_KEY",
+        }
+    }
+
+    /// Fixed upstream origin (no path) requests are forwarded to.
+    #[must_use]
+    pub const fn default_upstream(self) -> &'static str {
+        match self {
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::OpenAi => "https://api.openai.com",
+            Self::OpenRouter => "https://openrouter.ai",
+            Self::Google => "https://generativelanguage.googleapis.com",
+        }
+    }
+
+    /// Suffix appended to the proxy origin to form the `baseUrl` given to `omp`.
+    #[must_use]
+    pub const fn base_url_suffix(self) -> &'static str {
+        match self {
+            Self::Anthropic => "",
+            Self::OpenAi => "/v1",
+            Self::OpenRouter => "/api/v1",
+            Self::Google => "/v1beta",
+        }
+    }
+
+    /// Whether `(method, rest)` is an allowed upstream route for this
+    /// provider. Exact (method, path) allowlist — no prefix joining: the
+    /// only parameterized segment is a single validated model id (plus
+    /// OpenRouter's slash-carrying discovery ids, GET only). Generation
+    /// routes are POST-only, discovery (`models`) routes GET-only; the
+    /// model allowlist check happens separately.
+    pub(crate) fn route_allowed(self, method: &Method, rest: &str, query: Option<&str>) -> bool {
+        let post = method == Method::POST;
+        let get = method == Method::GET;
+        if !post && !get {
+            return false;
+        }
+        match self {
+            Self::Anthropic => {
+                (post && (rest == "v1/messages" || rest == "v1/messages/count_tokens"))
+                    || Self::is_models_route(rest, "v1/models", get)
+            }
+            Self::OpenAi => {
+                (post
+                    && (rest == "v1/responses"
+                        || rest == "v1/chat/completions"
+                        || rest == "v1/embeddings"))
+                    || Self::is_models_route(rest, "v1/models", get)
+            }
+            Self::OpenRouter => {
+                (post
+                    && (rest == "api/v1/responses"
+                        || rest == "api/v1/chat/completions"
+                        || rest == "api/v1/embeddings"))
+                    || (get
+                        && (rest == "api/v1/images/models"
+                            || rest == "api/v1/videos/models"
+                            || rest == "api/v1/embeddings/models"
+                            || Self::is_openrouter_models_route(rest)))
+            }
+            Self::Google => Self::google_route(method, rest, query),
+        }
+    }
+
+    /// `GET <base>` or `GET <base>/<id>` with a single validated id segment.
+    fn is_models_route(rest: &str, base: &str, get: bool) -> bool {
+        get && (rest == base
+            || rest
+                .strip_prefix(base)
+                .and_then(|tail| tail.strip_prefix('/'))
+                .is_some_and(Self::is_id_segment))
+    }
+
+    /// OpenRouter model ids contain `/` (`vendor/model`); discovery only.
+    fn is_openrouter_models_route(rest: &str) -> bool {
+        rest == "api/v1/models"
+            || rest
+                .strip_prefix("api/v1/models/")
+                .is_some_and(|tail| !tail.is_empty() && tail.split('/').all(Self::is_id_segment))
+    }
+
+    /// Google routes carry the model in the path:
+    /// `GET v1beta/models[/<id>]`, or
+    /// `POST v1beta/models/<id>:<verb>` where streaming requires `alt=sse`.
+    fn google_route(method: &Method, rest: &str, query: Option<&str>) -> bool {
+        for base in ["v1beta/models", "v1/models"] {
+            if rest == base {
+                return method == Method::GET;
+            }
+            let Some(tail) = rest.strip_prefix(base).and_then(|t| t.strip_prefix('/')) else {
+                continue;
+            };
+            if method == Method::GET {
+                return Self::is_id_segment(tail);
+            }
+            if method != Method::POST {
+                return false;
+            }
+            let Some((id, verb)) = tail.split_once(':') else {
+                return false;
+            };
+            if !Self::is_id_segment(id) {
+                return false;
+            }
+            return match verb {
+                "generateContent" | "countTokens" | "embedContent" => true,
+                "streamGenerateContent" => {
+                    query.is_some_and(|q| q.split('&').any(|pair| pair == "alt=sse"))
+                }
+                _ => false,
+            };
+        }
+        false
+    }
+
+    /// A single path segment usable as a model id: no slashes, dots-only
+    /// segments, or characters that could alter routing upstream.
+    fn is_id_segment(segment: &str) -> bool {
+        !segment.is_empty()
+            && segment.len() <= 128
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    /// Model identifier for an allowed request: from the JSON body, or from
+    /// the path for Google (`v1beta/models/<id>:<verb>`).
+    pub(crate) fn request_model(
+        self,
+        rest: &str,
+        body_json: Option<&serde_json::Value>,
+    ) -> Option<String> {
+        if matches!(self, Self::Google) {
+            let tail = rest
+                .strip_prefix("v1beta/models/")
+                .or_else(|| rest.strip_prefix("v1/models/"))?;
+            let id = tail.split([':', '/']).next().filter(|s| !s.is_empty())?;
+            return Some(id.to_owned());
+        }
+        body_json
+            .and_then(|v| v.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+    }
+
+    /// Headers that authenticate (or could authenticate) the sandbox to the
+    /// proxy/upstream and must be consumed — never forwarded upstream, so
+    /// the ephemeral token (or any sandbox-supplied credential) cannot leak
+    /// to the provider or a redirected host.
+    pub(crate) fn is_credential_header(name: &str) -> bool {
+        matches!(
+            name,
+            "authorization"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "x-goog-api-key"
+                | "api-key"
+                | "cookie"
+        )
+    }
+
+    pub(crate) fn inject_auth(self, headers: &mut HeaderMap, key: &SecretString) {
+        let value = key.expose_secret();
+        match self {
+            Self::Anthropic => {
+                if let Ok(v) = HeaderValue::from_str(&format!("Bearer {value}")) {
+                    headers.insert(axum::http::header::AUTHORIZATION, v);
+                }
+                if let Ok(v) = HeaderValue::from_str(value) {
+                    headers.insert(HeaderName::from_static("x-api-key"), v);
+                }
+            }
+            Self::OpenAi | Self::OpenRouter => {
+                if let Ok(v) = HeaderValue::from_str(&format!("Bearer {value}")) {
+                    headers.insert(axum::http::header::AUTHORIZATION, v);
+                }
+            }
+            Self::Google => {
+                if let Ok(v) = HeaderValue::from_str(value) {
+                    headers.insert(HeaderName::from_static("x-goog-api-key"), v);
+                }
+            }
+        }
+    }
+}
+
+/// Real credential + upstream for one provider, held only by the proxy.
+#[derive(Clone)]
+pub struct ProviderConfig {
+    pub provider: Provider,
+    pub upstream_base: Url,
+    pub api_key: SecretString,
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("provider", &self.provider)
+            .field("upstream_base", &self.upstream_base.as_str())
+            .field("api_key", &REDACTED)
+            .finish()
+    }
+}
+
+impl ProviderConfig {
+    /// Loads every provider whose real key is present in the process env.
+    #[must_use]
+    pub fn from_env() -> Vec<Self> {
+        Provider::ALL
+            .iter()
+            .filter_map(|&provider| {
+                let key = std::env::var(provider.env_var()).ok()?;
+                if key.trim().is_empty() {
+                    return None;
+                }
+                let upstream_base = Url::parse(provider.default_upstream()).ok()?;
+                Some(Self {
+                    provider,
+                    upstream_base,
+                    api_key: SecretString::from(key),
+                })
+            })
+            .collect()
+    }
+}

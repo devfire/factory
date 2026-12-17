@@ -1,0 +1,104 @@
+use factory_core::model::CostUsd;
+
+use super::REDACTED;
+use super::provider::Provider;
+use super::usage::GrantUsageSnapshot;
+
+/// Reconciles the proxy's tracked cost with `omp`'s self-reported cost
+/// into the task's recorded `cost_usd`. The proxy is the source of truth:
+/// whenever it knows any spend (provider-reported or table-priced), the
+/// result is at least that floor — `omp`'s figure (spoofable by a
+/// compromised agent's stdout) may only raise it, never lower it. When the
+/// proxy knows nothing (unpriced model, or no response carried usage),
+/// `omp`'s report is used as-is: the documented temporary gap for
+/// unpriced direct-provider models.
+#[must_use]
+pub fn reconcile_task_cost(
+    snapshot: &GrantUsageSnapshot,
+    omp_reported: Option<CostUsd>,
+) -> Option<CostUsd> {
+    if snapshot.known_cost_usd > CostUsd::ZERO {
+        Some(
+            snapshot
+                .known_cost_usd
+                .max(omp_reported.unwrap_or(CostUsd::ZERO)),
+        )
+    } else {
+        omp_reported
+    }
+}
+
+/// Renders the per-task `models.yml` pointing every configured provider at
+/// the proxy with the ephemeral token as its literal `apiKey`. Contains no
+/// real provider key.
+#[must_use]
+pub fn render_models_yml(proxy_base_url: &str, token: &str, providers: &[Provider]) -> String {
+    let mut out = String::from("providers:\n");
+    for provider in providers {
+        out.push_str(&format!(
+            "  {}:\n    baseUrl: {}/{}{}\n    apiKey: {}\n",
+            provider.segment(),
+            proxy_base_url,
+            provider.segment(),
+            provider.base_url_suffix(),
+            token
+        ));
+    }
+    out
+}
+
+/// Resolves the grant scope for a harness model selector: an exact
+/// `provider/model` selector pins that provider and the model id `omp` will
+/// send; anything else (fuzzy name, bare id, `None`) allows every configured
+/// provider and pins the literal selector as the request model when present
+/// (e.g. OpenRouter-style `vendor/model` ids are sent verbatim).
+#[must_use]
+pub fn resolve_grant_scope(
+    model: Option<&str>,
+    available: &[Provider],
+) -> (Vec<Provider>, Option<String>) {
+    let Some(model) = model else {
+        return (available.to_vec(), None);
+    };
+    if let Some((prefix, rest)) = model.split_once('/')
+        && let Some(provider) = Provider::ALL.iter().copied().find(|p| {
+            p.segment() == prefix || (matches!(p, Provider::Google) && prefix == "gemini")
+        })
+        && available.contains(&provider)
+    {
+        return (vec![provider], Some(rest.to_owned()));
+    }
+    (available.to_vec(), Some(model.to_owned()))
+}
+
+/// Replaces every occurrence of each secret (len >= 4) in `text`.
+#[must_use]
+pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets {
+        if secret.len() >= 4 {
+            out = out.replace(secret.as_str(), REDACTED);
+        }
+    }
+    out
+}
+
+/// Recursively scrubs secret values from JSON string values.
+pub fn redact_json_value(value: &mut serde_json::Value, secrets: &[String]) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = redact_secrets(s, secrets);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                redact_json_value(item, secrets);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
