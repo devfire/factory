@@ -49,7 +49,7 @@ async fn workflow_validate_endpoint_and_invalid_run_yaml() {
     let (router, _) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
 
     let valid_body = serde_json::json!({
-        "workflow_yaml": factory_api::dto::DEFAULT_WORKFLOW_YAML,
+        "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
     });
     let resp = router
         .clone()
@@ -168,7 +168,7 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
     let now = common::FixedClock.now();
     let req = CreateRunRequest {
         workflow_name: "walking-skeleton".to_owned(),
-        workflow_yaml: factory_api::dto::DEFAULT_WORKFLOW_YAML.to_owned(),
+        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         repo_url: "https://github.com/org/repo.git".to_owned(),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "smoke".to_owned(),

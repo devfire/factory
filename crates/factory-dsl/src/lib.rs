@@ -1,6 +1,5 @@
 pub mod ast;
 pub mod choice;
-pub mod defaults;
 pub mod error;
 pub mod hash;
 pub mod parser;
@@ -12,7 +11,6 @@ pub use ast::{
     TaskState, WaitForApprovalState, WorkflowDef, WorkspaceAccess,
 };
 pub use choice::{eval_choice, eval_condition, resolve_path};
-pub use defaults::default_walking_skeleton_yaml;
 pub use error::DslError;
 pub use hash::{canonical_json, canonical_sha256};
 pub use parser::{

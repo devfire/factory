@@ -12,7 +12,7 @@
   - Local filesystem paths / `file://` repository URLs are rejected unless `--allow-local-repos` is explicitly enabled.
   - Binds to `127.0.0.1:8080` by default and logs a warning if bound to a non-loopback address without TLS termination.
 - **Server-rendered Web UI**: Run details and approvals work without JavaScript. The dashboard adds interactive workflow maps, search and status filters. Agent-generated Markdown plans are sanitized before display.
-- **Canonical, content-addressed workflow DSL**: Workflows are defined in YAML (with a built-in `walking-skeleton` default), strictly bounded on input size, statically validated, and snapshotted per run with a canonical JSON SHA-256 hash.
+- **Canonical, content-addressed workflow DSL**: Workflows are defined in YAML supplied explicitly per run (no built-in default; e.g. `examples/walking-skeleton.yaml` passed via `--workflow-file`), strictly bounded on input size, statically validated, and snapshotted per run with a canonical JSON SHA-256 hash.
 - **Compiler-enforced defensive Rust**: Workspace-wide `#![forbid(unsafe_code)]`, `overflow-checks = true` in release builds, and Clippy lints guarding against `unwrap`/`expect`, slice indexing, wildcard enum matches, ignored `Result`s, and lossy casts.
 
 ## Architecture

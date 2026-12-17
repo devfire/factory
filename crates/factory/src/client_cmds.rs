@@ -15,7 +15,7 @@ pub(crate) struct RunCmdArgs {
     pub base_commit: String,
     pub prompt: String,
     pub workflow_name: String,
-    pub workflow_file: Option<PathBuf>,
+    pub workflow_file: PathBuf,
     pub model: Option<String>,
     pub verify: Vec<String>,
     pub idempotency_key: Option<String>,
@@ -34,16 +34,13 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         .unwrap_or_else(|| format!("cli-{}", Uuid::new_v4()));
     let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
 
-    let workflow_yaml = match args.workflow_file {
-        Some(path) => Some(read_bounded_workflow_file(&path)?),
-        None => None,
-    };
+    let workflow_yaml = read_bounded_workflow_file(&args.workflow_file)?;
 
     let req = CreateRunApiRequest {
         repo_url: args.repo,
         base_commit_sha: args.base_commit,
         prompt: args.prompt,
-        workflow_name: Some(args.workflow_name),
+        workflow_name: args.workflow_name,
         workflow_yaml,
         verify_command: args.verify,
         model: args.model,

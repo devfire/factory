@@ -584,6 +584,8 @@ components:
       - repo_url
       - base_commit_sha
       - prompt
+      - workflow_name
+      - workflow_yaml
       properties:
         base_commit_sha:
           type: string
@@ -604,17 +606,11 @@ components:
           items:
             type: string
         workflow_name:
-          type:
-          - string
-          - "null"
-          description: Workflow name; defaults server-side to `"walking-skeleton"`.
+          type: string
+          description: Workflow name (required; no server-side default).
         workflow_yaml:
-          type:
-          - string
-          - "null"
-          description: >-
-            Workflow definition YAML; defaults server-side to the walking-skeleton
-            definition.
+          type: string
+          description: Workflow definition YAML (required; no server-side default).
       additionalProperties: false
     DecideApprovalApiRequest:
       oneOf:

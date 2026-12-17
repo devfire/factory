@@ -106,11 +106,12 @@ enum Commands {
         base_commit: String,
         #[arg(long)]
         prompt: String,
-        #[arg(long, default_value = "walking-skeleton")]
-        workflow_name: String,
-        /// Optional path to a workflow DSL YAML file (defaults to built-in walking-skeleton).
+        /// Workflow name (required; no default — pass explicitly, e.g. `--workflow-name walking-skeleton`).
         #[arg(long)]
-        workflow_file: Option<PathBuf>,
+        workflow_name: String,
+        /// Path to a workflow DSL YAML file (required; no built-in default).
+        #[arg(long)]
+        workflow_file: PathBuf,
         #[arg(long)]
         model: Option<String>,
         /// Verification command tokens (e.g. --verify cargo --verify test).

@@ -192,7 +192,8 @@ states:
     #[test]
     fn gate_loop_shows_latest_visit_and_unvisited_successors() {
         let def =
-            factory_dsl::parse_and_validate(factory_dsl::default_walking_skeleton_yaml()).unwrap();
+            factory_dsl::parse_and_validate(include_str!("../../../../examples/walking-skeleton.yaml"))
+                .unwrap();
         let line = stages(
             &def,
             [

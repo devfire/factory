@@ -20,7 +20,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     let key = IdempotencyKey::parse("pg-run-1").unwrap();
     let req = CreateRunRequest {
         workflow_name: "walking-skeleton".to_owned(),
-        workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(),
+        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         repo_url: "/tmp/repo".to_owned(),
         base_commit_sha: "abc1234".to_owned(),
         prompt: "Build feature".to_owned(),
@@ -171,7 +171,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     let store = PgStore::new(pool);
     let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
     let run = store.create_run_idempotent("alice", &IdempotencyKey::parse("p2-run").unwrap(), &CreateRunRequest {
-        workflow_name: "w".to_owned(), workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(), repo_url: "/r".to_owned(),
+        workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(), repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
     }, t0).await.unwrap().into_inner();
 
@@ -215,7 +215,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
 
     // 3. RequiresReconciliation (Publish) lease expiry -> OutcomeUnknown (never auto-retried).
     let run2 = store.create_run_idempotent("alice", &IdempotencyKey::parse("p2-pub").unwrap(), &CreateRunRequest {
-        workflow_name: "w".to_owned(), workflow_yaml: factory_dsl::default_walking_skeleton_yaml().to_owned(), repo_url: "/r".to_owned(),
+        workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(), repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
     }, t1).await.unwrap().into_inner();
     let d = store.claim_next_task(&w2, Duration::from_secs(60), t1).await.unwrap().unwrap();

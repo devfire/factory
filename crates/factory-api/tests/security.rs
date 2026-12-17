@@ -130,7 +130,9 @@ async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool
     let payload = serde_json::json!({
         "repo_url": "https://github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "deploy-1"
+        "prompt": "deploy-1",
+        "workflow_name": "walking-skeleton",
+        "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
     });
     let alice_resp = router
         .clone()
@@ -155,7 +157,9 @@ async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool
     let bob_payload = serde_json::json!({
         "repo_url": "https://github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "bob's different work"
+        "prompt": "bob's different work",
+        "workflow_name": "walking-skeleton",
+        "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
     });
     let bob_resp = router
         .oneshot(

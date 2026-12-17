@@ -4,8 +4,6 @@ use thiserror::Error;
 use url::Url;
 use utoipa::ToSchema;
 
-pub const DEFAULT_WORKFLOW_NAME: &str = "walking-skeleton";
-pub const DEFAULT_WORKFLOW_YAML: &str = factory_dsl::default_walking_skeleton_yaml();
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_YAML_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_NAME_BYTES: usize = 128;
@@ -52,12 +50,10 @@ pub struct CreateRunApiRequest {
     pub repo_url: String,
     pub base_commit_sha: String,
     pub prompt: String,
-    /// Workflow name; defaults server-side to `"walking-skeleton"`.
-    #[serde(default)]
-    pub workflow_name: Option<String>,
-    /// Workflow definition YAML; defaults server-side to the walking-skeleton definition.
-    #[serde(default)]
-    pub workflow_yaml: Option<String>,
+    /// Workflow name (required; no server-side default).
+    pub workflow_name: String,
+    /// Workflow definition YAML (required; no server-side default).
+    pub workflow_yaml: String,
     #[serde(default)]
     pub verify_command: Vec<String>,
     #[serde(default)]
@@ -82,18 +78,14 @@ impl CreateRunApiRequest {
             )));
         }
 
-        let workflow_name = self
-            .workflow_name
-            .unwrap_or_else(|| DEFAULT_WORKFLOW_NAME.to_owned());
+        let workflow_name = self.workflow_name;
         if workflow_name.trim().is_empty() || workflow_name.len() > MAX_WORKFLOW_NAME_BYTES {
             return Err(ValidationError::Invalid(format!(
                 "workflow_name must be 1..={MAX_WORKFLOW_NAME_BYTES} bytes"
             )));
         }
 
-        let workflow_yaml = self
-            .workflow_yaml
-            .unwrap_or_else(|| DEFAULT_WORKFLOW_YAML.to_owned());
+        let workflow_yaml = self.workflow_yaml;
         if workflow_yaml.trim().is_empty() || workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
             return Err(ValidationError::Invalid(format!(
                 "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"

@@ -202,8 +202,9 @@ fn workflow_row(def: &WorkflowDef, sha256: String, source: &'static str) -> Work
     }
 }
 
-/// Lists every workflow loaded into the factory: the compiled-in default plus
-/// each distinct definition (by canonical SHA-256) carried by a stored run.
+/// Lists every workflow loaded into the factory: each distinct definition
+/// (by canonical SHA-256) carried by a stored run. There is no built-in
+/// default workflow; runs must carry their workflow YAML explicitly.
 pub async fn workflows(State(state): State<WebState>) -> Result<Response, ApiError> {
     let runs = state
         .api
@@ -214,13 +215,6 @@ pub async fn workflows(State(state): State<WebState>) -> Result<Response, ApiErr
 
     let mut workflows: Vec<WorkflowRow> = Vec::new();
     let mut by_sha: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-
-    if let Ok(def) = factory_dsl::parse_and_validate(factory_dsl::default_walking_skeleton_yaml())
-        && let Ok(sha) = factory_dsl::canonical_sha256(&def)
-    {
-        by_sha.insert(sha.clone(), 0);
-        workflows.push(workflow_row(&def, sha, "Built-in"));
-    }
 
     // `list_runs` is newest-first, so the first run seen per workflow is its latest.
     for run in &runs {
@@ -323,7 +317,7 @@ fn state_details(state: &StateDef) -> String {
 }
 
 /// Detail view for one loaded workflow, addressed by its canonical SHA-256:
-/// the built-in default, or any distinct definition carried by a stored run.
+/// any distinct definition carried by a stored run.
 pub async fn workflow_detail(
     State(state): State<WebState>,
     Path(sha256): Path<String>,
@@ -336,27 +330,15 @@ pub async fn workflow_detail(
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
 
-    let builtin_def = factory_dsl::parse_and_validate(factory_dsl::default_walking_skeleton_yaml()).ok();
-    let builtin_sha = builtin_def.as_ref().and_then(|def| factory_dsl::canonical_sha256(def).ok());
-
-    let (def, source, yaml, fallback_name) = if builtin_sha.as_deref() == Some(sha.as_str()) {
-        (
-            builtin_def.clone(),
-            "Built-in",
-            factory_dsl::default_walking_skeleton_yaml().to_owned(),
-            "walking-skeleton".to_owned(),
-        )
-    } else {
-        let Some(run) = runs.iter().find(|run| run.workflow_sha256 == sha) else {
-            return Err(ApiError::not_found("workflow not found"));
-        };
-        (
-            factory_dsl::parse_and_validate(&run.workflow_yaml).ok(),
-            "From runs",
-            run.workflow_yaml.clone(),
-            run.workflow_name.clone(),
-        )
+    let Some(run) = runs.iter().find(|run| run.workflow_sha256 == sha) else {
+        return Err(ApiError::not_found("workflow not found"));
     };
+    let (def, source, yaml, fallback_name) = (
+        factory_dsl::parse_and_validate(&run.workflow_yaml).ok(),
+        "From runs",
+        run.workflow_yaml.clone(),
+        run.workflow_name.clone(),
+    );
 
     let states = def.as_ref().map_or_else(Vec::new, |def| {
         def.states

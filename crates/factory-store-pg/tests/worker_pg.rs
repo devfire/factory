@@ -138,7 +138,7 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         .create_run_idempotent(
             "test-principal",
             &IdempotencyKey::parse("run-req-1").unwrap(),
-            &base_req("walking-skeleton", factory_dsl::default_walking_skeleton_yaml()),
+            &base_req("walking-skeleton", include_str!("../../../examples/walking-skeleton.yaml")),
             clock.now(),
         )
         .await
@@ -219,7 +219,7 @@ async fn transient_timeout_retries_and_sweep_promotes(pool: PgPool) {
         .create_run_idempotent(
             "test-principal",
             &IdempotencyKey::parse("retry-run").unwrap(),
-            &base_req("w", factory_dsl::default_walking_skeleton_yaml()),
+            &base_req("w", include_str!("../../../examples/walking-skeleton.yaml")),
             t0,
         )
         .await

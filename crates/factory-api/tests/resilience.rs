@@ -67,7 +67,9 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
     let payload = serde_json::to_vec(&serde_json::json!({
         "repo_url": "https://github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "idempotent work"
+        "prompt": "idempotent work",
+        "workflow_name": "walking-skeleton",
+        "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
     }))
     .unwrap();
 
@@ -113,7 +115,9 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
     let diff_payload = serde_json::to_vec(&serde_json::json!({
         "repo_url": "https://github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "changed prompt"
+        "prompt": "changed prompt",
+        "workflow_name": "walking-skeleton",
+        "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
     }))
     .unwrap();
     let conflict = router
@@ -289,7 +293,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             &IdempotencyKey::parse("shut-run").unwrap(),
             &CreateRunRequest {
                 workflow_name: "w".to_owned(),
-                workflow_yaml: factory_api::dto::DEFAULT_WORKFLOW_YAML.to_owned(),
+                workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
                 repo_url: "https://github.com/org/repo.git".to_owned(),
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "p".to_owned(),
@@ -445,8 +449,8 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         repo_url: "https://github.com/org/repo.git".to_owned(),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "retry test".to_owned(),
-        workflow_name: None,
-        workflow_yaml: None,
+        workflow_name: "walking-skeleton".to_owned(),
+        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         verify_command: vec![],
         model: None,
         limits: None,

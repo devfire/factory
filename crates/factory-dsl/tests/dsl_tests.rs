@@ -1,13 +1,14 @@
 use factory_dsl::{
-    DslError, MAX_WORKFLOW_YAML_BYTES, StateDef, canonical_json, canonical_sha256,
-    default_walking_skeleton_yaml, eval_choice, parse_and_validate, parse_and_validate_reader,
-    parse_str,
+    DslError, MAX_WORKFLOW_YAML_BYTES, StateDef, canonical_json, canonical_sha256, eval_choice,
+    parse_and_validate, parse_and_validate_reader, parse_str,
 };
 use serde_json::json;
 
+const WALKING_SKELETON_YAML: &str = include_str!("../../../examples/walking-skeleton.yaml");
+
 #[test]
 fn default_walking_skeleton_parses_validates_and_snapshots() {
-    let def = parse_and_validate(default_walking_skeleton_yaml()).unwrap();
+    let def = parse_and_validate(WALKING_SKELETON_YAML).unwrap();
     assert_eq!(def.name, "walking-skeleton");
     assert_eq!(def.start_at, "DraftPlan");
     assert_eq!(def.states.len(), 5);
