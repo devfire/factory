@@ -42,6 +42,18 @@ pub fn mount_web_and_metrics(
     cancel: CancellationToken,
 ) -> Router {
     let api_keys = Arc::clone(&api_state.api_keys);
+    // Public sign-in surface: no auth layer, or nobody could ever log in.
+    // Still behind the security-headers + body-limit layers.
+    let login_routes = Router::new()
+        .route("/ui/login", get(auth::login_page).post(auth::login_submit))
+        .route("/ui/logout", post(auth::logout))
+        .route("/ui/login.js", get(|| async {
+            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/login.js"))
+        }))
+        .with_state(Arc::clone(&api_keys))
+        .route_layer(middleware::from_fn(security_headers_middleware))
+        .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES));
+
     let ui_routes = Router::new()
         .route("/ui", get(ui::index))
         .route("/ui/workflows", get(ui::workflows))
@@ -62,7 +74,8 @@ pub fn mount_web_and_metrics(
         .route("/", get(|| async { Redirect::to("/ui") }))
         .route("/health/live", get(health::healthz))
         .route("/health/ready", get(health::readyz).with_state(api_state))
-        .merge(ui_routes);
+        .merge(ui_routes)
+        .merge(login_routes);
 
     if let Some(handle) = metrics_handle {
         router = router.route("/metrics", get(prometheus_metrics).with_state(handle));
@@ -121,22 +134,85 @@ mod tests {
         assert!(!html.as_str().contains("onerror"));
     }
 
-    #[tokio::test]
-    async fn ui_auth_and_security_headers_enforced() {
-        let keys = Arc::new(ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token")).unwrap());
-        let app = Router::new()
+    fn test_app(keys: Arc<ApiKeyStore>) -> Router {
+        let login_routes = Router::new()
+            .route("/ui/login", get(auth::login_page).post(auth::login_submit))
+            .route("/ui/logout", post(auth::logout))
+            .with_state(Arc::clone(&keys))
+            .route_layer(middleware::from_fn(security_headers_middleware));
+        Router::new()
             .route("/ui", get(|| async { "ok" }))
             .route_layer(middleware::from_fn(security_headers_middleware))
-            .route_layer(middleware::from_fn_with_state(keys, auth::require_ui_auth));
+            .route_layer(middleware::from_fn_with_state(keys, auth::require_ui_auth))
+            .merge(login_routes)
+    }
 
+    fn test_keys() -> Arc<ApiKeyStore> {
+        Arc::new(ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token")).unwrap())
+    }
+
+    #[tokio::test]
+    async fn ui_auth_and_security_headers_enforced() {
+        let app = test_app(test_keys());
+
+        // No WWW-Authenticate challenge: the browser must never show its
+        // native prompt. Page loads get the in-page login screen instead.
         let unauth = app.clone().oneshot(Request::builder().uri("/ui").body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-        assert!(unauth.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert!(!unauth.headers().contains_key(header::WWW_AUTHENTICATE));
+        let body = axum::body::to_bytes(unauth.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("login-card"), "expected login page, got: {body:.200}");
+        assert!(body.contains("action=\"/ui/login\""));
+
+        // Non-page requests get a bare 401, still with no challenge header.
+        let unauth_post = app.clone().oneshot(Request::builder().method("POST").uri("/ui").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+        assert!(!unauth_post.headers().contains_key(header::WWW_AUTHENTICATE));
 
         let basic = format!("Basic {}", STANDARD.encode("ignored:super-secret-token"));
         let ok = app.oneshot(Request::builder().uri("/ui").header(header::AUTHORIZATION, basic).body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
         assert_eq!(ok.headers().get(&X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    }
+
+    #[tokio::test]
+    async fn login_flow_sets_session_cookie_and_rejects_bad_keys() {
+        let app = test_app(test_keys());
+        let form = |body: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/ui/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(body.to_owned()))
+                .unwrap()
+        };
+
+        // Bad key: login page re-rendered with an error, no cookie planted.
+        let bad = app.clone().oneshot(form("api_key=wrong-token&next=%2Fui")).await.unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        assert!(!bad.headers().contains_key(header::SET_COOKIE));
+        let body = axum::body::to_bytes(bad.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8(body.to_vec()).unwrap().contains("login-error"));
+
+        // Good key with an off-site `next`: lands on /ui, cookie is HttpOnly.
+        let good = app.clone().oneshot(form("api_key=super-secret-token&next=https%3A%2F%2Fevil.example")).await.unwrap();
+        assert_eq!(good.status(), StatusCode::SEE_OTHER);
+        assert_eq!(good.headers().get(header::LOCATION).unwrap(), "/ui");
+        let cookie = good.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_owned();
+        assert!(cookie.contains("factory_session="));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+
+        // The cookie alone authenticates later page loads.
+        let session_pair = cookie.split(';').next().unwrap().to_owned();
+        let authed = app.clone().oneshot(Request::builder().uri("/ui").header(header::COOKIE, session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+
+        // Logout clears the cookie.
+        let out = app.oneshot(Request::builder().method("POST").uri("/ui/logout").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(out.status(), StatusCode::SEE_OTHER);
+        assert!(out.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
     }
 }
