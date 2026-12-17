@@ -63,7 +63,7 @@ impl PgStore {
                 id, workflow_name, workflow_yaml, workflow_sha256, repo_url, base_commit_sha, \
                 prompt, verify_command_json, status, status_detail_json, limits_json, \
                 transitions_count, active_seconds, cost_usd, created_at, updated_at, wall_clock_deadline_at \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', '{}'::jsonb, $10, 0, 0, 0, $11, $11, $12)",
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', '{}'::jsonb, $9, 0, 0, 0, $10, $10, $11)",
         )
         .bind(run_id.as_uuid())
         .bind(&req.workflow_name)
