@@ -5,7 +5,7 @@
 ## Unique & Non-Obvious Details
 
 - **PostgreSQL is the only infrastructure dependency**: No Redis, Kafka, or message broker. Multiple workers can run side by side and safely pick up jobs without stepping on each other. If a worker crashes or freezes, its temporary claim expires so another worker can take over—and the old worker is automatically blocked from overwriting results if it wakes back up. Every step is recorded in an append-only event log, letting both the API and live UI streams pick up right where they left off after a disconnect.
-- **Ephemeral Bubblewrap (`bwrap`) sandboxes**: Every agent or verification task runs inside an unprivileged Linux namespace (`--die-with-parent`) with a fresh scratch directory and bounded stdout/stderr/artifact capture. LLM API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OMP_API_KEY`, `OPENROUTER_API_KEY`) are forwarded *only* to states that explicitly request network access.
+- **Ephemeral Bubblewrap (`bwrap`) sandboxes**: Every agent or verification task runs inside an unprivileged Linux namespace (`--die-with-parent`) with a fresh scratch directory and bounded stdout/stderr/artifact capture. Real LLM API keys never enter the sandbox: the worker runs a loopback credential proxy (see [LLM credential proxy](#llm-credential-proxy)) and sandboxed `omp` receives only a per-task ephemeral token.
 - **Fail-closed security posture**:
   - The server refuses to start without `FACTORY_API_KEYS` (`principal:token` pairs) and verifies tokens in constant time (SHA-256 + `subtle`).
   - Submitter and approval reviewer identities are derived exclusively from the authenticated API key principal—never trusted from request payloads.
@@ -104,3 +104,13 @@ cargo test --workspace --doc
 # Full workspace tests (requires PostgreSQL at DATABASE_URL)
 cargo test --workspace
 ```
+
+## LLM credential proxy
+
+Sandboxed `omp` tasks must never possess a real, long-lived LLM API key. Instead, each worker process runs a host-side credential proxy (`crates/factory-harness/src/proxy.rs`) bound to loopback:
+
+- **Operator setup**: set the real provider keys in the **worker** process environment only — `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`. `factory serve` does not need (and should not be given) LLM keys; keep `serve`/`worker` process separation. Keys are never stored in workflow DSL, the database, prompts, or the sandbox.
+- **Per-task tokens**: for each network-enabled `omp` (YOLO) state, the worker mints an ephemeral token bound to the task/run, its provider + model allowlist, the remaining run budget, and the task deadline. The sandbox receives only the proxy base URLs and this token, in a read-only `models.yml` mounted at `~/.omp/agent/models.yml` — never in `bwrap` argv or sandbox env. The token is revoked the moment the task completes, is cancelled, or times out, and expires at the task deadline regardless.
+- **Enforcement at the proxy**: requests are forwarded only to fixed provider endpoints (Anthropic, OpenAI, OpenRouter, Google) over an allowlisted route set; the proxy injects the real `Authorization`/`x-api-key`/`x-goog-api-key` header and rejects non-allowlisted models. Spend is additionally bounded by `omp --max-cost`, which the harness sets to the run's remaining `max_cost_usd` budget. `command` (verify/publish) states receive **no** credential material, even with network enabled.
+- **Output redaction**: captured stdout/stderr and structured output are scrubbed of real provider keys and the ephemeral token before being persisted.
+- **Key hygiene**: use one provider key per environment/worker, set a provider-side spend cap and model allowlist on each key, and rotate keys on a schedule (and immediately on suspected compromise: revoke at the provider, restart workers with the new key). A leaked sandbox token is not worth rotating for — it is already expired/revoked and scoped to one task's models and budget.

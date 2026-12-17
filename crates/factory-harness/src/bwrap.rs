@@ -1,6 +1,10 @@
 use crate::git;
 use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
 use crate::path::{read_bounded_artifact, write_input_file};
+use crate::proxy::{
+    CredentialProxy, Provider, ProviderConfig, TokenGuard, redact_json_value, redact_secrets,
+    render_models_yml, resolve_grant_scope,
+};
 use async_trait::async_trait;
 use factory_core::error::HarnessError;
 use factory_core::ids::ExternalExecutionId;
@@ -11,9 +15,11 @@ use factory_core::model::{
 use factory_core::ports::HarnessRunner;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -26,8 +32,13 @@ const OMP_SANDBOX_PATH: &str = "/opt/factory/bin/omp";
 pub struct BubblewrapConfig {
     pub bwrap_bin: PathBuf,
     pub omp_bin: PathBuf,
-    /// Host environment variable names explicitly forwarded when `NetworkAccess::Enabled`.
-    pub passthrough_env_vars: Vec<String>,
+    /// Route `OmpYolo` LLM calls through the host-side credential proxy
+    /// (real provider keys never enter the sandbox). Disable only for
+    /// offline development; sandboxed `omp` then receives no credentials.
+    pub llm_proxy_enabled: bool,
+    /// Explicit proxy provider credentials; `None` loads them from the
+    /// worker process environment (`ProviderConfig::from_env`).
+    pub proxy_providers: Option<Vec<ProviderConfig>>,
 }
 
 impl Default for BubblewrapConfig {
@@ -38,13 +49,8 @@ impl Default for BubblewrapConfig {
         Self {
             bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
             omp_bin: default_omp,
-            passthrough_env_vars: vec![
-                "ANTHROPIC_API_KEY".to_owned(),
-                "OPENAI_API_KEY".to_owned(),
-                "GEMINI_API_KEY".to_owned(),
-                "OMP_API_KEY".to_owned(),
-                "OPENROUTER_API_KEY".to_owned(),
-            ],
+            llm_proxy_enabled: true,
+            proxy_providers: None,
         }
     }
 }
@@ -54,12 +60,38 @@ impl Default for BubblewrapConfig {
 #[derive(Debug, Clone)]
 pub struct BubblewrapRunner {
     config: BubblewrapConfig,
+    /// Lazily started per-worker credential proxy (loopback only).
+    proxy: Arc<OnceCell<Arc<CredentialProxy>>>,
 }
 
 impl BubblewrapRunner {
     #[must_use]
-    pub const fn new(config: BubblewrapConfig) -> Self {
-        Self { config }
+    pub fn new(config: BubblewrapConfig) -> Self {
+        Self {
+            config,
+            proxy: Arc::new(OnceCell::new()),
+        }
+    }
+
+    async fn credential_proxy(&self) -> Result<Arc<CredentialProxy>, HarnessError> {
+        self.proxy
+            .get_or_try_init(|| async {
+                CredentialProxy::start(
+                    self.config
+                        .proxy_providers
+                        .clone()
+                        .unwrap_or_else(ProviderConfig::from_env),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                )
+                .await
+                .map(Arc::new)
+                .map_err(|e| HarnessError::LaunchFailed {
+                    message: format!("failed to start LLM credential proxy: {e}"),
+                    retryable: true,
+                })
+            })
+            .await
+            .map(Arc::clone)
     }
 }
 
@@ -119,6 +151,75 @@ impl HarnessRunner for BubblewrapRunner {
                 argv.clone()
             }
         };
+
+        // Credential proxy: only `OmpYolo` states with network access get a
+        // per-task ephemeral token (via a read-only `models.yml`); `Command`
+        // states and offline states receive no credential material at all.
+        // The guard revokes the token on every exit path of this function.
+        let mut token_guard: Option<TokenGuard> = None;
+        let mut redaction_secrets: Vec<String> = Vec::new();
+        let mut models_yml_path: Option<PathBuf> = None;
+        if self.config.llm_proxy_enabled
+            && matches!(req.network_access, NetworkAccess::Enabled)
+            && let HarnessCommand::OmpYolo {
+                model,
+                max_cost_usd,
+                ..
+            } = &req.command
+        {
+            let proxy = self.credential_proxy().await?;
+            if proxy.providers().is_empty() {
+                tracing::warn!(
+                    "no LLM provider keys in worker environment; sandboxed omp runs without credentials"
+                );
+            } else {
+                let (grant_providers, allowed_model) =
+                    resolve_grant_scope(model.as_deref(), proxy.providers());
+                let ttl = deadline.saturating_duration_since(Instant::now());
+                let guard = proxy
+                    .mint(
+                        grant_providers.clone(),
+                        allowed_model,
+                        *max_cost_usd,
+                        ttl,
+                        format!("{}/{}", req.run_id, req.task_id),
+                    )
+                    .map_err(|e| HarnessError::LaunchFailed {
+                        message: format!("failed to mint LLM proxy token: {e}"),
+                        retryable: true,
+                    })?;
+                let agent_dir = scratch.path().join("omp_agent");
+                std::fs::create_dir_all(&agent_dir).map_err(|e| {
+                    HarnessError::WorkspaceFailed {
+                        message: format!("failed to create omp agent dir: {e}"),
+                        retryable: true,
+                    }
+                })?;
+                let models_path = agent_dir.join("models.yml");
+                std::fs::write(
+                    &models_path,
+                    render_models_yml(&proxy.base_url(), guard.token(), &grant_providers),
+                )
+                .map_err(|e| HarnessError::WorkspaceFailed {
+                    message: format!("failed to write omp models.yml: {e}"),
+                    retryable: true,
+                })?;
+                redaction_secrets = proxy.secret_values();
+                redaction_secrets.push(guard.token().to_owned());
+                models_yml_path = Some(models_path);
+                token_guard = Some(guard);
+            }
+        }
+        // Defence in depth: also scrub any real provider key present in the
+        // worker environment from captured output, proxy or not.
+        for provider in Provider::ALL {
+            if let Ok(value) = std::env::var(provider.env_var())
+                && !value.is_empty()
+                && !redaction_secrets.contains(&value)
+            {
+                redaction_secrets.push(value);
+            }
+        }
 
         let mut cmd = Command::new(&self.config.bwrap_bin);
         cmd.args([
@@ -217,10 +318,15 @@ impl HarnessRunner for BubblewrapRunner {
                 cmd.arg("--unshare-net");
             }
             NetworkAccess::Enabled => {
-                for var in &self.config.passthrough_env_vars {
-                    if let Ok(val) = std::env::var(var) {
-                        cmd.args(["--setenv", var, &val]);
-                    }
+                // No raw provider keys are forwarded. `OmpYolo` reaches the
+                // host credential proxy over the shared loopback; `Command`
+                // states get network (e.g. git) but no credential material.
+                if let Some(models_path) = &models_yml_path {
+                    cmd.arg("--dir").arg("/home/sandbox/.omp");
+                    cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
+                    cmd.arg("--ro-bind")
+                        .arg(models_path)
+                        .arg("/home/sandbox/.omp/agent/models.yml");
                 }
             }
         }
@@ -277,14 +383,25 @@ impl HarnessRunner for BubblewrapRunner {
             retryable: false,
         })??;
 
-        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        let stdout = redact_secrets(
+            &String::from_utf8_lossy(&stdout_bytes),
+            &redaction_secrets,
+        );
+        let stderr = redact_secrets(
+            &String::from_utf8_lossy(&stderr_bytes),
+            &redaction_secrets,
+        );
         let exit_code = status.code().unwrap_or(1);
 
-        let (cost_usd, structured_output) = match req.command {
+        let (cost_usd, mut structured_output) = match req.command {
             HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
             HarnessCommand::Command { .. } => (None, None),
         };
+        if let Some(value) = &mut structured_output {
+            redact_json_value(value, &redaction_secrets);
+        }
+        // Token stays valid until the outcome is fully built, then revokes.
+        drop(token_guard);
 
         let mut collected_artifacts = Vec::new();
         if exit_code == 0 {

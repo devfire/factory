@@ -10,9 +10,19 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 factory-core.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+secrecy.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true
