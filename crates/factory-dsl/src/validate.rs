@@ -195,6 +195,7 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
     match action {
         TaskAction::OmpYolo {
             prompt,
+            model,
             inputs,
             outputs,
             ..
@@ -202,6 +203,11 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
             if prompt.trim().is_empty() {
                 issues.push(format!(
                     "state `{name}`: omp_yolo.prompt must not be empty"
+                ));
+            }
+            if model.trim().is_empty() {
+                issues.push(format!(
+                    "state `{name}`: omp_yolo.model must not be empty"
                 ));
             }
             validate_artifact_paths(name, "inputs", inputs, issues);

@@ -6,6 +6,7 @@ states:
     type: task
     action:
       kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
       prompt: |
         Analyze the repository at /workspace (read-only) and create the file
         /out/plan.md containing a clear, actionable implementation plan.
@@ -40,6 +41,7 @@ states:
     type: task
     action:
       kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
       prompt: |
         Implement the approved plan located at /in/plan.md inside /workspace.
         Original request:

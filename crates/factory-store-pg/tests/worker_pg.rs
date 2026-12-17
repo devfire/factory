@@ -411,11 +411,11 @@ start_at: S1
 states:
   S1:
     type: task
-    action: { kind: omp_yolo, prompt: "s1", workspace: read_only, network: enabled }
+    action: { kind: omp_yolo, model: "anthropic/claude-sonnet-4-5", prompt: "s1", workspace: read_only, network: enabled }
     next: S2
   S2:
     type: task
-    action: { kind: omp_yolo, prompt: "s2", workspace: read_only, network: enabled }
+    action: { kind: omp_yolo, model: "anthropic/claude-sonnet-4-5", prompt: "s2", workspace: read_only, network: enabled }
     end: true
 "#;
     let assert_budget_failed = |status: RunStatus, needle: &str| {
@@ -487,7 +487,7 @@ start_at: Loop
 states:
   Loop:
     type: task
-    action: { kind: omp_yolo, prompt: "fix", workspace: read_only, network: enabled }
+    action: { kind: omp_yolo, model: "anthropic/claude-sonnet-4-5", prompt: "fix", workspace: read_only, network: enabled }
     next: Decide
   Decide:
     type: choice

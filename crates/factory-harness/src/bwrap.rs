@@ -158,7 +158,7 @@ impl HarnessRunner for BubblewrapRunner {
             } => build_omp_yolo_argv(
                 OMP_SANDBOX_PATH,
                 prompt,
-                model.as_deref(),
+                model,
                 *max_cost_usd,
                 *max_time,
                 output_schema.as_deref(),
@@ -194,7 +194,7 @@ impl HarnessRunner for BubblewrapRunner {
                     model, max_cost_usd, ..
                 } => {
                     let (providers, allowed) =
-                        resolve_grant_scope(model.as_deref(), proxy.providers());
+                        resolve_grant_scope(Some(model), proxy.providers());
                     (providers, allowed, *max_cost_usd)
                 }
                 HarnessCommand::Command { .. } => (Vec::new(), None, CostUsd::ZERO),

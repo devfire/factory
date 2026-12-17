@@ -139,7 +139,7 @@ pub async fn build_task_harness_request(
                 network_access: map_network(*network),
                 command: HarnessCommand::OmpYolo {
                     prompt: rendered_prompt,
-                    model: model.clone().or_else(|| claimed.run.model.clone()),
+                    model: model.clone(),
                     max_cost_usd: remaining_budget,
                     max_time: step_timeout,
                     output_schema: output_schema.clone(),

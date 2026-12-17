@@ -88,8 +88,10 @@ pub enum TaskAction {
     /// Headless `omp` agent invocation inside Bubblewrap.
     OmpYolo {
         prompt: String,
-        #[serde(default)]
-        model: Option<String>,
+        /// Required: every `omp_yolo` state must name its model explicitly.
+        /// Omitting it fails workflow parsing (abort before any run starts);
+        /// empty values are rejected by validation.
+        model: String,
         #[serde(default)]
         output_schema: Option<String>,
         #[serde(default)]

@@ -12,7 +12,7 @@ expression: def
       "action": {
         "kind": "omp_yolo",
         "prompt": "Analyze the repository at /workspace (read-only) and create the file\n/out/plan.md containing a clear, actionable implementation plan.\nYou MUST write the plan to /out/plan.md using your file-writing tools;\ndo not only describe the plan in your reply text.\n\nRequest:\n{{run.prompt}}{{input.approval_feedback_section}}\n",
-        "model": null,
+        "model": "anthropic/claude-sonnet-4-5",
         "output_schema": null,
         "workspace": "read_only",
         "network": "enabled",
@@ -44,7 +44,7 @@ expression: def
       "action": {
         "kind": "omp_yolo",
         "prompt": "Implement the approved plan located at /in/plan.md inside /workspace.\nOriginal request:\n{{run.prompt}}\nCommit your changes cleanly when finished.\n",
-        "model": null,
+        "model": "anthropic/claude-sonnet-4-5",
         "output_schema": null,
         "workspace": "writable_worktree",
         "network": "enabled",

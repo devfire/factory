@@ -69,6 +69,34 @@ states:
 }
 
 #[test]
+fn rejects_omp_yolo_without_model() {
+    let missing_model = r#"
+version: "1"
+name: no-model
+start_at: Plan
+states:
+  Plan:
+    type: task
+    action:
+      kind: omp_yolo
+      prompt: "plan"
+    end: true
+"#;
+    let err = parse_and_validate(missing_model).unwrap_err();
+    assert!(
+        err.to_string().contains("model"),
+        "missing model must abort parsing: {err}"
+    );
+
+    let empty_model = missing_model.replace("prompt: \"plan\"", "model: \"  \"\n      prompt: \"plan\"");
+    let err = parse_and_validate(&empty_model).unwrap_err();
+    assert!(
+        err.to_string().contains("omp_yolo.model must not be empty"),
+        "empty model must abort validation: {err}"
+    );
+}
+
+#[test]
 fn rejects_path_traversal_in_artifact_refs() {
     let bad_artifact = r#"
 version: "1"
@@ -79,6 +107,7 @@ states:
     type: task
     action:
       kind: omp_yolo
+      model: "anthropic/claude-sonnet-4-5"
       prompt: "plan"
       outputs:
         - "../escape.md"

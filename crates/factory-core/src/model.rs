@@ -800,7 +800,8 @@ pub enum HarnessCommand {
     /// Run `omp` in headless YOLO mode (`omp -p --approval-mode=yolo --mode=json --no-pty ...`).
     OmpYolo {
         prompt: String,
-        model: Option<String>,
+        /// Required model selector; workflows that omit it never parse.
+        model: String,
         max_cost_usd: CostUsd,
         max_time: Duration,
         output_schema: Option<String>,
