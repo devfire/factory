@@ -36,6 +36,60 @@ pub(super) struct CatchTransition<'a> {
     pub(super) active_seconds_delta: u64,
 }
 
+/// Returns `true` for deterministic transition/domain failures that retrying
+/// cannot fix (bad next state, invalid target name, oversize artifact, ...).
+/// These must fail the claimed task via [`fail_claimed`] instead of
+/// propagating `Err`, which left the task stuck `Running` until lease expiry
+/// and re-executed it (even re-running an entire LLM task).
+#[must_use]
+pub(super) fn is_permanent_transition_error(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::InvalidTransition { .. } | StoreError::Domain(_)
+    )
+}
+
+/// If `err` is permanent, fails the claimed task and returns the outcome;
+/// otherwise propagates `err` untouched.
+///
+/// # Errors
+///
+/// Propagates `err` unchanged when it is not permanent, or the `StoreError`
+/// returned by `fail_task_fenced` when it is.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fail_claimed_on_permanent(
+    store: &dyn RunStore,
+    claimed: &ClaimedTask,
+    cost_delta_usd: CostUsd,
+    active_seconds_delta: u64,
+    now: DateTime<Utc>,
+    err: StoreError,
+) -> Result<(), StoreError> {
+    if !is_permanent_transition_error(&err) {
+        return Err(err);
+    }
+    let error_code = if matches!(
+        &err,
+        StoreError::Domain(crate::error::DomainError::ArtifactTooLarge { .. })
+    ) {
+        "ArtifactTooLarge"
+    } else {
+        "InvalidTransition"
+    };
+    let message = err.to_string();
+    fail_claimed(
+        store,
+        claimed,
+        TaskStatus::Failed,
+        error_code,
+        message,
+        cost_delta_usd,
+        active_seconds_delta,
+        now,
+    )
+    .await
+}
+
 /// Processes a completed harness outcome: handles non-zero exit codes, persists artifacts,
 /// resolves the next DSL action, and commits the fenced completion transition.
 pub(super) async fn handle_task_outcome(
@@ -93,7 +147,20 @@ pub(super) async fn handle_task_outcome(
         let mut staged = Vec::with_capacity(outcome.collected_artifacts.len());
         for (rel_path, body) in outcome.collected_artifacts {
             let content_type = infer_content_type(&rel_path.as_str());
-            staged.push(NewArtifact::new(rel_path, content_type, body)?);
+            match NewArtifact::new(rel_path, content_type, body) {
+                Ok(artifact) => staged.push(artifact),
+                Err(err) => {
+                    return fail_claimed_on_permanent(
+                        deps.store.as_ref(),
+                        claimed,
+                        cost_delta,
+                        ctx.active_delta,
+                        ctx.now,
+                        err.into(),
+                    )
+                    .await;
+                }
+            }
         }
         staged
     };
@@ -121,7 +188,7 @@ pub(super) async fn handle_task_outcome(
         "output_commit_sha": outcome.output_commit_sha,
     });
 
-    let next = dsl_exec::resolve_next_action(
+    let next = match dsl_exec::resolve_next_action(
         ctx.workflow,
         deps.artifacts.as_ref(),
         claimed,
@@ -133,7 +200,21 @@ pub(super) async fn handle_task_outcome(
             pending_artifacts: &pending_artifacts,
         },
     )
-    .await?;
+    .await
+    {
+        Ok(next) => next,
+        Err(err) => {
+            return fail_claimed_on_permanent(
+                deps.store.as_ref(),
+                claimed,
+                cost_delta,
+                ctx.active_delta,
+                ctx.now,
+                err,
+            )
+            .await;
+        }
+    };
 
     complete_claimed(
         deps.store.as_ref(),
@@ -164,7 +245,7 @@ pub(super) async fn transition_to_catch(
         "message": catch.message,
         "caught_from": claimed.task.state_name.as_str(),
     });
-    let next = dsl_exec::resolve_next_action(
+    let next = match dsl_exec::resolve_next_action(
         workflow,
         deps.artifacts.as_ref(),
         claimed,
@@ -176,7 +257,21 @@ pub(super) async fn transition_to_catch(
             pending_artifacts: &[],
         },
     )
-    .await?;
+    .await
+    {
+        Ok(next) => next,
+        Err(err) => {
+            return fail_claimed_on_permanent(
+                deps.store.as_ref(),
+                claimed,
+                catch.cost_delta_usd,
+                catch.active_seconds_delta,
+                now,
+                err,
+            )
+            .await;
+        }
+    };
     complete_claimed(
         deps.store.as_ref(),
         claimed,
@@ -255,5 +350,28 @@ fn infer_content_type(path: &str) -> &'static str {
         "application/json"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_permanent_transition_error;
+    use crate::error::{DomainError, StoreError};
+
+    #[test]
+    fn permanent_errors_cover_transition_and_domain_failures_only() {
+        assert!(is_permanent_transition_error(&StoreError::InvalidTransition {
+            reason: "unknown next state".to_owned(),
+        }));
+        assert!(is_permanent_transition_error(&StoreError::Domain(
+            DomainError::ArtifactTooLarge {
+                path: "plan.md".to_owned(),
+                max_bytes: 10,
+            },
+        )));
+        assert!(!is_permanent_transition_error(&StoreError::Backend {
+            message: "db blip".to_owned(),
+            source: None,
+        }));
     }
 }

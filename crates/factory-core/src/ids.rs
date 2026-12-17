@@ -235,6 +235,17 @@ impl ExternalExecutionId {
         Self(format!("factory-{run_id}-{task_id}-a{attempt_number}"))
     }
 
+    /// Fresh, process-unique execution handle for a single attempt.
+    ///
+    /// Used because `attempt_number` is assigned by the store inside
+    /// `record_attempt_started` (after the ID must already exist for the
+    /// harness request), so a deterministic `for_attempt` value derived
+    /// from `visit_index` collides across retries/reclaims.
+    #[must_use]
+    pub fn fresh() -> Self {
+        Self(format!("factory-exec-{}", Uuid::new_v4()))
+    }
+
     /// # Errors
     ///
     /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
@@ -400,6 +411,14 @@ mod tests {
         assert_eq!(valid.as_path(), Path::new("plan.md"));
         let nested = RelativeArtifactPath::parse("reports/plan.md").unwrap();
         assert_eq!(nested.as_path(), Path::new("reports/plan.md"));
+    }
+
+    #[test]
+    fn fresh_execution_ids_are_unique_and_valid() {
+        let a = ExternalExecutionId::fresh();
+        let b = ExternalExecutionId::fresh();
+        assert_ne!(a, b);
+        assert_eq!(ExternalExecutionId::parse(a.as_str()).unwrap(), a);
     }
 
     #[test]

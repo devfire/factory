@@ -32,7 +32,11 @@ pub(super) async fn execute_dsl_task_state(
     let task_id = claimed.task.id;
     let state_name = &claimed.task.state_name;
     let started_at = deps.clock.now();
-    let external_id = ExternalExecutionId::for_attempt(run_id, task_id, claimed.task.visit_index);
+    // Fresh per execution: `visit_index` is constant across retries/reclaims,
+    // and `attempt_number` is only known after `record_attempt_started`,
+    // so neither can build a collision-free ID here. Persist the fresh ID
+    // via `record_attempt_started` and reuse it for the harness request.
+    let external_id = ExternalExecutionId::fresh();
     let attempt = match deps
         .store
         .record_attempt_started(

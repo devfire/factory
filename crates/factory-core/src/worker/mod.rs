@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+#[cfg(test)]
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
@@ -104,7 +105,26 @@ impl Worker {
     pub async fn run_until_cancelled(&self, cancel: CancellationToken) -> Result<(), StoreError> {
         let semaphore = Arc::new(Semaphore::new(self.deps.config.max_concurrent_tasks.get()));
         let mut join_set: JoinSet<Result<(), StoreError>> = JoinSet::new();
-        let mut last_sweep: Option<Instant> = None;
+        // Maintenance sweeps run on an independent timer so they never starve
+        // when every concurrency permit is held by long-running tasks.
+        let sweep_interval = self.deps.config.sweep_interval.max(Duration::from_millis(10));
+        let sweep_store = Arc::clone(&self.deps.store);
+        let sweep_clock = Arc::clone(&self.deps.clock);
+        let sweep_cancel = cancel.clone();
+        let sweep_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(sweep_interval);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sweep_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if let Err(err) = sweep_store.sweep_maintenance(sweep_clock.now(), 50).await {
+                            warn!(error = %err, "maintenance sweep failed");
+                        }
+                    }
+                }
+            }
+        });
         let mut consecutive_claim_failures: u32 = 0;
         let mut fatal_err: Option<StoreError> = None;
         // In-flight tasks are cancelled only after the drain deadline
@@ -120,19 +140,6 @@ impl Worker {
                     Ok(Err(err)) => error!(error = %err, "worker task returned store error"),
                     Err(join_err) => record_task_join_error(&join_err),
                 }
-            }
-
-            if last_sweep.is_none_or(|prev| prev.elapsed() >= self.deps.config.sweep_interval) {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    res = self.sweep_once() => {
-                        if let Err(err) = res {
-                            warn!(error = %err, "maintenance sweep failed");
-                        }
-                    }
-                }
-                last_sweep = Some(Instant::now());
             }
 
             // Acquire a concurrency permit *before* claiming/spawning so queued tasks stay bounded.
@@ -233,6 +240,10 @@ impl Worker {
             );
             task_cancel.cancel();
             drain_join_set(&mut join_set, &mut drain_err).await;
+        }
+        sweep_handle.abort();
+        if sweep_handle.await.is_err() {
+            // Expected: the sweeper was aborted (cancelled) on shutdown.
         }
         if let Some(err) = fatal_err.or(drain_err) {
             return Err(err);

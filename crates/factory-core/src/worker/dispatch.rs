@@ -1,5 +1,5 @@
 use super::WorkerDeps;
-use super::outcome::{TaskCompletion, complete_claimed, fail_claimed};
+use super::outcome::{TaskCompletion, complete_claimed, fail_claimed, fail_claimed_on_permanent};
 use super::task_exec;
 use crate::dsl_exec;
 use crate::error::StoreError;
@@ -147,7 +147,7 @@ async fn execute_pass_state(
         .result
         .clone()
         .unwrap_or_else(|| claimed.task.input_json.clone());
-    let next = dsl_exec::resolve_next_action(
+    let next = match dsl_exec::resolve_next_action(
         workflow,
         deps.artifacts.as_ref(),
         claimed,
@@ -159,7 +159,21 @@ async fn execute_pass_state(
             pending_artifacts: &[],
         },
     )
-    .await?;
+    .await
+    {
+        Ok(next) => next,
+        Err(err) => {
+            return fail_claimed_on_permanent(
+                deps.store.as_ref(),
+                claimed,
+                CostUsd::ZERO,
+                0,
+                deps.clock.now(),
+                err,
+            )
+            .await;
+        }
+    };
     complete_claimed(
         deps.store.as_ref(),
         claimed,
@@ -194,7 +208,7 @@ async fn execute_choice_state(
     };
     match factory_dsl::eval_choice(claimed.task.state_name.as_str(), choice, &ctx) {
         Ok(target) => {
-            let next = dsl_exec::resolve_next_action(
+            let next = match dsl_exec::resolve_next_action(
                 workflow,
                 deps.artifacts.as_ref(),
                 claimed,
@@ -206,7 +220,21 @@ async fn execute_choice_state(
                     pending_artifacts: &[],
                 },
             )
-            .await?;
+            .await
+            {
+                Ok(next) => next,
+                Err(err) => {
+                    return fail_claimed_on_permanent(
+                        deps.store.as_ref(),
+                        claimed,
+                        CostUsd::ZERO,
+                        0,
+                        deps.clock.now(),
+                        err,
+                    )
+                    .await;
+                }
+            };
             complete_claimed(
                 deps.store.as_ref(),
                 claimed,
@@ -243,8 +271,34 @@ async fn execute_wait_for_approval_state(
     claimed: &ClaimedTask,
     wait: &WaitForApprovalState,
 ) -> Result<(), StoreError> {
-    let summaries = deps.artifacts.list_artifact_summaries(claimed.run.id).await?;
-    let rel = RelativeArtifactPath::parse(&wait.plan_artifact)?;
+    let summaries = match deps.artifacts.list_artifact_summaries(claimed.run.id).await {
+        Ok(summaries) => summaries,
+        Err(err) => {
+            return fail_claimed_on_permanent(
+                deps.store.as_ref(),
+                claimed,
+                CostUsd::ZERO,
+                0,
+                deps.clock.now(),
+                err,
+            )
+            .await;
+        }
+    };
+    let rel = match RelativeArtifactPath::parse(&wait.plan_artifact) {
+        Ok(rel) => rel,
+        Err(err) => {
+            return fail_claimed_on_permanent(
+                deps.store.as_ref(),
+                claimed,
+                CostUsd::ZERO,
+                0,
+                deps.clock.now(),
+                err.into(),
+            )
+            .await;
+        }
+    };
     let Some(summary) = summaries.iter().rev().find(|s| s.logical_path == rel) else {
         return fail_claimed(
             deps.store.as_ref(),
