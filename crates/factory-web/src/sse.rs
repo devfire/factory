@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
@@ -9,7 +10,8 @@ use factory_api::error::ApiError;
 use factory_core::ids::RunId;
 use factory_core::model::RunStatus;
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -18,6 +20,9 @@ use crate::WebState;
 const SSE_CHANNEL_CAPACITY: usize = 32;
 const SSE_BATCH_LIMIT: u32 = 100;
 const SSE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SSE_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Global cap on concurrent SSE streams; each idle stream polls the store.
+pub(crate) const MAX_SSE_CONNECTIONS: usize = 128;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +43,13 @@ impl Drop for ActiveSseGuard {
     }
 }
 
+fn try_acquire_sse_permit(slots: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::service_unavailable("too many SSE connections, retry later"))
+}
+
 fn is_terminal(status: &RunStatus) -> bool {
     match status {
         RunStatus::Pending | RunStatus::Running | RunStatus::WaitingApproval { .. } => false,
@@ -55,7 +67,8 @@ fn is_terminal(status: &RunStatus) -> bool {
 /// Returns `ApiError` with an unprocessable status when `Last-Event-ID` is not
 /// an integer or `after_seq` is negative, and the store-derived `ApiError`
 /// when the run lookup fails (for example, the run does not exist or the
-/// backend is unavailable).
+/// backend is unavailable), and a service-unavailable status when the
+/// global SSE connection cap is reached.
 pub async fn stream_run_events(
 
     State(state): State<WebState>,
@@ -75,6 +88,8 @@ pub async fn stream_run_events(
         return Err(ApiError::unprocessable("after_seq must be >= 0"));
     }
 
+    let permit = try_acquire_sse_permit(&state.sse_slots)?;
+
     let id = RunId::from_uuid(run_id);
     let _ = state.api.run_store.get_run(id).await.map_err(|e| ApiError::from_store(e, None))?;
 
@@ -83,14 +98,40 @@ pub async fn stream_run_events(
     let cancel = state.cancel.clone();
 
     tokio::spawn(async move {
+        let _permit = permit;
         let _guard = ActiveSseGuard::enter();
+        let mut backoff = SSE_POLL_INTERVAL;
         loop {
-            let Ok(events) = run_store.list_events(id, cursor, SSE_BATCH_LIMIT).await else { break };
+            let events = match run_store.list_events(id, cursor, SSE_BATCH_LIMIT).await {
+                Ok(events) => {
+                    backoff = SSE_POLL_INTERVAL;
+                    events
+                }
+                Err(_) => {
+                    // Keep the stream open and tell the client to back off;
+                    // tearing it down would cause an immediate reconnect storm.
+                    let retry_ev = Event::default().retry(backoff);
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        res = tx.send(Ok(retry_ev)) => if res.is_err() { break; }
+                    }
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = tx.closed() => break,
+                        () = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = backoff.saturating_mul(2).min(SSE_ERROR_BACKOFF_MAX);
+                    continue;
+                }
+            };
             let had_events = !events.is_empty();
             for ev in events {
                 cursor = ev.seq;
                 let Ok(sse_ev) = Event::default().id(ev.seq.to_string()).event(ev.event_type).json_data(ev.payload_json) else { continue };
-                if tx.send(Ok(sse_ev)).await.is_err() { return; }
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    res = tx.send(Ok(sse_ev)) => if res.is_err() { return; }
+                }
             }
             if !had_events {
                 if let Ok(run) = run_store.get_run(id).await && is_terminal(&run.status) { break; }
@@ -106,4 +147,18 @@ pub async fn stream_run_events(
     });
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn sse_cap_rejects_additional_streams_with_503() {
+        let slots = Arc::new(Semaphore::new(1));
+        let _held = try_acquire_sse_permit(&slots).unwrap();
+        let err = try_acquire_sse_permit(&slots).unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

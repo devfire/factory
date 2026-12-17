@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use factory_api::{ApiState, handlers::health, middleware::MAX_JSON_BODY_BYTES};
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 
@@ -26,6 +27,7 @@ const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https
 pub struct WebState {
     pub api: ApiState,
     pub cancel: CancellationToken,
+    pub sse_slots: Arc<Semaphore>,
 }
 
 /// Installs the process-global Prometheus metrics recorder and returns its scrape handle.
@@ -72,7 +74,11 @@ pub fn mount_web_and_metrics(
         .route("/ui/runs/{run_id}", get(ui::run_detail))
         .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
         .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
-        .with_state(WebState { api: api_state.clone(), cancel })
+        .with_state(WebState {
+            api: api_state.clone(),
+            cancel,
+            sse_slots: Arc::new(Semaphore::new(sse::MAX_SSE_CONNECTIONS)),
+        })
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
         .route_layer(middleware::from_fn(security_headers_middleware))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
