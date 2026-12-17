@@ -5,12 +5,15 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use factory_api::auth::Principal;
 use factory_api::error::ApiError;
 use factory_core::ids::{IdempotencyKey, RunId};
-use factory_core::model::{ApprovalDecision, ApprovalStatus};
+use factory_core::model::{ApprovalDecision, ApprovalStatus, RunStatus, WorkflowRun};
 use pulldown_cmark::{Options, Parser, html};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::WebState;
+
+mod workflow;
+use workflow::{Pipeline, Status};
 
 const MAX_UI_RUNS: u32 = 50;
 const MAX_UI_EVENTS: u32 = 100;
@@ -38,51 +41,60 @@ struct RunRow {
     id: String,
     display_id: String,
     workflow_name: String,
-    status_label: String,
-    status_class: String,
+    status: Status,
     cost_usd: String,
-    created_date: String,
-    created_time: String,
-    search_text: String,
+    created: String,
 }
-struct TaskRow { state_name: String, visit_index: u32, status: String, lease_owner: String }
-struct EventRow { seq: i64, event_type: String, created_at: String }
 
-fn status_display(status: &factory_core::model::RunStatus) -> (String, String) {
-    match status {
-        factory_core::model::RunStatus::Succeeded => ("Succeeded".to_owned(), "success".to_owned()),
-        factory_core::model::RunStatus::Failed { .. } => ("Failed".to_owned(), "error".to_owned()),
-        factory_core::model::RunStatus::TimedOut => ("Timed out".to_owned(), "error".to_owned()),
-        factory_core::model::RunStatus::Cancelled => ("Cancelled".to_owned(), "error".to_owned()),
-        factory_core::model::RunStatus::Pending => ("Pending".to_owned(), "running".to_owned()),
-        factory_core::model::RunStatus::Running => ("Running".to_owned(), "running".to_owned()),
-        factory_core::model::RunStatus::WaitingApproval { .. } => ("Waiting approval".to_owned(), "running".to_owned()),
+impl From<WorkflowRun> for RunRow {
+    fn from(run: WorkflowRun) -> Self {
+        let id = run.id.to_string();
+        Self {
+            display_id: id.chars().take(13).collect(),
+            id,
+            workflow_name: run.workflow_name,
+            status: Status::run(&run.status),
+            cost_usd: format!("{:.4}", run.cost_usd),
+            created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
+        }
     }
 }
+
+struct TaskRow {
+    state_name: String,
+    visit_index: u32,
+    status: Status,
+    lease_owner: String,
+}
+struct EventRow { seq: i64, event_type: String, created_at: String }
 
 #[derive(Template)]
 #[template(path = "index.html")]
 struct IndexTemplate {
     runs: Vec<RunRow>,
-    total_runs: usize,
     success_rate: String,
     total_cost: String,
-    live_label: String,
+    running: usize,
+    selected: Option<Pipeline>,
+}
+
+#[derive(Template)]
+#[template(path = "pipeline.html")]
+struct PipelineTemplate<'a> {
+    line: &'a Pipeline,
 }
 
 #[derive(Template)]
 #[template(path = "run.html")]
 struct RunTemplate {
-    run_id: String,
-    workflow_name: String,
-    status_class: String,
-    status_label: String,
+    line: Pipeline,
     cost_usd: String,
+    created: String,
     transitions_count: u32,
     repo_url: String,
     base_commit_sha: String,
     plan_html: Option<SanitizedHtml>,
-    pending_approval: bool,
+    approval_status: Option<ApprovalStatus>,
     approval_plan_sha256: String,
     tasks: Vec<TaskRow>,
     events: Vec<EventRow>,
@@ -115,29 +127,36 @@ fn render_html<T: Template>(tmpl: &T) -> Result<Response, ApiError> {
 
 pub async fn index(State(state): State<WebState>) -> Result<Response, ApiError> {
     let runs = state.api.run_store.list_runs(MAX_UI_RUNS).await.map_err(|e| ApiError::from_store(e, None))?;
-    let total_runs = runs.len();
-    let running = runs.iter().filter(|r| r.status == factory_core::model::RunStatus::Running).count();
-    let done: Vec<_> = runs.iter().filter(|r| matches!(r.status, factory_core::model::RunStatus::Succeeded | factory_core::model::RunStatus::Failed { .. } | factory_core::model::RunStatus::Cancelled | factory_core::model::RunStatus::TimedOut)).collect();
-    let succeeded = done.iter().filter(|r| r.status == factory_core::model::RunStatus::Succeeded).count();
-    let success_rate = if done.is_empty() { "100.0".to_owned() } else { format!("{:.1}", succeeded as f64 / done.len() as f64 * 100.0) };
+    let selected = match runs.first() {
+        Some(run) => Some(load_pipeline(&state, run).await?),
+        None => None,
+    };
+    let running = runs.iter().filter(|r| r.status == RunStatus::Running).count();
+    let completed = runs.iter().filter(|r| matches!(r.status,
+        RunStatus::Succeeded | RunStatus::Failed { .. } | RunStatus::Cancelled | RunStatus::TimedOut
+    )).count();
+    let succeeded = runs.iter().filter(|r| r.status == RunStatus::Succeeded).count();
+    let success_rate = if completed == 0 {
+        "—".to_owned()
+    } else {
+        format!("{:.1}%", succeeded as f64 / completed as f64 * 100.0)
+    };
     let total_cost = format!("{:.4}", runs.iter().map(|r| r.cost_usd).sum::<f64>());
-    let live_label = if running == 1 { "1 agent running".to_owned() } else { format!("{running} agents running") };
-    let rows = runs.into_iter().map(|r| {
-        let id = r.id.to_string();
-        let (status_label, status_class) = status_display(&r.status);
-        RunRow {
-            search_text: format!("{id} {}", r.workflow_name).to_lowercase(),
-            display_id: id.chars().take(13).collect(),
-            id,
-            workflow_name: r.workflow_name,
-            status_label,
-            status_class,
-            cost_usd: format!("{:.4}", r.cost_usd),
-            created_date: r.created_at.format("%b %d").to_string(),
-            created_time: r.created_at.format("%I:%M %p").to_string(),
-        }
-    }).collect();
-    render_html(&IndexTemplate { runs: rows, total_runs, success_rate, total_cost, live_label })
+    render_html(&IndexTemplate {
+        runs: runs.into_iter().map(RunRow::from).collect(),
+        success_rate, total_cost, running, selected,
+    })
+}
+
+async fn load_pipeline(state: &WebState, run: &WorkflowRun) -> Result<Pipeline, ApiError> {
+    let tasks = state.api.run_store.list_tasks(run.id).await.map_err(|e| ApiError::from_store(e, None))?;
+    Ok(Pipeline::new(run, &tasks))
+}
+
+pub(crate) async fn pipeline(State(state): State<WebState>, Path(run_id): Path<Uuid>) -> Result<Response, ApiError> {
+    let run = state.api.run_store.get_run(RunId::from_uuid(run_id)).await.map_err(|e| ApiError::from_store(e, None))?;
+    let line = load_pipeline(&state, &run).await?;
+    render_html(&PipelineTemplate { line: &line })
 }
 
 pub async fn run_detail(State(state): State<WebState>, Path(run_id): Path<Uuid>) -> Result<Response, ApiError> {
@@ -147,34 +166,31 @@ pub async fn run_detail(State(state): State<WebState>, Path(run_id): Path<Uuid>)
     let approval = state.api.run_store.get_latest_approval(id).await.map_err(|e| ApiError::from_store(e, None))?;
     let events = state.api.run_store.list_events(id, 0, MAX_UI_EVENTS).await.map_err(|e| ApiError::from_store(e, None))?;
 
-    let (plan_html, pending_approval, approval_plan_sha256) = match approval {
+    let (plan_html, approval_status, approval_plan_sha256) = match approval {
         Some(ref req) => {
             let html = match state.api.artifact_store.get_artifact(req.binding.plan_artifact_id).await {
                 Ok(art) => Some(SanitizedHtml::from_markdown(&String::from_utf8_lossy(&art.body))),
                 Err(_) => None,
             };
-            (html, req.status == ApprovalStatus::Pending, req.binding.plan_sha256.as_str().to_owned())
+            (html, Some(req.status), req.binding.plan_sha256.as_str().to_owned())
         }
-        None => (None, false, String::new()),
+        None => (None, None, String::new()),
     };
 
-    let (status_label, status_class) = status_display(&run.status);
     render_html(&RunTemplate {
-        run_id: run.id.to_string(),
-        workflow_name: run.workflow_name,
-        status_label,
-        status_class,
+        line: Pipeline::new(&run, &tasks),
         cost_usd: format!("{:.4}", run.cost_usd),
+        created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
         transitions_count: run.transitions_count,
         repo_url: run.repo_url,
         base_commit_sha: run.base_commit_sha,
         plan_html,
-        pending_approval,
+        approval_status,
         approval_plan_sha256,
         tasks: tasks.into_iter().map(|t| TaskRow {
             state_name: t.state_name.to_string(),
             visit_index: t.visit_index,
-            status: t.status.as_db_str().to_owned(),
+            status: Status::task(t.status),
             lease_owner: t.lease_owner.map_or_else(String::new, |w| w.to_string()),
         }).collect(),
         events: events.into_iter().map(|e| EventRow {

@@ -1,0 +1,43 @@
+<section class="pipeline-bay" data-line="{{ line.id }}" aria-label="Selected run pipeline">
+  <div class="pipeline-header">
+    <div class="pipeline-meta">
+      <a href="/ui/runs/{{ line.id }}" class="pipeline-run-id" title="{{ line.id }}" data-inspect>{{ line.display_id }}</a>
+      <h2 class="pipeline-workflow-name">{{ line.workflow_name }}</h2>
+      <span class="status-pill status-{{ line.status.class }}"><span class="status-dot"></span>{{ line.status.label }}</span>
+    </div>
+    <div class="pipeline-actions">
+      <a class="btn btn-ghost" href="/ui/runs/{{ line.id }}#details" data-inspect>Inspect Run</a>
+    </div>
+  </div>
+  <div class="pipeline-stage">
+    {% if line.stages.is_empty() %}
+      <p>Workflow definition unavailable. Inspect the run for recorded tasks.</p>
+    {% else %}
+      <div class="pipeline-track">
+        {% for stage in line.stages %}
+        <a class="stage-node is-{{ stage.status.class }}{% if stage.connected %} connected{% endif %}"
+           href="/ui/runs/{{ line.id }}#{% if stage.icon == "approval" %}approval{% else %}stage-{{ stage.name }}{% endif %}" data-inspect>
+          <div class="stage-top">
+            <span class="stage-index">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span>
+            <span class="stage-icon" aria-hidden="true">
+              {% if stage.icon == "plan" %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+              {% else if stage.icon == "approval" %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+              {% else if stage.icon == "verify" %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+              {% else if stage.icon == "publish" %}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
+              {% else if stage.icon == "route" %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8.5 8.5L15.5 15.5"/><circle cx="18" cy="6" r="3"/><path d="M8.5 6H15"/></svg>
+              {% else if stage.icon == "stop" %}<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              {% else %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>{% endif %}
+            </span>
+          </div>
+          <div class="stage-name">{{ stage.name }}</div>
+          <div class="stage-foot">
+            <span class="status-pill status-{{ stage.status.class }}"><span class="status-dot"></span>{{ stage.status.label }}</span>
+            {% if stage.visits > 1 %}<span class="stage-duration">×{{ stage.visits }} visits</span>{% endif %}
+          </div>
+          {% for route in stage.routes %}<span class="stage-duration">{{ route }}</span>{% endfor %}
+        </a>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </div>
+</section>

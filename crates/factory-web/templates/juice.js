@@ -1,48 +1,141 @@
-(function () {
+(() => {
   'use strict';
-  // Runs list: client-side search + status filter over server-rendered rows
-  const runsBody = document.getElementById('runsBody');
-  if (runsBody) {
-    const searchInput = document.getElementById('searchInput');
-    const filterBtns = document.querySelectorAll('.filter-btn');
-    const emptyRow = document.getElementById('emptyRow');
-    let activeFilter = 'all';
-    let searchQuery = '';
-    function applyFilter() {
-      const q = searchQuery.trim().toLowerCase();
-      let visible = 0;
-      runsBody.querySelectorAll('tr[data-status]').forEach((row) => {
-        const matchesFilter = activeFilter === 'all' || row.dataset.status === activeFilter;
-        const matchesQuery = !q || (row.dataset.search || '').includes(q);
-        row.style.display = matchesFilter && matchesQuery ? '' : 'none';
-        if (matchesFilter && matchesQuery) visible += 1;
-      });
-      if (emptyRow) emptyRow.style.display = visible ? 'none' : '';
+
+  const workflow = document.getElementById('workflow');
+  const drawer = document.querySelector('dialog');
+  const rows = document.querySelectorAll('tr[data-run-id]');
+  const search = document.getElementById('searchInput');
+  const filters = document.querySelectorAll('[data-filter]');
+
+  function showSection(root, hash) {
+    const stage = hash.startsWith('#stage-') ? hash.slice(7) : '';
+    const tabs = root.querySelectorAll('.detail-tab');
+    const active = stage ? '#tasks' : Array.from(tabs).find(tab => tab.hash === hash)?.hash ||
+      (root.querySelector('#approval form') ? '#approval' : '#plan');
+    for (const tab of tabs) {
+      const current = tab.hash === active;
+      tab.classList.toggle('active', current);
+      tab.setAttribute('aria-current', String(current));
+      root.querySelector(tab.hash).hidden = !current;
     }
-    filterBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        filterBtns.forEach((b) => {
-          b.classList.remove('active');
-          b.setAttribute('aria-selected', 'false');
-        });
-        btn.classList.add('active');
-        btn.setAttribute('aria-selected', 'true');
-        activeFilter = btn.dataset.filter;
-        applyFilter();
-      });
-    });
-    if (searchInput) {
-      searchInput.addEventListener('input', (e) => {
-        searchQuery = e.target.value;
-        applyFilter();
-      });
-      document.addEventListener('keydown', (e) => {
-        if (e.key === '/' && document.activeElement !== searchInput) {
-          e.preventDefault();
-          searchInput.focus();
-        }
-      });
+    const summary = root.querySelector('#stageSummary');
+    summary.hidden = !stage;
+    let count = 0;
+    for (const row of root.querySelectorAll('[data-task]')) {
+      row.hidden = Boolean(stage && row.dataset.task !== stage);
+      if (!row.hidden) count++;
     }
-    applyFilter();
+    summary.textContent = `${stage} · ${count} recorded ${count === 1 ? 'visit' : 'visits'}`;
+    root.querySelector('.detail-body').scrollTop = 0;
   }
+
+  if (!drawer) {
+    const details = document.getElementById('details');
+    const update = () => {
+      showSection(details, location.hash);
+      if (location.hash && location.hash !== '#workflow') details.scrollIntoView();
+    };
+    update();
+    window.addEventListener('hashchange', update);
+    return;
+  }
+
+  drawer.addEventListener('close', () => drawer.replaceChildren());
+  let filter = 'all';
+  function filterRows() {
+    const query = search.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of rows) {
+      const name = row.querySelector('.workflow-cell').textContent.toLowerCase();
+      row.hidden = (filter !== 'all' && row.dataset.status !== filter) ||
+        !(name.includes(query) || row.dataset.runId.includes(query));
+      if (!row.hidden) visible++;
+    }
+    document.getElementById('emptyRow').hidden = visible !== 0;
+  }
+
+  function setFilter(value) {
+    filter = value;
+    for (const button of filters) {
+      const selected = button.dataset.filter === filter;
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    }
+    filterRows();
+  }
+  for (const button of filters) {
+    button.addEventListener('click', () => setFilter(button.dataset.filter));
+  }
+  search.addEventListener('input', filterRows);
+  document.addEventListener('keydown', event => {
+    if (event.key === '/' && !drawer.open && document.activeElement !== search) {
+      event.preventDefault();
+      search.focus();
+    }
+  });
+  function approvals() {
+    search.value = '';
+    setFilter('waiting');
+    search.scrollIntoView({ block: 'nearest' });
+  }
+  document.querySelector('a[href="/ui#approvals"]').addEventListener('click', event => {
+    event.preventDefault();
+    approvals();
+  });
+  if (location.hash === '#approvals') approvals();
+
+  // Select one run at a time. A slower, earlier response must never replace a newer selection.
+  let request;
+  async function select(row, link) {
+    request?.abort();
+    const controller = new AbortController();
+    request = controller;
+    const path = row ? `/ui/runs/${row.dataset.runId}` : link.pathname;
+    const inspect = Boolean(link?.hasAttribute('data-inspect'));
+    workflow.setAttribute('aria-busy', 'true');
+    try {
+      const response = await fetch(inspect ? path : `${path}/pipeline`, { signal: controller.signal });
+      if (!response.ok) throw new Error(response.statusText);
+      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (controller.signal.aborted) return;
+      const line = page.querySelector('[data-line]');
+      if (!line) throw new Error('Missing pipeline');
+      // Keep the original trigger in place so closing the inspector restores focus.
+      if (row) workflow.replaceChildren(line);
+      for (const candidate of rows) {
+        candidate.classList.toggle('is-selected', candidate.dataset.runId === line.dataset.line);
+      }
+      if (inspect) {
+        drawer.replaceChildren(...page.getElementById('details').children);
+        showSection(drawer, link.hash);
+        drawer.showModal();
+      } else {
+        workflow.scrollIntoView({ block: 'nearest' });
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) location.assign(link?.href || path);
+    } finally {
+      if (!controller.signal.aborted) workflow.removeAttribute('aria-busy');
+    }
+  }
+
+  document.addEventListener('click', event => {
+    if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    const link = event.target.closest('a');
+    if (drawer.open) {
+      if (link?.matches('.detail-tabs .detail-tab')) {
+        event.preventDefault();
+        showSection(drawer, link.hash);
+      } else if (link?.matches('.close-btn') || (event.target === drawer && event.clientX < drawer.getBoundingClientRect().left)) {
+        event.preventDefault();
+        drawer.close();
+      }
+      return;
+    }
+    const row = event.target.closest('tr[data-run-id]');
+    if (row || link?.matches('[data-inspect]')) {
+      event.preventDefault();
+      select(row, link);
+    }
+  });
 })();

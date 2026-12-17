@@ -1,128 +1,93 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Dark Software Factory — Workflow Runs</title>
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-<style>{% include "juice.css" %}</style>
-</head>
-<body>
-<header class="app-header">
-  <div class="header-left">
-    <a href="/ui" class="brand" aria-label="Dark Software Factory">
-      <svg class="brand-mark" viewBox="0 0 16 20" fill="none" aria-hidden="true">
-        <rect x="1" y="1.5" width="14" height="2.6" rx="1.3" fill="#377bed" />
-        <rect x="1" y="6.3" width="11" height="2.6" rx="1.3" fill="#377bed" />
-        <rect x="1" y="11.1" width="14" height="2.6" rx="1.3" fill="#377bed" />
-        <rect x="1" y="15.9" width="9" height="2.6" rx="1.3" fill="#377bed" />
-      </svg>
-      <span>Dark Software Factory</span>
-    </a>
-    <nav class="header-nav" aria-label="Primary">
-      <a href="/ui" class="nav-link active">Runs</a>
-    </nav>
-  </div>
-  <div class="header-right">
-    <div class="search-box">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="11" cy="11" r="7" />
-        <line x1="20" y1="20" x2="16.2" y2="16.2" />
-      </svg>
-      <input id="searchInput" class="search-input" type="search" placeholder="Search runs..." aria-label="Search workflow runs" />
-      <span class="kbd-hint">/</span>
-    </div>
-  </div>
-</header>
-<div class="stage-wrapper">
-  <div class="plus-grid" aria-hidden="true"></div>
-  <main class="main-container">
-    <div class="page-head">
-      <div>
-        <div class="page-eyebrow">
-          <span class="live-dot" aria-hidden="true"></span>
-          <span>{{ live_label }}</span>
+{% extends "base.html" %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">Workflow Runs</h1>
+          <span class="env-badge">
+            <span class="status-dot" style="background: var(--teal-ink);"></span>
+            Production Line
+          </span>
         </div>
-        <h1 class="page-title">Workflow Runs</h1>
-      </div>
-    </div>
-    <section class="kpi-grid" aria-label="Summary metrics">
-      <div class="kpi-card">
-        <span class="kpi-label">Total runs</span>
-        <div class="kpi-value-row">
-          <span class="kpi-value">{{ total_runs }}</span>
+        <div class="topbar-actions">
+          <a class="btn btn-primary" href="/ui">Refresh</a>
         </div>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Success rate</span>
-        <div class="kpi-value-row">
-          <span class="kpi-value">{{ success_rate }}%</span>
+      </header>
+
+      <!-- KPI Strip -->
+      <section class="kpi-grid" aria-label="Summary metrics">
+        <div class="kpi-card">
+          <span class="kpi-label">Runs</span>
+          <span class="kpi-value" title="Latest 50 runs">{{ runs.len() }}</span>
         </div>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Total spend</span>
-        <div class="kpi-value-row">
+        <div class="kpi-card">
+          <span class="kpi-label">Success Rate</span>
+          <span class="kpi-value" title="Succeeded / finished runs">{{ success_rate }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Spend</span>
           <span class="kpi-value">${{ total_cost }}</span>
-          <span class="kpi-delta neutral">USD</span>
         </div>
-      </div>
-    </section>
-    <section class="runs-window" aria-label="Workflow runs table">
-      <div class="window-toolbar">
-        <div class="filter-group" role="tablist" aria-label="Filter by status">
-          <button class="filter-btn active" data-filter="all" role="tab" aria-selected="true">All</button>
-          <button class="filter-btn" data-filter="running" role="tab" aria-selected="false">Running</button>
-          <button class="filter-btn" data-filter="success" role="tab" aria-selected="false">Success</button>
-          <button class="filter-btn" data-filter="error" role="tab" aria-selected="false">Error</button>
+        <div class="kpi-card">
+          <span class="kpi-label">Running</span>
+          <span class="kpi-value accent-teal">{{ running }}</span>
         </div>
+      </section>
+
+      <div id="workflow" aria-live="polite">
+        {% if let Some(line) = selected %}
+          {% include "pipeline.html" %}
+        {% else %}
+          <p class="pipeline-stage empty-state">No runs yet. Start a workflow to see its production line here.</p>
+        {% endif %}
       </div>
-      <div class="table-scroll">
-        <table class="runs-table">
-          <thead>
-            <tr>
-              <th>Run</th>
-              <th>Workflow</th>
-              <th>Status</th>
-              <th class="num">Cost (USD)</th>
-              <th class="num">Created</th>
-            </tr>
-          </thead>
-          <tbody id="runsBody">
-            {% for run in runs %}
-            <tr data-status="{{ run.status_class }}" data-search="{{ run.search_text }}">
-              <td>
-                <span class="run-cell">
-                  {% if run.status_class == "success" %}
-                  <svg class="status-icon success" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="8.5 12.5 11 15 15.5 9.5"/></svg>
-                  {% else if run.status_class == "error" %}
-                  <svg class="status-icon error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
-                  {% else %}
-                  <svg class="status-icon running" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="14 6"/></svg>
-                  {% endif %}
-                  <a href="/ui/runs/{{ run.id }}" class="run-link">{{ run.display_id }}</a>
-                </span>
-              </td>
-              <td class="workflow-name">{{ run.workflow_name }}</td>
-              <td><span class="status-pill {{ run.status_class }}"><span class="dot" aria-hidden="true"></span>{{ run.status_label }}</span></td>
-              <td class="num cost-val">${{ run.cost_usd }}</td>
-              <td class="num">
-                <span class="created-date">{{ run.created_date }}</span>
-                <span class="created-time">{{ run.created_time }}</span>
-              </td>
-            </tr>
-            {% endfor %}
-            <tr id="emptyRow" style="display:none"><td colspan="5" class="empty-state">No workflow runs match the current filter.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-  </main>
-</div>
-<footer class="app-footer">
-  <span>Dark Software Factory</span>
-</footer>
-<script>{% include "juice.js" %}</script>
-</body>
-</html>
+
+      <!-- Searchable, Status-Filterable Runs Table -->
+      <section class="table-card" aria-label="Workflow runs">
+        <div class="table-toolbar">
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="search" id="searchInput" class="search-input" placeholder="Search run ID or workflow..." aria-label="Search runs" />
+          </div>
+          <div class="filter-group" role="group" aria-label="Filter by status">
+            <button class="filter-pill active" aria-pressed="true" data-filter="all" type="button">All</button>
+            <button class="filter-pill" aria-pressed="false" data-filter="running" type="button">Running</button>
+            <button class="filter-pill" aria-pressed="false" data-filter="waiting" type="button">Waiting</button>
+            <button class="filter-pill" aria-pressed="false" data-filter="completed" type="button">Completed</button>
+            <button class="filter-pill" aria-pressed="false" data-filter="failed" type="button">Failed</button>
+            <button class="filter-pill" aria-pressed="false" data-filter="pending" type="button">Pending</button>
+            <button class="filter-pill" aria-pressed="false" data-filter="cancelled" type="button">Cancelled</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Run ID</th>
+                <th>Workflow</th>
+                <th>Status</th>
+                <th>Cost USD</th>
+                <th>Created</th>
+              </tr>
+            </thead>
+            <tbody id="runsTableBody">
+              {% for run in runs %}
+              <tr data-run-id="{{ run.id }}" data-status="{{ run.status.class }}" {% if loop.first %}class="is-selected"{% endif %}>
+                <td><a class="run-id-link" href="/ui/runs/{{ run.id }}" title="{{ run.id }}" data-inspect>
+                  {{ run.display_id }} <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
+                </a></td>
+                <td class="workflow-cell"><a href="/ui/runs/{{ run.id }}#workflow" title="Show workflow stages" data-select>{{ run.workflow_name }}</a></td>
+                <td><span class="status-pill status-{{ run.status.class }}"><span class="status-dot"></span>{{ run.status.label }}</span></td>
+                <td class="cost-cell">${{ run.cost_usd }}</td>
+                <td class="created-cell">{{ run.created }}</td>
+              </tr>
+              {% endfor %}
+              <tr id="emptyRow" {% if !runs.is_empty() %}hidden{% endif %}>
+                <td colspan="5" class="empty-state">No workflow runs match your filter.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <dialog class="detail-screen" aria-label="Run details"></dialog>
+{% endblock %}

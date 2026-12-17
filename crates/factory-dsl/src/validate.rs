@@ -418,7 +418,9 @@ fn validate_graph_reachability(def: &WorkflowDef, issues: &mut Vec<String>) {
     }
 }
 
-fn outgoing_targets(state: &StateDef) -> Vec<&str> {
+/// All possible successors, in declaration order (normal path before fallback paths).
+#[must_use]
+pub fn outgoing_targets(state: &StateDef) -> Vec<&str> {
     match state {
         StateDef::Task(t) => {
             let mut out = Vec::new();

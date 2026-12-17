@@ -19,7 +19,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 static CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
 static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
-const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Shared state for embedded Web UI and SSE handlers.
 #[derive(Clone)]
@@ -44,6 +44,10 @@ pub fn mount_web_and_metrics(
     let api_keys = Arc::clone(&api_state.api_keys);
     let ui_routes = Router::new()
         .route("/ui", get(ui::index))
+        .route("/ui/dashboard.js", get(|| async {
+            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/juice.js"))
+        }))
+        .route("/ui/runs/{run_id}/pipeline", get(ui::pipeline))
         .route("/ui/runs/{run_id}", get(ui::run_detail))
         .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
         .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))

@@ -11,7 +11,7 @@
   - Submitter and approval reviewer identities are derived exclusively from the authenticated API key principal—never trusted from request payloads.
   - Local filesystem paths / `file://` repository URLs are rejected unless `--allow-local-repos` is explicitly enabled.
   - Binds to `127.0.0.1:8080` by default and logs a warning if bound to a non-loopback address without TLS termination.
-- **Type-enforced XSS defense & zero-JS Web UI**: The embedded UI (`askama`) serves plain HTML with a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`). Agent-generated Markdown (`plan.md`) can only be rendered via a `SanitizedHtml` newtype whose sole constructor pipes `pulldown-cmark` through `ammonia::clean`.
+- **Server-rendered Web UI**: Run details and approvals work without JavaScript. The dashboard adds interactive workflow maps, search and status filters. Agent-generated Markdown plans are sanitized before display.
 - **Canonical, content-addressed workflow DSL**: Workflows are defined in YAML (with a built-in `walking-skeleton` default), strictly bounded on input size, statically validated, and snapshotted per run with a canonical JSON SHA-256 hash.
 - **Compiler-enforced defensive Rust**: Workspace-wide `#![forbid(unsafe_code)]`, `overflow-checks = true` in release builds, and Clippy lints guarding against `unwrap`/`expect`, slice indexing, wildcard enum matches, ignored `Result`s, and lossy casts.
 
@@ -67,6 +67,8 @@ cargo run -p factory -- dev \
 ### 4. Interact via Web UI or CLI
 
 - **Web UI**: Open [http://127.0.0.1:8080/ui](http://127.0.0.1:8080/ui) and sign in with HTTP Basic Auth (username `alice`, password `dev-secret-token`—or pass `Authorization: Bearer dev-secret-token`).
+  - Select a workflow name to see its stages and branch destinations. Each stage shows its latest task status; select a stage to inspect visits or review an approval. Run IDs open the full run inspector.
+  - Metrics cover the latest 50 runs. Success rate counts only finished runs. Use **Refresh** to reload the dashboard.
 - **Health & Metrics**:
   - `GET /health/live` (liveness)
   - `GET /health/ready` (DB readiness; returns `503` while draining)

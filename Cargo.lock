@@ -831,6 +831,7 @@ dependencies = [
  "base64 0.22.1",
  "factory-api",
  "factory-core",
+ "factory-dsl",
  "http",
  "metrics",
  "metrics-exporter-prometheus",
