@@ -315,6 +315,11 @@ pub trait RunStore: Send + Sync + 'static {
         run_id: RunId,
     ) -> Result<Option<ApprovalRequest>, StoreError>;
     /// Lists append-only run events strictly after `after_seq`, bounded to `1..=MAX_EVENTS_PAGE_QUERY`.
+    ///
+    /// `seq` is a per-run counter allocated in commit order (see
+    /// `workflow_runs.next_event_seq` in `factory-store-pg`): a poller that
+    /// advances its cursor to the highest seq it has seen can never skip an
+    /// event that commits later, and a rolled-back writer leaves no gap.
     async fn list_events(
         &self,
         run_id: RunId,

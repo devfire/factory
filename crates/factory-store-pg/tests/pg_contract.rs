@@ -266,3 +266,51 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
     let mismatched = store.put_artifact(other.id, claimed.task.id, RelativeArtifactPath::parse("x.md").unwrap(), "text/markdown", b"x".to_vec(), t0).await.unwrap_err();
     assert!(matches!(mismatched, StoreError::InvalidTransition { .. }));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool) {
+    let store = std::sync::Arc::new(PgStore::new(pool));
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let mk_req = || CreateRunRequest {
+        workflow_name: "w".to_owned(),
+        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        repo_url: "/r".to_owned(),
+        base_commit_sha: "abc".to_owned(),
+        prompt: "p".to_owned(),
+        verify_command: vec![],
+        model: None,
+        limits: RunLimits::default(),
+    };
+    let run1 = store.create_run_idempotent("alice", &IdempotencyKey::parse("seq-run-1").unwrap(), &mk_req(), t0).await.unwrap().into_inner();
+    // Claim run1's task before run2 exists (claim is global, not per-run).
+    let claimed = store.claim_next_task(&WorkerId::parse("w1").unwrap(), Duration::from_secs(60), t0).await.unwrap().unwrap();
+    let run2 = store.create_run_idempotent("alice", &IdempotencyKey::parse("seq-run-2").unwrap(), &mk_req(), t0).await.unwrap().into_inner();
+
+    // Seq is per-run: both runs start at 1 (a global sequence gave 2 here).
+    for run in [&run1, &run2] {
+        let events = store.list_events(run.id, 0, 100).await.unwrap();
+        assert_eq!(events.first().map(|e| e.seq), Some(1));
+    }
+
+    // Concurrent writers for one run get dense, commit-ordered seqs: no
+    // duplicates, no gaps an after_seq poller could skip over.
+    assert_eq!(claimed.task.run_id, run1.id);
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let store = std::sync::Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            store.put_artifact(run1.id, claimed.task.id,
+                RelativeArtifactPath::parse(&format!("a{i}.md")).unwrap(),
+                "text/markdown", b"x".to_vec(), t0).await.unwrap();
+        }));
+    }
+    for h in handles { h.await.unwrap(); }
+
+    let events = store.list_events(run1.id, 0, 100).await.unwrap();
+    let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+    // RunCreated + TaskClaimed + 8 ArtifactCreated, densely 1..=10.
+    assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
+    // A poller resuming from the middle sees exactly the remainder.
+    let rest = store.list_events(run1.id, 5, 100).await.unwrap();
+    assert_eq!(rest.iter().map(|e| e.seq).collect::<Vec<_>>(), (6..=10).collect::<Vec<_>>());
+}

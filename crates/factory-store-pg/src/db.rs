@@ -52,10 +52,31 @@ pub(crate) async fn push_event_tx(
     payload_json: serde_json::Value,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    sqlx::query(
-        "INSERT INTO run_events (run_id, task_id, event_type, payload_json, created_at) \
-         VALUES ($1, $2, $3, $4, $5)",
+    // Allocate seq from the per-run counter while holding the
+    // workflow_runs row lock. This is the ONLY way events are inserted, so
+    // per-run seq order always matches commit order: a concurrent writer for
+    // the same run blocks here until this transaction commits or rolls back,
+    // and a rolled-back allocation is reverted with the counter (no gap).
+    // after_seq consumers therefore can never advance past an event that
+    // is still uncommitted (the old global BIGSERIAL allowed exactly that).
+    // Callers must acquire this lock last (canonical order: approvals ->
+    // tasks -> runs); transactions that already updated workflow_runs
+    // hold the lock and re-enter it for free.
+    let seq: i64 = sqlx::query_scalar(
+        "UPDATE workflow_runs SET next_event_seq = next_event_seq + 1 \
+         WHERE id = $1 RETURNING next_event_seq - 1",
     )
+    .bind(run_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?
+    .ok_or(StoreError::RunNotFound(run_id))?;
+
+    sqlx::query(
+        "INSERT INTO run_events (seq, run_id, task_id, event_type, payload_json, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(seq)
     .bind(run_id.as_uuid())
     .bind(task_id.map(|t| t.as_uuid()))
     .bind(event_type)
