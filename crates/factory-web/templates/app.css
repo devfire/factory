@@ -198,6 +198,53 @@ h1, h2, h3, .font-display {
   color: var(--ink-secondary);
 }
 
+/* Sign out: own row above the status foot, visible at every width
+   (sidebar-foot itself is hidden below 980px). */
+.logout-form {
+  margin-top: auto;
+  flex-shrink: 0;
+}
+.sidebar-foot { margin-top: 0; }
+
+.logout-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 #ffffff;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, transform 120ms ease, box-shadow 120ms ease;
+}
+
+.logout-btn svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.logout-btn:hover {
+  color: var(--rose-ink);
+  border-color: var(--rose-border);
+}
+
+.logout-btn:active {
+  transform: translateY(1px);
+  box-shadow: inset 0 2px 4px rgba(27, 44, 83, 0.12);
+}
+
+.logout-btn:focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: 2px;
+}
+
 /* Main Content */
 .main {
   padding: 24px 32px 48px;
@@ -987,6 +1034,12 @@ tbody tr.is-selected {
   }
   .sidebar-foot {
     display: none;
+  }
+  .logout-form {
+    margin-top: 0;
+  }
+  .logout-btn {
+    width: auto;
   }
   .main {
     padding: 20px;

@@ -375,25 +375,6 @@
 }
 .login-tagline span:last-child { background: linear-gradient(90deg, var(--rail), transparent); }
 
-/* Sidebar sign-out (base layout) */
-.sidebar-foot { flex-wrap: wrap; }
-.logout-form { margin-left: auto; }
-.logout-btn {
-  border: 1px solid var(--border);
-  background: var(--bg-subtle);
-  color: var(--ink-muted);
-  font: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 4px 10px;
-  border-radius: var(--r-pill);
-  cursor: pointer;
-  box-shadow: var(--shadow-sm), inset 0 1px 0 #ffffff;
-  transition: color 120ms ease, transform 120ms ease, box-shadow 120ms ease;
-}
-.logout-btn:hover { color: var(--rose-ink); border-color: var(--rose-border); }
-.logout-btn:active { transform: translateY(1px); box-shadow: inset 0 2px 4px rgba(27, 44, 83, 0.12); }
-
 @media (max-width: 520px) {
   .login-card { padding: 28px 22px 22px; border-radius: 24px; }
   .login-title { font-size: 26px; }

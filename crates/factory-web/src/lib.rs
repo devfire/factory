@@ -59,7 +59,7 @@ pub fn mount_web_and_metrics(
         .route("/ui/workflows", get(ui::workflows))
         .route("/ui/workflows/{sha256}", get(ui::workflow_detail))
         .route("/ui/dashboard.js", get(|| async {
-            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/juice.js"))
+            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/dashboard.js"))
         }))
         .route("/ui/runs/{run_id}/pipeline", get(ui::pipeline))
         .route("/ui/runs/{run_id}", get(ui::run_detail))
