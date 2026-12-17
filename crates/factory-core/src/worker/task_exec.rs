@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 /// Executes a DSL `Task` state inside the isolated harness under a renewable lease.
+// Cohesive attempt lifecycle (record start, run harness, apply outcome); splitting would fragment lease/outcome ordering.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn execute_dsl_task_state(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,

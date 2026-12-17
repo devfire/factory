@@ -110,6 +110,8 @@ impl ApiError {
         self
     }
 
+    // Cohesive exhaustive StoreError-to-HTTP mapping; splitting the match would scatter one conversion.
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn from_store(err: StoreError, request_id: Option<String>) -> Self {
         let mut api_err = match err {

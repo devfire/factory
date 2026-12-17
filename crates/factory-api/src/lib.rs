@@ -92,7 +92,7 @@ pub enum ServeError {
     DrainTimeout { timeout: Duration },
 }
 
-/// Builds the Axum router and the generated OpenAPI 3.1.0 specification atomically via `utoipa-axum`.
+/// Builds the Axum router and the generated `OpenAPI` 3.1.0 specification atomically via `utoipa-axum`.
 pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::OpenApi) {
     let api_keys = Arc::clone(&state.api_keys);
     let max_concurrency = state.config.max_concurrency.max(1);
@@ -156,7 +156,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
     (router, openapi)
 }
 
-/// Builds the Axum router without returning the OpenAPI struct.
+/// Builds the Axum router without returning the `OpenAPI` struct.
 pub fn build_router(state: ApiState) -> Router {
     build_router_and_openapi(state).0
 }
@@ -166,6 +166,12 @@ pub fn build_router(state: ApiState) -> Router {
 ///
 /// If `drain_timeout` expires before in-flight requests finish, the server future is dropped—truncating
 /// remaining connections—and [`ServeError::DrainTimeout`] is returned so the process exits non-zero.
+///
+/// # Errors
+///
+/// Returns [`ServeError::Io`] if the HTTP server fails with an I/O error, or
+/// [`ServeError::DrainTimeout`] if in-flight requests do not finish within `drain_timeout`
+/// after cancellation is triggered.
 pub async fn serve_with_graceful_shutdown(
     listener: TcpListener,
     router: Router,

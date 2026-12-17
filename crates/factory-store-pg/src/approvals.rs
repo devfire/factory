@@ -12,7 +12,10 @@ use crate::db::{
 use crate::mapping::{TaskStateInputRow, row_to_approval};
 
 impl PgStore {
+    // Cohesive single-transaction idempotency + approval decision; splitting it would fragment the atomic SQL flow.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn decide_approval_idempotent_impl(
+
         &self,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,

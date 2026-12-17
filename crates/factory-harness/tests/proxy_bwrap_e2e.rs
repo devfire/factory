@@ -50,14 +50,15 @@ fn git(repo: &Path, args: &[&str]) {
         .env("GIT_COMMITTER_NAME", "factory-test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .output()
-        .expect("git command");
+        .unwrap_or_else(|e| panic!("git command: {e}"));
     assert!(output.status.success(), "git {args:?} failed");
 }
 
 fn make_repo() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("repo dir");
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("repo dir: {e}"));
     git(dir.path(), &["init", "--quiet"]);
-    std::fs::write(dir.path().join("README.md"), "fixture\n").expect("write fixture");
+    std::fs::write(dir.path().join("README.md"), "fixture\n")
+        .unwrap_or_else(|e| panic!("write fixture: {e}"));
     git(dir.path(), &["add", "."]);
     git(dir.path(), &["commit", "--quiet", "-m", "fixture"]);
     dir
@@ -67,7 +68,8 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
     HarnessRequest {
         run_id: RunId::new(),
         task_id: TaskId::new(),
-        external_id: ExternalExecutionId::parse("e2e-exec").expect("external id"),
+        external_id: ExternalExecutionId::parse("e2e-exec")
+            .unwrap_or_else(|e| panic!("external id: {e:?}")),
         repo_url: repo.to_string_lossy().into_owned(),
         input_commit_or_ref: "HEAD".to_owned(),
         workspace_mode: WorkspaceMode::ReadOnly,
@@ -81,6 +83,8 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
 
 #[tokio::test]
 #[ignore = "requires bwrap and omp binary on the host"]
+// Cohesive end-to-end sandbox scenario; splitting it would fragment the single fixture flow.
+#[allow(clippy::too_many_lines)]
 async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
@@ -209,7 +213,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                         "curl".to_owned(),
                         "-sS".to_owned(),
                         "--noproxy".to_owned(),
-                        "".to_owned(),
+                        String::new(),
                         "--proxytunnel".to_owned(),
                         "-x".to_owned(),
                         "http://127.0.0.1:43117".to_owned(),

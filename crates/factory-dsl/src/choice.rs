@@ -4,6 +4,12 @@ use crate::validate::MAX_CHOICE_DEPTH;
 use serde_json::Value;
 
 /// Evaluates a [`ChoiceState`] against a JSON context and returns the matched next state name.
+///
+/// # Errors
+///
+/// Returns [`DslError::ChoiceEval`] when no choice rule matches and the state has no
+/// `default` target, or when a nested condition exceeds the maximum choice depth
+/// (propagated from [`eval_condition`]).
 pub fn eval_choice(
     state_name: &str,
     choice: &ChoiceState,
@@ -24,6 +30,11 @@ pub fn eval_choice(
 }
 
 /// Evaluates a single [`ChoiceCondition`] with bounded recursion depth.
+///
+/// # Errors
+///
+/// Returns [`DslError::ChoiceEval`] when `depth` (including depth added by nested
+/// `And`, `Or`, or `Not` conditions) exceeds `MAX_CHOICE_DEPTH`.
 pub fn eval_condition(
     state_name: &str,
     cond: &ChoiceCondition,

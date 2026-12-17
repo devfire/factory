@@ -205,6 +205,10 @@ fn workflow_row(def: &WorkflowDef, sha256: String, source: &'static str) -> Work
 /// Lists every workflow loaded into the factory: each distinct definition
 /// (by canonical SHA-256) carried by a stored run. There is no built-in
 /// default workflow; runs must carry their workflow YAML explicitly.
+///
+/// # Errors
+///
+/// Returns the store-derived `ApiError` when listing recent runs fails.
 pub async fn workflows(State(state): State<WebState>) -> Result<Response, ApiError> {
     let runs = state
         .api
@@ -318,6 +322,12 @@ fn state_details(state: &StateDef) -> String {
 
 /// Detail view for one loaded workflow, addressed by its canonical SHA-256:
 /// any distinct definition carried by a stored run.
+///
+/// # Errors
+///
+/// Returns a not-found `ApiError` when `sha256` is not a valid hash or no
+/// stored run carries that workflow, and the store-derived `ApiError` when
+/// listing recent runs fails.
 pub async fn workflow_detail(
     State(state): State<WebState>,
     Path(sha256): Path<String>,
@@ -372,6 +382,12 @@ pub async fn workflow_detail(
     })
 }
 
+/// # Errors
+///
+/// Returns the store-derived `ApiError` when listing runs or loading the
+/// latest run's pipeline tasks fails.
+// Counts are bounded by the UI run-list limit, far below 2^53, so the f64 percentage cannot lose precision in practice.
+#[allow(clippy::cast_precision_loss)]
 pub async fn index(State(state): State<WebState>) -> Result<Response, ApiError> {
     let runs = state.api.run_store.list_runs(MAX_UI_RUNS).await.map_err(|e| ApiError::from_store(e, None))?;
     let selected = match runs.first() {
@@ -406,6 +422,10 @@ pub(crate) async fn pipeline(State(state): State<WebState>, Path(run_id): Path<U
     render_html(&PipelineTemplate { line: &line })
 }
 
+/// # Errors
+///
+/// Returns the store-derived `ApiError` when loading the run, its tasks,
+/// its latest approval, or its events fails.
 pub async fn run_detail(State(state): State<WebState>, Path(run_id): Path<Uuid>) -> Result<Response, ApiError> {
     let id = RunId::from_uuid(run_id);
     let run = state.api.run_store.get_run(id).await.map_err(|e| ApiError::from_store(e, None))?;
@@ -448,7 +468,15 @@ pub async fn run_detail(State(state): State<WebState>, Path(run_id): Path<Uuid>)
     })
 }
 
+/// # Errors
+///
+/// Returns an unprocessable `ApiError` when the comment exceeds the byte
+/// limit, a rejection has no feedback, or the decision is neither approve
+/// nor reject; an internal `ApiError` if the idempotency key cannot be
+/// generated; and the store-derived `ApiError` when recording the decision
+/// fails.
 pub async fn decide_approval(
+
     State(state): State<WebState>,
     Extension(principal): Extension<Principal>,
     Path(run_id): Path<Uuid>,

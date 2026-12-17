@@ -14,6 +14,11 @@ paths:
       tags:
       - runs
       summary: List recent workflow runs.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, or with the store-mapped
+        status (including `500` for storage failures) if listing runs fails.
       operationId: list_runs
       parameters:
       - name: limit
@@ -51,6 +56,13 @@ paths:
       tags:
       - runs
       summary: Submit a new workflow run idempotently under `(principal, Idempotency-Key)`.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
+        `422` if the request body fails domain validation, or the store-mapped status (including
+        `409` for an idempotency conflict/in-progress key and `500` for storage failures) if
+        creating the run fails.
       operationId: create_run
       parameters:
       - name: Idempotency-Key
@@ -124,6 +136,11 @@ paths:
       tags:
       - runs
       summary: Fetch a workflow run together with its tasks and latest approval gate.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `404` if the run is not found, or with the store-mapped status
+        (including `500` for storage failures) if the run, task, or approval lookup fails.
       operationId: get_run_detail
       parameters:
       - name: run_id
@@ -159,7 +176,15 @@ paths:
       tags:
       - approvals
       summary: Approve or reject the pending approval gate for a workflow run.
-      description: The reviewer identity is always derived from the authenticated Bearer principal.
+      description: |-
+        The reviewer identity is always derived from the authenticated Bearer principal.
+
+        # Errors
+
+        Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
+        `422` if the decision body cannot be converted, `404` if the run is not found, or the
+        store-mapped status (including `409` for no pending gate or an idempotency conflict and
+        `500` for storage failures) if recording the decision fails.
       operationId: decide_approval
       parameters:
       - name: run_id
@@ -234,6 +259,11 @@ paths:
       tags:
       - artifacts
       summary: List artifact metadata for a workflow run without loading binary bodies.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `404` if the run is not found, or with the store-mapped status
+        (including `500` for storage failures) if the run lookup or artifact listing fails.
       operationId: list_artifacts
       parameters:
       - name: run_id
@@ -269,6 +299,12 @@ paths:
       tags:
       - artifacts
       summary: Download raw artifact bytes for a workflow run.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `404` if the artifact is not found or belongs to a different
+        run than the path specifies, or with the store-mapped status (including `500` for storage
+        failures) if the artifact lookup fails.
       operationId: download_artifact
       parameters:
       - name: run_id
@@ -328,6 +364,12 @@ paths:
       tags:
       - runs
       summary: Fetch paginated append-only events for a workflow run.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `422` if `after_seq` is negative or `limit` is outside
+        `1..=500`, `404` if the run is not found, or the store-mapped status (including `500` for
+        storage failures) if the run lookup or event listing fails.
       operationId: list_events
       parameters:
       - name: run_id
@@ -390,6 +432,12 @@ paths:
       summary: >-
         Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for
         a run.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `404` if the run, its latest approval, or the plan artifact is
+        not found, or with the store-mapped status (including `500` for storage failures) if a
+        run, approval, or artifact lookup fails.
       operationId: get_plan
       parameters:
       - name: run_id
@@ -425,6 +473,11 @@ paths:
       tags:
       - workflows
       summary: Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `422` if the workflow YAML fails DSL parsing/validation or if
+        its canonical SHA-256 digest cannot be computed.
       operationId: validate_workflow
       requestBody:
         content:

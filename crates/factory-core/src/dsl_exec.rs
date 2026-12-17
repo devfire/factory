@@ -13,6 +13,12 @@ use factory_dsl::{
 use std::time::Duration;
 
 /// Parses and validates a workflow YAML string, returning its AST and canonical SHA-256 digest.
+///
+/// # Errors
+///
+/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when `yaml` fails DSL
+/// parsing/validation or canonical hashing, and propagates `DomainError` from
+/// `Sha256Hex::parse` if the canonical digest is not valid lowercase hex.
 pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), StoreError> {
     let def = factory_dsl::parse_and_validate(yaml).map_err(|err| {
         StoreError::Domain(DomainError::InvalidWorkflow {
@@ -29,6 +35,12 @@ pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), StoreError
 }
 
 /// Returns the initial state name and idempotency policy for a validated workflow.
+///
+/// # Errors
+///
+/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when `workflow.start_at`
+/// is absent from `workflow.states`, and propagates `DomainError` from
+/// `StateName::parse` if the start state name is not a valid identifier.
 pub fn initial_state_for(
     workflow: &WorkflowDef,
 ) -> Result<(StateName, IdempotencyPolicy), StoreError> {
@@ -43,6 +55,13 @@ pub fn initial_state_for(
 }
 
 /// Resolves the next state name and idempotency policy when an approval gate is decided.
+///
+/// # Errors
+///
+/// Returns `StoreError::InvalidTransition` when `gate_state_name` is not a
+/// `wait_for_approval` state, `StoreError::Domain(DomainError::InvalidWorkflow)`
+/// when the approve/reject target is missing from the workflow, and propagates
+/// `DomainError` from `StateName::parse` for an invalid target name.
 pub fn approval_decision_target(
     workflow: &WorkflowDef,
     gate_state_name: &str,
@@ -73,6 +92,15 @@ pub fn approval_decision_target(
 }
 
 /// Builds a [`HarnessRequest`] for a DSL [`TaskState`].
+///
+/// # Errors
+///
+/// Returns `StoreError::BudgetExceeded` when the run's remaining cost budget is
+/// zero, `StoreError` when loading/verifying a referenced input or approval-plan
+/// artifact fails, and propagates `DomainError` when an expected output artifact
+/// path fails `RelativeArtifactPath` validation.
+// Cohesive request construction: branching over task-action variants and inputs; splitting would scatter one assembly sequence.
+#[allow(clippy::too_many_lines)]
 pub async fn build_task_harness_request(
     step_timeout: Duration,
     artifacts: &dyn ArtifactStore,
@@ -226,6 +254,13 @@ pub struct NextTransitionInput<'a> {
 }
 
 /// Resolves the [`NextRunAction`] for a state transition (`next` target or `end: true`).
+///
+/// # Errors
+///
+/// Returns `StoreError::InvalidTransition` when neither `next` nor `end` is set or
+/// the next state is unknown, propagates artifact-store errors while resolving a
+/// `wait_for_approval` plan artifact, and propagates `DomainError` from
+/// `StateName::parse` for an invalid target name.
 pub async fn resolve_next_action(
     workflow: &WorkflowDef,
     artifacts: &dyn ArtifactStore,

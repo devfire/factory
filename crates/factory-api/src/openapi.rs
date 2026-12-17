@@ -10,7 +10,7 @@ use crate::dto::{
 };
 use crate::error::ProblemDetails;
 
-/// Adds the HTTP Bearer security scheme to the generated OpenAPI 3.1.0 document.
+/// Adds the HTTP Bearer security scheme to the generated `OpenAPI` 3.1.0 document.
 pub struct SecurityAddon;
 
 impl Modify for SecurityAddon {
@@ -31,7 +31,7 @@ impl Modify for SecurityAddon {
     }
 }
 
-/// Code-first OpenAPI 3.1.0 specification for the Dark Software Factory control plane.
+/// Code-first `OpenAPI` 3.1.0 specification for the Dark Software Factory control plane.
 #[derive(OpenApi)]
 #[openapi(
     info(

@@ -13,7 +13,7 @@ mod unit;
 
 pub(super) const REAL_KEY: &str = "sk-real-canary-key-1234567890";
 
-async fn start_proxy(upstream: &MockServer) -> (CredentialProxy, TokenGuard, TaskSocket) {
+fn start_proxy(upstream: &MockServer) -> (CredentialProxy, TokenGuard, TaskSocket) {
     let config = ProviderConfig {
         provider: Provider::OpenAi,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
@@ -78,12 +78,15 @@ pub(super) async fn socket_request(
     body: &str,
     extra_headers: &[(&str, &str)],
 ) -> (StatusCode, String) {
+    use std::fmt::Write as _;
     let mut raw = format!(
         "{method} {path} HTTP/1.1\r\nhost: proxy\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
         body.len()
     );
     for (name, value) in extra_headers {
-        raw.push_str(&format!("{name}: {value}\r\n"));
+        // Writing to a `String` is infallible.
+        let write_result = write!(raw, "{name}: {value}\r\n");
+        debug_assert!(write_result.is_ok(), "writing to a String cannot fail");
     }
     raw.push_str("\r\n");
     raw.push_str(body);

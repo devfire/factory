@@ -241,9 +241,10 @@ pub(super) async fn fail_claimed(
 }
 
 fn infer_content_type(path: &str) -> &'static str {
-    if path.ends_with(".md") {
+    let extension = std::path::Path::new(path).extension();
+    if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
         "text/markdown"
-    } else if path.ends_with(".json") {
+    } else if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
         "application/json"
     } else {
         "application/octet-stream"

@@ -150,7 +150,10 @@ impl PgStore {
         Ok(())
     }
 
+    // Cohesive single-transaction attempt-start; splitting it would fragment the atomic SQL flow.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn record_attempt_started_impl(
+
         &self,
         task_id: TaskId,
         lease_owner: &WorkerId,

@@ -82,6 +82,11 @@ pub struct StateName(String);
 impl StateName {
     pub const MAX_LEN: usize = 64;
 
+    /// # Errors
+    ///
+    /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
+    /// or `DomainError::InvalidIdentifierChar` when `raw` is empty, longer than
+    /// 64 chars, or contains a character outside `[a-zA-Z0-9_-]`.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         validate_ident("StateName", raw, Self::MAX_LEN)?;
         Ok(Self(raw.to_owned()))
@@ -115,6 +120,11 @@ pub struct WorkerId(String);
 impl WorkerId {
     pub const MAX_LEN: usize = 128;
 
+    /// # Errors
+    ///
+    /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
+    /// or `DomainError::InvalidIdentifierChar` when `raw` is empty, longer than
+    /// 128 chars, or contains a character outside `[a-zA-Z0-9_.-]`.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         if raw.is_empty() {
             return Err(DomainError::EmptyIdentifier { kind: "WorkerId" });
@@ -164,6 +174,11 @@ pub struct IdempotencyKey(String);
 impl IdempotencyKey {
     pub const MAX_LEN: usize = 128;
 
+    /// # Errors
+    ///
+    /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
+    /// or `DomainError::InvalidIdentifierChar` when `raw` is empty, longer than
+    /// 128 chars, or contains a non-printable-ASCII character.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         if raw.is_empty() {
             return Err(DomainError::EmptyIdentifier {
@@ -220,6 +235,11 @@ impl ExternalExecutionId {
         Self(format!("factory-{run_id}-{task_id}-a{attempt_number}"))
     }
 
+    /// # Errors
+    ///
+    /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
+    /// or `DomainError::InvalidIdentifierChar` when `raw` is empty, longer than
+    /// 128 chars, or contains a character outside `[a-zA-Z0-9_-]`.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         validate_ident("ExternalExecutionId", raw, Self::MAX_LEN)?;
         Ok(Self(raw.to_owned()))
@@ -257,6 +277,10 @@ impl Sha256Hex {
         Self(hex::encode(hash))
     }
 
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidSha256` when `raw` is not exactly 64
+    /// lowercase hexadecimal characters.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(DomainError::InvalidSha256);
@@ -290,6 +314,11 @@ impl fmt::Display for Sha256Hex {
 pub struct RelativeArtifactPath(PathBuf);
 
 impl RelativeArtifactPath {
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidArtifactPath` when `raw` is empty, contains
+    /// a NUL byte, has no normal path segment, or contains an absolute, `.` or
+    /// `..` component.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         if raw.is_empty() || raw.contains('\0') {
             return Err(DomainError::InvalidArtifactPath {

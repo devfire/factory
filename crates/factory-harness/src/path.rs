@@ -8,6 +8,13 @@ use std::path::{Path, PathBuf};
 /// 1. Validates `rel` contains only `Component::Normal` (enforced by `RelativeArtifactPath`).
 /// 2. Canonicalizes both `base_dir` and the target path to block symlink escapes.
 /// 3. Reads at most `max_bytes + 1` bytes and rejects oversize files instead of truncating.
+///
+/// # Errors
+///
+/// Returns `DomainError::InvalidArtifactPath` if `base_dir` or the target
+/// cannot be canonicalized, the canonical target escapes `base_dir`, or the
+/// file cannot be opened or read. Returns `DomainError::ArtifactTooLarge`
+/// if the file contains more than `max_bytes` bytes.
 pub fn read_bounded_artifact(
     base_dir: &Path,
     rel: &RelativeArtifactPath,
@@ -49,6 +56,11 @@ pub fn read_bounded_artifact(
 }
 
 /// Safely writes an input file inside `base_dir`, creating parent directories inside `base_dir`.
+///
+/// # Errors
+///
+/// Returns `DomainError::InvalidArtifactPath` if the parent directories
+/// inside `base_dir` cannot be created or the file cannot be written.
 pub fn write_input_file(
     base_dir: &Path,
     rel: &RelativeArtifactPath,

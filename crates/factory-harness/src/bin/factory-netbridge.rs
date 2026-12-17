@@ -157,7 +157,10 @@ fn main() {
     // anyway, so nothing in the task's process group may outlive us.
     // Kill whatever remains and reap on a bounded loop — prompt, never
     // gated on accept/forward threads or open tunnels.
-    drop(killpg(child_pid, Signal::SIGKILL));
+    // The process group may already be gone; the bounded reap below collects any remains.
+    match killpg(child_pid, Signal::SIGKILL) {
+        Ok(()) | Err(_) => {}
+    }
     for _ in 0..100 {
         let mut ignored: Option<WaitStatus> = None;
         if reap_children(child_pid, &mut ignored) {
@@ -211,7 +214,10 @@ fn reap_children(child_pid: Pid, child_status: &mut Option<WaitStatus>) -> bool 
 fn die_by_signal(signals: Signals, signal: Signal) -> ! {
     drop(signals);
     drop(signal_hook::low_level::emulate_default_handler(signal as i32));
-    drop(kill(Pid::this(), signal));
+    // If self-kill fails, the `128 + signo` exit below still reports the death as a signal failure.
+    if kill(Pid::this(), signal).is_err() {
+        eprintln!("factory-netbridge: failed to re-raise signal {signal}");
+    }
     exit(128 + signal as i32)
 }
 
@@ -246,7 +252,7 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, u16, Vec<String>), String> {
             }
             "--" => {
                 return match (socket, port) {
-                    (Some(s), Some(p)) => Ok((s, p, args[i + 1..].to_vec())),
+                    (Some(s), Some(p)) => Ok((s, p, args.get(i + 1..).unwrap_or(&[]).to_vec())),
                     _ => Err("missing --socket or --port".to_owned()),
                 };
             }
@@ -274,15 +280,22 @@ fn forward(client: TcpStream, socket_path: &Path) {
     let to_upstream = thread::spawn(move || {
         let mut upstream = upstream;
         copy(client_reader, &mut upstream);
-        let _ = upstream.shutdown(Shutdown::Write);
+        // Peer may already have closed; failing to half-close does not affect the copied bytes.
+        let shutdown_result = upstream.shutdown(Shutdown::Write);
+        drop(shutdown_result);
     });
     let to_client = thread::spawn(move || {
         let mut client = client;
         copy(upstream_reader, &mut client);
-        let _ = client.shutdown(Shutdown::Write);
+        // Peer may already have closed; failing to half-close does not affect the copied bytes.
+        let shutdown_result = client.shutdown(Shutdown::Write);
+        drop(shutdown_result);
     });
-    let _ = to_upstream.join();
-    let _ = to_client.join();
+    // Forwarding threads only exit on EOF/error and have no result to propagate.
+    let upstream_join = to_upstream.join();
+    drop(upstream_join);
+    let client_join = to_client.join();
+    drop(client_join);
 }
 
 fn copy(mut read: impl Read, write: &mut impl Write) {

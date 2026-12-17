@@ -33,6 +33,13 @@ pub struct ListEventsQuery {
 }
 
 /// Submit a new workflow run idempotently under `(principal, Idempotency-Key)`.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
+/// `422` if the request body fails domain validation, or the store-mapped status (including
+/// `409` for an idempotency conflict/in-progress key and `500` for storage failures) if
+/// creating the run fails.
 #[utoipa::path(
     post,
     path = "/v1/runs",
@@ -86,6 +93,11 @@ pub async fn create_run(
 }
 
 /// List recent workflow runs.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, or with the store-mapped
+/// status (including `500` for storage failures) if listing runs fails.
 #[utoipa::path(
     get,
     path = "/v1/runs",
@@ -123,6 +135,11 @@ pub async fn list_runs(
 }
 
 /// Fetch a workflow run together with its tasks and latest approval gate.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `404` if the run is not found, or with the store-mapped status
+/// (including `500` for storage failures) if the run, task, or approval lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}",
@@ -167,6 +184,12 @@ pub async fn get_run_detail(
 }
 
 /// Fetch paginated append-only events for a workflow run.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `422` if `after_seq` is negative or `limit` is outside
+/// `1..=500`, `404` if the run is not found, or the store-mapped status (including `500` for
+/// storage failures) if the run lookup or event listing fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/events",

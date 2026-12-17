@@ -97,6 +97,7 @@ pub struct FactoryClient {
 impl fmt::Debug for FactoryClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FactoryClient")
+            .field("http", &self.http)
             .field("base_url", &self.base_url.as_str())
             .field("api_key", &"[REDACTED]")
             .field("policy", &self.policy)
@@ -105,10 +106,23 @@ impl fmt::Debug for FactoryClient {
 }
 
 impl FactoryClient {
+    /// Creates a client with the default retry policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidUrl`] if `base_url` cannot be parsed or its scheme is not
+    /// `http`/`https`, or [`ClientError::Config`] if the underlying `reqwest` client cannot be built.
     pub fn new(base_url: &str, api_key: SecretString) -> Result<Self, ClientError> {
         Self::with_policy(base_url, api_key, ClientRetryPolicy::default())
     }
 
+    /// Creates a client with the given retry policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidUrl`] if `base_url` cannot be parsed or its scheme is not
+    /// `http`/`https`, or [`ClientError::Config`] if the `reqwest` client cannot be built with
+    /// the policy's connect timeout.
     pub fn with_policy(
         base_url: &str,
         api_key: SecretString,
@@ -140,6 +154,15 @@ impl FactoryClient {
         })
     }
 
+    /// Submits a run via `POST /v1/runs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response from `POST /v1/runs`, [`ClientError::Transport`] on request failure,
+    /// [`ClientError::ResponseTooLarge`] or [`ClientError::Decode`] for an oversized or
+    /// undecodable body, [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
+    /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn create_run(
         &self,
         idempotency_key: &IdempotencyKey,
@@ -149,6 +172,15 @@ impl FactoryClient {
             .await
     }
 
+    /// Lists runs via `GET /v1/runs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response from `GET /v1/runs`, [`ClientError::Transport`] on request failure,
+    /// [`ClientError::ResponseTooLarge`] or [`ClientError::Decode`] for an oversized or
+    /// undecodable body, [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
+    /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn list_runs(&self, limit: Option<u32>) -> Result<RunListResponse, ClientError> {
         let path = match limit {
             Some(l) => format!("v1/runs?limit={l}"),
@@ -158,18 +190,48 @@ impl FactoryClient {
             .await
     }
 
+    /// Fetches run detail via `GET /v1/runs/{run_id}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response (for example `404` for an unknown run) from `GET /v1/runs/{run_id}`,
+    /// [`ClientError::Transport`] on request failure, [`ClientError::ResponseTooLarge`] or
+    /// [`ClientError::Decode`] for an oversized or undecodable body,
+    /// [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
+    /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn get_run_detail(&self, run_id: Uuid) -> Result<RunDetailResponse, ClientError> {
         let path = format!("v1/runs/{run_id}");
         self.request_json::<(), RunDetailResponse>(Method::GET, &path, None, None)
             .await
     }
 
+    /// Fetches the plan via `GET /v1/runs/{run_id}/plan`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response (for example `404` when no plan exists) from `GET /v1/runs/{run_id}/plan`,
+    /// [`ClientError::Transport`] on request failure, [`ClientError::ResponseTooLarge`] or
+    /// [`ClientError::Decode`] for an oversized or undecodable body,
+    /// [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
+    /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn get_plan(&self, run_id: Uuid) -> Result<PlanResponse, ClientError> {
         let path = format!("v1/runs/{run_id}/plan");
         self.request_json::<(), PlanResponse>(Method::GET, &path, None, None)
             .await
     }
 
+    /// Records an approval decision via `POST /v1/runs/{run_id}/approvals/decision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response (for example `404`, `409`, or `422`) from
+    /// `POST /v1/runs/{run_id}/approvals/decision`, [`ClientError::Transport`] on request
+    /// failure, [`ClientError::ResponseTooLarge`] or [`ClientError::Decode`] for an oversized
+    /// or undecodable body, [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined,
+    /// or [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn decide_approval(
         &self,
         run_id: Uuid,
@@ -181,6 +243,16 @@ impl FactoryClient {
             .await
     }
 
+    /// Lists run events via `GET /v1/runs/{run_id}/events`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response (for example `404` for an unknown run or `422` for invalid paging) from
+    /// `GET /v1/runs/{run_id}/events`, [`ClientError::Transport`] on request failure,
+    /// [`ClientError::ResponseTooLarge`] or [`ClientError::Decode`] for an oversized or
+    /// undecodable body, [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
+    /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn list_events(
         &self,
         run_id: Uuid,
@@ -203,12 +275,32 @@ impl FactoryClient {
             .await
     }
 
+    /// Lists artifacts via `GET /v1/runs/{run_id}/artifacts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response (for example `404` for an unknown run) from `GET /v1/runs/{run_id}/artifacts`,
+    /// [`ClientError::Transport`] on request failure, [`ClientError::ResponseTooLarge`] or
+    /// [`ClientError::Decode`] for an oversized or undecodable body,
+    /// [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
+    /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn list_artifacts(&self, run_id: Uuid) -> Result<ArtifactListResponse, ClientError> {
         let path = format!("v1/runs/{run_id}/artifacts");
         self.request_json::<(), ArtifactListResponse>(Method::GET, &path, None, None)
             .await
     }
 
+    /// Downloads artifact bytes via `GET /v1/runs/{run_id}/artifacts/{artifact_id}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response (for example `404` for an unknown artifact) from the download endpoint,
+    /// [`ClientError::Transport`] on request failure, [`ClientError::ResponseTooLarge`] if the
+    /// payload exceeds the maximum artifact size, [`ClientError::InvalidUrl`] if the endpoint
+    /// URL cannot be joined, or [`ClientError::DeadlineExceeded`] if the overall deadline
+    /// expires during retries.
     pub async fn download_artifact(
         &self,
         run_id: Uuid,
@@ -225,6 +317,16 @@ impl FactoryClient {
         read_bounded_bytes(resp, MAX_ARTIFACT_BYTES).await
     }
 
+    /// Validates a workflow via `POST /v1/workflows/validate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response (for example `422` for an invalid workflow) from
+    /// `POST /v1/workflows/validate`, [`ClientError::Transport`] on request failure,
+    /// [`ClientError::ResponseTooLarge`] or [`ClientError::Decode`] for an oversized or
+    /// undecodable body, [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
+    /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn validate_workflow(
         &self,
         workflow_yaml: String,

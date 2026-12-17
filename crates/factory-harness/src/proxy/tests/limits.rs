@@ -4,6 +4,25 @@ use super::*;
 async fn connect_tunnel_only_to_allowlisted_egress() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+    // Sends one raw CONNECT and returns the proxy's first response chunk.
+    async fn connect_attempt(proxy_addr: &std::path::Path, target: &str, token: &str) -> String {
+        let mut stream = tokio::net::UnixStream::connect(proxy_addr)
+            .await
+            .expect("connect proxy socket");
+        stream
+            .write_all(
+                format!(
+                    "CONNECT {target} HTTP/1.1\r\nhost: {target}\r\nauthorization: Bearer {token}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write connect");
+        let mut buf = Vec::new();
+        stream.read_buf(&mut buf).await.expect("read");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     // Fake egress endpoint: after the tunnel opens, answer one request.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -12,7 +31,8 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("accept");
         let mut buf = [0u8; 1024];
-        let _ = stream.read(&mut buf).await;
+        let read_result = stream.read(&mut buf).await;
+        drop(read_result);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi")
             .await
@@ -20,7 +40,7 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
     });
 
     let upstream = MockServer::start().await;
-    let (proxy, _guard, _socket) = start_proxy(&upstream).await;
+    let (proxy, _guard, _socket) = start_proxy(&upstream);
     // The fake endpoint is reached three ways below: by allowlisted name
     // through the test stand-in (playing a validated public endpoint), and
     // directly by loopback/mapped targets that must be refused despite
@@ -52,25 +72,6 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
         .expect("mint egress grant");
     let socket = serve_task_socket(&mut guard);
     let proxy_addr = socket.path().to_path_buf();
-
-    // Sends one raw CONNECT and returns the proxy's first response chunk.
-    async fn connect_attempt(proxy_addr: &std::path::Path, target: &str, token: &str) -> String {
-        let mut stream = tokio::net::UnixStream::connect(proxy_addr)
-            .await
-            .expect("connect proxy socket");
-        stream
-            .write_all(
-                format!(
-                    "CONNECT {target} HTTP/1.1\r\nhost: {target}\r\nauthorization: Bearer {token}\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .expect("write connect");
-        let mut buf = Vec::new();
-        stream.read_buf(&mut buf).await.expect("read");
-        String::from_utf8_lossy(&buf).into_owned()
-    }
 
     // Denied host: refused before any upstream connection.
     let denied_text = connect_attempt(proxy_addr.as_path(), "example.com:443", guard.token()).await;
@@ -120,7 +121,7 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
 #[tokio::test]
 async fn absolute_uri_forward_proxy_request_is_rejected() {
     let upstream = MockServer::start().await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
 
     // Plain-HTTP forward-proxy form must be refused, not relayed to the
     // named host (nor reinterpreted as a provider route).
@@ -149,7 +150,7 @@ async fn task_socket_serves_preauthenticated_provider_route() {
         ))
         .mount(&upstream)
         .await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
     let socket_path = socket.path().to_path_buf();
 
     // No token header at all: the socket itself authenticates the grant.
@@ -309,7 +310,7 @@ async fn soft_budget_blocks_after_provider_reported_cost_exceeds() {
         )
         .mount(&upstream)
         .await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
     let auth = format!("Bearer {}", guard.token());
     let (first, _) = socket_request(
         socket.path(),
@@ -350,7 +351,7 @@ async fn redirects_are_not_followed_with_real_key() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
     let token = guard.token().to_owned();
     let auth = format!("Bearer {token}");
     let (status, _) = socket_request(
@@ -395,7 +396,7 @@ async fn redirects_are_not_followed_with_real_key() {
 }
 
 /// Mint helper for lifecycle tests that need a custom-grant proxy without
-/// going through `start_proxy`'s fixed OpenAI grant.
+/// going through `start_proxy`'s fixed `OpenAI` grant.
 fn lifecycle_proxy(upstream_uri: &str) -> CredentialProxy {
     let config = ProviderConfig {
         provider: Provider::OpenAi,
@@ -435,7 +436,7 @@ async fn connection_cap_drops_excess_idle_connections() {
     let socket = serve_task_socket(&mut guard);
 
     // Two idle connections fill every connection slot for this task.
-    let mut idle_a = tokio::net::UnixStream::connect(socket.path())
+    let idle_a = tokio::net::UnixStream::connect(socket.path())
         .await
         .expect("idle a");
     let _idle_b = tokio::net::UnixStream::connect(socket.path())
@@ -490,7 +491,7 @@ async fn dropping_guard_tears_down_idle_connection_and_active_tunnel() {
     });
 
     let upstream = MockServer::start().await;
-    let (proxy, _guard, _socket) = start_proxy(&upstream).await;
+    let (proxy, _guard, _socket) = start_proxy(&upstream);
     proxy.register_test_egress_dial(
         "tunnel.example.test",
         egress_port,
@@ -579,7 +580,8 @@ async fn dropping_guard_tears_down_active_sse_stream() {
                 chunk.len(),
                 chunk
             );
-            let _ = stream.write_all(response.as_bytes());
+            let write_result = stream.write_all(response.as_bytes());
+            drop(write_result);
             std::thread::sleep(Duration::from_secs(30));
         }
     });
@@ -651,7 +653,7 @@ async fn dropping_guard_cancels_in_flight_request() {
         )
         .mount(&upstream)
         .await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
     let token = guard.token().to_owned();
     let socket_path = socket.path().to_path_buf();
     let pending = tokio::spawn(async move {

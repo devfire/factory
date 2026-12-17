@@ -29,7 +29,13 @@ pub struct WebState {
 }
 
 /// Installs the process-global Prometheus metrics recorder and returns its scrape handle.
+///
+/// # Errors
+///
+/// Returns `BuildError` if a global recorder is already installed or the
+/// Prometheus recorder cannot be built and installed.
 pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
+
     PrometheusBuilder::new().install_recorder()
 }
 

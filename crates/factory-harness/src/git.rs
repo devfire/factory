@@ -3,6 +3,12 @@ use std::path::Path;
 use tokio::process::Command;
 
 /// Clones `repo_url` into `dest` and checks out `commit_or_ref` (handling both commit SHAs and `refs/...`).
+///
+/// # Errors
+///
+/// Returns `HarnessError::WorkspaceFailed` if `repo_url` or `commit_or_ref`
+/// starts with `-`, if `git` cannot be spawned, or if the clone, fetch, or
+/// checkout command exits unsuccessfully.
 pub async fn checkout_revision(
     repo_url: &str,
     commit_or_ref: &str,
@@ -44,6 +50,12 @@ pub async fn checkout_revision(
 
 /// Stages any remaining uncommitted changes (if present), commits them, and pushes `HEAD` to `target_ref`.
 /// Returns the resulting commit SHA.
+///
+/// # Errors
+///
+/// Returns `HarnessError::WorkspaceFailed` if `target_ref` starts with `-`,
+/// if `git` cannot be spawned, or if the status, add, commit, rev-parse, or
+/// push command exits unsuccessfully.
 pub async fn publish_revision(
     worktree: &Path,
     target_ref: &str,
@@ -101,7 +113,7 @@ async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String, HarnessErr
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(HarnessError::WorkspaceFailed {
-            message: format!("git {:?} failed: {stderr}", args),
+            message: format!("git {args:?} failed: {stderr}"),
             retryable: false,
         });
     }

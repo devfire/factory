@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use super::CostUsd;
 
 /// Finite resource budgets enforced per workflow run.
+// Serialized `max_*` field names are the persisted limits/API contract; renaming would break stored data.
+#[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawRunLimits")]
 pub struct RunLimits {
@@ -17,6 +19,8 @@ pub struct RunLimits {
 
 // Stored in PostgreSQL `limits_json`; intentionally omits `deny_unknown_fields`
 // for forward compatibility with stored rows across schema additions.
+// Mirrors the serialized `max_*` names of `RunLimits` for deserialization; see its allow.
+#[allow(clippy::struct_field_names)]
 #[derive(Deserialize)]
 struct RawRunLimits {
     max_transitions: u32,
@@ -51,6 +55,12 @@ impl RunLimits {
     pub const MAX_WALL_CLOCK_SECONDS_CAP: u64 = 2_592_000;
 
     /// Constructs validated run limits, enforcing finite positive bounds and upper caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidRunLimits` when any limit is zero (except
+    /// `max_repair_iterations`, which may be zero) or exceeds its `*_CAP` bound,
+    /// including a zero or over-cap `max_cost_usd`.
     pub fn new(
         max_transitions: u32,
         max_agent_invocations: u32,
@@ -168,6 +178,8 @@ impl Default for RunLimits {
 }
 
 /// Builder for [`RunLimits`] initialized with default budgets; validated on [`Self::build`].
+// Setter/field names mirror the serialized `max_*` limits contract; see `RunLimits`.
+#[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone)]
 #[must_use = "call .build() to validate and construct RunLimits"]
 pub struct RunLimitsBuilder {
@@ -231,6 +243,10 @@ impl RunLimitsBuilder {
         self
     }
 
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidRunLimits` under the same conditions as
+    /// [`RunLimits::new`] when a builder value is zero or exceeds its cap.
     pub fn build(self) -> Result<RunLimits, DomainError> {
         RunLimits::new(
             self.max_transitions,

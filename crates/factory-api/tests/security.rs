@@ -16,7 +16,7 @@ use tower::ServiceExt;
 #[test]
 fn api_key_store_fails_closed_and_redacts_debug() {
     assert_eq!(
-        ApiKeyStore::from_spec(&SecretString::from("".to_owned())).unwrap_err(),
+        ApiKeyStore::from_spec(&SecretString::from(String::new())).unwrap_err(),
         AuthConfigError::EmptyKeyStore
     );
     assert_eq!(

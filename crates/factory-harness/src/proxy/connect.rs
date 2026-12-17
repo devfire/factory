@@ -8,6 +8,8 @@ use super::egress::is_blocked_egress_ip;
 use super::grant::grant_for;
 use super::server::error_response;
 
+// Cohesive CONNECT validation/resolution/tunnel sequence; splitting it would scatter the validated target across helpers.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_connect(
     state: Arc<ProxyState>,
     digest: [u8; 32],

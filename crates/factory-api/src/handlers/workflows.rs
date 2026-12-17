@@ -6,6 +6,11 @@ use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::ApiJson;
 
 /// Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `422` if the workflow YAML fails DSL parsing/validation or if
+/// its canonical SHA-256 digest cannot be computed.
 #[utoipa::path(
     post,
     path = "/v1/workflows/validate",

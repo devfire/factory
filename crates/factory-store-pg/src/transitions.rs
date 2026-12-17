@@ -28,6 +28,8 @@ struct UpdatedRunBudgets {
 }
 
 impl PgStore {
+    // Cohesive single-transaction fenced task completion; splitting it would fragment the atomic SQL flow.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn complete_task_fenced_impl(
         &self,
         transition: CompleteTaskTransition,

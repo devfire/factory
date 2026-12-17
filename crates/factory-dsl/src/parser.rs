@@ -31,6 +31,12 @@ fn workflow_parse_options() -> serde_saphyr::Options {
 }
 
 /// Parses a workflow YAML string after enforcing `MAX_WORKFLOW_YAML_BYTES`.
+///
+/// # Errors
+///
+/// Returns [`DslError::InputTooLarge`] when `yaml` exceeds `MAX_WORKFLOW_YAML_BYTES`,
+/// or [`DslError::YamlParse`] when the input is not valid workflow YAML under the
+/// parser options (for example malformed YAML, duplicate keys, or exceeded parser budgets).
 pub fn parse_str(yaml: &str) -> Result<WorkflowDef, DslError> {
     if yaml.len() > MAX_WORKFLOW_YAML_BYTES {
         return Err(DslError::InputTooLarge {
@@ -42,6 +48,13 @@ pub fn parse_str(yaml: &str) -> Result<WorkflowDef, DslError> {
 }
 
 /// Parses a workflow YAML stream, reading at most `MAX_WORKFLOW_YAML_BYTES + 1` bytes.
+///
+/// # Errors
+///
+/// Returns [`DslError::Io`] when reading from `reader` fails or the bytes read are not
+/// valid UTF-8, [`DslError::InputTooLarge`] when more than `MAX_WORKFLOW_YAML_BYTES`
+/// bytes are read, or [`DslError::YamlParse`] when the decoded text is not valid
+/// workflow YAML (see [`parse_str`]).
 pub fn parse_reader<R: Read>(reader: R) -> Result<WorkflowDef, DslError> {
     let cap = (MAX_WORKFLOW_YAML_BYTES as u64).saturating_add(1);
     let mut buf = Vec::new();
@@ -61,6 +74,12 @@ pub fn parse_reader<R: Read>(reader: R) -> Result<WorkflowDef, DslError> {
 }
 
 /// Parses and validates a workflow YAML string in a single step.
+///
+/// # Errors
+///
+/// Returns the [`parse_str`] errors ([`DslError::InputTooLarge`] or
+/// [`DslError::YamlParse`]) when parsing fails, or [`DslError::UnsupportedVersion`]
+/// or [`DslError::Validation`] when the parsed definition fails [`validate`].
 pub fn parse_and_validate(yaml: &str) -> Result<WorkflowDef, DslError> {
     let def = parse_str(yaml)?;
     validate(&def)?;
@@ -68,6 +87,13 @@ pub fn parse_and_validate(yaml: &str) -> Result<WorkflowDef, DslError> {
 }
 
 /// Parses and validates a workflow YAML stream with bounded memory (`MAX + 1`).
+///
+/// # Errors
+///
+/// Returns the [`parse_reader`] errors ([`DslError::Io`], [`DslError::InputTooLarge`],
+/// or [`DslError::YamlParse`]) when reading or parsing fails, or
+/// [`DslError::UnsupportedVersion`] or [`DslError::Validation`] when the parsed
+/// definition fails [`validate`].
 pub fn parse_and_validate_reader<R: Read>(reader: R) -> Result<WorkflowDef, DslError> {
     let def = parse_reader(reader)?;
     validate(&def)?;

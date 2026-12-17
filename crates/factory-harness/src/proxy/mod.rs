@@ -20,7 +20,7 @@
 //! usage from streamed and non-streamed responses (provider SSE dialects
 //! included, without buffering bodies), prices it against the built-in
 //! pricing table below, and prefers provider-reported USD (`usage.cost`,
-//! e.g. OpenRouter) where present. The harness reconciles this against
+//! e.g. `OpenRouter`) where present. The harness reconciles this against
 //! `omp`'s self-reported stdout cost — a compromised agent can spoof the
 //! latter, so it may only ever *raise* the recorded cost, never lower it
 //! below the proxy's known floor (see `bwrap`). Models missing from the
@@ -118,6 +118,11 @@ pub struct CredentialProxy {
 impl CredentialProxy {
     /// Creates the proxy. Nothing is bound; call
     /// [`TokenGuard::serve_task_socket`] per task to serve a grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::Client` if the internal HTTP client (configured
+    /// to never follow redirects) cannot be built.
     pub fn new(configs: Vec<ProviderConfig>) -> Result<Self, ProxyError> {
         let providers: Vec<Provider> = configs.iter().map(|c| c.provider).collect();
         let state = Arc::new(ProxyState {
@@ -166,6 +171,11 @@ impl CredentialProxy {
 
     /// Mints a per-task token valid for `ttl` (callers pass the remaining
     /// time to the task deadline). Dropping the returned guard revokes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::Random` if 32 random bytes for the token cannot
+    /// be read from `/dev/urandom`.
     #[allow(clippy::too_many_arguments)]
     pub fn mint(
         &self,

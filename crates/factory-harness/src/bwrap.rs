@@ -60,9 +60,10 @@ pub struct BubblewrapConfig {
 
 impl Default for BubblewrapConfig {
     fn default() -> Self {
-        let default_omp = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".local/bin/omp"))
-            .unwrap_or_else(|| PathBuf::from("/usr/local/bin/omp"));
+        let default_omp = std::env::var_os("HOME").map_or_else(
+            || PathBuf::from("/usr/local/bin/omp"),
+            |h| PathBuf::from(h).join(".local/bin/omp"),
+        );
         Self {
             bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
             omp_bin: default_omp,
@@ -134,6 +135,8 @@ impl BubblewrapRunner {
 
 #[async_trait]
 impl HarnessRunner for BubblewrapRunner {
+    // Cohesive sandbox setup/execution/teardown sequence; splitting it would scatter shared state across helpers.
+    #[allow(clippy::too_many_lines)]
     async fn execute(
         &self,
         req: HarnessRequest,

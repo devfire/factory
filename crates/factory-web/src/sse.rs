@@ -49,7 +49,15 @@ fn is_terminal(status: &RunStatus) -> bool {
 }
 
 /// Streams append-only `run_events` over SSE, replaying from `Last-Event-ID` or `after_seq`.
+///
+/// # Errors
+///
+/// Returns `ApiError` with an unprocessable status when `Last-Event-ID` is not
+/// an integer or `after_seq` is negative, and the store-derived `ApiError`
+/// when the run lookup fails (for example, the run does not exist or the
+/// backend is unavailable).
 pub async fn stream_run_events(
+
     State(state): State<WebState>,
     Path(run_id): Path<Uuid>,
     headers: HeaderMap,

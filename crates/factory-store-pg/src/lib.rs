@@ -45,7 +45,12 @@ impl PgStore {
         &self.pool
     }
 
-    /// Runs embedded SQLx migrations against the configured PostgreSQL database.
+    /// Runs embedded `SQLx` migrations against the configured PostgreSQL database.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` wrapping the migration error when the
+    /// embedded migrations fail to run against the configured database.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         sqlx::migrate!("./migrations")
             .run(&self.pool)
@@ -57,7 +62,13 @@ impl PgStore {
     }
 
     /// Lightweight connectivity check for `/health/ready`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` when the `SELECT 1` connectivity probe fails,
+    /// for example because the database is unreachable.
     pub async fn ping(&self) -> Result<(), StoreError> {
+
         sqlx::query("SELECT 1")
             .execute(&self.pool)
             .await

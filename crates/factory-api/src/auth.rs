@@ -20,6 +20,12 @@ const MIN_TOKEN_LEN: usize = 8;
 pub struct Principal(String);
 
 impl Principal {
+    /// Parses a principal identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthConfigError::InvalidPrincipal`] if the trimmed value is empty, longer than
+    /// 64 characters, or contains characters other than ASCII alphanumerics, `-`, `_`, or `.`.
     pub fn parse(raw: &str) -> Result<Self, AuthConfigError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_PRINCIPAL_LEN {
@@ -85,6 +91,13 @@ impl ApiKeyStore {
     /// Parses a comma-separated `principal:token` specification and hashes tokens immediately.
     ///
     /// Fails closed if the spec is empty or any entry is malformed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthConfigError::EmptyKeyStore`] if no non-empty entries are present,
+    /// [`AuthConfigError::MalformedEntry`] if an entry lacks the `principal:token` separator,
+    /// [`AuthConfigError::InvalidPrincipal`] if a principal fails [`Principal::parse`], or
+    /// [`AuthConfigError::TokenTooShort`] if a token is shorter than the minimum length.
     pub fn from_spec(spec: &SecretString) -> Result<Self, AuthConfigError> {
         let mut entries = Vec::new();
         for raw_entry in spec.expose_secret().split(',') {

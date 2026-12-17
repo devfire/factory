@@ -145,7 +145,9 @@ async fn omp_completes_through_credential_proxy() {
     );
     assert!(stdout.contains("PROXY_OK"), "unexpected omp stdout: {stdout}");
     assert!(!stdout.contains(REAL_KEY));
-    let _ = bridge.kill();
-    let _ = bridge.wait();
+    let kill_result = bridge.kill();
+    drop(kill_result);
+    let wait_result = bridge.wait();
+    drop(wait_result);
     drop(guard);
 }

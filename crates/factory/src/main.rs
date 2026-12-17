@@ -20,17 +20,17 @@ struct Cli {
 
 #[derive(Debug, Args)]
 pub(crate) struct DbArgs {
-    /// PostgreSQL connection string (or DATABASE_URL env var).
+    /// PostgreSQL connection string (or `DATABASE_URL` env var).
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: String,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct ApiClientArgs {
-    /// Control-plane HTTP API base URL (or FACTORY_API_URL env var).
+    /// Control-plane HTTP API base URL (or `FACTORY_API_URL` env var).
     #[arg(long, env = "FACTORY_API_URL", default_value = "http://127.0.0.1:8080")]
     pub api_url: String,
-    /// Bearer API key for authenticating to the control-plane API (or FACTORY_API_KEY env var).
+    /// Bearer API key for authenticating to the control-plane API (or `FACTORY_API_KEY` env var).
     #[arg(long, env = "FACTORY_API_KEY")]
     pub api_key: String,
 }
@@ -70,22 +70,22 @@ pub(crate) struct WorkerArgs {
     pub bridge_bin: Option<PathBuf>,
     /// Comma-separated extra egress endpoints (host[:port], `*.suffix`
     /// wildcards allowed) sandboxed tasks may reach through the credential
-    /// proxy, e.g. MCP server endpoints (or FACTORY_EGRESS_ALLOWLIST).
+    /// proxy, e.g. MCP server endpoints (or `FACTORY_EGRESS_ALLOWLIST`).
     #[arg(long, env = "FACTORY_EGRESS_ALLOWLIST")]
     pub egress_allowlist: Option<String>,
     /// Hard per-task cap on LLM requests through the credential proxy
-    /// (or FACTORY_PROXY_MAX_REQUESTS).
+    /// (or `FACTORY_PROXY_MAX_REQUESTS`).
     #[arg(long, env = "FACTORY_PROXY_MAX_REQUESTS", default_value_t = 512)]
     pub proxy_max_requests: u64,
     /// Hard per-task cap on concurrent in-flight LLM requests through the
-    /// credential proxy (or FACTORY_PROXY_MAX_CONCURRENT).
+    /// credential proxy (or `FACTORY_PROXY_MAX_CONCURRENT`).
     #[arg(long, env = "FACTORY_PROXY_MAX_CONCURRENT", default_value_t = 8)]
     pub proxy_max_concurrent: u32,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run embedded PostgreSQL schema migrations (requires DATABASE_URL).
+    /// Run embedded PostgreSQL schema migrations (requires `DATABASE_URL`).
     Migrate {
         #[command(flatten)]
         db: DbArgs,
@@ -99,14 +99,14 @@ enum Commands {
         #[command(flatten)]
         worker: WorkerArgs,
     },
-    /// Start the HTTP control-plane API & Web UI server (requires DATABASE_URL and FACTORY_API_KEYS).
+    /// Start the HTTP control-plane API & Web UI server (requires `DATABASE_URL` and `FACTORY_API_KEYS`).
     Serve {
         #[command(flatten)]
         db: DbArgs,
         #[command(flatten)]
         serve: ServeArgs,
     },
-    /// Start an active-active task worker replica (requires DATABASE_URL).
+    /// Start an active-active task worker replica (requires `DATABASE_URL`).
     Worker {
         #[command(flatten)]
         db: DbArgs,
@@ -175,7 +175,7 @@ enum Commands {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
-    /// Print paginated append-only run_events for a run via the control-plane API.
+    /// Print paginated append-only `run_events` for a run via the control-plane API.
     Events {
         #[command(flatten)]
         api: ApiClientArgs,

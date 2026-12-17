@@ -22,7 +22,7 @@ const fn price(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Mo
 }
 
 /// List-price table used to price token usage the provider did not already
-/// price itself (only OpenRouter reports USD). **Drifts**: providers change
+/// price itself (only `OpenRouter` reports USD). **Drifts**: providers change
 /// prices and add models — review against provider pricing pages when
 /// adding models; unpriced models fall back to `omp`'s self-reported cost
 /// (documented gap, flagged via `GrantUsageSnapshot::cost_authoritative`).

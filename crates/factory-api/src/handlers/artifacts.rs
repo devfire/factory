@@ -10,6 +10,11 @@ use crate::dto::{ArtifactListResponse, ArtifactSummaryResponse};
 use crate::error::{ApiError, ProblemDetails, RequestId};
 
 /// List artifact metadata for a workflow run without loading binary bodies.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `404` if the run is not found, or with the store-mapped status
+/// (including `500` for storage failures) if the run lookup or artifact listing fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/artifacts",
@@ -51,6 +56,12 @@ pub async fn list_artifacts(
 }
 
 /// Download raw artifact bytes for a workflow run.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `404` if the artifact is not found or belongs to a different
+/// run than the path specifies, or with the store-mapped status (including `500` for storage
+/// failures) if the artifact lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/artifacts/{artifact_id}",

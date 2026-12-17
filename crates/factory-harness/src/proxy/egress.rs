@@ -24,6 +24,14 @@ impl EgressHost {
     /// Parses `host`, `host:port`, `*.suffix`, or `*.suffix:port`.
     /// IPv6 literals take the bracketed form (`[::1]:443`) or stand alone
     /// without a port.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::InvalidEgress` if the entry is empty or contains
+    /// a path, query, fragment, userinfo, `%`, or whitespace; uses a partial
+    /// or bare wildcard; has port `0` or an unparsable port; is neither a
+    /// valid IP literal nor a valid DNS name; or is a wildcard whose suffix
+    /// has fewer than two labels.
     pub fn parse(raw: &str) -> Result<Self, ProxyError> {
         let raw = raw.trim();
         let invalid = || ProxyError::InvalidEgress(raw.to_owned());
@@ -105,6 +113,11 @@ impl EgressHost {
 }
 
 /// Parses a comma-separated egress allowlist (`host[:port]` entries).
+///
+/// # Errors
+///
+/// Returns `ProxyError::InvalidEgress` if any non-empty comma-separated
+/// entry fails [`EgressHost::parse`].
 pub fn parse_egress_allowlist(csv: &str) -> Result<Vec<EgressHost>, ProxyError> {
     csv.split(',')
         .map(str::trim)

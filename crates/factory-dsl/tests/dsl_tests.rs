@@ -3,6 +3,7 @@ use factory_dsl::{
     parse_and_validate, parse_and_validate_reader, parse_str,
 };
 use serde_json::json;
+use std::fmt::Write as _;
 
 const WALKING_SKELETON_YAML: &str = include_str!("../../../examples/walking-skeleton.yaml");
 
@@ -219,12 +220,14 @@ fn enforces_parser_budget_against_nesting_and_alias_bombs() {
     );
     for depth in 0..40 {
         let indent = "  ".repeat(depth + 5);
-        deeply_nested.push_str(&format!("{indent}not:\n"));
+        writeln!(deeply_nested, "{indent}not:").unwrap();
     }
     let leaf_indent = "  ".repeat(45);
-    deeply_nested.push_str(&format!(
+    write!(
+        deeply_nested,
         "{leaf_indent}boolean_equals:\n{leaf_indent}  variable: $.ok\n{leaf_indent}  value: true\n"
-    ));
+    )
+    .unwrap();
     assert!(deeply_nested.len() < MAX_WORKFLOW_YAML_BYTES);
     let err = parse_str(&deeply_nested).unwrap_err();
     assert!(

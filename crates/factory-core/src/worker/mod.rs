@@ -88,6 +88,14 @@ impl Worker {
     }
 
     /// Runs the polling & execution loop until `cancel` is triggered, then drains in-flight tasks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` when claiming a task fails fatally (non-retryable
+    /// error or exhausted claim retries), or when an in-flight task returns a
+    /// store error while draining on shutdown.
+    // Cohesive polling loop (sweep, claim, spawn, drain); splitting would obscure cancellation and permit ownership.
+    #[allow(clippy::too_many_lines)]
     pub async fn run_until_cancelled(&self, cancel: CancellationToken) -> Result<(), StoreError> {
         let semaphore = Arc::new(Semaphore::new(self.deps.config.max_concurrent_tasks.get()));
         let mut join_set: JoinSet<Result<(), StoreError>> = JoinSet::new();
@@ -207,6 +215,10 @@ impl Worker {
     }
 
     /// Runs a single lock-free maintenance sweep (reclaim expired leases, promote retries, expire approvals/runs).
+    ///
+    /// # Errors
+    ///
+    /// Propagates `StoreError` from the store's maintenance sweep.
     pub async fn sweep_once(&self) -> Result<SweepReport, StoreError> {
         self.deps
             .store
@@ -215,6 +227,11 @@ impl Worker {
     }
 
     /// Claims and executes at most one ready task (useful in tests and single-shot CLI runs).
+    ///
+    /// # Errors
+    ///
+    /// Propagates `StoreError` when claiming the next task or executing the
+    /// claimed task fails.
     pub async fn step_once(&self, cancel: CancellationToken) -> Result<bool, StoreError> {
         let now = self.deps.clock.now();
         let Some(claimed) = self
@@ -407,9 +424,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains(&transition.task_id);
-            if should_panic {
-                panic!("simulated worker task panic");
-            }
+            assert!(!should_panic, "simulated worker task panic");
             tokio::task::yield_now().await;
             self.completed_count.fetch_add(1, Ordering::SeqCst);
             Ok(())

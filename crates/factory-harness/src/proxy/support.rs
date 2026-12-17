@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use factory_core::model::CostUsd;
 
 use super::REDACTED;
@@ -35,14 +37,17 @@ pub fn reconcile_task_cost(
 pub fn render_models_yml(proxy_base_url: &str, token: &str, providers: &[Provider]) -> String {
     let mut out = String::from("providers:\n");
     for provider in providers {
-        out.push_str(&format!(
+        // Writing to a `String` is infallible.
+        let write_result = write!(
+            out,
             "  {}:\n    baseUrl: {}/{}{}\n    apiKey: {}\n",
             provider.segment(),
             proxy_base_url,
             provider.segment(),
             provider.base_url_suffix(),
             token
-        ));
+        );
+        debug_assert!(write_result.is_ok(), "writing to a String cannot fail");
     }
     out
 }

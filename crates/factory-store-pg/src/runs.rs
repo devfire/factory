@@ -11,7 +11,10 @@ use crate::db::{
 };
 
 impl PgStore {
+    // Cohesive single-transaction idempotent run creation; splitting it would fragment the atomic SQL flow.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn create_run_idempotent_impl(
+
         &self,
         principal: &str,
         idempotency_key: &IdempotencyKey,

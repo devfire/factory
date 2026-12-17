@@ -12,6 +12,12 @@ use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::{ApiJson, extract_idempotency_key};
 
 /// Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for a run.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `404` if the run, its latest approval, or the plan artifact is
+/// not found, or with the store-mapped status (including `500` for storage failures) if a
+/// run, approval, or artifact lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/plan",
@@ -67,6 +73,13 @@ pub async fn get_plan(
 /// Approve or reject the pending approval gate for a workflow run.
 ///
 /// The reviewer identity is always derived from the authenticated Bearer principal.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
+/// `422` if the decision body cannot be converted, `404` if the run is not found, or the
+/// store-mapped status (including `409` for no pending gate or an idempotency conflict and
+/// `500` for storage failures) if recording the decision fails.
 #[utoipa::path(
     post,
     path = "/v1/runs/{run_id}/approvals/decision",

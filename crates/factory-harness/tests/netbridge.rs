@@ -30,14 +30,14 @@ fn spawn_bridge(socket: &std::path::Path, command: &[&str]) -> (Child, u16) {
         .arg("--")
         .args(command)
         .spawn()
-        .expect("spawn netbridge");
+        .unwrap_or_else(|e| panic!("spawn netbridge: {e}"));
     (child, port)
 }
 
 fn wait_timeout(child: &mut Child, timeout: Duration) -> ExitStatus {
     let start = Instant::now();
     loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
+        if let Some(status) = child.try_wait().unwrap_or_else(|e| panic!("try_wait: {e}")) {
             return status;
         }
         assert!(
@@ -88,7 +88,8 @@ fn connection_is_forwarded_to_unix_socket() {
     conn.read_exact(&mut out).expect("read pong");
     assert_eq!(&out, b"pong");
     bridge.kill().expect("kill bridge");
-    let _ = bridge.wait();
+    let wait_result = bridge.wait();
+    drop(wait_result);
 }
 
 #[cfg(unix)]

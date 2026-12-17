@@ -15,6 +15,13 @@ pub const MAX_ARTIFACT_REFS: usize = 32;
 pub const MAX_ARGV_LEN: usize = 64;
 
 /// Validates a parsed [`WorkflowDef`] for schema version, bounds, safety, and graph soundness.
+///
+/// # Errors
+///
+/// Returns [`DslError::UnsupportedVersion`] when `def.version` is not the supported
+/// schema version, or [`DslError::Validation`] listing every collected issue when
+/// names, state bounds, transitions, task/choice/wait constraints, artifact paths,
+/// or graph reachability are invalid.
 pub fn validate(def: &WorkflowDef) -> Result<(), DslError> {
     if def.version != SUPPORTED_VERSION {
         return Err(DslError::UnsupportedVersion {

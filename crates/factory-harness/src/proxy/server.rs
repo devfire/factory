@@ -29,6 +29,8 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response<Body
 /// Request path for per-task Unix sockets only. The socket's grant
 /// (`digest`) implicitly authenticates every connection on it; there is no
 /// token-header auth and no shared TCP listener.
+// Cohesive route/auth/cap/forward sequence for one request; splitting it would scatter per-request grant state across helpers.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn process_request(
     state: Arc<ProxyState>,
     digest: [u8; 32],
@@ -72,7 +74,7 @@ pub(crate) async fn process_request(
     // under a short std Mutex; the guard is never held across an await.
     let grant = match grant_for(&state, &digest) {
         Ok(g) => g,
-        Err(resp) => return resp,
+        Err(error_resp) => return error_resp,
     };
     if !grant.providers.contains(&provider) {
         return error_response(StatusCode::FORBIDDEN, "provider not allowed for this task");
@@ -108,9 +110,8 @@ pub(crate) async fn process_request(
         );
     };
 
-    let body_bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    let Ok(body_bytes) = to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     };
     let body_json: Option<serde_json::Value> = if body_bytes.is_empty() {
         None
@@ -160,13 +161,12 @@ pub(crate) async fn process_request(
     }
     provider.inject_auth(&mut upstream_headers, &config.api_key);
 
-    let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
-        Ok(m) => m,
-        Err(_) => return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method"),
+    let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method");
     };
     // In-flight cancellation: dropping the TokenGuard (task end, cancel, or
     // deadline) aborts the upstream send immediately.
-    let send = state
+    let send_fut = state
         .client
         .request(method, url)
         .headers(upstream_headers)
@@ -179,7 +179,7 @@ pub(crate) async fn process_request(
                 "request cancelled",
             );
         }
-        sent = send => match sent {
+        sent = send_fut => match sent {
             Ok(r) => r,
             Err(err) => {
                 // Sanitized: never echo upstream URLs/headers (which could

@@ -12,7 +12,7 @@ use serde::Deserialize;
 const MAX_AUTH_HEADER_BYTES: usize = 512;
 const MAX_SESSION_COOKIE_BYTES: usize = 1024;
 
-/// Name of the HttpOnly cookie carrying the UI session.
+/// Name of the `HttpOnly` cookie carrying the UI session.
 pub const SESSION_COOKIE: &str = "factory_session";
 /// Session lifetime: long enough for a working shift, short enough that a
 /// leaked cookie is not a permanent credential.
@@ -134,7 +134,8 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = Option::<String>::deserialize(deserializer)?;
-    Ok(matches!(raw.as_deref(), Some("1") | Some("true")))
+    Ok(matches!(raw.as_deref(), Some("1" | "true")))
+
 }
 
 #[derive(Debug, Deserialize)]

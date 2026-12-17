@@ -72,7 +72,7 @@ impl Provider {
     /// Whether `(method, rest)` is an allowed upstream route for this
     /// provider. Exact (method, path) allowlist — no prefix joining: the
     /// only parameterized segment is a single validated model id (plus
-    /// OpenRouter's slash-carrying discovery ids, GET only). Generation
+    /// `OpenRouter`'s slash-carrying discovery ids, GET only). Generation
     /// routes are POST-only, discovery (`models`) routes GET-only; the
     /// model allowlist check happens separately.
     pub(crate) fn route_allowed(self, method: &Method, rest: &str, query: Option<&str>) -> bool {
@@ -117,7 +117,7 @@ impl Provider {
                 .is_some_and(Self::is_id_segment))
     }
 
-    /// OpenRouter model ids contain `/` (`vendor/model`); discovery only.
+    /// `OpenRouter` model ids contain `/` (`vendor/model`); discovery only.
     fn is_openrouter_models_route(rest: &str) -> bool {
         rest == "api/v1/models"
             || rest

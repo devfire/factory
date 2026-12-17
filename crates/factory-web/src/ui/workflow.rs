@@ -123,9 +123,9 @@ fn stages<'a>(
         for (index, target) in targets.iter().enumerate() {
             let primary = match state {
                 StateDef::Task(task) => task.next.is_some(),
-                StateDef::Choice(_) => false,
+                StateDef::Choice(_) | StateDef::Succeed(_) | StateDef::Fail(_) => false,
                 StateDef::Pass(_) | StateDef::WaitForApproval(_) => true,
-                StateDef::Succeed(_) | StateDef::Fail(_) => false,
+
             };
             if index == 0 && connected && primary {
                 continue;

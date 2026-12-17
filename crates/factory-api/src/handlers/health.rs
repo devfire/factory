@@ -43,7 +43,7 @@ pub async fn readyz(State(state): State<ApiState>) -> Response {
     }
 }
 
-/// Serves the generated OpenAPI 3.1.0 specification as YAML (`GET /openapi.yaml`).
+/// Serves the generated `OpenAPI` 3.1.0 specification as YAML (`GET /openapi.yaml`).
 pub async fn openapi_yaml(State(yaml): State<Arc<String>>) -> Response {
     let mut response = (StatusCode::OK, (*yaml).clone()).into_response();
     response.headers_mut().insert(
@@ -53,7 +53,7 @@ pub async fn openapi_yaml(State(yaml): State<Arc<String>>) -> Response {
     response
 }
 
-/// Serves the generated OpenAPI 3.1.0 specification as JSON (`GET /openapi.json`).
+/// Serves the generated `OpenAPI` 3.1.0 specification as JSON (`GET /openapi.json`).
 pub async fn openapi_json(State(json): State<Arc<String>>) -> Response {
     let mut response = (StatusCode::OK, (*json).clone()).into_response();
     response.headers_mut().insert(

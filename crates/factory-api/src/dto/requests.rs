@@ -63,6 +63,14 @@ pub struct CreateRunApiRequest {
 }
 
 impl CreateRunApiRequest {
+    /// Converts this wire request into a validated domain request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::Invalid`] if `repo_url` or `base_commit_sha` fail their
+    /// validators, if `prompt`, `workflow_name`, or `workflow_yaml` are empty or oversized, if
+    /// the workflow YAML fails DSL parsing/validation, if `model` or any `verify_command`
+    /// argument is empty or oversized, or if any supplied run limit is out of range.
     pub fn into_domain(self, allow_local_repos: bool) -> Result<CreateRunRequest, ValidationError> {
         validate_repo_url(&self.repo_url, allow_local_repos)?;
         validate_base_commit_sha(&self.base_commit_sha)?;
@@ -208,6 +216,13 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
 
 /// Validates `repo_url` against option injection, control characters, embedded HTTPS credentials,
 /// and (unless `allow_local_repos` is enabled) remote scheme allowlisting.
+///
+/// # Errors
+///
+/// Returns [`ValidationError::Invalid`] if the URL is empty or oversized, starts with `-`,
+/// contains whitespace/control characters, uses an unsupported scheme, embeds credentials or
+/// lacks a host for `https`/`ssh`, or is neither a valid scp-like remote nor (when
+/// `allow_local_repos` is enabled) a local path.
 pub fn validate_repo_url(repo_url: &str, allow_local_repos: bool) -> Result<(), ValidationError> {
     if repo_url.is_empty() || repo_url.len() > MAX_REPO_URL_BYTES {
         return Err(ValidationError::Invalid(format!(
@@ -303,6 +318,12 @@ fn is_valid_scp_ssh_remote(raw: &str) -> bool {
 }
 
 /// Validates `base_commit_sha` as a 40/64-char ASCII hex SHA or a safe `refs/...` name.
+///
+/// # Errors
+///
+/// Returns [`ValidationError::Invalid`] if the value is empty, longer than 256 bytes, starts
+/// with `-`, is neither a 40/64-char hex SHA nor a `refs/...` name, or the ref contains `..`,
+/// `//`, a leading/trailing `/`, a trailing `.`, or disallowed characters.
 pub fn validate_base_commit_sha(commit: &str) -> Result<(), ValidationError> {
     if commit.is_empty() || commit.len() > 256 || commit.starts_with('-') {
         return Err(ValidationError::Invalid(

@@ -14,7 +14,7 @@ async fn injects_real_key_and_forwards_allowed_model() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
     let auth = format!("Bearer {}", guard.token());
     let (status, _) = socket_request(
         socket.path(),
@@ -37,7 +37,7 @@ async fn rejects_non_allowlisted_model() {
         .expect(0)
         .mount(&upstream)
         .await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
     let auth = format!("Bearer {}", guard.token());
     let (status, _) = socket_request(
         socket.path(),
@@ -59,7 +59,7 @@ async fn revoked_and_expired_tokens_are_rejected() {
         .expect(0)
         .mount(&upstream)
         .await;
-    let (proxy, guard, socket) = start_proxy(&upstream).await;
+    let (proxy, guard, socket) = start_proxy(&upstream);
     let socket_path = socket.path().to_path_buf();
     drop(guard);
     // Revoked: the guard's socket is aborted on drop, so no request can
@@ -96,7 +96,7 @@ async fn revoked_and_expired_tokens_are_rejected() {
 #[tokio::test]
 async fn rejects_disallowed_route() {
     let upstream = MockServer::start().await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
     let auth = format!("Bearer {}", guard.token());
     let (status, _) = socket_request(
         socket.path(),
@@ -112,7 +112,7 @@ async fn rejects_disallowed_route() {
 #[tokio::test]
 async fn rejects_traversal_encoded_and_wrong_method_routes() {
     let upstream = MockServer::start().await;
-    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
     let auth = format!("Bearer {}", guard.token());
     for (method, path) in [
         ("POST", "/openai/v1/files"),

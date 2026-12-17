@@ -83,6 +83,11 @@ impl TokenGuard {
     /// Connections are implicitly authenticated as this grant (the socket
     /// only exists inside one task's sandbox mount namespace); provider
     /// routes and allowlisted `CONNECT` tunnels need no token header.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::SocketBind` if the socket's parent directory
+    /// cannot be created or the Unix listener cannot be bound at `path`.
     pub fn serve_task_socket(&mut self, path: &Path) -> Result<(), ProxyError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| ProxyError::SocketBind {
@@ -90,7 +95,8 @@ impl TokenGuard {
                 source,
             })?;
         }
-        let _ = std::fs::remove_file(path);
+        // A stale socket file may not exist; the bind below reports any real failure to clear it.
+        drop(std::fs::remove_file(path));
         let listener =
             tokio::net::UnixListener::bind(path).map_err(|source| ProxyError::SocketBind {
                 path: path.to_path_buf(),

@@ -20,6 +20,10 @@ impl CostUsd {
     }
 
     /// Constructs a `CostUsd` from non-negative micro-USD.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidCost` when `micros` is negative.
     pub fn try_from_micros(micros: i64) -> Result<Self, DomainError> {
         if micros < 0 {
             return Err(DomainError::InvalidCost {
@@ -31,6 +35,13 @@ impl CostUsd {
 
     /// Converts a finite, non-negative USD `f64` from an external boundary (CLI / `omp` stdout)
     /// into exact micro-USD, rounding to the nearest micro-USD.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidCost` when `usd` is non-finite, negative, or
+    /// exceeds the `MAX_F64_USD` bound, or when the rounded micro-USD is negative.
+    // MICROS_PER_USD (1_000_000) is exactly representable in f64, well below 2^53.
+    #[allow(clippy::cast_precision_loss)]
     pub fn try_from_usd_f64(usd: f64) -> Result<Self, DomainError> {
         if !usd.is_finite() || usd < 0.0 || usd > Self::MAX_F64_USD {
             return Err(DomainError::InvalidCost {

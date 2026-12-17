@@ -58,6 +58,11 @@ pub struct NewArtifact {
 impl NewArtifact {
     /// Validates payload size against [`MAX_ARTIFACT_BYTES`], assigns an [`ArtifactId`],
     /// and computes the content SHA-256 digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::ArtifactTooLarge` when `body` exceeds
+    /// [`MAX_ARTIFACT_BYTES`] (or cannot fit in an `i32` length).
     pub fn new(
         logical_path: RelativeArtifactPath,
         content_type: impl Into<String>,

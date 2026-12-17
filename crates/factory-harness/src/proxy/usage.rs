@@ -83,7 +83,7 @@ impl GrantUsage {
 /// OpenAI/Google, `input` includes the cached subset in
 /// `cache_read_tokens`; for Anthropic it excludes cache tokens, which are
 /// reported separately). `reasoning_tokens` is informational: Anthropic and
-/// OpenAI already include it in `output_tokens`, Google reports it apart.
+/// `OpenAI` already include it in `output_tokens`, Google reports it apart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenUsage {
     pub input_tokens: u64,
