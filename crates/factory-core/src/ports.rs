@@ -4,10 +4,10 @@ use crate::ids::{
     RelativeArtifactPath, RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
 };
 use crate::model::{
-    ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, ClaimedTask,
-    CreateRunRequest, ExternalExecutionState, HarnessRequest, IdempotentOutcome,
-    MAX_ARTIFACT_BYTES, RunEvent, RunStatus, TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun,
-    WorkflowTask, WorkspaceRevision,
+    ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary,
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest,
+    ExternalExecutionState, HarnessRequest, IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent,
+    RunStatus, TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -40,7 +40,7 @@ pub struct CompleteTaskTransition {
     pub output_json: serde_json::Value,
     pub output_revision: Option<NewWorkspaceRevision>,
     pub artifacts: Vec<NewArtifact>,
-    pub cost_delta_usd: f64,
+    pub cost_delta_usd: CostUsd,
     pub active_seconds_delta: u64,
     pub next: NextRunAction,
 }
@@ -236,10 +236,10 @@ pub trait RunStore: Send + Sync + 'static {
     async fn record_attempt_finished(
         &self,
         attempt_id: AttemptId,
-        status: &str,
+        status: AttemptStatus,
         exit_code: Option<i32>,
-        cost_usd: Option<f64>,
-        error_kind: Option<&str>,
+        cost_usd: Option<CostUsd>,
+        error_kind: Option<AttemptErrorKind>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 

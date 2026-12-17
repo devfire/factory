@@ -5,8 +5,9 @@ use factory_core::ids::{
     StateName, TaskId, WorkerId,
 };
 use factory_core::model::{
-    ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, IdempotencyPolicy,
-    RunEvent, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, CostUsd,
+    IdempotencyPolicy, RunEvent, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask,
+    WorkspaceRevision,
 };
 use sqlx::FromRow;
 use sqlx::postgres::PgRow;
@@ -98,7 +99,7 @@ pub(crate) struct TaskStateInputRow {
 pub(crate) struct RunBudgetsRow {
     pub limits_json: serde_json::Value,
     pub active_seconds: i64,
-    pub cost_usd: f64,
+    pub cost_usd: i64,
 }
 
 #[derive(FromRow)]
@@ -137,7 +138,7 @@ struct RunRow {
     limits_json: serde_json::Value,
     transitions_count: i32,
     active_seconds: i64,
-    cost_usd: f64,
+    cost_usd: i64,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     wall_clock_deadline_at: DateTime<Utc>,
@@ -171,7 +172,7 @@ pub(crate) fn row_to_run(row: &PgRow) -> Result<WorkflowRun, StoreError> {
         limits,
         transitions_count: u32::try_from(r.transitions_count).unwrap_or(0),
         active_seconds: u64::try_from(r.active_seconds).unwrap_or(0),
-        cost_usd: r.cost_usd,
+        cost_usd: CostUsd::try_from_micros(r.cost_usd)?,
         created_at: r.created_at,
         updated_at: r.updated_at,
         wall_clock_deadline_at: r.wall_clock_deadline_at,

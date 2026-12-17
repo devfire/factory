@@ -97,11 +97,15 @@ pub async fn build_task_harness_request(
             require_approval_binding,
             publish_revision,
         } => {
-            let remaining_budget = claimed.run.limits.max_cost_usd() - claimed.run.cost_usd;
-            if !remaining_budget.is_finite() || remaining_budget <= 0.0 {
+            let remaining_budget = claimed
+                .run
+                .limits
+                .max_cost_usd()
+                .saturating_sub(claimed.run.cost_usd);
+            if remaining_budget.is_zero() {
                 return Err(StoreError::BudgetExceeded {
                     reason: format!(
-                        "max_cost_usd exceeded ({:.4} / {:.4})",
+                        "max_cost_usd exceeded ({} / {})",
                         claimed.run.cost_usd,
                         claimed.run.limits.max_cost_usd()
                     ),

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
-use factory_core::model::{IdempotencyPolicy, RunStatus};
+use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunStatus};
 use factory_core::ports::SweepReport;
 use uuid::Uuid;
 
@@ -53,11 +53,13 @@ impl PgStore {
             let policy = IdempotencyPolicy::try_from(row.idempotency_policy.as_str())?;
 
             sqlx::query(
-                "UPDATE task_attempts SET status = 'lease_expired', finished_at = $1 \
-                 WHERE task_id = $2 AND status = 'running'",
+                "UPDATE task_attempts SET status = $1, finished_at = $2 \
+                 WHERE task_id = $3 AND status = $4",
             )
+            .bind(AttemptStatus::LeaseExpired.as_db_str())
             .bind(now)
             .bind(tid.as_uuid())
+            .bind(AttemptStatus::Running.as_db_str())
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;

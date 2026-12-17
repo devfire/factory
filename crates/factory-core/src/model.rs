@@ -153,63 +153,189 @@ pub enum NetworkAccess {
     Enabled,
 }
 
-/// Concrete step kind in the Phase 1 walking-skeleton pipeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StepKind {
-    /// Run `omp` in YOLO mode to produce a plan artifact (`plan.md`) on a read-only workspace.
-    DraftPlan,
-    /// Human-in-the-loop approval gate bound to the generated plan artifact.
-    WaitForApproval,
-    /// Run `omp` in YOLO mode on a writable worktree using the approved plan.
-    Implement,
-    /// Run an offline verification command (e.g., `cargo test`) on the candidate revision.
-    Verify,
-    /// Publish the verified candidate revision to a Git branch/ref.
-    Publish,
+/// Durable execution status of a single task attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptStatus {
+    Running,
+    Completed,
+    Failed,
+    LeaseExpired,
 }
 
-impl StepKind {
+impl AttemptStatus {
     #[must_use]
-    pub const fn as_state_name(&self) -> &'static str {
+    pub const fn as_db_str(self) -> &'static str {
         match self {
-            Self::DraftPlan => "DraftPlan",
-            Self::WaitForApproval => "WaitForApproval",
-            Self::Implement => "Implement",
-            Self::Verify => "Verify",
-            Self::Publish => "Publish",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::LeaseExpired => "lease_expired",
+        }
+    }
+}
+
+impl TryFrom<&str> for AttemptStatus {
+    type Error = ParseEnumError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        match s {
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "lease_expired" => Ok(Self::LeaseExpired),
+            other => Err(ParseEnumError {
+                kind: "attempt_status",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Classification of why a task attempt failed before or during execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptErrorKind {
+    BudgetExceeded,
+    PrepareFailed,
+    HarnessError,
+}
+
+impl AttemptErrorKind {
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::BudgetExceeded => "BudgetExceeded",
+            Self::PrepareFailed => "PrepareFailed",
+            Self::HarnessError => "HarnessError",
+        }
+    }
+}
+
+impl TryFrom<&str> for AttemptErrorKind {
+    type Error = ParseEnumError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        match s {
+            "BudgetExceeded" => Ok(Self::BudgetExceeded),
+            "PrepareFailed" => Ok(Self::PrepareFailed),
+            "HarnessError" => Ok(Self::HarnessError),
+            other => Err(ParseEnumError {
+                kind: "attempt_error_kind",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Non-negative USD monetary amount stored as exact integer micro-USD (`1 USD = 1_000_000`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "i64", into = "i64")]
+pub struct CostUsd(i64);
+
+impl CostUsd {
+    pub const ZERO: Self = Self(0);
+    pub const MICROS_PER_USD: i64 = 1_000_000;
+    const MAX_F64_USD: f64 = 9_000_000_000_000.0;
+
+    /// Constructs a `CostUsd` from whole US dollars (`u32` cannot overflow `i64` micro-USD).
+    #[must_use]
+    pub const fn from_usd_whole(dollars: u32) -> Self {
+        Self((dollars as i64) * Self::MICROS_PER_USD)
+    }
+
+    /// Constructs a `CostUsd` from non-negative micro-USD.
+    pub fn try_from_micros(micros: i64) -> Result<Self, DomainError> {
+        if micros < 0 {
+            return Err(DomainError::InvalidCost {
+                reason: format!("cost micro-USD must be non-negative, got {micros}"),
+            });
+        }
+        Ok(Self(micros))
+    }
+
+    /// Converts a finite, non-negative USD `f64` from an external boundary (CLI / `omp` stdout)
+    /// into exact micro-USD, rounding to the nearest micro-USD.
+    pub fn try_from_usd_f64(usd: f64) -> Result<Self, DomainError> {
+        if !usd.is_finite() || usd < 0.0 || usd > Self::MAX_F64_USD {
+            return Err(DomainError::InvalidCost {
+                reason: format!(
+                    "cost_usd must be finite and in [0.0, {}], got {usd}",
+                    Self::MAX_F64_USD
+                ),
+            });
+        }
+        let scaled = (usd * (Self::MICROS_PER_USD as f64)).round();
+        #[allow(clippy::cast_possible_truncation)]
+        let micros = scaled as i64;
+        Self::try_from_micros(micros)
+    }
+
+    #[must_use]
+    pub const fn as_micros(self) -> i64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    #[must_use]
+    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(v) => Some(Self(v)),
+            None => None,
         }
     }
 
-    pub fn from_state_name(name: &str) -> Option<Self> {
-        match name {
-            "DraftPlan" => Some(Self::DraftPlan),
-            "WaitForApproval" => Some(Self::WaitForApproval),
-            "Implement" => Some(Self::Implement),
-            "Verify" => Some(Self::Verify),
-            "Publish" => Some(Self::Publish),
-            _ => None,
-        }
+    #[must_use]
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
     }
 
     #[must_use]
-    pub const fn idempotency_policy(&self) -> IdempotencyPolicy {
-        match self {
-            Self::DraftPlan | Self::WaitForApproval | Self::Implement | Self::Verify => {
-                IdempotencyPolicy::SafeToRepeat
-            }
-            Self::Publish => IdempotencyPolicy::RequiresReconciliation,
-        }
+    pub const fn saturating_sub(self, rhs: Self) -> Self {
+        let diff = self.0.saturating_sub(rhs.0);
+        Self(if diff < 0 { 0 } else { diff })
+    }
+}
+
+impl TryFrom<i64> for CostUsd {
+    type Error = DomainError;
+
+    fn try_from(micros: i64) -> Result<Self, Self::Error> {
+        Self::try_from_micros(micros)
+    }
+}
+
+impl From<CostUsd> for i64 {
+    fn from(cost: CostUsd) -> Self {
+        cost.0
+    }
+}
+
+impl std::iter::Sum for CostUsd {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::ZERO, Self::saturating_add)
+    }
+}
+
+impl std::fmt::Display for CostUsd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ten_thousandths = self.0.saturating_add(50) / 100;
+        let whole = ten_thousandths / 10_000;
+        let frac = ten_thousandths % 10_000;
+        write!(f, "{whole}.{frac:04}")
     }
 }
 
 /// Finite resource budgets enforced per workflow run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawRunLimits")]
 pub struct RunLimits {
     max_transitions: u32,
     max_agent_invocations: u32,
     max_repair_iterations: u32,
-    max_cost_usd: f64,
+    max_cost_usd: CostUsd,
     max_active_seconds: u64,
     max_wall_clock_seconds: u64,
 }
@@ -221,7 +347,7 @@ struct RawRunLimits {
     max_transitions: u32,
     max_agent_invocations: u32,
     max_repair_iterations: u32,
-    max_cost_usd: f64,
+    max_cost_usd: CostUsd,
     max_active_seconds: u64,
     max_wall_clock_seconds: u64,
 }
@@ -245,7 +371,7 @@ impl RunLimits {
     pub const MAX_TRANSITIONS_CAP: u32 = 1000;
     pub const MAX_AGENT_INVOCATIONS_CAP: u32 = 200;
     pub const MAX_REPAIR_ITERATIONS_CAP: u32 = 50;
-    pub const MAX_COST_USD_CAP: f64 = 10_000.0;
+    pub const MAX_COST_USD_CAP: CostUsd = CostUsd::from_usd_whole(10_000);
     pub const MAX_ACTIVE_SECONDS_CAP: u64 = 86_400;
     pub const MAX_WALL_CLOCK_SECONDS_CAP: u64 = 2_592_000;
 
@@ -254,7 +380,7 @@ impl RunLimits {
         max_transitions: u32,
         max_agent_invocations: u32,
         max_repair_iterations: u32,
-        max_cost_usd: f64,
+        max_cost_usd: CostUsd,
         max_active_seconds: u64,
         max_wall_clock_seconds: u64,
     ) -> Result<Self, DomainError> {
@@ -282,11 +408,10 @@ impl RunLimits {
                 ),
             });
         }
-        if !max_cost_usd.is_finite() || max_cost_usd <= 0.0 || max_cost_usd > Self::MAX_COST_USD_CAP
-        {
+        if max_cost_usd.is_zero() || max_cost_usd > Self::MAX_COST_USD_CAP {
             return Err(DomainError::InvalidRunLimits {
                 reason: format!(
-                    "max_cost_usd must be finite and in (0.0, {:.1}]",
+                    "max_cost_usd must be in ($0.0000, ${}]",
                     Self::MAX_COST_USD_CAP
                 ),
             });
@@ -339,7 +464,7 @@ impl RunLimits {
     }
 
     #[must_use]
-    pub const fn max_cost_usd(&self) -> f64 {
+    pub const fn max_cost_usd(&self) -> CostUsd {
         self.max_cost_usd
     }
 
@@ -360,7 +485,7 @@ impl Default for RunLimits {
             max_transitions: 50,
             max_agent_invocations: 10,
             max_repair_iterations: 3,
-            max_cost_usd: 25.0,
+            max_cost_usd: CostUsd::from_usd_whole(25),
             max_active_seconds: 7200,
             max_wall_clock_seconds: 172_800,
         }
@@ -374,7 +499,7 @@ pub struct RunLimitsBuilder {
     max_transitions: u32,
     max_agent_invocations: u32,
     max_repair_iterations: u32,
-    max_cost_usd: f64,
+    max_cost_usd: CostUsd,
     max_active_seconds: u64,
     max_wall_clock_seconds: u64,
 }
@@ -416,7 +541,7 @@ impl RunLimitsBuilder {
         self
     }
 
-    pub const fn max_cost_usd(mut self, value: f64) -> Self {
+    pub const fn max_cost_usd(mut self, value: CostUsd) -> Self {
         self.max_cost_usd = value;
         self
     }
@@ -459,7 +584,7 @@ pub struct WorkflowRun {
     pub limits: RunLimits,
     pub transitions_count: u32,
     pub active_seconds: u64,
-    pub cost_usd: f64,
+    pub cost_usd: CostUsd,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub wall_clock_deadline_at: DateTime<Utc>,
@@ -539,10 +664,10 @@ pub struct TaskAttempt {
     pub task_id: TaskId,
     pub attempt_number: u32,
     pub external_execution_id: ExternalExecutionId,
-    pub status: String,
+    pub status: AttemptStatus,
     pub exit_code: Option<i32>,
-    pub cost_usd: Option<f64>,
-    pub error_kind: Option<String>,
+    pub cost_usd: Option<CostUsd>,
+    pub error_kind: Option<AttemptErrorKind>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }
@@ -674,7 +799,7 @@ pub enum HarnessCommand {
     OmpYolo {
         prompt: String,
         model: Option<String>,
-        max_cost_usd: f64,
+        max_cost_usd: CostUsd,
         max_time: Duration,
         output_schema: Option<String>,
     },
@@ -707,7 +832,7 @@ pub struct TaskOutcome {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
-    pub cost_usd: Option<f64>,
+    pub cost_usd: Option<CostUsd>,
     pub structured_output: Option<serde_json::Value>,
     pub collected_artifacts: Vec<(RelativeArtifactPath, Vec<u8>)>,
     /// Set when `WritableWorktree` produced a new commit and pushed it to a revision ref.
@@ -782,12 +907,13 @@ mod tests {
             RunLimits::builder()
                 .max_repair_iterations(RunLimits::MAX_REPAIR_ITERATIONS_CAP + 1)
                 .build(),
-            RunLimits::builder().max_cost_usd(0.0).build(),
-            RunLimits::builder().max_cost_usd(-1.0).build(),
-            RunLimits::builder().max_cost_usd(f64::NAN).build(),
-            RunLimits::builder().max_cost_usd(f64::INFINITY).build(),
+            RunLimits::builder().max_cost_usd(CostUsd::ZERO).build(),
             RunLimits::builder()
-                .max_cost_usd(RunLimits::MAX_COST_USD_CAP + 0.01)
+                .max_cost_usd(
+                    RunLimits::MAX_COST_USD_CAP
+                        .checked_add(CostUsd::try_from_micros(1).unwrap())
+                        .unwrap(),
+                )
                 .build(),
             RunLimits::builder().max_active_seconds(0).build(),
             RunLimits::builder()
@@ -802,13 +928,13 @@ mod tests {
             assert!(matches!(res, Err(DomainError::InvalidRunLimits { .. })));
         }
 
-        let bad_json = r#"{"max_transitions":0,"max_agent_invocations":10,"max_repair_iterations":3,"max_cost_usd":25.0,"max_active_seconds":7200,"max_wall_clock_seconds":172800}"#;
+        let bad_json = r#"{"max_transitions":0,"max_agent_invocations":10,"max_repair_iterations":3,"max_cost_usd":25000000,"max_active_seconds":7200,"max_wall_clock_seconds":172800}"#;
         assert!(serde_json::from_str::<RunLimits>(bad_json).is_err());
     }
 
     #[test]
     fn run_limits_accepts_boundaries_and_roundtrips_serde() {
-        let min = RunLimits::new(1, 1, 0, 0.01, 1, 1).unwrap();
+        let min = RunLimits::new(1, 1, 0, CostUsd::try_from_micros(10_000).unwrap(), 1, 1).unwrap();
         assert_eq!(min.max_repair_iterations(), 0);
 
         let max = RunLimits::new(
@@ -822,5 +948,41 @@ mod tests {
         .unwrap();
         let json = serde_json::to_string(&max).unwrap();
         assert_eq!(serde_json::from_str::<RunLimits>(&json).unwrap(), max);
+    }
+
+    #[test]
+    fn cost_usd_is_integer_exact_and_rejects_invalid() {
+        let tenth = CostUsd::try_from_usd_f64(0.1).unwrap();
+        let sum: CostUsd = [tenth, tenth, tenth].into_iter().sum();
+        assert_eq!(sum, CostUsd::try_from_usd_f64(0.3).unwrap());
+        assert_eq!(sum.to_string(), "0.3000");
+        assert_eq!(sum.saturating_sub(tenth).as_micros(), 200_000);
+        assert!(CostUsd::try_from_micros(-1).is_err());
+        assert!(CostUsd::try_from_usd_f64(-0.01).is_err());
+        assert!(CostUsd::try_from_usd_f64(f64::NAN).is_err());
+        assert!(CostUsd::try_from_usd_f64(f64::INFINITY).is_err());
+        assert!(serde_json::from_str::<CostUsd>("-5").is_err());
+    }
+
+    #[test]
+    fn attempt_enums_roundtrip_db_strings() {
+        for s in [
+            AttemptStatus::Running,
+            AttemptStatus::Completed,
+            AttemptStatus::Failed,
+            AttemptStatus::LeaseExpired,
+        ] {
+            assert_eq!(AttemptStatus::try_from(s.as_db_str()).unwrap(), s);
+        }
+        assert!(AttemptStatus::try_from("bogus").is_err());
+
+        for k in [
+            AttemptErrorKind::BudgetExceeded,
+            AttemptErrorKind::PrepareFailed,
+            AttemptErrorKind::HarnessError,
+        ] {
+            assert_eq!(AttemptErrorKind::try_from(k.as_db_str()).unwrap(), k);
+        }
+        assert!(AttemptErrorKind::try_from("bogus").is_err());
     }
 }

@@ -4,8 +4,8 @@ use factory_core::ids::{
     ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
 };
 use factory_core::model::{
-    ApprovalBinding, ApprovalDecision, ApprovalStatus, CreateRunRequest, RunLimits, RunStatus,
-    StepKind,
+    ApprovalBinding, ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, RunLimits,
+    RunStatus,
 };
 use factory_core::ports::{ArtifactStore, CompleteTaskTransition, NextRunAction, RunStore};
 use factory_store_pg::PgStore;
@@ -95,7 +95,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
-                cost_delta_usd: 0.1,
+                cost_delta_usd: CostUsd::try_from_micros(100_000).unwrap(),
                 active_seconds_delta: 5,
                 next: NextRunAction::FinishRun {
                     status: RunStatus::Succeeded,
@@ -118,7 +118,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                 output_json: serde_json::json!({ "exit_code": 0 }),
                 output_revision: None,
                 artifacts: Vec::new(),
-                cost_delta_usd: 0.1,
+                cost_delta_usd: CostUsd::try_from_micros(100_000).unwrap(),
                 active_seconds_delta: 5,
                 next: NextRunAction::WaitForApproval {
                     state_name: StateName::parse("WaitForApproval").unwrap(),
@@ -157,7 +157,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     let tasks = store.list_tasks(run.id).await.unwrap();
     assert!(tasks
         .iter()
-        .any(|t| t.state_name == StateName::parse(StepKind::Implement.as_state_name()).unwrap()));
+        .any(|t| t.state_name == StateName::parse("Implement").unwrap()));
 
     let events = store.list_events(run.id, 0, 100).await.unwrap();
     let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
@@ -186,7 +186,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
 
     let stale = store.complete_task_fenced(CompleteTaskTransition {
         run_id: run.id, task_id: c1.task.id, lease_owner: w1, lease_epoch: c1.lease_epoch,
-        output_json: serde_json::json!({}), output_revision: None, artifacts: Vec::new(), cost_delta_usd: 0.0, active_seconds_delta: 1,
+        output_json: serde_json::json!({}), output_revision: None, artifacts: Vec::new(), cost_delta_usd: CostUsd::ZERO, active_seconds_delta: 1,
         next: NextRunAction::FinishRun { status: RunStatus::Succeeded },
     }, t1).await.unwrap_err();
     assert!(matches!(stale, StoreError::StaleLease { .. }));
@@ -197,7 +197,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     let art = store.put_artifact(run.id, c2.task.id, RelativeArtifactPath::parse("plan.md").unwrap(), "text/markdown", b"# Plan".to_vec(), t1).await.unwrap();
     store.complete_task_fenced(CompleteTaskTransition {
         run_id: run.id, task_id: c2.task.id, lease_owner: w2.clone(), lease_epoch: c2.lease_epoch,
-        output_json: serde_json::json!({}), output_revision: None, artifacts: Vec::new(), cost_delta_usd: 0.0, active_seconds_delta: 1,
+        output_json: serde_json::json!({}), output_revision: None, artifacts: Vec::new(), cost_delta_usd: CostUsd::ZERO, active_seconds_delta: 1,
         next: NextRunAction::WaitForApproval {
             state_name: StateName::parse("WaitForApproval").unwrap(),
             binding: ApprovalBinding { plan_artifact_id: art.id, plan_sha256: art.sha256, base_commit_sha: run.base_commit_sha.clone(), workflow_sha256: run.workflow_sha256.clone() },
@@ -223,8 +223,8 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     let d = store.claim_next_task(&w2, Duration::from_secs(60), t1).await.unwrap().unwrap();
     store.complete_task_fenced(CompleteTaskTransition {
         run_id: run2.id, task_id: d.task.id, lease_owner: w2.clone(), lease_epoch: d.lease_epoch,
-        output_json: serde_json::json!({}), output_revision: None, artifacts: Vec::new(), cost_delta_usd: 0.0, active_seconds_delta: 1,
-        next: NextRunAction::ScheduleTask { state_name: StateName::parse(StepKind::Publish.as_state_name()).unwrap(), idempotency_policy: factory_core::model::IdempotencyPolicy::RequiresReconciliation, input_json: serde_json::json!({}), use_output_revision: false },
+        output_json: serde_json::json!({}), output_revision: None, artifacts: Vec::new(), cost_delta_usd: CostUsd::ZERO, active_seconds_delta: 1,
+        next: NextRunAction::ScheduleTask { state_name: StateName::parse("Publish").unwrap(), idempotency_policy: factory_core::model::IdempotencyPolicy::RequiresReconciliation, input_json: serde_json::json!({}), use_output_revision: false },
     }, t1).await.unwrap();
     let _pub_task = store.claim_next_task(&w2, Duration::from_secs(30), t1).await.unwrap().unwrap();
     let report = store.sweep_maintenance(t1 + chrono::Duration::seconds(31), 50).await.unwrap();

@@ -3,7 +3,10 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
-use factory_core::model::{ClaimedTask, RunLimits, RunStatus, TaskAttempt, TaskStatus};
+use factory_core::model::{
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, RunLimits, RunStatus, TaskAttempt,
+    TaskStatus,
+};
 use uuid::Uuid;
 
 use crate::PgStore;
@@ -264,12 +267,13 @@ impl PgStore {
 
         sqlx::query(
             "INSERT INTO task_attempts (id, task_id, attempt_number, external_execution_id, status, started_at) \
-             VALUES ($1, $2, $3, $4, 'running', $5)",
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(attempt_id.as_uuid())
         .bind(task_id.as_uuid())
         .bind(attempt_num_i32)
         .bind(external_id.as_str())
+        .bind(AttemptStatus::Running.as_db_str())
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -281,7 +285,7 @@ impl PgStore {
             task_id,
             attempt_number: u32::try_from(attempt_num_i32).unwrap_or(1),
             external_execution_id: external_id.clone(),
-            status: "running".to_owned(),
+            status: AttemptStatus::Running,
             exit_code: None,
             cost_usd: None,
             error_kind: None,
@@ -293,10 +297,10 @@ impl PgStore {
     pub(crate) async fn record_attempt_finished_impl(
         &self,
         attempt_id: AttemptId,
-        status: &str,
+        status: AttemptStatus,
         exit_code: Option<i32>,
-        cost_usd: Option<f64>,
-        error_kind: Option<&str>,
+        cost_usd: Option<CostUsd>,
+        error_kind: Option<AttemptErrorKind>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         sqlx::query(
@@ -304,10 +308,10 @@ impl PgStore {
              SET status = $1, exit_code = $2, cost_usd = $3, error_kind = $4, finished_at = $5 \
              WHERE id = $6",
         )
-        .bind(status)
+        .bind(status.as_db_str())
         .bind(exit_code)
-        .bind(cost_usd)
-        .bind(error_kind)
+        .bind(cost_usd.map(CostUsd::as_micros))
+        .bind(error_kind.map(AttemptErrorKind::as_db_str))
         .bind(now)
         .bind(attempt_id.as_uuid())
         .execute(&self.pool)

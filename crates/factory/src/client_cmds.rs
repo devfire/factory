@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use factory_api::client::FactoryClient;
 use factory_api::dto::{CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto};
 use factory_core::ids::IdempotencyKey;
+use factory_core::model::CostUsd;
 use secrecy::SecretString;
 use std::fs::File;
 use std::io::Read;
@@ -36,6 +37,8 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
 
     let workflow_yaml = read_bounded_workflow_file(&args.workflow_file)?;
 
+    let max_cost_usd =
+        CostUsd::try_from_usd_f64(args.max_cost_usd).context("invalid max_cost_usd")?;
     let req = CreateRunApiRequest {
         repo_url: args.repo,
         base_commit_sha: args.base_commit,
@@ -45,7 +48,7 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         verify_command: args.verify,
         model: args.model,
         limits: Some(RunLimitsApiDto {
-            max_cost_usd: Some(args.max_cost_usd),
+            max_cost_micros_usd: Some(max_cost_usd.as_micros()),
             ..RunLimitsApiDto::default()
         }),
     };

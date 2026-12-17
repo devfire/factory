@@ -771,11 +771,11 @@ components:
           - "null"
           format: int32
           minimum: 0
-        max_cost_usd:
+        max_cost_micros_usd:
           type:
-          - number
+          - integer
           - "null"
-          format: double
+          format: int64
         max_repair_iterations:
           type:
           - integer
@@ -802,7 +802,7 @@ components:
       - max_transitions
       - max_agent_invocations
       - max_repair_iterations
-      - max_cost_usd
+      - max_cost_micros_usd
       - max_active_seconds
       - max_wall_clock_seconds
       properties:
@@ -814,9 +814,9 @@ components:
           type: integer
           format: int32
           minimum: 0
-        max_cost_usd:
-          type: number
-          format: double
+        max_cost_micros_usd:
+          type: integer
+          format: int64
         max_repair_iterations:
           type: integer
           format: int32
@@ -854,7 +854,7 @@ components:
       - limits
       - transitions_count
       - active_seconds
-      - cost_usd
+      - cost_micros_usd
       - created_at
       - updated_at
       - wall_clock_deadline_at
@@ -865,9 +865,9 @@ components:
           minimum: 0
         base_commit_sha:
           type: string
-        cost_usd:
-          type: number
-          format: double
+        cost_micros_usd:
+          type: integer
+          format: int64
         created_at:
           type: string
           format: date-time

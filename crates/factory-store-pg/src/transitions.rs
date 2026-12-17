@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
-use factory_core::model::{ApprovalBinding, IdempotencyPolicy, RunLimits, RunStatus};
+use factory_core::model::{ApprovalBinding, CostUsd, IdempotencyPolicy, RunLimits, RunStatus};
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, NextRunAction, ScheduleRetryTransition,
 };
@@ -18,13 +18,13 @@ use crate::mapping::{RunBudgetsRow, TaskStateInputRow, encode_run_status};
 struct RunMetricsDelta {
     run_id: RunId,
     active_seconds_delta: i64,
-    cost_delta_usd: f64,
+    cost_delta_usd: CostUsd,
 }
 
 struct UpdatedRunBudgets {
     limits: RunLimits,
     active_seconds: u64,
-    cost_usd: f64,
+    cost_usd: CostUsd,
 }
 
 impl PgStore {
@@ -331,7 +331,7 @@ async fn apply_run_metrics_tx(
          RETURNING limits_json, active_seconds, cost_usd",
     )
     .bind(metrics.active_seconds_delta)
-    .bind(metrics.cost_delta_usd)
+    .bind(metrics.cost_delta_usd.as_micros())
     .bind(now)
     .bind(metrics.run_id.as_uuid())
     .fetch_one(&mut **tx)
@@ -348,18 +348,15 @@ async fn apply_run_metrics_tx(
     Ok(UpdatedRunBudgets {
         limits,
         active_seconds: u64::try_from(row.active_seconds).unwrap_or(0),
-        cost_usd: row.cost_usd,
+        cost_usd: CostUsd::try_from_micros(row.cost_usd)?,
     })
 }
 
 fn check_post_step_budgets(budgets: &UpdatedRunBudgets, has_more_work: bool) -> Option<String> {
     let max_cost = budgets.limits.max_cost_usd();
-    if !budgets.cost_usd.is_finite()
-        || budgets.cost_usd > max_cost
-        || (has_more_work && budgets.cost_usd >= max_cost)
-    {
+    if budgets.cost_usd > max_cost || (has_more_work && budgets.cost_usd >= max_cost) {
         return Some(format!(
-            "max_cost_usd exceeded ({:.4} / {:.4})",
+            "max_cost_usd exceeded ({} / {})",
             budgets.cost_usd, max_cost
         ));
     }

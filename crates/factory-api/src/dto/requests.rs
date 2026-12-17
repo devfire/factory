@@ -1,4 +1,4 @@
-use factory_core::model::{ApprovalDecision, CreateRunRequest, RunLimits};
+use factory_core::model::{ApprovalDecision, CostUsd, CreateRunRequest, RunLimits};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -38,7 +38,7 @@ pub struct RunLimitsApiDto {
     pub max_transitions: Option<u32>,
     pub max_agent_invocations: Option<u32>,
     pub max_repair_iterations: Option<u32>,
-    pub max_cost_usd: Option<f64>,
+    pub max_cost_micros_usd: Option<i64>,
     pub max_active_seconds: Option<u64>,
     pub max_wall_clock_seconds: Option<u64>,
 }
@@ -145,9 +145,11 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
     let max_repair_iterations = overrides
         .max_repair_iterations
         .unwrap_or_else(|| defaults.max_repair_iterations());
-    let max_cost_usd = overrides
-        .max_cost_usd
-        .unwrap_or_else(|| defaults.max_cost_usd());
+    let max_cost_usd = match overrides.max_cost_micros_usd {
+        Some(micros) => CostUsd::try_from_micros(micros)
+            .map_err(|err| ValidationError::Invalid(format!("limits.max_cost_micros_usd: {err}")))?,
+        None => defaults.max_cost_usd(),
+    };
     let max_active_seconds = overrides
         .max_active_seconds
         .unwrap_or_else(|| defaults.max_active_seconds());
@@ -173,11 +175,10 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
             RunLimits::MAX_REPAIR_ITERATIONS_CAP
         )));
     }
-    if !max_cost_usd.is_finite() || max_cost_usd <= 0.0 || max_cost_usd > RunLimits::MAX_COST_USD_CAP
-    {
+    if max_cost_usd.is_zero() || max_cost_usd > RunLimits::MAX_COST_USD_CAP {
         return Err(ValidationError::Invalid(format!(
-            "limits.max_cost_usd must be finite and in (0.0, {:.1}]",
-            RunLimits::MAX_COST_USD_CAP
+            "limits.max_cost_micros_usd must be in 1..={}",
+            RunLimits::MAX_COST_USD_CAP.as_micros()
         )));
     }
     if max_active_seconds == 0 || max_active_seconds > RunLimits::MAX_ACTIVE_SECONDS_CAP {

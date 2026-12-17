@@ -5,8 +5,8 @@ use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use factory_core::error::{HarnessError, StoreError};
 use factory_core::ids::{ExternalExecutionId, IdempotencyKey, WorkerId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalStatus, CreateRunRequest, ExternalExecutionState, HarnessCommand,
-    HarnessRequest, RetryPolicy, RunLimits, RunStatus, TaskOutcome, TaskStatus,
+    ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, ExternalExecutionState,
+    HarnessCommand, HarnessRequest, RetryPolicy, RunLimits, RunStatus, TaskOutcome, TaskStatus,
 };
 use factory_core::ports::{ArtifactStore, Clock, HarnessRunner, RunStore};
 use factory_core::worker::{Worker, WorkerConfig};
@@ -40,7 +40,7 @@ enum StubMode {
         clock_cell: Arc<Mutex<DateTime<Utc>>>,
     },
     Budgeted {
-        cost_usd: f64,
+        cost_usd: CostUsd,
         advance_secs: i64,
         clock_cell: Arc<Mutex<DateTime<Utc>>>,
     },
@@ -71,7 +71,7 @@ impl HarnessRunner for StubHarness {
         if let HarnessCommand::OmpYolo { ref prompt, .. } = req.command {
             self.seen_prompts.lock().unwrap().push(prompt.clone());
         }
-        let mut cost_usd = 0.1;
+        let mut cost_usd = CostUsd::try_from_micros(100_000).unwrap();
         let exit_code = match &self.mode {
             StubMode::Succeed => 0,
             StubMode::FailOnceTimeout(failed) => {
@@ -428,7 +428,7 @@ states:
 
     // 1. max_cost_usd hard abort
     let harness = Arc::new(StubHarness::new(StubMode::Budgeted {
-        cost_usd: 0.6,
+        cost_usd: CostUsd::try_from_micros(600_000).unwrap(),
         advance_secs: 0,
         clock_cell: clock_cell.clone(),
     }));
@@ -440,7 +440,10 @@ states:
         clock.clone(),
     );
     let mut req = base_req("two-step", two_step);
-    req.limits = RunLimits::builder().max_cost_usd(0.5).build().unwrap();
+    req.limits = RunLimits::builder()
+        .max_cost_usd(CostUsd::try_from_micros(500_000).unwrap())
+        .build()
+        .unwrap();
     let r_cost = store
         .create_run_idempotent("alice", &IdempotencyKey::parse("b-cost").unwrap(), &req, clock.now())
         .await
@@ -452,7 +455,7 @@ states:
 
     // 2. max_agent_invocations cap at attempt start
     let harness = Arc::new(StubHarness::new(StubMode::Budgeted {
-        cost_usd: 0.05,
+        cost_usd: CostUsd::try_from_micros(50_000).unwrap(),
         advance_secs: 0,
         clock_cell: clock_cell.clone(),
     }));
@@ -510,7 +513,7 @@ states:
 
     // 4. max_active_seconds excludes WaitingApproval pause, trips on active work
     let harness = Arc::new(StubHarness::new(StubMode::Budgeted {
-        cost_usd: 0.05,
+        cost_usd: CostUsd::try_from_micros(50_000).unwrap(),
         advance_secs: 40,
         clock_cell: clock_cell.clone(),
     }));

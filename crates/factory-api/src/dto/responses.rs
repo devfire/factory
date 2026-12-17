@@ -43,12 +43,12 @@ impl From<RunStatus> for RunStatusResponse {
 }
 
 /// Wire representation of `RunLimits`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RunLimitsResponse {
     pub max_transitions: u32,
     pub max_agent_invocations: u32,
     pub max_repair_iterations: u32,
-    pub max_cost_usd: f64,
+    pub max_cost_micros_usd: i64,
     pub max_active_seconds: u64,
     pub max_wall_clock_seconds: u64,
 }
@@ -59,7 +59,7 @@ impl From<RunLimits> for RunLimitsResponse {
             max_transitions: value.max_transitions(),
             max_agent_invocations: value.max_agent_invocations(),
             max_repair_iterations: value.max_repair_iterations(),
-            max_cost_usd: value.max_cost_usd(),
+            max_cost_micros_usd: value.max_cost_usd().as_micros(),
             max_active_seconds: value.max_active_seconds(),
             max_wall_clock_seconds: value.max_wall_clock_seconds(),
         }
@@ -81,7 +81,7 @@ pub struct RunResponse {
     pub limits: RunLimitsResponse,
     pub transitions_count: u32,
     pub active_seconds: u64,
-    pub cost_usd: f64,
+    pub cost_micros_usd: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub wall_clock_deadline_at: DateTime<Utc>,
@@ -102,7 +102,7 @@ impl From<WorkflowRun> for RunResponse {
             limits: run.limits.into(),
             transitions_count: run.transitions_count,
             active_seconds: run.active_seconds,
-            cost_usd: run.cost_usd,
+            cost_micros_usd: run.cost_usd.as_micros(),
             created_at: run.created_at,
             updated_at: run.updated_at,
             wall_clock_deadline_at: run.wall_clock_deadline_at,

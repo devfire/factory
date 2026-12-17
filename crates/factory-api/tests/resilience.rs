@@ -407,9 +407,9 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         "status": { "state": "pending" },
         "limits": {
             "max_transitions": 50, "max_agent_invocations": 10, "max_repair_iterations": 3,
-            "max_cost_usd": 25.0, "max_active_seconds": 7200, "max_wall_clock_seconds": 172800
+            "max_cost_micros_usd": 25000000, "max_active_seconds": 7200, "max_wall_clock_seconds": 172800
         },
-        "transitions_count": 0, "active_seconds": 0, "cost_usd": 0.0,
+        "transitions_count": 0, "active_seconds": 0, "cost_micros_usd": 0,
         "created_at": "2026-12-16T12:00:00Z", "updated_at": "2026-12-16T12:00:00Z",
         "wall_clock_deadline_at": "2026-12-18T12:00:00Z"
     });

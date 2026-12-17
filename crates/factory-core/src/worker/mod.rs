@@ -271,10 +271,10 @@ mod tests {
         RelativeArtifactPath, RevisionId, RunId, Sha256Hex, StateName, TaskId,
     };
     use crate::model::{
-        ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, ClaimedTask,
-        CreateRunRequest, ExternalExecutionState, HarnessRequest, IdempotencyPolicy,
-        IdempotentOutcome, RunEvent, RunLimits, RunStatus, TaskAttempt, TaskOutcome, TaskStatus,
-        WorkflowRun, WorkflowTask, WorkspaceRevision,
+        ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, AttemptErrorKind,
+        AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, ExternalExecutionState,
+        HarnessRequest, IdempotencyPolicy, IdempotentOutcome, RunEvent, RunLimits, RunStatus,
+        TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
     };
     use crate::ports::{CompleteTaskTransition, FailTaskTransition, ScheduleRetryTransition};
     use async_trait::async_trait;
@@ -339,7 +339,7 @@ mod tests {
                 limits: RunLimits::default(),
                 transitions_count: 0,
                 active_seconds: 0,
-                cost_usd: 0.0,
+                cost_usd: CostUsd::ZERO,
                 created_at: self.now,
                 updated_at: self.now,
                 wall_clock_deadline_at: self.now + chrono::Duration::hours(1),
@@ -426,7 +426,7 @@ mod tests {
         async fn create_run_idempotent(&self, _: &str, _: &IdempotencyKey, _: &CreateRunRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> { unimplemented!() }
         async fn renew_lease(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: Duration, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
         async fn record_attempt_started(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: &ExternalExecutionId, _: DateTime<Utc>) -> Result<TaskAttempt, StoreError> { unimplemented!() }
-        async fn record_attempt_finished(&self, _: AttemptId, _: &str, _: Option<i32>, _: Option<f64>, _: Option<&str>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn record_attempt_finished(&self, _: AttemptId, _: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
         async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
         async fn schedule_retry_fenced(&self, _: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
         async fn decide_approval_idempotent(&self, _: &IdempotencyKey, _: RunId, _: &str, _: &ApprovalDecision, _: DateTime<Utc>) -> Result<ApprovalRequest, StoreError> { unimplemented!() }

@@ -4,7 +4,7 @@ use super::task_exec;
 use crate::dsl_exec;
 use crate::error::StoreError;
 use crate::ids::RelativeArtifactPath;
-use crate::model::{ApprovalBinding, ClaimedTask, RunStatus, TaskStatus};
+use crate::model::{ApprovalBinding, ClaimedTask, CostUsd, RunStatus, TaskStatus};
 use crate::ports::NextRunAction;
 use factory_dsl::{ChoiceState, PassState, StateDef, WaitForApprovalState, WorkflowDef};
 use std::time::Duration;
@@ -75,7 +75,7 @@ pub(super) async fn execute_claimed_task(
                     output_json: claimed.task.input_json.clone(),
                     output_revision: None,
                     artifacts: Vec::new(),
-                    cost_delta_usd: 0.0,
+                    cost_delta_usd: CostUsd::ZERO,
                     active_seconds_delta: 0,
                     next: NextRunAction::FinishRun {
                         status: RunStatus::Succeeded,
@@ -119,9 +119,9 @@ fn pre_dispatch_budget_exceeded(claimed: &ClaimedTask) -> Option<String> {
             limits.max_active_seconds()
         ));
     }
-    if !claimed.run.cost_usd.is_finite() || claimed.run.cost_usd > limits.max_cost_usd() {
+    if claimed.run.cost_usd > limits.max_cost_usd() {
         return Some(format!(
-            "max_cost_usd exceeded ({:.4} > {:.4})",
+            "max_cost_usd exceeded ({} > {})",
             claimed.run.cost_usd,
             limits.max_cost_usd()
         ));
@@ -159,7 +159,7 @@ async fn execute_pass_state(
             output_json,
             output_revision: None,
             artifacts: Vec::new(),
-            cost_delta_usd: 0.0,
+            cost_delta_usd: CostUsd::ZERO,
             active_seconds_delta: 0,
             next,
         },
@@ -206,7 +206,7 @@ async fn execute_choice_state(
                     output_json: serde_json::json!({ "chosen": target }),
                     output_revision: None,
                     artifacts: Vec::new(),
-                    cost_delta_usd: 0.0,
+                    cost_delta_usd: CostUsd::ZERO,
                     active_seconds_delta: 0,
                     next,
                 },
@@ -265,7 +265,7 @@ async fn execute_wait_for_approval_state(
             output_json: serde_json::json!({}),
             output_revision: None,
             artifacts: Vec::new(),
-            cost_delta_usd: 0.0,
+            cost_delta_usd: CostUsd::ZERO,
             active_seconds_delta: 0,
             next,
         },

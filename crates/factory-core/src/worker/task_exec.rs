@@ -6,7 +6,10 @@ use super::outcome::{
 use crate::dsl_exec;
 use crate::error::{HarnessError, StoreError};
 use crate::ids::ExternalExecutionId;
-use crate::model::{ClaimedTask, IdempotencyPolicy, TaskAttempt, TaskStatus};
+use crate::model::{
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, IdempotencyPolicy, TaskAttempt,
+    TaskStatus,
+};
 use crate::ports::ScheduleRetryTransition;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_dsl::{TaskState, WorkflowDef};
@@ -63,18 +66,18 @@ pub(super) async fn execute_dsl_task_state(
     {
         Ok(req) => req,
         Err(err) => {
-            let (error_code, message) = if let StoreError::BudgetExceeded { reason } = err {
-                ("BudgetExceeded", reason)
+            let (error_kind, message) = if let StoreError::BudgetExceeded { reason } = err {
+                (AttemptErrorKind::BudgetExceeded, reason)
             } else {
-                ("PrepareFailed", err.to_string())
+                (AttemptErrorKind::PrepareFailed, err.to_string())
             };
             deps.store
                 .record_attempt_finished(
                     attempt.id,
-                    "failed",
+                    AttemptStatus::Failed,
                     None,
                     None,
-                    Some(error_code),
+                    Some(error_kind),
                     deps.clock.now(),
                 )
                 .await?;
@@ -82,7 +85,7 @@ pub(super) async fn execute_dsl_task_state(
                 deps.store.as_ref(),
                 claimed,
                 TaskStatus::Failed,
-                error_code,
+                error_kind.as_db_str(),
                 message,
                 deps.clock.now(),
             )
@@ -126,7 +129,7 @@ pub(super) async fn execute_dsl_task_state(
             deps.store
                 .record_attempt_finished(
                     attempt.id,
-                    "completed",
+                    AttemptStatus::Completed,
                     Some(outcome.exit_code),
                     outcome.cost_usd,
                     None,
@@ -185,10 +188,10 @@ async fn handle_harness_error(
     deps.store
         .record_attempt_finished(
             attempt.id,
-            "failed",
+            AttemptStatus::Failed,
             None,
             None,
-            Some("HarnessError"),
+            Some(AttemptErrorKind::HarnessError),
             finished_at,
         )
         .await?;
@@ -234,7 +237,7 @@ async fn handle_harness_error(
                 target: catch_target,
                 error_code: "HarnessError",
                 message: herr.to_string(),
-                cost_delta_usd: 0.0,
+                cost_delta_usd: CostUsd::ZERO,
                 active_seconds_delta: ctx.active_delta,
             },
             finished_at,

@@ -17,8 +17,9 @@ use factory_core::ids::{
     AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, TaskId, WorkerId,
 };
 use factory_core::model::{
-    ApprovalDecision, ApprovalRequest, ClaimedTask, CreateRunRequest, IdempotentOutcome, RunEvent,
-    TaskAttempt, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    ApprovalDecision, ApprovalRequest, AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd,
+    CreateRunRequest, IdempotentOutcome, RunEvent, TaskAttempt, WorkflowRun, WorkflowTask,
+    WorkspaceRevision,
 };
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, RunStore, ScheduleRetryTransition, SweepReport,
@@ -114,10 +115,10 @@ impl RunStore for PgStore {
     async fn record_attempt_finished(
         &self,
         attempt_id: AttemptId,
-        status: &str,
+        status: AttemptStatus,
         exit_code: Option<i32>,
-        cost_usd: Option<f64>,
-        error_kind: Option<&str>,
+        cost_usd: Option<CostUsd>,
+        error_kind: Option<AttemptErrorKind>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         self.record_attempt_finished_impl(attempt_id, status, exit_code, cost_usd, error_kind, now)

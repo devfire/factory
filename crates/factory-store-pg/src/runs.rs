@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::ids::{IdempotencyKey, RevisionId, RunId, TaskId};
-use factory_core::model::{CreateRunRequest, IdempotentOutcome, RunStatus, WorkflowRun};
+use factory_core::model::{CostUsd, CreateRunRequest, IdempotentOutcome, RunStatus, WorkflowRun};
 
 use crate::PgStore;
 use crate::db::{
@@ -60,7 +60,7 @@ impl PgStore {
                 id, workflow_name, workflow_yaml, workflow_sha256, repo_url, base_commit_sha, \
                 prompt, verify_command_json, model, status, status_detail_json, limits_json, \
                 transitions_count, active_seconds, cost_usd, created_at, updated_at, wall_clock_deadline_at \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', '{}'::jsonb, $10, 0, 0, 0.0, $11, $11, $12)",
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', '{}'::jsonb, $10, 0, 0, 0, $11, $11, $12)",
         )
         .bind(run_id.as_uuid())
         .bind(&req.workflow_name)
@@ -136,7 +136,7 @@ impl PgStore {
             limits: req.limits.clone(),
             transitions_count: 0,
             active_seconds: 0,
-            cost_usd: 0.0,
+            cost_usd: CostUsd::ZERO,
             created_at: now,
             updated_at: now,
             wall_clock_deadline_at,

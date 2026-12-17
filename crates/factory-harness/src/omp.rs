@@ -1,3 +1,4 @@
+use factory_core::model::CostUsd;
 use std::time::Duration;
 
 /// Builds the argument vector for headless `omp` YOLO execution inside `bwrap`.
@@ -6,7 +7,7 @@ pub fn build_omp_yolo_argv(
     omp_sandbox_path: &str,
     prompt: &str,
     model: Option<&str>,
-    max_cost_usd: f64,
+    max_cost_usd: CostUsd,
     max_time: Duration,
     output_schema: Option<&str>,
 ) -> Vec<String> {
@@ -18,7 +19,7 @@ pub fn build_omp_yolo_argv(
         "--no-pty".to_owned(),
         "--no-session".to_owned(),
         "--cwd=/workspace".to_owned(),
-        format!("--max-cost={max_cost_usd:.4}"),
+        format!("--max-cost={max_cost_usd}"),
         format!("--max-time={}", max_time.as_secs().max(1)),
     ];
     if let Some(m) = model {
@@ -35,7 +36,7 @@ pub fn build_omp_yolo_argv(
 
 /// Best-effort extraction of `cost_usd` and structured JSON payload from `omp --mode=json` stdout.
 #[must_use]
-pub fn parse_omp_json_stdout(stdout: &str) -> (Option<f64>, Option<serde_json::Value>) {
+pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_json::Value>) {
     // Try parsing the full stdout as a single JSON object first.
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
         let cost = extract_cost(&val);
@@ -44,7 +45,7 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<f64>, Option<serde_json::V
 
     // Fallback: scan JSONL lines from the end for the final summary/result object.
     let mut last_obj: Option<serde_json::Value> = None;
-    let mut cost: Option<f64> = None;
+    let mut cost: Option<CostUsd> = None;
     for line in stdout.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -65,7 +66,7 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<f64>, Option<serde_json::V
     (cost, last_obj)
 }
 
-fn extract_cost(val: &serde_json::Value) -> Option<f64> {
+fn extract_cost(val: &serde_json::Value) -> Option<CostUsd> {
     val.get("cost_usd")
         .and_then(serde_json::Value::as_f64)
         .or_else(|| val.get("total_cost_usd").and_then(serde_json::Value::as_f64))
@@ -74,6 +75,7 @@ fn extract_cost(val: &serde_json::Value) -> Option<f64> {
                 .and_then(|u| u.get("cost_usd"))
                 .and_then(serde_json::Value::as_f64)
         })
+        .and_then(|v| CostUsd::try_from_usd_f64(v).ok())
 }
 
 #[cfg(test)]
@@ -86,7 +88,7 @@ mod tests {
             "/opt/factory/bin/omp",
             "--sneaky-flag-looking-prompt",
             Some("sonnet"),
-            5.0,
+            CostUsd::from_usd_whole(5),
             Duration::from_secs(300),
             None,
         );
@@ -100,7 +102,7 @@ mod tests {
     fn parse_omp_jsonl_extracts_cost() {
         let out = "{\"event\":\"start\"}\n{\"event\":\"done\",\"usage\":{\"cost_usd\":0.42}}\n";
         let (cost, obj) = parse_omp_json_stdout(out);
-        assert_eq!(cost, Some(0.42));
+        assert_eq!(cost, Some(CostUsd::try_from_micros(420_000).unwrap()));
         assert!(obj.is_some());
     }
 }

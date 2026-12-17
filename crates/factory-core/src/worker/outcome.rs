@@ -1,7 +1,7 @@
 use super::WorkerDeps;
 use crate::dsl_exec;
 use crate::error::StoreError;
-use crate::model::{ClaimedTask, TaskOutcome, TaskStatus};
+use crate::model::{ClaimedTask, CostUsd, TaskOutcome, TaskStatus};
 use crate::ports::{
     CompleteTaskTransition, FailTaskTransition, NewArtifact, NewWorkspaceRevision, NextRunAction,
     RunStore,
@@ -22,7 +22,7 @@ pub(super) struct TaskCompletion {
     pub(super) output_json: serde_json::Value,
     pub(super) output_revision: Option<NewWorkspaceRevision>,
     pub(super) artifacts: Vec<NewArtifact>,
-    pub(super) cost_delta_usd: f64,
+    pub(super) cost_delta_usd: CostUsd,
     pub(super) active_seconds_delta: u64,
     pub(super) next: NextRunAction,
 }
@@ -32,7 +32,7 @@ pub(super) struct CatchTransition<'a> {
     pub(super) target: &'a str,
     pub(super) error_code: &'a str,
     pub(super) message: String,
-    pub(super) cost_delta_usd: f64,
+    pub(super) cost_delta_usd: CostUsd,
     pub(super) active_seconds_delta: u64,
 }
 
@@ -44,7 +44,7 @@ pub(super) async fn handle_task_outcome(
     ctx: OutcomeContext<'_>,
     outcome: TaskOutcome,
 ) -> Result<(), StoreError> {
-    let cost_delta = outcome.cost_usd.unwrap_or(0.0);
+    let cost_delta = outcome.cost_usd.unwrap_or(CostUsd::ZERO);
     metrics::histogram!("factory_worker_task_active_seconds")
         .record(f64::from(u32::try_from(ctx.active_delta).unwrap_or(u32::MAX)));
 

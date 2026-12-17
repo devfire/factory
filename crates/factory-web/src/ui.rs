@@ -5,7 +5,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use factory_api::auth::Principal;
 use factory_api::error::ApiError;
 use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex};
-use factory_core::model::{ApprovalDecision, ApprovalStatus, RunStatus, WorkflowRun};
+use factory_core::model::{ApprovalDecision, ApprovalStatus, CostUsd, RunStatus, WorkflowRun};
 use factory_dsl::{IdempotencyMode, NetworkPolicy, StateDef, TaskAction, WorkflowDef, WorkspaceAccess};
 use pulldown_cmark::{Options, Parser, html};
 use serde::Deserialize;
@@ -58,7 +58,7 @@ impl From<WorkflowRun> for RunRow {
             id,
             workflow_name: run.workflow_name,
             status: Status::run(&run.status),
-            cost_usd: format!("{:.4}", run.cost_usd),
+            cost_usd: run.cost_usd.to_string(),
             created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
         }
     }
@@ -388,7 +388,7 @@ pub async fn index(State(state): State<WebState>) -> Result<Response, ApiError> 
     } else {
         format!("{:.1}%", succeeded as f64 / completed as f64 * 100.0)
     };
-    let total_cost = format!("{:.4}", runs.iter().map(|r| r.cost_usd).sum::<f64>());
+    let total_cost = runs.iter().map(|r| r.cost_usd).sum::<CostUsd>().to_string();
     render_html(&IndexTemplate {
         runs: runs.into_iter().map(RunRow::from).collect(),
         success_rate, total_cost, running, selected,
@@ -426,7 +426,7 @@ pub async fn run_detail(State(state): State<WebState>, Path(run_id): Path<Uuid>)
 
     render_html(&RunTemplate {
         line: Pipeline::new(&run, &tasks),
-        cost_usd: format!("{:.4}", run.cost_usd),
+        cost_usd: run.cost_usd.to_string(),
         created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
         transitions_count: run.transitions_count,
         repo_url: run.repo_url,

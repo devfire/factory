@@ -23,6 +23,8 @@ pub enum DomainError {
     InvalidWorkflow { reason: String },
     #[error("invalid run limits: {reason}")]
     InvalidRunLimits { reason: String },
+    #[error("invalid cost value: {reason}")]
+    InvalidCost { reason: String },
 }
 
 /// Error returned when parsing a database string representation of a domain enum fails.
