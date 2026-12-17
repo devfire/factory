@@ -2,8 +2,9 @@ pub mod auth;
 pub mod sse;
 pub mod ui;
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{MatchedPath, Request, State};
@@ -11,11 +12,24 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use factory_api::{ApiState, handlers::health, middleware::MAX_JSON_BODY_BYTES};
+use axum::error_handling::HandleErrorLayer;
+use factory_api::{
+    ApiState,
+    handlers::health,
+    middleware::{
+        MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
+    },
+};
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceBuilder;
+use tower::limit::ConcurrencyLimitLayer;
+use tower::load_shed::LoadShedLayer;
+use tower::timeout::TimeoutLayer;
 use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
+use tower_http::trace::TraceLayer;
 
 static CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
 static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
@@ -50,18 +64,59 @@ pub fn mount_web_and_metrics(
     cancel: CancellationToken,
 ) -> Router {
     let api_keys = Arc::clone(&api_state.api_keys);
-    // Public sign-in surface: no auth layer, or nobody could ever log in.
-    // Still behind the security-headers + body-limit layers.
+    let api_config = api_state.config.clone();
+    let max_concurrency = api_config.max_concurrency.max(1);
+    let request_timeout = api_config.request_timeout;
+
+    // Trailing route layers are added outermost-last: security headers wrap
+    // the auth layer, so the 401 login page carries CSP/nosniff headers, and
+    // auth wraps the capacity pool, so unauthenticated floods never reach it.
+    // Login submit alone is rate-limited (5 attempts/minute, 4 concurrent,
+    // 5s) so credential spraying stays cheap to reject.
+    let login_submit = Router::new()
+        .route("/ui/login", post(auth::login_submit))
+        .with_state(Arc::clone(&api_keys))
+        .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
+        .route_layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(handle_tower_error))
+                .layer(ConcurrencyLimitLayer::new(4))
+                .layer(TimeoutLayer::new(Duration::from_secs(5))),
+        )
+        .route_layer(middleware::from_fn_with_state(LoginRateLimiter::new(), login_rate_limit))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
+        .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .route_layer(middleware::from_fn(request_id_middleware))
+        .route_layer(middleware::from_fn(security_headers_middleware));
+
     let login_routes = Router::new()
-        .route("/ui/login", get(auth::login_page).post(auth::login_submit))
+        .route("/ui/login", get(auth::login_page))
         .route("/ui/logout", post(auth::logout))
         .route("/ui/login.js", get(|| async {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/login.js"))
         }))
         .with_state(Arc::clone(&api_keys))
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
+        .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
+        .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .route_layer(middleware::from_fn(request_id_middleware))
         .route_layer(middleware::from_fn(security_headers_middleware))
-        .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES));
+        .merge(login_submit);
+
+    let web_state = WebState { api: api_state.clone(), cancel, sse_slots: Arc::new(Semaphore::new(sse::MAX_SSE_CONNECTIONS)) };
+
+    // SSE is exempt from the per-request timeout (streams run until the run
+    // closes) but still shares bounded concurrency/load-shedding, and auth.
+    let sse_routes = Router::new()
+        .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
+        .with_state(web_state.clone())
+        .route_layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(handle_tower_error))
+                .layer(LoadShedLayer::new())
+                .layer(ConcurrencyLimitLayer::new(max_concurrency)),
+        );
 
     let ui_routes = Router::new()
         .route("/ui", get(ui::index))
@@ -73,28 +128,78 @@ pub fn mount_web_and_metrics(
         .route("/ui/runs/{run_id}/pipeline", get(ui::pipeline))
         .route("/ui/runs/{run_id}", get(ui::run_detail))
         .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
-        .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
-        .with_state(WebState {
-            api: api_state.clone(),
-            cancel,
-            sse_slots: Arc::new(Semaphore::new(sse::MAX_SSE_CONNECTIONS)),
-        })
+        .with_state(web_state)
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
-        .route_layer(middleware::from_fn(security_headers_middleware))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
-        .route_layer(middleware::from_fn_with_state(api_keys, auth::require_ui_auth));
+        .route_layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(handle_tower_error))
+                .layer(LoadShedLayer::new())
+                .layer(ConcurrencyLimitLayer::new(max_concurrency))
+                .layer(TimeoutLayer::new(request_timeout)),
+        )
+        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
+        .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .route_layer(middleware::from_fn(request_id_middleware))
+        .merge(sse_routes)
+        .route_layer(middleware::from_fn_with_state(api_keys, auth::require_ui_auth))
+        .route_layer(middleware::from_fn(security_headers_middleware));
 
-    let mut router = api_router
+    let mut misc_routes = Router::new()
         .route("/", get(|| async { Redirect::to("/ui") }))
         .route("/health/live", get(health::healthz))
-        .route("/health/ready", get(health::readyz).with_state(api_state))
-        .merge(ui_routes)
-        .merge(login_routes);
-
+        .route("/health/ready", get(health::readyz).with_state(api_state));
     if let Some(handle) = metrics_handle {
-        router = router.route("/metrics", get(prometheus_metrics).with_state(handle));
+        misc_routes = misc_routes.route("/metrics", get(prometheus_metrics).with_state(handle));
     }
-    router.route_layer(middleware::from_fn(red_metrics_middleware))
+    let misc_routes = misc_routes
+        .route_layer(middleware::from_fn(security_headers_middleware))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
+        .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .route_layer(middleware::from_fn(request_id_middleware));
+
+    api_router
+        .merge(misc_routes)
+        .merge(ui_routes)
+        .merge(login_routes)
+        .route_layer(middleware::from_fn(red_metrics_middleware))
+}
+
+/// Fixed-window login throttle: at most 5 submits per key per minute, keyed
+/// by the peer address (`unknown` when the connection has no peer info,
+/// e.g. in-process tests). State is per-router and bounded by window expiry.
+#[derive(Clone, Default)]
+struct LoginRateLimiter {
+    attempts: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
+}
+
+impl LoginRateLimiter {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn allowed(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = attempts.entry(key.to_owned()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(60) {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.1 <= 5
+    }
+}
+
+async fn login_rate_limit(State(limiter): State<LoginRateLimiter>, req: Request, next: Next) -> Response {
+    let key = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map_or_else(|| "unknown".to_owned(), |info| info.0.to_string());
+    if limiter.allowed(&key) {
+        next.run(req).await
+    } else {
+        (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests").into_response()
+    }
 }
 
 async fn prometheus_metrics(State(handle): State<PrometheusHandle>) -> Response {
@@ -107,6 +212,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     headers.insert(CSP_HEADER.clone(), HeaderValue::from_static(STRICT_UI_CSP));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(X_CONTENT_TYPE_OPTIONS.clone(), HeaderValue::from_static("nosniff"));
     headers.insert(REFERRER_POLICY.clone(), HeaderValue::from_static("no-referrer"));
     res
@@ -156,8 +262,9 @@ mod tests {
             .route_layer(middleware::from_fn(security_headers_middleware));
         Router::new()
             .route("/ui", get(|| async { "ok" }))
-            .route_layer(middleware::from_fn(security_headers_middleware))
+            .route("/ui/dashboard.js", get(|| async { "//js" }))
             .route_layer(middleware::from_fn_with_state(keys, auth::require_ui_auth))
+            .route_layer(middleware::from_fn(security_headers_middleware))
             .merge(login_routes)
     }
 
@@ -174,10 +281,19 @@ mod tests {
         let unauth = app.clone().oneshot(Request::builder().uri("/ui").body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
         assert!(!unauth.headers().contains_key(header::WWW_AUTHENTICATE));
+        // The 401 login page carries the security headers (they wrap auth).
+        assert_eq!(unauth.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
+        assert_eq!(unauth.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
         let body = axum::body::to_bytes(unauth.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("login-card"), "expected login page, got: {body:.200}");
         assert!(body.contains("action=\"/ui/login\""));
+
+        // Script assets get a bare 401, never the login page.
+        let js = app.clone().oneshot(Request::builder().uri("/ui/dashboard.js").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(js.status(), StatusCode::UNAUTHORIZED);
+        let js_body = axum::body::to_bytes(js.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(js_body.as_ref(), b"Unauthorized");
 
         // Non-page requests get a bare 401, still with no challenge header.
         let unauth_post = app.clone().oneshot(Request::builder().method("POST").uri("/ui").body(axum::body::Body::empty()).unwrap()).await.unwrap();

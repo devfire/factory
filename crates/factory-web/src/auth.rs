@@ -280,7 +280,13 @@ pub async fn require_ui_auth(State(keys): State<Arc<ApiKeyStore>>, mut req: Requ
     let resolved = authenticate_request(req.headers(), &keys);
 
     let Some((principal, seed)) = resolved else {
-        if req.method() == Method::GET || req.method() == Method::HEAD {
+        // Script assets, the SSE stream, and non-browser clients get a bare
+        // 401; only genuine page loads get the in-page login screen (no Accept
+        // header means a browser page load, so it still gets the login page).
+        let path = req.uri().path();
+        let wants_html = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_none_or(|accept| accept.contains("text/html"));
+        let is_asset_or_stream = path.ends_with(".js") || path.ends_with("/events");
+        if (req.method() == Method::GET || req.method() == Method::HEAD) && wants_html && !is_asset_or_stream {
             let destination = req.uri().path_and_query().map_or_else(|| "/ui".to_owned(), |pq| pq.as_str().to_owned());
             let (csrf_token, generated) = pre_auth_csrf_token(req.headers());
             let res = render_login(false, &destination, &csrf_token, StatusCode::UNAUTHORIZED);

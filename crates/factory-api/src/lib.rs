@@ -6,7 +6,6 @@ pub mod handlers;
 pub mod middleware;
 pub mod openapi;
 
-use std::iter::once;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -133,13 +132,22 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             .unwrap_or_else(|e| format!("{{\"error\":\"OpenAPI JSON serialization failed: {e}\"}}")),
     );
 
-    let public_routes = health_router
+    // Health probes stay outside the shared load-shed/concurrency/timeout pool:
+    // an unauthenticated flood (or a slow /readyz DB ping) must not shed
+    // authenticated API traffic or the liveness/readiness probes themselves.
+    // They still get tracing, sensitive-header redaction, and request IDs.
+    let health_routes = health_router
         .with_state(state)
         .layer(axum::Extension(health::OpenApiYaml(spec_yaml)))
-        .layer(axum::Extension(health::OpenApiJson(spec_json)));
+        .layer(axum::Extension(health::OpenApiJson(spec_json)))
+        .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .layer(SetSensitiveRequestHeadersLayer::new([
+            header::AUTHORIZATION,
+            header::COOKIE,
+        ]))
+        .layer(axum_mw::from_fn(request_id_middleware));
 
-    let router = public_routes
-        .merge(v1_protected)
+    let api_router = v1_protected
         .fallback(route_not_found)
         .layer(
             ServiceBuilder::new()
@@ -150,10 +158,13 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
                 .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
         )
         .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .layer(SetSensitiveRequestHeadersLayer::new(once(
+        .layer(SetSensitiveRequestHeadersLayer::new([
             header::AUTHORIZATION,
-        )))
+            header::COOKIE,
+        ]))
         .layer(axum_mw::from_fn(request_id_middleware));
+
+    let router = api_router.merge(health_routes);
 
     (router, openapi)
 }

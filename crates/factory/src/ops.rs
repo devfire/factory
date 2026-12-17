@@ -110,12 +110,20 @@ fn build_http_router(
         config,
         draining,
     };
-    let metrics_handle = factory_web::install_prometheus_recorder()
-        .context("failed to install Prometheus metrics recorder")?;
+    // /metrics is unauthenticated, so it is only served on a loopback bind.
+    let metrics_handle = if opts.bind.ip().is_loopback() {
+        Some(
+            factory_web::install_prometheus_recorder()
+                .context("failed to install Prometheus metrics recorder")?,
+        )
+    } else {
+        warn!(bind = %opts.bind, "/metrics disabled on non-loopback bind; scrape via a loopback-only endpoint or place it behind auth");
+        None
+    };
     Ok(factory_web::mount_web_and_metrics(
         build_router(state.clone()),
         state,
-        Some(metrics_handle),
+        metrics_handle,
         cancel,
     ))
 }
