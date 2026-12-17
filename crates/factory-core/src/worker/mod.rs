@@ -27,6 +27,7 @@ pub struct WorkerConfig {
     pub step_timeout: Duration,
     pub approval_timeout: Duration,
     pub retry_policy: RetryPolicy,
+    pub claim_retry_policy: RetryPolicy,
 }
 
 impl WorkerConfig {
@@ -41,6 +42,12 @@ impl WorkerConfig {
             step_timeout: Duration::from_secs(900),
             approval_timeout: Duration::from_secs(86_400),
             retry_policy: RetryPolicy::default(),
+            claim_retry_policy: RetryPolicy {
+                max_attempts: 5,
+                initial_interval: Duration::from_millis(250),
+                max_interval: Duration::from_secs(10),
+                backoff_multiplier: 2.0,
+            },
         }
     }
 }
@@ -85,11 +92,17 @@ impl Worker {
         let semaphore = Arc::new(Semaphore::new(self.deps.config.max_concurrent_tasks.get()));
         let mut join_set: JoinSet<Result<(), StoreError>> = JoinSet::new();
         let mut last_sweep: Option<Instant> = None;
+        let mut consecutive_claim_failures: u32 = 0;
+        let mut fatal_err: Option<StoreError> = None;
 
         loop {
-            // Reap any completed tasks without blocking the loop.
+            // Reap any completed tasks without blocking the loop; isolate panics/aborts per task.
             while let Some(joined) = join_set.try_join_next() {
-                handle_join_result(joined)?;
+                match joined {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => error!(error = %err, "worker task returned store error"),
+                    Err(join_err) => record_task_join_error(&join_err),
+                }
             }
 
             if last_sweep.is_none_or(|prev| prev.elapsed() >= self.deps.config.sweep_interval) {
@@ -117,9 +130,10 @@ impl Worker {
                     self.deps.config.lease_ttl,
                     now,
                 )
-                .await?
+                .await
             {
-                Some(claimed) => {
+                Ok(Some(claimed)) => {
+                    consecutive_claim_failures = 0;
                     let deps = self.deps.clone();
                     let task_cancel = cancel.child_token();
 
@@ -128,19 +142,66 @@ impl Worker {
                         dispatch::execute_claimed_task(&deps, claimed, task_cancel).await
                     });
                 }
-                None => {
+                Ok(None) => {
+                    consecutive_claim_failures = 0;
                     drop(permit);
                     tokio::select! {
                         () = cancel.cancelled() => break,
                         () = tokio::time::sleep(self.deps.config.poll_interval) => {}
                     }
                 }
+                Err(err) => {
+                    drop(permit);
+                    metrics::counter!("factory_worker_claim_errors_total").increment(1);
+                    let max_attempts = self.deps.config.claim_retry_policy.max_attempts.max(1);
+                    consecutive_claim_failures = consecutive_claim_failures.saturating_add(1);
+                    if !is_retryable_claim_error(&err) || consecutive_claim_failures >= max_attempts
+                    {
+                        error!(
+                            error = %err,
+                            consecutive_failures = consecutive_claim_failures,
+                            max_attempts,
+                            "claim_next_task failed fatally; stopping worker loop"
+                        );
+                        fatal_err = Some(err);
+                        break;
+                    }
+                    let delay = self
+                        .deps
+                        .config
+                        .claim_retry_policy
+                        .next_delay(consecutive_claim_failures);
+                    warn!(
+                        error = %err,
+                        consecutive_failures = consecutive_claim_failures,
+                        max_attempts,
+                        backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        "claim_next_task failed; backing off before retry"
+                    );
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                }
             }
         }
 
-        // Drain all in-flight tasks cleanly; propagate panics via JoinError.
+        // Drain all in-flight tasks cleanly; isolate panics/aborts, propagate store errors on shutdown.
+        let mut drain_err: Option<StoreError> = None;
         while let Some(joined) = join_set.join_next().await {
-            handle_join_result(joined)?;
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    error!(error = %err, "worker task returned store error during drain");
+                    if drain_err.is_none() {
+                        drain_err = Some(err);
+                    }
+                }
+                Err(join_err) => record_task_join_error(&join_err),
+            }
+        }
+        if let Some(err) = fatal_err.or(drain_err) {
+            return Err(err);
         }
         Ok(())
     }
@@ -174,18 +235,283 @@ impl Worker {
     }
 }
 
-fn handle_join_result(
-    joined: Result<Result<(), StoreError>, tokio::task::JoinError>,
-) -> Result<(), StoreError> {
-    match joined {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => {
-            error!(error = %err, "worker task returned store error");
+fn is_retryable_claim_error(err: &StoreError) -> bool {
+    match err {
+        StoreError::Backend { .. } => true,
+        StoreError::RunNotFound(_)
+        | StoreError::TaskNotFound(_)
+        | StoreError::ApprovalNotFound(_)
+        | StoreError::ArtifactNotFound(_)
+        | StoreError::StaleLease { .. }
+        | StoreError::IdempotencyConflict { .. }
+        | StoreError::IdempotencyInProgress { .. }
+        | StoreError::InvalidTransition { .. }
+        | StoreError::Domain(_) => false,
+    }
+}
+
+fn record_task_join_error(join_err: &tokio::task::JoinError) {
+    let outcome = if join_err.is_panic() {
+        "panicked"
+    } else {
+        "aborted"
+    };
+    metrics::counter!("factory_worker_tasks_total", "outcome" => outcome).increment(1);
+    error!(error = %join_err, outcome, "isolated worker task join error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::HarnessError;
+    use crate::ids::{
+        ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch,
+        RelativeArtifactPath, RevisionId, RunId, Sha256Hex, StateName, TaskId,
+    };
+    use crate::model::{
+        ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, ClaimedTask,
+        CreateRunRequest, ExternalExecutionState, HarnessRequest, IdempotencyPolicy,
+        IdempotentOutcome, RunEvent, RunLimits, RunStatus, TaskAttempt, TaskOutcome, TaskStatus,
+        WorkflowRun, WorkflowTask, WorkspaceRevision,
+    };
+    use crate::ports::{CompleteTaskTransition, FailTaskTransition, ScheduleRetryTransition};
+    use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SUCCEED_YAML: &str = "version: \"1\"\nname: test\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+
+    struct FixedClock(DateTime<Utc>);
+    impl Clock for FixedClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+
+    enum ClaimStep {
+        TransientErr,
+        Task { panic_on_complete: bool },
+        CancelAndEmpty,
+    }
+
+    struct FlakyStore {
+        steps: Mutex<VecDeque<ClaimStep>>,
+        panic_task_ids: Mutex<Vec<TaskId>>,
+        claim_calls: AtomicUsize,
+        completed_count: AtomicUsize,
+        cancel: CancellationToken,
+        now: DateTime<Utc>,
+    }
+
+    impl FlakyStore {
+        fn new(steps: Vec<ClaimStep>, cancel: CancellationToken, now: DateTime<Utc>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into()),
+                panic_task_ids: Mutex::new(Vec::new()),
+                claim_calls: AtomicUsize::new(0),
+                completed_count: AtomicUsize::new(0),
+                cancel,
+                now,
+            }
+        }
+
+        fn make_claimed(&self, worker_id: &WorkerId, panic_on_complete: bool) -> ClaimedTask {
+            let run_id = RunId::new();
+            let task_id = TaskId::new();
+            if panic_on_complete {
+                self.panic_task_ids.lock().unwrap().push(task_id);
+            }
+            let run = WorkflowRun {
+                id: run_id,
+                workflow_name: "test".to_owned(),
+                workflow_yaml: SUCCEED_YAML.to_owned(),
+                workflow_sha256: Sha256Hex::digest_bytes(SUCCEED_YAML.as_bytes()),
+                repo_url: "https://example.invalid/repo.git".to_owned(),
+                base_commit_sha: "deadbeef".to_owned(),
+                prompt: "noop".to_owned(),
+                verify_command: Vec::new(),
+                model: None,
+                status: RunStatus::Running,
+                limits: RunLimits::default(),
+                transitions_count: 0,
+                active_seconds: 0,
+                cost_usd: 0.0,
+                created_at: self.now,
+                updated_at: self.now,
+                wall_clock_deadline_at: self.now + chrono::Duration::hours(1),
+            };
+            let task = WorkflowTask {
+                id: task_id,
+                run_id,
+                state_name: StateName::parse("Done").unwrap(),
+                visit_index: 1,
+                status: TaskStatus::Running,
+                idempotency_policy: IdempotencyPolicy::SafeToRepeat,
+                input_revision_id: None,
+                output_revision_id: None,
+                input_json: serde_json::json!({}),
+                output_json: None,
+                lease_owner: Some(worker_id.clone()),
+                lease_epoch: LeaseEpoch::from_i64(1),
+                lease_expires_at: Some(self.now + chrono::Duration::seconds(60)),
+                next_run_at: None,
+                created_at: self.now,
+                updated_at: self.now,
+            };
+            ClaimedTask {
+                run,
+                task,
+                input_revision: None,
+                lease_owner: worker_id.clone(),
+                lease_epoch: LeaseEpoch::from_i64(1),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RunStore for FlakyStore {
+        async fn claim_next_task(
+            &self,
+            worker_id: &WorkerId,
+            _lease_ttl: Duration,
+            _now: DateTime<Utc>,
+        ) -> Result<Option<ClaimedTask>, StoreError> {
+            self.claim_calls.fetch_add(1, Ordering::SeqCst);
+            let next = self.steps.lock().unwrap().pop_front();
+            match next {
+                Some(ClaimStep::TransientErr) => Err(StoreError::Backend {
+                    message: "transient db blip".to_owned(),
+                    source: None,
+                }),
+                Some(ClaimStep::Task { panic_on_complete }) => {
+                    Ok(Some(self.make_claimed(worker_id, panic_on_complete)))
+                }
+                Some(ClaimStep::CancelAndEmpty) | None => {
+                    self.cancel.cancel();
+                    Ok(None)
+                }
+            }
+        }
+
+        async fn complete_task_fenced(
+            &self,
+            transition: CompleteTaskTransition,
+            _now: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            let should_panic = self
+                .panic_task_ids
+                .lock()
+                .unwrap()
+                .contains(&transition.task_id);
+            if should_panic {
+                panic!("simulated worker task panic");
+            }
+            tokio::task::yield_now().await;
+            self.completed_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        Err(join_err) => Err(StoreError::Backend {
-            message: format!("worker task panicked or was aborted: {join_err}"),
-            source: Some(Box::new(join_err)),
-        }),
+
+        async fn sweep_maintenance(
+            &self,
+            _now: DateTime<Utc>,
+            _batch_limit: u32,
+        ) -> Result<SweepReport, StoreError> {
+            Ok(SweepReport::default())
+        }
+
+        async fn create_run_idempotent(&self, _: &str, _: &IdempotencyKey, _: &CreateRunRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> { unimplemented!() }
+        async fn renew_lease(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: Duration, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn record_attempt_started(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: &ExternalExecutionId, _: DateTime<Utc>) -> Result<TaskAttempt, StoreError> { unimplemented!() }
+        async fn record_attempt_finished(&self, _: AttemptId, _: &str, _: Option<i32>, _: Option<f64>, _: Option<&str>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn schedule_retry_fenced(&self, _: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn decide_approval_idempotent(&self, _: &IdempotencyKey, _: RunId, _: &str, _: &ApprovalDecision, _: DateTime<Utc>) -> Result<ApprovalRequest, StoreError> { unimplemented!() }
+        async fn get_run(&self, _: RunId) -> Result<WorkflowRun, StoreError> { unimplemented!() }
+        async fn list_runs(&self, _: u32) -> Result<Vec<WorkflowRun>, StoreError> { unimplemented!() }
+        async fn list_tasks(&self, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> { unimplemented!() }
+        async fn get_latest_approval(&self, _: RunId) -> Result<Option<ApprovalRequest>, StoreError> { unimplemented!() }
+        async fn list_events(&self, _: RunId, _: i64, _: u32) -> Result<Vec<RunEvent>, StoreError> { unimplemented!() }
+        async fn get_revision(&self, _: RevisionId) -> Result<WorkspaceRevision, StoreError> { unimplemented!() }
+    }
+
+    struct StubArtifacts;
+    #[async_trait]
+    impl ArtifactStore for StubArtifacts {
+        async fn put_artifact(&self, _: RunId, _: TaskId, _: RelativeArtifactPath, _: &str, _: Vec<u8>, _: DateTime<Utc>) -> Result<Artifact, StoreError> { unimplemented!() }
+        async fn get_artifact(&self, _: ArtifactId) -> Result<Artifact, StoreError> { unimplemented!() }
+        async fn list_artifacts(&self, _: RunId) -> Result<Vec<Artifact>, StoreError> { unimplemented!() }
+        async fn list_artifact_summaries(&self, _: RunId) -> Result<Vec<ArtifactSummary>, StoreError> { unimplemented!() }
+    }
+
+    struct StubHarness;
+    #[async_trait]
+    impl HarnessRunner for StubHarness {
+        async fn execute(&self, _: HarnessRequest, _: Instant, _: CancellationToken) -> Result<TaskOutcome, HarnessError> { unimplemented!() }
+        async fn inspect(&self, _: &ExternalExecutionId) -> Result<Option<ExternalExecutionState>, HarnessError> { unimplemented!() }
+        async fn cleanup(&self, _: &ExternalExecutionId) -> Result<(), HarnessError> { unimplemented!() }
+        async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError> { unimplemented!() }
+    }
+
+    fn test_worker(store: Arc<FlakyStore>, max_claim_attempts: u32, now: DateTime<Utc>) -> Worker {
+        let mut cfg = WorkerConfig::default_for(WorkerId::parse("w-test").unwrap());
+        cfg.poll_interval = Duration::from_millis(10);
+        cfg.claim_retry_policy = RetryPolicy {
+            max_attempts: max_claim_attempts,
+            initial_interval: Duration::from_millis(10),
+            max_interval: Duration::from_millis(50),
+            backoff_multiplier: 2.0,
+        };
+        Worker::new(
+            cfg,
+            store,
+            Arc::new(StubArtifacts),
+            Arc::new(StubHarness),
+            Arc::new(FixedClock(now)),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_survives_transient_claim_errors_and_panicking_task_then_drains() {
+        let now = Utc::now();
+        let cancel = CancellationToken::new();
+        let store = Arc::new(FlakyStore::new(
+            vec![
+                ClaimStep::TransientErr,
+                ClaimStep::TransientErr,
+                ClaimStep::Task { panic_on_complete: true },
+                ClaimStep::Task { panic_on_complete: false },
+                ClaimStep::CancelAndEmpty,
+            ],
+            cancel.clone(),
+            now,
+        ));
+        let worker = test_worker(Arc::clone(&store), 3, now);
+
+        worker.run_until_cancelled(cancel).await.unwrap();
+
+        assert_eq!(store.claim_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(store.completed_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_exits_after_sustained_claim_failures() {
+        let now = Utc::now();
+        let cancel = CancellationToken::new();
+        let store = Arc::new(FlakyStore::new(
+            vec![
+                ClaimStep::TransientErr,
+                ClaimStep::TransientErr,
+                ClaimStep::TransientErr,
+            ],
+            cancel.clone(),
+            now,
+        ));
+        let worker = test_worker(Arc::clone(&store), 3, now);
+
+        let err = worker.run_until_cancelled(cancel).await.unwrap_err();
+        assert!(matches!(err, StoreError::Backend { .. }));
+        assert_eq!(store.claim_calls.load(Ordering::SeqCst), 3);
     }
 }
