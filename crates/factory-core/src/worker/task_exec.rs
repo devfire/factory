@@ -163,6 +163,7 @@ pub(super) async fn execute_dsl_task_state(
                 OutcomeContext {
                     workflow,
                     task_state,
+                    attempt_number: attempt.attempt_number,
                     active_delta,
                     now: finished_at,
                 },
@@ -177,6 +178,7 @@ pub(super) async fn execute_dsl_task_state(
                 OutcomeContext {
                     workflow,
                     task_state,
+                    attempt_number: attempt.attempt_number,
                     active_delta,
                     now: finished_at,
                 },
@@ -288,8 +290,9 @@ async fn handle_harness_error(
         let delay_ms =
             i64::try_from(retry_policy.next_delay(attempt.attempt_number).as_millis())
                 .unwrap_or(60_000);
-        let next_run_at = finished_at + ChronoDuration::milliseconds(delay_ms);
-        if next_run_at < claimed.run.wall_clock_deadline_at {
+        let next_run_at = finished_at.checked_add_signed(ChronoDuration::milliseconds(delay_ms));
+        if next_run_at.is_some_and(|t| t < claimed.run.wall_clock_deadline_at) {
+            let next_run_at = next_run_at.unwrap_or(finished_at);
             return deps
                 .store
                 .schedule_retry_fenced(

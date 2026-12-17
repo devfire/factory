@@ -1,6 +1,6 @@
 use factory_dsl::{
-    DslError, MAX_WORKFLOW_YAML_BYTES, StateDef, canonical_json, canonical_sha256, eval_choice,
-    parse_and_validate, parse_and_validate_reader, parse_str,
+    ChoiceCondition, DslError, MAX_WORKFLOW_YAML_BYTES, StateDef, canonical_json, canonical_sha256,
+    eval_choice, eval_condition, parse_and_validate, parse_and_validate_reader, parse_str,
 };
 use serde_json::json;
 use std::fmt::Write as _;
@@ -92,7 +92,7 @@ states:
     let empty_model = missing_model.replace("prompt: \"plan\"", "model: \"  \"\n      prompt: \"plan\"");
     let err = parse_and_validate(&empty_model).unwrap_err();
     assert!(
-        err.to_string().contains("omp_yolo.model must not be empty"),
+        err.to_string().contains("omp_yolo.model") && err.to_string().contains("must be non-empty"),
         "empty model must abort validation: {err}"
     );
 }
@@ -242,4 +242,70 @@ fn enforces_parser_budget_against_nesting_and_alias_bombs() {
         matches!(err, DslError::YamlParse(_)),
         "expected YamlParse for multi-document YAML, got: {err}"
     );
+}
+
+#[test]
+fn rejects_trap_cycle_and_overlong_state_names() {
+    let trap = r#"
+version: "1"
+name: trap
+start_at: A
+states:
+  A:
+    type: pass
+    next: B
+  B:
+    type: pass
+    next: A
+  Done:
+    type: succeed
+"#;
+    let err = parse_and_validate(trap).unwrap_err();
+    assert!(err.to_string().contains("trapped in a cycle"), "{err}");
+    assert!(err.to_string().contains("unreachable"), "{err}");
+
+    let long_name = "a".repeat(65);
+    let yaml = format!(
+        "version: \"1\"\nname: long\nstart_at: {long_name}\nstates:\n  {long_name}:\n    type: succeed\n"
+    );
+    let err = parse_and_validate(&yaml).unwrap_err();
+    assert!(err.to_string().contains("1..=64"), "{err}");
+}
+
+#[test]
+fn numeric_equals_is_exact_for_integers_and_relative_for_floats() {
+    let ctx = json!({ "n": 9007199254740993_i64, "f": 0.0 });
+    let cond = ChoiceCondition::NumericEquals {
+        variable: "$.n".to_owned(),
+        value: 9007199254740992.0,
+    };
+    assert!(!eval_condition("S", &cond, &ctx, 1).unwrap());
+    let cond = ChoiceCondition::NumericEquals {
+        variable: "$.f".to_owned(),
+        value: 1e-17,
+    };
+    assert!(!eval_condition("S", &cond, &ctx, 1).unwrap());
+}
+
+#[test]
+fn canonical_json_normalizes_negative_zero() {
+    let yaml = r#"
+version: "1"
+name: neg-zero
+start_at: Route
+states:
+  Route:
+    type: choice
+    default: Done
+    choices:
+      - condition:
+          numeric_equals:
+            variable: $.x
+            value: -0.0
+        next: Done
+  Done:
+    type: succeed
+"#;
+    let def = parse_and_validate(yaml).unwrap();
+    assert!(!canonical_json(&def).unwrap().contains("-0.0"));
 }

@@ -1,18 +1,19 @@
 use super::WorkerDeps;
 use crate::dsl_exec;
 use crate::error::StoreError;
-use crate::model::{ClaimedTask, CostUsd, TaskOutcome, TaskStatus};
+use crate::model::{ClaimedTask, CostUsd, IdempotencyPolicy, TaskOutcome, TaskStatus};
 use crate::ports::{
     CompleteTaskTransition, FailTaskTransition, NewArtifact, NewWorkspaceRevision, NextRunAction,
-    RunStore,
+    RunStore, ScheduleRetryTransition,
 };
-use chrono::{DateTime, Utc};
-use factory_dsl::{TaskState, WorkflowDef};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use factory_dsl::{TaskAction, TaskState, WorkflowDef};
 
 /// Shared context for recording the outcome or failure of a DSL task state.
 pub(super) struct OutcomeContext<'a> {
     pub(super) workflow: &'a WorkflowDef,
     pub(super) task_state: &'a TaskState,
+    pub(super) attempt_number: u32,
     pub(super) active_delta: u64,
     pub(super) now: DateTime<Utc>,
 }
@@ -103,9 +104,12 @@ pub(super) async fn handle_task_outcome(
         .record(f64::from(u32::try_from(ctx.active_delta).unwrap_or(u32::MAX)));
 
     if outcome.exit_code != 0 {
-        let error_code = match outcome.exit_code {
-            3 => "CostBudgetExceeded",
-            4 => "OutputSchemaViolation",
+        // Exit codes 3/4 are harness/LLM contract codes; only OmpYolo
+        // actions produce them. Command/GitPublish exits are plain
+        // non-zero failures regardless of the numeric code.
+        let error_code = match (&ctx.task_state.action, outcome.exit_code) {
+            (TaskAction::OmpYolo { .. }, 3) => "CostBudgetExceeded",
+            (TaskAction::OmpYolo { .. }, 4) => "OutputSchemaViolation",
             _ => "NonZeroExitCode",
         };
         metrics::counter!("factory_worker_tasks_total", "outcome" => error_code).increment(1);
@@ -113,6 +117,36 @@ pub(super) async fn handle_task_outcome(
             "step `{}` exited with code {}: {}",
             claimed.task.state_name, outcome.exit_code, outcome.stderr
         );
+        // Honor DSL retry rules before catch/fail, mirroring the harness
+        // error path: only SafeToRepeat tasks, within the attempt budget,
+        // and only if the retry time stays within the wall-clock deadline.
+        if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
+            && let Some(policy) = dsl_exec::matching_retry_policy(&ctx.task_state.retry, error_code)
+            && ctx.attempt_number < policy.max_attempts
+        {
+            let delay_ms = i64::try_from(policy.next_delay(ctx.attempt_number).as_millis()).unwrap_or(60_000);
+            if let Some(next_run_at) = ctx.now.checked_add_signed(ChronoDuration::milliseconds(delay_ms))
+                && next_run_at < claimed.run.wall_clock_deadline_at
+            {
+                return deps
+                    .store
+                    .schedule_retry_fenced(
+                        ScheduleRetryTransition {
+                            run_id: claimed.run.id,
+                            task_id: claimed.task.id,
+                            lease_owner: claimed.lease_owner.clone(),
+                            lease_epoch: claimed.lease_epoch,
+                            next_run_at,
+                            error_code: error_code.to_owned(),
+                            message: message.clone(),
+                            cost_delta_usd: cost_delta,
+                            active_seconds_delta: ctx.active_delta,
+                        },
+                        ctx.now,
+                    )
+                    .await;
+            }
+        }
         if let Some(catch_target) = dsl_exec::matching_catch_target(ctx.task_state, error_code) {
             return transition_to_catch(
                 deps,

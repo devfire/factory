@@ -2,4 +2,4 @@
 source: crates/factory-dsl/tests/dsl_tests.rs
 expression: err.to_string()
 ---
-workflow validation failed: state `Orphan` is unreachable from `A`; workflow has no reachable terminal state (`succeed`, `fail`, or `end: true`)
+workflow validation failed: state `Orphan` is unreachable from `A`; workflow has no reachable terminal state (`succeed`, `fail`, or `end: true`); state `A` is trapped in a cycle with no path to a terminal state; state `B` is trapped in a cycle with no path to a terminal state

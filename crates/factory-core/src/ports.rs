@@ -240,6 +240,11 @@ pub trait RunStore: Send + Sync + 'static {
     ) -> Result<(), StoreError>;
 
     /// Persists execution intent before launching an external harness.
+    ///
+    /// Implementations may commit a run/task failure before returning
+    /// `Err(StoreError::BudgetExceeded)` (the budget check and failure
+    /// commit are one transaction); callers must not retry the call as if
+    /// nothing was recorded.
     async fn record_attempt_started(
         &self,
         task_id: TaskId,
@@ -344,7 +349,10 @@ pub trait ArtifactStore: Send + Sync + 'static {
 
     async fn get_artifact(&self, artifact_id: ArtifactId) -> Result<Artifact, StoreError>;
     async fn list_artifacts(&self, run_id: RunId) -> Result<Vec<Artifact>, StoreError>;
-    /// Lists artifact metadata for a run without loading binary payloads.
+    /// Lists artifact metadata for a run without loading binary payloads,
+    /// in ascending chronological order (`created_at`, then `id`).
+    /// Consumers that take the latest artifact for a path rely on this
+    /// ordering (they scan from the end).
     async fn list_artifact_summaries(
         &self,
         run_id: RunId,

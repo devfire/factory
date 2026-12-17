@@ -7,6 +7,13 @@ use std::collections::{BTreeSet, VecDeque};
 
 pub const MAX_STATES: usize = 128;
 pub const MAX_NAME_LEN: usize = 128;
+/// Must match `factory_core::StateName::MAX_LEN` (runtime identifier cap).
+pub const MAX_STATE_NAME_LEN: usize = 64;
+pub const MAX_INTERVAL_SECS: u64 = 86_400;
+pub const MAX_TIMEOUT_SECS: u64 = 604_800;
+pub const MAX_TEXT_LEN: usize = 16_384;
+pub const MAX_CHILDREN: usize = 32;
+pub const MAX_ERROR_PATTERN_LEN: usize = 128;
 pub const MAX_CHOICE_DEPTH: usize = 8;
 pub const MAX_CHOICE_RULES: usize = 32;
 pub const MAX_RETRY_RULES: usize = 8;
@@ -65,6 +72,24 @@ pub fn validate(def: &WorkflowDef) -> Result<(), DslError> {
     }
 }
 
+fn validate_text(state_name: &str, field: &str, value: &str, issues: &mut Vec<String>) {
+    if value.trim().is_empty() || value.len() > MAX_TEXT_LEN || value.contains('\0') {
+        issues.push(format!(
+            "state `{state_name}`: `{field}` must be non-empty, <= {MAX_TEXT_LEN} bytes, and NUL-free"
+        ));
+    }
+}
+
+fn validate_error_equals(state_name: &str, field: &str, patterns: &[String], issues: &mut Vec<String>) {
+    for pattern in patterns {
+        if pattern.trim().is_empty() || pattern.len() > MAX_ERROR_PATTERN_LEN || pattern.contains('\0') || pattern.chars().any(char::is_control) {
+            issues.push(format!(
+                "state `{state_name}`: `{field}` entries must be non-empty, <= {MAX_ERROR_PATTERN_LEN} bytes, and control/NUL-free"
+            ));
+        }
+    }
+}
+
 fn validate_name(label: &str, value: &str, issues: &mut Vec<String>) {
     if value.trim().is_empty() || value.len() > MAX_NAME_LEN {
         issues.push(format!("{label} must be 1..={MAX_NAME_LEN} bytes"));
@@ -75,9 +100,9 @@ fn validate_name(label: &str, value: &str, issues: &mut Vec<String>) {
 }
 
 fn validate_state_name(name: &str, issues: &mut Vec<String>) {
-    if name.is_empty() || name.len() > MAX_NAME_LEN {
+    if name.is_empty() || name.len() > MAX_STATE_NAME_LEN {
         issues.push(format!(
-            "state name `{name}` must be 1..={MAX_NAME_LEN} bytes"
+            "state name `{name}` must be 1..={MAX_STATE_NAME_LEN} bytes"
         ));
         return;
     }
@@ -104,9 +129,7 @@ fn validate_state(name: &str, state: &StateDef, def: &WorkflowDef, issues: &mut 
                     "state `{name}`: fail.error_code must be 1..={MAX_NAME_LEN} bytes"
                 ));
             }
-            if fail.cause.trim().is_empty() {
-                issues.push(format!("state `{name}`: fail.cause must not be empty"));
-            }
+            validate_text(name, "fail.cause", &fail.cause, issues);
         }
     }
 }
@@ -165,14 +188,18 @@ fn validate_task_state(
                 "state `{name}`: retry[{idx}].error_equals must not be empty"
             ));
         }
+        validate_error_equals(name, &format!("retry[{idx}].error_equals"), &rule.error_equals, issues);
         if rule.max_attempts == 0 || rule.max_attempts > 20 {
             issues.push(format!(
                 "state `{name}`: retry[{idx}].max_attempts must be in 1..=20"
             ));
         }
-        if rule.initial_interval_secs == 0 || rule.max_interval_secs < rule.initial_interval_secs {
+        if rule.initial_interval_secs == 0
+            || rule.max_interval_secs < rule.initial_interval_secs
+            || rule.max_interval_secs > MAX_INTERVAL_SECS
+        {
             issues.push(format!(
-                "state `{name}`: retry[{idx}] must have 0 < initial_interval_secs <= max_interval_secs"
+                "state `{name}`: retry[{idx}] must have 0 < initial_interval_secs <= max_interval_secs <= {MAX_INTERVAL_SECS}"
             ));
         }
         if !rule.backoff_rate.is_finite() || rule.backoff_rate < 1.0 || rule.backoff_rate > 10.0 {
@@ -194,6 +221,7 @@ fn validate_task_state(
                 "state `{name}`: catch[{idx}].error_equals must not be empty"
             ));
         }
+        validate_error_equals(name, &format!("catch[{idx}].error_equals"), &rule.error_equals, issues);
         validate_target_exists(name, "catch.next", &rule.next, def, issues);
     }
 }
@@ -203,19 +231,15 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
         TaskAction::OmpYolo {
             prompt,
             model,
+            output_schema,
             inputs,
             outputs,
             ..
         } => {
-            if prompt.trim().is_empty() {
-                issues.push(format!(
-                    "state `{name}`: omp_yolo.prompt must not be empty"
-                ));
-            }
-            if model.trim().is_empty() {
-                issues.push(format!(
-                    "state `{name}`: omp_yolo.model must not be empty"
-                ));
+            validate_text(name, "omp_yolo.prompt", prompt, issues);
+            validate_text(name, "omp_yolo.model", model, issues);
+            if let Some(schema) = output_schema {
+                validate_text(name, "omp_yolo.output_schema", schema, issues);
             }
             validate_artifact_paths(name, "inputs", inputs, issues);
             validate_artifact_paths(name, "outputs", outputs, issues);
@@ -232,9 +256,9 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
                 ));
             }
             for arg in argv {
-                if arg.is_empty() || arg.contains('\0') {
+                if arg.contains('\0') {
                     issues.push(format!(
-                        "state `{name}`: command.argv entries must be non-empty and NUL-free"
+                        "state `{name}`: command.argv entries must be NUL-free"
                     ));
                 }
             }
@@ -287,15 +311,11 @@ fn validate_wait_state(
     def: &WorkflowDef,
     issues: &mut Vec<String>,
 ) {
-    if wait.prompt.trim().is_empty() {
-        issues.push(format!(
-            "state `{name}`: wait_for_approval.prompt must not be empty"
-        ));
-    }
+    validate_text(name, "wait_for_approval.prompt", &wait.prompt, issues);
     validate_relative_artifact_path(name, "plan_artifact", &wait.plan_artifact, issues);
-    if wait.timeout_secs == 0 {
+    if wait.timeout_secs == 0 || wait.timeout_secs > MAX_TIMEOUT_SECS {
         issues.push(format!(
-            "state `{name}`: wait_for_approval.timeout_secs must be > 0"
+            "state `{name}`: wait_for_approval.timeout_secs must be in 1..={MAX_TIMEOUT_SECS}"
         ));
     }
     validate_target_exists(name, "on_approve", &wait.on_approve, def, issues);
@@ -341,9 +361,9 @@ fn validate_condition(
     }
     match cond {
         ChoiceCondition::And(children) | ChoiceCondition::Or(children) => {
-            if children.is_empty() {
+            if children.is_empty() || children.len() > MAX_CHILDREN {
                 issues.push(format!(
-                    "state `{state_name}`: boolean combinator must have at least one child"
+                    "state `{state_name}`: boolean combinator must have 1..={MAX_CHILDREN} children"
                 ));
             }
             for child in children {
@@ -428,6 +448,46 @@ fn validate_graph_reachability(def: &WorkflowDef, issues: &mut Vec<String>) {
             "workflow has no reachable terminal state (`succeed`, `fail`, or `end: true`)"
                 .to_owned(),
         );
+    }
+
+    // Trap-cycle check: every reachable non-terminal state must be able
+    // to reach a terminal state (reverse BFS from reachable terminals).
+    let can_reach_terminal: BTreeSet<&str> = {
+        let mut reverse: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+        for name in &visited {
+            if let Some(state) = def.states.get(*name) {
+                for next in outgoing_targets(state) {
+                    if visited.contains(next) {
+                        reverse.entry(next).or_default().push(*name);
+                    }
+                }
+            }
+        }
+        let mut good = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for name in &visited {
+            if def.states.get(*name).is_some_and(StateDef::is_terminal) && good.insert(*name) {
+                queue.push_back(*name);
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if let Some(preds) = reverse.get(curr) {
+                for pred in preds {
+                    if good.insert(*pred) {
+                        queue.push_back(*pred);
+                    }
+                }
+            }
+        }
+        good
+    };
+    for state_name in &visited {
+        let Some(state) = def.states.get(*state_name) else { continue };
+        if !state.is_terminal() && !can_reach_terminal.contains(*state_name) {
+            issues.push(format!(
+                "state `{state_name}` is trapped in a cycle with no path to a terminal state"
+            ));
+        }
     }
 }
 

@@ -331,7 +331,14 @@ impl RelativeArtifactPath {
     /// a NUL byte, has no normal path segment, or contains an absolute, `.` or
     /// `..` component.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        if raw.is_empty() || raw.contains('\0') {
+        // Mirror the DSL validator (validate.rs) exactly: length cap,
+        // backslash, duplicate '/', and interior '.' segments.
+        if raw.is_empty()
+            || raw.len() > 256
+            || raw.contains('\\')
+            || raw.contains('\0')
+            || raw.split('/').any(|seg| seg.is_empty() || seg == ".")
+        {
             return Err(DomainError::InvalidArtifactPath {
                 path: raw.to_owned(),
             });
@@ -406,6 +413,9 @@ mod tests {
         assert!(RelativeArtifactPath::parse("./plan.md").is_err());
         assert!(RelativeArtifactPath::parse("a/../b").is_err());
         assert!(RelativeArtifactPath::parse("").is_err());
+        assert!(RelativeArtifactPath::parse("a//b").is_err());
+        assert!(RelativeArtifactPath::parse("a\\b").is_err());
+        assert!(RelativeArtifactPath::parse(&"a".repeat(257)).is_err());
 
         let valid = RelativeArtifactPath::parse("plan.md").unwrap();
         assert_eq!(valid.as_path(), Path::new("plan.md"));

@@ -15,6 +15,15 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Terminal statuses that `FinishRun` may carry.
+    #[must_use]
+    pub const fn is_terminal(&self) -> bool {
+        match self {
+            Self::Succeeded | Self::Failed { .. } | Self::Cancelled | Self::TimedOut => true,
+            Self::Pending | Self::Running | Self::WaitingApproval { .. } => false,
+        }
+    }
+
     #[must_use]
     pub const fn as_db_str(&self) -> &'static str {
         match self {

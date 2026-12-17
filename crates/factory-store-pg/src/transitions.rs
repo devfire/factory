@@ -203,6 +203,11 @@ impl PgStore {
                 .await?;
             }
             NextRunAction::FinishRun { status } => {
+                if !status.is_terminal() {
+                    return Err(StoreError::InvalidTransition {
+                        reason: format!("FinishRun requires a terminal status, got {status:?}"),
+                    });
+                }
                 finish_run_tx(&mut tx, metrics.run_id, transition.task_id, &status, now).await?;
             }
         }

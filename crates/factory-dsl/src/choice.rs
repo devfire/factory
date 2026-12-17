@@ -71,11 +71,8 @@ pub fn eval_condition(
         ChoiceCondition::StringEquals { variable, value } => {
             Ok(resolve_path(context, variable).and_then(Value::as_str) == Some(value.as_str()))
         }
-        ChoiceCondition::NumericEquals { variable, value } => {
-            Ok(resolve_path(context, variable)
-                .and_then(Value::as_f64)
-                .is_some_and(|n| (n - *value).abs() <= f64::EPSILON))
-        }
+        ChoiceCondition::NumericEquals { variable, value } => Ok(resolve_path(context, variable)
+            .is_some_and(|v| numeric_equals(v, *value))),
         ChoiceCondition::NumericLessThan { variable, value } => {
             Ok(resolve_path(context, variable)
                 .and_then(Value::as_f64)
@@ -93,6 +90,32 @@ pub fn eval_condition(
             Ok(resolve_path(context, variable).is_some() == *value)
         }
     }
+}
+
+/// Exact integer comparison when both sides are integers (avoids `f64`
+/// precision loss above 2^53); otherwise relative-epsilon comparison with
+/// no absolute floor, so `0.0` is not equated with `1e-17`.
+fn numeric_equals(actual: &Value, expected: f64) -> bool {
+    fn as_i128(v: &Value) -> Option<i128> {
+        if let Some(n) = v.as_i64() {
+            Some(i128::from(n))
+        } else {
+            v.as_u64().map(i128::from)
+        }
+    }
+    if let Some(n) = as_i128(actual) {
+        #[allow(clippy::cast_possible_truncation)] // integral f64 within i64 range casts exactly
+        let expected_i128 = expected as i128;
+        return expected.fract() == 0.0
+            && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&expected)
+            && n == expected_i128;
+    }
+    let Some(n) = actual.as_f64() else { return false };
+    if !n.is_finite() || !expected.is_finite() {
+        return false;
+    }
+    let scale = n.abs().max(expected.abs());
+    (n - expected).abs() <= f64::EPSILON * scale
 }
 
 /// Resolves a `$` or `$.a.b.c` path against a JSON value without panicking.

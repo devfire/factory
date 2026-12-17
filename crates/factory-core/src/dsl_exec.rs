@@ -505,10 +505,34 @@ fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
     } else {
         format!("\n\nReviewer feedback on previous plan:\n{feedback_raw}")
     };
-    template
-        .replace("{{run.prompt}}", &claimed.run.prompt)
-        .replace("{{input.approval_feedback_section}}", &feedback_section)
-        .replace("{{input.approval_feedback}}", feedback_raw)
+    // Single pass over the template: substituted values are never
+    // re-scanned, so a literal placeholder inside run.prompt or feedback
+    // cannot be expanded a second time.
+    let placeholders: [(&str, &str); 3] = [
+        ("{{run.prompt}}", &claimed.run.prompt),
+        ("{{input.approval_feedback_section}}", &feedback_section),
+        ("{{input.approval_feedback}}", feedback_raw),
+    ];
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next = placeholders
+            .iter()
+            .filter_map(|(pat, val)| rest.find(pat).map(|i| (i, *pat, *val)))
+            .min_by_key(|(i, _, _)| *i);
+        match next {
+            Some((idx, pat, val)) => {
+                out.push_str(&rest[..idx]);
+                out.push_str(val);
+                rest = &rest[idx + pat.len()..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
 }
 
 const fn map_workspace(mode: WorkspaceAccess) -> WorkspaceMode {
@@ -698,6 +722,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verified.id, binding.plan_artifact_id);
+    }
+
+    #[test]
+    fn prompt_template_does_not_reexpand_substituted_values() {
+        let (mut claimed, _, _) = fixture();
+        claimed.run.prompt = "{{input.approval_feedback}}".to_owned();
+        claimed.task.input_json = serde_json::json!({ "approval_feedback": "FEEDBACK" });
+        assert_eq!(
+            render_prompt_template("{{run.prompt}}", &claimed),
+            "{{input.approval_feedback}}"
+        );
     }
 
     #[tokio::test]

@@ -11,7 +11,35 @@ use sha2::{Digest, Sha256};
 ///
 /// Returns [`DslError::CanonicalSerialize`] when `serde_json` fails to serialize `def`.
 pub fn canonical_json(def: &WorkflowDef) -> Result<String, DslError> {
-    Ok(serde_json::to_string(def)?)
+    // Round-trip through `Value` and normalize so the digest does not
+    // depend on `serde_json/preserve_order` feature unification or on
+    // the sign of zero: object keys are sorted and `-0.0` becomes `0.0`.
+    let value = serde_json::to_value(def)?;
+    Ok(serde_json::to_string(&normalize(value))?)
+}
+
+fn normalize(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map
+                .into_iter()
+                .map(|(k, v)| (k, normalize(v)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(entries.into_iter().collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(normalize).collect()),
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64()
+                && f == 0.0
+            {
+                return Value::Number(0.into());
+            }
+            Value::Number(n)
+        }
+        Value::Null | Value::Bool(_) | Value::String(_) => value,
+    }
 }
 
 /// Computes the deterministic lowercase SHA-256 hex digest of a workflow definition.
