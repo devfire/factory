@@ -506,7 +506,7 @@ pub async fn decide_approval(
     Path(run_id): Path<Uuid>,
     Form(form): Form<UiDecisionForm>,
 ) -> Result<Redirect, ApiError> {
-    if !csrf_valid(&headers, Some(&form.csrf_token)) {
+    if !csrf_valid(&headers, &state.api.api_keys, Some(&form.csrf_token)) {
         return Err(csrf_error());
     }
     let comment = form.comment.trim();

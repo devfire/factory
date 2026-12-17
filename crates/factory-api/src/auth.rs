@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::header;
@@ -74,15 +76,27 @@ struct ApiKeyEntry {
     token_sha256: [u8; 32],
 }
 
+struct SessionRecord {
+    principal: Principal,
+    expires_at: Instant,
+}
+
 /// Fail-closed store of SHA-256 hashed Bearer API keys with constant-time verification.
+///
+/// Also owns opaque UI sessions: the `factory_session` cookie carries only
+/// a random session ID, never the API key. Sessions expire server-side and
+/// can be revoked at logout.
 pub struct ApiKeyStore {
     entries: Vec<ApiKeyEntry>,
+    sessions: Mutex<HashMap<String, SessionRecord>>,
 }
 
 impl fmt::Debug for ApiKeyStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let session_count = self.sessions.lock().map(|s| s.len()).unwrap_or(0);
         f.debug_struct("ApiKeyStore")
             .field("key_count", &self.entries.len())
+            .field("session_count", &session_count)
             .finish()
     }
 }
@@ -125,7 +139,10 @@ impl ApiKeyStore {
         if entries.is_empty() {
             return Err(AuthConfigError::EmptyKeyStore);
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            sessions: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Authenticates a Bearer token in constant time across all configured keys.
@@ -140,6 +157,49 @@ impl ApiKeyStore {
             }
         }
         matched.cloned()
+    }
+
+    /// Mints an opaque session ID for an authenticated Bearer key.
+    ///
+    /// The ID is a fresh random UUID; the API key itself never leaves the
+    /// server. Returns `None` if the key is invalid or the TTL overflows.
+    pub fn create_session(&self, bearer_token: &str, ttl: Duration) -> Option<String> {
+        let principal = self.authenticate(bearer_token)?;
+        let expires_at = Instant::now().checked_add(ttl)?;
+        let mut sessions = self.sessions.lock().ok()?;
+        let now = Instant::now();
+        sessions.retain(|_, record| record.expires_at > now);
+        let session_id = uuid::Uuid::new_v4().to_string();
+        sessions.insert(
+            session_id.clone(),
+            SessionRecord {
+                principal,
+                expires_at,
+            },
+        );
+        Some(session_id)
+    }
+
+    /// Resolves an opaque session ID to its principal.
+    ///
+    /// Expired sessions are removed and return `None`. A poisoned lock
+    /// fails closed (`None`).
+    #[must_use]
+    pub fn resolve_session(&self, session_id: &str) -> Option<Principal> {
+        let mut sessions = self.sessions.lock().ok()?;
+        let record = sessions.get(session_id)?;
+        if record.expires_at <= Instant::now() {
+            sessions.remove(session_id);
+            return None;
+        }
+        Some(record.principal.clone())
+    }
+
+    /// Revokes a session so the ID stops authenticating. No-op if unknown.
+    pub fn revoke_session(&self, session_id: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(session_id);
+        }
     }
 
     #[must_use]

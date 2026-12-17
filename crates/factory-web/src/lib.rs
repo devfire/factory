@@ -228,6 +228,7 @@ mod tests {
         assert!(cookie.contains("factory_session="));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
+        assert!(!cookie.contains("super-secret-token"), "cookie must not carry the API key");
 
         // The cookie alone authenticates later page loads.
         let session_pair = cookie.split(';').next().unwrap().to_owned();
@@ -238,8 +239,10 @@ mod tests {
         let no_token = app.clone().oneshot(Request::builder().method("POST").uri("/ui/logout").header(header::COOKIE, &session_pair).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(axum::body::Body::from("csrf_token=forged")).unwrap()).await.unwrap();
         assert_eq!(no_token.status(), StatusCode::FORBIDDEN);
 
-        // Logout clears the cookie.
-        let logout_token = auth::csrf_token_for("super-secret-token");
+        // Logout clears the cookie. The session-bound CSRF token is derived
+        // from the opaque session ID (not the API key).
+        let session_id = session_pair.split('=').nth(1).unwrap().to_owned();
+        let logout_token = auth::csrf_token_for(&session_id);
         let out = app.oneshot(Request::builder().method("POST").uri("/ui/logout").header(header::COOKIE, &session_pair).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(axum::body::Body::from(format!("csrf_token={logout_token}"))).unwrap()).await.unwrap();
         assert_eq!(out.status(), StatusCode::SEE_OTHER);
         assert!(out.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
