@@ -84,7 +84,6 @@ pub async fn build_task_harness_request(
         .input_revision
         .as_ref()
         .map_or_else(|| claimed.run.base_commit_sha.clone(), |r| r.revision_ref.clone());
-    let remaining_budget = (claimed.run.limits.max_cost_usd() - claimed.run.cost_usd).max(0.01);
 
     match &task_state.action {
         TaskAction::OmpYolo {
@@ -98,6 +97,16 @@ pub async fn build_task_harness_request(
             require_approval_binding,
             publish_revision,
         } => {
+            let remaining_budget = claimed.run.limits.max_cost_usd() - claimed.run.cost_usd;
+            if !remaining_budget.is_finite() || remaining_budget <= 0.0 {
+                return Err(StoreError::BudgetExceeded {
+                    reason: format!(
+                        "max_cost_usd exceeded ({:.4} / {:.4})",
+                        claimed.run.cost_usd,
+                        claimed.run.limits.max_cost_usd()
+                    ),
+                });
+            }
             let mut input_files = Vec::new();
             if *require_approval_binding {
                 let plan_artifact = verify_approval_binding(artifacts, claimed).await?;

@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
-use factory_core::model::{ApprovalBinding, IdempotencyPolicy, RunStatus};
+use factory_core::model::{ApprovalBinding, IdempotencyPolicy, RunLimits, RunStatus};
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, NextRunAction, ScheduleRetryTransition,
 };
@@ -19,6 +19,12 @@ struct RunMetricsDelta {
     run_id: RunId,
     active_seconds_delta: i64,
     cost_delta_usd: f64,
+}
+
+struct UpdatedRunBudgets {
+    limits: RunLimits,
+    active_seconds: u64,
+    cost_usd: f64,
 }
 
 impl PgStore {
@@ -111,6 +117,18 @@ impl PgStore {
             active_seconds_delta: i64::try_from(transition.active_seconds_delta).unwrap_or(0),
             cost_delta_usd: transition.cost_delta_usd,
         };
+        let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
+        let has_more_work = matches!(
+            transition.next,
+            NextRunAction::ScheduleTask { .. } | NextRunAction::WaitForApproval { .. }
+        );
+
+        if let Some(reason) = check_post_step_budgets(&budgets, has_more_work) {
+            fail_run_budget_exceeded_tx(&mut tx, transition.run_id, transition.task_id, &reason, now)
+                .await?;
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(());
+        }
 
         match transition.next {
             NextRunAction::ScheduleTask {
@@ -119,6 +137,34 @@ impl PgStore {
                 input_json,
                 use_output_revision,
             } => {
+                let count_row = sqlx::query(
+                    "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
+                     WHERE run_id = $1 AND state_name = $2",
+                )
+                .bind(metrics.run_id.as_uuid())
+                .bind(next_state.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                let existing_visits: i32 = count_row.try_get("cnt").map_err(map_sqlx_err)?;
+                let repairs_used = u32::try_from(existing_visits).unwrap_or(u32::MAX);
+                if repairs_used > budgets.limits.max_repair_iterations() {
+                    let reason = format!(
+                        "max_repair_iterations exceeded for state `{next_state}` ({repairs_used} > {})",
+                        budgets.limits.max_repair_iterations()
+                    );
+                    fail_run_budget_exceeded_tx(
+                        &mut tx,
+                        transition.run_id,
+                        transition.task_id,
+                        &reason,
+                        now,
+                    )
+                    .await?;
+                    tx.commit().await.map_err(map_sqlx_err)?;
+                    return Ok(());
+                }
+
                 let next_rev = if use_output_revision {
                     output_rev_id.or(prev_input_rev)
                 } else {
@@ -126,8 +172,9 @@ impl PgStore {
                 };
                 schedule_next_task_tx(
                     &mut tx,
-                    &metrics,
+                    metrics.run_id,
                     &next_state,
+                    existing_visits,
                     idempotency_policy,
                     next_rev,
                     input_json,
@@ -143,7 +190,7 @@ impl PgStore {
             } => {
                 enter_approval_wait_tx(
                     &mut tx,
-                    &metrics,
+                    metrics.run_id,
                     &gate_state,
                     prev_input_rev,
                     binding,
@@ -154,7 +201,7 @@ impl PgStore {
                 .await?;
             }
             NextRunAction::FinishRun { status } => {
-                finish_run_tx(&mut tx, &metrics, transition.task_id, &status, now).await?;
+                finish_run_tx(&mut tx, metrics.run_id, transition.task_id, &status, now).await?;
             }
         }
 
@@ -272,25 +319,91 @@ impl PgStore {
     }
 }
 
-async fn schedule_next_task_tx(
+async fn apply_run_metrics_tx(
     tx: &mut Transaction<'_, Postgres>,
     metrics: &RunMetricsDelta,
+    now: DateTime<Utc>,
+) -> Result<UpdatedRunBudgets, StoreError> {
+    let row = sqlx::query(
+        "UPDATE workflow_runs \
+         SET transitions_count = transitions_count + 1, \
+             active_seconds = active_seconds + $1, \
+             cost_usd = cost_usd + $2, updated_at = $3 \
+         WHERE id = $4 \
+         RETURNING limits_json, active_seconds, cost_usd",
+    )
+    .bind(metrics.active_seconds_delta)
+    .bind(metrics.cost_delta_usd)
+    .bind(now)
+    .bind(metrics.run_id.as_uuid())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    let limits_json: serde_json::Value = row.try_get("limits_json").map_err(map_sqlx_err)?;
+    let limits: RunLimits =
+        serde_json::from_value(limits_json).map_err(|e| StoreError::Backend {
+            message: format!("invalid limits_json: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+    let active_i64: i64 = row.try_get("active_seconds").map_err(map_sqlx_err)?;
+    let cost_usd: f64 = row.try_get("cost_usd").map_err(map_sqlx_err)?;
+
+    Ok(UpdatedRunBudgets {
+        limits,
+        active_seconds: u64::try_from(active_i64).unwrap_or(0),
+        cost_usd,
+    })
+}
+
+fn check_post_step_budgets(budgets: &UpdatedRunBudgets, has_more_work: bool) -> Option<String> {
+    let max_cost = budgets.limits.max_cost_usd();
+    if !budgets.cost_usd.is_finite()
+        || budgets.cost_usd > max_cost
+        || (has_more_work && budgets.cost_usd >= max_cost)
+    {
+        return Some(format!(
+            "max_cost_usd exceeded ({:.4} / {:.4})",
+            budgets.cost_usd, max_cost
+        ));
+    }
+    let max_active = budgets.limits.max_active_seconds();
+    if budgets.active_seconds > max_active
+        || (has_more_work && budgets.active_seconds >= max_active)
+    {
+        return Some(format!(
+            "max_active_seconds exceeded ({} / {})",
+            budgets.active_seconds, max_active
+        ));
+    }
+    None
+}
+
+async fn fail_run_budget_exceeded_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: RunId,
+    task_id: TaskId,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let status = RunStatus::Failed {
+        error_code: "BudgetExceeded".to_owned(),
+        message: reason.to_owned(),
+    };
+    finish_run_tx(tx, run_id, task_id, &status, now).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn schedule_next_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: RunId,
     next_state: &StateName,
+    existing_visits: i32,
     policy: IdempotencyPolicy,
     next_rev: Option<Uuid>,
     input_json: serde_json::Value,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    let count_row = sqlx::query(
-        "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
-         WHERE run_id = $1 AND state_name = $2",
-    )
-    .bind(metrics.run_id.as_uuid())
-    .bind(next_state.as_str())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
-    let cnt: i32 = count_row.try_get("cnt").map_err(map_sqlx_err)?;
     let next_task_id = TaskId::new();
 
     sqlx::query(
@@ -300,28 +413,13 @@ async fn schedule_next_task_tx(
          ) VALUES ($1, $2, $3, $4, 'ready', $5, $6, $7, 0, $8, $8)",
     )
     .bind(next_task_id.as_uuid())
-    .bind(metrics.run_id.as_uuid())
+    .bind(run_id.as_uuid())
     .bind(next_state.as_str())
-    .bind(cnt.saturating_add(1))
+    .bind(existing_visits.saturating_add(1))
     .bind(policy.as_db_str())
     .bind(next_rev)
     .bind(input_json)
     .bind(now)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
-
-    sqlx::query(
-        "UPDATE workflow_runs \
-         SET transitions_count = transitions_count + 1, \
-             active_seconds = active_seconds + $1, \
-             cost_usd = cost_usd + $2, updated_at = $3 \
-         WHERE id = $4",
-    )
-    .bind(metrics.active_seconds_delta)
-    .bind(metrics.cost_delta_usd)
-    .bind(now)
-    .bind(metrics.run_id.as_uuid())
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
@@ -332,7 +430,7 @@ async fn schedule_next_task_tx(
 #[allow(clippy::too_many_arguments)]
 async fn enter_approval_wait_tx(
     tx: &mut Transaction<'_, Postgres>,
-    metrics: &RunMetricsDelta,
+    run_id: RunId,
     gate_state: &StateName,
     prev_input_rev: Option<Uuid>,
     binding: ApprovalBinding,
@@ -352,7 +450,7 @@ async fn enter_approval_wait_tx(
          ) VALUES ($1, $2, $3, 1, 'waiting_approval', 'safe_to_repeat', $4, $5, 0, $6, $6)",
     )
     .bind(gate_task_id.as_uuid())
-    .bind(metrics.run_id.as_uuid())
+    .bind(run_id.as_uuid())
     .bind(gate_state.as_str())
     .bind(prev_input_rev)
     .bind(serde_json::json!({ "approval_id": approval_id }))
@@ -368,7 +466,7 @@ async fn enter_approval_wait_tx(
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10)",
     )
     .bind(approval_id.as_uuid())
-    .bind(metrics.run_id.as_uuid())
+    .bind(run_id.as_uuid())
     .bind(gate_task_id.as_uuid())
     .bind(binding.plan_artifact_id.as_uuid())
     .bind(binding.plan_sha256.as_str())
@@ -384,25 +482,20 @@ async fn enter_approval_wait_tx(
     let (status_str, detail_json) = encode_run_status(&RunStatus::WaitingApproval { approval_id });
     sqlx::query(
         "UPDATE workflow_runs \
-         SET status = $1, status_detail_json = $2, \
-             transitions_count = transitions_count + 1, \
-             active_seconds = active_seconds + $3, \
-             cost_usd = cost_usd + $4, updated_at = $5 \
-         WHERE id = $6",
+         SET status = $1, status_detail_json = $2, updated_at = $3 \
+         WHERE id = $4",
     )
     .bind(status_str)
     .bind(detail_json)
-    .bind(metrics.active_seconds_delta)
-    .bind(metrics.cost_delta_usd)
     .bind(now)
-    .bind(metrics.run_id.as_uuid())
+    .bind(run_id.as_uuid())
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
 
     push_event_tx(
         tx,
-        metrics.run_id,
+        run_id,
         Some(gate_task_id),
         "ApprovalRequested",
         serde_json::json!({
@@ -419,7 +512,7 @@ async fn enter_approval_wait_tx(
 
 async fn finish_run_tx(
     tx: &mut Transaction<'_, Postgres>,
-    metrics: &RunMetricsDelta,
+    run_id: RunId,
     task_id: TaskId,
     status: &RunStatus,
     now: DateTime<Utc>,
@@ -427,25 +520,20 @@ async fn finish_run_tx(
     let (status_str, detail_json) = encode_run_status(status);
     sqlx::query(
         "UPDATE workflow_runs \
-         SET status = $1, status_detail_json = $2, \
-             transitions_count = transitions_count + 1, \
-             active_seconds = active_seconds + $3, \
-             cost_usd = cost_usd + $4, updated_at = $5 \
-         WHERE id = $6",
+         SET status = $1, status_detail_json = $2, updated_at = $3 \
+         WHERE id = $4",
     )
     .bind(status_str)
     .bind(detail_json)
-    .bind(metrics.active_seconds_delta)
-    .bind(metrics.cost_delta_usd)
     .bind(now)
-    .bind(metrics.run_id.as_uuid())
+    .bind(run_id.as_uuid())
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
 
     push_event_tx(
         tx,
-        metrics.run_id,
+        run_id,
         Some(task_id),
         "RunCompleted",
         serde_json::json!({ "status": status_str }),

@@ -45,6 +45,8 @@ pub enum StoreError {
     IdempotencyInProgress { scope: String, key: String },
     #[error("invalid state transition: {reason}")]
     InvalidTransition { reason: String },
+    #[error("run budget exceeded: {reason}")]
+    BudgetExceeded { reason: String },
     #[error("domain validation failed: {0}")]
     Domain(#[from] DomainError),
     #[error("storage backend error: {message}")]

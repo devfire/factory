@@ -2,13 +2,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::error::StoreError;
-use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, TaskId, WorkerId};
-use factory_core::model::{ClaimedTask, TaskAttempt, TaskStatus};
+use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
+use factory_core::model::{ClaimedTask, RunLimits, RunStatus, TaskAttempt, TaskStatus};
 use sqlx::Row;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
-use crate::mapping::{row_to_revision, row_to_run, row_to_task};
+use crate::mapping::{encode_run_status, row_to_revision, row_to_run, row_to_task};
 
 impl PgStore {
     pub(crate) async fn claim_next_task_impl(
@@ -157,9 +157,10 @@ impl PgStore {
     ) -> Result<TaskAttempt, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        let owner_check = sqlx::query(
-            "SELECT 1 FROM workflow_tasks \
-             WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3",
+        let owner_row = sqlx::query(
+            "SELECT run_id FROM workflow_tasks \
+             WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
+             FOR UPDATE",
         )
         .bind(task_id.as_uuid())
         .bind(lease_owner.as_str())
@@ -168,12 +169,90 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        if owner_check.is_none() {
+        let Some(owner_row) = owner_row else {
             tx.rollback().await.map_err(map_sqlx_err)?;
             return Err(StoreError::StaleLease {
                 task_id,
                 expected: lease_epoch,
             });
+        };
+        let run_id = RunId::from_uuid(owner_row.try_get("run_id").map_err(map_sqlx_err)?);
+
+        // Lock the parent run row so concurrent attempt starts cannot race past the cap.
+        let run_limits_row =
+            sqlx::query("SELECT limits_json FROM workflow_runs WHERE id = $1 FOR UPDATE")
+                .bind(run_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        let limits_json: serde_json::Value =
+            run_limits_row.try_get("limits_json").map_err(map_sqlx_err)?;
+        let limits: RunLimits =
+            serde_json::from_value(limits_json).map_err(|e| StoreError::Backend {
+                message: format!("invalid limits_json: {e}"),
+                source: Some(Box::new(e)),
+            })?;
+
+        let run_attempts_row = sqlx::query(
+            "SELECT COUNT(*)::int AS cnt \
+             FROM task_attempts a \
+             JOIN workflow_tasks t ON t.id = a.task_id \
+             WHERE t.run_id = $1",
+        )
+        .bind(run_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let run_attempts: i32 = run_attempts_row.try_get("cnt").map_err(map_sqlx_err)?;
+        let used_invocations = u32::try_from(run_attempts).unwrap_or(u32::MAX);
+        if used_invocations >= limits.max_agent_invocations() {
+            let reason = format!(
+                "max_agent_invocations exceeded ({used_invocations}/{})",
+                limits.max_agent_invocations()
+            );
+            sqlx::query(
+                "UPDATE workflow_tasks \
+                 SET status = 'failed', lease_owner = NULL, lease_expires_at = NULL, updated_at = $1 \
+                 WHERE id = $2",
+            )
+            .bind(now)
+            .bind(task_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let (status_str, detail_json) = encode_run_status(&RunStatus::Failed {
+                error_code: "BudgetExceeded".to_owned(),
+                message: reason.clone(),
+            });
+            sqlx::query(
+                "UPDATE workflow_runs SET status = $1, status_detail_json = $2, updated_at = $3 \
+                 WHERE id = $4",
+            )
+            .bind(status_str)
+            .bind(detail_json)
+            .bind(now)
+            .bind(run_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            push_event_tx(
+                &mut tx,
+                run_id,
+                Some(task_id),
+                "TaskFailed",
+                serde_json::json!({
+                    "task_status": TaskStatus::Failed.as_db_str(),
+                    "error_code": "BudgetExceeded",
+                    "message": reason,
+                }),
+                now,
+            )
+            .await?;
+
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Err(StoreError::BudgetExceeded { reason });
         }
 
         let count_row =

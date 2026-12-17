@@ -18,14 +18,14 @@ pub(super) async fn execute_claimed_task(
 ) -> Result<(), StoreError> {
     let state_name = claimed.task.state_name.clone();
 
-    // Enforce transition budget before executing.
-    if claimed.run.transitions_count >= claimed.run.limits.max_transitions() {
+    // Enforce run budgets before executing.
+    if let Some(reason) = pre_dispatch_budget_exceeded(&claimed) {
         return fail_claimed(
             deps.store.as_ref(),
             &claimed,
             TaskStatus::Failed,
             "BudgetExceeded",
-            "max_transitions exceeded".to_owned(),
+            reason,
             deps.clock.now(),
         )
         .await;
@@ -97,6 +97,36 @@ pub(super) async fn execute_claimed_task(
             .await
         }
     }
+}
+
+fn pre_dispatch_budget_exceeded(claimed: &ClaimedTask) -> Option<String> {
+    let limits = &claimed.run.limits;
+    if claimed.run.transitions_count >= limits.max_transitions() {
+        return Some("max_transitions exceeded".to_owned());
+    }
+    if claimed.task.visit_index.saturating_sub(1) > limits.max_repair_iterations() {
+        return Some(format!(
+            "max_repair_iterations exceeded for state `{}` (visit {} > {})",
+            claimed.task.state_name,
+            claimed.task.visit_index,
+            limits.max_repair_iterations().saturating_add(1)
+        ));
+    }
+    if claimed.run.active_seconds > limits.max_active_seconds() {
+        return Some(format!(
+            "max_active_seconds exceeded ({} > {})",
+            claimed.run.active_seconds,
+            limits.max_active_seconds()
+        ));
+    }
+    if !claimed.run.cost_usd.is_finite() || claimed.run.cost_usd > limits.max_cost_usd() {
+        return Some(format!(
+            "max_cost_usd exceeded ({:.4} > {:.4})",
+            claimed.run.cost_usd,
+            limits.max_cost_usd()
+        ));
+    }
+    None
 }
 
 async fn execute_pass_state(

@@ -157,6 +157,15 @@ impl ApiError {
                 retry_after_secs: None,
                 www_authenticate_bearer: false,
             },
+            StoreError::BudgetExceeded { reason } => Self {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                error_type: "urn:factory:error:budget-exceeded",
+                title: "Budget Exceeded",
+                detail: reason,
+                request_id: None,
+                retry_after_secs: None,
+                www_authenticate_bearer: false,
+            },
             StoreError::Domain(domain_err) => Self::unprocessable(domain_err.to_string()),
             StoreError::Backend { message, source } => {
                 error!(

@@ -39,6 +39,11 @@ enum StubMode {
         store: Arc<PgStore>,
         clock_cell: Arc<Mutex<DateTime<Utc>>>,
     },
+    Budgeted {
+        cost_usd: f64,
+        advance_secs: i64,
+        clock_cell: Arc<Mutex<DateTime<Utc>>>,
+    },
 }
 
 struct StubHarness {
@@ -66,6 +71,7 @@ impl HarnessRunner for StubHarness {
         if let HarnessCommand::OmpYolo { ref prompt, .. } = req.command {
             self.seen_prompts.lock().unwrap().push(prompt.clone());
         }
+        let mut cost_usd = 0.1;
         let exit_code = match &self.mode {
             StubMode::Succeed => 0,
             StubMode::FailOnceTimeout(failed) => {
@@ -91,6 +97,17 @@ impl HarnessRunner for StubHarness {
                 }
                 0
             }
+            StubMode::Budgeted {
+                cost_usd: c,
+                advance_secs,
+                clock_cell,
+            } => {
+                cost_usd = *c;
+                if *advance_secs > 0 {
+                    *clock_cell.lock().unwrap() += ChronoDuration::seconds(*advance_secs);
+                }
+                0
+            }
         };
         let collected_artifacts = req
             .expected_output_artifacts
@@ -105,7 +122,7 @@ impl HarnessRunner for StubHarness {
             } else {
                 "failed".to_owned()
             },
-            cost_usd: Some(0.1),
+            cost_usd: Some(cost_usd),
             structured_output: None,
             collected_artifacts,
             output_revision_ref: req.publish_revision_ref,
@@ -380,4 +397,157 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
     let approval = store.get_latest_approval(run.id).await.unwrap().unwrap();
     assert_eq!(approval.binding.plan_artifact_id, artifacts[0].id);
     assert_eq!(approval.binding.plan_sha256, artifacts[0].sha256);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn budgets_enforce_cost_invocations_repairs_and_active_seconds(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
+    let (clock, clock_cell) = MovableClock::at(t0);
+    let two_step = r#"
+version: "1"
+name: two-step
+start_at: S1
+states:
+  S1:
+    type: task
+    action: { kind: omp_yolo, prompt: "s1", workspace: read_only, network: enabled }
+    next: S2
+  S2:
+    type: task
+    action: { kind: omp_yolo, prompt: "s2", workspace: read_only, network: enabled }
+    end: true
+"#;
+    let assert_budget_failed = |status: RunStatus, needle: &str| {
+        let RunStatus::Failed { error_code, message } = status else {
+            panic!("expected BudgetExceeded, got {status:?}");
+        };
+        assert_eq!(error_code, "BudgetExceeded");
+        assert!(message.contains(needle), "expected `{needle}` in `{message}`");
+    };
+
+    // 1. max_cost_usd hard abort
+    let harness = Arc::new(StubHarness::new(StubMode::Budgeted {
+        cost_usd: 0.6,
+        advance_secs: 0,
+        clock_cell: clock_cell.clone(),
+    }));
+    let worker = Worker::new(
+        WorkerConfig::default_for(WorkerId::parse("w-budget").unwrap()),
+        store.clone(),
+        store.clone(),
+        harness,
+        clock.clone(),
+    );
+    let mut req = base_req("two-step", two_step);
+    req.limits = RunLimits::builder().max_cost_usd(0.5).build().unwrap();
+    let r_cost = store
+        .create_run_idempotent("alice", &IdempotencyKey::parse("b-cost").unwrap(), &req, clock.now())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+    assert_budget_failed(store.get_run(r_cost.id).await.unwrap().status, "max_cost_usd");
+    assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
+
+    // 2. max_agent_invocations cap at attempt start
+    let harness = Arc::new(StubHarness::new(StubMode::Budgeted {
+        cost_usd: 0.05,
+        advance_secs: 0,
+        clock_cell: clock_cell.clone(),
+    }));
+    let worker = Worker::new(
+        WorkerConfig::default_for(WorkerId::parse("w-budget").unwrap()),
+        store.clone(),
+        store.clone(),
+        harness.clone(),
+        clock.clone(),
+    );
+    let mut req = base_req("two-step", two_step);
+    req.limits = RunLimits::builder().max_agent_invocations(1).build().unwrap();
+    let r_inv = store
+        .create_run_idempotent("alice", &IdempotencyKey::parse("b-inv").unwrap(), &req, clock.now())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+    assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+    assert_eq!(harness.seen_prompts.lock().unwrap().len(), 1);
+    assert_budget_failed(store.get_run(r_inv.id).await.unwrap().status, "max_agent_invocations");
+    assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
+
+    // 3. max_repair_iterations cap on per-state visit_index
+    let loop_yaml = r#"
+version: "1"
+name: repair-loop
+start_at: Loop
+states:
+  Loop:
+    type: task
+    action: { kind: omp_yolo, prompt: "fix", workspace: read_only, network: enabled }
+    next: Decide
+  Decide:
+    type: choice
+    choices:
+      - condition: { string_equals: { variable: $.done, value: "yes" } }
+        next: Done
+    default: Loop
+  Done:
+    type: succeed
+"#;
+    let mut req = base_req("repair-loop", loop_yaml);
+    req.limits = RunLimits::builder().max_repair_iterations(1).build().unwrap();
+    let r_rep = store
+        .create_run_idempotent("alice", &IdempotencyKey::parse("b-rep").unwrap(), &req, clock.now())
+        .await
+        .unwrap()
+        .into_inner();
+    for _ in 0..4 {
+        assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+    }
+    assert_budget_failed(store.get_run(r_rep.id).await.unwrap().status, "max_repair_iterations");
+    assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
+
+    // 4. max_active_seconds excludes WaitingApproval pause, trips on active work
+    let harness = Arc::new(StubHarness::new(StubMode::Budgeted {
+        cost_usd: 0.05,
+        advance_secs: 40,
+        clock_cell: clock_cell.clone(),
+    }));
+    let worker = Worker::new(
+        WorkerConfig::default_for(WorkerId::parse("w-budget").unwrap()),
+        store.clone(),
+        store.clone(),
+        harness,
+        clock.clone(),
+    );
+    let mut req = base_req(
+        "walking-skeleton",
+        include_str!("../../../examples/walking-skeleton.yaml"),
+    );
+    req.limits = RunLimits::builder().max_active_seconds(60).build().unwrap();
+    let r_act = store
+        .create_run_idempotent("alice", &IdempotencyKey::parse("b-act").unwrap(), &req, clock.now())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(worker.step_once(CancellationToken::new()).await.unwrap()); // DraftPlan: 40s -> WaitingApproval
+    assert!(matches!(
+        store.get_run(r_act.id).await.unwrap().status,
+        RunStatus::WaitingApproval { .. }
+    ));
+    *clock_cell.lock().unwrap() += ChronoDuration::seconds(3600); // WaitingApproval time excluded
+    store
+        .decide_approval_idempotent(
+            &IdempotencyKey::parse("b-act-approve").unwrap(),
+            r_act.id,
+            "igor",
+            &ApprovalDecision::Approve { comment: None },
+            clock.now(),
+        )
+        .await
+        .unwrap();
+    assert!(worker.step_once(CancellationToken::new()).await.unwrap()); // Implement: +40s = 80s > 60s
+    assert_budget_failed(store.get_run(r_act.id).await.unwrap().status, "max_active_seconds");
+    assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
 }

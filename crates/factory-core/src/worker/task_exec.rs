@@ -28,7 +28,7 @@ pub(super) async fn execute_dsl_task_state(
     let state_name = &claimed.task.state_name;
     let started_at = deps.clock.now();
     let external_id = ExternalExecutionId::for_attempt(run_id, task_id, claimed.task.visit_index);
-    let attempt = deps
+    let attempt = match deps
         .store
         .record_attempt_started(
             task_id,
@@ -37,7 +37,20 @@ pub(super) async fn execute_dsl_task_state(
             &external_id,
             started_at,
         )
-        .await?;
+        .await
+    {
+        Ok(attempt) => attempt,
+        Err(StoreError::BudgetExceeded { reason }) => {
+            warn!(
+                run_id = %run_id,
+                task_id = %task_id,
+                reason = %reason,
+                "run budget exceeded on attempt start"
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
 
     let req = match dsl_exec::build_task_harness_request(
         deps.config.step_timeout,
@@ -50,13 +63,18 @@ pub(super) async fn execute_dsl_task_state(
     {
         Ok(req) => req,
         Err(err) => {
+            let (error_code, message) = if let StoreError::BudgetExceeded { reason } = err {
+                ("BudgetExceeded", reason)
+            } else {
+                ("PrepareFailed", err.to_string())
+            };
             deps.store
                 .record_attempt_finished(
                     attempt.id,
                     "failed",
                     None,
                     None,
-                    Some("PrepareFailed"),
+                    Some(error_code),
                     deps.clock.now(),
                 )
                 .await?;
@@ -64,8 +82,8 @@ pub(super) async fn execute_dsl_task_state(
                 deps.store.as_ref(),
                 claimed,
                 TaskStatus::Failed,
-                "PrepareFailed",
-                err.to_string(),
+                error_code,
+                message,
                 deps.clock.now(),
             )
             .await;
