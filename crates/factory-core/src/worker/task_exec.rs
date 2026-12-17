@@ -185,12 +185,15 @@ async fn handle_harness_error(
         error = %herr,
         "harness execution failed"
     );
+    // Carry proxy-observed spend (Timeout/Cancelled) into the attempt row
+    // and every run-level debit below: failed attempts are not free.
+    let observed_cost = herr.observed_cost_usd();
     deps.store
         .record_attempt_finished(
             attempt.id,
             AttemptStatus::Failed,
             None,
-            None,
+            observed_cost,
             Some(AttemptErrorKind::HarnessError),
             finished_at,
         )
@@ -219,6 +222,7 @@ async fn handle_harness_error(
                         next_run_at,
                         error_code: "HarnessError".to_owned(),
                         message: herr.to_string(),
+                        cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
                     },
                     finished_at,
                 )
@@ -237,7 +241,7 @@ async fn handle_harness_error(
                 target: catch_target,
                 error_code: "HarnessError",
                 message: herr.to_string(),
-                cost_delta_usd: CostUsd::ZERO,
+                cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
                 active_seconds_delta: ctx.active_delta,
             },
             finished_at,

@@ -10,14 +10,22 @@
 //! Spend is bounded by several independent controls: the token expires at
 //! the task deadline and is revoked (with in-flight cancellation) when the
 //! task ends, `omp` itself enforces `--max-cost` with the remaining run
-//! budget the harness passes it, and each grant carries hard v1 caps on
+//! budget the harness passes it (kept as a cooperative soft stop so normal
+//! runs wrap up gracefully), and each grant carries hard v1 caps on
 //! request count, concurrent in-flight requests, and buffered request-body
-//! size. USD spend tracked by the proxy is **soft/post-hoc only**: it sums
-//! provider-reported `usage.cost` (e.g. OpenRouter) observed in response
-//! bodies and refuses further requests once it exceeds the grant budget; it
-//! cannot price token-only usage reports. Long-term, this tracked cost
-//! should replace `parse_omp_json_stdout` as the source of truth for
-//! `TaskOutcome.cost_usd`, since a compromised agent can spoof stdout.
+//! size.
+//!
+//! The proxy is the **source of truth for task cost**: it extracts token
+//! usage from streamed and non-streamed responses (provider SSE dialects
+//! included, without buffering bodies), prices it against the built-in
+//! pricing table below, and prefers provider-reported USD (`usage.cost`,
+//! e.g. OpenRouter) where present. The harness reconciles this against
+//! `omp`'s self-reported stdout cost — a compromised agent can spoof the
+//! latter, so it may only ever *raise* the recorded cost, never lower it
+//! below the proxy's known floor (see `bwrap`). Models missing from the
+//! pricing table are a documented temporary gap: their cost falls back to
+//! `omp`'s report until priced. Admission-time budget refusal stays
+//! soft/post-hoc: it uses known spend observed from *completed* responses.
 //!
 //! The sandbox itself has no network namespace access (see `bwrap` harness):
 //! its only route out is a per-task Unix socket served by
@@ -40,7 +48,7 @@ use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq as _;
@@ -143,28 +151,83 @@ struct GrantUsage {
     requests: AtomicU64,
     in_flight: AtomicU64,
     reported_cost_micros: AtomicU64,
+    /// Best known USD spend in micro-USD: provider-reported cost where the
+    /// provider returns it, else priced from token usage (see
+    /// `PRICING_TABLE`). This is the floor the harness trusts for
+    /// `TaskOutcome.cost_usd`.
+    known_cost_micros: AtomicU64,
+    /// A response carried token usage that could be neither provider-priced
+    /// nor table-priced (unpriced model): known cost is then partial.
+    cost_unknown: AtomicBool,
+    input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+    cache_read_tokens: AtomicU64,
+    cache_write_tokens: AtomicU64,
+    reasoning_tokens: AtomicU64,
     cancel: CancellationToken,
 }
 
-/// Point-in-time view of a grant's counters (for harness logging/audit).
+/// Token usage summed across a grant's responses, all provider dialects
+/// normalized: `input`/`output` are the provider's headline counts (for
+/// OpenAI/Google, `input` includes the cached subset in
+/// `cache_read_tokens`; for Anthropic it excludes cache tokens, which are
+/// reported separately). `reasoning_tokens` is informational: Anthropic and
+/// OpenAI already include it in `output_tokens`, Google reports it apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+/// Point-in-time view of a grant's counters (harness cost reconciliation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrantUsageSnapshot {
     pub requests: u64,
     pub in_flight: u64,
     /// Provider-reported cost only (soft/post-hoc; see module docs).
     pub reported_cost_usd: CostUsd,
+    /// Provider-reported or table-priced spend summed over completed
+    /// responses. Always a floor on true spend, never an overestimate.
+    pub known_cost_usd: CostUsd,
+    /// Summed token usage across completed responses.
+    pub tokens: TokenUsage,
+    /// True when `known_cost_usd` covers every usage-bearing response (no
+    /// unpriced model was seen), so it may override `omp`'s self-report.
+    pub cost_authoritative: bool,
+}
+
+impl GrantUsageSnapshot {
+    /// Proxy-computed cost when it is known to cover the whole grant.
+    #[must_use]
+    pub fn authoritative_cost_usd(&self) -> Option<CostUsd> {
+        (self.cost_authoritative && self.known_cost_usd > CostUsd::ZERO)
+            .then_some(self.known_cost_usd)
+    }
 }
 
 impl GrantUsage {
     fn snapshot(&self) -> GrantUsageSnapshot {
+        let micros = |v: u64| {
+            CostUsd::try_from_micros(i64::try_from(v).unwrap_or(i64::MAX))
+                .unwrap_or(CostUsd::ZERO)
+        };
+        let known = self.known_cost_micros.load(Ordering::SeqCst);
         GrantUsageSnapshot {
             requests: self.requests.load(Ordering::SeqCst),
             in_flight: self.in_flight.load(Ordering::SeqCst),
-            reported_cost_usd: CostUsd::try_from_micros(
-                i64::try_from(self.reported_cost_micros.load(Ordering::SeqCst))
-                    .unwrap_or(i64::MAX),
-            )
-            .unwrap_or(CostUsd::ZERO),
+            reported_cost_usd: micros(self.reported_cost_micros.load(Ordering::SeqCst)),
+            known_cost_usd: micros(known),
+            tokens: TokenUsage {
+                input_tokens: self.input_tokens.load(Ordering::SeqCst),
+                output_tokens: self.output_tokens.load(Ordering::SeqCst),
+                cache_read_tokens: self.cache_read_tokens.load(Ordering::SeqCst),
+                cache_write_tokens: self.cache_write_tokens.load(Ordering::SeqCst),
+                reasoning_tokens: self.reasoning_tokens.load(Ordering::SeqCst),
+            },
+            cost_authoritative: !self.cost_unknown.load(Ordering::SeqCst),
         }
     }
 }
@@ -504,9 +567,9 @@ impl TokenGuard {
         &self.token
     }
 
-    /// Live counters for this grant (request/concurrency usage and
-    /// soft, provider-reported USD cost). Long-term this should feed
-    /// `TaskOutcome.cost_usd`; today the harness only logs it.
+    /// Live counters for this grant (requests, token usage, proxy-known
+    /// USD cost). The harness reconciles this into `TaskOutcome.cost_usd`
+    /// via [`reconcile_task_cost`].
     #[must_use]
     pub fn usage_snapshot(&self) -> GrantUsageSnapshot {
         self.usage.snapshot()
@@ -879,39 +942,205 @@ async fn handle_connect(
     Response::new(Body::empty())
 }
 
-/// Best-effort extraction of provider-reported USD cost from a response
-/// body (soft/post-hoc accounting only). Handles a whole JSON body with
-/// `usage.cost` / `usage.total_cost` (OpenRouter style) and SSE/JSONL
-/// streams by taking the last such field seen. Returns micro-USD.
-fn reported_cost_micros(body: &[u8]) -> u64 {
+/// Per-model pricing in micro-USD per million tokens. Cache-write rates
+/// follow each provider's convention (Anthropic 5-minute cache writes bill
+/// at 1.25x input; OpenAI/Google cache writes bill at the input rate).
+#[derive(Debug, Clone, Copy)]
+struct ModelPricing {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+const fn price(input: u64, output: u64, cache_read: u64, cache_write: u64) -> ModelPricing {
+    ModelPricing {
+        input,
+        output,
+        cache_read,
+        cache_write,
+    }
+}
+
+/// List-price table used to price token usage the provider did not already
+/// price itself (only OpenRouter reports USD). **Drifts**: providers change
+/// prices and add models — review against provider pricing pages when
+/// adding models; unpriced models fall back to `omp`'s self-reported cost
+/// (documented gap, flagged via `GrantUsageSnapshot::cost_authoritative`).
+/// Keys match the id after any provider prefix (`anthropic/claude-…`,
+/// `models/gemini-…` are normalized before lookup).
+const PRICING_TABLE: &[(&str, ModelPricing)] = &[
+    // Anthropic (USD/MTok: $3/$15 Sonnet, $5/$25 Opus, $1/$5 Haiku).
+    ("claude-sonnet-4-5", price(3_000_000, 15_000_000, 300_000, 3_750_000)),
+    ("claude-sonnet-4.5", price(3_000_000, 15_000_000, 300_000, 3_750_000)),
+    ("claude-opus-4-5", price(5_000_000, 25_000_000, 500_000, 6_250_000)),
+    ("claude-opus-4.5", price(5_000_000, 25_000_000, 500_000, 6_250_000)),
+    ("claude-haiku-4-5", price(1_000_000, 5_000_000, 100_000, 1_250_000)),
+    ("claude-haiku-4.5", price(1_000_000, 5_000_000, 100_000, 1_250_000)),
+    // OpenAI ($1.75/$14 GPT-5.2, $0.25/$2 mini, $2.50/$10 4o, $0.15/$0.60 4o-mini).
+    ("gpt-5.2", price(1_750_000, 14_000_000, 175_000, 1_750_000)),
+    ("gpt-5-mini", price(250_000, 2_000_000, 25_000, 250_000)),
+    ("gpt-4o", price(2_500_000, 10_000_000, 1_250_000, 2_500_000)),
+    ("gpt-4o-mini", price(150_000, 600_000, 75_000, 150_000)),
+    // Google ($0.30/$2.50 Flash, $1.25/$10 Pro, $0.10/$0.40 2.0 Flash).
+    ("gemini-2.5-flash", price(300_000, 2_500_000, 30_000, 300_000)),
+    ("gemini-2.5-pro", price(1_250_000, 10_000_000, 125_000, 1_250_000)),
+    ("gemini-2.0-flash", price(100_000, 400_000, 25_000, 100_000)),
+];
+
+/// Table pricing for a request model id, tolerating provider prefixes
+/// (`openrouter/anthropic/claude-sonnet-4.5`, `models/gemini-2.5-flash`).
+fn pricing_for(model: &str) -> Option<ModelPricing> {
+    let normalized = model
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    PRICING_TABLE.iter().find_map(|(id, pricing)| {
+        (normalized == *id || normalized.ends_with(&format!("/{id}"))).then_some(*pricing)
+    })
+}
+
+/// Prices one response's token usage in micro-USD, honouring each
+/// provider's cache accounting: Anthropic reports uncached input apart
+/// from cache tokens; OpenAI/Google input counts include the cached
+/// subset, and Google bills thought tokens as output on top of candidates.
+fn price_usage_micros(provider: Provider, pricing: ModelPricing, usage: &TokenUsage) -> u64 {
+    let bill = |tokens: u64, per_mtok_micros: u64| -> u64 {
+        u64::try_from(u128::from(tokens) * u128::from(per_mtok_micros) / 1_000_000)
+            .unwrap_or(u64::MAX)
+    };
+    let (uncached_input, billable_output) = match provider {
+        Provider::Anthropic => (usage.input_tokens, usage.output_tokens),
+        Provider::OpenAi | Provider::OpenRouter => (
+            usage.input_tokens.saturating_sub(usage.cache_read_tokens),
+            usage.output_tokens,
+        ),
+        Provider::Google => (
+            usage.input_tokens.saturating_sub(usage.cache_read_tokens),
+            usage.output_tokens.saturating_add(usage.reasoning_tokens),
+        ),
+    };
+    bill(uncached_input, pricing.input)
+        .saturating_add(bill(usage.cache_read_tokens, pricing.cache_read))
+        .saturating_add(bill(usage.cache_write_tokens, pricing.cache_write))
+        .saturating_add(bill(billable_output, pricing.output))
+}
+
+/// Token usage + provider-reported cost extracted from one response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ResponseUsage {
+    tokens: TokenUsage,
+    reported_cost_micros: u64,
+    has_usage: bool,
+}
+
+impl ResponseUsage {
+    /// Merges a later sighting: SSE usage reports are cumulative/final, so
+    /// per-field max (not sum) avoids double-counting streamed chunks.
+    fn merge(&mut self, other: &Self) {
+        self.tokens.input_tokens = self.tokens.input_tokens.max(other.tokens.input_tokens);
+        self.tokens.output_tokens = self.tokens.output_tokens.max(other.tokens.output_tokens);
+        self.tokens.cache_read_tokens =
+            self.tokens.cache_read_tokens.max(other.tokens.cache_read_tokens);
+        self.tokens.cache_write_tokens =
+            self.tokens.cache_write_tokens.max(other.tokens.cache_write_tokens);
+        self.tokens.reasoning_tokens =
+            self.tokens.reasoning_tokens.max(other.tokens.reasoning_tokens);
+        self.reported_cost_micros = self.reported_cost_micros.max(other.reported_cost_micros);
+        self.has_usage |= other.has_usage;
+    }
+}
+
+fn json_u64(value: Option<&serde_json::Value>) -> u64 {
+    value.and_then(serde_json::Value::as_u64).unwrap_or(0)
+}
+
+/// Extracts normalized usage from one JSON payload in any provider
+/// dialect: Anthropic `usage` (`message.usage` in `message_start`),
+/// OpenAI/OpenRouter `usage` (incl. `*_tokens_details`), Google
+/// `usageMetadata`, plus provider-reported `usage.cost`.
+fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
+    if let Some(meta) = value.get("usageMetadata") {
+        return ResponseUsage {
+            tokens: TokenUsage {
+                input_tokens: json_u64(meta.get("promptTokenCount")),
+                output_tokens: json_u64(meta.get("candidatesTokenCount")),
+                cache_read_tokens: json_u64(meta.get("cachedContentTokenCount")),
+                cache_write_tokens: 0,
+                reasoning_tokens: json_u64(meta.get("thoughtsTokenCount")),
+            },
+            reported_cost_micros: 0,
+            has_usage: true,
+        };
+    }
+    let Some(usage) = value
+        .get("usage")
+        .or_else(|| value.get("message").and_then(|m| m.get("usage")))
+    else {
+        return ResponseUsage::default();
+    };
+    let detail = |key: &str| usage.get(key);
+    ResponseUsage {
+        tokens: TokenUsage {
+            input_tokens: json_u64(
+                usage.get("input_tokens").or_else(|| usage.get("prompt_tokens")),
+            ),
+            output_tokens: json_u64(
+                usage
+                    .get("output_tokens")
+                    .or_else(|| usage.get("completion_tokens")),
+            ),
+            cache_read_tokens: json_u64(usage.get("cache_read_input_tokens")).max(
+                json_u64(
+                    detail("prompt_tokens_details")
+                        .or_else(|| detail("input_tokens_details"))
+                        .and_then(|d| d.get("cached_tokens")),
+                ),
+            ),
+            cache_write_tokens: json_u64(usage.get("cache_creation_input_tokens")),
+            reasoning_tokens: json_u64(
+                detail("completion_tokens_details")
+                    .or_else(|| detail("output_tokens_details"))
+                    .and_then(|d| d.get("reasoning_tokens")),
+            ),
+        },
+        reported_cost_micros: usage
+            .get("cost")
+            .or_else(|| usage.get("total_cost"))
+            .and_then(serde_json::Value::as_f64)
+            .map_or(0, usd_f64_to_micros),
+        has_usage: true,
+    }
+}
+
+/// Extracts usage from a whole response body: a single JSON document, or
+/// an SSE stream whose final chunks carry cumulative usage. Parsing is
+/// per-chunk and read-only; streaming itself is untouched.
+fn extract_response_usage(body: &[u8]) -> ResponseUsage {
     if body.is_empty() {
-        return 0;
+        return ResponseUsage::default();
     }
     let text = String::from_utf8_lossy(body);
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim())
-        && let Some(cost) = value
-            .get("usage")
-            .and_then(|u| u.get("cost").or_else(|| u.get("total_cost")))
-            .and_then(serde_json::Value::as_f64)
-    {
-        return usd_f64_to_micros(cost);
-    }
-    let mut last: Option<f64> = None;
-    for key in ["\"total_cost\":", "\"cost\":"] {
-        let mut rest = text.as_ref();
-        while let Some(idx) = rest.find(key) {
-            let after = rest[idx + key.len()..].trim_start();
-            let digits: String = after
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            if let Ok(v) = digits.parse::<f64>() {
-                last = Some(v);
-            }
-            rest = &rest[idx + key.len()..];
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+        let usage = usage_from_json(&value);
+        if usage.has_usage {
+            return usage;
         }
     }
-    last.map_or(0, usd_f64_to_micros)
+    let mut merged = ResponseUsage::default();
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+            merged.merge(&usage_from_json(&value));
+        }
+    }
+    merged
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -925,11 +1154,14 @@ fn usd_f64_to_micros(usd: f64) -> u64 {
 
 /// State for the response pump: streams upstream chunks to the sandbox
 /// without buffering the body, holding the grant's in-flight slot until
-/// the stream ends, aborting promptly on grant cancellation, and scanning
-/// a bounded prefix for provider-reported cost (soft accounting).
+/// the stream ends, aborting promptly on grant cancellation, and retaining
+/// a bounded scan *tail* (final SSE usage chunks live at the end) to price
+/// the response once it completes.
 struct ResponsePump {
     stream: Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     usage: Arc<GrantUsage>,
+    provider: Provider,
+    model: Option<String>,
     _in_flight: InFlightGuard,
     scan: Vec<u8>,
     finished: bool,
@@ -941,19 +1173,64 @@ impl ResponsePump {
             return;
         }
         self.finished = true;
-        let micros = reported_cost_micros(&self.scan);
-        if micros > 0 {
+        let response = extract_response_usage(&self.scan);
+        if !response.has_usage {
+            return;
+        }
+        self.usage
+            .input_tokens
+            .fetch_add(response.tokens.input_tokens, Ordering::SeqCst);
+        self.usage
+            .output_tokens
+            .fetch_add(response.tokens.output_tokens, Ordering::SeqCst);
+        self.usage
+            .cache_read_tokens
+            .fetch_add(response.tokens.cache_read_tokens, Ordering::SeqCst);
+        self.usage
+            .cache_write_tokens
+            .fetch_add(response.tokens.cache_write_tokens, Ordering::SeqCst);
+        self.usage
+            .reasoning_tokens
+            .fetch_add(response.tokens.reasoning_tokens, Ordering::SeqCst);
+        if response.reported_cost_micros > 0 {
             self.usage
                 .reported_cost_micros
-                .fetch_add(micros, Ordering::SeqCst);
+                .fetch_add(response.reported_cost_micros, Ordering::SeqCst);
+        }
+        // Provider-reported USD wins; otherwise price from the table.
+        // Usage that can be priced neither way marks the grant's known
+        // cost as partial (non-authoritative) rather than silently zero.
+        let known = if response.reported_cost_micros > 0 {
+            response.reported_cost_micros
+        } else if let Some(pricing) = self.model.as_deref().and_then(pricing_for) {
+            price_usage_micros(self.provider, pricing, &response.tokens)
+        } else {
+            0
+        };
+        if known > 0 {
+            self.usage
+                .known_cost_micros
+                .fetch_add(known, Ordering::SeqCst);
+        } else {
+            self.usage
+                .cost_unknown
+                .store(true, Ordering::SeqCst);
         }
     }
 }
 
-fn pump_body(upstream: reqwest::Response, usage: Arc<GrantUsage>, in_flight: InFlightGuard) -> Body {
+fn pump_body(
+    upstream: reqwest::Response,
+    usage: Arc<GrantUsage>,
+    provider: Provider,
+    model: Option<String>,
+    in_flight: InFlightGuard,
+) -> Body {
     let initial = ResponsePump {
         stream: Box::pin(upstream.bytes_stream()),
         usage,
+        provider,
+        model,
         _in_flight: in_flight,
         scan: Vec::new(),
         finished: false,
@@ -969,11 +1246,12 @@ fn pump_body(upstream: reqwest::Response, usage: Arc<GrantUsage>, in_flight: InF
             }
             item = pump.stream.next() => match item {
                 Some(Ok(chunk)) => {
-                    if pump.scan.len() < MAX_COST_SCAN_BYTES {
-                        let take = (MAX_COST_SCAN_BYTES - pump.scan.len()).min(chunk.len());
-                        if let Some(slice) = chunk.get(..take) {
-                            pump.scan.extend_from_slice(slice);
-                        }
+                    // Retain a rolling tail: usage is reported in final
+                    // chunks, however long the stream runs.
+                    pump.scan.extend_from_slice(&chunk);
+                    if pump.scan.len() > MAX_COST_SCAN_BYTES {
+                        let drain = pump.scan.len() - MAX_COST_SCAN_BYTES;
+                        pump.scan.drain(..drain);
                     }
                     Some((Ok(chunk), pump))
                 }
@@ -1054,14 +1332,11 @@ async fn process_request(
 
     // Hard v1 caps: request count + concurrency (body size is enforced by
     // the bounded read below). USD budget here is soft/post-hoc: it only
-    // reflects provider-reported cost observed so far (see module docs).
+    // reflects proxy-known cost observed from completed responses so far.
     if grant.budget_usd > CostUsd::ZERO
-        && grant.usage.snapshot().reported_cost_usd > grant.budget_usd
+        && grant.usage.snapshot().known_cost_usd > grant.budget_usd
     {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "run budget exceeded (provider-reported cost)",
-        );
+        return error_response(StatusCode::FORBIDDEN, "run budget exceeded (proxy-known cost)");
     }
     let request_no = grant.usage.requests.fetch_add(1, Ordering::SeqCst) + 1;
     if request_no > grant.limits.max_requests {
@@ -1091,9 +1366,11 @@ async fn process_request(
     };
     // Model allowlist applies to generation requests (which carry a model);
     // discovery GETs have no model and are allowed under any valid grant.
-    if let Some(model) = provider.request_model(&rest, body_json.as_ref())
+    // The request model is also what the response pump prices usage by.
+    let request_model = provider.request_model(&rest, body_json.as_ref());
+    if let Some(model) = &request_model
         && let Some(allowed) = &grant.allowed_model
-        && model != *allowed
+        && model != allowed
     {
         tracing::warn!(
             provider = provider.segment(),
@@ -1187,8 +1464,34 @@ async fn process_request(
         builder = builder.header(name, value);
     }
     builder
-        .body(pump_body(upstream, Arc::clone(&grant.usage), in_flight))
+        .body(pump_body(
+            upstream,
+            Arc::clone(&grant.usage),
+            provider,
+            request_model,
+            in_flight,
+        ))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "failed to build response"))
+}
+
+/// Reconciles the proxy's tracked cost with `omp`'s self-reported cost
+/// into the task's recorded `cost_usd`. The proxy is the source of truth:
+/// whenever it knows any spend (provider-reported or table-priced), the
+/// result is at least that floor — `omp`'s figure (spoofable by a
+/// compromised agent's stdout) may only raise it, never lower it. When the
+/// proxy knows nothing (unpriced model, or no response carried usage),
+/// `omp`'s report is used as-is: the documented temporary gap for
+/// unpriced direct-provider models.
+#[must_use]
+pub fn reconcile_task_cost(
+    snapshot: &GrantUsageSnapshot,
+    omp_reported: Option<CostUsd>,
+) -> Option<CostUsd> {
+    if snapshot.known_cost_usd > CostUsd::ZERO {
+        Some(snapshot.known_cost_usd.max(omp_reported.unwrap_or(CostUsd::ZERO)))
+    } else {
+        omp_reported
+    }
 }
 
 /// Renders the per-task `models.yml` pointing every configured provider at
@@ -1478,7 +1781,7 @@ mod tests {
 
         let upstream = MockServer::start().await;
         let (proxy, _guard) = start_proxy(&upstream).await;
-        let mut guard = proxy
+        let guard = proxy
             .mint(
                 Vec::new(),
                 None,
@@ -1838,15 +2141,205 @@ mod tests {
         assert_ne!(status, StatusCode::OK, "in-flight request must be cancelled on guard drop");
     }
 
+    #[tokio::test]
+    async fn priced_tokens_become_authoritative_known_cost() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "event: message_start\n\
+                 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\
+                 \n\
+                 event: message_delta\n\
+                 data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":100}}\n\
+                 \n",
+            ))
+            .mount(&upstream)
+            .await;
+        let config = ProviderConfig {
+            provider: Provider::Anthropic,
+            upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+            api_key: SecretString::from(REAL_KEY),
+        };
+        let proxy = CredentialProxy::start(vec![config], "127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("proxy starts");
+        let guard = proxy
+            .mint(
+                vec![Provider::Anthropic],
+                Some("claude-sonnet-4-5".to_owned()),
+                CostUsd::from_usd_whole(5),
+                Vec::new(),
+                GrantLimits::default(),
+                Duration::from_secs(60),
+                "run/task".to_owned(),
+            )
+            .expect("mint");
+        let resp = reqwest::Client::new()
+            .post(format!("{}/anthropic/v1/messages", proxy.base_url()))
+            .header("authorization", format!("Bearer {}", guard.token()))
+            .body(r#"{"model":"claude-sonnet-4-5","max_tokens":10,"messages":[]}"#)
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.text().await.expect("drain stream");
+        let snap = guard.usage_snapshot();
+        assert_eq!(snap.tokens.input_tokens, 1000);
+        assert_eq!(snap.tokens.output_tokens, 100);
+        // 1000 in @ $3/MTok + 100 out @ $15/MTok = $0.0045.
+        assert_eq!(snap.known_cost_usd, CostUsd::try_from_micros(4_500).expect("cost"));
+        assert_eq!(snap.authoritative_cost_usd(), Some(snap.known_cost_usd));
+        assert_eq!(snap.reported_cost_usd, CostUsd::ZERO);
+    }
+
+    #[tokio::test]
+    async fn unpriced_model_marks_cost_non_authoritative() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": "r", "usage": { "input_tokens": 10, "output_tokens": 5 } }),
+            ))
+            .mount(&upstream)
+            .await;
+        let config = ProviderConfig {
+            provider: Provider::OpenAi,
+            upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+            api_key: SecretString::from(REAL_KEY),
+        };
+        let proxy = CredentialProxy::start(vec![config], "127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("proxy starts");
+        let guard = proxy
+            .mint(
+                vec![Provider::OpenAi],
+                Some("unpriced-model-9000".to_owned()),
+                CostUsd::from_usd_whole(5),
+                Vec::new(),
+                GrantLimits::default(),
+                Duration::from_secs(60),
+                "run/task".to_owned(),
+            )
+            .expect("mint");
+        let resp = reqwest::Client::new()
+            .post(format!("{}/openai/v1/responses", proxy.base_url()))
+            .header("authorization", format!("Bearer {}", guard.token()))
+            .body(r#"{"model":"unpriced-model-9000"}"#)
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.text().await.expect("drain");
+        let snap = guard.usage_snapshot();
+        assert_eq!(snap.tokens.input_tokens, 10);
+        assert_eq!(snap.known_cost_usd, CostUsd::ZERO);
+        assert!(!snap.cost_authoritative);
+        assert_eq!(snap.authoritative_cost_usd(), None);
+    }
+
     #[test]
-    fn reported_cost_parses_json_and_sse() {
-        assert_eq!(
-            reported_cost_micros(br#"{"usage":{"cost": 1.25}}"#),
-            1_250_000
+    fn usage_extraction_covers_provider_dialects() {
+        // OpenRouter JSON: provider-reported cost + OpenAI token details.
+        let or = extract_response_usage(
+            br#"{"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"cost":0.0123,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":20}}}"#,
         );
-        let sse = b"data: {\"usage\":{\"cost\":0.5}}\n\ndata: {\"usage\":{\"cost\":0.75}}\n";
-        assert_eq!(reported_cost_micros(sse), 750_000);
-        assert_eq!(reported_cost_micros(b"no cost here"), 0);
+        assert_eq!(or.tokens.input_tokens, 100);
+        assert_eq!(or.tokens.output_tokens, 50);
+        assert_eq!(or.tokens.cache_read_tokens, 40);
+        assert_eq!(or.tokens.reasoning_tokens, 20);
+        assert_eq!(or.reported_cost_micros, 12_300);
+
+        // Anthropic SSE: input/cache from message_start, final cumulative
+        // output from message_delta (max-merge, never summed).
+        let anthropic = extract_response_usage(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":900,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n",
+        );
+        assert_eq!(anthropic.tokens.input_tokens, 10);
+        assert_eq!(anthropic.tokens.cache_write_tokens, 100);
+        assert_eq!(anthropic.tokens.cache_read_tokens, 900);
+        assert_eq!(anthropic.tokens.output_tokens, 42);
+
+        // Google JSON: usageMetadata with thoughts apart from candidates.
+        let google = extract_response_usage(
+            br#"{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":200,"cachedContentTokenCount":300,"thoughtsTokenCount":50,"totalTokenCount":1250}}"#,
+        );
+        assert_eq!(google.tokens.input_tokens, 1000);
+        assert_eq!(google.tokens.output_tokens, 200);
+        assert_eq!(google.tokens.cache_read_tokens, 300);
+        assert_eq!(google.tokens.reasoning_tokens, 50);
+
+        assert!(!extract_response_usage(b"no usage here").has_usage);
+    }
+
+    #[test]
+    fn reconcile_never_lets_omp_undercut_proxy() {
+        let snap = |known_micros: i64, authoritative: bool| GrantUsageSnapshot {
+            requests: 1,
+            in_flight: 0,
+            reported_cost_usd: CostUsd::ZERO,
+            known_cost_usd: CostUsd::try_from_micros(known_micros).expect("cost"),
+            tokens: TokenUsage::default(),
+            cost_authoritative: authoritative,
+        };
+        let omp_low = Some(CostUsd::try_from_micros(100_000).expect("cost"));
+        let omp_high = Some(CostUsd::try_from_micros(900_000).expect("cost"));
+        // Proxy knows $0.50: a spoofed-low omp report ($0.10) cannot lower it.
+        assert_eq!(
+            reconcile_task_cost(&snap(500_000, true), omp_low),
+            Some(CostUsd::try_from_micros(500_000).expect("cost"))
+        );
+        // A higher omp report may only raise the recorded cost.
+        assert_eq!(reconcile_task_cost(&snap(500_000, true), omp_high), omp_high);
+        // Proxy knows nothing (unpriced model): omp fallback, documented gap.
+        assert_eq!(reconcile_task_cost(&snap(0, false), omp_low), omp_low);
+        assert_eq!(reconcile_task_cost(&snap(0, false), None), None);
+    }
+
+    #[test]
+    fn pricing_respects_provider_cache_accounting() {
+        let pricing = pricing_for("anthropic/claude-sonnet-4.5").expect("priced");
+        // Anthropic: 10 uncached in, 100 cache-write @1.25x, 900 cache-read
+        // @0.1x, 42 out -> 30 + 375 + 270 + 630 = 1305 micro-USD.
+        let anthropic_usage = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 42,
+            cache_read_tokens: 900,
+            cache_write_tokens: 100,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(
+            price_usage_micros(Provider::Anthropic, pricing, &anthropic_usage),
+            1_305
+        );
+        // OpenAI: cached tokens are a subset of input (60 uncached + 40
+        // cached), reasoning already inside output.
+        let openai_pricing = pricing_for("gpt-5.2").expect("priced");
+        let openai_usage = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 40,
+            cache_write_tokens: 0,
+            reasoning_tokens: 20,
+        };
+        assert_eq!(
+            price_usage_micros(Provider::OpenAi, openai_pricing, &openai_usage),
+            105 + 7 + 700
+        );
+        // Google: thoughts bill as output on top of candidates.
+        let google_pricing = pricing_for("models/gemini-2.5-flash").expect("priced");
+        let google_usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_tokens: 300,
+            cache_write_tokens: 0,
+            reasoning_tokens: 50,
+        };
+        assert_eq!(
+            price_usage_micros(Provider::Google, google_pricing, &google_usage),
+            210 + 9 + 625
+        );
+        assert!(pricing_for("some/unpriced-model-9000").is_none());
     }
 
     #[test]

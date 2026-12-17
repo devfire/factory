@@ -1,4 +1,5 @@
 use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, TaskId};
+use crate::model::CostUsd;
 use thiserror::Error;
 
 /// Domain validation errors for IDs, paths, and invariants.
@@ -91,9 +92,16 @@ pub enum HarnessError {
     #[error("harness launch failed: {message}")]
     LaunchFailed { message: String, retryable: bool },
     #[error("harness execution timed out")]
-    Timeout,
+    Timeout {
+        /// Proxy-observed spend before the deadline, so failed attempts
+        /// still debit the run (retries must not be free).
+        cost_usd: Option<CostUsd>,
+    },
     #[error("harness execution cancelled")]
-    Cancelled,
+    Cancelled {
+        /// Proxy-observed spend before cancellation (see `Timeout`).
+        cost_usd: Option<CostUsd>,
+    },
     #[error("workspace preparation failed: {message}")]
     WorkspaceFailed { message: String, retryable: bool },
     #[error("output artifact collection failed: {0}")]
@@ -109,8 +117,23 @@ impl HarnessError {
             Self::LaunchFailed { retryable, .. } | Self::WorkspaceFailed { retryable, .. } => {
                 *retryable
             }
-            Self::Timeout => true,
-            Self::Cancelled | Self::ArtifactCollection(_) | Self::OutputTooLarge { .. } => false,
+            Self::Timeout { .. } => true,
+            Self::Cancelled { .. } | Self::ArtifactCollection(_) | Self::OutputTooLarge { .. } => {
+                false
+            }
+        }
+    }
+
+    /// Spend observed by the harness before a `Timeout`/`Cancelled`
+    /// failure, carried so the worker can still debit the attempt/run.
+    #[must_use]
+    pub fn observed_cost_usd(&self) -> Option<CostUsd> {
+        match self {
+            Self::Timeout { cost_usd } | Self::Cancelled { cost_usd } => *cost_usd,
+            Self::LaunchFailed { .. }
+            | Self::WorkspaceFailed { .. }
+            | Self::ArtifactCollection(_)
+            | Self::OutputTooLarge { .. } => None,
         }
     }
 }

@@ -3,7 +3,8 @@ use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
 use crate::path::{read_bounded_artifact, write_input_file};
 use crate::proxy::{
     CredentialProxy, EgressHost, GrantLimits, Provider, ProviderConfig, TokenGuard,
-    redact_json_value, redact_secrets, render_models_yml, resolve_grant_scope,
+    reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
+    resolve_grant_scope,
 };
 use async_trait::async_trait;
 use factory_core::error::HarnessError;
@@ -445,14 +446,23 @@ impl HarnessRunner for BubblewrapRunner {
             }
         });
 
+        // Proxy-observed spend is carried on the failure paths too, so a
+        // timed-out/cancelled attempt still debits the run (the snapshot
+        // must be taken before the guard drops and revokes the grant).
+        let observed_cost = |guard: &Option<TokenGuard>| -> Option<CostUsd> {
+            guard.as_ref().and_then(|g| {
+                let known = g.usage_snapshot().known_cost_usd;
+                (known > CostUsd::ZERO).then_some(known)
+            })
+        };
         let status = tokio::select! {
             () = cancel.cancelled() => {
                 kill_and_reap(&mut child).await;
-                return Err(HarnessError::Cancelled);
+                return Err(HarnessError::Cancelled { cost_usd: observed_cost(&token_guard) });
             }
             () = tokio::time::sleep_until(deadline) => {
                 kill_and_reap(&mut child).await;
-                return Err(HarnessError::Timeout);
+                return Err(HarnessError::Timeout { cost_usd: observed_cost(&token_guard) });
             }
             wait_res = child.wait() => {
                 wait_res.map_err(|e| HarnessError::LaunchFailed {
@@ -481,26 +491,34 @@ impl HarnessRunner for BubblewrapRunner {
         );
         let exit_code = status.code().unwrap_or(1);
 
-        // NOTE (long-term): `cost_usd` still comes from omp's stdout, which
-        // a compromised agent can spoof. The credential proxy's tracked,
-        // provider-reported cost (TokenGuard::usage_snapshot) should become
-        // the source of truth; today it is only logged for audit.
-        let (cost_usd, mut structured_output) = match req.command {
+        // `cost_usd` source of truth is the credential proxy, not omp's
+        // stdout: a compromised agent can spoof the latter, so it may only
+        // raise the recorded cost above the proxy's known floor, never
+        // lower it (see `reconcile_task_cost`). `omp --max-cost` remains a
+        // cooperative soft stop; it is not the accounting source.
+        let (omp_cost, mut structured_output) = match req.command {
             HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
             HarnessCommand::Command { .. } => (None, None),
         };
+        let cost_usd = match &token_guard {
+            Some(guard) => {
+                let usage = guard.usage_snapshot();
+                tracing::info!(
+                    run_id = %req.run_id,
+                    task_id = %req.task_id,
+                    proxy_requests = usage.requests,
+                    proxy_input_tokens = usage.tokens.input_tokens,
+                    proxy_output_tokens = usage.tokens.output_tokens,
+                    proxy_known_cost_micros = usage.known_cost_usd.as_micros(),
+                    proxy_cost_authoritative = usage.cost_authoritative,
+                    "credential proxy grant usage at task end"
+                );
+                reconcile_task_cost(&usage, omp_cost)
+            }
+            None => omp_cost,
+        };
         if let Some(value) = &mut structured_output {
             redact_json_value(value, &redaction_secrets);
-        }
-        if let Some(guard) = &token_guard {
-            let usage = guard.usage_snapshot();
-            tracing::info!(
-                run_id = %req.run_id,
-                task_id = %req.task_id,
-                proxy_requests = usage.requests,
-                proxy_reported_cost_micros = usage.reported_cost_usd.as_micros(),
-                "credential proxy grant usage at task end (soft USD, provider-reported only)"
-            );
         }
         // Token stays valid until the outcome is fully built, then revokes
         // (dropping also cancels any in-flight upstream requests).

@@ -76,7 +76,9 @@ impl HarnessRunner for StubHarness {
             StubMode::Succeed => 0,
             StubMode::FailOnceTimeout(failed) => {
                 if !failed.swap(true, Ordering::SeqCst) {
-                    return Err(HarnessError::Timeout);
+                    return Err(HarnessError::Timeout {
+                        cost_usd: Some(CostUsd::try_from_micros(40_000).unwrap()),
+                    });
                 }
                 0
             }
@@ -277,6 +279,12 @@ async fn transient_timeout_retries_and_sweep_promotes(pool: PgPool) {
         store.get_run(run.id).await.unwrap().status,
         RunStatus::WaitingApproval { .. }
     ));
+    // The timed-out attempt's proxy-observed spend ($0.04) was debited to
+    // the run, not lost: $0.04 + $0.10 successful attempt = $0.14.
+    assert_eq!(
+        store.get_run(run.id).await.unwrap().cost_usd,
+        CostUsd::try_from_micros(140_000).unwrap()
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

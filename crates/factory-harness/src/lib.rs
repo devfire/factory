@@ -7,5 +7,5 @@ pub mod proxy;
 pub use bwrap::{BubblewrapConfig, BubblewrapRunner};
 pub use proxy::{
     CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, Provider, ProviderConfig,
-    ProxyError, TokenGuard, parse_egress_allowlist,
+    ProxyError, TokenGuard, TokenUsage, parse_egress_allowlist, reconcile_task_cost,
 };

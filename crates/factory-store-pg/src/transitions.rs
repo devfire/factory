@@ -312,6 +312,17 @@ impl PgStore {
         )
         .await?;
 
+        // Debit spend observed before the failure (e.g. proxy-tracked LLM
+        // cost on a timed-out attempt) so retries are not free.
+        if retry.cost_delta_usd > CostUsd::ZERO {
+            let metrics = RunMetricsDelta {
+                run_id: retry.run_id,
+                active_seconds_delta: 0,
+                cost_delta_usd: retry.cost_delta_usd,
+            };
+            let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
+        }
+
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }

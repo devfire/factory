@@ -151,6 +151,9 @@ pub struct ScheduleRetryTransition {
     pub next_run_at: DateTime<Utc>,
     pub error_code: String,
     pub message: String,
+    /// Spend observed before the failure; debited from the run so a
+    /// retried attempt is not free.
+    pub cost_delta_usd: CostUsd,
 }
 
 /// Counts of state transitions performed during a lock-free maintenance sweep.
