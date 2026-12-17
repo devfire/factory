@@ -38,12 +38,15 @@ async fn connect_pg_store(database_url: &str) -> Result<Arc<PgStore>> {
         .connect(database_url)
         .await
         .context("failed to connect to PostgreSQL")?;
-    Ok(Arc::new(PgStore::new(pool)))
+    let store = PgStore::new(pool);
+    // Always migrate on startup: sqlx serializes concurrent migrators with an
+    // advisory lock, and serving against a stale schema fails at row-decode time.
+    store.migrate().await.context("migration failed")?;
+    Ok(Arc::new(store))
 }
 
 pub(crate) async fn run_migrate(database_url: &str) -> Result<()> {
-    let store = connect_pg_store(database_url).await?;
-    store.migrate().await.context("migration failed")?;
+    connect_pg_store(database_url).await?;
     info!("migrations applied successfully");
     Ok(())
 }
