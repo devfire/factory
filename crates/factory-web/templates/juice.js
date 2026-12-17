@@ -80,21 +80,6 @@
       search.focus();
     }
   });
-  function approvals() {
-    search.value = '';
-    setFilter('waiting');
-    search.scrollIntoView({ block: 'nearest' });
-  }
-  // Only intercept on the runs page, which owns the search/filter UI; elsewhere
-  // (e.g. /ui/workflows) the link must navigate to /ui#approvals normally.
-  if (search) {
-    document.querySelector('a[href="/ui#approvals"]').addEventListener('click', event => {
-      event.preventDefault();
-      approvals();
-    });
-    if (location.hash === '#approvals') approvals();
-  }
-
   // Select one run at a time. A slower, earlier response must never replace a newer selection.
   let request;
   async function select(row, link) {
