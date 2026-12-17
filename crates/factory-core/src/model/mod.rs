@@ -9,7 +9,7 @@ mod workspace;
 
 pub use approval::{ApprovalBinding, ApprovalDecision, ApprovalRequest, ApprovalStatus};
 pub use cost::CostUsd;
-pub use harness::{ExternalExecutionState, HarnessCommand, HarnessRequest, TaskOutcome};
+pub use harness::{HarnessCommand, HarnessRequest, TaskOutcome};
 pub use limits::{RunLimits, RunLimitsBuilder};
 pub use retry::RetryPolicy;
 pub use run::{

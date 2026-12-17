@@ -18,7 +18,6 @@ pub(crate) struct RunCmdArgs {
     pub prompt: String,
     pub workflow_name: String,
     pub workflow_file: PathBuf,
-    pub model: Option<String>,
     pub verify: Vec<String>,
     pub idempotency_key: Option<String>,
     pub max_cost_usd: f64,
@@ -48,7 +47,6 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         workflow_name: args.workflow_name,
         workflow_yaml,
         verify_command: args.verify,
-        model: args.model,
         limits: Some(RunLimitsApiDto {
             max_cost_micros_usd: Some(max_cost_usd.as_micros()),
             ..RunLimitsApiDto::default()

@@ -26,7 +26,6 @@ pub struct WorkerConfig {
     pub sweep_interval: Duration,
     pub lease_ttl: Duration,
     pub step_timeout: Duration,
-    pub approval_timeout: Duration,
     pub retry_policy: RetryPolicy,
     pub claim_retry_policy: RetryPolicy,
     /// Graceful-shutdown drain deadline: in-flight tasks get this long to
@@ -45,7 +44,6 @@ impl WorkerConfig {
             sweep_interval: Duration::from_secs(5),
             lease_ttl: Duration::from_secs(60),
             step_timeout: Duration::from_secs(900),
-            approval_timeout: Duration::from_secs(86_400),
             retry_policy: RetryPolicy::default(),
             claim_retry_policy: RetryPolicy {
                 max_attempts: 5,
@@ -346,8 +344,8 @@ mod tests {
     };
     use crate::model::{
         ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, AttemptErrorKind,
-        AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, ExternalExecutionState,
-        HarnessRequest, IdempotencyPolicy, IdempotentOutcome, RunEvent, RunLimits, RunStatus,
+        AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, HarnessRequest, IdempotencyPolicy,
+        IdempotentOutcome, RunEvent, RunLimits, RunStatus,
         TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
     };
     use crate::ports::{CompleteTaskTransition, FailTaskTransition, ScheduleRetryTransition};
@@ -420,8 +418,7 @@ mod tests {
                 base_commit_sha: "deadbeef".to_owned(),
                 prompt: "noop".to_owned(),
                 verify_command: Vec::new(),
-                model: None,
-                status: RunStatus::Running,
+                    status: RunStatus::Running,
                 limits: RunLimits::default(),
                 transitions_count: 0,
                 active_seconds: 0,
@@ -560,9 +557,6 @@ mod tests {
     #[async_trait]
     impl HarnessRunner for StubHarness {
         async fn execute(&self, _: HarnessRequest, _: Instant, _: CancellationToken) -> Result<TaskOutcome, HarnessError> { unimplemented!() }
-        async fn inspect(&self, _: &ExternalExecutionId) -> Result<Option<ExternalExecutionState>, HarnessError> { unimplemented!() }
-        async fn cleanup(&self, _: &ExternalExecutionId) -> Result<(), HarnessError> { unimplemented!() }
-        async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError> { unimplemented!() }
     }
 
     struct AwaitCancelHarness;
@@ -572,9 +566,6 @@ mod tests {
             cancel.cancelled().await;
             Err(HarnessError::Cancelled { cost_usd: Some(CostUsd::from_usd_whole(1)) })
         }
-        async fn inspect(&self, _: &ExternalExecutionId) -> Result<Option<ExternalExecutionState>, HarnessError> { unimplemented!() }
-        async fn cleanup(&self, _: &ExternalExecutionId) -> Result<(), HarnessError> { unimplemented!() }
-        async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError> { unimplemented!() }
     }
 
     fn test_worker(store: Arc<FlakyStore>, harness: Arc<dyn HarnessRunner>, max_claim_attempts: u32, now: DateTime<Utc>) -> Worker {

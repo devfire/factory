@@ -39,7 +39,6 @@ pub enum TaskStatus {
     Succeeded,
     Failed,
     RetryScheduled,
-    Recovering,
     OutcomeUnknown,
     Cancelled,
 }
@@ -55,7 +54,6 @@ impl TaskStatus {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::RetryScheduled => "retry_scheduled",
-            Self::Recovering => "recovering",
             Self::OutcomeUnknown => "outcome_unknown",
             Self::Cancelled => "cancelled",
         }
@@ -74,7 +72,6 @@ impl TryFrom<&str> for TaskStatus {
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
             "retry_scheduled" => Ok(Self::RetryScheduled),
-            "recovering" => Ok(Self::Recovering),
             "outcome_unknown" => Ok(Self::OutcomeUnknown),
             "cancelled" => Ok(Self::Cancelled),
             other => Err(ParseEnumError {

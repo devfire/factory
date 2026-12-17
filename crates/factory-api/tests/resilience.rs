@@ -298,8 +298,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "p".to_owned(),
                 verify_command: vec![],
-                model: None,
-                limits: RunLimits::default(),
+                    limits: RunLimits::default(),
             },
             common::FixedClock.now(),
         )
@@ -403,7 +402,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         "id": uuid::Uuid::new_v4(), "workflow_name": "walking-skeleton",
         "workflow_sha256": "0".repeat(64), "repo_url": "https://github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "retry test", "verify_command": [], "model": null,
+        "prompt": "retry test", "verify_command": [],
         "status": { "state": "pending" },
         "limits": {
             "max_transitions": 50, "max_agent_invocations": 10, "max_repair_iterations": 3,
@@ -452,7 +451,6 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         workflow_name: "walking-skeleton".to_owned(),
         workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         verify_command: vec![],
-        model: None,
         limits: None,
     };
 
@@ -528,7 +526,6 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
         workflow_name: "walking-skeleton".to_owned(),
         workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         verify_command: vec![],
-        model: None,
         limits: None,
     };
 

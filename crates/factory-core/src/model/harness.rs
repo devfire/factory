@@ -52,15 +52,3 @@ pub struct TaskOutcome {
     pub output_revision_ref: Option<String>,
     pub output_commit_sha: Option<String>,
 }
-
-/// Observed state of an external execution (for crash recovery / orphan sweeping).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExternalExecutionState {
-    Running {
-        external_id: ExternalExecutionId,
-    },
-    Exited {
-        external_id: ExternalExecutionId,
-        exit_code: i32,
-    },
-}

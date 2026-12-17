@@ -61,7 +61,7 @@ impl PgStore {
         sqlx::query(
             "INSERT INTO workflow_runs ( \
                 id, workflow_name, workflow_yaml, workflow_sha256, repo_url, base_commit_sha, \
-                prompt, verify_command_json, model, status, status_detail_json, limits_json, \
+                prompt, verify_command_json, status, status_detail_json, limits_json, \
                 transitions_count, active_seconds, cost_usd, created_at, updated_at, wall_clock_deadline_at \
              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', '{}'::jsonb, $10, 0, 0, 0, $11, $11, $12)",
         )
@@ -73,7 +73,6 @@ impl PgStore {
         .bind(&req.base_commit_sha)
         .bind(&req.prompt)
         .bind(verify_json)
-        .bind(&req.model)
         .bind(limits_json)
         .bind(now)
         .bind(wall_clock_deadline_at)
@@ -134,7 +133,6 @@ impl PgStore {
             base_commit_sha: req.base_commit_sha.clone(),
             prompt: req.prompt.clone(),
             verify_command: req.verify_command.clone(),
-            model: req.model.clone(),
             status: RunStatus::Pending,
             limits: req.limits.clone(),
             transitions_count: 0,

@@ -206,7 +206,6 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "smoke".to_owned(),
         verify_command: vec![],
-        model: None,
         limits: RunLimits::default(),
     };
     let run1 = store

@@ -8,9 +8,8 @@ use crate::proxy::{
 };
 use async_trait::async_trait;
 use factory_core::error::HarnessError;
-use factory_core::ids::ExternalExecutionId;
 use factory_core::model::{
-    CostUsd, ExternalExecutionState, HarnessCommand, HarnessRequest, MAX_ARTIFACT_BYTES,
+    CostUsd, HarnessCommand, HarnessRequest, MAX_ARTIFACT_BYTES,
     NetworkAccess, TaskOutcome, WorkspaceMode,
 };
 use factory_core::ports::HarnessRunner;
@@ -625,22 +624,6 @@ impl HarnessRunner for BubblewrapRunner {
             output_revision_ref,
             output_commit_sha,
         })
-    }
-
-    async fn inspect(
-        &self,
-        _external_id: &ExternalExecutionId,
-    ) -> Result<Option<ExternalExecutionState>, HarnessError> {
-        // With bwrap --die-with-parent, child sandboxes do not outlive a crashed worker.
-        Ok(None)
-    }
-
-    async fn cleanup(&self, _external_id: &ExternalExecutionId) -> Result<(), HarnessError> {
-        Ok(())
-    }
-
-    async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError> {
-        Ok(Vec::new())
     }
 }
 

@@ -359,7 +359,6 @@ mod tests {
             base_commit_sha: "deadbeef".to_owned(),
             prompt: "noop".to_owned(),
             verify_command: Vec::new(),
-            model: None,
             status: RunStatus::Running,
             limits,
             transitions_count: 0,

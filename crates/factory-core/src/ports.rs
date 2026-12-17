@@ -6,7 +6,7 @@ use crate::ids::{
 use crate::model::{
     ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary,
     AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest,
-    ExternalExecutionState, HarnessRequest, IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent,
+    HarnessRequest, IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent,
     RunStatus, TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use async_trait::async_trait;
@@ -360,13 +360,4 @@ pub trait HarnessRunner: Send + Sync + 'static {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<TaskOutcome, HarnessError>;
-
-    async fn inspect(
-        &self,
-        external_id: &ExternalExecutionId,
-    ) -> Result<Option<ExternalExecutionState>, HarnessError>;
-
-    async fn cleanup(&self, external_id: &ExternalExecutionId) -> Result<(), HarnessError>;
-
-    async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError>;
 }

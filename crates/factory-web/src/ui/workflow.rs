@@ -33,7 +33,6 @@ impl Status {
             TaskStatus::Succeeded => Self::new("completed", "Completed"),
             TaskStatus::Failed => Self::new("failed", "Failed"),
             TaskStatus::RetryScheduled => Self::new("waiting", "Retry scheduled"),
-            TaskStatus::Recovering => Self::new("running", "Recovering"),
             TaskStatus::OutcomeUnknown => Self::new("waiting", "Outcome unknown"),
             TaskStatus::Cancelled => Self::new("cancelled", "Cancelled"),
         }

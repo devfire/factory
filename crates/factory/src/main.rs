@@ -140,8 +140,6 @@ enum Commands {
         /// Path to a workflow DSL YAML file (required; no built-in default).
         #[arg(long)]
         workflow_file: PathBuf,
-        #[arg(long)]
-        model: Option<String>,
         /// Verification command tokens (e.g. --verify cargo --verify test).
         #[arg(long)]
         verify: Vec<String>,
@@ -233,7 +231,6 @@ async fn main() -> Result<()> {
             prompt,
             workflow_name,
             workflow_file,
-            model,
             verify,
             idempotency_key,
             max_cost_usd,
@@ -246,7 +243,6 @@ async fn main() -> Result<()> {
                     prompt,
                     workflow_name,
                     workflow_file,
-                    model,
                     verify,
                     idempotency_key,
                     max_cost_usd,

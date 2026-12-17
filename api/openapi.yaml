@@ -696,10 +696,6 @@ components:
           oneOf:
           - type: "null"
           - $ref: "#/components/schemas/RunLimitsApiDto"
-        model:
-          type:
-          - string
-          - "null"
         prompt:
           type: string
         repo_url:
@@ -979,10 +975,6 @@ components:
           format: uuid
         limits:
           $ref: "#/components/schemas/RunLimitsResponse"
-        model:
-          type:
-          - string
-          - "null"
         prompt:
           type: string
         repo_url:

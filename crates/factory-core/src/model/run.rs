@@ -21,7 +21,6 @@ pub struct WorkflowRun {
     pub base_commit_sha: String,
     pub prompt: String,
     pub verify_command: Vec<String>,
-    pub model: Option<String>,
     pub status: RunStatus,
     pub limits: RunLimits,
     pub transitions_count: u32,
@@ -64,7 +63,6 @@ pub struct CreateRunRequest {
     pub base_commit_sha: String,
     pub prompt: String,
     pub verify_command: Vec<String>,
-    pub model: Option<String>,
     pub limits: RunLimits,
 }
 

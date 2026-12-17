@@ -3,9 +3,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use factory_core::error::{HarnessError, StoreError};
-use factory_core::ids::{ExternalExecutionId, IdempotencyKey, WorkerId};
+use factory_core::ids::{IdempotencyKey, WorkerId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, ExternalExecutionState,
+    ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest,
     HarnessCommand, HarnessRequest, RetryPolicy, RunLimits, RunStatus, TaskOutcome, TaskStatus,
 };
 use factory_core::ports::{ArtifactStore, Clock, HarnessRunner, RunStore};
@@ -131,21 +131,6 @@ impl HarnessRunner for StubHarness {
             output_commit_sha: Some("deadbeef".to_owned()),
         })
     }
-
-    async fn inspect(
-        &self,
-        _external_id: &ExternalExecutionId,
-    ) -> Result<Option<ExternalExecutionState>, HarnessError> {
-        Ok(None)
-    }
-
-    async fn cleanup(&self, _external_id: &ExternalExecutionId) -> Result<(), HarnessError> {
-        Ok(())
-    }
-
-    async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError> {
-        Ok(Vec::new())
-    }
 }
 
 fn base_req(workflow_name: &str, workflow_yaml: &str) -> CreateRunRequest {
@@ -156,7 +141,6 @@ fn base_req(workflow_name: &str, workflow_yaml: &str) -> CreateRunRequest {
         base_commit_sha: "abc1234".to_owned(),
         prompt: "Add a health endpoint".to_owned(),
         verify_command: vec!["cargo".to_owned(), "test".to_owned()],
-        model: None,
         limits: RunLimits::default(),
     }
 }

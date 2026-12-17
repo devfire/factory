@@ -7,7 +7,6 @@ use utoipa::ToSchema;
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_YAML_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_NAME_BYTES: usize = 128;
-pub const MAX_MODEL_BYTES: usize = 128;
 pub const MAX_REPO_URL_BYTES: usize = 2048;
 pub const MAX_VERIFY_ARGS: usize = 64;
 pub const MAX_VERIFY_ARG_BYTES: usize = 1024;
@@ -57,8 +56,6 @@ pub struct CreateRunApiRequest {
     #[serde(default)]
     pub verify_command: Vec<String>,
     #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
     pub limits: Option<RunLimitsApiDto>,
 }
 
@@ -69,7 +66,7 @@ impl CreateRunApiRequest {
     ///
     /// Returns [`ValidationError::Invalid`] if `repo_url` or `base_commit_sha` fail their
     /// validators, if `prompt`, `workflow_name`, or `workflow_yaml` are empty or oversized, if
-    /// the workflow YAML fails DSL parsing/validation, if `model` or any `verify_command`
+    /// the workflow YAML fails DSL parsing/validation, if any `verify_command`
     /// argument is empty or oversized, or if any supplied run limit is out of range.
     pub fn into_domain(self, allow_local_repos: bool) -> Result<CreateRunRequest, ValidationError> {
         validate_repo_url(&self.repo_url, allow_local_repos)?;
@@ -102,14 +99,6 @@ impl CreateRunApiRequest {
         factory_dsl::parse_and_validate(&workflow_yaml)
             .map_err(|err| ValidationError::Invalid(err.to_string()))?;
 
-        if let Some(ref model) = self.model
-            && (model.trim().is_empty() || model.len() > MAX_MODEL_BYTES)
-        {
-            return Err(ValidationError::Invalid(format!(
-                "model must be 1..={MAX_MODEL_BYTES} bytes"
-            )));
-        }
-
         if self.verify_command.len() > MAX_VERIFY_ARGS {
             return Err(ValidationError::Invalid(format!(
                 "verify_command exceeds max {MAX_VERIFY_ARGS} arguments"
@@ -132,7 +121,6 @@ impl CreateRunApiRequest {
             base_commit_sha: self.base_commit_sha,
             prompt: self.prompt,
             verify_command: self.verify_command,
-            model: self.model,
             limits,
         })
     }
