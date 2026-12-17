@@ -531,12 +531,38 @@ impl HarnessRunner for BubblewrapRunner {
         // (dropping also cancels any in-flight upstream requests).
         drop(token_guard);
 
+        // Artifact reads are synchronous file I/O: run them on a blocking
+        // thread bounded by a timeout so a stuck read cannot stall a Tokio
+        // worker thread (the read itself no longer blocks on FIFOs, see
+        // `read_bounded_artifact`).
         let mut collected_artifacts = Vec::new();
         if exit_code == 0 {
-            for rel_path in &req.expected_output_artifacts {
-                let body = read_bounded_artifact(&out_dir, rel_path, MAX_ARTIFACT_BYTES)?;
-                collected_artifacts.push((rel_path.clone(), body));
-            }
+            let out_dir = out_dir.clone();
+            let rel_paths = req.expected_output_artifacts.clone();
+            let collected = tokio::task::spawn_blocking(move || {
+                rel_paths
+                    .iter()
+                    .map(|rel| {
+                        Ok::<_, factory_core::error::DomainError>((
+                            rel.clone(),
+                            read_bounded_artifact(&out_dir, rel, MAX_ARTIFACT_BYTES)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            collected_artifacts = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                collected,
+            )
+            .await
+            .map_err(|_| HarnessError::LaunchFailed {
+                message: "artifact collection timed out".to_owned(),
+                retryable: true,
+            })?
+            .map_err(|e| HarnessError::LaunchFailed {
+                message: format!("artifact collection task failed: {e}"),
+                retryable: true,
+            })??;
         }
 
         let (output_revision_ref, output_commit_sha) = if exit_code == 0
