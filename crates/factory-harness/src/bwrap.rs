@@ -333,17 +333,11 @@ impl HarnessRunner for BubblewrapRunner {
         // rustup shims under ~/.cargo with toolchains in ~/.rustup).
         let is_command = matches!(req.command, HarnessCommand::Command { .. });
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
-        let cargo_bind = if is_command {
-            host_home.as_ref().map(|h| h.join(".cargo")).filter(|p| p.is_dir())
-        } else {
-            None
-        };
-        let rustup_bind = if is_command {
-            host_home.as_ref().map(|h| h.join(".rustup")).filter(|p| p.is_dir())
-        } else {
-            None
-        };
-        let path_env = if cargo_bind.is_some() {
+        let toolchain_binds = toolchain_binds(host_home.as_ref(), is_command);
+        let path_env = if toolchain_binds
+            .iter()
+            .any(|(_, _, dst)| *dst == "/home/sandbox/.cargo/bin")
+        {
             "/home/sandbox/.cargo/bin:/opt/factory/bin:/usr/bin:/bin"
         } else {
             "/opt/factory/bin:/usr/bin:/bin"
@@ -380,11 +374,16 @@ impl HarnessRunner for BubblewrapRunner {
             "PATH",
             path_env,
         ]);
-        if let Some(cargo_dir) = &cargo_bind {
-            cmd.arg("--bind").arg(cargo_dir).arg("/home/sandbox/.cargo");
+        // The sandbox-local .cargo root (on the /home/sandbox tmpfs) must exist
+        // before the read-only cargo subdir binds are layered over it.
+        if toolchain_binds
+            .iter()
+            .any(|(_, _, dst)| dst.starts_with("/home/sandbox/.cargo/"))
+        {
+            cmd.arg("--dir").arg("/home/sandbox/.cargo");
         }
-        if let Some(rustup_dir) = &rustup_bind {
-            cmd.arg("--bind").arg(rustup_dir).arg("/home/sandbox/.rustup");
+        for (flag, src, dst) in &toolchain_binds {
+            cmd.arg(flag).arg(src).arg(dst);
         }
 
         // The sandbox network namespace is always severed: no direct egress
@@ -612,6 +611,41 @@ impl HarnessRunner for BubblewrapRunner {
     }
 }
 
+/// Read-only toolchain binds exposed to `Command` sandboxes, as
+/// `((flag, host_path, sandbox_path))` triples.
+///
+/// `~/.cargo` is allowlisted subdirectory by subdirectory (`bin`,
+/// `registry`, `git`) so host credential/config files
+/// (`credentials.toml`, `config.toml`, ...) are never visible inside
+/// the sandbox. The sandbox `.cargo` root itself is sandbox-local (on
+/// the `/home/sandbox` tmpfs), so cargo can still write its
+/// global-cache/lock state without touching the host. `~/.rustup`
+/// (toolchains only, no secrets) is bound whole, read-only.
+fn toolchain_binds(
+    host_home: Option<&PathBuf>,
+    is_command: bool,
+) -> Vec<(&'static str, PathBuf, &'static str)> {
+    let Some(home) = host_home.filter(|_| is_command) else {
+        return Vec::new();
+    };
+    let mut binds = Vec::new();
+    for (name, sandbox_path) in [
+        ("bin", "/home/sandbox/.cargo/bin"),
+        ("registry", "/home/sandbox/.cargo/registry"),
+        ("git", "/home/sandbox/.cargo/git"),
+    ] {
+        let src = home.join(".cargo").join(name);
+        if src.is_dir() {
+            binds.push(("--ro-bind", src, sandbox_path));
+        }
+    }
+    let rustup = home.join(".rustup");
+    if rustup.is_dir() {
+        binds.push(("--ro-bind", rustup, "/home/sandbox/.rustup"));
+    }
+    binds
+}
+
 async fn kill_and_reap(child: &mut tokio::process::Child) {
     if let Err(err) = child.kill().await {
         tracing::warn!(error = %err, "failed to kill bwrap child process");
@@ -639,4 +673,47 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
         return Err(HarnessError::OutputTooLarge { max_bytes });
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toolchain_binds;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn toolchain_binds_are_read_only_and_exclude_cargo_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        for dir in [".cargo/bin", ".cargo/registry", ".cargo/git", ".rustup/toolchains"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // Host secrets that must never be bound into the sandbox.
+        fs::write(root.join(".cargo/credentials.toml"), "secret").unwrap();
+        fs::write(root.join(".cargo/config.toml"), "secret").unwrap();
+
+        let binds = toolchain_binds(Some(&PathBuf::from(root)), true);
+
+        assert!(binds.iter().all(|(flag, _, _)| *flag == "--ro-bind"));
+        assert!(
+            binds
+                .iter()
+                .all(|(_, src, _)| src.file_name().is_none_or(|n| {
+                    n != "credentials.toml" && n != "config.toml"
+                }))
+        );
+        assert!(
+            binds
+                .iter()
+                .all(|(_, src, _)| *src != root.join(".cargo")),
+            "whole ~/.cargo must not be bound"
+        );
+        let dsts: Vec<&str> = binds.iter().map(|(_, _, dst)| *dst).collect();
+        assert!(dsts.contains(&"/home/sandbox/.cargo/bin"));
+        assert!(dsts.contains(&"/home/sandbox/.cargo/registry"));
+        assert!(dsts.contains(&"/home/sandbox/.cargo/git"));
+        assert!(dsts.contains(&"/home/sandbox/.rustup"));
+
+        assert!(toolchain_binds(Some(&PathBuf::from(root)), false).is_empty());
+    }
 }
