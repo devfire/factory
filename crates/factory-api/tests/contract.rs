@@ -53,7 +53,7 @@ async fn unmatched_route_404_names_method_and_path() {
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header("x-request-id", "req-unmatched-404")
                 .body(Body::empty())
                 .unwrap(),
@@ -89,7 +89,7 @@ async fn workflow_validate_endpoint_and_invalid_run_yaml() {
             Request::builder()
                 .method("POST")
                 .uri("/v1/workflows/validate")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(valid_body.to_string()))
                 .unwrap(),
@@ -115,7 +115,7 @@ async fn workflow_validate_endpoint_and_invalid_run_yaml() {
             Request::builder()
                 .method("POST")
                 .uri("/v1/workflows/validate")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(invalid_body.to_string()))
                 .unwrap(),
@@ -136,7 +136,7 @@ async fn workflow_validate_endpoint_and_invalid_run_yaml() {
             Request::builder()
                 .method("POST")
                 .uri("/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header("idempotency-key", "bad-dsl-run")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(bad_run_body.to_string()))
@@ -178,7 +178,7 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
         .oneshot(
             Request::builder()
                 .uri(format!("/v1/runs/{missing_id}"))
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header("x-request-id", "req-smoke-404")
                 .body(Body::empty())
                 .unwrap(),
@@ -241,7 +241,7 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
                     run2.id.as_uuid(),
                     artifact.id.as_uuid()
                 ))
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -257,7 +257,7 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
                     run1.id.as_uuid(),
                     artifact.id.as_uuid()
                 ))
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .body(Body::empty())
                 .unwrap(),
         )

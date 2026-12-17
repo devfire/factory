@@ -80,7 +80,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "seq-key-1")
                 .body(Body::from(payload.clone()))
@@ -98,7 +98,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "seq-key-1")
                 .body(Body::from(payload.clone()))
@@ -126,7 +126,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "seq-key-1")
                 .body(Body::from(diff_payload))
@@ -147,7 +147,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
                     Request::builder()
                         .method(Method::POST)
                         .uri("/v1/runs")
-                        .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                        .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                         .header(header::CONTENT_TYPE, "application/json")
                         .header("idempotency-key", "concurrent-key-1")
                         .body(Body::from(body))
@@ -185,7 +185,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
                 Request::builder()
                     .method(method)
                     .uri(uri)
-                    .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                    .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("idempotency-key", "k-missing")
                     .body(body)
@@ -221,7 +221,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/runs/{}/approvals/decision", r1.id))
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "k-no-gate")
                 .body(Body::from(r#"{"decision":"approve"}"#))
@@ -237,7 +237,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
         .oneshot(
             Request::builder()
                 .uri(format!("/v1/runs/{}/events?after_seq=0&limit=2", r1.id))
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -257,7 +257,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
                     "/v1/runs/{}/events?after_seq={}&limit=2",
                     r1.id, page1.next_after_seq
                 ))
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -272,7 +272,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
         .oneshot(
             Request::builder()
                 .uri(format!("/v1/runs/{}/artifacts", r1.id))
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -337,7 +337,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
 
     let client = FactoryClient::new(
         &format!("http://{addr}"),
-        SecretString::from("alice-secret-token".to_owned()),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
     )
     .unwrap();
     let inflight = tokio::spawn(async move { client.get_run_detail(run.id.as_uuid()).await });
@@ -382,7 +382,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
 
     let client2 = FactoryClient::new(
         &format!("http://{addr2}"),
-        SecretString::from("alice-secret-token".to_owned()),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
     )
     .unwrap();
     let _stuck = tokio::spawn(async move { client2.get_run_detail(run.id.as_uuid()).await });
@@ -432,7 +432,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
 
     let client = FactoryClient::with_policy(
         &mock_server.uri(),
-        SecretString::from("alice-secret-token".to_owned()),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
         ClientRetryPolicy {
             max_attempts: 3,
             initial_interval: Duration::from_millis(10),
@@ -516,7 +516,7 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
 
     let client = FactoryClient::new(
         &mock_server.uri(),
-        SecretString::from("alice-secret-token".to_owned()),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
     )
     .unwrap();
     let req = CreateRunApiRequest {

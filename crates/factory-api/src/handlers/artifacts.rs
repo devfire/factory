@@ -102,14 +102,15 @@ pub async fn download_artifact(
 
     // Enforce URL/resource consistency: artifact must belong to the requested run.
     if artifact.run_id != expected_run {
-        return Err(
-            ApiError::not_found(format!("artifact {aid} not found for run {expected_run}"))
-                .with_request_id(Some(req_id)),
-        );
+        return Err(ApiError::not_found(format!(
+            "artifact {aid} not found for run {expected_run}"
+        ))
+        .with_request_id(Some(req_id)));
     }
 
-    let content_type = HeaderValue::from_str(&artifact.content_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    // Never reflect stored content_type: serve as octet-stream (OpenAPI) so
+    // a hostile artifact cannot sniff/execute as HTML/JS in the API origin.
+    let content_type = HeaderValue::from_static("application/octet-stream");
     let filename = sanitize_disposition_filename(&artifact.logical_path.as_str());
     let disposition = format!("attachment; filename=\"{filename}\"");
     let etag = format!("\"{}\"", artifact.sha256.as_str());
@@ -120,6 +121,10 @@ pub async fn download_artifact(
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
     );
     if let Ok(val) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, val);

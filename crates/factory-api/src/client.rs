@@ -146,6 +146,11 @@ impl FactoryClient {
                 "base_url scheme must be http or https".to_owned(),
             ));
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ClientError::InvalidUrl(
+                "base_url must not embed userinfo credentials".to_owned(),
+            ));
+        }
         // Ensure trailing slash so relative `Url::join` appends cleanly.
         if !parsed.path().ends_with('/') {
             let with_slash = format!("{}/", parsed.path());
@@ -154,6 +159,7 @@ impl FactoryClient {
 
         let http = reqwest::Client::builder()
             .connect_timeout(policy.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ClientError::Config(e.to_string()))?;
 
@@ -229,8 +235,14 @@ impl FactoryClient {
     /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn get_plan(&self, run_id: Uuid) -> Result<PlanResponse, ClientError> {
         let path = format!("v1/runs/{run_id}/plan");
-        self.request_json::<(), PlanResponse>(Method::GET, &path, None, None)
-            .await
+        self.request_json_capped::<(), PlanResponse>(
+            Method::GET,
+            &path,
+            None,
+            None,
+            MAX_ARTIFACT_BYTES,
+        )
+        .await
     }
 
     /// Records an approval decision via `POST /v1/runs/{run_id}/approvals/decision`.
@@ -358,6 +370,28 @@ impl FactoryClient {
         Req: Serialize + ?Sized,
         Resp: DeserializeOwned,
     {
+        self.request_json_capped(
+            method,
+            rel_path,
+            idempotency_key,
+            body,
+            MAX_JSON_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    async fn request_json_capped<Req, Resp>(
+        &self,
+        method: Method,
+        rel_path: &str,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: Option<&Req>,
+        max_bytes: usize,
+    ) -> Result<Resp, ClientError>
+    where
+        Req: Serialize + ?Sized,
+        Resp: DeserializeOwned,
+    {
         let url = self
             .base_url
             .join(rel_path)
@@ -365,7 +399,7 @@ impl FactoryClient {
         let resp = self
             .execute_with_retry(method, &url, idempotency_key, body)
             .await?;
-        let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+        let bytes = read_bounded_bytes(resp, max_bytes).await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -423,7 +457,8 @@ impl FactoryClient {
 
                     let is_retryable = is_retryable_status(status, problem.as_ref());
                     if is_retryable && attempt < max_attempts {
-                        let delay = retry_after.unwrap_or_else(|| self.policy.backoff_delay(attempt));
+                        let delay =
+                            retry_after.unwrap_or_else(|| self.policy.backoff_delay(attempt));
                         if !sleep_within_deadline(delay, deadline).await {
                             return Err(ClientError::DeadlineExceeded);
                         }
@@ -434,13 +469,13 @@ impl FactoryClient {
                         Some(p) => Err(ClientError::Api {
                             status,
                             method: method.as_str().to_owned(),
-                            url: url.to_string(),
+                            url: redacted_url(url),
                             problem: Box::new(p),
                         }),
                         None => Err(ClientError::UnexpectedStatus {
                             status,
                             method: method.as_str().to_owned(),
-                            url: url.to_string(),
+                            url: redacted_url(url),
                             body: summarize_body(&bytes),
                         }),
                     };
@@ -461,6 +496,18 @@ impl FactoryClient {
 
         Err(ClientError::DeadlineExceeded)
     }
+}
+
+/// URL for error messages: userinfo stripped so credentials never leak via errors.
+fn redacted_url(url: &Url) -> String {
+    let mut clean = url.clone();
+    if clean.set_username("").is_err() {
+        return url.to_string();
+    }
+    if clean.set_password(None).is_err() {
+        return url.to_string();
+    }
+    clean.to_string()
 }
 
 /// Bounds a non-problem response body for inclusion in an error message.
@@ -517,10 +564,7 @@ async fn sleep_within_deadline(delay: Duration, deadline: Instant) -> bool {
     Instant::now() < deadline
 }
 
-async fn read_bounded_bytes(
-    mut resp: Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ClientError> {
+async fn read_bounded_bytes(mut resp: Response, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
     if let Some(declared) = resp.content_length()
         && usize::try_from(declared).is_ok_and(|n| n > max_bytes)
     {

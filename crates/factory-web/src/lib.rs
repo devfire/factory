@@ -269,7 +269,7 @@ mod tests {
     }
 
     fn test_keys() -> Arc<ApiKeyStore> {
-        Arc::new(ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token")).unwrap())
+        Arc::new(ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token-12345678")).unwrap())
     }
 
     #[tokio::test]
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
         assert!(!unauth_post.headers().contains_key(header::WWW_AUTHENTICATE));
 
-        let basic = format!("Basic {}", STANDARD.encode("ignored:super-secret-token"));
+        let basic = format!("Basic {}", STANDARD.encode("ignored:super-secret-token-12345678"));
         let ok = app.oneshot(Request::builder().uri("/ui").header(header::AUTHORIZATION, basic).body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
@@ -326,7 +326,7 @@ mod tests {
         };
 
         // No CSRF token: forbidden even before the key is checked.
-        let no_csrf = app.clone().oneshot(form("api_key=super-secret-token&next=%2Fui".to_owned())).await.unwrap();
+        let no_csrf = app.clone().oneshot(form("api_key=super-secret-token-12345678&next=%2Fui".to_owned())).await.unwrap();
         assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
 
         // Bad key: login page re-rendered with an error, no session cookie.
@@ -337,14 +337,14 @@ mod tests {
         assert!(String::from_utf8(body.to_vec()).unwrap().contains("login-error"));
 
         // Good key with an off-site `next`: lands on /ui, cookie is HttpOnly.
-        let good = app.clone().oneshot(form(format!("api_key=super-secret-token&next=https%3A%2F%2Fevil.example&csrf_token={csrf_token}"))).await.unwrap();
+        let good = app.clone().oneshot(form(format!("api_key=super-secret-token-12345678&next=https%3A%2F%2Fevil.example&csrf_token={csrf_token}"))).await.unwrap();
         assert_eq!(good.status(), StatusCode::SEE_OTHER);
         assert_eq!(good.headers().get(header::LOCATION).unwrap(), "/ui");
         let cookie = good.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_owned();
         assert!(cookie.contains("factory_session="));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
-        assert!(!cookie.contains("super-secret-token"), "cookie must not carry the API key");
+        assert!(!cookie.contains("super-secret-token-12345678"), "cookie must not carry the API key");
 
         // The cookie alone authenticates later page loads.
         let session_pair = cookie.split(';').next().unwrap().to_owned();

@@ -84,6 +84,11 @@ impl CreateRunApiRequest {
         }
 
         let workflow_name = self.workflow_name;
+        if workflow_name.chars().any(|c| c.is_control()) {
+            return Err(ValidationError::Invalid(
+                "workflow_name must not contain control characters".to_owned(),
+            ));
+        }
         if workflow_name.trim().is_empty() || workflow_name.len() > MAX_WORKFLOW_NAME_BYTES {
             return Err(ValidationError::Invalid(format!(
                 "workflow_name must be 1..={MAX_WORKFLOW_NAME_BYTES} bytes"
@@ -96,8 +101,14 @@ impl CreateRunApiRequest {
                 "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"
             )));
         }
-        factory_dsl::parse_and_validate(&workflow_yaml)
+        let def = factory_dsl::parse_and_validate(&workflow_yaml)
             .map_err(|err| ValidationError::Invalid(err.to_string()))?;
+        if workflow_name != def.name {
+            return Err(ValidationError::Invalid(format!(
+                "workflow_name `{workflow_name}` does not match workflow definition name `{}`",
+                def.name
+            )));
+        }
 
         if self.verify_command.len() > MAX_VERIFY_ARGS {
             return Err(ValidationError::Invalid(format!(
@@ -142,8 +153,9 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
         .max_repair_iterations
         .unwrap_or_else(|| defaults.max_repair_iterations());
     let max_cost_usd = match overrides.max_cost_micros_usd {
-        Some(micros) => CostUsd::try_from_micros(micros)
-            .map_err(|err| ValidationError::Invalid(format!("limits.max_cost_micros_usd: {err}")))?,
+        Some(micros) => CostUsd::try_from_micros(micros).map_err(|err| {
+            ValidationError::Invalid(format!("limits.max_cost_micros_usd: {err}"))
+        })?,
         None => defaults.max_cost_usd(),
     };
     let max_active_seconds = overrides
@@ -202,6 +214,32 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
     .map_err(|err| ValidationError::Invalid(err.to_string()))
 }
 
+/// True for IP literals that must never be a repository host: loopback,
+/// private, link-local (incl. cloud metadata 169.254.169.254), multicast,
+/// unspecified, documentation, and IPv6 ULA / site-local ranges.
+fn is_blocked_ip_literal(host: &str) -> bool {
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_documentation(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unicast_link_local() {
+                return true;
+            }
+            // ULA fc00::/7 and site-local fec0::/10; v4-mapped/compat unwrap.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_private() || v4.is_loopback();
+            }
+            let seg = v6.segments()[0];
+            (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfec0
+        }
+    }
+}
+
 /// Validates `repo_url` against option injection, control characters, embedded HTTPS credentials,
 /// and (unless `allow_local_repos` is enabled) remote scheme allowlisting.
 ///
@@ -222,7 +260,10 @@ pub fn validate_repo_url(repo_url: &str, allow_local_repos: bool) -> Result<(), 
             "repo_url must not start with '-'".to_owned(),
         ));
     }
-    if repo_url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if repo_url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(ValidationError::Invalid(
             "repo_url must not contain whitespace or control characters".to_owned(),
         ));
@@ -236,9 +277,14 @@ pub fn validate_repo_url(repo_url: &str, allow_local_repos: bool) -> Result<(), 
                         "https repo_url must not embed userinfo credentials".to_owned(),
                     ));
                 }
-                if parsed.host_str().is_none_or(str::is_empty) {
+                let Some(host) = parsed.host_str() else {
                     return Err(ValidationError::Invalid(
                         "https repo_url must include a host".to_owned(),
+                    ));
+                };
+                if host.starts_with('-') || is_blocked_ip_literal(host) {
+                    return Err(ValidationError::Invalid(
+                        "https repo_url host is not allowed".to_owned(),
                     ));
                 }
                 return Ok(());
@@ -249,9 +295,17 @@ pub fn validate_repo_url(repo_url: &str, allow_local_repos: bool) -> Result<(), 
                         "ssh repo_url must not embed a password".to_owned(),
                     ));
                 }
-                if parsed.host_str().is_none_or(str::is_empty) {
+                let Some(host) = parsed.host_str() else {
                     return Err(ValidationError::Invalid(
                         "ssh repo_url must include a host".to_owned(),
+                    ));
+                };
+                if parsed.username().starts_with('-')
+                    || host.starts_with('-')
+                    || is_blocked_ip_literal(host)
+                {
+                    return Err(ValidationError::Invalid(
+                        "ssh repo_url user/host is not allowed".to_owned(),
                     ));
                 }
                 return Ok(());
@@ -291,14 +345,16 @@ fn is_valid_scp_ssh_remote(raw: &str) -> bool {
     if path.contains("..") {
         return false;
     }
-    let valid_user = user
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let valid_user = !user.starts_with('-')
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     let valid_host = host
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
         && !host.starts_with('-')
-        && !host.starts_with('.');
+        && !host.starts_with('.')
+        && !is_blocked_ip_literal(host);
     let valid_path = path
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));

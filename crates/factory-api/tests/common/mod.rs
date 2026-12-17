@@ -54,7 +54,7 @@ pub fn pg_store(pool: PgPool) -> Arc<PgStore> {
 pub fn test_keys() -> Arc<ApiKeyStore> {
     Arc::new(
         ApiKeyStore::from_spec(&SecretString::from(
-            "alice:alice-secret-token,bob:bob-secret-token".to_owned(),
+            "alice:alice-secret-token-12345678,bob:bob-secret-token-12345678".to_owned(),
         ))
         .unwrap(),
     )

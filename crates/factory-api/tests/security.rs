@@ -50,6 +50,22 @@ fn opaque_session_resolves_expires_and_revokes() {
 }
 
 #[test]
+fn api_key_store_rejects_short_and_duplicate_tokens() {
+    assert_eq!(
+        ApiKeyStore::from_spec(&SecretString::from("alice:short".to_owned())).unwrap_err(),
+        AuthConfigError::TokenTooShort { principal: "alice".to_owned(), min: 24 }
+    );
+    let dup = "alice:token-123456789012345678,bob:token-123456789012345678";
+    assert_eq!(
+        ApiKeyStore::from_spec(&SecretString::from(dup.to_owned())).unwrap_err(),
+        AuthConfigError::DuplicateToken { principal: "bob".to_owned() }
+    );
+    // Same principal may rotate multiple distinct tokens.
+    assert!(ApiKeyStore::from_spec(&SecretString::from("alice:token-123456789012345678,alice:token-abcdefghijklmnopqrstuv".to_owned())).is_ok());
+    assert!(FactoryClient::new("https://user:pass@127.0.0.1:8080", SecretString::from("token-123456789012345678")).is_err());
+}
+
+#[test]
 fn repo_url_and_base_commit_validation_enforces_trust_boundary() {
     assert!(validate_repo_url("https://github.com/org/repo.git", false).is_ok());
     assert!(validate_repo_url("ssh://git@github.com/org/repo.git", false).is_ok());
@@ -62,6 +78,11 @@ fn repo_url_and_base_commit_validation_enforces_trust_boundary() {
     assert!(validate_repo_url("https://user:pass@github.com/org/repo.git", false).is_err());
     assert!(validate_repo_url("ssh://user:pass@github.com/org/repo.git", false).is_err());
     assert!(validate_repo_url("git@github.com:../escape.git", false).is_err());
+    assert!(validate_repo_url("https://127.0.0.1/org/repo.git", false).is_err());
+    assert!(validate_repo_url("https://169.254.169.254/latest/meta-data/", false).is_err());
+    assert!(validate_repo_url("ssh://git@10.0.0.1/org/repo.git", false).is_err());
+    assert!(validate_repo_url("ssh://-oProxyCommand=evil@github.com/org/repo.git", false).is_err());
+    assert!(validate_repo_url("ssh://git@-github.com/org/repo.git", false).is_err());
 
     assert!(validate_repo_url("/tmp/repo", true).is_ok());
     assert!(validate_repo_url("file:///tmp/repo", true).is_ok());
@@ -113,7 +134,7 @@ async fn auth_unknown_fields_and_oversize_body_are_rejected() {
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "unknown-field-key")
                 .body(Body::from(serde_json::to_vec(&unknown_field_body).unwrap()))
@@ -129,7 +150,7 @@ async fn auth_unknown_fields_and_oversize_body_are_rejected() {
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "oversize-key")
                 .body(Body::from(vec![b'a'; 256 * 1024 + 1]))
@@ -157,7 +178,7 @@ async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer alice-secret-token")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "deploy-1")
                 .body(Body::from(serde_json::to_vec(&payload).unwrap()))
@@ -183,7 +204,7 @@ async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/runs")
-                .header(header::AUTHORIZATION, "Bearer bob-secret-token")
+                .header(header::AUTHORIZATION, "Bearer bob-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "deploy-1")
                 .body(Body::from(serde_json::to_vec(&bob_payload).unwrap()))

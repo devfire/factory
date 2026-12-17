@@ -1,7 +1,9 @@
-use axum::extract::Extension;
 use axum::Json;
+use axum::extract::Extension;
 
-use crate::dto::{ValidateWorkflowApiRequest, ValidateWorkflowApiResponse};
+use crate::dto::{
+    MAX_WORKFLOW_YAML_BYTES, ValidateWorkflowApiRequest, ValidateWorkflowApiResponse,
+};
 use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::ApiJson;
 
@@ -29,8 +31,15 @@ pub async fn validate_workflow(
     Extension(req_id): Extension<RequestId>,
     ApiJson(payload): ApiJson<ValidateWorkflowApiRequest>,
 ) -> Result<Json<ValidateWorkflowApiResponse>, ApiError> {
-    let def = factory_dsl::parse_and_validate(&payload.workflow_yaml)
-        .map_err(|err| ApiError::unprocessable(err.to_string()).with_request_id(Some(req_id.0.clone())))?;
+    if payload.workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "workflow_yaml exceeds max size of {MAX_WORKFLOW_YAML_BYTES} bytes"
+        ))
+        .with_request_id(Some(req_id.0.clone())));
+    }
+    let def = factory_dsl::parse_and_validate(&payload.workflow_yaml).map_err(|err| {
+        ApiError::unprocessable(err.to_string()).with_request_id(Some(req_id.0.clone()))
+    })?;
     let canonical_sha256 = factory_dsl::canonical_sha256(&def)
         .map_err(|err| ApiError::unprocessable(err.to_string()).with_request_id(Some(req_id.0)))?;
 

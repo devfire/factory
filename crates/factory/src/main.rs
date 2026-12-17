@@ -18,10 +18,10 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 pub(crate) struct DbArgs {
     /// PostgreSQL connection string (or `DATABASE_URL` env var).
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide = true, hide_env_values = true)]
     pub database_url: String,
     /// Skip embedded migrations on startup (runtime roles without DDL
     /// privileges; run `migrate` separately).
@@ -29,23 +29,23 @@ pub(crate) struct DbArgs {
     pub skip_migrations: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 pub(crate) struct ApiClientArgs {
     /// Control-plane HTTP API base URL (or `FACTORY_API_URL` env var).
     #[arg(long, env = "FACTORY_API_URL", default_value = "http://127.0.0.1:8080")]
     pub api_url: String,
     /// Bearer API key for authenticating to the control-plane API (or `FACTORY_API_KEY` env var).
-    #[arg(long, env = "FACTORY_API_KEY")]
+    #[arg(long, env = "FACTORY_API_KEY", hide = true, hide_env_values = true)]
     pub api_key: String,
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 pub(crate) struct ServeArgs {
     /// Socket address to bind (defaults to loopback; remote exposure requires a TLS terminator).
     #[arg(long, env = "FACTORY_BIND", default_value = "127.0.0.1:8080")]
     pub bind: SocketAddr,
     /// Comma-separated `principal:token` API key pairs (fail-closed if empty).
-    #[arg(long, env = "FACTORY_API_KEYS")]
+    #[arg(long, env = "FACTORY_API_KEYS", hide = true, hide_env_values = true)]
     pub api_keys: String,
     /// Allow local paths and `file://` in `repo_url` (dev/testing only; leading `-` still rejected).
     #[arg(long, default_value_t = false)]
@@ -56,6 +56,34 @@ pub(crate) struct ServeArgs {
     /// Graceful shutdown drain deadline in seconds before truncating remaining connections.
     #[arg(long, default_value_t = 15)]
     pub drain_timeout_secs: u64,
+}
+
+impl std::fmt::Debug for DbArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbArgs")
+            .field("database_url", &"[REDACTED]")
+            .field("skip_migrations", &self.skip_migrations)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ApiClientArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiClientArgs")
+            .field("api_url", &self.api_url)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
+}
+impl std::fmt::Debug for ServeArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeArgs")
+            .field("bind", &self.bind)
+            .field("api_keys", &"[REDACTED]")
+            .field("allow_local_repos", &self.allow_local_repos)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("drain_timeout_secs", &self.drain_timeout_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, Args)]

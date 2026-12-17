@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::error::{ApiError, RequestId};
 
 const MAX_PRINCIPAL_LEN: usize = 64;
-const MIN_TOKEN_LEN: usize = 8;
+const MIN_TOKEN_LEN: usize = 24;
 
 /// Authenticated caller identity derived from a Bearer API key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -69,6 +69,10 @@ pub enum AuthConfigError {
     InvalidPrincipal { principal: String },
     #[error("API token for principal `{principal}` is too short (minimum {min} bytes)")]
     TokenTooShort { principal: String, min: usize },
+    #[error(
+        "duplicate API token for principal `{principal}` (token already assigned to another principal)"
+    )]
+    DuplicateToken { principal: String },
 }
 
 struct ApiKeyEntry {
@@ -113,7 +117,7 @@ impl ApiKeyStore {
     /// [`AuthConfigError::InvalidPrincipal`] if a principal fails [`Principal::parse`], or
     /// [`AuthConfigError::TokenTooShort`] if a token is shorter than the minimum length.
     pub fn from_spec(spec: &SecretString) -> Result<Self, AuthConfigError> {
-        let mut entries = Vec::new();
+        let mut entries: Vec<ApiKeyEntry> = Vec::new();
         for raw_entry in spec.expose_secret().split(',') {
             let trimmed = raw_entry.trim();
             if trimmed.is_empty() {
@@ -131,6 +135,11 @@ impl ApiKeyStore {
                 });
             }
             let digest = sha256_bytes(token.as_bytes());
+            if entries.iter().any(|e| e.token_sha256 == digest) {
+                return Err(AuthConfigError::DuplicateToken {
+                    principal: principal.0,
+                });
+            }
             entries.push(ApiKeyEntry {
                 principal,
                 token_sha256: digest,

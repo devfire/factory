@@ -55,7 +55,7 @@ cargo run -p factory -- migrate
 ### 3. Start the Local Control Plane & Worker
 `factory dev` runs the REST API, embedded Web UI, Prometheus `/metrics`, and a worker in one process:
 ```bash
-export FACTORY_API_KEYS="alice:dev-secret-token"
+export FACTORY_API_KEYS="alice:dev-secret-token-12345678"
 
 cargo run -p factory -- dev \
   --bind 127.0.0.1:8080 \
@@ -66,7 +66,7 @@ cargo run -p factory -- dev \
 
 ### 4. Interact via Web UI or CLI
 
-- **Web UI**: Open [http://127.0.0.1:8080/ui](http://127.0.0.1:8080/ui) and sign in on the in-page login screen with your API token (`dev-secret-token`, the part after `alice:` in `FACTORY_API_KEYS`). Sign-in plants a 12-hour HttpOnly session cookie; `Authorization: Bearer dev-secret-token` (or Basic) still works for scripts.
+- **Web UI**: Open [http://127.0.0.1:8080/ui](http://127.0.0.1:8080/ui) and sign in on the in-page login screen with your API token (`dev-secret-token-12345678`, the part after `alice:` in `FACTORY_API_KEYS`). Sign-in plants a 12-hour HttpOnly session cookie; `Authorization: Bearer dev-secret-token-12345678` (or Basic) still works for scripts.
   - Select a workflow name to see its stages and branch destinations. Each stage shows its latest task status; select a stage to inspect visits or review an approval. Run IDs open the full run inspector.
   - Metrics cover the latest 50 runs. Success rate counts only finished runs. Use **Refresh** to reload the dashboard.
 - **Health & Metrics**:
@@ -76,7 +76,7 @@ cargo run -p factory -- dev \
 - **Submit and manage a run from the CLI**:
   ```bash
   export FACTORY_API_URL="http://127.0.0.1:8080"
-  export FACTORY_API_KEY="dev-secret-token"
+  export FACTORY_API_KEY="dev-secret-token-12345678"
 
   # Submit a run against a local repo (requires --allow-local-repos on the server)
   cargo run -p factory -- run \

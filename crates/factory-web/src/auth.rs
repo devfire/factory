@@ -12,7 +12,6 @@ use factory_api::auth::{ApiKeyStore, Principal};
 use serde::Deserialize;
 
 const MAX_AUTH_HEADER_BYTES: usize = 512;
-const MAX_SESSION_COOKIE_BYTES: usize = 1024;
 
 /// Name of the `HttpOnly` cookie carrying the UI session.
 pub const SESSION_COOKIE: &str = "factory_session";
@@ -143,17 +142,17 @@ fn with_csrf_cookie(mut res: Response, token: &str, secure: bool) -> Response {
 }
 
 fn request_is_https(headers: &HeaderMap) -> bool {
+    // Only the first (closest-proxy) value counts; deployments must strip
+    // this header at the edge or set it themselves.
     headers
         .get("x-forwarded-proto")
         .and_then(|raw| raw.to_str().ok())
+        .and_then(|proto| proto.split(',').next())
         .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
 }
 
 fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    if raw.len() > MAX_SESSION_COOKIE_BYTES + SESSION_COOKIE.len() + 64 {
-        return None;
-    }
     for pair in raw.split(';') {
         let Some(session_id) = pair.trim().strip_prefix(SESSION_COOKIE).and_then(|rest| rest.strip_prefix('=')) else {
             continue;
@@ -334,12 +333,12 @@ mod tests {
     #[test]
     fn csrf_token_is_bound_to_the_session_credential() {
         use secrecy::SecretString;
-        let keys = ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token")).unwrap();
-        let token = csrf_token_for("super-secret-token");
-        assert_ne!(token, "super-secret-token");
+        let keys = ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token-12345678")).unwrap();
+        let token = csrf_token_for("super-secret-token-12345678");
+        assert_ne!(token, "super-secret-token-12345678");
         assert_ne!(token, csrf_token_for("other-token"));
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_str("Bearer super-secret-token").unwrap());
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_str("Bearer super-secret-token-12345678").unwrap());
         assert!(csrf_valid(&headers, &keys, Some(&token)));
         assert!(!csrf_valid(&headers, &keys, Some("forged")));
         assert!(!csrf_valid(&headers, &keys, None));
@@ -359,7 +358,7 @@ mod tests {
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
         assert!(cookie.contains("Secure"));
-        assert!(!cookie.contains("super-secret-token"), "cookie must not carry the API key");
+        assert!(!cookie.contains("super-secret-token-12345678"), "cookie must not carry the API key");
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
         assert_eq!(cookie_session_id(&headers).as_deref(), Some("opaque-session-id"));
