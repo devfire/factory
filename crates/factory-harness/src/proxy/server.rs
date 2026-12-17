@@ -1,5 +1,4 @@
 use axum::body::{Body, to_bytes};
-use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use factory_core::model::CostUsd;
 use std::sync::Arc;
@@ -7,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use super::ProxyState;
 use super::connect::handle_connect;
-use super::grant::authenticate;
+use super::grant::grant_for;
 use super::provider::Provider;
 use super::response::pump_body;
 use super::usage::InFlightGuard;
@@ -27,22 +26,16 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response<Body
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-pub(crate) async fn handle_request(
-    State(state): State<Arc<ProxyState>>,
-    req: Request<Body>,
-) -> Response<Body> {
-    process_request(state, None, req).await
-}
-
-/// Shared request path for the loopback listener (token-authenticated) and
-/// per-task Unix sockets (`preauth` = the socket's grant digest).
+/// Request path for per-task Unix sockets only. The socket's grant
+/// (`digest`) implicitly authenticates every connection on it; there is no
+/// token-header auth and no shared TCP listener.
 pub(crate) async fn process_request(
     state: Arc<ProxyState>,
-    preauth: Option<[u8; 32]>,
+    digest: [u8; 32],
     req: Request<Body>,
 ) -> Response<Body> {
     if req.method() == Method::CONNECT {
-        return handle_connect(state, preauth, req).await;
+        return handle_connect(state, digest, req).await;
     }
     // Only CONNECT tunnels and origin-form provider routes are served.
     // Plain-HTTP forward-proxy requests (absolute-URI, e.g.
@@ -75,10 +68,9 @@ pub(crate) async fn process_request(
         return error_response(StatusCode::NOT_FOUND, "provider not configured");
     };
 
-    // Authenticate + authorize the ephemeral token (or the task socket's
-    // implicit grant). The grant is cloned out under a short std Mutex; the
-    // guard is never held across an await.
-    let grant = match authenticate(&state, preauth, &parts.headers) {
+    // Authorize the task socket's implicit grant. The grant is cloned out
+    // under a short std Mutex; the guard is never held across an await.
+    let grant = match grant_for(&state, &digest) {
         Ok(g) => g,
         Err(resp) => return resp,
     };

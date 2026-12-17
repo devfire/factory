@@ -14,21 +14,22 @@ async fn injects_real_key_and_forwards_allowed_model() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let (proxy, guard) = start_proxy(&upstream).await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{}/openai/v1/responses", proxy.base_url()))
-        .header("authorization", format!("Bearer {}", guard.token()))
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("proxied request");
-    assert_eq!(resp.status(), 200);
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, 200);
     assert!(guard.token().contains("factory-proxy."));
 }
 
 #[tokio::test]
-async fn rejects_non_allowlisted_model_and_unknown_token() {
+async fn rejects_non_allowlisted_model() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
@@ -36,25 +37,17 @@ async fn rejects_non_allowlisted_model_and_unknown_token() {
         .expect(0)
         .mount(&upstream)
         .await;
-    let (proxy, guard) = start_proxy(&upstream).await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{}/openai/v1/responses", proxy.base_url()))
-        .header("authorization", format!("Bearer {}", guard.token()))
-        .body(chat_body("gpt-4o-mini"))
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-    let resp = client
-        .post(format!("{}/openai/v1/responses", proxy.base_url()))
-        .header("authorization", "Bearer factory-proxy.deadbeef")
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-4o-mini"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -66,20 +59,17 @@ async fn revoked_and_expired_tokens_are_rejected() {
         .expect(0)
         .mount(&upstream)
         .await;
-    let (proxy, guard) = start_proxy(&upstream).await;
-    let token = guard.token().to_owned();
+    let (proxy, guard, socket) = start_proxy(&upstream).await;
+    let socket_path = socket.path().to_path_buf();
     drop(guard);
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{}/openai/v1/responses", proxy.base_url()))
-        .header("authorization", format!("Bearer {token}"))
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // Revoked: the guard's socket is aborted on drop, so no request can
+    // even be served (there is no other listener to present a token to).
+    assert!(
+        tokio::net::UnixStream::connect(&socket_path).await.is_err(),
+        "revoked grant socket must refuse connections"
+    );
 
-    let expired = proxy
+    let mut expired = proxy
         .mint(
             vec![Provider::OpenAi],
             None,
@@ -90,68 +80,60 @@ async fn revoked_and_expired_tokens_are_rejected() {
             "run/task".to_owned(),
         )
         .expect("mint expired");
-    let resp = client
-        .post(format!("{}/openai/v1/responses", proxy.base_url()))
-        .header("authorization", format!("Bearer {}", expired.token()))
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let expired_socket = serve_task_socket(&mut expired);
+    let auth = format!("Bearer {}", expired.token());
+    let (status, _) = socket_request(
+        expired_socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
 async fn rejects_disallowed_route() {
     let upstream = MockServer::start().await;
-    let (proxy, guard) = start_proxy(&upstream).await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{}/openai/v1/images/generations", proxy.base_url()))
-        .header("authorization", format!("Bearer {}", guard.token()))
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/images/generations",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn rejects_traversal_encoded_and_wrong_method_routes() {
     let upstream = MockServer::start().await;
-    let (proxy, guard) = start_proxy(&upstream).await;
-    let client = reqwest::Client::new();
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
     let auth = format!("Bearer {}", guard.token());
-    for (method, url) in [
-        ("POST", format!("{}/openai/v1/files", proxy.base_url())),
-        (
-            "POST",
-            format!("{}/openai/v1/chat%2fcompletions", proxy.base_url()),
-        ),
-        (
-            "POST",
-            format!("{}/openai/../v1/responses", proxy.base_url()),
-        ),
-        ("GET", format!("{}/openai/v1/responses", proxy.base_url())),
-        ("POST", format!("{}/openai/v1/models", proxy.base_url())),
-        (
-            "POST",
-            format!("{}/openai/v1/organization/usage", proxy.base_url()),
-        ),
+    for (method, path) in [
+        ("POST", "/openai/v1/files"),
+        ("POST", "/openai/v1/chat%2fcompletions"),
+        ("POST", "/openai/../v1/responses"),
+        ("GET", "/openai/v1/responses"),
+        ("POST", "/openai/v1/models"),
+        ("POST", "/openai/v1/organization/usage"),
     ] {
-        let resp = client
-            .request(
-                reqwest::Method::from_bytes(method.as_bytes()).expect("method"),
-                url,
-            )
-            .header("authorization", &auth)
-            .body(chat_body("gpt-5.2"))
-            .send()
-            .await
-            .expect("request");
+        let (status, _) = socket_request(
+            socket.path(),
+            method,
+            path,
+            &chat_body("gpt-5.2"),
+            &[("authorization", &auth)],
+        )
+        .await;
         assert_eq!(
-            resp.status(),
+            status,
             StatusCode::NOT_FOUND,
-            "{method} route must be refused"
+            "{method} {path} route must be refused"
         );
     }
 }

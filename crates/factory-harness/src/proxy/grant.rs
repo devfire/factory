@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, Response, StatusCode};
+use axum::http::{Request, Response, StatusCode};
 use factory_core::model::CostUsd;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -79,10 +79,10 @@ impl TokenGuard {
     }
 
     /// Serves this grant on a per-task Unix socket at `path` until the guard
-    /// is dropped. Connections are implicitly authenticated as this grant
-    /// (the socket only exists inside one task's sandbox mount namespace);
-    /// provider routes and allowlisted `CONNECT` tunnels are served exactly
-    /// as on the shared listener, without needing the token header.
+    /// is dropped — the proxy's only transport (no shared TCP listener).
+    /// Connections are implicitly authenticated as this grant (the socket
+    /// only exists inside one task's sandbox mount namespace); provider
+    /// routes and allowlisted `CONNECT` tunnels need no token header.
     pub fn serve_task_socket(&mut self, path: &Path) -> Result<(), ProxyError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| ProxyError::SocketBind {
@@ -98,12 +98,29 @@ impl TokenGuard {
             })?;
         let state = Arc::clone(&self.state);
         let digest = self.digest;
+        let usage = Arc::clone(&self.usage);
         self.socket_task = Some(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
+                        // Per-task connection cap: excess connections
+                        // (idle or otherwise) are dropped at accept, so
+                        // one task cannot pin unbounded worker FDs/tasks.
+                        let Ok(permit) =
+                            Arc::clone(&usage.connection_slots).try_acquire_owned()
+                        else {
+                            tracing::warn!(
+                                "task proxy socket connection cap reached; dropping connection"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let conn_state = Arc::clone(&state);
-                        tokio::spawn(handle_task_connection(conn_state, digest, stream));
+                        let cancel = usage.cancel.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_task_connection(conn_state, digest, stream, cancel).await;
+                        });
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "task proxy socket accept failed");
@@ -117,10 +134,15 @@ impl TokenGuard {
 }
 
 /// Serves one bridged sandbox connection (HTTP/1.1, incl. `CONNECT` upgrades).
+/// The connection holds one of the grant's connection slots for its whole
+/// life, and is torn down the moment the grant is revoked — including when
+/// it is idle between (or before any) requests, which no request-level
+/// cancellation could otherwise reach.
 async fn handle_task_connection(
     state: Arc<ProxyState>,
     digest: [u8; 32],
     stream: tokio::net::UnixStream,
+    cancel: tokio_util::sync::CancellationToken,
 ) {
     let io = hyper_util::rt::TokioIo::new(stream);
     let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -128,16 +150,22 @@ async fn handle_task_connection(
         async move {
             let req = req.map(axum::body::Body::new);
             Ok::<Response<Body>, std::convert::Infallible>(
-                process_request(conn_state, Some(digest), req).await,
+                process_request(conn_state, digest, req).await,
             )
         }
     });
-    if let Err(err) = hyper::server::conn::http1::Builder::new()
+    let serve = hyper::server::conn::http1::Builder::new()
         .serve_connection(io, service)
-        .with_upgrades()
-        .await
-    {
-        tracing::debug!(error = %err, "task proxy socket connection closed");
+        .with_upgrades();
+    tokio::select! {
+        () = cancel.cancelled() => {
+            tracing::debug!("task proxy socket connection torn down on grant revocation");
+        }
+        result = serve => {
+            if let Err(err) = result {
+                tracing::debug!(error = %err, "task proxy socket connection closed");
+            }
+        }
     }
 }
 
@@ -161,30 +189,11 @@ pub(crate) fn token_digest(token: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn extract_token(headers: &HeaderMap) -> Option<String> {
-    for name in ["authorization", "proxy-authorization"] {
-        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let t = v.strip_prefix("Bearer ").unwrap_or(v).trim();
-            if !t.is_empty() {
-                return Some(t.to_owned());
-            }
-        }
-    }
-    for name in ["x-api-key", "x-goog-api-key", "api-key"] {
-        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok())
-            && !v.trim().is_empty()
-        {
-            return Some(v.trim().to_owned());
-        }
-    }
-    None
-}
-
 /// Clones the live grant for `digest` out of the map under a short lock
 /// (never held across an `.await`); expired grants are reaped. Digest
 /// comparison is constant-time (`subtle`) over the whole map so lookup
 /// timing does not reveal a stored digest prefix.
-fn lookup_grant(state: &ProxyState, digest: &[u8; 32]) -> Result<Grant, Response<Body>> {
+pub(crate) fn grant_for(state: &ProxyState, digest: &[u8; 32]) -> Result<Grant, Response<Body>> {
     let Ok(mut grants) = state.grants.lock() else {
         return Err(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -211,22 +220,3 @@ fn lookup_grant(state: &ProxyState, digest: &[u8; 32]) -> Result<Grant, Response
     }
 }
 
-pub(crate) fn authenticate(
-    state: &ProxyState,
-    preauth: Option<[u8; 32]>,
-    headers: &HeaderMap,
-) -> Result<Grant, Response<Body>> {
-    let digest = match preauth {
-        Some(digest) => digest,
-        None => {
-            let Some(token) = extract_token(headers) else {
-                return Err(error_response(
-                    StatusCode::UNAUTHORIZED,
-                    "missing proxy token",
-                ));
-            };
-            token_digest(&token)
-        }
-    };
-    lookup_grant(state, &digest)
-}

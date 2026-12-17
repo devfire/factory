@@ -7,13 +7,51 @@
 //! alone decides what is reachable (provider routes + egress allowlist).
 //! This binary is a dumb byte pipe: no policy, no credentials, diagnostics
 //! only on stderr (stdout belongs to the wrapped command).
+//!
+//! Lifecycle: inside `--unshare-pid` this process is PID 1 of the sandbox
+//! PID namespace, which changes three things versus a normal parent:
+//!
+//! * Signals: the kernel only delivers signals to a namespace init that
+//!   has a handler installed for them (SIGKILL/SIGSTOP excepted), so
+//!   without handlers SIGTERM/SIGINT would be silently ignored and the
+//!   task would hang until the harness deadline. We register handlers and
+//!   forward every signal to the wrapped command's process group.
+//! * Reaping: orphaned descendants reparent to PID 1. A plain
+//!   `Command::status()` reaps only the direct child, so grandchildren
+//!   would pile up as zombies; the main loop below reaps *any* child with
+//!   `waitpid(-1)` and records the wrapped command's status from it.
+//! * Exit: when the wrapped command exits we exit promptly with it —
+//!   the process group is killed (emulating namespace teardown, which
+//!   kills everything when PID 1 dies) and reaped on a bounded loop,
+//!   never waiting on accept/forward threads or lingering tunnels. A
+//!   command killed by a signal makes us die by the same signal (after
+//!   restoring the default disposition), so the outer `wait` status
+//!   reports the signal instead of a fabricated exit code; a terminating
+//!   signal that was forwarded to the child is likewise re-raised once
+//!   the child is reaped.
 
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill, killpg};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::unistd::Pid;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
+use signal_hook::iterator::Signals;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, exit};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
+
+/// Maximum simultaneously forwarded connections. Each connection costs
+/// two threads and two sockets inside the sandbox, plus one connection
+/// slot on the host proxy (which enforces its own per-task cap of the
+/// same order); excess connects are refused, never queued unboundedly.
+const MAX_FORWARDED_CONNECTIONS: usize = 32;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,14 +68,37 @@ fn main() {
         eprintln!("factory-netbridge: failed to bind 127.0.0.1:{port}: {e}");
         exit(1);
     });
+
+    // Install signal handlers *before* spawning the child: as namespace
+    // PID 1, signals without a handler are ignored by the kernel, so this
+    // registration is what makes SIGTERM & friends deliverable at all.
+    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2])
+        .unwrap_or_else(|e| {
+            eprintln!("factory-netbridge: failed to install signal handlers: {e}");
+            exit(1);
+        });
+
     let accept_socket = socket_path.clone();
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let accept_counter = Arc::clone(&active_connections);
     // Accept loop lives until the wrapped command exits and we exit with it.
     thread::spawn(move || {
         for incoming in listener.incoming() {
             match incoming {
                 Ok(client) => {
+                    if accept_counter.fetch_add(1, Ordering::SeqCst)
+                        >= MAX_FORWARDED_CONNECTIONS
+                    {
+                        accept_counter.fetch_sub(1, Ordering::SeqCst);
+                        drop(client);
+                        continue;
+                    }
+                    let permit = ConnectionPermit(Arc::clone(&accept_counter));
                     let upstream_path = accept_socket.clone();
-                    thread::spawn(move || forward(client, &upstream_path));
+                    thread::spawn(move || {
+                        let _permit = permit;
+                        forward(client, &upstream_path);
+                    });
                 }
                 Err(e) => {
                     eprintln!("factory-netbridge: accept failed: {e}");
@@ -47,18 +108,119 @@ fn main() {
         }
     });
 
-    match Command::new(program)
+    // The wrapped command leads its own process group so signals can be
+    // forwarded to the whole task (command + its children) without ever
+    // signalling ourselves.
+    let child = Command::new(program)
         .args(rest)
+        .process_group(0)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status()
-    {
-        Ok(status) => exit(status.code().unwrap_or(1)),
-        Err(e) => {
+        .spawn()
+        .unwrap_or_else(|e| {
             eprintln!("factory-netbridge: failed to run {program}: {e}");
             exit(1);
+        });
+    let child_pid = Pid::from_raw(i32::try_from(child.id()).unwrap_or(i32::MAX));
+
+    // Main loop: reap any child (the wrapped command, plus orphans
+    // reparented to us as PID 1) and forward pending signals, until the
+    // wrapped command's exit status is known. `child` is never waited on
+    // through std — the raw `waitpid(-1)` below is the only reaper, which
+    // is what keeps grandchildren from accumulating as zombies.
+    let mut child_status: Option<WaitStatus> = None;
+    let mut forwarded_terminating: Option<Signal> = None;
+    while child_status.is_none() {
+        reap_children(child_pid, &mut child_status);
+        if child_status.is_some() {
+            break;
         }
+        for signo in signals.pending() {
+            let Ok(signal) = Signal::try_from(signo) else {
+                continue;
+            };
+            if killpg(child_pid, signal).is_err() {
+                // Group already gone; the reap above/below collects it.
+                continue;
+            }
+            if matches!(signal, Signal::SIGTERM | Signal::SIGINT | Signal::SIGHUP | Signal::SIGQUIT)
+            {
+                forwarded_terminating = Some(signal);
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(child);
+
+    // Namespace-teardown emulation: PID 1 exiting kills the namespace
+    // anyway, so nothing in the task's process group may outlive us.
+    // Kill whatever remains and reap on a bounded loop — prompt, never
+    // gated on accept/forward threads or open tunnels.
+    drop(killpg(child_pid, Signal::SIGKILL));
+    for _ in 0..100 {
+        let mut ignored: Option<WaitStatus> = None;
+        if reap_children(child_pid, &mut ignored) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Exit exactly as the wrapped command did. Death-by-signal is
+    // reported by dying of the same signal ourselves once the default
+    // disposition is restored (dropping `signals` unregisters the
+    // handlers); if that kill somehow fails, fall back to the shell
+    // convention 128+signo so the death is never reported as success.
+    if let Some(signal) = forwarded_terminating {
+        die_by_signal(signals, signal);
+    }
+    match child_status {
+        Some(WaitStatus::Exited(_, code)) => exit(code),
+        Some(WaitStatus::Signaled(_, signal, _)) => die_by_signal(signals, signal),
+        _ => exit(1),
+    }
+}
+
+/// Reaps every already-exited child (wrapped command and reparented
+/// orphans alike). Records the wrapped command's status in
+/// `child_status`. Returns true when no children remain at all.
+fn reap_children(child_pid: Pid, child_status: &mut Option<WaitStatus>) -> bool {
+    loop {
+        match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => return false,
+            Ok(status) => {
+                if let WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _) = status
+                    && pid == child_pid
+                {
+                    *child_status = Some(status);
+                }
+            }
+            Err(Errno::ECHILD) => return true,
+            Err(Errno::EINTR) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Dies by `signal`, exactly as if no handler had ever been installed:
+/// `emulate_default_handler` restores the default disposition and
+/// re-raises (simply dropping `signals` is not enough — the registry
+/// keeps the disposition until emulation/reset). Fallbacks (self-kill,
+/// then the 128+signo shell convention) only run if emulation fails, so
+/// the death is never reported as success.
+fn die_by_signal(signals: Signals, signal: Signal) -> ! {
+    drop(signals);
+    drop(signal_hook::low_level::emulate_default_handler(signal as i32));
+    drop(kill(Pid::this(), signal));
+    exit(128 + signal as i32)
+}
+
+/// RAII slot for one forwarded connection (see accept loop).
+struct ConnectionPermit(Arc<AtomicUsize>);
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

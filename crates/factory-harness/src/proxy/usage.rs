@@ -3,13 +3,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
 
-/// Hard per-grant v1 enforcement caps (request count + concurrency). Body
-/// size is capped by `MAX_REQUEST_BODY_BYTES`; USD spend is soft (see the
-/// module docs), not a hard cap.
+/// Hard per-grant v1 enforcement caps (request count + concurrency +
+/// live socket connections/tunnels). Body size is capped by
+/// `MAX_REQUEST_BODY_BYTES`; USD spend is soft (see the module docs), not
+/// a hard cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrantLimits {
     pub max_requests: u64,
     pub max_concurrent: u32,
+    /// Maximum simultaneously live task-socket connections plus `CONNECT`
+    /// tunnels for this grant. Bounds the file descriptors / tasks one
+    /// runaway task can pin on the worker: idle connections and idle
+    /// tunnels count, not just requests in flight.
+    pub max_connections: u32,
 }
 
 impl Default for GrantLimits {
@@ -17,6 +23,7 @@ impl Default for GrantLimits {
         Self {
             max_requests: 512,
             max_concurrent: 8,
+            max_connections: 32,
         }
     }
 }
@@ -24,7 +31,7 @@ impl Default for GrantLimits {
 /// Live per-grant counters shared by every clone of a [`Grant`]. The
 /// `cancel` token is cancelled when the owning [`TokenGuard`] drops, which
 /// aborts in-flight upstream sends/streams and `CONNECT` tunnels.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct GrantUsage {
     pub(crate) requests: AtomicU64,
     pub(crate) in_flight: AtomicU64,
@@ -43,6 +50,32 @@ pub(crate) struct GrantUsage {
     pub(crate) cache_write_tokens: AtomicU64,
     pub(crate) reasoning_tokens: AtomicU64,
     pub(crate) cancel: CancellationToken,
+    /// Slots for live task-socket connections and `CONNECT` tunnels
+    /// (sized by `GrantLimits::max_connections`). Acquired with
+    /// `try_acquire_owned`: excess connections are refused immediately
+    /// rather than queued, so a flood cannot grow worker FD usage.
+    pub(crate) connection_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl GrantUsage {
+    pub(crate) fn new(max_connections: u32) -> Self {
+        Self {
+            requests: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            reported_cost_micros: AtomicU64::new(0),
+            known_cost_micros: AtomicU64::new(0),
+            cost_unknown: AtomicBool::new(false),
+            input_tokens: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
+            cache_read_tokens: AtomicU64::new(0),
+            cache_write_tokens: AtomicU64::new(0),
+            reasoning_tokens: AtomicU64::new(0),
+            cancel: CancellationToken::new(),
+            connection_slots: Arc::new(tokio::sync::Semaphore::new(
+                usize::try_from(max_connections.max(1)).unwrap_or(usize::MAX),
+            )),
+        }
+    }
 }
 
 /// Token usage summed across a grant's responses, all provider dialects

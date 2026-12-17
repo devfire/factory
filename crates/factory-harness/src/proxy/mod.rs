@@ -2,10 +2,11 @@
 //!
 //! The worker holds the real provider API keys; the sandbox only receives a
 //! per-task ephemeral token plus per-provider proxy base URLs, delivered via a
-//! read-only `models.yml` (see `omp` custom-models docs). The proxy validates
-//! the token (provider + model allowlist, expiry, revocation), injects the
-//! real provider credential, and streams the upstream response back without
-//! buffering it.
+//! read-only `models.yml` (see `omp` custom-models docs). There is no shared
+//! TCP listener: the only transport is the per-task Unix socket (below),
+//! whose possession authenticates the grant (provider + model allowlist,
+//! expiry, revocation). The proxy injects the real provider credential, and
+//! streams the upstream response back without buffering it.
 //!
 //! Spend is bounded by several independent controls: the token expires at
 //! the task deadline and is revoked (with in-flight cancellation) when the
@@ -60,20 +61,15 @@ pub use support::{
 };
 pub use usage::{GrantLimits, GrantUsageSnapshot, TokenUsage};
 
-use axum::Router;
-use axum::routing::any;
 use factory_core::model::CostUsd;
 use secrecy::ExposeSecret as _;
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
 
 use grant::{Grant, token_digest};
-use server::handle_request;
 use usage::GrantUsage;
 
 /// Replacement text used when scrubbing secrets from captured output.
@@ -89,7 +85,7 @@ pub(crate) struct ProxyState {
     /// validated, public) endpoint, since test machines have no public
     /// interface to bind. Never populated outside `cfg(test)`.
     #[cfg(test)]
-    pub(crate) test_egress_dial: Mutex<HashMap<(String, u16), SocketAddr>>,
+    pub(crate) test_egress_dial: Mutex<HashMap<(String, u16), std::net::SocketAddr>>,
 }
 
 /// Errors starting the credential proxy.
@@ -97,11 +93,6 @@ pub(crate) struct ProxyState {
 pub enum ProxyError {
     #[error("failed to build proxy HTTP client: {0}")]
     Client(#[from] reqwest::Error),
-    #[error("failed to bind proxy listener on {addr}: {source}")]
-    Bind {
-        addr: SocketAddr,
-        source: std::io::Error,
-    },
     #[error("failed to read randomness for proxy token: {0}")]
     Random(std::io::Error),
     #[error("invalid egress allowlist entry: {0:?}")]
@@ -113,18 +104,21 @@ pub enum ProxyError {
     },
 }
 
-/// A running credential proxy bound to loopback.
+/// Host-side credential proxy state. No listener of its own: each grant is
+/// served only on its per-task Unix socket ([`TokenGuard::serve_task_socket`]),
+/// bridged to a loopback port inside that task's sandbox by
+/// `factory-netbridge`. Same-host processes without the socket cannot reach
+/// the proxy at all.
 #[derive(Debug)]
 pub struct CredentialProxy {
     state: Arc<ProxyState>,
-    addr: SocketAddr,
     providers: Vec<Provider>,
-    task: tokio::task::JoinHandle<()>,
 }
 
 impl CredentialProxy {
-    /// Starts the proxy on `bind` (use port 0 for an ephemeral port).
-    pub async fn start(configs: Vec<ProviderConfig>, bind: SocketAddr) -> Result<Self, ProxyError> {
+    /// Creates the proxy. Nothing is bound; call
+    /// [`TokenGuard::serve_task_socket`] per task to serve a grant.
+    pub fn new(configs: Vec<ProviderConfig>) -> Result<Self, ProxyError> {
         let providers: Vec<Provider> = configs.iter().map(|c| c.provider).collect();
         let state = Arc::new(ProxyState {
             configs: configs.into_iter().map(|c| (c.provider, c)).collect(),
@@ -137,38 +131,18 @@ impl CredentialProxy {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         });
-        let router = Router::new()
-            .fallback(any(handle_request))
-            .with_state(Arc::clone(&state));
-        let listener = TcpListener::bind(bind)
-            .await
-            .map_err(|source| ProxyError::Bind { addr: bind, source })?;
-        let addr = listener
-            .local_addr()
-            .map_err(|source| ProxyError::Bind { addr: bind, source })?;
-        let task = tokio::spawn(async move {
-            if let Err(err) = axum::serve(listener, router).await {
-                tracing::warn!(error = %err, "credential proxy server exited");
-            }
-        });
-        Ok(Self {
-            state,
-            addr,
-            providers,
-            task,
-        })
-    }
-
-    /// Loopback base URL of the proxy (no trailing slash).
-    #[must_use]
-    pub fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
+        Ok(Self { state, providers })
     }
 
     /// Registers the loopback listener standing in for an allowlisted
     /// egress host in tests (see `ProxyState::test_egress_dial`).
     #[cfg(test)]
-    pub(crate) fn register_test_egress_dial(&self, host: &str, port: u16, addr: SocketAddr) {
+    pub(crate) fn register_test_egress_dial(
+        &self,
+        host: &str,
+        port: u16,
+        addr: std::net::SocketAddr,
+    ) {
         if let Ok(mut map) = self.state.test_egress_dial.lock() {
             map.insert((host.to_ascii_lowercase(), port), addr);
         }
@@ -209,7 +183,7 @@ impl CredentialProxy {
             .map_err(ProxyError::Random)?;
         let token = format!("factory-proxy.{}", hex::encode(raw));
         let digest = token_digest(&token);
-        let usage = Arc::new(GrantUsage::default());
+        let usage = Arc::new(GrantUsage::new(limits.max_connections));
         let grant = Grant {
             providers: providers
                 .into_iter()
@@ -238,11 +212,5 @@ impl CredentialProxy {
             token,
             usage,
         ))
-    }
-}
-
-impl Drop for CredentialProxy {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }

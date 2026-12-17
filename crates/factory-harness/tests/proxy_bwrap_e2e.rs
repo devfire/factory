@@ -187,6 +187,15 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
         "expected proxy env: {}",
         outcome.stdout
     );
+    // `models.yml` base URLs point at that same port, so loopback must
+    // bypass the proxy env (both cases) or clients self-CONNECT to it.
+    for needle in ["NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost"] {
+        assert!(
+            outcome.stdout.contains(needle),
+            "expected {needle}: {}",
+            outcome.stdout
+        );
+    }
 
     // Even allowlisted loopback egress is refused: the CONNECT target
     // resolves to a non-public address, so the proxy opens no tunnel back

@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use super::ProxyState;
 use super::egress::is_blocked_egress_ip;
-use super::grant::authenticate;
+use super::grant::grant_for;
 use super::server::error_response;
 
 pub(crate) async fn handle_connect(
     state: Arc<ProxyState>,
-    preauth: Option<[u8; 32]>,
+    digest: [u8; 32],
     req: Request<Body>,
 ) -> Response<Body> {
     if req.uri().scheme().is_some() {
@@ -22,7 +22,7 @@ pub(crate) async fn handle_connect(
     let Some(authority) = req.uri().authority().cloned() else {
         return error_response(StatusCode::BAD_REQUEST, "CONNECT requires an authority");
     };
-    let grant = match authenticate(&state, preauth, req.headers()) {
+    let grant = match grant_for(&state, &digest) {
         Ok(g) => g,
         Err(resp) => return resp,
     };
@@ -43,6 +43,17 @@ pub(crate) async fn handle_connect(
         );
         return error_response(StatusCode::FORBIDDEN, "egress host not allowlisted");
     }
+    // Tunnels draw from the same per-task connection slots as socket
+    // connections: an upgraded tunnel outlives its HTTP connection, so it
+    // must hold its own slot for its whole life or idle tunnels would be
+    // uncapped. Acquired before resolving/dialing so refused tunnels cost
+    // no upstream FDs.
+    let Ok(tunnel_permit) = Arc::clone(&grant.usage.connection_slots).try_acquire_owned() else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "connection limit exceeded for this task",
+        );
+    };
     // SSRF / DNS-rebinding gate: resolve once, refuse every non-public
     // address, and dial the validated SocketAddr below — never re-resolve
     // the hostname, so the address checked is the address connected to.
@@ -99,7 +110,15 @@ pub(crate) async fn handle_connect(
     );
     let cancel = grant.usage.cancel.clone();
     tokio::spawn(async move {
-        match hyper::upgrade::on(req).await {
+        let _tunnel_permit = tunnel_permit;
+        // The upgrade wait is cancellable too: revoking the grant while
+        // the client stalls the upgrade must not park this task (and its
+        // upstream FD) forever.
+        let upgraded = tokio::select! {
+            () = cancel.cancelled() => return,
+            upgraded = hyper::upgrade::on(req) => upgraded,
+        };
+        match upgraded {
             Ok(upgraded) => {
                 let mut client = hyper_util::rt::TokioIo::new(upgraded);
                 tokio::select! {

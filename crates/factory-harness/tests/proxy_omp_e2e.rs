@@ -1,6 +1,8 @@
-//! End-to-end: real `omp` binary -> `CredentialProxy` -> mock Anthropic
-//! upstream. Ignored by default (requires an `omp` binary on the host);
-//! run with `cargo test -p factory-harness --test proxy_omp_e2e -- --ignored`.
+//! End-to-end: real `omp` binary -> `factory-netbridge` (loopback, as in
+//! the sandbox) -> per-task Unix socket -> `CredentialProxy` -> mock
+//! Anthropic upstream. Ignored by default (requires an `omp` binary on
+//! the host); run with
+//! `cargo test -p factory-harness --test proxy_omp_e2e -- --ignored`.
 
 use factory_harness::proxy::{
     CredentialProxy, GrantLimits, Provider, ProviderConfig, render_models_yml,
@@ -49,17 +51,13 @@ async fn omp_completes_through_credential_proxy() {
         .mount(&upstream)
         .await;
 
-    let proxy = CredentialProxy::start(
-        vec![ProviderConfig {
-            provider: Provider::Anthropic,
-            upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
-            api_key: SecretString::from(REAL_KEY),
-        }],
-        "127.0.0.1:0".parse().expect("bind addr"),
-    )
-    .await
-    .expect("proxy starts");
-    let guard = proxy
+    let proxy = CredentialProxy::new(vec![ProviderConfig {
+        provider: Provider::Anthropic,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+    }])
+    .expect("proxy created");
+    let mut guard = proxy
         .mint(
             vec![Provider::Anthropic],
             Some("claude-sonnet-4-5".to_owned()),
@@ -71,10 +69,39 @@ async fn omp_completes_through_credential_proxy() {
         )
         .expect("mint token");
 
+    // No TCP listener on the proxy: serve the grant on a per-task Unix
+    // socket and bridge it to a loopback port with the same
+    // `factory-netbridge` the sandbox uses, so `omp` sees the same
+    // `http://127.0.0.1:<port>` base URL as in production.
+    let socket_dir = tempfile::tempdir().expect("socket dir");
+    let socket_path = socket_dir.path().join("proxy.sock");
+    guard.serve_task_socket(&socket_path).expect("serve socket");
+    let bridge_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
+        probe.local_addr().expect("probe addr").port()
+    };
+    let proxy_base = format!("http://127.0.0.1:{bridge_port}");
+    let mut bridge = std::process::Command::new(env!("CARGO_BIN_EXE_factory-netbridge"))
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--port")
+        .arg(bridge_port.to_string())
+        .arg("--")
+        .args(["sleep", "120"])
+        .spawn()
+        .expect("spawn netbridge");
+    // Wait until the bridge accepts (it binds before spawning `sleep`).
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(format!("127.0.0.1:{bridge_port}")).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
     let agent_dir = tempfile::tempdir().expect("agent dir");
     std::fs::write(
         agent_dir.path().join("models.yml"),
-        render_models_yml(&proxy.base_url(), guard.token(), &[Provider::Anthropic]),
+        render_models_yml(&proxy_base, guard.token(), &[Provider::Anthropic]),
     )
     .expect("write models.yml");
     // The sandbox-facing models.yml must never contain the real key.
@@ -95,6 +122,15 @@ async fn omp_completes_through_credential_proxy() {
         ])
         .current_dir(work.path())
         .env("PI_CODING_AGENT_DIR", agent_dir.path())
+        // Same proxy env as the sandbox: provider calls to the loopback
+        // bridge port must bypass `HTTP(S)_PROXY` (which points at that
+        // very port) via `NO_PROXY`, or clients self-CONNECT to it.
+        .env("HTTP_PROXY", &proxy_base)
+        .env("HTTPS_PROXY", &proxy_base)
+        .env("http_proxy", &proxy_base)
+        .env("https_proxy", &proxy_base)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_BASE_URL")
         .output()
@@ -109,5 +145,7 @@ async fn omp_completes_through_credential_proxy() {
     );
     assert!(stdout.contains("PROXY_OK"), "unexpected omp stdout: {stdout}");
     assert!(!stdout.contains(REAL_KEY));
+    let _ = bridge.kill();
+    let _ = bridge.wait();
     drop(guard);
 }

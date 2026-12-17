@@ -20,7 +20,7 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
     });
 
     let upstream = MockServer::start().await;
-    let (proxy, _guard) = start_proxy(&upstream).await;
+    let (proxy, _guard, _socket) = start_proxy(&upstream).await;
     // The fake endpoint is reached three ways below: by allowlisted name
     // through the test stand-in (playing a validated public endpoint), and
     // directly by loopback/mapped targets that must be refused despite
@@ -32,7 +32,7 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
             .parse()
             .expect("listener addr"),
     );
-    let guard = proxy
+    let mut guard = proxy
         .mint(
             Vec::new(),
             None,
@@ -50,13 +50,14 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
             "run/task".to_owned(),
         )
         .expect("mint egress grant");
-    let proxy_addr = proxy.base_url().trim_start_matches("http://").to_owned();
+    let socket = serve_task_socket(&mut guard);
+    let proxy_addr = socket.path().to_path_buf();
 
     // Sends one raw CONNECT and returns the proxy's first response chunk.
-    async fn connect_attempt(proxy_addr: &str, target: &str, token: &str) -> String {
-        let mut stream = tokio::net::TcpStream::connect(proxy_addr)
+    async fn connect_attempt(proxy_addr: &std::path::Path, target: &str, token: &str) -> String {
+        let mut stream = tokio::net::UnixStream::connect(proxy_addr)
             .await
-            .expect("connect proxy");
+            .expect("connect proxy socket");
         stream
             .write_all(
                 format!(
@@ -72,7 +73,7 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
     }
 
     // Denied host: refused before any upstream connection.
-    let denied_text = connect_attempt(&proxy_addr, "example.com:443", guard.token()).await;
+    let denied_text = connect_attempt(proxy_addr.as_path(), "example.com:443", guard.token()).await;
     assert!(
         denied_text.contains("403"),
         "denied response: {denied_text}"
@@ -86,14 +87,14 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
         format!("localhost:{egress_port}"),
         format!("[::ffff:127.0.0.1]:{egress_port}"),
     ] {
-        let text = connect_attempt(&proxy_addr, &target, guard.token()).await;
+        let text = connect_attempt(proxy_addr.as_path(), &target, guard.token()).await;
         assert!(text.contains("403"), "SSRF target {target}: {text}");
     }
 
     // Allowlisted public host (test stand-in): tunnel opens, bytes flow.
-    let mut tunnel = tokio::net::TcpStream::connect(&proxy_addr)
+    let mut tunnel = tokio::net::UnixStream::connect(&proxy_addr)
         .await
-        .expect("connect proxy");
+        .expect("connect proxy socket");
     tunnel
             .write_all(
                 format!(
@@ -118,30 +119,19 @@ async fn connect_tunnel_only_to_allowlisted_egress() {
 
 #[tokio::test]
 async fn absolute_uri_forward_proxy_request_is_rejected() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     let upstream = MockServer::start().await;
-    let (proxy, guard) = start_proxy(&upstream).await;
-    let proxy_addr = proxy.base_url().trim_start_matches("http://").to_owned();
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
 
     // Plain-HTTP forward-proxy form must be refused, not relayed to the
     // named host (nor reinterpreted as a provider route).
-    let mut stream = tokio::net::TcpStream::connect(&proxy_addr)
-        .await
-        .expect("connect proxy");
-    stream
-        .write_all(
-            format!(
-                "GET http://example.com/openai/v1/responses HTTP/1.1\r\nhost: example.com\r\nauthorization: Bearer {}\r\ncontent-length: 0\r\n\r\n",
-                guard.token()
-            )
-            .as_bytes(),
-        )
-        .await
-        .expect("write request");
-    let mut buf = Vec::new();
-    stream.read_buf(&mut buf).await.expect("read");
-    let text = String::from_utf8_lossy(&buf);
+    let text = raw_request(
+        socket.path(),
+        &format!(
+            "GET http://example.com/openai/v1/responses HTTP/1.1\r\nhost: example.com\r\nauthorization: Bearer {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            guard.token()
+        ),
+    )
+    .await;
     assert!(text.contains("400"), "forward-proxy response: {text}");
     drop(guard);
 }
@@ -159,10 +149,8 @@ async fn task_socket_serves_preauthenticated_provider_route() {
         ))
         .mount(&upstream)
         .await;
-    let (_proxy, mut guard) = start_proxy(&upstream).await;
-    let dir = tempfile::tempdir().expect("socket dir");
-    let socket_path = dir.path().join("proxy.sock");
-    guard.serve_task_socket(&socket_path).expect("serve socket");
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
+    let socket_path = socket.path().to_path_buf();
 
     // No token header at all: the socket itself authenticates the grant.
     let mut stream = tokio::net::UnixStream::connect(&socket_path)
@@ -203,10 +191,8 @@ async fn request_count_cap_refuses_over_limit() {
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::start(vec![config], "127.0.0.1:0".parse().expect("addr"))
-        .await
-        .expect("proxy starts");
-    let guard = proxy
+    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let mut guard = proxy
         .mint(
             vec![Provider::OpenAi],
             Some("gpt-5.2".to_owned()),
@@ -215,31 +201,32 @@ async fn request_count_cap_refuses_over_limit() {
             GrantLimits {
                 max_requests: 1,
                 max_concurrent: 8,
+                max_connections: 32,
             },
             Duration::from_secs(60),
             "run/task".to_owned(),
         )
         .expect("mint");
-    let client = reqwest::Client::new();
-    let url = format!("{}/openai/v1/responses", proxy.base_url());
+    let socket = serve_task_socket(&mut guard);
     let auth = format!("Bearer {}", guard.token());
-    let first = client
-        .post(&url)
-        .header("authorization", &auth)
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("first");
-    assert_eq!(first.status(), StatusCode::OK);
-    let _ = first.text().await;
-    let second = client
-        .post(&url)
-        .header("authorization", &auth)
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("second");
-    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    let (first, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(first, StatusCode::OK);
+    let (second, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(second, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(guard.usage_snapshot().requests, 2);
 }
 
@@ -260,10 +247,8 @@ async fn concurrency_cap_refuses_parallel_overflow() {
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::start(vec![config], "127.0.0.1:0".parse().expect("addr"))
-        .await
-        .expect("proxy starts");
-    let guard = proxy
+    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let mut guard = proxy
         .mint(
             vec![Provider::OpenAi],
             Some("gpt-5.2".to_owned()),
@@ -272,27 +257,31 @@ async fn concurrency_cap_refuses_parallel_overflow() {
             GrantLimits {
                 max_requests: 16,
                 max_concurrent: 1,
+                max_connections: 32,
             },
             Duration::from_secs(60),
             "run/task".to_owned(),
         )
         .expect("mint");
+    let socket = serve_task_socket(&mut guard);
     let token = guard.token().to_owned();
-    let base = proxy.base_url();
+    let socket_path = socket.path().to_path_buf();
     let fire = |n: u8| {
         let token = token.clone();
-        let base = base.clone();
+        let socket_path = socket_path.clone();
         tokio::spawn(async move {
             // Stagger slightly so both are in flight together.
             tokio::time::sleep(Duration::from_millis(u64::from(n) * 10)).await;
-            reqwest::Client::new()
-                .post(format!("{base}/openai/v1/responses"))
-                .header("authorization", format!("Bearer {token}"))
-                .body(chat_body("gpt-5.2"))
-                .send()
-                .await
-                .expect("request")
-                .status()
+            let auth = format!("Bearer {token}");
+            socket_request(
+                &socket_path,
+                "POST",
+                "/openai/v1/responses",
+                &chat_body("gpt-5.2"),
+                &[("authorization", &auth)],
+            )
+            .await
+            .0
         })
     };
     let (a, b) = tokio::join!(fire(0), fire(1));
@@ -320,33 +309,32 @@ async fn soft_budget_blocks_after_provider_reported_cost_exceeds() {
         )
         .mount(&upstream)
         .await;
-    let (proxy, guard) = start_proxy(&upstream).await;
-    let client = reqwest::Client::new();
-    let url = format!("{}/openai/v1/responses", proxy.base_url());
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
     let auth = format!("Bearer {}", guard.token());
-    let first = client
-        .post(&url)
-        .header("authorization", &auth)
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("first");
-    assert_eq!(first.status(), StatusCode::OK);
-    let _ = first.text().await.expect("drain body so cost is recorded");
+    let (first, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(first, StatusCode::OK);
     // Soft/post-hoc: the $6 reported cost vs the $5 grant budget only
     // blocks *subsequent* requests.
     assert_eq!(
         guard.usage_snapshot().reported_cost_usd,
         CostUsd::from_usd_whole(6)
     );
-    let second = client
-        .post(&url)
-        .header("authorization", &auth)
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("second");
-    assert_eq!(second.status(), StatusCode::FORBIDDEN);
+    let (second, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(second, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -362,21 +350,22 @@ async fn redirects_are_not_followed_with_real_key() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let (proxy, guard) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
     let token = guard.token().to_owned();
-    let resp = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("client")
-        .post(format!("{}/openai/v1/responses", proxy.base_url()))
-        .header("authorization", format!("Bearer {token}"))
-        .header("cookie", "session=secret")
-        .header("proxy-authorization", "Bearer sandbox-secret")
-        .body(chat_body("gpt-5.2"))
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let auth = format!("Bearer {token}");
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[
+            ("authorization", &auth),
+            ("cookie", "session=secret"),
+            ("proxy-authorization", "Bearer sandbox-secret"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
     // Upstream must see only the injected real key: no cookie, no
     // proxy-authorization, and never the ephemeral token.
     let received = upstream
@@ -405,6 +394,251 @@ async fn redirects_are_not_followed_with_real_key() {
     );
 }
 
+/// Mint helper for lifecycle tests that need a custom-grant proxy without
+/// going through `start_proxy`'s fixed OpenAI grant.
+fn lifecycle_proxy(upstream_uri: &str) -> CredentialProxy {
+    let config = ProviderConfig {
+        provider: Provider::OpenAi,
+        upstream_base: Url::parse(upstream_uri).expect("upstream uri"),
+        api_key: SecretString::from(REAL_KEY),
+    };
+    CredentialProxy::new(vec![config]).expect("proxy created")
+}
+
+#[tokio::test]
+async fn connection_cap_drops_excess_idle_connections() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "id": "r", "usage": { "total_tokens": 1 } })),
+        )
+        .mount(&upstream)
+        .await;
+    let proxy = lifecycle_proxy(&upstream.uri());
+    let mut guard = proxy
+        .mint(
+            vec![Provider::OpenAi],
+            Some("gpt-5.2".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits {
+                max_requests: 16,
+                max_concurrent: 8,
+                max_connections: 2,
+            },
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+
+    // Two idle connections fill every connection slot for this task.
+    let mut idle_a = tokio::net::UnixStream::connect(socket.path())
+        .await
+        .expect("idle a");
+    let _idle_b = tokio::net::UnixStream::connect(socket.path())
+        .await
+        .expect("idle b");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // A third connection is dropped at accept: no response ever arrives.
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "over-cap connection must be dropped, not served"
+    );
+
+    // Freeing a slot (client disconnect) lets the next request through.
+    drop(idle_a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    drop(guard);
+}
+
+#[tokio::test]
+async fn dropping_guard_tears_down_idle_connection_and_active_tunnel() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Fake egress endpoint: accepts and holds the tunnel open silently.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("egress listener");
+    let egress_port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(stream);
+    });
+
+    let upstream = MockServer::start().await;
+    let (proxy, _guard, _socket) = start_proxy(&upstream).await;
+    proxy.register_test_egress_dial(
+        "tunnel.example.test",
+        egress_port,
+        format!("127.0.0.1:{egress_port}")
+            .parse()
+            .expect("listener addr"),
+    );
+    let mut guard = proxy
+        .mint(
+            Vec::new(),
+            None,
+            CostUsd::ZERO,
+            vec![
+                EgressHost::parse(&format!("tunnel.example.test:{egress_port}"))
+                    .expect("egress entry"),
+            ],
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint egress grant");
+    let socket = serve_task_socket(&mut guard);
+
+    // One idle connection (no request ever sent on it).
+    let mut idle = tokio::net::UnixStream::connect(socket.path())
+        .await
+        .expect("idle connect");
+
+    // One live CONNECT tunnel through a second connection.
+    let mut tunnel = tokio::net::UnixStream::connect(socket.path())
+        .await
+        .expect("tunnel connect");
+    tunnel
+        .write_all(
+            format!(
+                "CONNECT tunnel.example.test:{egress_port} HTTP/1.1\r\nhost: tunnel.example.test:{egress_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write connect");
+    let mut head = Vec::new();
+    let read = tunnel.read_buf(&mut head).await.expect("read connect head");
+    assert!(read > 0, "CONNECT must be answered");
+    assert!(
+        String::from_utf8_lossy(&head).contains("200"),
+        "CONNECT head: {}",
+        String::from_utf8_lossy(&head)
+    );
+
+    drop(guard);
+
+    // Revocation tears both down promptly: reads hit EOF instead of
+    // hanging until either peer decides to close.
+    let mut byte = [0u8; 1];
+    let idle_read = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut byte))
+        .await
+        .expect("idle connection must be torn down on revocation")
+        .expect("idle read");
+    assert_eq!(idle_read, 0, "idle connection must reach EOF");
+    let tunnel_read = tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut byte))
+        .await
+        .expect("active tunnel must be torn down on revocation")
+        .expect("tunnel read");
+    assert_eq!(tunnel_read, 0, "active tunnel must reach EOF");
+}
+
+#[tokio::test]
+async fn dropping_guard_tears_down_active_sse_stream() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Raw upstream: answers one request with the first SSE chunk, then
+    // holds the stream open indefinitely.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("upstream bind");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            use std::io::{Read as _, Write as _};
+            let mut buf = [0u8; 4096];
+            match stream.read(&mut buf) {
+                Ok(_) | Err(_) => {}
+            }
+            let chunk = "data: {\"marker\":\"STREAM_OPEN\"}\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                chunk.len(),
+                chunk
+            );
+            let _ = stream.write_all(response.as_bytes());
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
+
+    let proxy = lifecycle_proxy(&format!("http://{upstream_addr}"));
+    let mut guard = proxy
+        .mint(
+            vec![Provider::OpenAi],
+            Some("gpt-5.2".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+
+    let mut stream = tokio::net::UnixStream::connect(socket.path())
+        .await
+        .expect("connect task socket");
+    let body = chat_body("gpt-5.2");
+    stream
+        .write_all(
+            format!(
+                "POST /openai/v1/responses HTTP/1.1\r\nhost: proxy\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write request");
+    // Read until the first streamed chunk is visible to the client.
+    let mut received = Vec::new();
+    let mut buf = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&received).contains("STREAM_OPEN") {
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
+            .await
+            .expect("first SSE chunk in time")
+            .expect("read chunk");
+        assert!(n > 0, "stream closed before first chunk");
+        received.extend_from_slice(&buf[..n]);
+    }
+    assert!(String::from_utf8_lossy(&received).contains("200"));
+
+    drop(guard);
+
+    // The in-progress SSE stream is aborted: the client reaches EOF
+    // promptly even though the upstream is holding the response open.
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+        .await
+        .expect("SSE stream must be torn down on revocation")
+        .expect("read rest");
+    let _ = read;
+}
+
 #[tokio::test]
 async fn dropping_guard_cancels_in_flight_request() {
     let upstream = MockServer::start().await;
@@ -417,18 +651,20 @@ async fn dropping_guard_cancels_in_flight_request() {
         )
         .mount(&upstream)
         .await;
-    let (proxy, guard) = start_proxy(&upstream).await;
+    let (_proxy, guard, socket) = start_proxy(&upstream).await;
     let token = guard.token().to_owned();
-    let base = proxy.base_url();
+    let socket_path = socket.path().to_path_buf();
     let pending = tokio::spawn(async move {
-        reqwest::Client::new()
-            .post(format!("{base}/openai/v1/responses"))
-            .header("authorization", format!("Bearer {token}"))
-            .body(chat_body("gpt-5.2"))
-            .send()
-            .await
-            .expect("request")
-            .status()
+        let auth = format!("Bearer {token}");
+        socket_request(
+            &socket_path,
+            "POST",
+            "/openai/v1/responses",
+            &chat_body("gpt-5.2"),
+            &[("authorization", &auth)],
+        )
+        .await
+        .0
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(guard);

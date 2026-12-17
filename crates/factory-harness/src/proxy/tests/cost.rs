@@ -22,10 +22,8 @@ async fn priced_tokens_become_authoritative_known_cost() {
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::start(vec![config], "127.0.0.1:0".parse().expect("addr"))
-        .await
-        .expect("proxy starts");
-    let guard = proxy
+    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let mut guard = proxy
         .mint(
             vec![Provider::Anthropic],
             Some("claude-sonnet-4-5".to_owned()),
@@ -36,15 +34,17 @@ async fn priced_tokens_become_authoritative_known_cost() {
             "run/task".to_owned(),
         )
         .expect("mint");
-    let resp = reqwest::Client::new()
-        .post(format!("{}/anthropic/v1/messages", proxy.base_url()))
-        .header("authorization", format!("Bearer {}", guard.token()))
-        .body(r#"{"model":"claude-sonnet-4-5","max_tokens":10,"messages":[]}"#)
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::OK);
-    let _ = resp.text().await.expect("drain stream");
+    let socket = serve_task_socket(&mut guard);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/anthropic/v1/messages",
+        r#"{"model":"claude-sonnet-4-5","max_tokens":10,"messages":[]}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let snap = guard.usage_snapshot();
     assert_eq!(snap.tokens.input_tokens, 1000);
     assert_eq!(snap.tokens.output_tokens, 100);
@@ -72,10 +72,8 @@ async fn unpriced_model_marks_cost_non_authoritative() {
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::start(vec![config], "127.0.0.1:0".parse().expect("addr"))
-        .await
-        .expect("proxy starts");
-    let guard = proxy
+    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let mut guard = proxy
         .mint(
             vec![Provider::OpenAi],
             Some("unpriced-model-9000".to_owned()),
@@ -86,15 +84,17 @@ async fn unpriced_model_marks_cost_non_authoritative() {
             "run/task".to_owned(),
         )
         .expect("mint");
-    let resp = reqwest::Client::new()
-        .post(format!("{}/openai/v1/responses", proxy.base_url()))
-        .header("authorization", format!("Bearer {}", guard.token()))
-        .body(r#"{"model":"unpriced-model-9000"}"#)
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(resp.status(), StatusCode::OK);
-    let _ = resp.text().await.expect("drain");
+    let socket = serve_task_socket(&mut guard);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"unpriced-model-9000"}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let snap = guard.usage_snapshot();
     assert_eq!(snap.tokens.input_tokens, 10);
     assert_eq!(snap.known_cost_usd, CostUsd::ZERO);

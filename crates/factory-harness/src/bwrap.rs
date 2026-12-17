@@ -88,7 +88,8 @@ fn default_bridge_bin() -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct BubblewrapRunner {
     config: BubblewrapConfig,
-    /// Lazily started per-worker credential proxy (loopback only).
+    /// Lazily created per-worker credential proxy (no TCP listener; grants
+    /// are served on per-task Unix sockets only).
     proxy: Arc<OnceCell<Arc<CredentialProxy>>>,
     /// Real provider key values present in the worker environment, loaded
     /// once at runner construction (for output redaction only — never
@@ -114,14 +115,12 @@ impl BubblewrapRunner {
     async fn credential_proxy(&self) -> Result<Arc<CredentialProxy>, HarnessError> {
         self.proxy
             .get_or_try_init(|| async {
-                CredentialProxy::start(
+                CredentialProxy::new(
                     self.config
                         .proxy_providers
                         .clone()
                         .unwrap_or_else(ProviderConfig::from_env),
-                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
                 )
-                .await
                 .map(Arc::new)
                 .map_err(|e| HarnessError::LaunchFailed {
                     message: format!("failed to start LLM credential proxy: {e}"),
@@ -405,6 +404,11 @@ impl HarnessRunner for BubblewrapRunner {
                     .arg(models_path)
                     .arg("/home/sandbox/.omp/agent/models.yml");
             }
+            // `models.yml` base URLs and `HTTP(S)_PROXY` both point at the
+            // in-sandbox bridge port; `NO_PROXY` (both cases) must bypass it
+            // for loopback so provider calls reach the bridge directly
+            // instead of being wrapped in a proxy self-CONNECT to it.
+            // Non-loopback egress still goes through `HTTP(S)_PROXY`.
             let proxy_env = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
             for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
                 cmd.arg("--setenv").arg(var).arg(&proxy_env);
