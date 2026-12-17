@@ -297,19 +297,29 @@ impl PgStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn record_attempt_finished_impl(
         &self,
         attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
         status: AttemptStatus,
         exit_code: Option<i32>,
         cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        sqlx::query(
-            "UPDATE task_attempts \
+        // Fenced on the live lease: a worker whose lease was reclaimed
+        // (attempt already `lease_expired`, task re-claimed under a new
+        // epoch) must not overwrite the recorded outcome.
+        let res = sqlx::query(
+            "UPDATE task_attempts a \
              SET status = $1, exit_code = $2, cost_usd = $3, error_kind = $4, finished_at = $5 \
-             WHERE id = $6",
+             FROM workflow_tasks t \
+             WHERE a.id = $6 AND a.task_id = $7 AND a.status = 'running' \
+               AND t.id = a.task_id AND t.status = 'running' \
+               AND t.lease_owner = $8 AND t.lease_epoch = $9",
         )
         .bind(status.as_db_str())
         .bind(exit_code)
@@ -317,9 +327,18 @@ impl PgStore {
         .bind(error_kind.map(AttemptErrorKind::as_db_str))
         .bind(now)
         .bind(attempt_id.as_uuid())
+        .bind(task_id.as_uuid())
+        .bind(lease_owner.as_str())
+        .bind(lease_epoch.as_i64())
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::StaleLease {
+                task_id,
+                expected: lease_epoch,
+            });
+        }
         Ok(())
     }
 }

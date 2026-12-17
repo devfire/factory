@@ -77,6 +77,9 @@ pub(super) async fn execute_dsl_task_state(
             deps.store
                 .record_attempt_finished(
                     attempt.id,
+                    claimed.task.id,
+                    &claimed.lease_owner,
+                    claimed.lease_epoch,
                     AttemptStatus::Failed,
                     None,
                     None,
@@ -140,6 +143,9 @@ pub(super) async fn execute_dsl_task_state(
             deps.store
                 .record_attempt_finished(
                     attempt.id,
+                    claimed.task.id,
+                    &claimed.lease_owner,
+                    claimed.lease_epoch,
                     AttemptStatus::Completed,
                     Some(outcome.exit_code),
                     outcome.cost_usd,
@@ -202,6 +208,9 @@ async fn handle_harness_error(
     deps.store
         .record_attempt_finished(
             attempt.id,
+            claimed.task.id,
+            &claimed.lease_owner,
+            claimed.lease_epoch,
             AttemptStatus::Failed,
             None,
             observed_cost,

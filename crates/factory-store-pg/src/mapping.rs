@@ -91,6 +91,7 @@ pub(crate) struct IdempotencyKeyRow {
 
 #[derive(FromRow)]
 pub(crate) struct TaskStateInputRow {
+    pub run_id: Uuid,
     pub state_name: String,
     pub input_revision_id: Option<Uuid>,
 }

@@ -231,3 +231,38 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     assert_eq!(report.marked_outcome_unknown, 1);
     assert!(matches!(store.get_run(run2.id).await.unwrap().status, RunStatus::Failed { ref error_code, .. } if error_code == "OutcomeUnknown"));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_rejected(pool: PgPool) {
+    let pool_clone = pool.clone();
+    let store = PgStore::new(pool);
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let run = store.create_run_idempotent("alice", &IdempotencyKey::parse("fence-run").unwrap(), &CreateRunRequest {
+        workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(), repo_url: "/r".to_owned(),
+        base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
+    }, t0).await.unwrap().into_inner();
+    let w1 = WorkerId::parse("w1").unwrap();
+    let claimed = store.claim_next_task(&w1, Duration::from_secs(30), t0).await.unwrap().unwrap();
+    let attempt = store.record_attempt_started(claimed.task.id, &claimed.lease_owner, claimed.lease_epoch,
+        &ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1), t0).await.unwrap();
+
+    // Lease expires and is reclaimed: attempt flips to `lease_expired`.
+    store.sweep_maintenance(t0 + chrono::Duration::seconds(31), 50).await.unwrap();
+
+    // The stale worker finishing now must be fenced out and must not
+    // overwrite the recorded `lease_expired` outcome.
+    let stale = store.record_attempt_finished(attempt.id, claimed.task.id, &claimed.lease_owner, claimed.lease_epoch,
+        factory_core::model::AttemptStatus::Completed, Some(0), None, None, t0).await.unwrap_err();
+    assert!(matches!(stale, StoreError::StaleLease { .. }));
+    let status: String = sqlx::query_scalar("SELECT status FROM task_attempts WHERE id = $1")
+        .bind(attempt.id.as_uuid()).fetch_one(&pool_clone).await.unwrap();
+    assert_eq!(status, "lease_expired");
+
+    // Artifacts cannot be attached under a run that does not own the task.
+    let other = store.create_run_idempotent("alice", &IdempotencyKey::parse("fence-run-2").unwrap(), &CreateRunRequest {
+        workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(), repo_url: "/r".to_owned(),
+        base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], model: None, limits: RunLimits::default(),
+    }, t0).await.unwrap().into_inner();
+    let mismatched = store.put_artifact(other.id, claimed.task.id, RelativeArtifactPath::parse("x.md").unwrap(), "text/markdown", b"x".to_vec(), t0).await.unwrap_err();
+    assert!(matches!(mismatched, StoreError::InvalidTransition { .. }));
+}

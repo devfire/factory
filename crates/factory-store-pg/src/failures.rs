@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::ids::RunId;
 use factory_core::model::{CostUsd, RunStatus};
 use factory_core::ports::{FailTaskTransition, ScheduleRetryTransition};
 
@@ -7,6 +8,7 @@ use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
 use crate::mapping::encode_run_status;
 use crate::transitions::{RunMetricsDelta, apply_run_metrics_tx};
+use uuid::Uuid;
 
 impl PgStore {
     pub(crate) async fn fail_task_fenced_impl(
@@ -15,6 +17,28 @@ impl PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        // Lock the task row and derive `run_id` from it so the caller-
+        // supplied run id cannot redirect run metrics/events to another run.
+        let owner_run_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT run_id FROM workflow_tasks \
+             WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
+             FOR UPDATE",
+        )
+        .bind(failure.task_id.as_uuid())
+        .bind(failure.lease_owner.as_str())
+        .bind(failure.lease_epoch.as_i64())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(owner_run_id) = owner_run_id else {
+            tx.rollback().await.map_err(map_sqlx_err)?;
+            return Err(StoreError::StaleLease {
+                task_id: failure.task_id,
+                expected: failure.lease_epoch,
+            });
+        };
+        let run_id = RunId::from_uuid(owner_run_id);
 
         let updated = sqlx::query(
             "UPDATE workflow_tasks \
@@ -42,7 +66,7 @@ impl PgStore {
         // terminally failed attempt is not free.
         if failure.cost_delta_usd > CostUsd::ZERO || failure.active_seconds_delta > 0 {
             let metrics = RunMetricsDelta {
-                run_id: failure.run_id,
+                run_id,
                 active_seconds_delta: i64::try_from(failure.active_seconds_delta).unwrap_or(0),
                 cost_delta_usd: failure.cost_delta_usd,
             };
@@ -60,14 +84,14 @@ impl PgStore {
         .bind(status_str)
         .bind(detail_json)
         .bind(now)
-        .bind(failure.run_id.as_uuid())
+        .bind(run_id.as_uuid())
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
 
         push_event_tx(
             &mut tx,
-            failure.run_id,
+            run_id,
             Some(failure.task_id),
             "TaskFailed",
             serde_json::json!({
@@ -89,6 +113,29 @@ impl PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        // Lock the task row and derive `run_id` from it so the caller-
+        // supplied run id cannot redirect run metrics/events to another run.
+        let owner_run_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT run_id FROM workflow_tasks \
+             WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
+             FOR UPDATE",
+        )
+        .bind(retry.task_id.as_uuid())
+        .bind(retry.lease_owner.as_str())
+        .bind(retry.lease_epoch.as_i64())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(owner_run_id) = owner_run_id else {
+            tx.rollback().await.map_err(map_sqlx_err)?;
+            return Err(StoreError::StaleLease {
+                task_id: retry.task_id,
+                expected: retry.lease_epoch,
+            });
+        };
+        let run_id = RunId::from_uuid(owner_run_id);
+
         let updated = sqlx::query(
             "UPDATE workflow_tasks SET status = 'retry_scheduled', lease_owner = NULL, \
              lease_expires_at = NULL, next_run_at = $1, updated_at = $2 \
@@ -113,7 +160,7 @@ impl PgStore {
 
         push_event_tx(
             &mut tx,
-            retry.run_id,
+            run_id,
             Some(retry.task_id),
             "TaskRetryScheduled",
             serde_json::json!({
@@ -130,7 +177,7 @@ impl PgStore {
         // not free.
         if retry.cost_delta_usd > CostUsd::ZERO || retry.active_seconds_delta > 0 {
             let metrics = RunMetricsDelta {
-                run_id: retry.run_id,
+                run_id,
                 active_seconds_delta: i64::try_from(retry.active_seconds_delta).unwrap_or(0),
                 cost_delta_usd: retry.cost_delta_usd,
             };

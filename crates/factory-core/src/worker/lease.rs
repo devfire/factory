@@ -144,7 +144,7 @@ mod tests {
         async fn create_run_idempotent(&self, _: &str, _: &IdempotencyKey, _: &CreateRunRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> { unimplemented!() }
         async fn claim_next_task(&self, _: &WorkerId, _: Duration, _: DateTime<Utc>) -> Result<Option<ClaimedTask>, StoreError> { unimplemented!() }
         async fn record_attempt_started(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: &ExternalExecutionId, _: DateTime<Utc>) -> Result<TaskAttempt, StoreError> { unimplemented!() }
-        async fn record_attempt_finished(&self, _: AttemptId, _: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn record_attempt_finished(&self, _: AttemptId, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
         async fn complete_task_fenced(&self, _: CompleteTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
         async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
         async fn schedule_retry_fenced(&self, _: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }

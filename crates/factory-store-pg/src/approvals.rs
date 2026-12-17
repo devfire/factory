@@ -102,7 +102,7 @@ impl PgStore {
 
         let gate_rev = sqlx::query_as::<_, TaskStateInputRow>(
             "UPDATE workflow_tasks SET status = 'succeeded', updated_at = $1 \
-             WHERE id = $2 RETURNING state_name, input_revision_id",
+             WHERE id = $2 RETURNING run_id, state_name, input_revision_id",
         )
         .bind(now)
         .bind(approval.task_id.as_uuid())

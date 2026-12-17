@@ -72,9 +72,13 @@ impl RunStore for DelayStore {
             .record_attempt_started(task_id, lease_owner, lease_epoch, external_id, now)
             .await
     }
+    #[allow(clippy::too_many_arguments)]
     async fn record_attempt_finished(
         &self,
         attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
         status: AttemptStatus,
         exit_code: Option<i32>,
         cost_usd: Option<CostUsd>,
@@ -82,7 +86,17 @@ impl RunStore for DelayStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         self.inner
-            .record_attempt_finished(attempt_id, status, exit_code, cost_usd, error_kind, now)
+            .record_attempt_finished(
+                attempt_id,
+                task_id,
+                lease_owner,
+                lease_epoch,
+                status,
+                exit_code,
+                cost_usd,
+                error_kind,
+                now,
+            )
             .await
     }
     async fn complete_task_fenced(

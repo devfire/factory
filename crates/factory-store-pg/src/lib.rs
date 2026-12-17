@@ -124,17 +124,31 @@ impl RunStore for PgStore {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_attempt_finished(
         &self,
         attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
         status: AttemptStatus,
         exit_code: Option<i32>,
         cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.record_attempt_finished_impl(attempt_id, status, exit_code, cost_usd, error_kind, now)
-            .await
+        self.record_attempt_finished_impl(
+            attempt_id,
+            task_id,
+            lease_owner,
+            lease_epoch,
+            status,
+            exit_code,
+            cost_usd,
+            error_kind,
+            now,
+        )
+        .await
     }
 
     async fn complete_task_fenced(

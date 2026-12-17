@@ -5,6 +5,7 @@ use factory_core::ids::{ArtifactId, RelativeArtifactPath, RunId, TaskId};
 use factory_core::model::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES};
 use factory_core::ports::{ArtifactStore, NewArtifact};
 use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
@@ -17,6 +18,23 @@ pub(crate) async fn insert_artifact_tx(
     artifact: &NewArtifact,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
+    // The task must belong to the run: without this check a caller could
+    // attach artifacts (and `ArtifactCreated` events) of one run to a
+    // task of another.
+    let owned: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workflow_tasks WHERE id = $1 AND run_id = $2",
+    )
+    .bind(task_id.as_uuid())
+    .bind(run_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    if owned.is_none() {
+        return Err(StoreError::InvalidTransition {
+            reason: format!("task {task_id} does not belong to run {run_id}"),
+        });
+    }
+
     let size_i32 = i32::try_from(artifact.body().len()).map_err(|_| {
         StoreError::Domain(DomainError::ArtifactTooLarge {
             path: artifact.logical_path().as_str(),

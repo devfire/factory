@@ -249,10 +249,16 @@ pub trait RunStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError>;
 
-    /// Records the completion of a `TaskAttempt`.
+    /// Records the completion of a `TaskAttempt` only while the caller's lease
+    /// still holds the task and the attempt is still `running`; otherwise
+    /// returns `StoreError::StaleLease` without touching the attempt row.
+    #[allow(clippy::too_many_arguments)]
     async fn record_attempt_finished(
         &self,
         attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
         status: AttemptStatus,
         exit_code: Option<i32>,
         cost_usd: Option<CostUsd>,

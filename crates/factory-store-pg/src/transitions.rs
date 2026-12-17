@@ -36,7 +36,7 @@ impl PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
         let task_row = sqlx::query_as::<_, TaskStateInputRow>(
-            "SELECT state_name, input_revision_id FROM workflow_tasks \
+            "SELECT run_id, state_name, input_revision_id FROM workflow_tasks \
              WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
              FOR UPDATE",
         )
@@ -55,11 +55,15 @@ impl PgStore {
             });
         };
 
+        // Derive `run_id` from the locked task row (never trust the
+        // caller-supplied id) so artifacts/events/metrics cannot be
+        // written against a different run than the task's own.
+        let run_id = RunId::from_uuid(task_row.run_id);
         let state_name = task_row.state_name;
         let prev_input_rev = task_row.input_revision_id;
 
         for artifact in &transition.artifacts {
-            insert_artifact_tx(&mut tx, transition.run_id, transition.task_id, artifact, now)
+            insert_artifact_tx(&mut tx, run_id, transition.task_id, artifact, now)
                 .await?;
         }
 
@@ -72,7 +76,7 @@ impl PgStore {
                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             )
             .bind(rev_id.as_uuid())
-            .bind(transition.run_id.as_uuid())
+            .bind(run_id.as_uuid())
             .bind(&new_rev.repo_url)
             .bind(&new_rev.base_commit_sha)
             .bind(&new_rev.revision_ref)
@@ -103,7 +107,7 @@ impl PgStore {
 
         push_event_tx(
             &mut tx,
-            transition.run_id,
+            run_id,
             Some(transition.task_id),
             "StepCompleted",
             serde_json::json!({ "state_name": state_name }),
@@ -112,7 +116,7 @@ impl PgStore {
         .await?;
 
         let metrics = RunMetricsDelta {
-            run_id: transition.run_id,
+            run_id,
             active_seconds_delta: i64::try_from(transition.active_seconds_delta).unwrap_or(0),
             cost_delta_usd: transition.cost_delta_usd,
         };
@@ -123,7 +127,7 @@ impl PgStore {
         );
 
         if let Some(reason) = check_post_step_budgets(&budgets, has_more_work) {
-            fail_run_budget_exceeded_tx(&mut tx, transition.run_id, transition.task_id, &reason, now)
+            fail_run_budget_exceeded_tx(&mut tx, run_id, transition.task_id, &reason, now)
                 .await?;
             tx.commit().await.map_err(map_sqlx_err)?;
             return Ok(());
@@ -153,7 +157,7 @@ impl PgStore {
                     );
                     fail_run_budget_exceeded_tx(
                         &mut tx,
-                        transition.run_id,
+                        run_id,
                         transition.task_id,
                         &reason,
                         now,
