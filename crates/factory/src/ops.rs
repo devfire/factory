@@ -159,6 +159,10 @@ fn build_worker(
     };
     let mut wcfg = WorkerConfig::default_for(wid.clone());
     wcfg.max_concurrent_tasks = max_concurrent_tasks;
+    if opts.drain_timeout_secs == 0 {
+        anyhow::bail!("--drain-timeout-secs must be >= 1");
+    }
+    wcfg.drain_timeout = Duration::from_secs(opts.drain_timeout_secs);
 
     Ok((
         Worker::new(
@@ -219,6 +223,7 @@ pub(crate) async fn run_dev(
         Arc::clone(&draining),
         cancel.clone(),
     )?;
+    let worker_drain_timeout = Duration::from_secs(worker_opts.drain_timeout_secs);
     let (worker, wid) = build_worker(worker_opts, store, clock)?;
     let listener = TcpListener::bind(serve_opts.bind)
         .await
@@ -245,7 +250,13 @@ pub(crate) async fn run_dev(
         let mut run_fut = Box::pin(worker.run_until_cancelled(wrk_cancel.clone()));
         let res = tokio::select! {
             r = &mut run_fut => r.context("worker loop failed"),
-            () = wrk_cancel.cancelled() => tokio::time::timeout(drain_timeout, run_fut)
+            // The worker bounds its own drain (cancelling + requeueing
+            // in-flight tasks at the deadline); this outer bound only
+            // guards against the worker itself hanging.
+            () = wrk_cancel.cancelled() => tokio::time::timeout(
+                worker_drain_timeout + Duration::from_secs(5),
+                run_fut,
+            )
                 .await
                 .context("worker drain deadline expired")?
                 .context("worker loop failed during drain"),

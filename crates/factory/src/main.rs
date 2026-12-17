@@ -64,6 +64,11 @@ pub(crate) struct WorkerArgs {
     pub worker_id: Option<String>,
     #[arg(long, default_value_t = 4)]
     pub concurrency: usize,
+    /// Graceful-shutdown drain deadline in seconds: in-flight tasks get
+    /// this long to finish before their execution is cancelled (and
+    /// requeued, not failed).
+    #[arg(long, default_value_t = 30)]
+    pub drain_timeout_secs: u64,
     #[arg(long)]
     pub omp_bin: Option<PathBuf>,
     #[arg(long, default_value = "/usr/bin/bwrap")]

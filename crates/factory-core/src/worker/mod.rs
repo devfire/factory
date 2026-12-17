@@ -28,6 +28,10 @@ pub struct WorkerConfig {
     pub approval_timeout: Duration,
     pub retry_policy: RetryPolicy,
     pub claim_retry_policy: RetryPolicy,
+    /// Graceful-shutdown drain deadline: in-flight tasks get this long to
+    /// finish after the loop stops claiming, then their execution token
+    /// is cancelled (shutdown-cancelled tasks are requeued, not failed).
+    pub drain_timeout: Duration,
 }
 
 impl WorkerConfig {
@@ -48,6 +52,7 @@ impl WorkerConfig {
                 max_interval: Duration::from_secs(10),
                 backoff_multiplier: 2.0,
             },
+            drain_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -102,6 +107,10 @@ impl Worker {
         let mut last_sweep: Option<Instant> = None;
         let mut consecutive_claim_failures: u32 = 0;
         let mut fatal_err: Option<StoreError> = None;
+        // In-flight tasks are cancelled only after the drain deadline
+        // (or immediately on a fatal claim failure), never merely because
+        // the loop stopped claiming: shutdown is not a task failure.
+        let task_cancel = CancellationToken::new();
 
         loop {
             // Reap any completed tasks without blocking the loop; isolate panics/aborts per task.
@@ -114,8 +123,14 @@ impl Worker {
             }
 
             if last_sweep.is_none_or(|prev| prev.elapsed() >= self.deps.config.sweep_interval) {
-                if let Err(err) = self.sweep_once().await {
-                    warn!(error = %err, "maintenance sweep failed");
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    res = self.sweep_once() => {
+                        if let Err(err) = res {
+                            warn!(error = %err, "maintenance sweep failed");
+                        }
+                    }
                 }
                 last_sweep = Some(Instant::now());
             }
@@ -130,24 +145,27 @@ impl Worker {
             };
 
             let now = self.deps.clock.now();
-            match self
-                .deps
-                .store
-                .claim_next_task(
-                    &self.deps.config.worker_id,
-                    self.deps.config.lease_ttl,
-                    now,
-                )
-                .await
-            {
+            let claim = tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                res = self
+                    .deps
+                    .store
+                    .claim_next_task(
+                        &self.deps.config.worker_id,
+                        self.deps.config.lease_ttl,
+                        now,
+                    ) => res,
+            };
+            match claim {
                 Ok(Some(claimed)) => {
                     consecutive_claim_failures = 0;
                     let deps = self.deps.clone();
-                    let task_cancel = cancel.child_token();
+                    let task_token = task_cancel.child_token();
 
                     join_set.spawn(async move {
                         let _permit = permit;
-                        dispatch::execute_claimed_task(&deps, claimed, task_cancel).await
+                        dispatch::execute_claimed_task(&deps, claimed, task_token).await
                     });
                 }
                 Ok(None) => {
@@ -194,19 +212,27 @@ impl Worker {
             }
         }
 
-        // Drain all in-flight tasks cleanly; isolate panics/aborts, propagate store errors on shutdown.
+        // Drain in-flight tasks: they keep running (their token is not
+        // the loop cancel token) for up to `drain_timeout`, then are
+        // cancelled. A fatal claim failure cancels them immediately.
+        if fatal_err.is_some() {
+            task_cancel.cancel();
+        }
         let mut drain_err: Option<StoreError> = None;
-        while let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    error!(error = %err, "worker task returned store error during drain");
-                    if drain_err.is_none() {
-                        drain_err = Some(err);
-                    }
-                }
-                Err(join_err) => record_task_join_error(&join_err),
-            }
+        if tokio::time::timeout(
+            self.deps.config.drain_timeout,
+            drain_join_set(&mut join_set, &mut drain_err),
+        )
+        .await
+        .is_err()
+        {
+            warn!(
+                drain_timeout_ms = u64::try_from(self.deps.config.drain_timeout.as_millis())
+                    .unwrap_or(u64::MAX),
+                "worker drain deadline expired; cancelling in-flight tasks"
+            );
+            task_cancel.cancel();
+            drain_join_set(&mut join_set, &mut drain_err).await;
         }
         if let Some(err) = fatal_err.or(drain_err) {
             return Err(err);
@@ -279,6 +305,26 @@ fn record_task_join_error(join_err: &tokio::task::JoinError) {
     error!(error = %join_err, outcome, "isolated worker task join error");
 }
 
+/// Joins every in-flight task, isolating panics/aborts per task and keeping
+/// the first store error encountered.
+async fn drain_join_set(
+    join_set: &mut JoinSet<Result<(), StoreError>>,
+    drain_err: &mut Option<StoreError>,
+) {
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                error!(error = %err, "worker task returned store error during drain");
+                if drain_err.is_none() {
+                    *drain_err = Some(err);
+                }
+            }
+            Err(join_err) => record_task_join_error(&join_err),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +366,12 @@ mod tests {
         panic_task_ids: Mutex<Vec<TaskId>>,
         claim_calls: AtomicUsize,
         completed_count: AtomicUsize,
+        attempts_finished_cancelled: AtomicUsize,
+        retries_scheduled: AtomicUsize,
+        tasks_failed: AtomicUsize,
+        last_retry_cost_micros: Mutex<i64>,
+        workflow_yaml: String,
+        state_name: String,
         cancel: CancellationToken,
         now: DateTime<Utc>,
     }
@@ -331,6 +383,12 @@ mod tests {
                 panic_task_ids: Mutex::new(Vec::new()),
                 claim_calls: AtomicUsize::new(0),
                 completed_count: AtomicUsize::new(0),
+                attempts_finished_cancelled: AtomicUsize::new(0),
+                retries_scheduled: AtomicUsize::new(0),
+                tasks_failed: AtomicUsize::new(0),
+                last_retry_cost_micros: Mutex::new(0),
+                workflow_yaml: SUCCEED_YAML.to_owned(),
+                state_name: "Done".to_owned(),
                 cancel,
                 now,
             }
@@ -345,7 +403,7 @@ mod tests {
             let run = WorkflowRun {
                 id: run_id,
                 workflow_name: "test".to_owned(),
-                workflow_yaml: SUCCEED_YAML.to_owned(),
+                workflow_yaml: self.workflow_yaml.clone(),
                 workflow_sha256: Sha256Hex::digest_bytes(SUCCEED_YAML.as_bytes()),
                 repo_url: "https://example.invalid/repo.git".to_owned(),
                 base_commit_sha: "deadbeef".to_owned(),
@@ -364,7 +422,7 @@ mod tests {
             let task = WorkflowTask {
                 id: task_id,
                 run_id,
-                state_name: StateName::parse("Done").unwrap(),
+                state_name: StateName::parse(&self.state_name).unwrap(),
                 visit_index: 1,
                 status: TaskStatus::Running,
                 idempotency_policy: IdempotencyPolicy::SafeToRepeat,
@@ -439,11 +497,36 @@ mod tests {
         }
 
         async fn create_run_idempotent(&self, _: &str, _: &IdempotencyKey, _: &CreateRunRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> { unimplemented!() }
-        async fn renew_lease(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: Duration, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn record_attempt_started(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: &ExternalExecutionId, _: DateTime<Utc>) -> Result<TaskAttempt, StoreError> { unimplemented!() }
-        async fn record_attempt_finished(&self, _: AttemptId, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn schedule_retry_fenced(&self, _: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn renew_lease(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: Duration, _: DateTime<Utc>) -> Result<(), StoreError> { Ok(()) }
+        async fn record_attempt_started(&self, task_id: TaskId, _: &WorkerId, _: LeaseEpoch, external_id: &ExternalExecutionId, started_at: DateTime<Utc>) -> Result<TaskAttempt, StoreError> {
+            Ok(TaskAttempt {
+                id: AttemptId::new(),
+                task_id,
+                attempt_number: 1,
+                external_execution_id: external_id.clone(),
+                status: AttemptStatus::Running,
+                exit_code: None,
+                cost_usd: None,
+                error_kind: None,
+                started_at,
+                finished_at: None,
+            })
+        }
+        async fn record_attempt_finished(&self, _: AttemptId, _: TaskId, _: &WorkerId, _: LeaseEpoch, status: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> {
+            if status == AttemptStatus::Cancelled {
+                self.attempts_finished_cancelled.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> {
+            self.tasks_failed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn schedule_retry_fenced(&self, transition: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> {
+            self.retries_scheduled.fetch_add(1, Ordering::SeqCst);
+            *self.last_retry_cost_micros.lock().unwrap() = transition.cost_delta_usd.as_micros();
+            Ok(())
+        }
         async fn decide_approval_idempotent(&self, _: &IdempotencyKey, _: RunId, _: &str, _: &ApprovalDecision, _: DateTime<Utc>) -> Result<ApprovalRequest, StoreError> { unimplemented!() }
         async fn get_run(&self, _: RunId) -> Result<WorkflowRun, StoreError> { unimplemented!() }
         async fn list_runs(&self, _: u32) -> Result<Vec<WorkflowRun>, StoreError> { unimplemented!() }
@@ -471,9 +554,22 @@ mod tests {
         async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError> { unimplemented!() }
     }
 
-    fn test_worker(store: Arc<FlakyStore>, max_claim_attempts: u32, now: DateTime<Utc>) -> Worker {
+    struct AwaitCancelHarness;
+    #[async_trait]
+    impl HarnessRunner for AwaitCancelHarness {
+        async fn execute(&self, _: HarnessRequest, _: Instant, cancel: CancellationToken) -> Result<TaskOutcome, HarnessError> {
+            cancel.cancelled().await;
+            Err(HarnessError::Cancelled { cost_usd: Some(CostUsd::from_usd_whole(1)) })
+        }
+        async fn inspect(&self, _: &ExternalExecutionId) -> Result<Option<ExternalExecutionState>, HarnessError> { unimplemented!() }
+        async fn cleanup(&self, _: &ExternalExecutionId) -> Result<(), HarnessError> { unimplemented!() }
+        async fn list_managed(&self) -> Result<Vec<ExternalExecutionState>, HarnessError> { unimplemented!() }
+    }
+
+    fn test_worker(store: Arc<FlakyStore>, harness: Arc<dyn HarnessRunner>, max_claim_attempts: u32, now: DateTime<Utc>) -> Worker {
         let mut cfg = WorkerConfig::default_for(WorkerId::parse("w-test").unwrap());
         cfg.poll_interval = Duration::from_millis(10);
+        cfg.drain_timeout = Duration::from_millis(50);
         cfg.claim_retry_policy = RetryPolicy {
             max_attempts: max_claim_attempts,
             initial_interval: Duration::from_millis(10),
@@ -484,7 +580,7 @@ mod tests {
             cfg,
             store,
             Arc::new(StubArtifacts),
-            Arc::new(StubHarness),
+            harness,
             Arc::new(FixedClock(now)),
         )
     }
@@ -504,7 +600,7 @@ mod tests {
             cancel.clone(),
             now,
         ));
-        let worker = test_worker(Arc::clone(&store), 3, now);
+        let worker = test_worker(Arc::clone(&store), Arc::new(StubHarness), 3, now);
 
         worker.run_until_cancelled(cancel).await.unwrap();
 
@@ -525,10 +621,42 @@ mod tests {
             cancel.clone(),
             now,
         ));
-        let worker = test_worker(Arc::clone(&store), 3, now);
+        let worker = test_worker(Arc::clone(&store), Arc::new(StubHarness), 3, now);
 
         let err = worker.run_until_cancelled(cancel).await.unwrap_err();
         assert!(matches!(err, StoreError::Backend { .. }));
         assert_eq!(store.claim_calls.load(Ordering::SeqCst), 3);
+    }
+
+    const TASK_YAML: &str = "version: \"1\"\nname: test\nstart_at: Work\nstates:\n  Work:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      workspace: read_only\n      network: disabled\n    next: Done\n  Done:\n    type: succeed\n";
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancelled_task_is_requeued_not_failed() {
+        let now = Utc::now();
+        let cancel = CancellationToken::new();
+        let mut inner = FlakyStore::new(
+            vec![
+                ClaimStep::Task { panic_on_complete: false },
+                ClaimStep::CancelAndEmpty,
+            ],
+            cancel.clone(),
+            now,
+        );
+        inner.workflow_yaml = TASK_YAML.to_owned();
+        inner.state_name = "Work".to_owned();
+        let store = Arc::new(inner);
+        let worker = test_worker(
+            Arc::clone(&store),
+            Arc::new(AwaitCancelHarness),
+            3,
+            now,
+        );
+
+        worker.run_until_cancelled(cancel).await.unwrap();
+
+        assert_eq!(store.attempts_finished_cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(store.retries_scheduled.load(Ordering::SeqCst), 1);
+        assert_eq!(*store.last_retry_cost_micros.lock().unwrap(), 1_000_000);
+        assert_eq!(store.tasks_failed.load(Ordering::SeqCst), 0);
     }
 }
