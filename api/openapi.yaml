@@ -9,6 +9,56 @@ info:
     identifier: MIT
   version: "1.0.0"
 paths:
+  /healthz:
+    get:
+      tags:
+      - health
+      summary: Dependency-free liveness probe (`GET /healthz`).
+      operationId: healthz
+      responses:
+        "200":
+          description: Liveness ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /openapi.json:
+    get:
+      tags:
+      - health
+      summary: Serves the generated OpenAPI 3.1.0 specification as JSON.
+      operationId: openapi_json
+      responses:
+        "200":
+          description: OpenAPI JSON specification
+  /openapi.yaml:
+    get:
+      tags:
+      - health
+      summary: Serves the generated OpenAPI 3.1.0 specification as YAML.
+      operationId: openapi_yaml
+      responses:
+        "200":
+          description: OpenAPI YAML specification
+  /readyz:
+    get:
+      tags:
+      - health
+      summary: Readiness probe (`GET /readyz`).
+      operationId: readyz
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: Draining or storage not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
   /v1/runs:
     get:
       tags:
@@ -1126,6 +1176,8 @@ components:
       bearerFormat: API Key
       description: "Bearer API key mapped to an authenticated principal (`Authorization: Bearer <token>`)."
 tags:
+- name: health
+  description: Liveness/readiness probes and API specification
 - name: runs
   description: Workflow run submission, inspection, and event pagination
 - name: approvals

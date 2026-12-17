@@ -96,7 +96,7 @@ states:
           string_equals:
             variable: $.structured_output.verdict
             value: approved
-        next: Implement
+        next: ApprovePlan
       - condition:
           and:
             - string_equals:
@@ -113,6 +113,14 @@ states:
         next: Escalate
     default: Escalate
 
+  ApprovePlan:
+    type: wait_for_approval
+    prompt: Review /out/plan.md and approve to implement.
+    plan_artifact: plan.md
+    timeout_secs: 86400
+    on_approve: Implement
+    on_reject: PlanRevise
+
   Implement:
     type: task
     action:
@@ -127,6 +135,7 @@ states:
       network: enabled
       inputs:
         - plan.md
+      require_approval_binding: true
       publish_revision: true
     idempotency: safe_to_repeat
     retry:

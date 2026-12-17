@@ -170,7 +170,12 @@ fn resolve_base_commit(repo: &str, base_commit: &str) -> Result<String> {
     if base_commit.starts_with('-') {
         anyhow::bail!("--base-commit `{base_commit}` must not start with `-`");
     }
-    let repo_path = Path::new(repo);
+    let repo_str = repo.strip_prefix("file://").unwrap_or(repo);
+    let repo_str = match repo_str.strip_prefix("localhost") {
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => repo_str,
+    };
+    let repo_path = Path::new(repo_str);
     if !repo_path.is_dir() {
         if base_commit.starts_with("refs/") {
             return Ok(base_commit.to_owned());
@@ -204,6 +209,25 @@ fn resolve_base_commit(repo: &str, base_commit: &str) -> Result<String> {
         );
     }
     Ok(sha)
+}
+
+fn read_bounded_workflow_file(path: &Path) -> Result<String> {
+    let file = File::open(path)
+        .with_context(|| format!("failed to open workflow file `{}`", path.display()))?;
+    let cap = (factory_dsl::MAX_WORKFLOW_YAML_BYTES as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(cap)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read workflow file `{}`", path.display()))?;
+    if buf.len() > factory_dsl::MAX_WORKFLOW_YAML_BYTES {
+        anyhow::bail!(
+            "workflow file `{}` exceeds maximum size of {} bytes",
+            path.display(),
+            factory_dsl::MAX_WORKFLOW_YAML_BYTES
+        );
+    }
+    String::from_utf8(buf)
+        .with_context(|| format!("workflow file `{}` is not valid UTF-8", path.display()))
 }
 
 #[cfg(test)]
@@ -256,23 +280,16 @@ mod tests {
         assert_eq!(sha.len(), 40);
         assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
     }
-}
 
-fn read_bounded_workflow_file(path: &Path) -> Result<String> {
-    let file = File::open(path)
-        .with_context(|| format!("failed to open workflow file `{}`", path.display()))?;
-    let cap = (factory_dsl::MAX_WORKFLOW_YAML_BYTES as u64).saturating_add(1);
-    let mut buf = Vec::new();
-    file.take(cap)
-        .read_to_end(&mut buf)
-        .with_context(|| format!("failed to read workflow file `{}`", path.display()))?;
-    if buf.len() > factory_dsl::MAX_WORKFLOW_YAML_BYTES {
-        anyhow::bail!(
-            "workflow file `{}` exceeds maximum size of {} bytes",
-            path.display(),
-            factory_dsl::MAX_WORKFLOW_YAML_BYTES
-        );
+    #[test]
+    fn file_url_resolves_in_local_repo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "--quiet"]);
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(dir.path(), &["commit", "--quiet", "-m", "init"]);
+        let file_url = format!("file://{}", dir.path().display());
+        let sha = resolve_base_commit(&file_url, "HEAD").unwrap();
+        assert_eq!(sha.len(), 40);
     }
-    String::from_utf8(buf)
-        .with_context(|| format!("workflow file `{}` is not valid UTF-8", path.display()))
 }

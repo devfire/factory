@@ -63,6 +63,7 @@ impl Modify for SecurityAddon {
         ProblemDetails,
     )),
     tags(
+        (name = "health", description = "Liveness/readiness probes and API specification"),
         (name = "runs", description = "Workflow run submission, inspection, and event pagination"),
         (name = "approvals", description = "Plan inspection and human-in-the-loop approval decisions"),
         (name = "artifacts", description = "Artifact metadata listing and raw downloads"),

@@ -33,7 +33,7 @@ impl ReadinessCheck for PgStoreReadiness {
     }
 }
 
-async fn connect_pg_store(database_url: &str) -> Result<Arc<PgStore>> {
+async fn connect_pg_store(database_url: &str, auto_migrate: bool) -> Result<Arc<PgStore>> {
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(10))
@@ -41,14 +41,17 @@ async fn connect_pg_store(database_url: &str) -> Result<Arc<PgStore>> {
         .await
         .context("failed to connect to PostgreSQL")?;
     let store = PgStore::new(pool);
-    // Always migrate on startup: sqlx serializes concurrent migrators with an
-    // advisory lock, and serving against a stale schema fails at row-decode time.
-    store.migrate().await.context("migration failed")?;
+    if auto_migrate {
+        // Default migrates on startup: sqlx serializes concurrent migrators
+        // with an advisory lock, and serving against a stale schema fails at
+        // row-decode time. Pass --skip-migrations for DDL-less runtime roles.
+        store.migrate().await.context("migration failed")?;
+    }
     Ok(Arc::new(store))
 }
 
 pub(crate) async fn run_migrate(database_url: &str) -> Result<()> {
-    connect_pg_store(database_url).await?;
+    connect_pg_store(database_url, true).await?;
     info!("migrations applied successfully");
     Ok(())
 }
@@ -66,12 +69,24 @@ fn build_http_router(
     );
     if !opts.bind.ip().is_loopback() {
         warn!(bind = %opts.bind, "binding plaintext HTTP server to non-loopback; terminate TLS in front");
+        if opts.allow_local_repos {
+            warn!(
+                bind = %opts.bind,
+                "--allow-local-repos is enabled with a non-loopback bind; local repository paths are exposed beyond loopback"
+            );
+        }
+    }
+    if opts.max_concurrency == 0 {
+        anyhow::bail!("--max-concurrency must be >= 1");
+    }
+    if opts.drain_timeout_secs == 0 {
+        anyhow::bail!("--drain-timeout-secs must be >= 1");
     }
 
     let config = ApiConfig {
         allow_local_repos: opts.allow_local_repos,
-        max_concurrency: opts.max_concurrency.max(1),
-        drain_timeout: Duration::from_secs(opts.drain_timeout_secs.max(1)),
+        max_concurrency: opts.max_concurrency,
+        drain_timeout: Duration::from_secs(opts.drain_timeout_secs),
         ..ApiConfig::default()
     };
     let state = ApiState {
@@ -119,9 +134,15 @@ fn build_worker(
         bwrap_cfg.egress_allowlist = factory_harness::parse_egress_allowlist(allowlist)
             .context("invalid FACTORY_EGRESS_ALLOWLIST")?;
     }
+    if opts.proxy_max_requests == 0 {
+        anyhow::bail!("--proxy-max-requests must be >= 1");
+    }
+    if opts.proxy_max_concurrent == 0 {
+        anyhow::bail!("--proxy-max-concurrent must be >= 1");
+    }
     bwrap_cfg.proxy_grant_limits = factory_harness::GrantLimits {
-        max_requests: opts.proxy_max_requests.max(1),
-        max_concurrent: opts.proxy_max_concurrent.max(1),
+        max_requests: opts.proxy_max_requests,
+        max_concurrent: opts.proxy_max_concurrent,
         ..factory_harness::GrantLimits::default()
     };
     let mut wcfg = WorkerConfig::default_for(wid.clone());
@@ -139,10 +160,14 @@ fn build_worker(
     ))
 }
 
-pub(crate) async fn run_serve(database_url: &str, opts: ServeArgs) -> Result<()> {
-    let store = connect_pg_store(database_url).await?;
+pub(crate) async fn run_serve(
+    database_url: &str,
+    auto_migrate: bool,
+    opts: ServeArgs,
+) -> Result<()> {
+    let store = connect_pg_store(database_url, auto_migrate).await?;
     let draining = Arc::new(AtomicBool::new(false));
-    let drain_timeout = Duration::from_secs(opts.drain_timeout_secs.max(1));
+    let drain_timeout = Duration::from_secs(opts.drain_timeout_secs);
     let cancel = CancellationToken::new();
 
     let router = build_http_router(
@@ -165,13 +190,14 @@ pub(crate) async fn run_serve(database_url: &str, opts: ServeArgs) -> Result<()>
 
 pub(crate) async fn run_dev(
     database_url: &str,
+    auto_migrate: bool,
     serve_opts: ServeArgs,
     worker_opts: WorkerArgs,
 ) -> Result<()> {
-    let store = connect_pg_store(database_url).await?;
+    let store = connect_pg_store(database_url, auto_migrate).await?;
     let clock = Arc::new(SystemClock);
     let draining = Arc::new(AtomicBool::new(false));
-    let drain_timeout = Duration::from_secs(serve_opts.drain_timeout_secs.max(1));
+    let drain_timeout = Duration::from_secs(serve_opts.drain_timeout_secs);
     let cancel = CancellationToken::new();
 
     let router = build_http_router(
@@ -223,8 +249,12 @@ pub(crate) async fn run_dev(
     Ok(())
 }
 
-pub(crate) async fn run_worker(database_url: &str, opts: WorkerArgs) -> Result<()> {
-    let store = connect_pg_store(database_url).await?;
+pub(crate) async fn run_worker(
+    database_url: &str,
+    auto_migrate: bool,
+    opts: WorkerArgs,
+) -> Result<()> {
+    let store = connect_pg_store(database_url, auto_migrate).await?;
     let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock))?;
     let cancel = CancellationToken::new();
     spawn_shutdown_signal_listener(cancel.clone());
@@ -249,12 +279,14 @@ fn spawn_shutdown_signal_listener(cancel: CancellationToken) {
 
         #[cfg(unix)]
         let terminate = async {
-            if let Ok(mut sigterm) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                let _ = sigterm.recv().await;
-            } else {
-                std::future::pending::<()>().await;
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    let _ = sigterm.recv().await;
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to install SIGTERM signal handler");
+                    std::future::pending::<()>().await;
+                }
             }
         };
 

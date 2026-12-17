@@ -23,6 +23,10 @@ pub(crate) struct DbArgs {
     /// PostgreSQL connection string (or `DATABASE_URL` env var).
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: String,
+    /// Skip embedded migrations on startup (runtime roles without DDL
+    /// privileges; run `migrate` separately).
+    #[arg(long, env = "FACTORY_SKIP_MIGRATIONS", default_value_t = false)]
+    pub skip_migrations: bool,
 }
 
 #[derive(Debug, Args)]
@@ -198,6 +202,7 @@ enum Commands {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .json()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -207,9 +212,15 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Migrate { db } => ops::run_migrate(&db.database_url).await,
-        Commands::Dev { db, serve, worker } => ops::run_dev(&db.database_url, serve, worker).await,
-        Commands::Serve { db, serve } => ops::run_serve(&db.database_url, serve).await,
-        Commands::Worker { db, worker } => ops::run_worker(&db.database_url, worker).await,
+        Commands::Dev { db, serve, worker } => {
+            ops::run_dev(&db.database_url, !db.skip_migrations, serve, worker).await
+        }
+        Commands::Serve { db, serve } => {
+            ops::run_serve(&db.database_url, !db.skip_migrations, serve).await
+        }
+        Commands::Worker { db, worker } => {
+            ops::run_worker(&db.database_url, !db.skip_migrations, worker).await
+        }
         Commands::Run {
             api,
             repo,

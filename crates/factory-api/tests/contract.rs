@@ -128,6 +128,7 @@ async fn workflow_validate_endpoint_and_invalid_run_yaml() {
         "repo_url": "https://github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "test",
+        "workflow_name": "bad",
         "workflow_yaml": "version: '99'\nname: bad\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n",
     });
     let bad_run_resp = router

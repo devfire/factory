@@ -18,7 +18,6 @@ use axum::extract::Request;
 use axum::http::header;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use factory_core::error::StoreError;
 use factory_core::ports::{ArtifactStore, Clock, RunStore};
 use thiserror::Error;
@@ -111,6 +110,13 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(artifacts::download_artifact))
         .routes(routes!(workflows::validate_workflow))
         .split_for_parts();
+    let (health_router, health_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(health::healthz))
+        .routes(routes!(health::readyz))
+        .routes(routes!(health::openapi_yaml))
+        .routes(routes!(health::openapi_json))
+        .split_for_parts();
+    openapi.merge(health_openapi);
 
     openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;
 
@@ -127,18 +133,10 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             .unwrap_or_else(|e| format!("{{\"error\":\"OpenAPI JSON serialization failed: {e}\"}}")),
     );
 
-    let public_routes = Router::new()
-        .route("/healthz", get(health::healthz))
-        .route("/readyz", get(health::readyz))
+    let public_routes = health_router
         .with_state(state)
-        .route(
-            "/openapi.yaml",
-            get(health::openapi_yaml).with_state(spec_yaml),
-        )
-        .route(
-            "/openapi.json",
-            get(health::openapi_json).with_state(spec_json),
-        );
+        .layer(axum::Extension(health::OpenApiYaml(spec_yaml)))
+        .layer(axum::Extension(health::OpenApiJson(spec_json)));
 
     let router = public_routes
         .merge(v1_protected)
