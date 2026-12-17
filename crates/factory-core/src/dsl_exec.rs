@@ -3,10 +3,10 @@ use crate::ids::{
     ArtifactId, ExternalExecutionId, RelativeArtifactPath, Sha256Hex, StateName,
 };
 use crate::model::{
-    ApprovalBinding, Artifact, ClaimedTask, HarnessCommand, HarnessRequest, IdempotencyPolicy,
-    NetworkAccess, RetryPolicy, RunStatus, WorkspaceMode,
+    ApprovalBinding, ApprovalStatus, Artifact, ClaimedTask, HarnessCommand, HarnessRequest,
+    IdempotencyPolicy, NetworkAccess, RetryPolicy, RunStatus, WorkspaceMode,
 };
-use crate::ports::{ArtifactStore, NewArtifact, NextRunAction};
+use crate::ports::{ArtifactStore, NewArtifact, NextRunAction, RunStore};
 use factory_dsl::{
     NetworkPolicy, RetryRule, StateDef, TaskAction, TaskState, WorkflowDef, WorkspaceAccess,
 };
@@ -103,6 +103,7 @@ pub fn approval_decision_target(
 #[allow(clippy::too_many_lines)]
 pub async fn build_task_harness_request(
     step_timeout: Duration,
+    store: &dyn RunStore,
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
     task_state: &TaskState,
@@ -141,7 +142,7 @@ pub async fn build_task_harness_request(
             }
             let mut input_files = Vec::new();
             if *require_approval_binding {
-                let plan_artifact = verify_approval_binding(artifacts, claimed).await?;
+                let plan_artifact = verify_approval_binding(store, artifacts, claimed).await?;
                 input_files.push((plan_artifact.logical_path, plan_artifact.body));
             }
             load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
@@ -352,6 +353,7 @@ pub fn matching_catch_target<'a>(
 }
 
 async fn verify_approval_binding(
+    store: &dyn RunStore,
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
 ) -> Result<Artifact, StoreError> {
@@ -374,6 +376,37 @@ async fn verify_approval_binding(
             source: Some(Box::new(e)),
         })?;
 
+    // The binding carried in task input is untrusted: it must match an
+    // Approved approval recorded in the store for this run.
+    let approval = store
+        .get_latest_approval(claimed.run.id)
+        .await?
+        .ok_or_else(|| {
+            StoreError::Domain(DomainError::ApprovalBindingMismatch {
+                reason: format!("no approval request found for run `{}`", claimed.run.id),
+            })
+        })?;
+    if approval.run_id != claimed.run.id {
+        return Err(StoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "approval belongs to a different run".to_owned(),
+            },
+        ));
+    }
+    if approval.status != ApprovalStatus::Approved {
+        return Err(StoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: format!("approval `{}` is not approved", approval.id),
+            },
+        ));
+    }
+    if approval.binding != binding {
+        return Err(StoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "approval binding does not match task input binding".to_owned(),
+            },
+        ));
+    }
     if binding.base_commit_sha != claimed.run.base_commit_sha {
         return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
             reason: "base_commit_sha changed since approval".to_owned(),
@@ -385,6 +418,13 @@ async fn verify_approval_binding(
         }));
     }
     let plan_artifact = artifacts.get_artifact(binding.plan_artifact_id).await?;
+    if plan_artifact.run_id != claimed.run.id {
+        return Err(StoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "plan artifact belongs to a different run".to_owned(),
+            },
+        ));
+    }
     if plan_artifact.sha256 != binding.plan_sha256 {
         return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
             reason: "plan artifact sha256 does not match approval binding".to_owned(),
@@ -482,5 +522,199 @@ const fn map_network(policy: NetworkPolicy) -> NetworkAccess {
     match policy {
         NetworkPolicy::Disabled => NetworkAccess::Disabled,
         NetworkPolicy::Enabled => NetworkAccess::Enabled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{
+        ApprovalId, ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch,
+        RelativeArtifactPath, RevisionId, RunId, TaskId, WorkerId,
+    };
+    use crate::model::{
+        ApprovalDecision, ApprovalRequest, ArtifactSummary, AttemptErrorKind, AttemptStatus,
+        CostUsd, CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, RunEvent, RunLimits,
+        TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    };
+    use crate::ports::{
+        CompleteTaskTransition, FailTaskTransition, ScheduleRetryTransition, SweepReport,
+    };
+    use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
+
+    struct FakeStore {
+        latest_approval: Option<ApprovalRequest>,
+    }
+
+    #[async_trait]
+    impl RunStore for FakeStore {
+        async fn get_latest_approval(
+            &self,
+            _run_id: RunId,
+        ) -> Result<Option<ApprovalRequest>, StoreError> {
+            Ok(self.latest_approval.clone())
+        }
+        async fn create_run_idempotent(&self, _: &str, _: &IdempotencyKey, _: &CreateRunRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> { unimplemented!() }
+        async fn claim_next_task(&self, _: &WorkerId, _: Duration, _: DateTime<Utc>) -> Result<Option<ClaimedTask>, StoreError> { unimplemented!() }
+        async fn renew_lease(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: Duration, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn record_attempt_started(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: &ExternalExecutionId, _: DateTime<Utc>) -> Result<TaskAttempt, StoreError> { unimplemented!() }
+        async fn record_attempt_finished(&self, _: AttemptId, _: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn complete_task_fenced(&self, _: CompleteTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn schedule_retry_fenced(&self, _: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+        async fn sweep_maintenance(&self, _: DateTime<Utc>, _: u32) -> Result<SweepReport, StoreError> { unimplemented!() }
+        async fn decide_approval_idempotent(&self, _: &IdempotencyKey, _: RunId, _: &str, _: &ApprovalDecision, _: DateTime<Utc>) -> Result<ApprovalRequest, StoreError> { unimplemented!() }
+        async fn get_run(&self, _: RunId) -> Result<WorkflowRun, StoreError> { unimplemented!() }
+        async fn list_runs(&self, _: u32) -> Result<Vec<WorkflowRun>, StoreError> { unimplemented!() }
+        async fn list_tasks(&self, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> { unimplemented!() }
+        async fn list_events(&self, _: RunId, _: i64, _: u32) -> Result<Vec<RunEvent>, StoreError> { unimplemented!() }
+        async fn get_revision(&self, _: RevisionId) -> Result<WorkspaceRevision, StoreError> { unimplemented!() }
+    }
+
+    struct FakeArtifacts {
+        artifact: Artifact,
+    }
+
+    #[async_trait]
+    impl ArtifactStore for FakeArtifacts {
+        async fn get_artifact(&self, _: ArtifactId) -> Result<Artifact, StoreError> {
+            Ok(self.artifact.clone())
+        }
+        async fn put_artifact(&self, _: RunId, _: TaskId, _: RelativeArtifactPath, _: &str, _: Vec<u8>, _: DateTime<Utc>) -> Result<Artifact, StoreError> { unimplemented!() }
+        async fn list_artifacts(&self, _: RunId) -> Result<Vec<Artifact>, StoreError> { unimplemented!() }
+        async fn list_artifact_summaries(&self, _: RunId) -> Result<Vec<ArtifactSummary>, StoreError> { unimplemented!() }
+    }
+
+    fn fixture() -> (ClaimedTask, ApprovalBinding, Artifact) {
+        let now = Utc::now();
+        let run_id = RunId::new();
+        let workflow_sha256 = Sha256Hex::digest_bytes(b"yaml");
+        let plan_sha256 = Sha256Hex::digest_bytes(b"plan");
+        let binding = ApprovalBinding {
+            plan_artifact_id: ArtifactId::new(),
+            plan_sha256: plan_sha256.clone(),
+            base_commit_sha: "deadbeef".to_owned(),
+            workflow_sha256: workflow_sha256.clone(),
+        };
+        let run = WorkflowRun {
+            id: run_id,
+            workflow_name: "test".to_owned(),
+            workflow_yaml: "yaml".to_owned(),
+            workflow_sha256,
+            repo_url: "https://example.invalid/repo.git".to_owned(),
+            base_commit_sha: "deadbeef".to_owned(),
+            prompt: "noop".to_owned(),
+            verify_command: Vec::new(),
+            model: None,
+            status: RunStatus::Running,
+            limits: RunLimits::default(),
+            transitions_count: 0,
+            active_seconds: 0,
+            cost_usd: CostUsd::ZERO,
+            created_at: now,
+            updated_at: now,
+            wall_clock_deadline_at: now + chrono::Duration::hours(1),
+        };
+        let task = WorkflowTask {
+            id: TaskId::new(),
+            run_id,
+            state_name: StateName::parse("Implement").unwrap(),
+            visit_index: 1,
+            status: TaskStatus::Running,
+            idempotency_policy: IdempotencyPolicy::SafeToRepeat,
+            input_revision_id: None,
+            output_revision_id: None,
+            input_json: serde_json::json!({ "binding": binding }),
+            output_json: None,
+            lease_owner: None,
+            lease_epoch: LeaseEpoch::from_i64(1),
+            lease_expires_at: None,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let artifact = Artifact {
+            id: binding.plan_artifact_id,
+            run_id,
+            task_id: task.id,
+            logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
+            content_type: "text/markdown".to_owned(),
+            sha256: plan_sha256,
+            body: b"plan".to_vec(),
+            created_at: now,
+        };
+        (
+            ClaimedTask {
+                run,
+                task,
+                input_revision: None,
+                lease_owner: WorkerId::parse("worker-1.prod").unwrap(),
+                lease_epoch: LeaseEpoch::from_i64(1),
+            },
+            binding,
+            artifact,
+        )
+    }
+
+    fn approved_request(claimed: &ClaimedTask, binding: &ApprovalBinding) -> ApprovalRequest {
+        let now = Utc::now();
+        ApprovalRequest {
+            id: ApprovalId::new(),
+            run_id: claimed.run.id,
+            task_id: claimed.task.id,
+            binding: binding.clone(),
+            prompt: "approve?".to_owned(),
+            status: ApprovalStatus::Approved,
+            reviewer: Some("reviewer".to_owned()),
+            feedback: None,
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(1),
+            resolved_at: Some(now),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_approval_in_store_is_rejected() {
+        let (claimed, _, artifact) = fixture();
+        let store = FakeStore { latest_approval: None };
+        let artifacts = FakeArtifacts { artifact };
+        let err = verify_approval_binding(&store, &artifacts, &claimed)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Domain(DomainError::ApprovalBindingMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn approved_matching_approval_is_accepted() {
+        let (claimed, binding, artifact) = fixture();
+        let store = FakeStore {
+            latest_approval: Some(approved_request(&claimed, &binding)),
+        };
+        let artifacts = FakeArtifacts { artifact };
+        let verified = verify_approval_binding(&store, &artifacts, &claimed)
+            .await
+            .unwrap();
+        assert_eq!(verified.id, binding.plan_artifact_id);
+    }
+
+    #[tokio::test]
+    async fn plan_artifact_from_another_run_is_rejected() {
+        let (claimed, binding, mut artifact) = fixture();
+        artifact.run_id = RunId::new();
+        let store = FakeStore {
+            latest_approval: Some(approved_request(&claimed, &binding)),
+        };
+        let artifacts = FakeArtifacts { artifact };
+        let err = verify_approval_binding(&store, &artifacts, &claimed)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Domain(DomainError::ApprovalBindingMismatch { .. })
+        ));
     }
 }

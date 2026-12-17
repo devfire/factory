@@ -59,6 +59,7 @@ pub(super) async fn execute_dsl_task_state(
 
     let req = match dsl_exec::build_task_harness_request(
         deps.config.step_timeout,
+        deps.store.as_ref(),
         deps.artifacts.as_ref(),
         claimed,
         task_state,
