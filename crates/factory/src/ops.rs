@@ -16,6 +16,7 @@ use factory_core::worker::{Worker, WorkerConfig};
 use factory_harness::{BubblewrapConfig, BubblewrapRunner};
 use factory_store_pg::PgStore;
 use secrecy::SecretString;
+use sqlx::Executor;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +38,17 @@ async fn connect_pg_store(database_url: &str, auto_migrate: bool) -> Result<Arc<
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(10))
+        .idle_timeout(Duration::from_secs(600))
+        .max_lifetime(Duration::from_secs(1800))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                conn.execute(
+                    "SET statement_timeout = '30s'; SET lock_timeout = '10s'; SET idle_in_transaction_session_timeout = '30s'",
+                )
+                .await?;
+                Ok(())
+            })
+        })
         .connect(database_url)
         .await
         .context("failed to connect to PostgreSQL")?;

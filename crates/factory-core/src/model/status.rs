@@ -154,6 +154,7 @@ pub enum AttemptStatus {
     Completed,
     Failed,
     LeaseExpired,
+    Cancelled,
 }
 
 impl AttemptStatus {
@@ -164,6 +165,7 @@ impl AttemptStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::LeaseExpired => "lease_expired",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -177,6 +179,7 @@ impl TryFrom<&str> for AttemptStatus {
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
             "lease_expired" => Ok(Self::LeaseExpired),
+            "cancelled" => Ok(Self::Cancelled),
             other => Err(ParseEnumError {
                 kind: "attempt_status",
                 value: other.to_owned(),
@@ -231,6 +234,7 @@ mod tests {
             AttemptStatus::Completed,
             AttemptStatus::Failed,
             AttemptStatus::LeaseExpired,
+            AttemptStatus::Cancelled,
         ] {
             assert_eq!(AttemptStatus::try_from(s.as_db_str()).unwrap(), s);
         }

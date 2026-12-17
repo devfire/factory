@@ -6,7 +6,7 @@ use factory_core::ports::SweepReport;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{map_sqlx_err, push_event_tx};
+use crate::db::{is_retryable_store_error, map_sqlx_err, push_event_tx};
 use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow, encode_run_status};
 
 impl PgStore {
@@ -242,68 +242,122 @@ impl PgStore {
     }
 
     /// 4. Enforce run `wall_clock_deadline_at`.
+    ///
+    /// Candidates are selected without locking; each run is then enforced
+    /// in its own transaction with lock order approvals -> tasks -> runs
+    /// (the canonical order documented in db.rs), so this sweep cannot
+    /// deadlock other writers. Deadlock/serialization failures (40P01 /
+    /// 40001) retry up to 3 times.
     async fn enforce_wall_clock_deadlines(
         &self,
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let runs: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM workflow_runs WHERE status IN ('pending', 'running', 'waiting_approval') \
-             AND wall_clock_deadline_at <= $1 ORDER BY wall_clock_deadline_at ASC \
-             FOR UPDATE SKIP LOCKED LIMIT $2",
+             AND wall_clock_deadline_at <= $1 ORDER BY wall_clock_deadline_at ASC LIMIT $2",
         )
         .bind(now)
         .bind(limit)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
 
         for run_uuid in runs {
-            let rid = RunId::from_uuid(run_uuid);
-            sqlx::query(
-                "UPDATE workflow_runs SET status = 'timed_out', \
-                 status_detail_json = '{\"reason\":\"wall_clock_deadline_exceeded\"}'::jsonb, \
-                 updated_at = $1 WHERE id = $2",
-            )
-            .bind(now)
-            .bind(rid.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-            sqlx::query(
-                "UPDATE workflow_tasks SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, \
-                 lease_epoch = lease_epoch + 1, updated_at = $1 \
-                 WHERE run_id = $2 AND status IN ('blocked', 'ready', 'running', 'waiting_approval', 'retry_scheduled')",
-            )
-            .bind(now)
-            .bind(rid.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-            sqlx::query(
-                "UPDATE approval_requests SET status = 'timed_out', resolved_at = $1 \
-                 WHERE run_id = $2 AND status = 'pending'",
-            )
-            .bind(now)
-            .bind(rid.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-            push_event_tx(
-                &mut tx,
-                rid,
-                None,
-                "RunTimedOut",
-                serde_json::json!({"reason": "wall_clock_deadline_exceeded"}),
-                now,
-            )
-            .await?;
-            report.timed_out_runs += 1;
+            let mut attempt: u8 = 0;
+            loop {
+                match self
+                    .enforce_one_wall_clock_deadline(now, run_uuid)
+                    .await
+                {
+                    Ok(false) => break,
+                    Ok(true) => {
+                        report.timed_out_runs += 1;
+                        break;
+                    }
+                    Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
+                        attempt += 1;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
 
-        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
+    }
+
+    /// Enforces one wall-clock deadline in a single transaction.
+    /// Returns `false` when the run row is locked by another transaction
+    /// (skipped; a retry of the whole sweep will revisit it).
+    /// Locks in canonical order: approvals -> tasks -> run.
+    async fn enforce_one_wall_clock_deadline(
+        &self,
+        now: DateTime<Utc>,
+        run_uuid: Uuid,
+    ) -> Result<bool, StoreError> {
+        let rid = RunId::from_uuid(run_uuid);
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let _approval_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM approval_requests WHERE run_id = $1 AND status = 'pending' FOR UPDATE",
+        )
+        .bind(rid.as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let task_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM workflow_tasks WHERE run_id = $1 AND status IN ('blocked', 'ready', 'running', 'waiting_approval', 'retry_scheduled') FOR UPDATE",
+        )
+        .bind(rid.as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let locked_run: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM workflow_runs WHERE id = $1 AND status IN ('pending', 'running', 'waiting_approval') FOR UPDATE SKIP LOCKED",
+        )
+        .bind(rid.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if locked_run.is_none() {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE task_attempts SET status = $1, finished_at = $2 WHERE task_id = ANY($3) AND status = $4",
+        )
+        .bind(AttemptStatus::Cancelled.as_db_str())
+        .bind(now)
+        .bind(&task_ids)
+        .bind(AttemptStatus::Running.as_db_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "UPDATE workflow_tasks SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, lease_epoch = lease_epoch + 1, updated_at = $1 WHERE run_id = $2 AND status IN ('blocked', 'ready', 'running', 'waiting_approval', 'retry_scheduled')",
+        )
+        .bind(now)
+        .bind(rid.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "UPDATE approval_requests SET status = 'timed_out', resolved_at = $1 WHERE run_id = $2 AND status = 'pending'",
+        )
+        .bind(now)
+        .bind(rid.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'timed_out', status_detail_json = '{\"reason\":\"wall_clock_deadline_exceeded\"}'::jsonb, updated_at = $1 WHERE id = $2",
+        )
+        .bind(now)
+        .bind(rid.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        push_event_tx(&mut tx, rid, None, "RunTimedOut", serde_json::json!({"reason": "wall_clock_deadline_exceeded"}), now).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(true)
     }
 }

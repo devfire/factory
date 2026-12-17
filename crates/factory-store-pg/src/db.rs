@@ -28,6 +28,39 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
     }
 }
 
+/// SQLSTATEs where retrying the transaction can succeed (deadlock / serialization failure).
+pub(crate) fn is_retryable_sqlstate(code: &str) -> bool {
+    matches!(code, "40P01" | "40001")
+}
+
+fn is_retryable_sqlx_err(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|db_err| db_err.code())
+        .is_some_and(|code| is_retryable_sqlstate(code.as_ref()))
+}
+
+/// True when `err` is a deadlock/serialization failure that a transaction
+/// retry can resolve; other backend errors must not be retried blindly.
+pub(crate) fn is_retryable_store_error(err: &StoreError) -> bool {
+    match err {
+        StoreError::Backend { source, .. } => source
+            .as_deref()
+            .and_then(|e| e.downcast_ref::<sqlx::Error>())
+            .is_some_and(is_retryable_sqlx_err),
+        StoreError::RunNotFound(_)
+        | StoreError::TaskNotFound(_)
+        | StoreError::ApprovalNotFound(_)
+        | StoreError::ArtifactNotFound(_)
+        | StoreError::StaleLease { .. }
+        | StoreError::IdempotencyConflict { .. }
+        | StoreError::IdempotencyInProgress { .. }
+        | StoreError::InvalidTransition { .. }
+        | StoreError::BudgetExceeded { .. }
+        | StoreError::Domain(_)
+        | StoreError::Decode { .. } | _ => false,
+    }
+}
+
 pub(crate) fn map_row_decode_err(entity: &'static str) -> impl FnOnce(sqlx::Error) -> StoreError {
     move |err| StoreError::Decode {
         entity,
@@ -179,4 +212,17 @@ pub(crate) async fn complete_idempotency_tx<T: Serialize>(
     .await
     .map_err(map_sqlx_err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_deadlock_and_serialization_sqlstates_are_retryable() {
+        assert!(is_retryable_sqlstate("40P01"));
+        assert!(is_retryable_sqlstate("40001"));
+        assert!(!is_retryable_sqlstate("23505"));
+        assert!(!is_retryable_sqlstate("57P01"));
+    }
 }
