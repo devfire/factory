@@ -1,0 +1,115 @@
+use crate::ids::{
+    AttemptId, ExternalExecutionId, LeaseEpoch, RevisionId, RunId, Sha256Hex, StateName, TaskId,
+    WorkerId,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    AttemptErrorKind, AttemptStatus, CostUsd, IdempotencyPolicy, RunLimits, RunStatus, TaskStatus,
+    WorkspaceRevision,
+};
+
+/// Durable workflow run record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowRun {
+    pub id: RunId,
+    pub workflow_name: String,
+    pub workflow_yaml: String,
+    pub workflow_sha256: Sha256Hex,
+    pub repo_url: String,
+    pub base_commit_sha: String,
+    pub prompt: String,
+    pub verify_command: Vec<String>,
+    pub model: Option<String>,
+    pub status: RunStatus,
+    pub limits: RunLimits,
+    pub transitions_count: u32,
+    pub active_seconds: u64,
+    pub cost_usd: CostUsd,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub wall_clock_deadline_at: DateTime<Utc>,
+}
+
+/// Outcome of an idempotent creation operation, distinguishing a fresh write from a replay.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IdempotentOutcome<T> {
+    Created(T),
+    Replayed(T),
+}
+
+impl<T> IdempotentOutcome<T> {
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Created(v) | Self::Replayed(v) => v,
+        }
+    }
+
+    #[must_use]
+    pub const fn inner(&self) -> &T {
+        match self {
+            Self::Created(v) | Self::Replayed(v) => v,
+        }
+    }
+}
+
+/// Request to create a new workflow run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateRunRequest {
+    pub workflow_name: String,
+    pub workflow_yaml: String,
+    pub repo_url: String,
+    pub base_commit_sha: String,
+    pub prompt: String,
+    pub verify_command: Vec<String>,
+    pub model: Option<String>,
+    pub limits: RunLimits,
+}
+
+/// Durable schedulable task belonging to a workflow run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowTask {
+    pub id: TaskId,
+    pub run_id: RunId,
+    pub state_name: StateName,
+    pub visit_index: u32,
+    pub status: TaskStatus,
+    pub idempotency_policy: IdempotencyPolicy,
+    pub input_revision_id: Option<RevisionId>,
+    pub output_revision_id: Option<RevisionId>,
+    pub input_json: serde_json::Value,
+    pub output_json: Option<serde_json::Value>,
+    pub lease_owner: Option<WorkerId>,
+    pub lease_epoch: LeaseEpoch,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Claimed task handed to a worker along with its fencing lease.
+#[derive(Debug, Clone)]
+pub struct ClaimedTask {
+    pub run: WorkflowRun,
+    pub task: WorkflowTask,
+    pub input_revision: Option<WorkspaceRevision>,
+    pub lease_owner: WorkerId,
+    pub lease_epoch: LeaseEpoch,
+}
+
+/// Persisted execution intent & outcome for a single attempt of a task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskAttempt {
+    pub id: AttemptId,
+    pub task_id: TaskId,
+    pub attempt_number: u32,
+    pub external_execution_id: ExternalExecutionId,
+    pub status: AttemptStatus,
+    pub exit_code: Option<i32>,
+    pub cost_usd: Option<CostUsd>,
+    pub error_kind: Option<AttemptErrorKind>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
