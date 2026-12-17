@@ -25,6 +25,14 @@ pub enum DomainError {
     InvalidRunLimits { reason: String },
 }
 
+/// Error returned when parsing a database string representation of a domain enum fails.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("unknown {kind} `{value}`")]
+pub struct ParseEnumError {
+    pub kind: &'static str,
+    pub value: String,
+}
+
 /// Persistence and coordination errors returned by `RunStore` and `ArtifactStore`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -49,12 +57,29 @@ pub enum StoreError {
     BudgetExceeded { reason: String },
     #[error("domain validation failed: {0}")]
     Domain(#[from] DomainError),
+    #[error("storage row decode failed for {entity}: {message}")]
+    Decode {
+        entity: &'static str,
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
     #[error("storage backend error: {message}")]
     Backend {
         message: String,
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+}
+
+impl From<ParseEnumError> for StoreError {
+    fn from(err: ParseEnumError) -> Self {
+        Self::Decode {
+            entity: err.kind,
+            message: err.to_string(),
+            source: Some(Box::new(err)),
+        }
+    }
 }
 
 /// Harness execution errors classified into retryable vs terminal.

@@ -3,15 +3,13 @@ use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::ids::{IdempotencyKey, RunId, TaskId};
 use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus};
-use sqlx::Row;
-use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{
     IdempotencyClaim, claim_idempotency_tx, complete_idempotency_tx, fingerprint_json,
     map_sqlx_err, push_event_tx,
 };
-use crate::mapping::row_to_approval;
+use crate::mapping::{TaskStateInputRow, row_to_approval};
 
 impl PgStore {
     pub(crate) async fn decide_approval_idempotent_impl(
@@ -99,7 +97,7 @@ impl PgStore {
         approval.feedback = feedback_opt;
         approval.resolved_at = Some(now);
 
-        let gate_rev_row = sqlx::query(
+        let gate_rev = sqlx::query_as::<_, TaskStateInputRow>(
             "UPDATE workflow_tasks SET status = 'succeeded', updated_at = $1 \
              WHERE id = $2 RETURNING state_name, input_revision_id",
         )
@@ -108,17 +106,15 @@ impl PgStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        let gate_state_name: String =
-            gate_rev_row.try_get("state_name").map_err(map_sqlx_err)?;
-        let input_rev_id: Option<Uuid> =
-            gate_rev_row.try_get("input_revision_id").map_err(map_sqlx_err)?;
+        let gate_state_name = gate_rev.state_name;
+        let input_rev_id = gate_rev.input_revision_id;
 
-        let run_yaml_row = sqlx::query("SELECT workflow_yaml FROM workflow_runs WHERE id = $1")
-            .bind(run_id.as_uuid())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-        let workflow_yaml: String = run_yaml_row.try_get("workflow_yaml").map_err(map_sqlx_err)?;
+        let workflow_yaml: String =
+            sqlx::query_scalar("SELECT workflow_yaml FROM workflow_runs WHERE id = $1")
+                .bind(run_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
         let (workflow, _) = dsl_exec::parse_workflow(&workflow_yaml)?;
 
         let (approved, input_json, event_type) = match decision {
@@ -142,7 +138,7 @@ impl PgStore {
         let (next_state_name, next_policy) =
             dsl_exec::approval_decision_target(&workflow, &gate_state_name, approved)?;
 
-        let count_row = sqlx::query(
+        let cnt: i32 = sqlx::query_scalar(
             "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
              WHERE run_id = $1 AND state_name = $2",
         )
@@ -151,7 +147,6 @@ impl PgStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        let cnt: i32 = count_row.try_get("cnt").map_err(map_sqlx_err)?;
 
         let next_task_id = TaskId::new();
         sqlx::query(

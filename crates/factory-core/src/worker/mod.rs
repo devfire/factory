@@ -247,7 +247,8 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::IdempotencyInProgress { .. }
         | StoreError::InvalidTransition { .. }
         | StoreError::BudgetExceeded { .. }
-        | StoreError::Domain(_) => false,
+        | StoreError::Domain(_)
+        | StoreError::Decode { .. } => false,
     }
 }
 

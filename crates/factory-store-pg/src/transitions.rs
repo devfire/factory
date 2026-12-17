@@ -7,13 +7,13 @@ use factory_core::model::{ApprovalBinding, IdempotencyPolicy, RunLimits, RunStat
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, NextRunAction, ScheduleRetryTransition,
 };
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
 use crate::artifacts::insert_artifact_tx;
 use crate::db::{map_sqlx_err, push_event_tx};
-use crate::mapping::encode_run_status;
+use crate::mapping::{RunBudgetsRow, TaskStateInputRow, encode_run_status};
 
 struct RunMetricsDelta {
     run_id: RunId,
@@ -35,7 +35,7 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        let task_row = sqlx::query(
+        let task_row = sqlx::query_as::<_, TaskStateInputRow>(
             "SELECT state_name, input_revision_id FROM workflow_tasks \
              WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
              FOR UPDATE",
@@ -55,9 +55,8 @@ impl PgStore {
             });
         };
 
-        let state_name: String = task_row.try_get("state_name").map_err(map_sqlx_err)?;
-        let prev_input_rev: Option<Uuid> =
-            task_row.try_get("input_revision_id").map_err(map_sqlx_err)?;
+        let state_name = task_row.state_name;
+        let prev_input_rev = task_row.input_revision_id;
 
         for artifact in &transition.artifacts {
             insert_artifact_tx(&mut tx, transition.run_id, transition.task_id, artifact, now)
@@ -137,7 +136,7 @@ impl PgStore {
                 input_json,
                 use_output_revision,
             } => {
-                let count_row = sqlx::query(
+                let existing_visits: i32 = sqlx::query_scalar(
                     "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
                      WHERE run_id = $1 AND state_name = $2",
                 )
@@ -146,7 +145,6 @@ impl PgStore {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
-                let existing_visits: i32 = count_row.try_get("cnt").map_err(map_sqlx_err)?;
                 let repairs_used = u32::try_from(existing_visits).unwrap_or(u32::MAX);
                 if repairs_used > budgets.limits.max_repair_iterations() {
                     let reason = format!(
@@ -324,7 +322,7 @@ async fn apply_run_metrics_tx(
     metrics: &RunMetricsDelta,
     now: DateTime<Utc>,
 ) -> Result<UpdatedRunBudgets, StoreError> {
-    let row = sqlx::query(
+    let row = sqlx::query_as::<_, RunBudgetsRow>(
         "UPDATE workflow_runs \
          SET transitions_count = transitions_count + 1, \
              active_seconds = active_seconds + $1, \
@@ -340,19 +338,17 @@ async fn apply_run_metrics_tx(
     .await
     .map_err(map_sqlx_err)?;
 
-    let limits_json: serde_json::Value = row.try_get("limits_json").map_err(map_sqlx_err)?;
     let limits: RunLimits =
-        serde_json::from_value(limits_json).map_err(|e| StoreError::Backend {
+        serde_json::from_value(row.limits_json).map_err(|e| StoreError::Decode {
+            entity: "workflow_run",
             message: format!("invalid limits_json: {e}"),
             source: Some(Box::new(e)),
         })?;
-    let active_i64: i64 = row.try_get("active_seconds").map_err(map_sqlx_err)?;
-    let cost_usd: f64 = row.try_get("cost_usd").map_err(map_sqlx_err)?;
 
     Ok(UpdatedRunBudgets {
         limits,
-        active_seconds: u64::try_from(active_i64).unwrap_or(0),
-        cost_usd,
+        active_seconds: u64::try_from(row.active_seconds).unwrap_or(0),
+        cost_usd: row.cost_usd,
     })
 }
 

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{
     ApprovalId, ArtifactId, LeaseEpoch, RelativeArtifactPath, RevisionId, RunId, Sha256Hex,
@@ -7,11 +8,11 @@ use factory_core::model::{
     ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, IdempotencyPolicy,
     RunEvent, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
-use sqlx::Row;
+use sqlx::FromRow;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
-use crate::db::map_sqlx_err;
+use crate::db::map_row_decode_err;
 
 pub(crate) fn encode_run_status(status: &RunStatus) -> (&'static str, serde_json::Value) {
     match status {
@@ -45,7 +46,8 @@ pub(crate) fn decode_run_status(
             let approval_id = detail
                 .get("approval_id")
                 .and_then(|v| serde_json::from_value::<ApprovalId>(v.clone()).ok())
-                .ok_or_else(|| StoreError::Backend {
+                .ok_or_else(|| StoreError::Decode {
+                    entity: "run_status",
                     message: "waiting_approval row missing approval_id in status_detail_json"
                         .to_owned(),
                     source: None,
@@ -71,217 +73,324 @@ pub(crate) fn decode_run_status(
         }
         "cancelled" => Ok(RunStatus::Cancelled),
         "timed_out" => Ok(RunStatus::TimedOut),
-        other => Err(StoreError::Backend {
+        other => Err(StoreError::Decode {
+            entity: "run_status",
             message: format!("unknown run status `{other}`"),
             source: None,
         }),
     }
 }
 
-pub(crate) fn row_to_run(row: &PgRow) -> Result<WorkflowRun, StoreError> {
-    let id: Uuid = row.try_get("id").map_err(map_sqlx_err)?;
-    let workflow_sha_str: String = row.try_get("workflow_sha256").map_err(map_sqlx_err)?;
-    let status_str: String = row.try_get("status").map_err(map_sqlx_err)?;
-    let detail_json: serde_json::Value = row.try_get("status_detail_json").map_err(map_sqlx_err)?;
-    let limits_json: serde_json::Value = row.try_get("limits_json").map_err(map_sqlx_err)?;
-    let verify_json: serde_json::Value =
-        row.try_get("verify_command_json").map_err(map_sqlx_err)?;
-    let transitions_i32: i32 = row.try_get("transitions_count").map_err(map_sqlx_err)?;
-    let active_i64: i64 = row.try_get("active_seconds").map_err(map_sqlx_err)?;
+#[derive(FromRow)]
+pub(crate) struct IdempotencyKeyRow {
+    pub request_fingerprint: String,
+    pub state: String,
+    pub response_json: Option<serde_json::Value>,
+}
 
+#[derive(FromRow)]
+pub(crate) struct TaskStateInputRow {
+    pub state_name: String,
+    pub input_revision_id: Option<Uuid>,
+}
+
+#[derive(FromRow)]
+pub(crate) struct RunBudgetsRow {
+    pub limits_json: serde_json::Value,
+    pub active_seconds: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(FromRow)]
+pub(crate) struct ExpiredLeaseRow {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub idempotency_policy: String,
+}
+
+#[derive(FromRow)]
+pub(crate) struct DueTaskRow {
+    pub id: Uuid,
+    pub run_id: Uuid,
+}
+
+#[derive(FromRow)]
+pub(crate) struct ExpiredApprovalRow {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub task_id: Uuid,
+}
+
+#[derive(FromRow)]
+struct RunRow {
+    id: Uuid,
+    workflow_name: String,
+    workflow_yaml: String,
+    workflow_sha256: String,
+    repo_url: String,
+    base_commit_sha: String,
+    prompt: String,
+    verify_command_json: serde_json::Value,
+    model: Option<String>,
+    status: String,
+    status_detail_json: serde_json::Value,
+    limits_json: serde_json::Value,
+    transitions_count: i32,
+    active_seconds: i64,
+    cost_usd: f64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    wall_clock_deadline_at: DateTime<Utc>,
+}
+
+pub(crate) fn row_to_run(row: &PgRow) -> Result<WorkflowRun, StoreError> {
+    let r = RunRow::from_row(row).map_err(map_row_decode_err("workflow_run"))?;
     let limits: RunLimits =
-        serde_json::from_value(limits_json).map_err(|e| StoreError::Backend {
+        serde_json::from_value(r.limits_json).map_err(|e| StoreError::Decode {
+            entity: "workflow_run",
             message: format!("invalid limits_json: {e}"),
             source: Some(Box::new(e)),
         })?;
     let verify_command: Vec<String> =
-        serde_json::from_value(verify_json).map_err(|e| StoreError::Backend {
+        serde_json::from_value(r.verify_command_json).map_err(|e| StoreError::Decode {
+            entity: "workflow_run",
             message: format!("invalid verify_command_json: {e}"),
             source: Some(Box::new(e)),
         })?;
-
     Ok(WorkflowRun {
-        id: RunId::from_uuid(id),
-        workflow_name: row.try_get("workflow_name").map_err(map_sqlx_err)?,
-        workflow_yaml: row.try_get("workflow_yaml").map_err(map_sqlx_err)?,
-        workflow_sha256: Sha256Hex::parse(&workflow_sha_str)?,
-        repo_url: row.try_get("repo_url").map_err(map_sqlx_err)?,
-        base_commit_sha: row.try_get("base_commit_sha").map_err(map_sqlx_err)?,
-        prompt: row.try_get("prompt").map_err(map_sqlx_err)?,
+        id: RunId::from_uuid(r.id),
+        workflow_name: r.workflow_name,
+        workflow_yaml: r.workflow_yaml,
+        workflow_sha256: Sha256Hex::parse(&r.workflow_sha256)?,
+        repo_url: r.repo_url,
+        base_commit_sha: r.base_commit_sha,
+        prompt: r.prompt,
         verify_command,
-        model: row.try_get("model").map_err(map_sqlx_err)?,
-        status: decode_run_status(&status_str, &detail_json)?,
+        model: r.model,
+        status: decode_run_status(&r.status, &r.status_detail_json)?,
         limits,
-        transitions_count: u32::try_from(transitions_i32).unwrap_or(0),
-        active_seconds: u64::try_from(active_i64).unwrap_or(0),
-        cost_usd: row.try_get("cost_usd").map_err(map_sqlx_err)?,
-        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
-        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
-        wall_clock_deadline_at: row
-            .try_get("wall_clock_deadline_at")
-            .map_err(map_sqlx_err)?,
+        transitions_count: u32::try_from(r.transitions_count).unwrap_or(0),
+        active_seconds: u64::try_from(r.active_seconds).unwrap_or(0),
+        cost_usd: r.cost_usd,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        wall_clock_deadline_at: r.wall_clock_deadline_at,
     })
+}
+
+#[derive(FromRow)]
+struct TaskRow {
+    id: Uuid,
+    run_id: Uuid,
+    state_name: String,
+    visit_index: i32,
+    status: String,
+    idempotency_policy: String,
+    input_revision_id: Option<Uuid>,
+    output_revision_id: Option<Uuid>,
+    input_json: serde_json::Value,
+    output_json: Option<serde_json::Value>,
+    lease_owner: Option<String>,
+    lease_epoch: i64,
+    lease_expires_at: Option<DateTime<Utc>>,
+    next_run_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TaskRow {
+    fn into_domain(self) -> Result<WorkflowTask, StoreError> {
+        let status = TaskStatus::try_from(self.status.as_str())?;
+        let idempotency_policy = IdempotencyPolicy::try_from(self.idempotency_policy.as_str())?;
+        let lease_owner = self
+            .lease_owner
+            .as_deref()
+            .map(WorkerId::parse)
+            .transpose()?;
+        Ok(WorkflowTask {
+            id: TaskId::from_uuid(self.id),
+            run_id: RunId::from_uuid(self.run_id),
+            state_name: StateName::parse(&self.state_name)?,
+            visit_index: u32::try_from(self.visit_index).unwrap_or(1),
+            status,
+            idempotency_policy,
+            input_revision_id: self.input_revision_id.map(RevisionId::from_uuid),
+            output_revision_id: self.output_revision_id.map(RevisionId::from_uuid),
+            input_json: self.input_json,
+            output_json: self.output_json,
+            lease_owner,
+            lease_epoch: LeaseEpoch::from_i64(self.lease_epoch),
+            lease_expires_at: self.lease_expires_at,
+            next_run_at: self.next_run_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
 }
 
 pub(crate) fn row_to_task(row: &PgRow) -> Result<WorkflowTask, StoreError> {
-    let id: Uuid = row.try_get("id").map_err(map_sqlx_err)?;
-    let run_id: Uuid = row.try_get("run_id").map_err(map_sqlx_err)?;
-    let state_str: String = row.try_get("state_name").map_err(map_sqlx_err)?;
-    let visit_i32: i32 = row.try_get("visit_index").map_err(map_sqlx_err)?;
-    let status_str: String = row.try_get("status").map_err(map_sqlx_err)?;
-    let policy_str: String = row.try_get("idempotency_policy").map_err(map_sqlx_err)?;
-    let input_rev: Option<Uuid> = row.try_get("input_revision_id").map_err(map_sqlx_err)?;
-    let output_rev: Option<Uuid> = row.try_get("output_revision_id").map_err(map_sqlx_err)?;
-    let lease_owner_raw: Option<String> = row.try_get("lease_owner").map_err(map_sqlx_err)?;
-    let lease_epoch_i64: i64 = row.try_get("lease_epoch").map_err(map_sqlx_err)?;
+    TaskRow::from_row(row)
+        .map_err(map_row_decode_err("workflow_task"))?
+        .into_domain()
+}
 
-    let status = TaskStatus::from_db_str(&status_str).ok_or_else(|| StoreError::Backend {
-        message: format!("unknown task status `{status_str}`"),
-        source: None,
-    })?;
-    let idempotency_policy = match policy_str.as_str() {
-        "safe_to_repeat" => IdempotencyPolicy::SafeToRepeat,
-        "requires_reconciliation" => IdempotencyPolicy::RequiresReconciliation,
-        other => {
-            return Err(StoreError::Backend {
-                message: format!("unknown idempotency_policy `{other}`"),
-                source: None,
-            });
-        }
-    };
-    let lease_owner = match lease_owner_raw {
-        Some(raw) => Some(WorkerId::parse(&raw)?),
-        None => None,
-    };
-
-    Ok(WorkflowTask {
-        id: TaskId::from_uuid(id),
-        run_id: RunId::from_uuid(run_id),
-        state_name: StateName::parse(&state_str)?,
-        visit_index: u32::try_from(visit_i32).unwrap_or(1),
-        status,
-        idempotency_policy,
-        input_revision_id: input_rev.map(RevisionId::from_uuid),
-        output_revision_id: output_rev.map(RevisionId::from_uuid),
-        input_json: row.try_get("input_json").map_err(map_sqlx_err)?,
-        output_json: row.try_get("output_json").map_err(map_sqlx_err)?,
-        lease_owner,
-        lease_epoch: LeaseEpoch::from_i64(lease_epoch_i64),
-        lease_expires_at: row.try_get("lease_expires_at").map_err(map_sqlx_err)?,
-        next_run_at: row.try_get("next_run_at").map_err(map_sqlx_err)?,
-        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
-        updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
-    })
+#[derive(FromRow)]
+struct RevisionRow {
+    id: Uuid,
+    run_id: Uuid,
+    repo_url: String,
+    base_commit_sha: String,
+    revision_ref: String,
+    parent_revision_id: Option<Uuid>,
+    created_by_task_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
 }
 
 pub(crate) fn row_to_revision(row: &PgRow) -> Result<WorkspaceRevision, StoreError> {
-    let id: Uuid = row.try_get("id").map_err(map_sqlx_err)?;
-    let run_id: Uuid = row.try_get("run_id").map_err(map_sqlx_err)?;
-    let parent_id: Option<Uuid> = row.try_get("parent_revision_id").map_err(map_sqlx_err)?;
-    let created_by: Option<Uuid> = row.try_get("created_by_task_id").map_err(map_sqlx_err)?;
+    let r = RevisionRow::from_row(row).map_err(map_row_decode_err("workspace_revision"))?;
     Ok(WorkspaceRevision {
-        id: RevisionId::from_uuid(id),
-        run_id: RunId::from_uuid(run_id),
-        repo_url: row.try_get("repo_url").map_err(map_sqlx_err)?,
-        base_commit_sha: row.try_get("base_commit_sha").map_err(map_sqlx_err)?,
-        revision_ref: row.try_get("revision_ref").map_err(map_sqlx_err)?,
-        parent_revision_id: parent_id.map(RevisionId::from_uuid),
-        created_by_task_id: created_by.map(TaskId::from_uuid),
-        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        id: RevisionId::from_uuid(r.id),
+        run_id: RunId::from_uuid(r.run_id),
+        repo_url: r.repo_url,
+        base_commit_sha: r.base_commit_sha,
+        revision_ref: r.revision_ref,
+        parent_revision_id: r.parent_revision_id.map(RevisionId::from_uuid),
+        created_by_task_id: r.created_by_task_id.map(TaskId::from_uuid),
+        created_at: r.created_at,
     })
+}
+
+#[derive(FromRow)]
+struct ApprovalRow {
+    id: Uuid,
+    run_id: Uuid,
+    task_id: Uuid,
+    plan_artifact_id: Uuid,
+    plan_sha256: String,
+    base_commit_sha: String,
+    workflow_sha256: String,
+    prompt: String,
+    status: String,
+    reviewer: Option<String>,
+    feedback: Option<String>,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    resolved_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) fn row_to_approval(row: &PgRow) -> Result<ApprovalRequest, StoreError> {
-    let id: Uuid = row.try_get("id").map_err(map_sqlx_err)?;
-    let run_id: Uuid = row.try_get("run_id").map_err(map_sqlx_err)?;
-    let task_id: Uuid = row.try_get("task_id").map_err(map_sqlx_err)?;
-    let plan_artifact_id: Uuid = row.try_get("plan_artifact_id").map_err(map_sqlx_err)?;
-    let plan_sha: String = row.try_get("plan_sha256").map_err(map_sqlx_err)?;
-    let wf_sha: String = row.try_get("workflow_sha256").map_err(map_sqlx_err)?;
-    let status_str: String = row.try_get("status").map_err(map_sqlx_err)?;
-
-    let status = ApprovalStatus::from_db_str(&status_str).ok_or_else(|| StoreError::Backend {
-        message: format!("unknown approval status `{status_str}`"),
-        source: None,
-    })?;
-
+    let r = ApprovalRow::from_row(row).map_err(map_row_decode_err("approval_request"))?;
+    let status = ApprovalStatus::try_from(r.status.as_str())?;
     Ok(ApprovalRequest {
-        id: ApprovalId::from_uuid(id),
-        run_id: RunId::from_uuid(run_id),
-        task_id: TaskId::from_uuid(task_id),
+        id: ApprovalId::from_uuid(r.id),
+        run_id: RunId::from_uuid(r.run_id),
+        task_id: TaskId::from_uuid(r.task_id),
         binding: ApprovalBinding {
-            plan_artifact_id: ArtifactId::from_uuid(plan_artifact_id),
-            plan_sha256: Sha256Hex::parse(&plan_sha)?,
-            base_commit_sha: row.try_get("base_commit_sha").map_err(map_sqlx_err)?,
-            workflow_sha256: Sha256Hex::parse(&wf_sha)?,
+            plan_artifact_id: ArtifactId::from_uuid(r.plan_artifact_id),
+            plan_sha256: Sha256Hex::parse(&r.plan_sha256)?,
+            base_commit_sha: r.base_commit_sha,
+            workflow_sha256: Sha256Hex::parse(&r.workflow_sha256)?,
         },
-        prompt: row.try_get("prompt").map_err(map_sqlx_err)?,
+        prompt: r.prompt,
         status,
-        reviewer: row.try_get("reviewer").map_err(map_sqlx_err)?,
-        feedback: row.try_get("feedback").map_err(map_sqlx_err)?,
-        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
-        expires_at: row.try_get("expires_at").map_err(map_sqlx_err)?,
-        resolved_at: row.try_get("resolved_at").map_err(map_sqlx_err)?,
+        reviewer: r.reviewer,
+        feedback: r.feedback,
+        created_at: r.created_at,
+        expires_at: r.expires_at,
+        resolved_at: r.resolved_at,
     })
+}
+
+#[derive(FromRow)]
+struct EventRow {
+    seq: i64,
+    run_id: Uuid,
+    task_id: Option<Uuid>,
+    event_type: String,
+    payload_json: serde_json::Value,
+    created_at: DateTime<Utc>,
 }
 
 pub(crate) fn row_to_event(row: &PgRow) -> Result<RunEvent, StoreError> {
-    let run_uuid: Uuid = row.try_get("run_id").map_err(map_sqlx_err)?;
-    let task_uuid: Option<Uuid> = row.try_get("task_id").map_err(map_sqlx_err)?;
+    let r = EventRow::from_row(row).map_err(map_row_decode_err("run_event"))?;
     Ok(RunEvent {
-        seq: row.try_get("seq").map_err(map_sqlx_err)?,
-        run_id: RunId::from_uuid(run_uuid),
-        task_id: task_uuid.map(TaskId::from_uuid),
-        event_type: row.try_get("event_type").map_err(map_sqlx_err)?,
-        payload_json: row.try_get("payload_json").map_err(map_sqlx_err)?,
-        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        seq: r.seq,
+        run_id: RunId::from_uuid(r.run_id),
+        task_id: r.task_id.map(TaskId::from_uuid),
+        event_type: r.event_type,
+        payload_json: r.payload_json,
+        created_at: r.created_at,
     })
+}
+
+#[derive(FromRow)]
+struct ArtifactRow {
+    id: Uuid,
+    run_id: Uuid,
+    task_id: Uuid,
+    logical_path: String,
+    content_type: String,
+    sha256: String,
+    body: Vec<u8>,
+    created_at: DateTime<Utc>,
 }
 
 pub(crate) fn row_to_artifact(row: &PgRow) -> Result<Artifact, StoreError> {
-    let id_uuid: Uuid = row.try_get("id").map_err(map_sqlx_err)?;
-    let run_uuid: Uuid = row.try_get("run_id").map_err(map_sqlx_err)?;
-    let task_uuid: Uuid = row.try_get("task_id").map_err(map_sqlx_err)?;
-    let path_str: String = row.try_get("logical_path").map_err(map_sqlx_err)?;
-    let sha_str: String = row.try_get("sha256").map_err(map_sqlx_err)?;
+    let r = ArtifactRow::from_row(row).map_err(map_row_decode_err("artifact"))?;
     Ok(Artifact {
-        id: ArtifactId::from_uuid(id_uuid),
-        run_id: RunId::from_uuid(run_uuid),
-        task_id: TaskId::from_uuid(task_uuid),
-        logical_path: RelativeArtifactPath::parse(&path_str)?,
-        content_type: row.try_get("content_type").map_err(map_sqlx_err)?,
-        sha256: Sha256Hex::parse(&sha_str)?,
-        body: row.try_get("body").map_err(map_sqlx_err)?,
-        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+        id: ArtifactId::from_uuid(r.id),
+        run_id: RunId::from_uuid(r.run_id),
+        task_id: TaskId::from_uuid(r.task_id),
+        logical_path: RelativeArtifactPath::parse(&r.logical_path)?,
+        content_type: r.content_type,
+        sha256: Sha256Hex::parse(&r.sha256)?,
+        body: r.body,
+        created_at: r.created_at,
     })
 }
 
+#[derive(FromRow)]
+struct ArtifactSummaryRow {
+    id: Uuid,
+    run_id: Uuid,
+    task_id: Uuid,
+    logical_path: String,
+    content_type: String,
+    sha256: String,
+    size_bytes: i32,
+    created_at: DateTime<Utc>,
+}
+
+impl ArtifactSummaryRow {
+    fn into_domain(self) -> Result<ArtifactSummary, StoreError> {
+        let size_bytes = u64::try_from(self.size_bytes).map_err(|_| StoreError::Decode {
+            entity: "artifact_summary",
+            message: format!("negative artifact size_bytes: {}", self.size_bytes),
+            source: None,
+        })?;
+        Ok(ArtifactSummary {
+            id: ArtifactId::from_uuid(self.id),
+            run_id: RunId::from_uuid(self.run_id),
+            task_id: TaskId::from_uuid(self.task_id),
+            logical_path: RelativeArtifactPath::parse(&self.logical_path)?,
+            content_type: self.content_type,
+            sha256: Sha256Hex::parse(&self.sha256)?,
+            size_bytes,
+            created_at: self.created_at,
+        })
+    }
+}
+
 pub(crate) fn row_to_artifact_summary(row: &PgRow) -> Result<ArtifactSummary, StoreError> {
-    let id_uuid: Uuid = row.try_get("id").map_err(map_sqlx_err)?;
-    let run_uuid: Uuid = row.try_get("run_id").map_err(map_sqlx_err)?;
-    let task_uuid: Uuid = row.try_get("task_id").map_err(map_sqlx_err)?;
-    let path_str: String = row.try_get("logical_path").map_err(map_sqlx_err)?;
-    let sha_str: String = row.try_get("sha256").map_err(map_sqlx_err)?;
-    let size_i32: i32 = row.try_get("size_bytes").map_err(map_sqlx_err)?;
-    let size_bytes = u64::try_from(size_i32).map_err(|_| StoreError::Backend {
-        message: format!("negative artifact size_bytes: {size_i32}"),
-        source: None,
-    })?;
-    Ok(ArtifactSummary {
-        id: ArtifactId::from_uuid(id_uuid),
-        run_id: RunId::from_uuid(run_uuid),
-        task_id: TaskId::from_uuid(task_uuid),
-        logical_path: RelativeArtifactPath::parse(&path_str)?,
-        content_type: row.try_get("content_type").map_err(map_sqlx_err)?,
-        sha256: Sha256Hex::parse(&sha_str)?,
-        size_bytes,
-        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
-    })
+    ArtifactSummaryRow::from_row(row)
+        .map_err(map_row_decode_err("artifact_summary"))?
+        .into_domain()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::map_sqlx_err;
 
     #[test]
     fn run_status_roundtrips() {
@@ -307,7 +416,63 @@ mod tests {
 
     #[test]
     fn decode_run_status_rejects_unknown_and_missing_approval_id() {
-        assert!(decode_run_status("bogus", &serde_json::json!({})).is_err());
-        assert!(decode_run_status("waiting_approval", &serde_json::json!({})).is_err());
+        assert!(matches!(
+            decode_run_status("bogus", &serde_json::json!({})),
+            Err(StoreError::Decode {
+                entity: "run_status",
+                ..
+            })
+        ));
+        assert!(matches!(
+            decode_run_status("waiting_approval", &serde_json::json!({})),
+            Err(StoreError::Decode {
+                entity: "run_status",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn decode_errors_surface_typed_store_error() {
+        assert!(matches!(
+            StoreError::from(TaskStatus::try_from("corrupt_status").unwrap_err()),
+            StoreError::Decode {
+                entity: "task_status",
+                ..
+            }
+        ));
+        assert!(matches!(
+            StoreError::from(IdempotencyPolicy::try_from("bogus").unwrap_err()),
+            StoreError::Decode {
+                entity: "idempotency_policy",
+                ..
+            }
+        ));
+        assert!(matches!(
+            StoreError::from(ApprovalStatus::try_from("bogus").unwrap_err()),
+            StoreError::Decode {
+                entity: "approval_status",
+                ..
+            }
+        ));
+        let bad_size = ArtifactSummaryRow {
+            id: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            logical_path: "plan.md".to_owned(),
+            content_type: "text/markdown".to_owned(),
+            sha256: "a".repeat(64),
+            size_bytes: -1,
+            created_at: Utc::now(),
+        };
+        assert!(matches!(
+            bad_size.into_domain(),
+            Err(StoreError::Decode {
+                entity: "artifact_summary",
+                ..
+            })
+        ));
+        let col_err = map_sqlx_err(sqlx::Error::ColumnNotFound("renamed_col".to_owned()));
+        assert!(matches!(col_err, StoreError::Decode { .. }));
     }
 }

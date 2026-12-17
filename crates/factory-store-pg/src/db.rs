@@ -3,11 +3,35 @@ use factory_core::error::StoreError;
 use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, TaskId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Postgres, Transaction};
+
+use crate::mapping::IdempotencyKeyRow;
 
 pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
-    StoreError::Backend {
-        message: format!("postgres error: {err}"),
+    if matches!(
+        err,
+        sqlx::Error::ColumnNotFound(_)
+            | sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::ColumnIndexOutOfBounds { .. }
+            | sqlx::Error::Decode(_)
+    ) {
+        StoreError::Decode {
+            entity: "pg_row",
+            message: err.to_string(),
+            source: Some(Box::new(err)),
+        }
+    } else {
+        StoreError::Backend {
+            message: format!("postgres error: {err}"),
+            source: Some(Box::new(err)),
+        }
+    }
+}
+
+pub(crate) fn map_row_decode_err(entity: &'static str) -> impl FnOnce(sqlx::Error) -> StoreError {
+    move |err| StoreError::Decode {
+        entity,
+        message: err.to_string(),
         source: Some(Box::new(err)),
     }
 }
@@ -78,7 +102,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
         return Ok(IdempotencyClaim::Claimed);
     }
 
-    let existing = sqlx::query(
+    let existing = sqlx::query_as::<_, IdempotencyKeyRow>(
         "SELECT request_fingerprint, state, response_json \
          FROM idempotency_keys WHERE scope = $1 AND key = $2",
     )
@@ -88,26 +112,22 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
     .await
     .map_err(map_sqlx_err)?;
 
-    let existing_fp: String = existing
-        .try_get("request_fingerprint")
-        .map_err(map_sqlx_err)?;
-    if existing_fp != fingerprint.as_str() {
+    if existing.request_fingerprint != fingerprint.as_str() {
         return Err(StoreError::IdempotencyConflict {
             scope: scope.to_owned(),
             key: idempotency_key.as_str().to_owned(),
         });
     }
 
-    let state: String = existing.try_get("state").map_err(map_sqlx_err)?;
-    let resp: Option<serde_json::Value> = existing.try_get("response_json").map_err(map_sqlx_err)?;
-    if state == "completed" {
-        if let Some(val) = resp {
-            let cached: T = serde_json::from_value(val).map_err(|e| StoreError::Backend {
-                message: format!("cached {cached_label} decode failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
-            return Ok(IdempotencyClaim::Replay(cached));
-        }
+    if existing.state == "completed"
+        && let Some(val) = existing.response_json
+    {
+        let cached: T = serde_json::from_value(val).map_err(|e| StoreError::Decode {
+            entity: "idempotency_key",
+            message: format!("cached {cached_label} decode failed: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+        return Ok(IdempotencyClaim::Replay(cached));
     }
 
     Err(StoreError::IdempotencyInProgress {

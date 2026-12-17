@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
 use factory_core::model::{ClaimedTask, RunLimits, RunStatus, TaskAttempt, TaskStatus};
-use sqlx::Row;
+use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
@@ -157,7 +157,7 @@ impl PgStore {
     ) -> Result<TaskAttempt, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        let owner_row = sqlx::query(
+        let owner_run_id: Option<Uuid> = sqlx::query_scalar(
             "SELECT run_id FROM workflow_tasks \
              WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
              FOR UPDATE",
@@ -169,31 +169,30 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        let Some(owner_row) = owner_row else {
+        let Some(owner_run_id) = owner_run_id else {
             tx.rollback().await.map_err(map_sqlx_err)?;
             return Err(StoreError::StaleLease {
                 task_id,
                 expected: lease_epoch,
             });
         };
-        let run_id = RunId::from_uuid(owner_row.try_get("run_id").map_err(map_sqlx_err)?);
+        let run_id = RunId::from_uuid(owner_run_id);
 
         // Lock the parent run row so concurrent attempt starts cannot race past the cap.
-        let run_limits_row =
-            sqlx::query("SELECT limits_json FROM workflow_runs WHERE id = $1 FOR UPDATE")
+        let limits_json: serde_json::Value =
+            sqlx::query_scalar("SELECT limits_json FROM workflow_runs WHERE id = $1 FOR UPDATE")
                 .bind(run_id.as_uuid())
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
-        let limits_json: serde_json::Value =
-            run_limits_row.try_get("limits_json").map_err(map_sqlx_err)?;
         let limits: RunLimits =
-            serde_json::from_value(limits_json).map_err(|e| StoreError::Backend {
+            serde_json::from_value(limits_json).map_err(|e| StoreError::Decode {
+                entity: "workflow_run",
                 message: format!("invalid limits_json: {e}"),
                 source: Some(Box::new(e)),
             })?;
 
-        let run_attempts_row = sqlx::query(
+        let run_attempts: i32 = sqlx::query_scalar(
             "SELECT COUNT(*)::int AS cnt \
              FROM task_attempts a \
              JOIN workflow_tasks t ON t.id = a.task_id \
@@ -203,7 +202,6 @@ impl PgStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        let run_attempts: i32 = run_attempts_row.try_get("cnt").map_err(map_sqlx_err)?;
         let used_invocations = u32::try_from(run_attempts).unwrap_or(u32::MAX);
         if used_invocations >= limits.max_agent_invocations() {
             let reason = format!(
@@ -255,13 +253,12 @@ impl PgStore {
             return Err(StoreError::BudgetExceeded { reason });
         }
 
-        let count_row =
-            sqlx::query("SELECT COUNT(*)::int AS cnt FROM task_attempts WHERE task_id = $1")
+        let cnt: i32 =
+            sqlx::query_scalar("SELECT COUNT(*)::int AS cnt FROM task_attempts WHERE task_id = $1")
                 .bind(task_id.as_uuid())
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
-        let cnt: i32 = count_row.try_get("cnt").map_err(map_sqlx_err)?;
         let attempt_num_i32 = cnt.saturating_add(1);
         let attempt_id = AttemptId::new();
 

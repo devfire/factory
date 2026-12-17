@@ -167,6 +167,28 @@ impl ApiError {
                 www_authenticate_bearer: false,
             },
             StoreError::Domain(domain_err) => Self::unprocessable(domain_err.to_string()),
+            StoreError::Decode {
+                entity,
+                message,
+                source,
+            } => {
+                error!(
+                    error.entity = entity,
+                    error.message = %message,
+                    error.source = ?source,
+                    request_id = request_id.as_deref().unwrap_or(""),
+                    "storage row decode error"
+                );
+                Self {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    error_type: "urn:factory:error:internal",
+                    title: "Internal Server Error",
+                    detail: "an internal storage error occurred".to_owned(),
+                    request_id: None,
+                    retry_after_secs: None,
+                    www_authenticate_bearer: false,
+                }
+            }
             StoreError::Backend { message, source } => {
                 error!(
                     error.message = %message,

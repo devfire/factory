@@ -1,4 +1,4 @@
-use crate::error::DomainError;
+use crate::error::{DomainError, ParseEnumError};
 use crate::ids::{
     ApprovalId, ArtifactId, AttemptId, ExternalExecutionId, LeaseEpoch, RelativeArtifactPath,
     RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
@@ -68,20 +68,27 @@ impl TaskStatus {
             Self::Cancelled => "cancelled",
         }
     }
+}
 
-    pub fn from_db_str(s: &str) -> Option<Self> {
+impl TryFrom<&str> for TaskStatus {
+    type Error = ParseEnumError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
         match s {
-            "blocked" => Some(Self::Blocked),
-            "ready" => Some(Self::Ready),
-            "running" => Some(Self::Running),
-            "waiting_approval" => Some(Self::WaitingApproval),
-            "succeeded" => Some(Self::Succeeded),
-            "failed" => Some(Self::Failed),
-            "retry_scheduled" => Some(Self::RetryScheduled),
-            "recovering" => Some(Self::Recovering),
-            "outcome_unknown" => Some(Self::OutcomeUnknown),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
+            "blocked" => Ok(Self::Blocked),
+            "ready" => Ok(Self::Ready),
+            "running" => Ok(Self::Running),
+            "waiting_approval" => Ok(Self::WaitingApproval),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "retry_scheduled" => Ok(Self::RetryScheduled),
+            "recovering" => Ok(Self::Recovering),
+            "outcome_unknown" => Ok(Self::OutcomeUnknown),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(ParseEnumError {
+                kind: "task_status",
+                value: other.to_owned(),
+            }),
         }
     }
 }
@@ -109,6 +116,21 @@ impl IdempotencyPolicy {
         match mode {
             factory_dsl::IdempotencyMode::SafeToRepeat => Self::SafeToRepeat,
             factory_dsl::IdempotencyMode::RequiresReconciliation => Self::RequiresReconciliation,
+        }
+    }
+}
+
+impl TryFrom<&str> for IdempotencyPolicy {
+    type Error = ParseEnumError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        match s {
+            "safe_to_repeat" => Ok(Self::SafeToRepeat),
+            "requires_reconciliation" => Ok(Self::RequiresReconciliation),
+            other => Err(ParseEnumError {
+                kind: "idempotency_policy",
+                value: other.to_owned(),
+            }),
         }
     }
 }
@@ -553,14 +575,21 @@ impl ApprovalStatus {
             Self::TimedOut => "timed_out",
         }
     }
+}
 
-    pub fn from_db_str(s: &str) -> Option<Self> {
+impl TryFrom<&str> for ApprovalStatus {
+    type Error = ParseEnumError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
         match s {
-            "pending" => Some(Self::Pending),
-            "approved" => Some(Self::Approved),
-            "rejected" => Some(Self::Rejected),
-            "timed_out" => Some(Self::TimedOut),
-            _ => None,
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            "timed_out" => Ok(Self::TimedOut),
+            other => Err(ParseEnumError {
+                kind: "approval_status",
+                value: other.to_owned(),
+            }),
         }
     }
 }

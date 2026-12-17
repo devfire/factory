@@ -1,13 +1,13 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
-use factory_core::model::RunStatus;
+use factory_core::model::{IdempotencyPolicy, RunStatus};
 use factory_core::ports::SweepReport;
-use sqlx::Row;
+use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
-use crate::mapping::encode_run_status;
+use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow, encode_run_status};
 
 impl PgStore {
     pub(crate) async fn sweep_maintenance_impl(
@@ -36,7 +36,7 @@ impl PgStore {
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let expired = sqlx::query(
+        let expired = sqlx::query_as::<_, ExpiredLeaseRow>(
             "SELECT id, run_id, idempotency_policy FROM workflow_tasks \
              WHERE status = 'running' AND lease_expires_at <= $1 \
              ORDER BY lease_expires_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
@@ -48,9 +48,9 @@ impl PgStore {
         .map_err(map_sqlx_err)?;
 
         for row in expired {
-            let tid = TaskId::from_uuid(row.try_get("id").map_err(map_sqlx_err)?);
-            let rid = RunId::from_uuid(row.try_get("run_id").map_err(map_sqlx_err)?);
-            let policy: String = row.try_get("idempotency_policy").map_err(map_sqlx_err)?;
+            let tid = TaskId::from_uuid(row.id);
+            let rid = RunId::from_uuid(row.run_id);
+            let policy = IdempotencyPolicy::try_from(row.idempotency_policy.as_str())?;
 
             sqlx::query(
                 "UPDATE task_attempts SET status = 'lease_expired', finished_at = $1 \
@@ -62,7 +62,10 @@ impl PgStore {
             .await
             .map_err(map_sqlx_err)?;
 
-            let requires_reconciliation = policy == "requires_reconciliation";
+            let requires_reconciliation = match policy {
+                IdempotencyPolicy::RequiresReconciliation => true,
+                IdempotencyPolicy::SafeToRepeat => false,
+            };
             let next_status = if requires_reconciliation {
                 "outcome_unknown"
             } else {
@@ -131,7 +134,7 @@ impl PgStore {
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let due = sqlx::query(
+        let due = sqlx::query_as::<_, DueTaskRow>(
             "SELECT id, run_id FROM workflow_tasks \
              WHERE status = 'retry_scheduled' AND next_run_at <= $1 \
              ORDER BY next_run_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
@@ -143,8 +146,8 @@ impl PgStore {
         .map_err(map_sqlx_err)?;
 
         for row in due {
-            let tid = TaskId::from_uuid(row.try_get("id").map_err(map_sqlx_err)?);
-            let rid = RunId::from_uuid(row.try_get("run_id").map_err(map_sqlx_err)?);
+            let tid = TaskId::from_uuid(row.id);
+            let rid = RunId::from_uuid(row.run_id);
             sqlx::query(
                 "UPDATE workflow_tasks SET status = 'ready', next_run_at = NULL, updated_at = $1 \
                  WHERE id = $2",
@@ -178,7 +181,7 @@ impl PgStore {
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let approvals = sqlx::query(
+        let approvals = sqlx::query_as::<_, ExpiredApprovalRow>(
             "SELECT id, run_id, task_id FROM approval_requests \
              WHERE status = 'pending' AND expires_at <= $1 \
              ORDER BY expires_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
@@ -190,9 +193,9 @@ impl PgStore {
         .map_err(map_sqlx_err)?;
 
         for row in approvals {
-            let aid = ApprovalId::from_uuid(row.try_get("id").map_err(map_sqlx_err)?);
-            let rid = RunId::from_uuid(row.try_get("run_id").map_err(map_sqlx_err)?);
-            let tid = TaskId::from_uuid(row.try_get("task_id").map_err(map_sqlx_err)?);
+            let aid = ApprovalId::from_uuid(row.id);
+            let rid = RunId::from_uuid(row.run_id);
+            let tid = TaskId::from_uuid(row.task_id);
             sqlx::query(
                 "UPDATE approval_requests SET status = 'timed_out', resolved_at = $1 WHERE id = $2",
             )
@@ -244,7 +247,7 @@ impl PgStore {
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let runs = sqlx::query(
+        let runs: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM workflow_runs WHERE status IN ('pending', 'running', 'waiting_approval') \
              AND wall_clock_deadline_at <= $1 ORDER BY wall_clock_deadline_at ASC \
              FOR UPDATE SKIP LOCKED LIMIT $2",
@@ -255,8 +258,8 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        for row in runs {
-            let rid = RunId::from_uuid(row.try_get("id").map_err(map_sqlx_err)?);
+        for run_uuid in runs {
+            let rid = RunId::from_uuid(run_uuid);
             sqlx::query(
                 "UPDATE workflow_runs SET status = 'timed_out', \
                  status_detail_json = '{\"reason\":\"wall_clock_deadline_exceeded\"}'::jsonb, \
