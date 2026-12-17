@@ -57,6 +57,7 @@ pub fn mount_web_and_metrics(
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/login.js"))
         }))
         .with_state(Arc::clone(&api_keys))
+        .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
         .route_layer(middleware::from_fn(security_headers_middleware))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES));
 
@@ -72,6 +73,7 @@ pub fn mount_web_and_metrics(
         .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
         .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
         .with_state(WebState { api: api_state.clone(), cancel })
+        .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
         .route_layer(middleware::from_fn(security_headers_middleware))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(api_keys, auth::require_ui_auth));
@@ -186,24 +188,34 @@ mod tests {
     #[tokio::test]
     async fn login_flow_sets_session_cookie_and_rejects_bad_keys() {
         let app = test_app(test_keys());
-        let form = |body: &str| {
+        // Obtain the pre-auth double-submit CSRF cookie + token from the
+        // login page, as a browser would.
+        let page = app.clone().oneshot(Request::builder().uri("/ui/login").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let csrf_cookie = page.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+        let csrf_token = csrf_cookie.split('=').nth(1).unwrap().to_owned();
+        let form = |body: String| {
             Request::builder()
                 .method("POST")
                 .uri("/ui/login")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(axum::body::Body::from(body.to_owned()))
+                .header(header::COOKIE, &csrf_cookie)
+                .body(axum::body::Body::from(body))
                 .unwrap()
         };
 
-        // Bad key: login page re-rendered with an error, no cookie planted.
-        let bad = app.clone().oneshot(form("api_key=wrong-token&next=%2Fui")).await.unwrap();
+        // No CSRF token: forbidden even before the key is checked.
+        let no_csrf = app.clone().oneshot(form("api_key=super-secret-token&next=%2Fui".to_owned())).await.unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        // Bad key: login page re-rendered with an error, no session cookie.
+        let bad = app.clone().oneshot(form(format!("api_key=wrong-token&next=%2Fui&csrf_token={csrf_token}"))).await.unwrap();
         assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
         assert!(!bad.headers().contains_key(header::SET_COOKIE));
         let body = axum::body::to_bytes(bad.into_body(), usize::MAX).await.unwrap();
         assert!(String::from_utf8(body.to_vec()).unwrap().contains("login-error"));
 
         // Good key with an off-site `next`: lands on /ui, cookie is HttpOnly.
-        let good = app.clone().oneshot(form("api_key=super-secret-token&next=https%3A%2F%2Fevil.example")).await.unwrap();
+        let good = app.clone().oneshot(form(format!("api_key=super-secret-token&next=https%3A%2F%2Fevil.example&csrf_token={csrf_token}"))).await.unwrap();
         assert_eq!(good.status(), StatusCode::SEE_OTHER);
         assert_eq!(good.headers().get(header::LOCATION).unwrap(), "/ui");
         let cookie = good.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_owned();
@@ -213,11 +225,16 @@ mod tests {
 
         // The cookie alone authenticates later page loads.
         let session_pair = cookie.split(';').next().unwrap().to_owned();
-        let authed = app.clone().oneshot(Request::builder().uri("/ui").header(header::COOKIE, session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let authed = app.clone().oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(authed.status(), StatusCode::OK);
 
+        // Logout without the session-bound CSRF token is forbidden.
+        let no_token = app.clone().oneshot(Request::builder().method("POST").uri("/ui/logout").header(header::COOKIE, &session_pair).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(axum::body::Body::from("csrf_token=forged")).unwrap()).await.unwrap();
+        assert_eq!(no_token.status(), StatusCode::FORBIDDEN);
+
         // Logout clears the cookie.
-        let out = app.oneshot(Request::builder().method("POST").uri("/ui/logout").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let logout_token = auth::csrf_token_for("super-secret-token");
+        let out = app.oneshot(Request::builder().method("POST").uri("/ui/logout").header(header::COOKIE, &session_pair).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(axum::body::Body::from(format!("csrf_token={logout_token}"))).unwrap()).await.unwrap();
         assert_eq!(out.status(), StatusCode::SEE_OTHER);
         assert!(out.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
     }

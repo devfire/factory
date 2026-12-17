@@ -11,6 +11,7 @@ use pulldown_cmark::{Options, Parser, html};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::auth::{CsrfToken, csrf_valid};
 use crate::WebState;
 
 mod workflow;
@@ -75,6 +76,7 @@ struct EventRow { seq: i64, event_type: String, created_at: String }
 #[derive(Template)]
 #[template(path = "index.html")]
 struct IndexTemplate {
+    csrf_token: String,
     runs: Vec<RunRow>,
     success_rate: String,
     total_cost: String,
@@ -99,6 +101,7 @@ struct WorkflowRow {
 #[derive(Template)]
 #[template(path = "workflows.html")]
 struct WorkflowsTemplate {
+    csrf_token: String,
     workflows: Vec<WorkflowRow>,
 }
 
@@ -113,6 +116,7 @@ struct WorkflowStateRow {
 #[derive(Template)]
 #[template(path = "workflow.html")]
 struct WorkflowDetailTemplate {
+    csrf_token: String,
     name: String,
     version: String,
     start_at: String,
@@ -132,6 +136,7 @@ struct PipelineTemplate<'a> {
 #[derive(Template)]
 #[template(path = "run.html")]
 struct RunTemplate {
+    csrf_token: String,
     line: Pipeline,
     cost_usd: String,
     created: String,
@@ -151,6 +156,20 @@ pub struct UiDecisionForm {
     pub decision: String,
     #[serde(default)]
     pub comment: String,
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+fn csrf_error() -> ApiError {
+    ApiError {
+        status: StatusCode::FORBIDDEN,
+        error_type: "urn:factory:error:csrf",
+        title: "Forbidden",
+        detail: "CSRF validation failed".to_owned(),
+        request_id: None,
+        retry_after_secs: None,
+        www_authenticate_bearer: false,
+    }
 }
 
 fn internal_error(detail: &str) -> ApiError {
@@ -209,7 +228,7 @@ fn workflow_row(def: &WorkflowDef, sha256: String, source: &'static str) -> Work
 /// # Errors
 ///
 /// Returns the store-derived `ApiError` when listing recent runs fails.
-pub async fn workflows(State(state): State<WebState>) -> Result<Response, ApiError> {
+pub async fn workflows(State(state): State<WebState>, Extension(csrf): Extension<CsrfToken>) -> Result<Response, ApiError> {
     let runs = state
         .api
         .run_store
@@ -256,7 +275,7 @@ pub async fn workflows(State(state): State<WebState>) -> Result<Response, ApiErr
         workflows.push(row);
     }
 
-    render_html(&WorkflowsTemplate { workflows })
+    render_html(&WorkflowsTemplate { csrf_token: csrf.0, workflows })
 }
 
 fn workspace_label(workspace: WorkspaceAccess) -> &'static str {
@@ -330,6 +349,7 @@ fn state_details(state: &StateDef) -> String {
 /// listing recent runs fails.
 pub async fn workflow_detail(
     State(state): State<WebState>,
+    Extension(csrf): Extension<CsrfToken>,
     Path(sha256): Path<String>,
 ) -> Result<Response, ApiError> {
     let sha = Sha256Hex::parse(&sha256).map_err(|_| ApiError::not_found("workflow not found"))?;
@@ -367,6 +387,7 @@ pub async fn workflow_detail(
     });
 
     render_html(&WorkflowDetailTemplate {
+        csrf_token: csrf.0,
         name: def.as_ref().map_or(fallback_name, |def| def.name.clone()),
         version: def.as_ref().map_or_else(|| "—".to_owned(), |def| def.version.clone()),
         start_at: def.as_ref().map_or_else(|| "—".to_owned(), |def| def.start_at.clone()),
@@ -388,7 +409,7 @@ pub async fn workflow_detail(
 /// latest run's pipeline tasks fails.
 // Counts are bounded by the UI run-list limit, far below 2^53, so the f64 percentage cannot lose precision in practice.
 #[allow(clippy::cast_precision_loss)]
-pub async fn index(State(state): State<WebState>) -> Result<Response, ApiError> {
+pub async fn index(State(state): State<WebState>, Extension(csrf): Extension<CsrfToken>) -> Result<Response, ApiError> {
     let runs = state.api.run_store.list_runs(MAX_UI_RUNS).await.map_err(|e| ApiError::from_store(e, None))?;
     let selected = match runs.first() {
         Some(run) => Some(load_pipeline(&state, run).await?),
@@ -406,6 +427,7 @@ pub async fn index(State(state): State<WebState>) -> Result<Response, ApiError> 
     };
     let total_cost = runs.iter().map(|r| r.cost_usd).sum::<CostUsd>().to_string();
     render_html(&IndexTemplate {
+        csrf_token: csrf.0,
         runs: runs.into_iter().map(RunRow::from).collect(),
         success_rate, total_cost, running, selected,
     })
@@ -426,7 +448,7 @@ pub(crate) async fn pipeline(State(state): State<WebState>, Path(run_id): Path<U
 ///
 /// Returns the store-derived `ApiError` when loading the run, its tasks,
 /// its latest approval, or its events fails.
-pub async fn run_detail(State(state): State<WebState>, Path(run_id): Path<Uuid>) -> Result<Response, ApiError> {
+pub async fn run_detail(State(state): State<WebState>, Extension(csrf): Extension<CsrfToken>, Path(run_id): Path<Uuid>) -> Result<Response, ApiError> {
     let id = RunId::from_uuid(run_id);
     let run = state.api.run_store.get_run(id).await.map_err(|e| ApiError::from_store(e, None))?;
     let tasks = state.api.run_store.list_tasks(id).await.map_err(|e| ApiError::from_store(e, None))?;
@@ -445,6 +467,7 @@ pub async fn run_detail(State(state): State<WebState>, Path(run_id): Path<Uuid>)
     };
 
     render_html(&RunTemplate {
+        csrf_token: csrf.0,
         line: Pipeline::new(&run, &tasks),
         cost_usd: run.cost_usd.to_string(),
         created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
@@ -479,9 +502,13 @@ pub async fn decide_approval(
 
     State(state): State<WebState>,
     Extension(principal): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     Path(run_id): Path<Uuid>,
     Form(form): Form<UiDecisionForm>,
 ) -> Result<Redirect, ApiError> {
+    if !csrf_valid(&headers, Some(&form.csrf_token)) {
+        return Err(csrf_error());
+    }
     let comment = form.comment.trim();
     if comment.len() > MAX_COMMENT_BYTES {
         return Err(ApiError::unprocessable("comment exceeds 4096 bytes"));

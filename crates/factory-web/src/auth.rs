@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use factory_api::auth::ApiKeyStore;
 use serde::Deserialize;
 
@@ -14,6 +15,10 @@ const MAX_SESSION_COOKIE_BYTES: usize = 1024;
 
 /// Name of the `HttpOnly` cookie carrying the UI session.
 pub const SESSION_COOKIE: &str = "factory_session";
+/// Name of the pre-auth double-submit CSRF cookie (see `login_page`).
+pub const CSRF_COOKIE: &str = "factory_csrf";
+/// Form field carrying the CSRF token on every state-changing UI POST.
+pub const CSRF_FIELD: &str = "csrf_token";
 /// Session lifetime: long enough for a working shift, short enough that a
 /// leaked cookie is not a permanent credential.
 const SESSION_MAX_AGE_SECS: u32 = 43_200; // 12h
@@ -23,13 +28,65 @@ const SESSION_MAX_AGE_SECS: u32 = 43_200; // 12h
 struct LoginTemplate {
     error: bool,
     next: String,
+    csrf_token: String,
 }
 
-fn render_login(error: bool, next: &str, status: StatusCode) -> Response {
-    match (LoginTemplate { error, next: next.to_owned() }).render() {
+/// Synchronizer CSRF token for an authenticated session, derived one-way
+/// from the API key so a cross-origin attacker (who never learns the key)
+/// cannot forge it. Inserted into request extensions by `require_ui_auth`
+/// and rendered into every state-changing form.
+#[derive(Debug, Clone)]
+pub struct CsrfToken(pub String);
+
+fn render_login(error: bool, next: &str, csrf_token: &str, status: StatusCode) -> Response {
+    match (LoginTemplate { error, next: next.to_owned(), csrf_token: csrf_token.to_owned() }).render() {
         Ok(html) => (status, Html(html)).into_response(),
         Err(_) => (status, "Sign in to continue.").into_response(),
     }
+}
+
+/// One-way derivation: `SHA-256("factory-csrf-v1\0" || token)`, hex-encoded.
+/// Leaking a rendered token therefore does not leak the API key.
+#[must_use]
+pub fn csrf_token_for(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"factory-csrf-v1\0");
+    hasher.update(token.as_bytes());
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time equality so token checks do not leak prefix matches.
+fn tokens_match(expected: &str, provided: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), provided.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// True when the session credential on this request may authorize a
+/// state-changing POST carrying `provided` in the `csrf_token` form field.
+#[must_use]
+pub fn csrf_valid(headers: &HeaderMap, provided: Option<&str>) -> bool {
+    let Some(provided) = provided else { return false };
+    request_token(headers).is_some_and(|token| tokens_match(&csrf_token_for(&token), provided))
+}
+
+/// Rejects cross-origin state-changing requests. If `Origin` (preferred) or
+/// `Referer` is present, its authority must equal the request `Host` — this
+/// blocks cross-site and same-site-sibling-subdomain form posts. Requests
+/// with neither header (non-browser clients) fall through to the token check.
+#[must_use]
+pub fn same_origin(headers: &HeaderMap) -> bool {
+    let source = headers.get(header::ORIGIN).or_else(|| headers.get(header::REFERER));
+    let Some(source) = source.and_then(|v| v.to_str().ok()) else { return true };
+    let Some(authority) = source.split("://").nth(1).and_then(|rest| rest.split('/').next()) else { return false };
+    headers.get(header::HOST).and_then(|v| v.to_str().ok()).is_some_and(|host| host.eq_ignore_ascii_case(authority))
+}
+
+/// Middleware applying `same_origin` to every non-GET/HEAD request.
+pub async fn reject_cross_origin_post(req: Request, next: Next) -> Response {
+    if !matches!(req.method(), &Method::GET | &Method::HEAD) && !same_origin(req.headers()) {
+        return (StatusCode::FORBIDDEN, "Cross-origin request rejected.").into_response();
+    }
+    next.run(req).await
 }
 
 /// Only same-origin UI paths may be post-login destinations; anything else
@@ -39,7 +96,8 @@ fn safe_next(next: Option<&str>) -> String {
         return "/ui".to_owned();
     };
     let is_ui_path = next == "/ui" || next.starts_with("/ui/") || next.starts_with("/ui?") || next.starts_with("/ui#");
-    if is_ui_path && !next.contains('\\') && !next.chars().any(char::is_control) {
+    // `is_ascii` matters: `Redirect::to` panics on non-ASCII bytes in axum 0.8.
+    if next.is_ascii() && is_ui_path && !next.contains('\\') && !next.chars().any(char::is_control) {
         next.to_owned()
     } else {
         "/ui".to_owned()
@@ -51,6 +109,33 @@ fn session_cookie_value(token: &str, secure: bool, max_age_secs: Option<u32>) ->
     let max_age = max_age_secs.unwrap_or(0);
     let secure_attr = if secure { "; Secure" } else { "" };
     format!("{SESSION_COOKIE}={encoded}; Path=/ui; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure_attr}")
+}
+
+fn csrf_cookie_value(token: &str, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{CSRF_COOKIE}={token}; Path=/ui; HttpOnly; SameSite=Strict{secure_attr}")
+}
+
+fn csrf_cookie_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    raw.split(';').find_map(|pair| {
+        let value = pair.trim().strip_prefix(CSRF_COOKIE)?.strip_prefix('=')?.trim();
+        (!value.is_empty() && value.len() <= 128 && value.is_ascii()).then(|| value.to_owned())
+    })
+}
+
+/// Returns the pre-auth CSRF token for this browser, generating a fresh
+/// random one when the cookie is absent/invalid. The caller must plant it
+/// via `with_csrf_cookie` when `generated` is true.
+fn pre_auth_csrf_token(headers: &HeaderMap) -> (String, bool) {
+    csrf_cookie_token(headers).map_or_else(|| (uuid::Uuid::new_v4().to_string(), true), |t| (t, false))
+}
+
+fn with_csrf_cookie(mut res: Response, token: &str, secure: bool) -> Response {
+    if let Ok(cookie) = HeaderValue::try_from(csrf_cookie_value(token, secure)) {
+        res.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    res
 }
 
 fn request_is_https(headers: &HeaderMap) -> bool {
@@ -94,7 +179,9 @@ pub async fn login_page(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderMap
     if request_token(&headers).is_some_and(|token| keys.authenticate(&token).is_some()) {
         return Redirect::to(&next).into_response();
     }
-    render_login(query.error, &next, StatusCode::OK)
+    let (csrf_token, generated) = pre_auth_csrf_token(&headers);
+    let res = render_login(query.error, &next, &csrf_token, StatusCode::OK);
+    if generated { with_csrf_cookie(res, &csrf_token, request_is_https(&headers)) } else { res }
 }
 
 /// `POST /ui/login` — verifies the API key and plants the session cookie.
@@ -102,9 +189,16 @@ pub async fn login_page(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderMap
 /// header is ever sent, so the browser's native prompt never appears.
 pub async fn login_submit(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderMap, Form(form): Form<LoginForm>) -> Response {
     let next = safe_next(form.next.as_deref());
+    // Login CSRF: the submitted token must match the pre-auth double-submit
+    // cookie planted by `login_page`. Origin is enforced by middleware.
+    let cookie_token = csrf_cookie_token(&headers);
+    if !cookie_token.as_deref().is_some_and(|expected| tokens_match(expected, &form.csrf_token)) {
+        return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
+    }
+    let csrf_token = cookie_token.unwrap_or_default();
     let token = form.api_key.trim();
     if token.is_empty() || keys.authenticate(token).is_none() {
-        return render_login(true, &next, StatusCode::UNAUTHORIZED);
+        return render_login(true, &next, &csrf_token, StatusCode::UNAUTHORIZED);
     }
     let mut res = Redirect::to(&next).into_response();
     if let Ok(cookie) = HeaderValue::try_from(session_cookie_value(token, request_is_https(&headers), Some(SESSION_MAX_AGE_SECS))) {
@@ -113,8 +207,12 @@ pub async fn login_submit(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderM
     res
 }
 
-/// `POST /ui/logout` — clears the session cookie.
-pub async fn logout() -> Response {
+/// `POST /ui/logout` — clears the session cookie. Requires the
+/// session-bound CSRF token; origin is enforced by middleware.
+pub async fn logout(headers: HeaderMap, Form(form): Form<LogoutForm>) -> Response {
+    if !csrf_valid(&headers, Some(&form.csrf_token)) {
+        return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
+    }
     let mut res = Redirect::to("/ui/login").into_response();
     if let Ok(cookie) = HeaderValue::try_from(session_cookie_value("", false, None)) {
         res.headers_mut().insert(header::SET_COOKIE, cookie);
@@ -142,6 +240,14 @@ where
 pub struct LoginForm {
     api_key: String,
     next: Option<String>,
+    #[serde(default)]
+    csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LogoutForm {
+    #[serde(default)]
+    csrf_token: String,
 }
 
 /// Authenticates UI/SSE requests via `Bearer <token>`, `Basic <base64(user:token)>`,
@@ -157,12 +263,17 @@ pub async fn require_ui_auth(State(keys): State<Arc<ApiKeyStore>>, mut req: Requ
     let Some(principal) = token.as_deref().and_then(|t| keys.authenticate(t)) else {
         if req.method() == Method::GET || req.method() == Method::HEAD {
             let destination = req.uri().path_and_query().map_or_else(|| "/ui".to_owned(), |pq| pq.as_str().to_owned());
-            return render_login(false, &destination, StatusCode::UNAUTHORIZED);
+            let (csrf_token, generated) = pre_auth_csrf_token(req.headers());
+            let res = render_login(false, &destination, &csrf_token, StatusCode::UNAUTHORIZED);
+            return if generated { with_csrf_cookie(res, &csrf_token, request_is_https(req.headers())) } else { res };
         }
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     };
 
     req.extensions_mut().insert(principal);
+    if let Some(token) = token.as_deref() {
+        req.extensions_mut().insert(CsrfToken(csrf_token_for(token)));
+    }
     next.run(req).await
 }
 
@@ -193,6 +304,28 @@ mod tests {
         assert_eq!(safe_next(Some("/api/v1/runs")), "/ui");
         assert_eq!(safe_next(Some("")), "/ui");
         assert_eq!(safe_next(None), "/ui");
+        // Non-ASCII would make `Redirect::to` panic in axum 0.8.
+        assert_eq!(safe_next(Some("/ui/runs/caf\u{e9}")), "/ui");
+    }
+
+    #[test]
+    fn csrf_token_is_bound_to_the_session_credential() {
+        let token = csrf_token_for("super-secret-token");
+        assert_ne!(token, "super-secret-token");
+        assert_ne!(token, csrf_token_for("other-token"));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_str("Bearer super-secret-token").unwrap());
+        assert!(csrf_valid(&headers, Some(&token)));
+        assert!(!csrf_valid(&headers, Some("forged")));
+        assert!(!csrf_valid(&headers, None));
+        // Cross-origin Origin is rejected; same-origin and absent pass.
+        headers.insert(header::HOST, HeaderValue::from_static("factory.internal"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!same_origin(&headers));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://factory.internal"));
+        assert!(same_origin(&headers));
+        headers.remove(header::ORIGIN);
+        assert!(same_origin(&headers));
     }
 
     #[test]
