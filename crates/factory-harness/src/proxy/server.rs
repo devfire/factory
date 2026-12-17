@@ -26,6 +26,116 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response<Body
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+/// RFC 9110 hop-by-hop headers: meaningful only to one transport hop, so
+/// they must never be forwarded to the upstream (or relayed back).
+fn is_hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host"
+            | "content-length"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+/// Header names listed inside Connection are hop-by-hop too (RFC 9110
+/// section 7.6.1); collect them lowercased so the forward loop strips them.
+fn connection_header_names(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Percent-decodes a query key name for comparison only (never re-encoded
+/// or forwarded), so encoded spellings of key cannot slip through.
+fn decoded_query_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = match (bytes.get(i), bytes.get(i + 1), bytes.get(i + 2)) {
+            (Some(b'%'), Some(&hi), Some(&lo)) => match ((hi as char).to_digit(16), (lo as char).to_digit(16)) {
+                (Some(hi), Some(lo)) => u8::try_from(hi * 16 + lo).ok(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(byte) = decoded {
+            out.push(byte);
+            i += 3;
+        } else if let Some(&byte) = bytes.get(i) {
+            out.push(byte);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Query string with every key parameter removed, case- and
+/// percent-encoding-insensitively (KEY= and %6bey= both strip).
+fn strip_api_key_query(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let raw_key = pair.split('=').next().unwrap_or(pair);
+            !decoded_query_key(raw_key).eq_ignore_ascii_case("key")
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("&"))
+}
+
+/// Fail-closed model allowlist for POST generation routes on non-Google
+/// providers (Google carries the model in the path, checked separately).
+/// Returns None when every requested model is allowlisted, otherwise the
+/// rejection status: 400 when no usable model was supplied (invalid JSON,
+/// missing/null/non-string model, or a malformed models array) and 403 when
+/// a supplied model is not allowlisted. OpenRouter's models fallback array
+/// is validated entry by entry.
+fn allowlist_rejection(body_json: Option<&serde_json::Value>, allowed: &str) -> Option<StatusCode> {
+    let Some(object) = body_json.and_then(serde_json::Value::as_object) else {
+        return Some(StatusCode::BAD_REQUEST);
+    };
+    let mut models: Vec<&str> = Vec::new();
+    if let Some(model) = object.get("model") {
+        match model.as_str() {
+            Some(model) if !model.is_empty() => models.push(model),
+            _ => return Some(StatusCode::BAD_REQUEST),
+        }
+    }
+    if let Some(models_field) = object.get("models") {
+        let Some(entries) = models_field.as_array() else {
+            return Some(StatusCode::BAD_REQUEST);
+        };
+        if entries.is_empty() {
+            return Some(StatusCode::BAD_REQUEST);
+        }
+        for entry in entries {
+            match entry.as_str() {
+                Some(model) if !model.is_empty() => models.push(model),
+                _ => return Some(StatusCode::BAD_REQUEST),
+            }
+        }
+    }
+    if models.is_empty() {
+        return Some(StatusCode::BAD_REQUEST);
+    }
+    (!models.iter().all(|model| *model == allowed)).then_some(StatusCode::FORBIDDEN)
+}
+
 /// Request path for per-task Unix sockets only. The socket's grant
 /// (`digest`) implicitly authenticates every connection on it; there is no
 /// token-header auth and no shared TCP listener.
@@ -121,43 +231,54 @@ pub(crate) async fn process_request(
     // Model allowlist applies to generation requests (which carry a model);
     // discovery GETs have no model and are allowed under any valid grant.
     // The request model is also what the response pump prices usage by.
+    // Fail closed: a POST generation route under a model grant must prove
+    // every requested model (model, or each models fallback entry) is the
+    // allowlisted one; missing or malformed models are rejected, never
+    // forwarded unchecked. Google carries the model in the path instead.
     let request_model = provider.request_model(&rest, body_json.as_ref());
-    if let Some(model) = &request_model
-        && let Some(allowed) = &grant.allowed_model
-        && model != allowed
-    {
-        tracing::warn!(
-            provider = provider.segment(),
-            task = %grant.task_label,
-            "credential proxy rejected non-allowlisted model"
-        );
-        return error_response(StatusCode::FORBIDDEN, "model not allowed for this task");
+    if let Some(allowed) = &grant.allowed_model {
+        let rejection = if provider == Provider::Google {
+            (request_model.as_deref().is_some_and(|model| model != allowed))
+                .then_some(StatusCode::FORBIDDEN)
+        } else if parts.method == Method::POST {
+            allowlist_rejection(body_json.as_ref(), allowed)
+        } else {
+            (request_model.as_deref().is_some_and(|model| model != allowed))
+                .then_some(StatusCode::FORBIDDEN)
+        };
+        if let Some(status) = rejection {
+            tracing::warn!(
+                provider = provider.segment(),
+                task = %grant.task_label,
+                "credential proxy rejected request under model allowlist"
+            );
+            return error_response(status, "model not allowed for this task");
+        }
     }
 
     // Build the upstream request: fixed origin + allowlisted path, real key
     // injected, sandbox credential headers consumed, hop-by-hop headers cut.
     let mut url = config.upstream_base.clone();
     url.set_path(&format!("{}/{}", url.path().trim_end_matches('/'), rest));
-    let query = parts.uri.query().map(|q| {
-        q.split('&')
-            .filter(|pair| !pair.starts_with("key=") && *pair != "key")
-            .collect::<Vec<_>>()
-            .join("&")
-    });
-    url.set_query(query.as_deref().filter(|q| !q.is_empty()));
+    url.set_query(strip_api_key_query(parts.uri.query()).as_deref());
 
+    // Hop-by-hop headers (plus any header named in Connection) and the
+    // OpenAI org/project switchers never reach the upstream: the proxy
+    // bills the host key, so the sandbox must not pick the billed
+    // org/project. Duplicate headers are appended, never collapsed.
+    // (openai-organization / openai-project strip: billed-org switching.)
+    let connection_headers = connection_header_names(&parts.headers);
     let mut upstream_headers = HeaderMap::new();
     for (name, value) in &parts.headers {
         let lower = name.as_str();
         if Provider::is_credential_header(lower)
-            || matches!(
-                lower,
-                "host" | "content-length" | "connection" | "transfer-encoding"
-            )
+            || is_hop_by_hop_header(lower)
+            || connection_headers.iter().any(|listed| listed == lower)
+            || matches!(lower, "openai-organization" | "openai-project")
         {
             continue;
         }
-        upstream_headers.insert(name.clone(), value.clone());
+        upstream_headers.append(name.clone(), value.clone());
     }
     provider.inject_auth(&mut upstream_headers, &config.api_key);
 
@@ -206,8 +327,7 @@ pub(crate) async fn process_request(
     );
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream.headers() {
-        let lower = name.as_str();
-        if matches!(lower, "content-length" | "connection" | "transfer-encoding") {
+        if is_hop_by_hop_header(name.as_str()) {
             continue;
         }
         builder = builder.header(name, value);

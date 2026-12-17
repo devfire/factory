@@ -150,13 +150,22 @@ impl Provider {
             }
             return match verb {
                 "generateContent" | "countTokens" | "embedContent" => true,
-                "streamGenerateContent" => {
-                    query.is_some_and(|q| q.split('&').any(|pair| pair == "alt=sse"))
-                }
+                "streamGenerateContent" => Self::is_sse_alt(query),
                 _ => false,
             };
         }
         false
+    }
+
+    /// Streaming requires exactly one `alt=sse` parameter; conflicting
+    /// duplicates (`alt=sse&alt=json`) are rejected, never first-match wins.
+    fn is_sse_alt(query: Option<&str>) -> bool {
+        let Some(query) = query else { return false };
+        let mut alts = query.split('&').filter_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (key == "alt").then_some(value)
+        });
+        alts.next() == Some("sse") && alts.next().is_none()
     }
 
     /// A single path segment usable as a model id: no slashes, dots-only

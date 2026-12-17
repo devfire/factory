@@ -51,6 +51,75 @@ async fn rejects_non_allowlisted_model() {
 }
 
 #[tokio::test]
+async fn rejects_generation_requests_without_an_allowlisted_model() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let auth = format!("Bearer {}", guard.token());
+    let cases = [
+        ("{}", StatusCode::BAD_REQUEST),
+        ("not json", StatusCode::BAD_REQUEST),
+        ("{\"model\":null}", StatusCode::BAD_REQUEST),
+        ("{\"model\":\"\"}", StatusCode::BAD_REQUEST),
+        ("{\"models\":[]}", StatusCode::BAD_REQUEST),
+        (
+            "{\"models\":[\"gpt-5.2\",\"gpt-4o-mini\"]}",
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (body, expected) in cases {
+        let (status, _) = socket_request(
+            socket.path(),
+            "POST",
+            "/openai/v1/responses",
+            body,
+            &[("authorization", &auth)],
+        )
+        .await;
+        assert_eq!(status, expected, "body: {body}");
+    }
+}
+
+#[tokio::test]
+async fn strips_org_project_switching_headers() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", format!("Bearer {REAL_KEY}")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("openai-organization", "evil-org"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[
+            ("authorization", &auth),
+            ("openai-organization", "evil-org"),
+            ("openai-project", "evil-project"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
 async fn revoked_and_expired_tokens_are_rejected() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
