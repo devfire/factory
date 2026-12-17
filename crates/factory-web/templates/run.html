@@ -2,44 +2,121 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Run {{ run_id }} — Dark Software Factory</title>
-<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem}table{width:100%;border-collapse:collapse;margin:1rem 0}th,td{border:1px solid #ddd;padding:.4rem .6rem;text-align:left}.plan{border:1px solid #ddd;padding:1rem;background:#fafafa}form{margin:1rem 0;display:flex;gap:.5rem;flex-wrap:wrap}</style>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+<style>{% include "juice.css" %}</style>
 </head>
 <body>
-<p><a href="/ui">&larr; All Runs</a> | <a href="/ui/runs/{{ run_id }}/events">Live SSE Stream</a></p>
-<h1>Run <code>{{ run_id }}</code></h1>
-<p><strong>Workflow:</strong> {{ workflow_name }} | <strong>Status:</strong> {{ status }} | <strong>Cost:</strong> ${{ cost_usd }} | <strong>Transitions:</strong> {{ transitions_count }}</p>
-<p><strong>Repo:</strong> <code>{{ repo_url }}</code> @ <code>{{ base_commit_sha }}</code></p>
-{% if let Some(plan) = plan_html %}
-<h2>Plan</h2>
-<div class="plan">{{ plan.as_str()|safe }}</div>
-{% endif %}
-{% if pending_approval %}
-<h2>Pending Approval</h2>
-<p>Plan SHA-256: <code>{{ approval_plan_sha256 }}</code></p>
-<form method="post" action="/ui/runs/{{ run_id }}/decision">
-<input type="text" name="comment" placeholder="Comment or rejection feedback" maxlength="4000">
-<button type="submit" name="decision" value="approve">Approve</button>
-<button type="submit" name="decision" value="reject">Reject</button>
-</form>
-{% endif %}
-<h2>Tasks</h2>
-<table>
-<thead><tr><th>State</th><th>Visit</th><th>Status</th><th>Lease Owner</th></tr></thead>
-<tbody>
-{% for t in tasks %}
-<tr><td>{{ t.state_name }}</td><td>{{ t.visit_index }}</td><td>{{ t.status }}</td><td>{{ t.lease_owner }}</td></tr>
-{% endfor %}
-</tbody>
-</table>
-<h2>Recent Events</h2>
-<table>
-<thead><tr><th>Seq</th><th>Type</th><th>Created</th></tr></thead>
-<tbody>
-{% for e in events %}
-<tr><td>{{ e.seq }}</td><td>{{ e.event_type }}</td><td>{{ e.created_at }}</td></tr>
-{% endfor %}
-</tbody>
-</table>
+<header class="app-header">
+  <div class="header-left">
+    <a href="/ui" class="brand" aria-label="Dark Software Factory">
+      <svg class="brand-mark" viewBox="0 0 16 20" fill="none" aria-hidden="true">
+        <rect x="1" y="1.5" width="14" height="2.6" rx="1.3" fill="#377bed" />
+        <rect x="1" y="6.3" width="11" height="2.6" rx="1.3" fill="#377bed" />
+        <rect x="1" y="11.1" width="14" height="2.6" rx="1.3" fill="#377bed" />
+        <rect x="1" y="15.9" width="9" height="2.6" rx="1.3" fill="#377bed" />
+      </svg>
+      <span>Dark Software Factory</span>
+    </a>
+    <nav class="header-nav" aria-label="Primary">
+      <a href="/ui" class="nav-link active">Runs</a>
+    </nav>
+  </div>
+</header>
+<div class="stage-wrapper">
+  <div class="plus-grid" aria-hidden="true"></div>
+  <main class="main-container">
+    <p><a class="back-link" href="/ui">&larr; All Runs</a> &nbsp;<a class="back-link" href="/ui/runs/{{ run_id }}/events">Live SSE Stream</a></p>
+    <div class="page-head">
+      <div>
+        <div class="page-eyebrow">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span>{{ workflow_name }}</span>
+        </div>
+        <h1 class="page-title">Run <span class="mono">{{ run_id }}</span></h1>
+      </div>
+    </div>
+    <section class="runs-window" aria-label="Run summary">
+      <div class="drawer-body">
+        <div class="detail-grid">
+          <div class="detail-item">
+            <span class="detail-label">Status</span>
+            <div><span class="status-pill {{ status_class }}"><span class="dot" aria-hidden="true"></span>{{ status_label }}</span></div>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">Cost (USD)</span>
+            <span class="detail-value">${{ cost_usd }}</span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">Transitions</span>
+            <span class="detail-value">{{ transitions_count }}</span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">Base commit</span>
+            <span class="detail-value mono">{{ base_commit_sha }}</span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">Repo</span>
+            <span class="detail-value mono">{{ repo_url }}</span>
+          </div>
+        </div>
+      </div>
+    </section>
+    <div class="detail-stack">
+      {% if let Some(plan) = plan_html %}
+      <section class="detail-panel" aria-label="Plan">
+        <div class="detail-panel-head"><span class="section-label">Plan</span></div>
+        <div class="detail-panel-body plan-body">{{ plan.as_str()|safe }}</div>
+      </section>
+      {% endif %}
+      {% if pending_approval %}
+      <section class="detail-panel" aria-label="Pending approval">
+        <div class="detail-panel-head"><span class="section-label">Pending Approval</span></div>
+        <div class="detail-panel-body">
+          <p style="margin-bottom:12px;color:var(--ink-secondary)">Plan SHA-256: <code class="mono">{{ approval_plan_sha256 }}</code></p>
+          <form class="approval-form" method="post" action="/ui/runs/{{ run_id }}/decision">
+            <input class="approval-input" type="text" name="comment" placeholder="Comment or rejection feedback" maxlength="4000">
+            <button class="btn-primary" type="submit" name="decision" value="approve">Approve</button>
+            <button class="btn-subtle" type="submit" name="decision" value="reject">Reject</button>
+          </form>
+        </div>
+      </section>
+      {% endif %}
+      <section class="detail-panel" aria-label="Tasks">
+        <div class="detail-panel-head"><span class="section-label">Tasks</span></div>
+        <div class="table-scroll">
+          <table class="runs-table">
+            <thead><tr><th>State</th><th class="num">Visit</th><th>Status</th><th>Lease Owner</th></tr></thead>
+            <tbody>
+              {% for t in tasks %}
+              <tr><td class="workflow-name">{{ t.state_name }}</td><td class="num">{{ t.visit_index }}</td><td>{{ t.status }}</td><td>{{ t.lease_owner }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="detail-panel" aria-label="Recent events">
+        <div class="detail-panel-head"><span class="section-label">Recent Events</span></div>
+        <div class="table-scroll">
+          <table class="runs-table">
+            <thead><tr><th class="num">Seq</th><th>Type</th><th class="num">Created</th></tr></thead>
+            <tbody>
+              {% for e in events %}
+              <tr><td class="num">{{ e.seq }}</td><td>{{ e.event_type }}</td><td class="num">{{ e.created_at }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+<footer class="app-footer">
+  <span>Dark Software Factory</span>
+</footer>
+<script>{% include "juice.js" %}</script>
 </body>
 </html>
