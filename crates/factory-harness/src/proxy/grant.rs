@@ -153,7 +153,7 @@ impl TokenGuard {
                     Err(err) if matches!(
                         err.raw_os_error(),
                         // EMFILE (24), ECONNABORTED (103), EAGAIN (11) on Linux.
-                        Some(24) | Some(103) | Some(11)
+                        Some(24 | 103 | 11)
                     ) => {
                         // Transient: retry instead of killing the socket.
                         tracing::warn!(error = %err, "task proxy socket accept transient error; retrying");

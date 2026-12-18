@@ -71,7 +71,7 @@ impl WorkflowStore for PgStore {
             return Err(map_sqlx_err(err));
         }
 
-        let layout_json = encode_layout(&req.layout)?;
+        let layout_json = encode_layout(req.layout.as_ref())?;
         sqlx::query(
             "INSERT INTO workflow_revisions ( \
                 workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
@@ -182,7 +182,7 @@ impl WorkflowStore for PgStore {
                 reason: format!("workflow {workflow_id} revision counter overflow"),
             })?;
 
-        let layout_json = encode_layout(&req.layout)?;
+        let layout_json = encode_layout(req.layout.as_ref())?;
         sqlx::query(
             "INSERT INTO workflow_revisions ( \
                 workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \

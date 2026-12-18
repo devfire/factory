@@ -56,8 +56,7 @@ fn prune_state(value: &mut Value) {
             remove_if_null(obj, "next");
             remove_if_false(obj, "end");
         }
-        Some("succeed" | "fail") | None => {}
-        Some(_) => {}
+        Some(_) | None => {}
     }
 }
 

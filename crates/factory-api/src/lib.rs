@@ -150,7 +150,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
     // an unauthenticated flood (or a slow /readyz DB ping) must not shed
     // authenticated API traffic or the liveness/readiness probes themselves.
     // They still get tracing, sensitive-header redaction, and request IDs.
-    let health_routes = health_router
+    let health_router = health_router
         .with_state(state)
         .layer(axum::Extension(health::OpenApiYaml(spec_yaml)))
         .layer(axum::Extension(health::OpenApiJson(spec_json)))
@@ -178,7 +178,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         ]))
         .layer(axum_mw::from_fn(request_id_middleware));
 
-    let router = api_router.merge(health_routes);
+    let router = api_router.merge(health_router);
 
     (router, openapi)
 }
@@ -197,7 +197,7 @@ async fn route_not_found(req: Request) -> Response {
     .into_response()
 }
 
-/// Builds the Axum router without returning the OpenAPI struct.
+/// Builds the Axum router without returning the `OpenAPI` struct.
 pub fn build_router(state: ApiState) -> Router {
     build_router_and_openapi(state).0
 }

@@ -63,7 +63,7 @@ pub fn csrf_token_for(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"factory-csrf-v1\0");
     hasher.update(token.as_bytes());
-    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    format!("{:x}", hasher.finalize())
 }
 
 /// Constant-time equality so token checks do not leak prefix matches.
@@ -208,7 +208,7 @@ async fn authenticate_request(headers: &HeaderMap, auth: &AuthState) -> Option<(
     Some((principal, session_id))
 }
 
-/// Mints a 64-hex-char opaque session ID from two UUIDv4 values (244 bits of
+/// Mints a 64-hex-char opaque session ID from two `UUIDv4` values (244 bits of
 /// OS CSPRNG entropy, no extra crate dependency).
 fn mint_session_id() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
@@ -338,7 +338,10 @@ pub async fn require_ui_auth(State(auth): State<AuthState>, mut req: Request, ne
         // header means a browser page load, so it still gets the login page).
         let path = req.uri().path();
         let wants_html = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_none_or(|accept| accept.contains("text/html"));
-        let is_asset_or_stream = path.ends_with(".js") || path.ends_with("/events");
+        let is_asset_or_stream = std::path::Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+            || path.ends_with("/events");
         if (req.method() == Method::GET || req.method() == Method::HEAD) && wants_html && !is_asset_or_stream {
             let destination = req.uri().path_and_query().map_or_else(|| "/ui".to_owned(), |pq| pq.as_str().to_owned());
             let (csrf_token, generated) = pre_auth_csrf_token(req.headers());

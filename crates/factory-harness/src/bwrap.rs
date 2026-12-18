@@ -847,6 +847,9 @@ mod tests {
         assert!(dsts.contains(&"/home/sandbox/.cargo/git"));
         assert!(dsts.contains(&"/home/sandbox/.rustup"));
 
-        assert!(toolchain_binds(Some(&PathBuf::from(root)), false).is_empty());
+        assert_eq!(
+            toolchain_binds(Some(&PathBuf::from(root)), false),
+            [] as [(&str, PathBuf, &str); 0]
+        );
     }
 }

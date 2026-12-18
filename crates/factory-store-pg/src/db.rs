@@ -35,7 +35,7 @@ pub(crate) fn is_retryable_sqlstate(code: &str) -> bool {
 
 fn is_retryable_sqlx_err(err: &sqlx::Error) -> bool {
     err.as_database_error()
-        .and_then(|db_err| db_err.code())
+        .and_then(sqlx::error::DatabaseError::code)
         .is_some_and(|code| is_retryable_sqlstate(code.as_ref()))
 }
 

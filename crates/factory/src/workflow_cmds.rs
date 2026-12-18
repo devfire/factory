@@ -88,6 +88,7 @@ pub(crate) async fn resolve_workflow_id(client: &FactoryClient, target: &str) ->
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> Result<()> {
     let client = build_client(api)?;
     match sub {
@@ -104,28 +105,25 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             yaml,
         } => {
             let id = resolve_workflow_id(&client, &target).await?;
-            match revision {
-                Some(rev) => {
-                    let resp = client
-                        .get_workflow_revision(id, rev)
-                        .await
-                        .context("failed to fetch workflow revision")?;
-                    if yaml {
-                        print!("{}", resp.workflow_yaml);
-                    } else {
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
-                    }
+            if let Some(rev) = revision {
+                let resp = client
+                    .get_workflow_revision(id, rev)
+                    .await
+                    .context("failed to fetch workflow revision")?;
+                if yaml {
+                    print!("{}", resp.workflow_yaml);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
                 }
-                None => {
-                    let resp = client
-                        .get_workflow(id)
-                        .await
-                        .context("failed to fetch workflow")?;
-                    if yaml {
-                        print!("{}", resp.revision.workflow_yaml);
-                    } else {
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
-                    }
+            } else {
+                let resp = client
+                    .get_workflow(id)
+                    .await
+                    .context("failed to fetch workflow")?;
+                if yaml {
+                    print!("{}", resp.revision.workflow_yaml);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
                 }
             }
         }

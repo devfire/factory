@@ -102,7 +102,7 @@ fn strip_api_key_query(query: Option<&str>) -> Option<String> {
 /// Returns None when every requested model is allowlisted, otherwise the
 /// rejection status: 400 when no usable model was supplied (invalid JSON,
 /// missing/null/non-string model, or a malformed models array) and 403 when
-/// a supplied model is not allowlisted. OpenRouter's models fallback array
+/// a supplied model is not allowlisted. `OpenRouter`'s models fallback array
 /// is validated entry by entry.
 fn allowlist_rejection(body_json: Option<&serde_json::Value>, allowed: &str) -> Option<StatusCode> {
     let Some(object) = body_json.and_then(serde_json::Value::as_object) else {

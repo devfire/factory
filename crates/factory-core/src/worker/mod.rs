@@ -114,7 +114,7 @@ impl Worker {
             loop {
                 tokio::select! {
                     biased;
-                    _ = sweep_cancel.cancelled() => break,
+                    () = sweep_cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         if let Err(err) = sweep_store.sweep_maintenance(sweep_clock.now(), 50).await {
                             warn!(error = %err, "maintenance sweep failed");

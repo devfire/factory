@@ -27,6 +27,11 @@ pub struct ListWorkflowsQuery {
 }
 
 /// Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `400` if `workflow_yaml` exceeds the maximum size, or `422` if
+/// parsing, validation, or canonical hashing fails.
 #[utoipa::path(
     post,
     path = "/v1/workflows/validate",
@@ -67,6 +72,12 @@ pub async fn validate_workflow(
 }
 
 /// Create a new first-class workflow and its initial revision `1` idempotently.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `400` if `Idempotency-Key` is missing or invalid, `422` if the
+/// workflow payload fails validation, `409` on active name or idempotency conflict, or the
+/// store-mapped status on storage failure.
 #[utoipa::path(
     post,
     path = "/v1/workflows",
@@ -110,6 +121,11 @@ pub async fn create_workflow(
 }
 
 /// List active (non-archived) saved workflows.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, or the store-mapped status if
+/// listing fails.
 #[utoipa::path(
     get,
     path = "/v1/workflows",
@@ -145,6 +161,11 @@ pub async fn list_workflows(
 }
 
 /// Fetch a saved workflow and its latest revision (remains readable when archived).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `404` if the workflow is not found, or the store-mapped status if the
+/// lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/workflows/{workflow_id}",
@@ -171,6 +192,11 @@ pub async fn get_workflow(
 }
 
 /// Update mutable workflow metadata (`description` only; `name` is immutable).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `422` if the payload fails validation, `404` if the workflow is not
+/// found, `409` if the workflow is archived, or the store-mapped status on storage failure.
 #[utoipa::path(
     patch,
     path = "/v1/workflows/{workflow_id}",
@@ -205,6 +231,11 @@ pub async fn update_workflow(
 }
 
 /// Soft-delete (archive) a workflow. Idempotent; preserves revisions and run lineage.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `404` if the workflow is not found, or the store-mapped status if
+/// archiving fails.
 #[utoipa::path(
     delete,
     path = "/v1/workflows/{workflow_id}",

@@ -105,10 +105,9 @@ pub(crate) fn decode_revision(entity: &'static str, raw: i32) -> Result<u32, Sto
 }
 
 pub(crate) fn encode_layout(
-    layout: &Option<WorkflowLayout>,
+    layout: Option<&WorkflowLayout>,
 ) -> Result<Option<serde_json::Value>, StoreError> {
     layout
-        .as_ref()
         .map(serde_json::to_value)
         .transpose()
         .map_err(|e| StoreError::Backend {

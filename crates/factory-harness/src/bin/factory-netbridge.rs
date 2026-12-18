@@ -53,6 +53,7 @@ use std::time::Duration;
 /// same order); excess connects are refused, never queued unboundedly.
 const MAX_FORWARDED_CONNECTIONS: usize = 32;
 
+#[allow(clippy::too_many_lines)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (socket_path, port, command) = parse_args(&args).unwrap_or_else(|message| {
@@ -100,7 +101,7 @@ fn main() {
                         forward(client, &upstream_path);
                     });
                 }
-                Err(e) if matches!(e.raw_os_error(), Some(24) | Some(103) | Some(11)) => {
+                Err(e) if matches!(e.raw_os_error(), Some(24 | 103 | 11)) => {
                     // Transient (EMFILE/ECONNABORTED/EAGAIN): retry.
                     eprintln!("factory-netbridge: accept transient error: {e}");
                 }

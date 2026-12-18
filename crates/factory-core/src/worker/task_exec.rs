@@ -191,6 +191,7 @@ pub(super) async fn execute_dsl_task_state(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_harness_error(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,

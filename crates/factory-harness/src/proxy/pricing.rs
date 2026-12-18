@@ -83,7 +83,7 @@ fn strip_date_suffix(model: &str) -> &str {
             && bytes.get(8) == Some(&b'-');
         let numeric = [1, 2, 3, 4, 6, 7, 9, 10]
             .iter()
-            .all(|i| bytes.get(*i).is_some_and(|b| b.is_ascii_digit()));
+            .all(|i| bytes.get(*i).is_some_and(u8::is_ascii_digit));
         if dashed && numeric {
             return base;
         }

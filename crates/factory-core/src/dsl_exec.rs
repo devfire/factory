@@ -555,16 +555,13 @@ fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
             .iter()
             .filter_map(|(pat, val)| rest.find(pat).map(|i| (i, *pat, *val)))
             .min_by_key(|(i, _, _)| *i);
-        match next {
-            Some((idx, pat, val)) => {
-                out.push_str(&rest[..idx]);
-                out.push_str(val);
-                rest = &rest[idx + pat.len()..];
-            }
-            None => {
-                out.push_str(rest);
-                break;
-            }
+        if let Some((idx, pat, val)) = next {
+            out.push_str(&rest[..idx]);
+            out.push_str(val);
+            rest = &rest[idx + pat.len()..];
+        } else {
+            out.push_str(rest);
+            break;
         }
     }
     out

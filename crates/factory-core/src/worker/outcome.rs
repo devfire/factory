@@ -93,6 +93,7 @@ pub(super) async fn fail_claimed_on_permanent(
 
 /// Processes a completed harness outcome: handles non-zero exit codes, persists artifacts,
 /// resolves the next DSL action, and commits the fenced completion transition.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn handle_task_outcome(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,

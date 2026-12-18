@@ -274,10 +274,10 @@ states:
 
 #[test]
 fn numeric_equals_is_exact_for_integers_and_relative_for_floats() {
-    let ctx = json!({ "n": 9007199254740993_i64, "f": 0.0 });
+    let ctx = json!({ "n": 9_007_199_254_740_993_i64, "f": 0.0 });
     let cond = ChoiceCondition::NumericEquals {
         variable: "$.n".to_owned(),
-        value: 9007199254740992.0,
+        value: 9_007_199_254_740_992.0,
     };
     assert!(!eval_condition("S", &cond, &ctx, 1).unwrap());
     let cond = ChoiceCondition::NumericEquals {

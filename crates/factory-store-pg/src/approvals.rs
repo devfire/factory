@@ -13,7 +13,7 @@ use crate::mapping::{TaskStateInputRow, row_to_approval};
 
 /// Idempotency scope for an approval decision. Keyed by reviewer as well
 /// as run so two principals reusing the same client key on one run do not
-/// collide (mirrors create_run scope). Reviewer is always a validated
+/// collide (mirrors `create_run` scope). Reviewer is always a validated
 /// Principal (ASCII alphanumerics plus -_., see factory-api), so it cannot
 /// inject a ':' separator.
 fn approval_idempotency_scope(run_id: RunId, reviewer: &str) -> String {

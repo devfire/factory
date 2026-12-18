@@ -162,8 +162,14 @@ async fn archive_preserves_lineage_blocks_mutations_and_frees_name(pool: PgPool)
     store.archive_workflow(wf.id, t0).await.unwrap();
     store.archive_workflow(wf.id, t0).await.unwrap();
 
-    assert!(store.list_workflows(None, 50).await.unwrap().is_empty());
-    assert!(store.list_workflows(Some("demo-wf"), 50).await.unwrap().is_empty());
+    assert_eq!(
+        store.list_workflows(None, 50).await.unwrap(),
+        [] as [factory_core::model::Workflow; 0]
+    );
+    assert_eq!(
+        store.list_workflows(Some("demo-wf"), 50).await.unwrap(),
+        [] as [factory_core::model::Workflow; 0]
+    );
     let fetched = store.get_workflow(wf.id).await.unwrap();
     assert!(fetched.workflow.archived_at.is_some());
     assert_eq!(store.list_workflow_revisions(wf.id, 10).await.unwrap().len(), 2);

@@ -185,7 +185,7 @@ impl LoginRateLimiter {
 
     fn allowed(&self, key: &str) -> bool {
         let now = Instant::now();
-        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut attempts = self.attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = attempts.entry(key.to_owned()).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(60) {
             *entry = (now, 0);

@@ -24,6 +24,11 @@ pub struct ListRevisionsQuery {
 }
 
 /// List revision summaries for a workflow in descending revision order.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, `404` if the workflow is not
+/// found, or the store-mapped status if listing fails.
 #[utoipa::path(
     get,
     path = "/v1/workflows/{workflow_id}/revisions",
@@ -67,6 +72,12 @@ pub async fn list_workflow_revisions(
 }
 
 /// Publish a new immutable revision of an active workflow idempotently.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `400` if `Idempotency-Key` is missing or invalid, `422` if the
+/// revision payload fails validation, `404` if the workflow is not found, `409` on revision,
+/// archive, or idempotency conflict, or the store-mapped status on storage failure.
 #[utoipa::path(
     post,
     path = "/v1/workflows/{workflow_id}/revisions",
@@ -119,6 +130,11 @@ pub async fn create_workflow_revision(
 }
 
 /// Fetch a specific immutable workflow revision.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] with `404` if the workflow or revision is not found, or the store-mapped
+/// status if the lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/workflows/{workflow_id}/revisions/{revision}",

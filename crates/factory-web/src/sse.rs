@@ -102,27 +102,26 @@ pub async fn stream_run_events(
         let _guard = ActiveSseGuard::enter();
         let mut backoff = SSE_POLL_INTERVAL;
         loop {
-            let events = match run_store.list_events(id, cursor, SSE_BATCH_LIMIT).await {
-                Ok(events) => {
-                    backoff = SSE_POLL_INTERVAL;
-                    events
+            let events = if let Ok(events) =
+                run_store.list_events(id, cursor, SSE_BATCH_LIMIT).await
+            {
+                backoff = SSE_POLL_INTERVAL;
+                events
+            } else {
+                // Keep the stream open and tell the client to back off;
+                // tearing it down would cause an immediate reconnect storm.
+                let retry_ev = Event::default().retry(backoff);
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    res = tx.send(Ok(retry_ev)) => if res.is_err() { break; }
                 }
-                Err(_) => {
-                    // Keep the stream open and tell the client to back off;
-                    // tearing it down would cause an immediate reconnect storm.
-                    let retry_ev = Event::default().retry(backoff);
-                    tokio::select! {
-                        () = cancel.cancelled() => break,
-                        res = tx.send(Ok(retry_ev)) => if res.is_err() { break; }
-                    }
-                    tokio::select! {
-                        () = cancel.cancelled() => break,
-                        () = tx.closed() => break,
-                        () = tokio::time::sleep(backoff) => {}
-                    }
-                    backoff = backoff.saturating_mul(2).min(SSE_ERROR_BACKOFF_MAX);
-                    continue;
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tx.closed() => break,
+                    () = tokio::time::sleep(backoff) => {}
                 }
+                backoff = backoff.saturating_mul(2).min(SSE_ERROR_BACKOFF_MAX);
+                continue;
             };
             let had_events = !events.is_empty();
             for ev in events {

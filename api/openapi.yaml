@@ -26,7 +26,7 @@ paths:
     get:
       tags:
       - health
-      summary: Serves the generated OpenAPI 3.1.0 specification as JSON.
+      summary: Serves the generated `OpenAPI` 3.1.0 specification as JSON.
       operationId: openapi_json
       responses:
         "200":
@@ -35,7 +35,7 @@ paths:
     get:
       tags:
       - health
-      summary: Serves the generated OpenAPI 3.1.0 specification as YAML.
+      summary: Serves the generated `OpenAPI` 3.1.0 specification as YAML.
       operationId: openapi_yaml
       responses:
         "200":
@@ -529,6 +529,11 @@ paths:
       tags:
       - workflows
       summary: List active (non-archived) saved workflows.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, or the store-mapped status if
+        listing fails.
       operationId: list_workflows
       parameters:
       - name: name
@@ -574,6 +579,12 @@ paths:
       tags:
       - workflows
       summary: Create a new first-class workflow and its initial revision `1` idempotently.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `400` if `Idempotency-Key` is missing or invalid, `422` if the
+        workflow payload fails validation, `409` on active name or idempotency conflict, or the
+        store-mapped status on storage failure.
       operationId: create_workflow
       parameters:
       - name: Idempotency-Key
@@ -638,6 +649,11 @@ paths:
       tags:
       - workflows
       summary: Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `400` if `workflow_yaml` exceeds the maximum size, or `422` if
+        parsing, validation, or canonical hashing fails.
       operationId: validate_workflow
       requestBody:
         content:
@@ -683,6 +699,11 @@ paths:
       tags:
       - workflows
       summary: Fetch a saved workflow and its latest revision (remains readable when archived).
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `404` if the workflow is not found, or the store-mapped status if the
+        lookup fails.
       operationId: get_workflow
       parameters:
       - name: workflow_id
@@ -719,6 +740,11 @@ paths:
       summary: >-
         Soft-delete (archive) a workflow. Idempotent; preserves revisions and run
         lineage.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `404` if the workflow is not found, or the store-mapped status if
+        archiving fails.
       operationId: delete_workflow
       parameters:
       - name: workflow_id
@@ -749,6 +775,11 @@ paths:
       tags:
       - workflows
       summary: Update mutable workflow metadata (`description` only; `name` is immutable).
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `422` if the payload fails validation, `404` if the workflow is not
+        found, `409` if the workflow is archived, or the store-mapped status on storage failure.
       operationId: update_workflow
       parameters:
       - name: workflow_id
@@ -808,6 +839,11 @@ paths:
       tags:
       - workflows
       summary: List revision summaries for a workflow in descending revision order.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, `404` if the workflow is not
+        found, or the store-mapped status if listing fails.
       operationId: list_workflow_revisions
       parameters:
       - name: workflow_id
@@ -858,6 +894,12 @@ paths:
       tags:
       - workflows
       summary: Publish a new immutable revision of an active workflow idempotently.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `400` if `Idempotency-Key` is missing or invalid, `422` if the
+        revision payload fails validation, `404` if the workflow is not found, `409` on revision,
+        archive, or idempotency conflict, or the store-mapped status on storage failure.
       operationId: create_workflow_revision
       parameters:
       - name: workflow_id
@@ -935,6 +977,11 @@ paths:
       tags:
       - workflows
       summary: Fetch a specific immutable workflow revision.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `404` if the workflow or revision is not found, or the store-mapped
+        status if the lookup fails.
       operationId: get_workflow_revision
       parameters:
       - name: workflow_id

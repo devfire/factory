@@ -62,6 +62,7 @@ impl HttpForgeBroker {
     ///
     /// Returns [`ForgeError::InvalidApiBase`] for malformed allowlist
     /// entries from [`HttpForgeBroker::from_env`].
+    #[must_use]
     pub fn new(
         client: reqwest::Client,
         config: ForgeConfig,

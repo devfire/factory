@@ -13,11 +13,11 @@ use crate::error::{ApiError, ProblemDetails};
 
 const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Generated OpenAPI YAML served at `GET /openapi.yaml`.
+/// Generated `OpenAPI` YAML served at `GET /openapi.yaml`.
 #[derive(Debug, Clone)]
 pub struct OpenApiYaml(pub Arc<String>);
 
-/// Generated OpenAPI JSON served at `GET /openapi.json`.
+/// Generated `OpenAPI` JSON served at `GET /openapi.json`.
 #[derive(Debug, Clone)]
 pub struct OpenApiJson(pub Arc<String>);
 
@@ -40,7 +40,7 @@ pub async fn readyz(State(state): State<ApiState>) -> Response {
     }
 }
 
-/// Serves the generated OpenAPI 3.1.0 specification as YAML.
+/// Serves the generated `OpenAPI` 3.1.0 specification as YAML.
 #[utoipa::path(get, path = "/openapi.yaml", tag = "health", responses((status = 200, description = "OpenAPI YAML specification")))]
 pub async fn openapi_yaml(Extension(yaml): Extension<OpenApiYaml>) -> Response {
     let mut response = (StatusCode::OK, (*yaml.0).clone()).into_response();
@@ -48,7 +48,7 @@ pub async fn openapi_yaml(Extension(yaml): Extension<OpenApiYaml>) -> Response {
     response
 }
 
-/// Serves the generated OpenAPI 3.1.0 specification as JSON.
+/// Serves the generated `OpenAPI` 3.1.0 specification as JSON.
 #[utoipa::path(get, path = "/openapi.json", tag = "health", responses((status = 200, description = "OpenAPI JSON specification")))]
 pub async fn openapi_json(Extension(json): Extension<OpenApiJson>) -> Response {
     let mut response = (StatusCode::OK, (*json.0).clone()).into_response();
