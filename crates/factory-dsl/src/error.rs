@@ -24,4 +24,7 @@ pub enum DslError {
 
     #[error("canonical serialization failed: {0}")]
     CanonicalSerialize(#[from] serde_json::Error),
+
+    #[error("failed to serialize workflow YAML: {0}")]
+    YamlSerialize(String),
 }

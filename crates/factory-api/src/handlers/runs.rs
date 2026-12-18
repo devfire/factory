@@ -54,6 +54,7 @@ pub struct ListEventsQuery {
         (status = 200, description = "Idempotent replay of an existing workflow run", body = RunResponse),
         (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 404, description = "Referenced saved workflow or revision not found", body = ProblemDetails),
         (
             status = 409,
             description = "Idempotency payload conflict or request in progress",

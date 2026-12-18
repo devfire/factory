@@ -1,6 +1,6 @@
 use crate::ids::{
     AttemptId, ExternalExecutionId, LeaseEpoch, RevisionId, RunId, Sha256Hex, StateName, TaskId,
-    WorkerId,
+    WorkerId, WorkflowId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,10 @@ use super::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowRun {
     pub id: RunId,
+    #[serde(default)]
+    pub workflow_id: Option<WorkflowId>,
+    #[serde(default)]
+    pub workflow_revision: Option<u32>,
     pub workflow_name: String,
     pub workflow_yaml: String,
     pub workflow_sha256: Sha256Hex,
@@ -54,11 +58,25 @@ impl<T> IdempotentOutcome<T> {
     }
 }
 
+/// Source of the workflow definition when creating a new run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunWorkflowSource {
+    /// Inline YAML snapshot supplied directly on the request (unregistered).
+    Inline {
+        workflow_name: String,
+        workflow_yaml: String,
+    },
+    /// Reference to a saved workflow (latest revision when `revision` is `None`).
+    Saved {
+        workflow_id: WorkflowId,
+        revision: Option<u32>,
+    },
+}
+
 /// Request to create a new workflow run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRunRequest {
-    pub workflow_name: String,
-    pub workflow_yaml: String,
+    pub workflow: RunWorkflowSource,
     pub repo_url: String,
     pub base_commit_sha: String,
     pub prompt: String,

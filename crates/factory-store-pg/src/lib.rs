@@ -9,6 +9,8 @@ mod queries;
 mod runs;
 mod sessions;
 mod transitions;
+mod workflow_rows;
+mod workflows;
 
 use std::time::Duration;
 

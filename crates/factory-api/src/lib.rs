@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod client;
+mod client_workflows;
 pub mod dto;
 pub mod error;
 pub mod handlers;
@@ -18,7 +19,7 @@ use axum::http::header;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
-use factory_core::ports::{ArtifactStore, Clock, RunStore, SessionStore};
+use factory_core::ports::{ArtifactStore, Clock, RunStore, SessionStore, WorkflowStore};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +37,7 @@ use utoipa_axum::routes;
 
 use crate::auth::{ApiKeyStore, require_bearer_auth};
 use crate::error::{ApiError, RequestId};
-use crate::handlers::{approvals, artifacts, health, runs, workflows};
+use crate::handlers::{approvals, artifacts, health, runs, workflow_revisions, workflows};
 use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
 };
@@ -78,6 +79,7 @@ pub struct ApiState {
     pub run_store: Arc<dyn RunStore>,
     pub artifact_store: Arc<dyn ArtifactStore>,
     pub session_store: Arc<dyn SessionStore>,
+    pub workflow_store: Arc<dyn WorkflowStore>,
     pub clock: Arc<dyn Clock>,
     pub readiness: Arc<dyn ReadinessCheck>,
     pub api_keys: Arc<ApiKeyStore>,
@@ -109,6 +111,17 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(artifacts::list_artifacts))
         .routes(routes!(artifacts::download_artifact))
         .routes(routes!(workflows::validate_workflow))
+        .routes(routes!(workflows::create_workflow, workflows::list_workflows))
+        .routes(routes!(
+            workflows::get_workflow,
+            workflows::update_workflow,
+            workflows::delete_workflow
+        ))
+        .routes(routes!(
+            workflow_revisions::list_workflow_revisions,
+            workflow_revisions::create_workflow_revision
+        ))
+        .routes(routes!(workflow_revisions::get_workflow_revision))
         .split_for_parts();
     let (health_router, health_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(health::healthz))

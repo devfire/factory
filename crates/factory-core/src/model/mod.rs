@@ -5,6 +5,7 @@ mod limits;
 mod retry;
 mod run;
 mod status;
+mod workflow;
 mod workspace;
 
 pub use approval::{ApprovalBinding, ApprovalDecision, ApprovalRequest, ApprovalStatus};
@@ -13,10 +14,17 @@ pub use harness::{HarnessCommand, HarnessRequest, TaskOutcome};
 pub use limits::{RunLimits, RunLimitsBuilder};
 pub use retry::RetryPolicy;
 pub use run::{
-    ClaimedTask, CreateRunRequest, IdempotentOutcome, TaskAttempt, WorkflowRun, WorkflowTask,
+    ClaimedTask, CreateRunRequest, IdempotentOutcome, RunWorkflowSource, TaskAttempt, WorkflowRun,
+    WorkflowTask,
 };
 pub use status::{
     AttemptErrorKind, AttemptStatus, IdempotencyPolicy, NetworkAccess, RunStatus, TaskStatus,
     WorkspaceMode,
+};
+pub use workflow::{
+    CreateWorkflowRequest, CreateWorkflowRevisionRequest, MAX_WORKFLOW_DESCRIPTION_BYTES,
+    MAX_WORKFLOW_LAYOUT_BYTES, MAX_WORKFLOWS_PAGE_QUERY, NodePosition,
+    UpdateWorkflowMetadataRequest, Viewport, Workflow, WorkflowDetail, WorkflowLayout,
+    WorkflowRevision, WorkflowRevisionSummary, validate_workflow_description,
 };
 pub use workspace::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES, RunEvent, WorkspaceRevision};

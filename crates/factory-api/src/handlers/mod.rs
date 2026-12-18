@@ -2,6 +2,7 @@ pub mod approvals;
 pub mod artifacts;
 pub mod health;
 pub mod runs;
+pub mod workflow_revisions;
 pub mod workflows;
 
 use axum::extract::rejection::JsonRejection;

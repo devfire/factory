@@ -6,7 +6,8 @@ use factory_core::error::{HarnessError, StoreError};
 use factory_core::ids::{IdempotencyKey, WorkerId};
 use factory_core::model::{
     ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest,
-    HarnessCommand, HarnessRequest, RetryPolicy, RunLimits, RunStatus, TaskOutcome, TaskStatus,
+    HarnessCommand, HarnessRequest, RetryPolicy, RunLimits, RunStatus, RunWorkflowSource,
+    TaskOutcome, TaskStatus,
 };
 use factory_core::ports::{ArtifactStore, Clock, HarnessRunner, RunStore};
 use factory_core::worker::{Worker, WorkerConfig};
@@ -136,8 +137,10 @@ impl HarnessRunner for StubHarness {
 
 fn base_req(workflow_name: &str, workflow_yaml: &str) -> CreateRunRequest {
     CreateRunRequest {
-        workflow_name: workflow_name.to_owned(),
-        workflow_yaml: workflow_yaml.to_owned(),
+        workflow: RunWorkflowSource::Inline {
+            workflow_name: workflow_name.to_owned(),
+            workflow_yaml: workflow_yaml.to_owned(),
+        },
         repo_url: "/tmp/repo".to_owned(),
         base_commit_sha: "abc1234".to_owned(),
         prompt: "Add a health endpoint".to_owned(),

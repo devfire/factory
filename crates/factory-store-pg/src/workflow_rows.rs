@@ -1,0 +1,202 @@
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::ids::{Sha256Hex, WorkflowId};
+use factory_core::model::{Workflow, WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary};
+use sqlx::{FromRow, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::db::map_sqlx_err;
+
+const ACTIVE_NAME_CONSTRAINT: &str = "workflows_name_active_key";
+
+#[derive(FromRow)]
+pub(crate) struct WorkflowRow {
+    id: Uuid,
+    name: String,
+    description: String,
+    latest_revision: i32,
+    archived_at: Option<DateTime<Utc>>,
+    created_by: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl WorkflowRow {
+    pub(crate) fn into_domain(self) -> Result<Workflow, StoreError> {
+        Ok(Workflow {
+            id: WorkflowId::from_uuid(self.id),
+            name: self.name,
+            description: self.description,
+            latest_revision: decode_revision("workflow", self.latest_revision)?,
+            archived_at: self.archived_at,
+            created_by: self.created_by,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+pub(crate) struct RevisionRow {
+    workflow_id: Uuid,
+    revision: i32,
+    workflow_yaml: String,
+    workflow_sha256: String,
+    layout_json: Option<serde_json::Value>,
+    created_by: String,
+    created_at: DateTime<Utc>,
+}
+
+impl RevisionRow {
+    pub(crate) fn into_domain(self) -> Result<WorkflowRevision, StoreError> {
+        let layout = self
+            .layout_json
+            .map(serde_json::from_value::<WorkflowLayout>)
+            .transpose()
+            .map_err(|e| StoreError::Decode {
+                entity: "workflow_revision",
+                message: format!("invalid layout_json: {e}"),
+                source: Some(Box::new(e)),
+            })?;
+        Ok(WorkflowRevision {
+            workflow_id: WorkflowId::from_uuid(self.workflow_id),
+            revision: decode_revision("workflow_revision", self.revision)?,
+            workflow_yaml: self.workflow_yaml,
+            workflow_sha256: Sha256Hex::parse(&self.workflow_sha256)?,
+            layout,
+            created_by: self.created_by,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+pub(crate) struct RevisionSummaryRow {
+    revision: i32,
+    workflow_sha256: String,
+    created_by: String,
+    created_at: DateTime<Utc>,
+}
+
+impl RevisionSummaryRow {
+    pub(crate) fn into_domain(self) -> Result<WorkflowRevisionSummary, StoreError> {
+        Ok(WorkflowRevisionSummary {
+            revision: decode_revision("workflow_revision", self.revision)?,
+            workflow_sha256: Sha256Hex::parse(&self.workflow_sha256)?,
+            created_by: self.created_by,
+            created_at: self.created_at,
+        })
+    }
+}
+
+pub(crate) fn decode_revision(entity: &'static str, raw: i32) -> Result<u32, StoreError> {
+    if raw < 1 {
+        return Err(StoreError::Decode {
+            entity,
+            message: format!("invalid revision number: {raw}"),
+            source: None,
+        });
+    }
+    u32::try_from(raw).map_err(|_| StoreError::Decode {
+        entity,
+        message: format!("invalid revision number: {raw}"),
+        source: None,
+    })
+}
+
+pub(crate) fn encode_layout(
+    layout: &Option<WorkflowLayout>,
+) -> Result<Option<serde_json::Value>, StoreError> {
+    layout
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| StoreError::Backend {
+            message: format!("workflow layout serialize failed: {e}"),
+            source: Some(Box::new(e)),
+        })
+}
+
+pub(crate) fn is_active_name_conflict(err: &sqlx::Error) -> bool {
+    err.as_database_error().is_some_and(|db_err| {
+        db_err.code().as_deref() == Some("23505")
+            && db_err.constraint() == Some(ACTIVE_NAME_CONSTRAINT)
+    })
+}
+
+pub(crate) struct ResolvedSavedWorkflow {
+    pub workflow_id: WorkflowId,
+    pub revision: u32,
+    pub workflow_name: String,
+    pub workflow_yaml: String,
+}
+
+/// Resolves a saved workflow reference inside an active transaction, holding a
+/// `FOR SHARE` lock on the workflow row so it cannot be archived concurrently
+/// while the run is being created.
+pub(crate) async fn resolve_saved_workflow_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workflow_id: WorkflowId,
+    requested_revision: Option<u32>,
+) -> Result<ResolvedSavedWorkflow, StoreError> {
+    let row = sqlx::query_as::<_, (String, i32, Option<DateTime<Utc>>)>(
+        "SELECT name, latest_revision, archived_at FROM workflows WHERE id = $1 FOR SHARE",
+    )
+    .bind(workflow_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?
+    .ok_or(StoreError::WorkflowNotFound(workflow_id))?;
+
+    let (workflow_name, latest_raw, archived_at) = row;
+    if archived_at.is_some() {
+        return Err(StoreError::WorkflowArchived(workflow_id));
+    }
+    let latest = decode_revision("workflow", latest_raw)?;
+    let revision = requested_revision.unwrap_or(latest);
+    let rev_i32 = i32::try_from(revision).map_err(|_| StoreError::WorkflowRevisionNotFound {
+        workflow_id,
+        revision,
+    })?;
+    if rev_i32 < 1 {
+        return Err(StoreError::WorkflowRevisionNotFound {
+            workflow_id,
+            revision,
+        });
+    }
+
+    let workflow_yaml: String = sqlx::query_scalar(
+        "SELECT workflow_yaml FROM workflow_revisions WHERE workflow_id = $1 AND revision = $2",
+    )
+    .bind(workflow_id.as_uuid())
+    .bind(rev_i32)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?
+    .ok_or(StoreError::WorkflowRevisionNotFound {
+        workflow_id,
+        revision,
+    })?;
+
+    Ok(ResolvedSavedWorkflow {
+        workflow_id,
+        revision,
+        workflow_name,
+        workflow_yaml,
+    })
+}
+
+pub(crate) async fn ensure_workflow_exists(
+    pool: &sqlx::PgPool,
+    workflow_id: WorkflowId,
+) -> Result<(), StoreError> {
+    let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1")
+        .bind(workflow_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    if exists.is_none() {
+        return Err(StoreError::WorkflowNotFound(workflow_id));
+    }
+    Ok(())
+}

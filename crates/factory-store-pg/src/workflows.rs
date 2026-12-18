@@ -1,0 +1,402 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::ids::{IdempotencyKey, WorkflowId};
+use factory_core::model::{
+    CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
+    MAX_WORKFLOWS_PAGE_QUERY, UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail,
+    WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, validate_workflow_description,
+};
+use factory_core::ports::WorkflowStore;
+
+use crate::PgStore;
+use crate::db::{
+    IdempotencyClaim, claim_idempotency_tx, complete_idempotency_tx, fingerprint_json,
+    map_sqlx_err,
+};
+use crate::mapping::row_to_run;
+use crate::workflow_rows::{
+    RevisionRow, RevisionSummaryRow, WorkflowRow, encode_layout, ensure_workflow_exists,
+    is_active_name_conflict,
+};
+
+#[async_trait]
+impl WorkflowStore for PgStore {
+    async fn create_workflow_idempotent(
+        &self,
+        principal: &str,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateWorkflowRequest,
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError> {
+        validate_workflow_description(&req.description)?;
+        let scope = format!("create_workflow:{principal}");
+        let fingerprint = fingerprint_json(req)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        if let IdempotencyClaim::Replay(detail) = claim_idempotency_tx::<WorkflowDetail>(
+            &mut tx,
+            &scope,
+            idempotency_key,
+            &fingerprint,
+            now,
+            "workflow",
+        )
+        .await?
+        {
+            tx.rollback().await.map_err(map_sqlx_err)?;
+            return Ok(IdempotentOutcome::Replayed(detail));
+        }
+
+        let workflow_id = WorkflowId::new();
+        let insert_res = sqlx::query(
+            "INSERT INTO workflows ( \
+                id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
+             ) VALUES ($1, $2, $3, 1, NULL, $4, $5, $5)",
+        )
+        .bind(workflow_id.as_uuid())
+        .bind(&req.name)
+        .bind(&req.description)
+        .bind(principal)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(err) = insert_res {
+            if is_active_name_conflict(&err) {
+                return Err(StoreError::WorkflowNameConflict {
+                    name: req.name.clone(),
+                });
+            }
+            return Err(map_sqlx_err(err));
+        }
+
+        let layout_json = encode_layout(&req.layout)?;
+        sqlx::query(
+            "INSERT INTO workflow_revisions ( \
+                workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
+             ) VALUES ($1, 1, $2, $3, $4, $5, $6)",
+        )
+        .bind(workflow_id.as_uuid())
+        .bind(&req.workflow_yaml)
+        .bind(req.workflow_sha256.as_str())
+        .bind(layout_json)
+        .bind(principal)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let detail = WorkflowDetail {
+            workflow: Workflow {
+                id: workflow_id,
+                name: req.name.clone(),
+                description: req.description.clone(),
+                latest_revision: 1,
+                archived_at: None,
+                created_by: principal.to_owned(),
+                created_at: now,
+                updated_at: now,
+            },
+            revision: WorkflowRevision {
+                workflow_id,
+                revision: 1,
+                workflow_yaml: req.workflow_yaml.clone(),
+                workflow_sha256: req.workflow_sha256.clone(),
+                layout: req.layout.clone(),
+                created_by: principal.to_owned(),
+                created_at: now,
+            },
+        };
+
+        complete_idempotency_tx(&mut tx, &scope, idempotency_key, &detail, "workflow").await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(IdempotentOutcome::Created(detail))
+    }
+
+    async fn create_workflow_revision_idempotent(
+        &self,
+        principal: &str,
+        workflow_id: WorkflowId,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateWorkflowRevisionRequest,
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError> {
+        let scope = format!("create_workflow_revision:{principal}:{workflow_id}");
+        let fingerprint = fingerprint_json(req)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        if let IdempotencyClaim::Replay(rev) = claim_idempotency_tx::<WorkflowRevision>(
+            &mut tx,
+            &scope,
+            idempotency_key,
+            &fingerprint,
+            now,
+            "workflow_revision",
+        )
+        .await?
+        {
+            tx.rollback().await.map_err(map_sqlx_err)?;
+            return Ok(IdempotentOutcome::Replayed(rev));
+        }
+
+        let wf_row = sqlx::query_as::<_, WorkflowRow>(
+            "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
+             FROM workflows WHERE id = $1 FOR UPDATE",
+        )
+        .bind(workflow_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::WorkflowNotFound(workflow_id))?;
+
+        let wf = wf_row.into_domain()?;
+        if wf.archived_at.is_some() {
+            return Err(StoreError::WorkflowArchived(workflow_id));
+        }
+        if req.name != wf.name {
+            return Err(StoreError::WorkflowNameMismatch {
+                workflow_id,
+                expected: wf.name,
+                actual: req.name.clone(),
+            });
+        }
+        if let Some(expected) = req.expected_revision
+            && expected != wf.latest_revision
+        {
+            return Err(StoreError::WorkflowRevisionConflict {
+                workflow_id,
+                expected,
+                actual: wf.latest_revision,
+            });
+        }
+
+        let next_rev = wf
+            .latest_revision
+            .checked_add(1)
+            .ok_or_else(|| StoreError::InvalidTransition {
+                reason: format!("workflow {workflow_id} revision counter overflow"),
+            })?;
+        let next_rev_i32 =
+            i32::try_from(next_rev).map_err(|_| StoreError::InvalidTransition {
+                reason: format!("workflow {workflow_id} revision counter overflow"),
+            })?;
+
+        let layout_json = encode_layout(&req.layout)?;
+        sqlx::query(
+            "INSERT INTO workflow_revisions ( \
+                workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(workflow_id.as_uuid())
+        .bind(next_rev_i32)
+        .bind(&req.workflow_yaml)
+        .bind(req.workflow_sha256.as_str())
+        .bind(layout_json)
+        .bind(principal)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query("UPDATE workflows SET latest_revision = $1, updated_at = $2 WHERE id = $3")
+            .bind(next_rev_i32)
+            .bind(now)
+            .bind(workflow_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        let rev = WorkflowRevision {
+            workflow_id,
+            revision: next_rev,
+            workflow_yaml: req.workflow_yaml.clone(),
+            workflow_sha256: req.workflow_sha256.clone(),
+            layout: req.layout.clone(),
+            created_by: principal.to_owned(),
+            created_at: now,
+        };
+
+        complete_idempotency_tx(&mut tx, &scope, idempotency_key, &rev, "workflow_revision")
+            .await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(IdempotentOutcome::Created(rev))
+    }
+
+    async fn update_workflow_metadata(
+        &self,
+        workflow_id: WorkflowId,
+        req: &UpdateWorkflowMetadataRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Workflow, StoreError> {
+        validate_workflow_description(&req.description)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let archived_at: Option<Option<DateTime<Utc>>> =
+            sqlx::query_scalar("SELECT archived_at FROM workflows WHERE id = $1 FOR UPDATE")
+                .bind(workflow_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        let Some(archived_at) = archived_at else {
+            return Err(StoreError::WorkflowNotFound(workflow_id));
+        };
+        if archived_at.is_some() {
+            return Err(StoreError::WorkflowArchived(workflow_id));
+        }
+        let row = sqlx::query_as::<_, WorkflowRow>(
+            "UPDATE workflows SET description = $1, updated_at = $2 WHERE id = $3 \
+             RETURNING id, name, description, latest_revision, archived_at, created_by, created_at, updated_at",
+        )
+        .bind(&req.description)
+        .bind(now)
+        .bind(workflow_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_domain()
+    }
+
+    async fn archive_workflow(
+        &self,
+        workflow_id: WorkflowId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let res = sqlx::query(
+            "UPDATE workflows SET archived_at = COALESCE(archived_at, $1), updated_at = $1 \
+             WHERE id = $2",
+        )
+        .bind(now)
+        .bind(workflow_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::WorkflowNotFound(workflow_id));
+        }
+        Ok(())
+    }
+
+    async fn get_workflow(&self, workflow_id: WorkflowId) -> Result<WorkflowDetail, StoreError> {
+        let wf_row = sqlx::query_as::<_, WorkflowRow>(
+            "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
+             FROM workflows WHERE id = $1",
+        )
+        .bind(workflow_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::WorkflowNotFound(workflow_id))?;
+        let workflow = wf_row.into_domain()?;
+        let revision = self
+            .get_workflow_revision(workflow_id, workflow.latest_revision)
+            .await?;
+        Ok(WorkflowDetail { workflow, revision })
+    }
+
+    async fn list_workflows(
+        &self,
+        name: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Workflow>, StoreError> {
+        let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
+        let rows = match name {
+            Some(exact) => {
+                sqlx::query_as::<_, WorkflowRow>(
+                    "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
+                     FROM workflows WHERE archived_at IS NULL AND name = $1 \
+                     ORDER BY updated_at DESC, id ASC LIMIT $2",
+                )
+                .bind(exact)
+                .bind(limit_i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            None => {
+                sqlx::query_as::<_, WorkflowRow>(
+                    "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
+                     FROM workflows WHERE archived_at IS NULL \
+                     ORDER BY updated_at DESC, id ASC LIMIT $1",
+                )
+                .bind(limit_i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+        };
+        rows.into_iter().map(WorkflowRow::into_domain).collect()
+    }
+
+    async fn list_workflow_revisions(
+        &self,
+        workflow_id: WorkflowId,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRevisionSummary>, StoreError> {
+        ensure_workflow_exists(&self.pool, workflow_id).await?;
+        let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
+        let rows = sqlx::query_as::<_, RevisionSummaryRow>(
+            "SELECT revision, workflow_sha256, created_by, created_at \
+             FROM workflow_revisions WHERE workflow_id = $1 \
+             ORDER BY revision DESC LIMIT $2",
+        )
+        .bind(workflow_id.as_uuid())
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter()
+            .map(RevisionSummaryRow::into_domain)
+            .collect()
+    }
+
+    async fn get_workflow_revision(
+        &self,
+        workflow_id: WorkflowId,
+        revision: u32,
+    ) -> Result<WorkflowRevision, StoreError> {
+        let rev_i32 =
+            i32::try_from(revision).map_err(|_| StoreError::WorkflowRevisionNotFound {
+                workflow_id,
+                revision,
+            })?;
+        if rev_i32 < 1 {
+            return Err(StoreError::WorkflowRevisionNotFound {
+                workflow_id,
+                revision,
+            });
+        }
+        let row = sqlx::query_as::<_, RevisionRow>(
+            "SELECT workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
+             FROM workflow_revisions WHERE workflow_id = $1 AND revision = $2",
+        )
+        .bind(workflow_id.as_uuid())
+        .bind(rev_i32)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::WorkflowRevisionNotFound {
+            workflow_id,
+            revision,
+        })?;
+        row.into_domain()
+    }
+
+    async fn list_runs_for_workflow(
+        &self,
+        workflow_id: WorkflowId,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        ensure_workflow_exists(&self.pool, workflow_id).await?;
+        let limit_i64 = i64::from(limit.clamp(1, 500));
+        let rows = sqlx::query(
+            "SELECT * FROM workflow_runs WHERE workflow_id = $1 ORDER BY created_at DESC LIMIT $2",
+        )
+        .bind(workflow_id.as_uuid())
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_run).collect()
+    }
+}

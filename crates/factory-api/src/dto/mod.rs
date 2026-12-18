@@ -1,5 +1,6 @@
 mod requests;
 mod responses;
+mod workflows;
 
 pub use requests::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT,
@@ -14,4 +15,10 @@ pub use responses::{
     EventListResponse, EventResponse, HealthResponse, PlanResponse, RunDetailResponse,
     RunLimitsResponse, RunListResponse, RunResponse, RunStatusResponse, TaskResponse,
     ValidateWorkflowApiResponse,
+};
+pub use workflows::{
+    CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT,
+    MAX_WORKFLOWS_LIST_LIMIT, NodePositionDto, UpdateWorkflowMetadataApiRequest, ViewportDto,
+    WorkflowDetailResponse, WorkflowLayoutDto, WorkflowListResponse, WorkflowResponse,
+    WorkflowRevisionListResponse, WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
 };

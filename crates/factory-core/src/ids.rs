@@ -44,6 +44,7 @@ uuid_newtype!(AttemptId);
 uuid_newtype!(ApprovalId);
 uuid_newtype!(RevisionId);
 uuid_newtype!(ArtifactId);
+uuid_newtype!(WorkflowId);
 
 /// Monotonically increasing lease fencing token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

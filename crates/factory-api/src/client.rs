@@ -359,7 +359,13 @@ impl FactoryClient {
             .await
     }
 
-    async fn request_json<Req, Resp>(
+    pub(crate) fn join_url(&self, rel_path: &str) -> Result<Url, ClientError> {
+        self.base_url
+            .join(rel_path)
+            .map_err(|e| ClientError::InvalidUrl(e.to_string()))
+    }
+
+    pub(crate) async fn request_json<Req, Resp>(
         &self,
         method: Method,
         rel_path: &str,
@@ -378,6 +384,41 @@ impl FactoryClient {
             MAX_JSON_RESPONSE_BYTES,
         )
         .await
+    }
+
+    pub(crate) async fn request_json_url<Req, Resp>(
+        &self,
+        method: Method,
+        url: &Url,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: Option<&Req>,
+    ) -> Result<Resp, ClientError>
+    where
+        Req: Serialize + ?Sized,
+        Resp: DeserializeOwned,
+    {
+        let resp = self
+            .execute_with_retry(method, url, idempotency_key, body)
+            .await?;
+        let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub(crate) async fn request_empty<Req>(
+        &self,
+        method: Method,
+        rel_path: &str,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: Option<&Req>,
+    ) -> Result<(), ClientError>
+    where
+        Req: Serialize + ?Sized,
+    {
+        let url = self.join_url(rel_path)?;
+        let _ = self
+            .execute_with_retry(method, &url, idempotency_key, body)
+            .await?;
+        Ok(())
     }
 
     async fn request_json_capped<Req, Resp>(
@@ -413,7 +454,8 @@ impl FactoryClient {
     where
         Req: Serialize + ?Sized,
     {
-        let retry_allowed = method == Method::GET || idempotency_key.is_some();
+        let retry_allowed =
+            method == Method::GET || method == Method::DELETE || idempotency_key.is_some();
         let max_attempts = if retry_allowed {
             self.policy.max_attempts.max(1)
         } else {

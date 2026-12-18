@@ -15,6 +15,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+pub use crate::workflow_port::WorkflowStore;
+
 /// Clock port for deterministic testing (never call `Utc::now()` directly inside business logic).
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> DateTime<Utc>;

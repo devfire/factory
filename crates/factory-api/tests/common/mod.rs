@@ -78,7 +78,8 @@ pub fn api_state_with_readiness(
     ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
-        session_store: store,
+        session_store: store.clone(),
+        workflow_store: store,
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ToggleReadiness(ready)),
         api_keys: test_keys(),

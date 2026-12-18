@@ -294,6 +294,12 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::TaskNotFound(_)
         | StoreError::ApprovalNotFound(_)
         | StoreError::ArtifactNotFound(_)
+        | StoreError::WorkflowNotFound(_)
+        | StoreError::WorkflowRevisionNotFound { .. }
+        | StoreError::WorkflowNameConflict { .. }
+        | StoreError::WorkflowRevisionConflict { .. }
+        | StoreError::WorkflowArchived(_)
+        | StoreError::WorkflowNameMismatch { .. }
         | StoreError::StaleLease { .. }
         | StoreError::IdempotencyConflict { .. }
         | StoreError::IdempotencyInProgress { .. }
@@ -411,6 +417,8 @@ mod tests {
             }
             let run = WorkflowRun {
                 id: run_id,
+                workflow_id: None,
+                workflow_revision: None,
                 workflow_name: "test".to_owned(),
                 workflow_yaml: self.workflow_yaml.clone(),
                 workflow_sha256: Sha256Hex::digest_bytes(SUCCEED_YAML.as_bytes()),

@@ -658,6 +658,8 @@ mod tests {
         };
         let run = WorkflowRun {
             id: run_id,
+            workflow_id: None,
+            workflow_revision: None,
             workflow_name: "test".to_owned(),
             workflow_yaml: "yaml".to_owned(),
             workflow_sha256,

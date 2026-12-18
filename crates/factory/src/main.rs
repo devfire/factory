@@ -1,5 +1,6 @@
 mod client_cmds;
 mod ops;
+mod workflow_cmds;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -162,12 +163,18 @@ enum Commands {
         base_commit: String,
         #[arg(long)]
         prompt: String,
-        /// Workflow name (required; no default — pass explicitly, e.g. `--workflow-name walking-skeleton`).
-        #[arg(long)]
-        workflow_name: String,
-        /// Path to a workflow DSL YAML file (required; no built-in default).
-        #[arg(long)]
-        workflow_file: PathBuf,
+        /// Saved workflow UUID or exact active name (mutually exclusive with --workflow-name/--workflow-file).
+        #[arg(long, conflicts_with_all = ["workflow_name", "workflow_file"])]
+        workflow: Option<String>,
+        /// Optional revision number for --workflow (defaults to latest revision).
+        #[arg(long, requires = "workflow")]
+        workflow_revision: Option<u32>,
+        /// Inline workflow name (requires --workflow-file; mutually exclusive with --workflow).
+        #[arg(long, requires = "workflow_file")]
+        workflow_name: Option<String>,
+        /// Path to a workflow DSL YAML file (requires --workflow-name; mutually exclusive with --workflow).
+        #[arg(long, requires = "workflow_name")]
+        workflow_file: Option<PathBuf>,
         /// Verification command tokens (e.g. --verify cargo --verify test).
         #[arg(long)]
         verify: Vec<String>,
@@ -227,6 +234,13 @@ enum Commands {
         /// Path to the workflow YAML file to validate.
         file: PathBuf,
     },
+    /// Manage first-class revisioned workflows via the control-plane API.
+    Workflow {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: workflow_cmds::WorkflowCommand,
+    },
 }
 
 #[tokio::main]
@@ -257,6 +271,8 @@ async fn main() -> Result<()> {
             repo,
             base_commit,
             prompt,
+            workflow,
+            workflow_revision,
             workflow_name,
             workflow_file,
             verify,
@@ -269,6 +285,8 @@ async fn main() -> Result<()> {
                     repo,
                     base_commit,
                     prompt,
+                    workflow,
+                    workflow_revision,
                     workflow_name,
                     workflow_file,
                     verify,
@@ -299,5 +317,6 @@ async fn main() -> Result<()> {
             limit,
         } => client_cmds::cmd_events(&api, run_id, after_seq, limit).await,
         Commands::Validate { file } => client_cmds::cmd_validate(&file),
+        Commands::Workflow { api, command } => workflow_cmds::cmd_workflow(&api, command).await,
     }
 }

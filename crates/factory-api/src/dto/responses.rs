@@ -70,6 +70,10 @@ impl From<RunLimits> for RunLimitsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RunResponse {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_revision: Option<u32>,
     pub workflow_name: String,
     pub workflow_sha256: String,
     pub repo_url: String,
@@ -90,6 +94,8 @@ impl From<WorkflowRun> for RunResponse {
     fn from(run: WorkflowRun) -> Self {
         Self {
             id: run.id.as_uuid(),
+            workflow_id: run.workflow_id.map(|id| id.as_uuid()),
+            workflow_revision: run.workflow_revision,
             workflow_name: run.workflow_name,
             workflow_sha256: run.workflow_sha256.as_str().to_owned(),
             repo_url: run.repo_url,

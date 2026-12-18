@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::workflows::resolve_run_workflow_source;
 
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_YAML_BYTES: usize = 64 * 1024;
@@ -49,10 +52,18 @@ pub struct CreateRunApiRequest {
     pub repo_url: String,
     pub base_commit_sha: String,
     pub prompt: String,
-    /// Workflow name (required; no server-side default).
-    pub workflow_name: String,
-    /// Workflow definition YAML (required; no server-side default).
-    pub workflow_yaml: String,
+    /// Saved workflow ID (mutually exclusive with `workflow_name` + `workflow_yaml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Uuid>,
+    /// Optional revision number when `workflow_id` is set (defaults to latest revision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_revision: Option<u32>,
+    /// Inline workflow name (required together with `workflow_yaml` when `workflow_id` is unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_name: Option<String>,
+    /// Inline workflow definition YAML (required together with `workflow_name` when `workflow_id` is unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_yaml: Option<String>,
     #[serde(default)]
     pub verify_command: Vec<String>,
     #[serde(default)]
@@ -83,32 +94,12 @@ impl CreateRunApiRequest {
             )));
         }
 
-        let workflow_name = self.workflow_name;
-        if workflow_name.chars().any(|c| c.is_control()) {
-            return Err(ValidationError::Invalid(
-                "workflow_name must not contain control characters".to_owned(),
-            ));
-        }
-        if workflow_name.trim().is_empty() || workflow_name.len() > MAX_WORKFLOW_NAME_BYTES {
-            return Err(ValidationError::Invalid(format!(
-                "workflow_name must be 1..={MAX_WORKFLOW_NAME_BYTES} bytes"
-            )));
-        }
-
-        let workflow_yaml = self.workflow_yaml;
-        if workflow_yaml.trim().is_empty() || workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
-            return Err(ValidationError::Invalid(format!(
-                "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"
-            )));
-        }
-        let def = factory_dsl::parse_and_validate(&workflow_yaml)
-            .map_err(|err| ValidationError::Invalid(err.to_string()))?;
-        if workflow_name != def.name {
-            return Err(ValidationError::Invalid(format!(
-                "workflow_name `{workflow_name}` does not match workflow definition name `{}`",
-                def.name
-            )));
-        }
+        let workflow = resolve_run_workflow_source(
+            self.workflow_id,
+            self.workflow_revision,
+            self.workflow_name,
+            self.workflow_yaml,
+        )?;
 
         if self.verify_command.len() > MAX_VERIFY_ARGS {
             return Err(ValidationError::Invalid(format!(
@@ -126,8 +117,7 @@ impl CreateRunApiRequest {
         let limits = resolve_limits(self.limits)?;
 
         Ok(CreateRunRequest {
-            workflow_name,
-            workflow_yaml,
+            workflow,
             repo_url: self.repo_url,
             base_commit_sha: self.base_commit_sha,
             prompt: self.prompt,

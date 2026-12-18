@@ -152,6 +152,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Referenced saved workflow or revision not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Idempotency payload conflict or request in progress
           headers:
@@ -518,16 +524,120 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
       security:
       - bearer: []
+  /v1/workflows:
+    get:
+      tags:
+      - workflows
+      summary: List active (non-archived) saved workflows.
+      operationId: list_workflows
+      parameters:
+      - name: name
+        in: query
+        description: Optional exact workflow name filter (matches active workflows only).
+        required: false
+        schema:
+          type:
+          - string
+          - "null"
+      - name: limit
+        in: query
+        description: Maximum number of workflows to return (1..=200, default 50).
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int32
+          minimum: 0
+      responses:
+        "200":
+          description: Active workflows
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - workflows
+      summary: Create a new first-class workflow and its initial revision `1` idempotently.
+      operationId: create_workflow
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: Client-generated idempotency key scoped per authenticated principal
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWorkflowApiRequest"
+        required: true
+      responses:
+        "200":
+          description: Idempotent replay of an existing workflow
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowDetailResponse"
+        "201":
+          description: Workflow created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowDetailResponse"
+        "400":
+          description: Bad request or missing Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Active workflow name or idempotency conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   /v1/workflows/validate:
     post:
       tags:
       - workflows
       summary: Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `422` if the workflow YAML fails DSL parsing/validation or if
-        its canonical SHA-256 digest cannot be computed.
       operationId: validate_workflow
       requestBody:
         content:
@@ -562,6 +672,301 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "422":
           description: Workflow DSL validation failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/workflows/{workflow_id}":
+    get:
+      tags:
+      - workflows
+      summary: Fetch a saved workflow and its latest revision (remains readable when archived).
+      operationId: get_workflow
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Workflow detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowDetailResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - workflows
+      summary: >-
+        Soft-delete (archive) a workflow. Idempotent; preserves revisions and run
+        lineage.
+      operationId: delete_workflow
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Workflow archived
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - workflows
+      summary: Update mutable workflow metadata (`description` only; `name` is immutable).
+      operationId: update_workflow
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateWorkflowMetadataApiRequest"
+        required: true
+      responses:
+        "200":
+          description: Workflow metadata updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowResponse"
+        "400":
+          description: Malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Workflow is archived
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/workflows/{workflow_id}/revisions":
+    get:
+      tags:
+      - workflows
+      summary: List revision summaries for a workflow in descending revision order.
+      operationId: list_workflow_revisions
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: limit
+        in: query
+        description: Maximum number of revisions to return (1..=200, default 50).
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int32
+          minimum: 0
+      responses:
+        "200":
+          description: Workflow revisions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowRevisionListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - workflows
+      summary: Publish a new immutable revision of an active workflow idempotently.
+      operationId: create_workflow_revision
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        description: Client-generated idempotency key scoped per principal and workflow
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWorkflowRevisionApiRequest"
+        required: true
+      responses:
+        "200":
+          description: Idempotent replay of an existing revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowRevisionResponse"
+        "201":
+          description: Workflow revision created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowRevisionResponse"
+        "400":
+          description: Bad request or missing Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Revision conflict, workflow archived, or idempotency conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error or immutable workflow name mismatch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/workflows/{workflow_id}/revisions/{revision}":
+    get:
+      tags:
+      - workflows
+      summary: Fetch a specific immutable workflow revision.
+      operationId: get_workflow_revision
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: revision
+        in: path
+        description: Revision number (>= 1)
+        required: true
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      responses:
+        "200":
+          description: Workflow revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowRevisionResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow or revision not found
           content:
             application/json:
               schema:
@@ -687,8 +1092,6 @@ components:
       - repo_url
       - base_commit_sha
       - prompt
-      - workflow_name
-      - workflow_yaml
       properties:
         base_commit_sha:
           type: string
@@ -704,12 +1107,71 @@ components:
           type: array
           items:
             type: string
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+          description: Saved workflow ID (mutually exclusive with `workflow_name` + `workflow_yaml`).
         workflow_name:
+          type:
+          - string
+          - "null"
+          description: >-
+            Inline workflow name (required together with `workflow_yaml` when `workflow_id`
+            is unset).
+        workflow_revision:
+          type:
+          - integer
+          - "null"
+          format: int32
+          description: >-
+            Optional revision number when `workflow_id` is set (defaults to latest
+            revision).
+          minimum: 0
+        workflow_yaml:
+          type:
+          - string
+          - "null"
+          description: >-
+            Inline workflow definition YAML (required together with `workflow_name` when
+            `workflow_id` is unset).
+      additionalProperties: false
+    CreateWorkflowApiRequest:
+      type: object
+      description: >-
+        Request body for `POST /v1/workflows`. Workflow `name` is derived from the YAML
+        `name` field.
+      required:
+      - workflow_yaml
+      properties:
+        description:
           type: string
-          description: Workflow name (required; no server-side default).
+        layout:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/WorkflowLayoutDto"
         workflow_yaml:
           type: string
-          description: Workflow definition YAML (required; no server-side default).
+      additionalProperties: false
+    CreateWorkflowRevisionApiRequest:
+      type: object
+      description: Request body for `POST /v1/workflows/{workflow_id}/revisions`.
+      required:
+      - workflow_yaml
+      properties:
+        expected_revision:
+          type:
+          - integer
+          - "null"
+          format: int32
+          minimum: 0
+        layout:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/WorkflowLayoutDto"
+        workflow_yaml:
+          type: string
       additionalProperties: false
     DecideApprovalApiRequest:
       oneOf:
@@ -789,6 +1251,20 @@ components:
       properties:
         status:
           type: string
+    NodePositionDto:
+      type: object
+      description: 2D node position in the visual workflow editor.
+      required:
+      - x
+      - "y"
+      properties:
+        x:
+          type: number
+          format: double
+        "y":
+          type: number
+          format: double
+      additionalProperties: false
     PlanResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}/plan`.
@@ -995,8 +1471,19 @@ components:
         wall_clock_deadline_at:
           type: string
           format: date-time
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
         workflow_name:
           type: string
+        workflow_revision:
+          type:
+          - integer
+          - "null"
+          format: int32
+          minimum: 0
         workflow_sha256:
           type: string
     RunStatusResponse:
@@ -1131,6 +1618,17 @@ components:
           type: integer
           format: int32
           minimum: 0
+    UpdateWorkflowMetadataApiRequest:
+      type: object
+      description: >-
+        Request body for `PATCH /v1/workflows/{workflow_id}` (`description` only;
+        `name` is immutable).
+      required:
+      - description
+      properties:
+        description:
+          type: string
+      additionalProperties: false
     ValidateWorkflowApiRequest:
       type: object
       description: Request body for `POST /v1/workflows/validate`.
@@ -1161,6 +1659,157 @@ components:
           minimum: 0
         valid:
           type: boolean
+    ViewportDto:
+      type: object
+      description: Optional pan/zoom viewport in the visual workflow editor.
+      required:
+      - x
+      - "y"
+      - zoom
+      properties:
+        x:
+          type: number
+          format: double
+        "y":
+          type: number
+          format: double
+        zoom:
+          type: number
+          format: double
+      additionalProperties: false
+    WorkflowDetailResponse:
+      type: object
+      description: Response body for `POST /v1/workflows` and `GET /v1/workflows/{workflow_id}`.
+      required:
+      - workflow
+      - revision
+      properties:
+        revision:
+          $ref: "#/components/schemas/WorkflowRevisionResponse"
+        workflow:
+          $ref: "#/components/schemas/WorkflowResponse"
+    WorkflowLayoutDto:
+      type: object
+      description: Visual layout metadata stored outside `WorkflowDef`.
+      properties:
+        nodes:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/NodePositionDto"
+          propertyNames:
+            type: string
+        viewport:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/ViewportDto"
+      additionalProperties: false
+    WorkflowListResponse:
+      type: object
+      description: Response body for `GET /v1/workflows`.
+      required:
+      - workflows
+      properties:
+        workflows:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkflowResponse"
+    WorkflowResponse:
+      type: object
+      description: Wire representation of a saved `Workflow`.
+      required:
+      - id
+      - name
+      - description
+      - latest_revision
+      - created_by
+      - created_at
+      - updated_at
+      properties:
+        archived_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        created_by:
+          type: string
+        description:
+          type: string
+        id:
+          type: string
+          format: uuid
+        latest_revision:
+          type: integer
+          format: int32
+          minimum: 0
+        name:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+    WorkflowRevisionListResponse:
+      type: object
+      description: Response body for `GET /v1/workflows/{workflow_id}/revisions`.
+      required:
+      - revisions
+      properties:
+        revisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkflowRevisionSummaryResponse"
+    WorkflowRevisionResponse:
+      type: object
+      description: Wire representation of a full immutable `WorkflowRevision`.
+      required:
+      - workflow_id
+      - revision
+      - workflow_yaml
+      - workflow_sha256
+      - created_by
+      - created_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        created_by:
+          type: string
+        layout:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/WorkflowLayoutDto"
+        revision:
+          type: integer
+          format: int32
+          minimum: 0
+        workflow_id:
+          type: string
+          format: uuid
+        workflow_sha256:
+          type: string
+        workflow_yaml:
+          type: string
+    WorkflowRevisionSummaryResponse:
+      type: object
+      description: Wire representation of a workflow revision summary (without YAML/layout).
+      required:
+      - revision
+      - workflow_sha256
+      - created_by
+      - created_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        created_by:
+          type: string
+        revision:
+          type: integer
+          format: int32
+          minimum: 0
+        workflow_sha256:
+          type: string
   securitySchemes:
     bearer:
       type: http
@@ -1177,4 +1826,4 @@ tags:
 - name: artifacts
   description: Artifact metadata listing and raw downloads
 - name: workflows
-  description: Workflow DSL validation and canonical hashing
+  description: First-class revisioned workflows, DSL validation, and canonical hashing

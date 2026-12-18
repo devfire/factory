@@ -3,10 +3,13 @@ use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
-    CreateRunApiRequest, DecideApprovalApiRequest, EventListResponse, EventResponse,
-    HealthResponse, PlanResponse, RunDetailResponse, RunLimitsApiDto, RunLimitsResponse,
-    RunListResponse, RunResponse, RunStatusResponse, TaskResponse, ValidateWorkflowApiRequest,
-    ValidateWorkflowApiResponse,
+    CreateRunApiRequest, CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest,
+    DecideApprovalApiRequest, EventListResponse, EventResponse, HealthResponse, NodePositionDto,
+    PlanResponse, RunDetailResponse, RunLimitsApiDto, RunLimitsResponse, RunListResponse,
+    RunResponse, RunStatusResponse, TaskResponse, UpdateWorkflowMetadataApiRequest,
+    ValidateWorkflowApiRequest, ValidateWorkflowApiResponse, ViewportDto, WorkflowDetailResponse,
+    WorkflowLayoutDto, WorkflowListResponse, WorkflowResponse, WorkflowRevisionListResponse,
+    WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
 };
 use crate::error::ProblemDetails;
 
@@ -60,6 +63,18 @@ impl Modify for SecurityAddon {
         HealthResponse,
         ValidateWorkflowApiRequest,
         ValidateWorkflowApiResponse,
+        NodePositionDto,
+        ViewportDto,
+        WorkflowLayoutDto,
+        CreateWorkflowApiRequest,
+        CreateWorkflowRevisionApiRequest,
+        UpdateWorkflowMetadataApiRequest,
+        WorkflowResponse,
+        WorkflowListResponse,
+        WorkflowRevisionSummaryResponse,
+        WorkflowRevisionListResponse,
+        WorkflowRevisionResponse,
+        WorkflowDetailResponse,
         ProblemDetails,
     )),
     tags(
@@ -67,7 +82,7 @@ impl Modify for SecurityAddon {
         (name = "runs", description = "Workflow run submission, inspection, and event pagination"),
         (name = "approvals", description = "Plan inspection and human-in-the-loop approval decisions"),
         (name = "artifacts", description = "Artifact metadata listing and raw downloads"),
-        (name = "workflows", description = "Workflow DSL validation and canonical hashing"),
+        (name = "workflows", description = "First-class revisioned workflows, DSL validation, and canonical hashing"),
     )
 )]
 pub struct ApiDoc;

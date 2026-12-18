@@ -136,6 +136,55 @@ impl ApiError {
                 Self::not_found(format!("approval request {id} not found"))
             }
             StoreError::ArtifactNotFound(id) => Self::not_found(format!("artifact {id} not found")),
+            StoreError::WorkflowNotFound(id) => {
+                Self::not_found(format!("workflow {id} not found"))
+            }
+            StoreError::WorkflowRevisionNotFound {
+                workflow_id,
+                revision,
+            } => Self::not_found(format!(
+                "workflow {workflow_id} revision {revision} not found"
+            )),
+            StoreError::WorkflowNameConflict { name } => Self {
+                status: StatusCode::CONFLICT,
+                error_type: "urn:factory:error:workflow-name-conflict",
+                title: "Workflow Name Conflict",
+                detail: format!("an active workflow named `{name}` already exists"),
+                request_id: None,
+                retry_after_secs: None,
+                www_authenticate_bearer: false,
+            },
+            StoreError::WorkflowRevisionConflict {
+                workflow_id,
+                expected,
+                actual,
+            } => Self {
+                status: StatusCode::CONFLICT,
+                error_type: "urn:factory:error:workflow-revision-conflict",
+                title: "Workflow Revision Conflict",
+                detail: format!(
+                    "workflow {workflow_id} revision conflict: expected {expected}, actual {actual}"
+                ),
+                request_id: None,
+                retry_after_secs: None,
+                www_authenticate_bearer: false,
+            },
+            StoreError::WorkflowArchived(id) => Self {
+                status: StatusCode::CONFLICT,
+                error_type: "urn:factory:error:workflow-archived",
+                title: "Workflow Archived",
+                detail: format!("workflow {id} is archived and cannot be modified or executed"),
+                request_id: None,
+                retry_after_secs: None,
+                www_authenticate_bearer: false,
+            },
+            StoreError::WorkflowNameMismatch {
+                workflow_id,
+                expected,
+                actual,
+            } => Self::unprocessable(format!(
+                "workflow {workflow_id} name is immutable: expected `{expected}`, got `{actual}`"
+            )),
             StoreError::IdempotencyConflict { .. } => Self {
                 status: StatusCode::CONFLICT,
                 error_type: "urn:factory:error:idempotency-conflict",

@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{
     ApprovalId, ArtifactId, LeaseEpoch, RelativeArtifactPath, RevisionId, RunId, Sha256Hex,
-    StateName, TaskId, WorkerId,
+    StateName, TaskId, WorkerId, WorkflowId,
 };
 use factory_core::model::{
     ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, CostUsd,
@@ -126,6 +126,8 @@ pub(crate) struct ExpiredApprovalRow {
 #[derive(FromRow)]
 struct RunRow {
     id: Uuid,
+    workflow_id: Option<Uuid>,
+    workflow_revision: Option<i32>,
     workflow_name: String,
     workflow_yaml: String,
     workflow_sha256: String,
@@ -159,8 +161,27 @@ impl RunRow {
                 message: format!("invalid verify_command_json: {e}"),
                 source: Some(Box::new(e)),
             })?;
+        let workflow_revision = r
+            .workflow_revision
+            .map(|rev| {
+                if rev < 1 {
+                    return Err(StoreError::Decode {
+                        entity: "workflow_run",
+                        message: format!("invalid workflow_revision: {rev}"),
+                        source: None,
+                    });
+                }
+                u32::try_from(rev).map_err(|_| StoreError::Decode {
+                    entity: "workflow_run",
+                    message: format!("invalid workflow_revision: {rev}"),
+                    source: None,
+                })
+            })
+            .transpose()?;
         Ok(WorkflowRun {
             id: RunId::from_uuid(r.id),
+            workflow_id: r.workflow_id.map(WorkflowId::from_uuid),
+            workflow_revision,
             workflow_name: r.workflow_name,
             workflow_yaml: r.workflow_yaml,
             workflow_sha256: Sha256Hex::parse(&r.workflow_sha256)?,
@@ -506,6 +527,8 @@ mod tests {
         let now = Utc::now();
         let run_row = |transitions_count: i32, active_seconds: i64| RunRow {
             id: Uuid::new_v4(),
+            workflow_id: None,
+            workflow_revision: None,
             workflow_name: "w".to_owned(),
             workflow_yaml: "x".to_owned(),
             workflow_sha256: "a".repeat(64),

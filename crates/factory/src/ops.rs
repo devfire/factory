@@ -105,6 +105,7 @@ fn build_http_router(
         run_store: store.clone(),
         artifact_store: store.clone(),
         session_store: store.clone(),
+        workflow_store: store.clone(),
         clock,
         readiness: Arc::new(PgStoreReadiness(store)),
         api_keys,

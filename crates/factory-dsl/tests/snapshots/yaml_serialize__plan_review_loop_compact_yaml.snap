@@ -1,0 +1,139 @@
+---
+source: crates/factory-dsl/tests/yaml_serialize.rs
+expression: rendered
+---
+name: plan-review-loop
+start_at: Plan
+states:
+  ApprovePlan:
+    on_approve: Implement
+    on_reject: PlanRevise
+    prompt: Review /out/plan.md and approve to implement.
+    type: wait_for_approval
+  Decide:
+    choices:
+    - condition:
+        string_equals:
+          value: approved
+          variable: $.structured_output.verdict
+      next: ApprovePlan
+    - condition:
+        and:
+        - string_equals:
+            value: changes_requested
+            variable: $.structured_output.verdict
+        - numeric_less_than:
+            value: 3.0
+            variable: $.visit_index
+      next: PlanRevise
+    - condition:
+        string_equals:
+          value: changes_requested
+          variable: $.structured_output.verdict
+      next: Escalate
+    default: Escalate
+    type: choice
+  Escalate:
+    cause: reviewer requested changes again after the maximum review rounds
+    error_code: ReviewLoopsExhausted
+    type: fail
+  Implement:
+    action:
+      inputs:
+      - plan.md
+      kind: omp_yolo
+      model: meta/muse-ember-1.1
+      prompt: |
+        Implement the approved plan located at /in/plan.md inside /workspace.
+        Original request:
+        {{run.prompt}}
+        Commit your changes cleanly when finished.
+      publish_revision: true
+      require_approval_binding: true
+      workspace: writable_worktree
+    idempotency: safe_to_repeat
+    next: Verify
+    retry:
+    - error_equals:
+      - HarnessError
+    type: task
+  Plan:
+    action:
+      kind: omp_yolo
+      model: meta/muse-ember-1.1
+      outputs:
+      - plan.md
+      prompt: |
+        Analyze the repository at /workspace (read-only) and create the file
+        /out/plan.md containing a clear, actionable implementation plan.
+        You MUST write the plan to /out/plan.md using your file-writing tools;
+        do not only describe the plan in your reply text.
+
+        Request:
+        {{run.prompt}}
+    idempotency: safe_to_repeat
+    next: Review
+    retry:
+    - error_equals:
+      - HarnessError
+    type: task
+  PlanRevise:
+    action:
+      inputs:
+      - plan.md
+      - review.md
+      kind: omp_yolo
+      model: meta/muse-ember-1.1
+      outputs:
+      - plan.md
+      prompt: |
+        Revise the implementation plan at /in/plan.md addressing every
+        point in the reviewer feedback at /in/review.md. Write the
+        revised plan to /out/plan.md (overwrite) using your file-writing
+        tools; do not only describe the changes in your reply text.
+
+        Request:
+        {{run.prompt}}
+    idempotency: safe_to_repeat
+    next: Review
+    retry:
+    - error_equals:
+      - HarnessError
+    type: task
+  Publish:
+    action:
+      kind: git_publish
+    end: true
+    idempotency: requires_reconciliation
+    type: task
+  Review:
+    action:
+      inputs:
+      - plan.md
+      kind: omp_yolo
+      model: deepseek/deepseek-v4.1-flash-1214
+      output_schema: "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"approved\",\"changes_requested\"]},\"summary\":{\"type\":\"string\"}},\"required\":[\"verdict\"],\"additionalProperties\":false}"
+      outputs:
+      - review.md
+      prompt: |
+        Review the implementation plan at /in/plan.md against the repo
+        at /workspace (read-only). Write detailed, actionable feedback
+        to /out/review.md using your file-writing tools, whether or not
+        the plan is approved. Your final reply MUST be exactly the
+        structured JSON verdict: {"verdict": "approved"} if the plan is
+        ready to implement, or {"verdict": "changes_requested"} with a
+        "summary" string if it is not.
+    idempotency: safe_to_repeat
+    next: Decide
+    retry:
+    - error_equals:
+      - HarnessError
+    type: task
+  Verify:
+    action:
+      kind: command
+      workspace: writable_worktree
+    idempotency: safe_to_repeat
+    next: Publish
+    type: task
+version: "1"

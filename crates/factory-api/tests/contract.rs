@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode, header};
 use factory_api::build_router_and_openapi;
 use factory_api::error::ProblemDetails;
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath};
-use factory_core::model::{CreateRunRequest, RunLimits};
+use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{ArtifactStore, Clock, RunStore};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -200,8 +200,10 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
     // Artifact download: run consistency, nosniff, ETag, and sanitized Content-Disposition.
     let now = common::FixedClock.now();
     let req = CreateRunRequest {
-        workflow_name: "walking-skeleton".to_owned(),
-        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        workflow: RunWorkflowSource::Inline {
+            workflow_name: "walking-skeleton".to_owned(),
+            workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        },
         repo_url: "https://github.com/org/repo.git".to_owned(),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "smoke".to_owned(),

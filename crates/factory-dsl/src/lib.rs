@@ -3,6 +3,7 @@ pub mod choice;
 pub mod error;
 pub mod hash;
 pub mod parser;
+pub mod serialize;
 pub mod validate;
 
 pub use ast::{
@@ -16,4 +17,5 @@ pub use hash::{canonical_json, canonical_sha256};
 pub use parser::{
     MAX_WORKFLOW_YAML_BYTES, parse_and_validate, parse_and_validate_reader, parse_reader, parse_str,
 };
+pub use serialize::to_yaml;
 pub use validate::validate;

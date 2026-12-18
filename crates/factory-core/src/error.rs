@@ -1,4 +1,4 @@
-use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, TaskId};
+use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, TaskId, WorkflowId};
 use crate::model::CostUsd;
 use thiserror::Error;
 
@@ -48,6 +48,29 @@ pub enum StoreError {
     ApprovalNotFound(ApprovalId),
     #[error("artifact {0} not found")]
     ArtifactNotFound(ArtifactId),
+    #[error("workflow {0} not found")]
+    WorkflowNotFound(WorkflowId),
+    #[error("workflow {workflow_id} revision {revision} not found")]
+    WorkflowRevisionNotFound {
+        workflow_id: WorkflowId,
+        revision: u32,
+    },
+    #[error("workflow name `{name}` already exists")]
+    WorkflowNameConflict { name: String },
+    #[error("workflow {workflow_id} revision conflict: expected {expected}, actual {actual}")]
+    WorkflowRevisionConflict {
+        workflow_id: WorkflowId,
+        expected: u32,
+        actual: u32,
+    },
+    #[error("workflow {0} is archived")]
+    WorkflowArchived(WorkflowId),
+    #[error("workflow {workflow_id} name is immutable: expected `{expected}`, got `{actual}`")]
+    WorkflowNameMismatch {
+        workflow_id: WorkflowId,
+        expected: String,
+        actual: String,
+    },
     #[error("stale lease for task {task_id}: expected epoch {expected}")]
     StaleLease { task_id: TaskId, expected: LeaseEpoch },
     #[error("idempotency conflict for scope `{scope}` key `{key}`: payload fingerprint mismatch")]

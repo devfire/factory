@@ -15,7 +15,7 @@ use factory_api::dto::{
 };
 use factory_api::{ApiConfig, ApiState, ServeError, build_router, serve_with_graceful_shutdown};
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, RunId};
-use factory_core::model::{CreateRunRequest, RunLimits};
+use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{ArtifactStore, Clock, RunStore};
 use secrecy::SecretString;
 use sqlx::PgPool;
@@ -292,8 +292,10 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             "alice",
             &IdempotencyKey::parse("shut-run").unwrap(),
             &CreateRunRequest {
-                workflow_name: "w".to_owned(),
-                workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+                workflow: RunWorkflowSource::Inline {
+                    workflow_name: "w".to_owned(),
+                    workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+                },
                 repo_url: "https://github.com/org/repo.git".to_owned(),
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "p".to_owned(),
@@ -318,6 +320,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         }),
         artifact_store: inner.clone(),
         session_store: inner.clone(),
+        workflow_store: inner.clone(),
         clock: Arc::new(common::FixedClock),
         readiness: Arc::new(common::ToggleReadiness(Arc::new(AtomicBool::new(true)))),
         api_keys: common::test_keys(),
@@ -363,7 +366,8 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             release: Arc::clone(&release2),
         }),
         artifact_store: inner.clone(),
-        session_store: inner,
+        session_store: inner.clone(),
+        workflow_store: inner,
         clock: Arc::new(common::FixedClock),
         readiness: Arc::new(common::ToggleReadiness(Arc::new(AtomicBool::new(true)))),
         api_keys: common::test_keys(),
@@ -450,8 +454,10 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         repo_url: "https://github.com/org/repo.git".to_owned(),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "retry test".to_owned(),
-        workflow_name: "walking-skeleton".to_owned(),
-        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        workflow_id: None,
+        workflow_revision: None,
+        workflow_name: Some("walking-skeleton".to_owned()),
+        workflow_yaml: Some(include_str!("../../../examples/walking-skeleton.yaml").to_owned()),
         verify_command: vec![],
         limits: None,
     };
@@ -525,8 +531,10 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
         repo_url: "https://github.com/org/repo.git".to_owned(),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "foreign 404 test".to_owned(),
-        workflow_name: "walking-skeleton".to_owned(),
-        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        workflow_id: None,
+        workflow_revision: None,
+        workflow_name: Some("walking-skeleton".to_owned()),
+        workflow_yaml: Some(include_str!("../../../examples/walking-skeleton.yaml").to_owned()),
         verify_command: vec![],
         limits: None,
     };

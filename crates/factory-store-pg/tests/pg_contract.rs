@@ -5,7 +5,7 @@ use factory_core::ids::{
 };
 use factory_core::model::{
     ApprovalBinding, ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, RunLimits,
-    RunStatus,
+    RunStatus, RunWorkflowSource,
 };
 use factory_core::ports::{ArtifactStore, CompleteTaskTransition, NextRunAction, RunStore};
 use factory_store_pg::PgStore;
@@ -19,8 +19,10 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
 
     let key = IdempotencyKey::parse("pg-run-1").unwrap();
     let req = CreateRunRequest {
-        workflow_name: "walking-skeleton".to_owned(),
-        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        workflow: RunWorkflowSource::Inline {
+            workflow_name: "walking-skeleton".to_owned(),
+            workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        },
         repo_url: "/tmp/repo".to_owned(),
         base_commit_sha: "abc1234".to_owned(),
         prompt: "Build feature".to_owned(),
@@ -172,7 +174,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     let store = PgStore::new(pool);
     let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
     let run = store.create_run_idempotent("alice", &IdempotencyKey::parse("p2-run").unwrap(), &CreateRunRequest {
-        workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(), repo_url: "/r".to_owned(),
+        workflow: RunWorkflowSource::Inline { workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned() }, repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], limits: RunLimits::default(),
     }, t0).await.unwrap().into_inner();
 
@@ -216,7 +218,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
 
     // 3. RequiresReconciliation (Publish) lease expiry -> OutcomeUnknown (never auto-retried).
     let run2 = store.create_run_idempotent("alice", &IdempotencyKey::parse("p2-pub").unwrap(), &CreateRunRequest {
-        workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(), repo_url: "/r".to_owned(),
+        workflow: RunWorkflowSource::Inline { workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned() }, repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], limits: RunLimits::default(),
     }, t1).await.unwrap().into_inner();
     let d = store.claim_next_task(&w2, Duration::from_secs(60), t1).await.unwrap().unwrap();
@@ -237,7 +239,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
     let store = PgStore::new(pool);
     let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
     let run = store.create_run_idempotent("alice", &IdempotencyKey::parse("fence-run").unwrap(), &CreateRunRequest {
-        workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(), repo_url: "/r".to_owned(),
+        workflow: RunWorkflowSource::Inline { workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned() }, repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], limits: RunLimits::default(),
     }, t0).await.unwrap().into_inner();
     let w1 = WorkerId::parse("w1").unwrap();
@@ -259,7 +261,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
 
     // Artifacts cannot be attached under a run that does not own the task.
     let other = store.create_run_idempotent("alice", &IdempotencyKey::parse("fence-run-2").unwrap(), &CreateRunRequest {
-        workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(), repo_url: "/r".to_owned(),
+        workflow: RunWorkflowSource::Inline { workflow_name: "w".to_owned(), workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned() }, repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(), prompt: "p".to_owned(), verify_command: vec![], limits: RunLimits::default(),
     }, t0).await.unwrap().into_inner();
     let mismatched = store.put_artifact(other.id, claimed.task.id, RelativeArtifactPath::parse("x.md").unwrap(), "text/markdown", b"x".to_vec(), t0).await.unwrap_err();
@@ -271,8 +273,10 @@ async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool
     let store = std::sync::Arc::new(PgStore::new(pool));
     let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
     let mk_req = || CreateRunRequest {
-        workflow_name: "w".to_owned(),
-        workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        workflow: RunWorkflowSource::Inline {
+            workflow_name: "w".to_owned(),
+            workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        },
         repo_url: "/r".to_owned(),
         base_commit_sha: "abc".to_owned(),
         prompt: "p".to_owned(),

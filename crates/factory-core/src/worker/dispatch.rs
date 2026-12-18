@@ -352,6 +352,8 @@ mod tests {
         let run_id = RunId::new();
         let run = WorkflowRun {
             id: run_id,
+            workflow_id: None,
+            workflow_revision: None,
             workflow_name: "test".to_owned(),
             workflow_yaml: "version: \"1\"\n".to_owned(),
             workflow_sha256: Sha256Hex::digest_bytes(b"yaml"),

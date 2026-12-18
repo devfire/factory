@@ -11,19 +11,22 @@ use std::process::Command;
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
+use crate::workflow_cmds::resolve_workflow_id;
 
 pub(crate) struct RunCmdArgs {
     pub repo: String,
     pub base_commit: String,
     pub prompt: String,
-    pub workflow_name: String,
-    pub workflow_file: PathBuf,
+    pub workflow: Option<String>,
+    pub workflow_revision: Option<u32>,
+    pub workflow_name: Option<String>,
+    pub workflow_file: Option<PathBuf>,
     pub verify: Vec<String>,
     pub idempotency_key: Option<String>,
     pub max_cost_usd: f64,
 }
 
-fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
+pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
     FactoryClient::new(&api.api_url, SecretString::from(api.api_key.clone()))
         .context("failed to initialize control-plane API client")
 }
@@ -35,7 +38,24 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         .unwrap_or_else(|| format!("cli-{}", Uuid::new_v4()));
     let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
 
-    let workflow_yaml = read_bounded_workflow_file(&args.workflow_file)?;
+    let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match (
+        args.workflow,
+        args.workflow_revision,
+        args.workflow_name,
+        args.workflow_file,
+    ) {
+        (Some(target), rev, None, None) => {
+            let id = resolve_workflow_id(&client, &target).await?;
+            (Some(id), rev, None, None)
+        }
+        (None, None, Some(name), Some(file)) => {
+            let yaml = read_bounded_workflow_file(&file)?;
+            (None, None, Some(name), Some(yaml))
+        }
+        _ => anyhow::bail!(
+            "provide either --workflow <id|name> (with optional --workflow-revision) or both --workflow-name and --workflow-file"
+        ),
+    };
     let base_commit_sha = resolve_base_commit(&args.repo, &args.base_commit)?;
 
     let max_cost_usd =
@@ -44,7 +64,9 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         repo_url: args.repo,
         base_commit_sha,
         prompt: args.prompt,
-        workflow_name: args.workflow_name,
+        workflow_id,
+        workflow_revision,
+        workflow_name,
         workflow_yaml,
         verify_command: args.verify,
         limits: Some(RunLimitsApiDto {
@@ -209,7 +231,7 @@ fn resolve_base_commit(repo: &str, base_commit: &str) -> Result<String> {
     Ok(sha)
 }
 
-fn read_bounded_workflow_file(path: &Path) -> Result<String> {
+pub(crate) fn read_bounded_workflow_file(path: &Path) -> Result<String> {
     let file = File::open(path)
         .with_context(|| format!("failed to open workflow file `{}`", path.display()))?;
     let cap = (factory_dsl::MAX_WORKFLOW_YAML_BYTES as u64).saturating_add(1);

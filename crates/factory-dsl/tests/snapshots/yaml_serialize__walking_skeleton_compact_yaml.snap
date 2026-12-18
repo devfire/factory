@@ -1,0 +1,66 @@
+---
+source: crates/factory-dsl/tests/yaml_serialize.rs
+expression: rendered
+---
+name: walking-skeleton
+start_at: DraftPlan
+states:
+  DraftPlan:
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      outputs:
+      - plan.md
+      prompt: |
+        Analyze the repository at /workspace (read-only) and create the file
+        /out/plan.md containing a clear, actionable implementation plan.
+        You MUST write the plan to /out/plan.md using your file-writing tools;
+        do not only describe the plan in your reply text.
+
+        Request:
+        {{run.prompt}}{{input.approval_feedback_section}}
+    idempotency: safe_to_repeat
+    next: WaitForApproval
+    retry:
+    - error_equals:
+      - HarnessError
+    type: task
+  Implement:
+    action:
+      inputs:
+      - plan.md
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: |
+        Implement the approved plan located at /in/plan.md inside /workspace.
+        Original request:
+        {{run.prompt}}
+        Commit your changes cleanly when finished.
+      publish_revision: true
+      require_approval_binding: true
+      workspace: writable_worktree
+    idempotency: safe_to_repeat
+    next: Verify
+    retry:
+    - error_equals:
+      - HarnessError
+    type: task
+  Publish:
+    action:
+      kind: git_publish
+    end: true
+    idempotency: requires_reconciliation
+    type: task
+  Verify:
+    action:
+      kind: command
+      workspace: writable_worktree
+    idempotency: safe_to_repeat
+    next: Publish
+    type: task
+  WaitForApproval:
+    on_approve: Implement
+    on_reject: DraftPlan
+    prompt: Review /out/plan.md and approve or reject.
+    type: wait_for_approval
+version: "1"

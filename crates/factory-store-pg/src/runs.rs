@@ -4,13 +4,16 @@ use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::ids::{IdempotencyKey, RevisionId, RunId, TaskId};
-use factory_core::model::{CostUsd, CreateRunRequest, IdempotentOutcome, RunStatus, WorkflowRun};
+use factory_core::model::{
+    CostUsd, CreateRunRequest, IdempotentOutcome, RunStatus, RunWorkflowSource, WorkflowRun,
+};
 
 use crate::PgStore;
 use crate::db::{
     IdempotencyClaim, checked_deadline, claim_idempotency_tx, complete_idempotency_tx,
     fingerprint_json, map_sqlx_err, push_event_tx,
 };
+use crate::workflow_rows::resolve_saved_workflow_tx;
 
 impl PgStore {
     // Cohesive single-transaction idempotent run creation; splitting it would fragment the atomic SQL flow.
@@ -44,7 +47,33 @@ impl PgStore {
             IdempotencyClaim::Claimed => {}
         }
 
-        let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&req.workflow_yaml)?;
+        let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match &req.workflow {
+            RunWorkflowSource::Inline {
+                workflow_name,
+                workflow_yaml,
+            } => (None, None, workflow_name.clone(), workflow_yaml.clone()),
+            RunWorkflowSource::Saved {
+                workflow_id,
+                revision,
+            } => {
+                let resolved = resolve_saved_workflow_tx(&mut tx, *workflow_id, *revision).await?;
+                (
+                    Some(resolved.workflow_id),
+                    Some(resolved.revision),
+                    resolved.workflow_name,
+                    resolved.workflow_yaml,
+                )
+            }
+        };
+        let workflow_revision_i32 = workflow_revision
+            .map(|rev| {
+                i32::try_from(rev).map_err(|_| StoreError::InvalidTransition {
+                    reason: format!("workflow revision {rev} out of range"),
+                })
+            })
+            .transpose()?;
+
+        let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&workflow_yaml)?;
         let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
 
         let run_id = RunId::new();
@@ -65,14 +94,17 @@ impl PgStore {
 
         sqlx::query(
             "INSERT INTO workflow_runs ( \
-                id, workflow_name, workflow_yaml, workflow_sha256, repo_url, base_commit_sha, \
-                prompt, verify_command_json, status, status_detail_json, limits_json, \
-                transitions_count, active_seconds, cost_usd, created_at, updated_at, wall_clock_deadline_at \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', '{}'::jsonb, $9, 0, 0, 0, $10, $10, $11)",
+                id, workflow_id, workflow_revision, workflow_name, workflow_yaml, workflow_sha256, \
+                repo_url, base_commit_sha, prompt, verify_command_json, status, status_detail_json, \
+                limits_json, transitions_count, active_seconds, cost_usd, created_at, updated_at, \
+                wall_clock_deadline_at \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', '{}'::jsonb, $11, 0, 0, 0, $12, $12, $13)",
         )
         .bind(run_id.as_uuid())
-        .bind(&req.workflow_name)
-        .bind(&req.workflow_yaml)
+        .bind(workflow_id.map(|id| id.as_uuid()))
+        .bind(workflow_revision_i32)
+        .bind(&workflow_name)
+        .bind(&workflow_yaml)
         .bind(workflow_sha256.as_str())
         .bind(&req.repo_url)
         .bind(&req.base_commit_sha)
@@ -124,15 +156,17 @@ impl PgStore {
             run_id,
             Some(task_id),
             "RunCreated",
-            serde_json::json!({ "workflow_name": req.workflow_name }),
+            serde_json::json!({ "workflow_name": workflow_name }),
             now,
         )
         .await?;
 
         let run = WorkflowRun {
             id: run_id,
-            workflow_name: req.workflow_name.clone(),
-            workflow_yaml: req.workflow_yaml.clone(),
+            workflow_id,
+            workflow_revision,
+            workflow_name,
+            workflow_yaml,
             workflow_sha256,
             repo_url: req.repo_url.clone(),
             base_commit_sha: req.base_commit_sha.clone(),
