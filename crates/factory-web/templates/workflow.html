@@ -10,15 +10,40 @@
           </span>
         </div>
         <div class="topbar-actions">
+          {% if let Some(id) = workflow_id %}
+            {% if archived_at.is_none() %}
+              {% if revision == latest_revision %}
+              <a class="btn btn-primary" href="/ui/workflows/{{ id }}/edit">Edit in Designer</a>
+              {% else if let Some(rev) = revision %}
+              <a class="btn btn-primary" href="/ui/workflows/{{ id }}/edit?revision={{ rev }}">New revision from r{{ rev }}</a>
+              {% endif %}
+              <form method="post" action="/ui/workflows/{{ id }}/delete" style="display:inline">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <button class="btn btn-ghost" type="submit">Archive</button>
+              </form>
+            {% endif %}
+          {% else %}
+            <a class="btn btn-primary" href="/ui/workflows/new?from_snapshot={{ sha256 }}">Save in Designer</a>
+          {% endif %}
           <a class="btn btn-ghost" href="/ui/workflows">← All Workflows</a>
         </div>
       </header>
 
+      {% if let Some(ts) = archived_at %}
+      <section class="table-card" role="status" style="background:var(--amber-bg);border-color:var(--amber-border);padding:10px 14px;color:var(--amber-ink);">
+        Archived on {{ ts }}. Historical revisions and runs remain readable, but new revisions cannot be published.
+      </section>
+      {% endif %}
+
+      {% if !description.is_empty() %}
+      <section class="table-card"><div class="detail-sub">{{ description }}</div></section>
+      {% endif %}
+
       <section class="kpi-grid" aria-label="Workflow summary">
-        <div class="kpi-card">
-          <span class="kpi-label">Version</span>
-          <span class="kpi-value">{{ version }}</span>
-        </div>
+        {% if let Some(rev) = revision %}
+        <div class="kpi-card"><span class="kpi-label">Revision</span><span class="kpi-value font-mono">r{{ rev }}</span></div>
+        {% endif %}
+        <div class="kpi-card"><span class="kpi-label">Schema</span><span class="kpi-value">{{ schema }}</span></div>
         <div class="kpi-card">
           <span class="kpi-label">Start At</span>
           <span class="kpi-value">{{ start_at }}</span>
@@ -35,7 +60,31 @@
 
       <section class="table-card" aria-label="Workflow definition">
         <div class="detail-sub">SHA-256: <code class="font-mono">{{ sha256 }}</code></div>
+        {% if !revisions.is_empty() %}
+        <div class="detail-sub" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <span>Revisions:</span>
+          {% if let Some(id) = workflow_id %}
+            {% for r in revisions %}
+            <a class="btn {% if r.active %}btn-primary{% else %}btn-ghost{% endif %}" href="/ui/workflows/{{ id }}?revision={{ r.revision }}" title="{{ r.created_by }} · {{ r.created }} · {{ r.sha_short }}">r{{ r.revision }}</a>
+            {% endfor %}
+          {% endif %}
+        </div>
+        {% endif %}
       </section>
+
+      {% if !stages.is_empty() %}
+      <section class="pipeline-bay" aria-label="Pipeline preview">
+        <div class="pipeline-stage"><div class="pipeline-track">
+          {% for stage in stages %}
+          <div class="stage-node is-{{ stage.status.class }}{% if stage.connected %} connected{% endif %}">
+            <div class="stage-top"><span class="stage-index">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span><span class="stage-duration">{{ stage.icon }}</span></div>
+            <div class="stage-name">{{ stage.name }}</div>
+            {% for route in stage.routes %}<span class="stage-duration">{{ route }}</span>{% endfor %}
+          </div>
+          {% endfor %}
+        </div></div>
+      </section>
+      {% endif %}
 
       <section class="table-card" aria-label="Workflow states">
         <div class="table-wrap">

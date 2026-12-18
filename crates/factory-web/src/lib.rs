@@ -124,8 +124,18 @@ pub fn mount_web_and_metrics(
 
     let ui_routes = Router::new()
         .route("/ui", get(ui::index))
-        .route("/ui/workflows", get(ui::workflows))
-        .route("/ui/workflows/{sha256}", get(ui::workflow_detail))
+        .route("/ui/csrf", get(auth::csrf_endpoint))
+        .route("/ui/workflows", get(ui::workflows).post(ui::create_workflow))
+        .route("/ui/workflows/new", get(ui::workflow_new))
+        .route("/ui/workflows/validate", post(ui::workflow_validate))
+        .route("/ui/workflows/snapshots/{sha256}", get(ui::workflow_snapshot))
+        .route("/ui/workflows/{workflow_id}", get(ui::workflow_detail))
+        .route("/ui/workflows/{workflow_id}/edit", get(ui::workflow_edit))
+        .route("/ui/workflows/{workflow_id}/revisions", post(ui::create_workflow_revision))
+        .route("/ui/workflows/{workflow_id}/delete", post(ui::delete_workflow))
+        .route("/ui/workflow-editor.js", get(|| async {
+            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/workflow-editor.js"))
+        }))
         .route("/ui/dashboard.js", get(|| async {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/dashboard.js"))
         }))
@@ -496,5 +506,32 @@ mod tests {
         clock.advance_secs(43_200);
         let expired_res = pod_b.oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(expired_res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn script_json_escapes_and_csrf_validate_endpoints_work() {
+        let safe = ui::SafeScriptJson::from_value(&serde_json::json!({ "s": "</script>\u{2028}\u{2029}" })).unwrap();
+        assert!(!safe.as_str().contains("</") && !safe.as_str().contains('\u{2028}') && !safe.as_str().contains('\u{2029}'));
+
+        let auth_state = auth::AuthState { api_keys: test_keys(), session_store: Arc::new(FakeSessionStore::default()), clock: Arc::new(FakeClock::new()) };
+        let app = Router::new()
+            .route("/ui/csrf", get(auth::csrf_endpoint))
+            .route("/ui/workflows/validate", post(ui::workflow_validate))
+            .route_layer(middleware::from_fn_with_state(auth_state, auth::require_ui_auth));
+        let unauth = app.clone().oneshot(Request::builder().uri("/ui/csrf").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let token = "super-secret-token-12345678";
+        let csrf = auth::csrf_token_for(token);
+        let ok = app.clone().oneshot(Request::builder().uri("/ui/csrf").header(header::AUTHORIZATION, format!("Bearer {token}")).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let val = app.oneshot(Request::builder().method("POST").uri("/ui/workflows/validate")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-csrf-token", csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"yaml":"version: \"1\"\nname: d\nstart_at: S\nstates:\n  S: { type: succeed }\n"}"#)).unwrap()).await.unwrap();
+        assert_eq!(val.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(val.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["valid"], true);
     }
 }

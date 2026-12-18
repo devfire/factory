@@ -4,7 +4,7 @@ use askama::Template;
 use axum::extract::{Form, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use factory_api::auth::{ApiKeyStore, Principal};
 use factory_core::ids::Sha256Hex;
@@ -217,6 +217,11 @@ fn mint_session_id() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
+/// `GET /ui/csrf` — returns the active session's synchronizer CSRF token.
+pub async fn csrf_endpoint(axum::extract::Extension(csrf): axum::extract::Extension<CsrfToken>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "csrf_token": csrf.0 }))
+}
+
 /// `GET /ui/login` — the in-page sign-in screen. Already-authenticated
 /// visitors are sent straight to their destination.
 pub async fn login_page(State(auth): State<AuthState>, headers: HeaderMap, Query(query): Query<LoginQuery>) -> Response {
@@ -344,7 +349,8 @@ pub async fn require_ui_auth(State(auth): State<AuthState>, mut req: Request, ne
         let is_asset_or_stream = std::path::Path::new(path)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
-            || path.ends_with("/events");
+            || path.ends_with("/events")
+            || path == "/ui/csrf";
         if (req.method() == Method::GET || req.method() == Method::HEAD) && wants_html && !is_asset_or_stream {
             let destination = req.uri().path_and_query().map_or_else(|| "/ui".to_owned(), |pq| pq.as_str().to_owned());
             let (csrf_token, generated) = pre_auth_csrf_token(req.headers());

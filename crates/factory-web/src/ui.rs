@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use factory_api::auth::Principal;
 use factory_api::error::ApiError;
-use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex};
+use factory_core::ids::{IdempotencyKey, RunId};
 use factory_core::model::{ApprovalDecision, ApprovalStatus, CostUsd, RunStatus, WorkflowRun};
 use factory_dsl::{IdempotencyMode, NetworkPolicy, StateDef, TaskAction, WorkflowDef, WorkspaceAccess};
 use pulldown_cmark::{Options, Parser, html};
@@ -15,6 +15,11 @@ use crate::auth::{CsrfToken, csrf_matches};
 use crate::WebState;
 
 mod workflow;
+mod workflows;
+pub use workflows::{
+    SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_detail,
+    workflow_edit, workflow_new, workflow_snapshot, workflow_validate, workflows,
+};
 use workflow::{Pipeline, Status};
 
 const MAX_UI_RUNS: u32 = 50;
@@ -84,47 +89,12 @@ struct IndexTemplate {
     selected: Option<Pipeline>,
 }
 
-struct WorkflowRow {
-    name: String,
-    version: String,
-    start_at: String,
-    states: String,
-    states_count: usize,
-    sha256: String,
-    sha_short: String,
-    source: &'static str,
-    runs_count: usize,
-    latest_run_id: Option<String>,
-    latest_run_created: String,
-}
-
-#[derive(Template)]
-#[template(path = "workflows.html")]
-struct WorkflowsTemplate {
-    csrf_token: String,
-    workflows: Vec<WorkflowRow>,
-}
-
 struct WorkflowStateRow {
     name: String,
     kind: &'static str,
     is_start: bool,
     targets: String,
     details: String,
-}
-
-#[derive(Template)]
-#[template(path = "workflow.html")]
-struct WorkflowDetailTemplate {
-    csrf_token: String,
-    name: String,
-    version: String,
-    start_at: String,
-    sha256: String,
-    source: &'static str,
-    states: Vec<WorkflowStateRow>,
-    runs: Vec<RunRow>,
-    yaml: String,
 }
 
 #[derive(Template)]
@@ -200,82 +170,17 @@ fn state_kind(state: &StateDef) -> &'static str {
     }
 }
 
-fn workflow_row(def: &WorkflowDef, sha256: String, source: &'static str) -> WorkflowRow {
-    WorkflowRow {
-        name: def.name.clone(),
-        version: def.version.clone(),
-        start_at: def.start_at.clone(),
-        states: def
-            .states
-            .iter()
-            .map(|(name, state)| format!("{name} ({})", state_kind(state)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        states_count: def.states.len(),
-        sha_short: sha256.chars().take(12).collect(),
-        sha256,
-        source,
-        runs_count: 0,
-        latest_run_id: None,
-        latest_run_created: String::new(),
-    }
-}
-
-/// Lists every workflow loaded into the factory: each distinct definition
-/// (by canonical SHA-256) carried by a stored run. There is no built-in
-/// default workflow; runs must carry their workflow YAML explicitly.
-///
-/// # Errors
-///
-/// Returns the store-derived `ApiError` when listing recent runs fails.
-pub async fn workflows(State(state): State<WebState>, Extension(csrf): Extension<CsrfToken>) -> Result<Response, ApiError> {
-    let runs = state
-        .api
-        .run_store
-        .list_runs(MAX_UI_WORKFLOW_RUNS)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
-
-    let mut workflows: Vec<WorkflowRow> = Vec::new();
-    let mut by_sha: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-
-    // `list_runs` is newest-first, so the first run seen per workflow is its latest.
-    for run in &runs {
-        let sha = run.workflow_sha256.as_str().to_owned();
-        if let Some(&idx) = by_sha.get(&sha) {
-            if let Some(row) = workflows.get_mut(idx) {
-                row.runs_count += 1;
-                if row.latest_run_id.is_none() {
-                    row.latest_run_id = Some(run.id.to_string());
-                    row.latest_run_created = run.created_at.format("%b %d, %Y · %H:%M UTC").to_string();
-                }
-            }
-            continue;
+fn state_rows(def: &WorkflowDef) -> Vec<WorkflowStateRow> {
+    def.states.iter().map(|(name, state)| {
+        let targets = factory_dsl::validate::outgoing_targets(state);
+        WorkflowStateRow {
+            name: name.clone(),
+            kind: state_kind(state),
+            is_start: *name == def.start_at,
+            targets: if targets.is_empty() { "— (terminal)".to_owned() } else { targets.join(", ") },
+            details: state_details(state),
         }
-        let mut row = match factory_dsl::parse_and_validate(&run.workflow_yaml) {
-            Ok(def) => workflow_row(&def, sha.clone(), "From runs"),
-            Err(_) => WorkflowRow {
-                name: run.workflow_name.clone(),
-                version: "—".to_owned(),
-                start_at: "—".to_owned(),
-                states: "Definition no longer validates".to_owned(),
-                states_count: 0,
-                sha_short: sha.chars().take(12).collect(),
-                sha256: sha.clone(),
-                source: "From runs",
-                runs_count: 0,
-                latest_run_id: None,
-                latest_run_created: String::new(),
-            },
-        };
-        row.runs_count = 1;
-        row.latest_run_id = Some(run.id.to_string());
-        row.latest_run_created = run.created_at.format("%b %d, %Y · %H:%M UTC").to_string();
-        by_sha.insert(sha, workflows.len());
-        workflows.push(row);
-    }
-
-    render_html(&WorkflowsTemplate { csrf_token: csrf.0, workflows })
+    }).collect()
 }
 
 fn workspace_label(workspace: WorkspaceAccess) -> &'static str {
@@ -339,69 +244,7 @@ fn state_details(state: &StateDef) -> String {
     }
 }
 
-/// Detail view for one loaded workflow, addressed by its canonical SHA-256:
-/// any distinct definition carried by a stored run.
-///
-/// # Errors
-///
-/// Returns a not-found `ApiError` when `sha256` is not a valid hash or no
-/// stored run carries that workflow, and the store-derived `ApiError` when
-/// listing recent runs fails.
-pub async fn workflow_detail(
-    State(state): State<WebState>,
-    Extension(csrf): Extension<CsrfToken>,
-    Path(sha256): Path<String>,
-) -> Result<Response, ApiError> {
-    let sha = Sha256Hex::parse(&sha256).map_err(|_| ApiError::not_found("workflow not found"))?;
-    let runs = state
-        .api
-        .run_store
-        .list_runs(MAX_UI_WORKFLOW_RUNS)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
 
-    let Some(run) = runs.iter().find(|run| run.workflow_sha256 == sha) else {
-        return Err(ApiError::not_found("workflow not found"));
-    };
-    let (def, source, yaml, fallback_name) = (
-        factory_dsl::parse_and_validate(&run.workflow_yaml).ok(),
-        "From runs",
-        run.workflow_yaml.clone(),
-        run.workflow_name.clone(),
-    );
-
-    let states = def.as_ref().map_or_else(Vec::new, |def| {
-        def.states
-            .iter()
-            .map(|(name, state)| WorkflowStateRow {
-                name: name.clone(),
-                kind: state_kind(state),
-                is_start: *name == def.start_at,
-                targets: {
-                    let targets = factory_dsl::validate::outgoing_targets(state);
-                    if targets.is_empty() { "— (terminal)".to_owned() } else { targets.join(", ") }
-                },
-                details: state_details(state),
-            })
-            .collect()
-    });
-
-    render_html(&WorkflowDetailTemplate {
-        csrf_token: csrf.0,
-        name: def.as_ref().map_or(fallback_name, |def| def.name.clone()),
-        version: def.as_ref().map_or_else(|| "—".to_owned(), |def| def.version.clone()),
-        start_at: def.as_ref().map_or_else(|| "—".to_owned(), |def| def.start_at.clone()),
-        sha256,
-        source,
-        states,
-        runs: runs
-            .into_iter()
-            .filter(|run| run.workflow_sha256 == sha)
-            .map(RunRow::from)
-            .collect(),
-        yaml,
-    })
-}
 
 /// # Errors
 ///

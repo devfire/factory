@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block head %}<style>{% include "workflow-editor.css" %}</style><script defer src="/ui/workflow-editor.js"></script>{% endblock %}
+{% block main %}
+<header class="topbar">
+  <div class="page-title-group"><h1 class="page-title" id="wfHeading">{{ title }}</h1><span class="env-badge" id="wfStatusBadge">Ready</span></div>
+  <div class="topbar-actions">
+    <button class="btn btn-ghost" id="btnUndo" type="button" disabled>Undo</button>
+    <button class="btn btn-ghost" id="btnRedo" type="button" disabled>Redo</button>
+    <button class="btn btn-ghost" id="btnLayout" type="button">Auto-layout</button>
+    <button class="btn btn-ghost" id="btnDiscard" type="button" hidden>Discard draft</button>
+    <button class="btn btn-primary" id="btnSave" type="button">Save</button>
+    <a class="btn btn-ghost" href="{{ back_href }}">← Back</a>
+  </div>
+</header>
+<div class="wfe-meta">
+  <label>Name <input id="wfName" type="text" placeholder="my-workflow" /></label>
+  <label>Description <input id="wfDesc" type="text" placeholder="Optional description" /></label>
+  <div class="wfe-modes" role="tablist" aria-label="Editor mode">
+    <button class="btn btn-primary" data-mode="visual" type="button">Visual</button>
+    <button class="btn btn-ghost" data-mode="split" type="button">Split</button>
+    <button class="btn btn-ghost" data-mode="yaml" type="button">YAML</button>
+  </div>
+  <div class="wfe-add">
+    <select id="addKind" aria-label="State type"><option value="task">task</option><option value="wait_for_approval">wait_for_approval</option><option value="choice">choice</option><option value="pass">pass</option><option value="succeed">succeed</option><option value="fail">fail</option></select>
+    <button class="btn btn-ghost" id="btnAdd" type="button">+ Add State</button>
+  </div>
+</div>
+<div id="wfeBanners" class="wfe-banners" aria-live="polite"></div>
+<div id="wfeWorkspace" class="wfe-workspace" data-view="visual">
+  <div id="wfeCanvas" class="wfe-canvas" tabindex="0" aria-label="Workflow canvas"><div id="wfeStage" class="wfe-stage"><svg id="wfeEdges" class="wfe-edges" aria-hidden="true"></svg><div id="wfeNodes" class="wfe-nodes"></div></div></div>
+  <aside id="wfeInspector" class="wfe-inspector" aria-label="State inspector"></aside>
+  <div id="wfeYamlPane" class="wfe-yaml-pane"><textarea id="wfeYaml" class="wfe-yaml" spellcheck="false" aria-label="Workflow YAML"></textarea><div id="wfeYamlErr" class="wfe-yaml-err" hidden></div></div>
+</div>
+<script type="application/json" id="workflow-initial-data">{{ initial_json.as_str()|safe }}</script>
+{% endblock %}

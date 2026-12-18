@@ -92,6 +92,10 @@ fn icon(name: &str, state: &StateDef) -> &'static str {
     }
 }
 
+pub(super) fn preview_stages(def: &WorkflowDef) -> Vec<Stage> {
+    stages(def, std::iter::empty())
+}
+
 fn stages<'a>(
     def: &WorkflowDef,
     history: impl Iterator<Item = (&'a str, TaskStatus)>,

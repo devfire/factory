@@ -10,57 +10,65 @@
           </span>
         </div>
         <div class="topbar-actions">
-          <a class="btn btn-primary" href="/ui/workflows">Refresh</a>
+          <a class="btn btn-primary" href="/ui/workflows/new">+ New Workflow</a>
+          <a class="btn btn-ghost" href="/ui/workflows">Refresh</a>
         </div>
       </header>
 
       <section class="kpi-grid" aria-label="Summary metrics">
         <div class="kpi-card">
-          <span class="kpi-label">Workflows Loaded</span>
-          <span class="kpi-value">{{ workflows.len() }}</span>
+          <span class="kpi-label">Saved Workflows</span>
+          <span class="kpi-value">{{ saved.len() }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Unregistered Snapshots</span>
+          <span class="kpi-value">{{ snapshots.len() }}</span>
         </div>
       </section>
 
-      <section class="table-card" aria-label="Loaded workflows">
+      <section class="table-card" aria-label="Saved workflows">
+        <div class="detail-sub">Saved Workflows</div>
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th>Workflow</th>
-                <th>Version</th>
-                <th>Start At</th>
-                <th>States</th>
-                <th>SHA-256</th>
-                <th>Source</th>
-                <th>Runs</th>
-                <th>Latest Run</th>
-              </tr>
-            </thead>
+            <thead><tr><th>Workflow</th><th>Revision</th><th>Description</th><th>Created By</th><th>Updated</th></tr></thead>
             <tbody>
-              {% for workflow in workflows %}
+              {% for w in saved %}
               <tr>
-                <td class="workflow-cell"><a href="/ui/workflows/{{ workflow.sha256 }}" title="Show workflow details">{{ workflow.name }}</a></td>
-                <td>{{ workflow.version }}</td>
-                <td>{{ workflow.start_at }}</td>
-                <td title="{{ workflow.states }}">{{ workflow.states_count }}: {{ workflow.states }}</td>
-                <td class="font-mono" title="{{ workflow.sha256 }}">{{ workflow.sha_short }}…</td>
-                <td>{{ workflow.source }}</td>
-                <td>{{ workflow.runs_count }}</td>
-                <td>
-                  {% if let Some(run_id) = workflow.latest_run_id %}
-                  <a class="run-id-link" href="/ui/runs/{{ run_id }}">{{ workflow.latest_run_created }}</a>
-                  {% else %}
-                  —
-                  {% endif %}
-                </td>
+                <td class="workflow-cell"><a href="/ui/workflows/{{ w.id }}">{{ w.name }}</a></td>
+                <td class="font-mono">r{{ w.latest_revision }}</td>
+                <td>{% if w.description.is_empty() %}—{% else %}{{ w.description }}{% endif %}</td>
+                <td>{{ w.created_by }}</td>
+                <td class="created-cell">{{ w.updated }}</td>
               </tr>
               {% else %}
+              <tr><td colspan="5" class="empty-state">No saved workflows yet. <a href="/ui/workflows/new">Create one</a>.</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {% if !snapshots.is_empty() %}
+      <section class="table-card" aria-label="Unregistered run snapshots">
+        <div class="detail-sub">Unregistered Run Snapshots (inline runs without a saved workflow)</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Schema</th><th>States</th><th>SHA-256</th><th>Runs</th><th>Latest Run</th><th></th></tr></thead>
+            <tbody>
+              {% for s in snapshots %}
               <tr>
-                <td colspan="8" class="empty-state">No workflows loaded.</td>
+                <td class="workflow-cell"><a href="/ui/workflows/snapshots/{{ s.sha256 }}">{{ s.name }}</a></td>
+                <td>{{ s.schema }}</td>
+                <td>{{ s.states_count }}</td>
+                <td class="font-mono" title="{{ s.sha256 }}">{{ s.sha_short }}…</td>
+                <td>{{ s.runs_count }}</td>
+                <td class="created-cell">{{ s.latest_run }}</td>
+                <td><a class="btn btn-ghost" href="/ui/workflows/new?from_snapshot={{ s.sha256 }}">Open in Designer</a></td>
               </tr>
               {% endfor %}
             </tbody>
           </table>
         </div>
       </section>
+      {% endif %}
 {% endblock %}
