@@ -2,6 +2,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use factory_core::identity::AuthContext;
 use factory_core::ids::{ArtifactId, RunId};
 use uuid::Uuid;
 
@@ -31,19 +32,20 @@ use crate::error::{ApiError, ProblemDetails, RequestId};
 )]
 pub async fn list_artifacts(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<ArtifactListResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
     let _ = state
         .run_store
-        .get_run(id)
+        .get_run(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
 
     let summaries = state
         .artifact_store
-        .list_artifact_summaries(id)
+        .list_artifact_summaries(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 
@@ -89,6 +91,7 @@ pub async fn list_artifacts(
 )]
 pub async fn download_artifact(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path((run_id, artifact_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
@@ -96,7 +99,7 @@ pub async fn download_artifact(
     let aid = ArtifactId::from_uuid(artifact_id);
     let artifact = state
         .artifact_store
-        .get_artifact(aid)
+        .get_artifact(&auth, aid)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
 

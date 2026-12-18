@@ -107,6 +107,7 @@ impl PgStore {
 
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(Some(ClaimedTask {
+            tenant_id: run.tenant_id,
             run,
             task,
             input_revision,
@@ -151,7 +152,6 @@ impl PgStore {
     // Cohesive single-transaction attempt-start; splitting it would fragment the atomic SQL flow.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn record_attempt_started_impl(
-
         &self,
         task_id: TaskId,
         lease_owner: &WorkerId,

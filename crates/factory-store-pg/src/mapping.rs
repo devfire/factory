@@ -126,6 +126,7 @@ pub(crate) struct ExpiredApprovalRow {
 #[derive(FromRow)]
 struct RunRow {
     id: Uuid,
+    tenant_id: Uuid,
     workflow_id: Option<Uuid>,
     workflow_revision: Option<i32>,
     workflow_name: String,
@@ -180,6 +181,7 @@ impl RunRow {
             .transpose()?;
         Ok(WorkflowRun {
             id: RunId::from_uuid(r.id),
+            tenant_id: r.tenant_id,
             workflow_id: r.workflow_id.map(WorkflowId::from_uuid),
             workflow_revision,
             workflow_name: r.workflow_name,
@@ -527,6 +529,7 @@ mod tests {
         let now = Utc::now();
         let run_row = |transitions_count: i32, active_seconds: i64| RunRow {
             id: Uuid::new_v4(),
+            tenant_id: Uuid::nil(),
             workflow_id: None,
             workflow_revision: None,
             workflow_name: "w".to_owned(),

@@ -6,6 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
 use factory_core::ids::{
     AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, TaskId, WorkerId,
 };
@@ -31,13 +32,13 @@ pub struct DelayStore {
 impl RunStore for DelayStore {
     async fn create_run_idempotent(
         &self,
-        principal: &str,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
         self.inner
-            .create_run_idempotent(principal, idempotency_key, req, now)
+            .create_run_idempotent(auth, idempotency_key, req, now)
             .await
     }
     async fn claim_next_task(
@@ -129,42 +130,56 @@ impl RunStore for DelayStore {
     }
     async fn decide_approval_idempotent(
         &self,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
-        reviewer: &str,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError> {
         self.inner
-            .decide_approval_idempotent(idempotency_key, run_id, reviewer, decision, now)
+            .decide_approval_idempotent(auth, idempotency_key, run_id, decision, now)
             .await
     }
-    async fn get_run(&self, run_id: RunId) -> Result<WorkflowRun, StoreError> {
+    async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
         self.entered.notify_one();
         self.release.notified().await;
-        self.inner.get_run(run_id).await
+        self.inner.get_run(auth, run_id).await
     }
-    async fn list_runs(&self, limit: u32) -> Result<Vec<WorkflowRun>, StoreError> {
-        self.inner.list_runs(limit).await
+    async fn list_runs(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        self.inner.list_runs(auth, limit).await
     }
-    async fn list_tasks(&self, run_id: RunId) -> Result<Vec<WorkflowTask>, StoreError> {
-        self.inner.list_tasks(run_id).await
+    async fn list_tasks(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<WorkflowTask>, StoreError> {
+        self.inner.list_tasks(auth, run_id).await
     }
     async fn get_latest_approval(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Option<ApprovalRequest>, StoreError> {
-        self.inner.get_latest_approval(run_id).await
+        self.inner.get_latest_approval(auth, run_id).await
     }
     async fn list_events(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
-        self.inner.list_events(run_id, after_seq, limit).await
+        self.inner.list_events(auth, run_id, after_seq, limit).await
     }
-    async fn get_revision(&self, revision_id: RevisionId) -> Result<WorkspaceRevision, StoreError> {
-        self.inner.get_revision(revision_id).await
+    async fn get_revision(
+        &self,
+        auth: &AuthContext,
+        revision_id: RevisionId,
+    ) -> Result<WorkspaceRevision, StoreError> {
+        self.inner.get_revision(auth, revision_id).await
     }
 }

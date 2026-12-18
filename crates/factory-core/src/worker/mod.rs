@@ -105,7 +105,11 @@ impl Worker {
         let mut join_set: JoinSet<Result<(), StoreError>> = JoinSet::new();
         // Maintenance sweeps run on an independent timer so they never starve
         // when every concurrency permit is held by long-running tasks.
-        let sweep_interval = self.deps.config.sweep_interval.max(Duration::from_millis(10));
+        let sweep_interval = self
+            .deps
+            .config
+            .sweep_interval
+            .max(Duration::from_millis(10));
         let sweep_store = Arc::clone(&self.deps.store);
         let sweep_clock = Arc::clone(&self.deps.clock);
         let sweep_cancel = cancel.clone();
@@ -232,8 +236,8 @@ impl Worker {
         .is_err()
         {
             warn!(
-                drain_timeout_ms = u64::try_from(self.deps.config.drain_timeout.as_millis())
-                    .unwrap_or(u64::MAX),
+                drain_timeout_ms =
+                    u64::try_from(self.deps.config.drain_timeout.as_millis()).unwrap_or(u64::MAX),
                 "worker drain deadline expired; cancelling in-flight tasks"
             );
             task_cancel.cancel();
@@ -272,11 +276,7 @@ impl Worker {
         let Some(claimed) = self
             .deps
             .store
-            .claim_next_task(
-                &self.deps.config.worker_id,
-                self.deps.config.lease_ttl,
-                now,
-            )
+            .claim_next_task(&self.deps.config.worker_id, self.deps.config.lease_ttl, now)
             .await?
         else {
             return Ok(false);
@@ -351,8 +351,8 @@ mod tests {
     use crate::model::{
         ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, AttemptErrorKind,
         AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, HarnessRequest, IdempotencyPolicy,
-        IdempotentOutcome, RunEvent, RunLimits, RunStatus,
-        TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+        IdempotentOutcome, RunEvent, RunLimits, RunStatus, TaskAttempt, TaskOutcome, TaskStatus,
+        WorkflowRun, WorkflowTask, WorkspaceRevision,
     };
     use crate::ports::{CompleteTaskTransition, FailTaskTransition, ScheduleRetryTransition};
     use async_trait::async_trait;
@@ -361,7 +361,8 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const SUCCEED_YAML: &str = "version: \"1\"\nname: test\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    const SUCCEED_YAML: &str =
+        "version: \"1\"\nname: test\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
 
     struct FixedClock(DateTime<Utc>);
     impl Clock for FixedClock {
@@ -417,6 +418,7 @@ mod tests {
             }
             let run = WorkflowRun {
                 id: run_id,
+                tenant_id: uuid::Uuid::nil(),
                 workflow_id: None,
                 workflow_revision: None,
                 workflow_name: "test".to_owned(),
@@ -426,7 +428,7 @@ mod tests {
                 base_commit_sha: "deadbeef".to_owned(),
                 prompt: "noop".to_owned(),
                 verify_command: Vec::new(),
-                    status: RunStatus::Running,
+                status: RunStatus::Running,
                 limits: RunLimits::default(),
                 transitions_count: 0,
                 active_seconds: 0,
@@ -454,6 +456,7 @@ mod tests {
                 updated_at: self.now,
             };
             ClaimedTask {
+                tenant_id: uuid::Uuid::nil(),
                 run,
                 task,
                 input_revision: None,
@@ -512,9 +515,33 @@ mod tests {
             Ok(SweepReport::default())
         }
 
-        async fn create_run_idempotent(&self, _: &str, _: &IdempotencyKey, _: &CreateRunRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> { unimplemented!() }
-        async fn renew_lease(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: Duration, _: DateTime<Utc>) -> Result<(), StoreError> { Ok(()) }
-        async fn record_attempt_started(&self, task_id: TaskId, _: &WorkerId, _: LeaseEpoch, external_id: &ExternalExecutionId, started_at: DateTime<Utc>) -> Result<TaskAttempt, StoreError> {
+        async fn create_run_idempotent(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &IdempotencyKey,
+            _: &CreateRunRequest,
+            _: DateTime<Utc>,
+        ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+            unimplemented!()
+        }
+        async fn renew_lease(
+            &self,
+            _: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            _: Duration,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn record_attempt_started(
+            &self,
+            task_id: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            external_id: &ExternalExecutionId,
+            started_at: DateTime<Utc>,
+        ) -> Result<TaskAttempt, StoreError> {
             Ok(TaskAttempt {
                 id: AttemptId::new(),
                 task_id,
@@ -528,55 +555,170 @@ mod tests {
                 finished_at: None,
             })
         }
-        async fn record_attempt_finished(&self, _: AttemptId, _: TaskId, _: &WorkerId, _: LeaseEpoch, status: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> {
+        async fn record_attempt_finished(
+            &self,
+            _: AttemptId,
+            _: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            status: AttemptStatus,
+            _: Option<i32>,
+            _: Option<CostUsd>,
+            _: Option<AttemptErrorKind>,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
             if status == AttemptStatus::Cancelled {
-                self.attempts_finished_cancelled.fetch_add(1, Ordering::SeqCst);
+                self.attempts_finished_cancelled
+                    .fetch_add(1, Ordering::SeqCst);
             }
             Ok(())
         }
-        async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> {
+        async fn fail_task_fenced(
+            &self,
+            _: FailTaskTransition,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
             self.tasks_failed.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        async fn schedule_retry_fenced(&self, transition: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> {
+        async fn schedule_retry_fenced(
+            &self,
+            transition: ScheduleRetryTransition,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
             self.retries_scheduled.fetch_add(1, Ordering::SeqCst);
             *self.last_retry_cost_micros.lock().unwrap() = transition.cost_delta_usd.as_micros();
             Ok(())
         }
-        async fn decide_approval_idempotent(&self, _: &IdempotencyKey, _: RunId, _: &str, _: &ApprovalDecision, _: DateTime<Utc>) -> Result<ApprovalRequest, StoreError> { unimplemented!() }
-        async fn get_run(&self, _: RunId) -> Result<WorkflowRun, StoreError> { unimplemented!() }
-        async fn list_runs(&self, _: u32) -> Result<Vec<WorkflowRun>, StoreError> { unimplemented!() }
-        async fn list_tasks(&self, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> { unimplemented!() }
-        async fn get_latest_approval(&self, _: RunId) -> Result<Option<ApprovalRequest>, StoreError> { unimplemented!() }
-        async fn list_events(&self, _: RunId, _: i64, _: u32) -> Result<Vec<RunEvent>, StoreError> { unimplemented!() }
-        async fn get_revision(&self, _: RevisionId) -> Result<WorkspaceRevision, StoreError> { unimplemented!() }
+        async fn decide_approval_idempotent(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &IdempotencyKey,
+            _: RunId,
+            _: &ApprovalDecision,
+            _: DateTime<Utc>,
+        ) -> Result<ApprovalRequest, StoreError> {
+            unimplemented!()
+        }
+        async fn get_run(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<WorkflowRun, StoreError> {
+            unimplemented!()
+        }
+        async fn list_runs(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: u32,
+        ) -> Result<Vec<WorkflowRun>, StoreError> {
+            unimplemented!()
+        }
+        async fn list_tasks(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Vec<WorkflowTask>, StoreError> {
+            unimplemented!()
+        }
+        async fn get_latest_approval(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Option<ApprovalRequest>, StoreError> {
+            unimplemented!()
+        }
+        async fn list_events(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+            _: i64,
+            _: u32,
+        ) -> Result<Vec<RunEvent>, StoreError> {
+            unimplemented!()
+        }
+        async fn get_revision(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RevisionId,
+        ) -> Result<WorkspaceRevision, StoreError> {
+            unimplemented!()
+        }
     }
 
     struct StubArtifacts;
     #[async_trait]
     impl ArtifactStore for StubArtifacts {
-        async fn put_artifact(&self, _: RunId, _: TaskId, _: RelativeArtifactPath, _: &str, _: Vec<u8>, _: DateTime<Utc>) -> Result<Artifact, StoreError> { unimplemented!() }
-        async fn get_artifact(&self, _: ArtifactId) -> Result<Artifact, StoreError> { unimplemented!() }
-        async fn list_artifacts(&self, _: RunId) -> Result<Vec<Artifact>, StoreError> { unimplemented!() }
-        async fn list_artifact_summaries(&self, _: RunId) -> Result<Vec<ArtifactSummary>, StoreError> { unimplemented!() }
+        async fn put_artifact(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+            _: TaskId,
+            _: RelativeArtifactPath,
+            _: &str,
+            _: Vec<u8>,
+            _: DateTime<Utc>,
+        ) -> Result<Artifact, StoreError> {
+            unimplemented!()
+        }
+        async fn get_artifact(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: ArtifactId,
+        ) -> Result<Artifact, StoreError> {
+            unimplemented!()
+        }
+        async fn list_artifacts(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Vec<Artifact>, StoreError> {
+            unimplemented!()
+        }
+        async fn list_artifact_summaries(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Vec<ArtifactSummary>, StoreError> {
+            unimplemented!()
+        }
     }
 
     struct StubHarness;
     #[async_trait]
     impl HarnessRunner for StubHarness {
-        async fn execute(&self, _: HarnessRequest, _: Instant, _: CancellationToken) -> Result<TaskOutcome, HarnessError> { unimplemented!() }
+        async fn execute(
+            &self,
+            _: HarnessRequest,
+            _: Instant,
+            _: CancellationToken,
+        ) -> Result<TaskOutcome, HarnessError> {
+            unimplemented!()
+        }
     }
 
     struct AwaitCancelHarness;
     #[async_trait]
     impl HarnessRunner for AwaitCancelHarness {
-        async fn execute(&self, _: HarnessRequest, _: Instant, cancel: CancellationToken) -> Result<TaskOutcome, HarnessError> {
+        async fn execute(
+            &self,
+            _: HarnessRequest,
+            _: Instant,
+            cancel: CancellationToken,
+        ) -> Result<TaskOutcome, HarnessError> {
             cancel.cancelled().await;
-            Err(HarnessError::Cancelled { cost_usd: Some(CostUsd::from_usd_whole(1)) })
+            Err(HarnessError::Cancelled {
+                cost_usd: Some(CostUsd::from_usd_whole(1)),
+            })
         }
     }
 
-    fn test_worker(store: Arc<FlakyStore>, harness: Arc<dyn HarnessRunner>, max_claim_attempts: u32, now: DateTime<Utc>) -> Worker {
+    fn test_worker(
+        store: Arc<FlakyStore>,
+        harness: Arc<dyn HarnessRunner>,
+        max_claim_attempts: u32,
+        now: DateTime<Utc>,
+    ) -> Worker {
         let mut cfg = WorkerConfig::default_for(WorkerId::parse("w-test").unwrap());
         cfg.poll_interval = Duration::from_millis(10);
         cfg.drain_timeout = Duration::from_millis(50);
@@ -603,8 +745,12 @@ mod tests {
             vec![
                 ClaimStep::TransientErr,
                 ClaimStep::TransientErr,
-                ClaimStep::Task { panic_on_complete: true },
-                ClaimStep::Task { panic_on_complete: false },
+                ClaimStep::Task {
+                    panic_on_complete: true,
+                },
+                ClaimStep::Task {
+                    panic_on_complete: false,
+                },
                 ClaimStep::CancelAndEmpty,
             ],
             cancel.clone(),
@@ -646,7 +792,9 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut inner = FlakyStore::new(
             vec![
-                ClaimStep::Task { panic_on_complete: false },
+                ClaimStep::Task {
+                    panic_on_complete: false,
+                },
                 ClaimStep::CancelAndEmpty,
             ],
             cancel.clone(),
@@ -655,12 +803,7 @@ mod tests {
         inner.workflow_yaml = TASK_YAML.to_owned();
         inner.state_name = "Work".to_owned();
         let store = Arc::new(inner);
-        let worker = test_worker(
-            Arc::clone(&store),
-            Arc::new(AwaitCancelHarness),
-            3,
-            now,
-        );
+        let worker = test_worker(Arc::clone(&store), Arc::new(AwaitCancelHarness), 3, now);
 
         worker.run_until_cancelled(cancel).await.unwrap();
 

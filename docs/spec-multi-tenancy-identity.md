@@ -1,6 +1,9 @@
 # Spec: Multi-tenancy + GitHub OAuth identity (replace API-key auth)
 
-Status: proposed. Depends on: nothing. Followed by: per-tenant LLM providers (separate issue).
+Status: phases 1–2 implemented (identity core + tenant data scoping, incl. SSE
+60 s re-validation and the forge/local-repos gate); phase 3 (role enforcement,
+approval separation-of-duties, admin session revocation) pending. Depends on:
+nothing. Followed by: per-tenant LLM providers (separate issue).
 
 ## Problem
 

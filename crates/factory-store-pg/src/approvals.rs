@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RunId, TaskId};
 use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus};
 
@@ -11,31 +12,31 @@ use crate::db::{
 };
 use crate::mapping::{TaskStateInputRow, row_to_approval};
 
-/// Idempotency scope for an approval decision. Keyed by reviewer as well
-/// as run so two principals reusing the same client key on one run do not
-/// collide (mirrors `create_run` scope). Reviewer is always a validated
-/// Principal (ASCII alphanumerics plus -_., see factory-api), so it cannot
-/// inject a ':' separator.
-fn approval_idempotency_scope(run_id: RunId, reviewer: &str) -> String {
-    format!("approval:{reviewer}:{run_id}")
+/// Idempotency scope for an approval decision. Keyed by tenant and
+/// reviewer user id as well as run so two users reusing the same client
+/// key on one run do not collide (mirrors `create_run` scope). Both ids
+/// are UUIDs, so neither can inject a ':' separator.
+fn approval_idempotency_scope(auth: &AuthContext, run_id: RunId) -> String {
+    format!("approval:{}:{}:{run_id}", auth.tenant_id, auth.user_id)
 }
 
 impl PgStore {
     // Cohesive single-transaction idempotency + approval decision; splitting it would fragment the atomic SQL flow.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn decide_approval_idempotent_impl(
-
         &self,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
-        reviewer: &str,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError> {
-        let scope = approval_idempotency_scope(run_id, reviewer);
+        let scope = approval_idempotency_scope(auth, run_id);
         let fingerprint = fingerprint_json(&serde_json::json!({
+            "tenant_id": auth.tenant_id,
+            "user_id": auth.user_id,
             "run_id": run_id,
-            "reviewer": reviewer,
+            "reviewer": auth.login,
             "decision": decision,
         }))?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
@@ -55,6 +56,18 @@ impl PgStore {
                 return Ok(approval);
             }
             IdempotencyClaim::Claimed => {}
+        }
+
+        // Cross-tenant runs are indistinguishable from missing runs.
+        let run_tenant: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT tenant_id FROM workflow_runs WHERE id = $1")
+                .bind(run_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        if run_tenant != Some(auth.tenant_id) {
+            tx.rollback().await.map_err(map_sqlx_err)?;
+            return Err(StoreError::RunNotFound(run_id));
         }
 
         let approval_row = sqlx::query(
@@ -92,11 +105,12 @@ impl PgStore {
 
         sqlx::query(
             "UPDATE approval_requests \
-             SET status = $1, reviewer = $2, feedback = $3, resolved_at = $4 \
-             WHERE id = $5",
+             SET status = $1, reviewer = $2, reviewer_user_id = $3, feedback = $4, resolved_at = $5 \
+             WHERE id = $6",
         )
         .bind(new_status.as_db_str())
-        .bind(reviewer)
+        .bind(&auth.login)
+        .bind(auth.user_id)
         .bind(&feedback_opt)
         .bind(now)
         .bind(approval.id.as_uuid())
@@ -105,7 +119,7 @@ impl PgStore {
         .map_err(map_sqlx_err)?;
 
         approval.status = new_status;
-        approval.reviewer = Some(reviewer.to_owned());
+        approval.reviewer = Some(auth.login.clone());
         approval.feedback = feedback_opt;
         approval.resolved_at = Some(now);
 
@@ -198,7 +212,7 @@ impl PgStore {
             event_type,
             serde_json::json!({
                 "approval_id": approval.id,
-                "reviewer": reviewer,
+                "reviewer": auth.login,
             }),
             now,
         )
@@ -214,18 +228,31 @@ impl PgStore {
 #[cfg(test)]
 mod tests {
     use super::approval_idempotency_scope;
+    use factory_core::identity::AuthContext;
     use factory_core::ids::RunId;
+
+    fn auth(user_id: uuid::Uuid) -> AuthContext {
+        AuthContext {
+            user_id,
+            tenant_id: uuid::Uuid::from_u128(9),
+            tenant_slug: "github-user-9".to_owned(),
+            role: factory_core::identity::TenantRole::Member,
+            login: "alice".to_owned(),
+        }
+    }
 
     #[test]
     fn approval_scope_is_namespaced_per_reviewer() {
         let run_id = RunId::new();
+        let alice = auth(uuid::Uuid::from_u128(1));
+        let bob = auth(uuid::Uuid::from_u128(2));
         assert_ne!(
-            approval_idempotency_scope(run_id, "alice"),
-            approval_idempotency_scope(run_id, "bob")
+            approval_idempotency_scope(&alice, run_id),
+            approval_idempotency_scope(&bob, run_id)
         );
         assert_eq!(
-            approval_idempotency_scope(run_id, "alice"),
-            format!("approval:alice:{run_id}")
+            approval_idempotency_scope(&alice, run_id),
+            format!("approval:{}:{}:{run_id}", alice.tenant_id, alice.user_id)
         );
     }
 }

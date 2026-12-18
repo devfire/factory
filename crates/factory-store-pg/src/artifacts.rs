@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::{DomainError, StoreError};
+use factory_core::identity::AuthContext;
 use factory_core::ids::{ArtifactId, RelativeArtifactPath, RunId, TaskId};
 use factory_core::model::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES};
 use factory_core::ports::{ArtifactStore, NewArtifact};
@@ -21,14 +22,13 @@ pub(crate) async fn insert_artifact_tx(
     // The task must belong to the run: without this check a caller could
     // attach artifacts (and `ArtifactCreated` events) of one run to a
     // task of another.
-    let owned: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM workflow_tasks WHERE id = $1 AND run_id = $2",
-    )
-    .bind(task_id.as_uuid())
-    .bind(run_id.as_uuid())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
+    let owned: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM workflow_tasks WHERE id = $1 AND run_id = $2")
+            .bind(task_id.as_uuid())
+            .bind(run_id.as_uuid())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
     if owned.is_none() {
         return Err(StoreError::InvalidTransition {
             reason: format!("task {task_id} does not belong to run {run_id}"),
@@ -79,6 +79,7 @@ pub(crate) async fn insert_artifact_tx(
 impl ArtifactStore for PgStore {
     async fn put_artifact(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
         task_id: TaskId,
         logical_path: RelativeArtifactPath,
@@ -87,43 +88,77 @@ impl ArtifactStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Artifact, StoreError> {
         let staged = NewArtifact::new(logical_path, content_type, body)?;
+        // The run must belong to the caller's tenant.
+        let owned: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM workflow_runs WHERE id = $1 AND tenant_id = $2")
+                .bind(run_id.as_uuid())
+                .bind(auth.tenant_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+        if owned.is_none() {
+            return Err(StoreError::RunNotFound(run_id));
+        }
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         insert_artifact_tx(&mut tx, run_id, task_id, &staged, now).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(staged.into_artifact(run_id, task_id, now))
     }
 
-    async fn get_artifact(&self, artifact_id: ArtifactId) -> Result<Artifact, StoreError> {
-        let row = sqlx::query("SELECT * FROM artifacts WHERE id = $1")
-            .bind(artifact_id.as_uuid())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?
-            .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
+    async fn get_artifact(
+        &self,
+        auth: &AuthContext,
+        artifact_id: ArtifactId,
+    ) -> Result<Artifact, StoreError> {
+        let row = sqlx::query(
+            "SELECT a.* FROM artifacts a \
+             JOIN workflow_runs r ON r.id = a.run_id \
+             WHERE a.id = $1 AND r.tenant_id = $2",
+        )
+        .bind(artifact_id.as_uuid())
+        .bind(auth.tenant_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
 
         row_to_artifact(&row)
     }
 
-    async fn list_artifacts(&self, run_id: RunId) -> Result<Vec<Artifact>, StoreError> {
-        let rows =
-            sqlx::query("SELECT * FROM artifacts WHERE run_id = $1 ORDER BY created_at ASC, id ASC")
-                .bind(run_id.as_uuid())
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?;
+    async fn list_artifacts(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<Artifact>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT a.* FROM artifacts a \
+             JOIN workflow_runs r ON r.id = a.run_id \
+             WHERE a.run_id = $1 AND r.tenant_id = $2 \
+             ORDER BY a.created_at ASC, a.id ASC",
+        )
+        .bind(run_id.as_uuid())
+        .bind(auth.tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
 
         rows.iter().map(row_to_artifact).collect()
     }
 
     async fn list_artifact_summaries(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Vec<ArtifactSummary>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, run_id, task_id, logical_path, content_type, sha256, size_bytes, created_at \
-             FROM artifacts WHERE run_id = $1 ORDER BY created_at ASC, id ASC",
+            "SELECT a.id, a.run_id, a.task_id, a.logical_path, a.content_type, a.sha256, a.size_bytes, a.created_at \
+             FROM artifacts a \
+             JOIN workflow_runs r ON r.id = a.run_id \
+             WHERE a.run_id = $1 AND r.tenant_id = $2 \
+             ORDER BY a.created_at ASC, a.id ASC",
         )
         .bind(run_id.as_uuid())
+        .bind(auth.tenant_id)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

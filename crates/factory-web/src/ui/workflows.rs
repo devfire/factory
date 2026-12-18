@@ -172,13 +172,14 @@ fn idem_key(headers: &HeaderMap) -> Result<IdempotencyKey, ApiError> {
 
 async fn load_revision(
     state: &WebState,
+    auth: &AuthContext,
     wf_id: WorkflowId,
     req: Option<u32>,
 ) -> Result<(WorkflowDetail, WorkflowRevision), ApiError> {
     let detail = state
         .api
         .workflow_store
-        .get_workflow(wf_id)
+        .get_workflow(auth, wf_id)
         .await
         .map_err(store_err)?;
     let rev = match req {
@@ -188,19 +189,23 @@ async fn load_revision(
         Some(n) => state
             .api
             .workflow_store
-            .get_workflow_revision(wf_id, n)
+            .get_workflow_revision(auth, wf_id, n)
             .await
             .map_err(store_err)?,
     };
     Ok((detail, rev))
 }
 
-async fn find_snapshot_runs(state: &WebState, raw: &str) -> Result<Vec<WorkflowRun>, ApiError> {
+async fn find_snapshot_runs(
+    state: &WebState,
+    auth: &AuthContext,
+    raw: &str,
+) -> Result<Vec<WorkflowRun>, ApiError> {
     let sha = Sha256Hex::parse(raw).map_err(|_| ApiError::not_found("snapshot not found"))?;
     let runs: Vec<_> = state
         .api
         .run_store
-        .list_runs(MAX_UI_WORKFLOW_RUNS)
+        .list_runs(auth, MAX_UI_WORKFLOW_RUNS)
         .await
         .map_err(store_err)?
         .into_iter()
@@ -246,12 +251,13 @@ fn fill_from_yaml(yaml: &str) -> (String, String, Vec<Stage>, Vec<WorkflowStateR
 /// Returns `ApiError` on store failure.
 pub async fn workflows(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
     let saved = state
         .api
         .workflow_store
-        .list_workflows(None, MAX_WORKFLOWS_LIST_LIMIT)
+        .list_workflows(&auth, None, MAX_WORKFLOWS_LIST_LIMIT)
         .await
         .map_err(store_err)?
         .into_iter()
@@ -267,7 +273,7 @@ pub async fn workflows(
     let runs = state
         .api
         .run_store
-        .list_runs(MAX_UI_WORKFLOW_RUNS)
+        .list_runs(&auth, MAX_UI_WORKFLOW_RUNS)
         .await
         .map_err(store_err)?;
     let (mut snapshots, mut by_sha): (Vec<SnapshotRow>, HashMap<String, usize>) =
@@ -306,16 +312,17 @@ pub async fn workflows(
 /// Returns `ApiError` on store failure or unknown workflow.
 pub async fn workflow_detail(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
     Path(id): Path<Uuid>,
     Query(query): Query<RevisionQuery>,
 ) -> Result<Response, ApiError> {
     let wf_id = WorkflowId::from_uuid(id);
-    let (detail, rev) = load_revision(&state, wf_id, query.revision).await?;
+    let (detail, rev) = load_revision(&state, &auth, wf_id, query.revision).await?;
     let revisions = state
         .api
         .workflow_store
-        .list_workflow_revisions(wf_id, MAX_WORKFLOWS_LIST_LIMIT)
+        .list_workflow_revisions(&auth, wf_id, MAX_WORKFLOWS_LIST_LIMIT)
         .await
         .map_err(store_err)?
         .into_iter()
@@ -330,7 +337,7 @@ pub async fn workflow_detail(
     let runs = state
         .api
         .workflow_store
-        .list_runs_for_workflow(wf_id, MAX_UI_RUNS)
+        .list_runs_for_workflow(&auth, wf_id, MAX_UI_RUNS)
         .await
         .map_err(store_err)?
         .into_iter()
@@ -364,10 +371,11 @@ pub async fn workflow_detail(
 /// Returns `ApiError` on store failure or unknown snapshot.
 pub async fn workflow_snapshot(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
     Path(sha256): Path<String>,
 ) -> Result<Response, ApiError> {
-    let runs = find_snapshot_runs(&state, &sha256).await?;
+    let runs = find_snapshot_runs(&state, &auth, &sha256).await?;
     let Some(first) = runs.first() else {
         return Err(ApiError::not_found("snapshot not found"));
     };
@@ -401,11 +409,12 @@ pub async fn workflow_snapshot(
 /// Returns `ApiError` on store failure or unknown snapshot.
 pub async fn workflow_new(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
     Query(q): Query<NewWorkflowQuery>,
 ) -> Result<Response, ApiError> {
     let yaml = match q.from_snapshot {
-        Some(raw) => find_snapshot_runs(&state, &raw)
+        Some(raw) => find_snapshot_runs(&state, &auth, &raw)
             .await?
             .into_iter()
             .next()
@@ -429,11 +438,12 @@ pub async fn workflow_new(
 /// Returns `ApiError` on store failure or unknown workflow.
 pub async fn workflow_edit(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
     Path(id): Path<Uuid>,
     Query(q): Query<RevisionQuery>,
 ) -> Result<Response, ApiError> {
-    let (detail, rev) = load_revision(&state, WorkflowId::from_uuid(id), q.revision).await?;
+    let (detail, rev) = load_revision(&state, &auth, WorkflowId::from_uuid(id), q.revision).await?;
     let def = factory_dsl::parse_and_validate(&rev.workflow_yaml).ok();
     let payload = json!({ "mode": "edit", "workflowId": id, "csrfToken": csrf.0, "name": detail.workflow.name, "description": detail.workflow.description, "editingRevision": rev.revision, "latestRevision": detail.workflow.latest_revision, "latestSha256": detail.revision.workflow_sha256.as_str(), "archived": detail.workflow.archived_at.is_some(), "yaml": rev.workflow_yaml, "def": def, "layout": rev.layout.map(WorkflowLayoutDto::from) });
     editor_page(
@@ -510,12 +520,7 @@ pub async fn create_workflow(
     let outcome = state
         .api
         .workflow_store
-        .create_workflow_idempotent(
-            auth.actor_label(),
-            &idem_key(&headers)?,
-            &domain,
-            state.api.clock.now(),
-        )
+        .create_workflow_idempotent(&auth, &idem_key(&headers)?, &domain, state.api.clock.now())
         .await
         .map_err(store_err)?;
     let (st, d) = match outcome {
@@ -543,7 +548,7 @@ pub async fn create_workflow_revision(
         .into_domain()
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     match state.api.workflow_store
-        .create_workflow_revision_idempotent(auth.actor_label(), WorkflowId::from_uuid(id), &idem_key(&headers)?, &domain, state.api.clock.now()).await
+        .create_workflow_revision_idempotent(&auth, WorkflowId::from_uuid(id), &idem_key(&headers)?, &domain, state.api.clock.now()).await
     {
         Ok(IdempotentOutcome::Created(r)) => Ok((StatusCode::CREATED, Json(WorkflowRevisionResponse::from(r))).into_response()),
         Ok(IdempotentOutcome::Replayed(r)) => Ok((StatusCode::OK, Json(WorkflowRevisionResponse::from(r))).into_response()),
@@ -560,6 +565,7 @@ pub async fn create_workflow_revision(
 /// Returns `ApiError` on CSRF check or store failure.
 pub async fn delete_workflow(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
     Path(id): Path<Uuid>,
     Form(form): Form<ArchiveWorkflowForm>,
@@ -570,7 +576,7 @@ pub async fn delete_workflow(
     state
         .api
         .workflow_store
-        .archive_workflow(WorkflowId::from_uuid(id), state.api.clock.now())
+        .archive_workflow(&auth, WorkflowId::from_uuid(id), state.api.clock.now())
         .await
         .map_err(store_err)?;
     Ok(Redirect::to("/ui/workflows"))

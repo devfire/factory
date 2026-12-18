@@ -153,12 +153,13 @@ pub trait IdentityProvider: Send + Sync + 'static {
     ) -> Result<AuthenticatedIdentity, IdentityError>;
 }
 
-/// Authenticated caller context injected into request handlers.
+/// Authenticated caller context injected into request handlers and passed
+/// to every tenant-scoped store port method.
 ///
 /// `login` is a display snapshot for actor columns (`created_by`/`reviewer`
-/// TEXT); identity is the immutable `user_id`. Tenant scoping of store
-/// queries lands in phase 2 — until then handlers pass `login` as the actor
-/// string to the existing store ports.
+/// TEXT); identity is the immutable `user_id`. Store queries filter on
+/// `tenant_id`, so a cross-tenant id never resolves (see `NotFound`
+/// mapping in the store layer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthContext {
     pub user_id: Uuid,
@@ -173,6 +174,24 @@ impl AuthContext {
     #[must_use]
     pub fn actor_label(&self) -> &str {
         &self.login
+    }
+
+    /// System-plane context for worker-internal reads scoped to one
+    /// tenant (e.g. artifact fetches for a claimed task).
+    ///
+    /// There is no user: `user_id` is nil, `login` is `"system"`, and
+    /// `role` is `Member`. Scoped read methods use only `tenant_id` from
+    /// this context; it must never be used for create/approve paths,
+    /// which persist actor ids.
+    #[must_use]
+    pub fn system_for_tenant(tenant_id: Uuid) -> Self {
+        Self {
+            user_id: Uuid::nil(),
+            tenant_id,
+            tenant_slug: String::new(),
+            role: TenantRole::Member,
+            login: "system".to_owned(),
+        }
     }
 }
 

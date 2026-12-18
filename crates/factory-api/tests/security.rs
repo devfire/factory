@@ -158,7 +158,7 @@ async fn auth_unknown_fields_and_oversize_body_are_rejected() {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool) {
     // Actor labels (alice/bob logins from seeded CLI sessions) scope idempotency.
-    let router = build_router(common::api_state(common::pg_store(pool), false));
+    let router = build_router(common::api_state_pg(common::pg_store(pool), false).await);
 
     let payload = serde_json::json!({
         "repo_url": "https://github.com/org/repo.git",
@@ -212,4 +212,148 @@ async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool
         serde_json::from_slice(&to_bytes(bob_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
 
     assert_ne!(alice_run.id, bob_run.id);
+}
+
+/// Phase-2 acceptance: alice's run is invisible to bob over HTTP, and
+/// vice versa — every read/action path answers 404 (no existence oracle).
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn cross_tenant_run_access_returns_404_both_ways(pool: PgPool) {
+    let router = build_router(common::api_state_pg(common::pg_store(pool), false).await);
+
+    let mut payload = serde_json::json!({
+        "repo_url": "https://github.com/org/repo.git",
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "prompt": "alice work",
+        "workflow_name": "walking-skeleton",
+        "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
+    });
+    let alice_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "xt-alice-1")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_resp.status(), StatusCode::CREATED);
+    let alice_run: RunResponse =
+        serde_json::from_slice(&to_bytes(alice_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+
+    payload["prompt"] = serde_json::json!("bob work");
+    let bob_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, "Bearer bob-secret-token-12345678")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "xt-bob-1")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), StatusCode::CREATED);
+    let bob_run: RunResponse =
+        serde_json::from_slice(&to_bytes(bob_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+
+    // (token, foreign_run, own_run): every path must 404 for the foreign
+    // run and succeed for the caller's own run where applicable.
+    for (token, foreign, own) in [
+        ("bob-secret-token-12345678", alice_run.id, bob_run.id),
+        ("alice-secret-token-12345678", bob_run.id, alice_run.id),
+    ] {
+        for uri in [
+            format!("/v1/runs/{foreign}"),
+            format!("/v1/runs/{foreign}/events"),
+            format!("/v1/runs/{foreign}/artifacts"),
+            format!("/v1/runs/{foreign}/plan"),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "GET {uri} must 404 cross-tenant"
+            );
+        }
+        // Approval decision on a foreign run: 404, not 409/403.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/runs/{foreign}/approvals/decision"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("idempotency-key", "xt-decide")
+                    .body(Body::from(r#"{"decision":"approve"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "decision on foreign run must 404"
+        );
+        // Own run detail still works.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/runs/{own}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "own run detail must succeed");
+        // List contains only the caller's own run.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/runs")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let ids: Vec<String> = list["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![own.to_string()],
+            "list must contain only own runs"
+        );
+        assert!(!ids.iter().any(|id| id == &foreign.to_string()));
+    }
 }

@@ -35,5 +35,10 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+chrono.workspace = true
+factory-store-pg.workspace = true
 secrecy.workspace = true
+sqlx = { workspace = true, features = ["macros"] }
+tokio-util.workspace = true
 tower.workspace = true
+uuid.workspace = true

@@ -19,9 +19,11 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const WF_R1: &str = "version: \"1\"\nname: api-demo\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+const WF_R1: &str =
+    "version: \"1\"\nname: api-demo\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
 const WF_R2: &str = "version: \"1\"\nname: api-demo\nstart_at: Step\nstates:\n  Step:\n    type: pass\n    next: Done\n  Done:\n    type: succeed\n";
-const WF_RENAMED: &str = "version: \"1\"\nname: other-name\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+const WF_RENAMED: &str =
+    "version: \"1\"\nname: other-name\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
 
 #[test]
 fn create_run_dto_enforces_mutual_exclusion_and_backward_compat() {
@@ -93,7 +95,9 @@ async fn patch_rejects_name_field_and_post_requires_idempotency_key() {
                 .uri("/v1/workflows")
                 .header(header::AUTHORIZATION, auth)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&serde_json::json!({"workflow_yaml": WF_R1})).unwrap()))
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({"workflow_yaml": WF_R1})).unwrap(),
+                ))
                 .unwrap(),
         )
         .await
@@ -104,7 +108,7 @@ async fn patch_rejects_name_field_and_post_requires_idempotency_key() {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn workflows_end_to_end_via_client(pool: PgPool) {
     let store = Arc::new(PgStore::new(pool));
-    let router = build_router(common::api_state(store, false));
+    let router = build_router(common::api_state_pg(store, false).await);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -143,7 +147,9 @@ async fn workflows_end_to_end_via_client(pool: PgPool) {
         )
         .await
         .unwrap_err();
-    assert!(matches!(rename_err, ClientError::Api { status, .. } if status == StatusCode::UNPROCESSABLE_ENTITY));
+    assert!(
+        matches!(rename_err, ClientError::Api { status, .. } if status == StatusCode::UNPROCESSABLE_ENTITY)
+    );
 
     // Publish revision 2 and update description.
     let r2 = client
@@ -194,8 +200,23 @@ async fn workflows_end_to_end_via_client(pool: PgPool) {
 
     // Soft-delete hides from list, keeps GET readable, blocks new runs.
     client.delete_workflow(wf_id).await.unwrap();
-    assert!(client.list_workflows(None, None).await.unwrap().workflows.is_empty());
-    assert!(client.get_workflow(wf_id).await.unwrap().workflow.archived_at.is_some());
+    assert!(
+        client
+            .list_workflows(None, None)
+            .await
+            .unwrap()
+            .workflows
+            .is_empty()
+    );
+    assert!(
+        client
+            .get_workflow(wf_id)
+            .await
+            .unwrap()
+            .workflow
+            .archived_at
+            .is_some()
+    );
     let run_err = client
         .create_run(
             &IdempotencyKey::parse("api-run-archived").unwrap(),

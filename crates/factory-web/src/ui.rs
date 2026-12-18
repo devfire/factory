@@ -289,16 +289,17 @@ fn state_details(state: &StateDef) -> String {
 #[allow(clippy::cast_precision_loss)]
 pub async fn index(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
     let runs = state
         .api
         .run_store
-        .list_runs(MAX_UI_RUNS)
+        .list_runs(&auth, MAX_UI_RUNS)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
     let selected = match runs.first() {
-        Some(run) => Some(load_pipeline(&state, run).await?),
+        Some(run) => Some(load_pipeline(&state, &auth, run).await?),
         None => None,
     };
     let running = runs
@@ -337,11 +338,15 @@ pub async fn index(
     })
 }
 
-async fn load_pipeline(state: &WebState, run: &WorkflowRun) -> Result<Pipeline, ApiError> {
+async fn load_pipeline(
+    state: &WebState,
+    auth: &AuthContext,
+    run: &WorkflowRun,
+) -> Result<Pipeline, ApiError> {
     let tasks = state
         .api
         .run_store
-        .list_tasks(run.id)
+        .list_tasks(auth, run.id)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
     Ok(Pipeline::new(run, &tasks))
@@ -349,15 +354,16 @@ async fn load_pipeline(state: &WebState, run: &WorkflowRun) -> Result<Pipeline, 
 
 pub(crate) async fn pipeline(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let run = state
         .api
         .run_store
-        .get_run(RunId::from_uuid(run_id))
+        .get_run(&auth, RunId::from_uuid(run_id))
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
-    let line = load_pipeline(&state, &run).await?;
+    let line = load_pipeline(&state, &auth, &run).await?;
     render_html(&PipelineTemplate { line: &line })
 }
 
@@ -367,6 +373,7 @@ pub(crate) async fn pipeline(
 /// its latest approval, or its events fails.
 pub async fn run_detail(
     State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
@@ -374,25 +381,25 @@ pub async fn run_detail(
     let run = state
         .api
         .run_store
-        .get_run(id)
+        .get_run(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
     let tasks = state
         .api
         .run_store
-        .list_tasks(id)
+        .list_tasks(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
     let approval = state
         .api
         .run_store
-        .get_latest_approval(id)
+        .get_latest_approval(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
     let events = state
         .api
         .run_store
-        .list_events(id, 0, MAX_UI_EVENTS)
+        .list_events(&auth, id, 0, MAX_UI_EVENTS)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
 
@@ -401,7 +408,7 @@ pub async fn run_detail(
             let html = match state
                 .api
                 .artifact_store
-                .get_artifact(req.binding.plan_artifact_id)
+                .get_artifact(&auth, req.binding.plan_artifact_id)
                 .await
             {
                 Ok(art) => Some(SanitizedHtml::from_markdown(&String::from_utf8_lossy(
@@ -497,9 +504,9 @@ pub async fn decide_approval(
         .api
         .run_store
         .decide_approval_idempotent(
+            &auth,
             &key,
             RunId::from_uuid(run_id),
-            auth.actor_label(),
             &decision,
             state.api.clock.now(),
         )

@@ -34,19 +34,20 @@ use factory_core::identity::AuthContext;
 )]
 pub async fn get_plan(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<PlanResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
     let _ = state
         .run_store
-        .get_run(id)
+        .get_run(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
 
     let Some(approval) = state
         .run_store
-        .get_latest_approval(id)
+        .get_latest_approval(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?
     else {
@@ -58,7 +59,7 @@ pub async fn get_plan(
 
     let artifact = state
         .artifact_store
-        .get_artifact(approval.binding.plan_artifact_id)
+        .get_artifact(&auth, approval.binding.plan_artifact_id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 
@@ -123,13 +124,13 @@ pub async fn decide_approval(
     // Existence precheck so nonexistent runs return 404 while existing runs without a pending gate return 409.
     let _ = state
         .run_store
-        .get_run(id)
+        .get_run(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
 
     let approval = state
         .run_store
-        .decide_approval_idempotent(&key, id, auth.actor_label(), &decision, state.clock.now())
+        .decide_approval_idempotent(&auth, &key, id, &decision, state.clock.now())
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 

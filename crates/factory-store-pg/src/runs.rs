@@ -3,6 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RevisionId, RunId, TaskId};
 use factory_core::model::{
     CostUsd, CreateRunRequest, IdempotentOutcome, RunStatus, RunWorkflowSource, WorkflowRun,
@@ -19,14 +20,13 @@ impl PgStore {
     // Cohesive single-transaction idempotent run creation; splitting it would fragment the atomic SQL flow.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn create_run_idempotent_impl(
-
         &self,
-        principal: &str,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        let scope = format!("create_run:{principal}");
+        let scope = format!("create_run:{}:{}", auth.tenant_id, auth.user_id);
         let fingerprint = fingerprint_json(req)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
@@ -56,7 +56,9 @@ impl PgStore {
                 workflow_id,
                 revision,
             } => {
-                let resolved = resolve_saved_workflow_tx(&mut tx, *workflow_id, *revision).await?;
+                let resolved =
+                    resolve_saved_workflow_tx(&mut tx, auth.tenant_id, *workflow_id, *revision)
+                        .await?;
                 (
                     Some(resolved.workflow_id),
                     Some(resolved.revision),
@@ -94,12 +96,15 @@ impl PgStore {
 
         sqlx::query(
             "INSERT INTO workflow_runs ( \
+                tenant_id, created_by_user_id, \
                 id, workflow_id, workflow_revision, workflow_name, workflow_yaml, workflow_sha256, \
                 repo_url, base_commit_sha, prompt, verify_command_json, status, status_detail_json, \
                 limits_json, transitions_count, active_seconds, cost_usd, created_at, updated_at, \
                 wall_clock_deadline_at \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', '{}'::jsonb, $11, 0, 0, 0, $12, $12, $13)",
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', '{}'::jsonb, $13, 0, 0, 0, $14, $14, $15)",
         )
+        .bind(auth.tenant_id)
+        .bind(auth.user_id)
         .bind(run_id.as_uuid())
         .bind(workflow_id.map(|id| id.as_uuid()))
         .bind(workflow_revision_i32)
@@ -163,6 +168,7 @@ impl PgStore {
 
         let run = WorkflowRun {
             id: run_id,
+            tenant_id: auth.tenant_id,
             workflow_id,
             workflow_revision,
             workflow_name,

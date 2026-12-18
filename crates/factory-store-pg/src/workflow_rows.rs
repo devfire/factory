@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::db::map_sqlx_err;
 
-const ACTIVE_NAME_CONSTRAINT: &str = "workflows_name_active_key";
+const ACTIVE_NAME_CONSTRAINT: &str = "workflows_name_active_tenant_key";
 
 #[derive(FromRow)]
 pub(crate) struct WorkflowRow {
@@ -135,13 +135,15 @@ pub(crate) struct ResolvedSavedWorkflow {
 /// while the run is being created.
 pub(crate) async fn resolve_saved_workflow_tx(
     tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
     workflow_id: WorkflowId,
     requested_revision: Option<u32>,
 ) -> Result<ResolvedSavedWorkflow, StoreError> {
     let row = sqlx::query_as::<_, (String, i32, Option<DateTime<Utc>>)>(
-        "SELECT name, latest_revision, archived_at FROM workflows WHERE id = $1 FOR SHARE",
+        "SELECT name, latest_revision, archived_at FROM workflows WHERE id = $1 AND tenant_id = $2 FOR SHARE",
     )
     .bind(workflow_id.as_uuid())
+    .bind(tenant_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?
@@ -165,10 +167,11 @@ pub(crate) async fn resolve_saved_workflow_tx(
     }
 
     let workflow_yaml: String = sqlx::query_scalar(
-        "SELECT workflow_yaml FROM workflow_revisions WHERE workflow_id = $1 AND revision = $2",
+        "SELECT workflow_yaml FROM workflow_revisions WHERE workflow_id = $1 AND revision = $2 AND tenant_id = $3",
     )
     .bind(workflow_id.as_uuid())
     .bind(rev_i32)
+    .bind(tenant_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?
@@ -187,13 +190,16 @@ pub(crate) async fn resolve_saved_workflow_tx(
 
 pub(crate) async fn ensure_workflow_exists(
     pool: &sqlx::PgPool,
+    tenant_id: Uuid,
     workflow_id: WorkflowId,
 ) -> Result<(), StoreError> {
-    let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1")
-        .bind(workflow_id.as_uuid())
-        .fetch_optional(pool)
-        .await
-        .map_err(map_sqlx_err)?;
+    let exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1 AND tenant_id = $2")
+            .bind(workflow_id.as_uuid())
+            .bind(tenant_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_sqlx_err)?;
     if exists.is_none() {
         return Err(StoreError::WorkflowNotFound(workflow_id));
     }

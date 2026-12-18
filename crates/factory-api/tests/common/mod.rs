@@ -122,6 +122,45 @@ pub fn api_state(store: Arc<PgStore>, allow_local_repos: bool) -> ApiState {
     )
 }
 
+/// Real-PG variant: seeds alice+bob sessions into Postgres and uses the
+/// PgStore itself as the identity store, so actor/tenant FKs written by
+/// tenant-scoped creates resolve against real users/tenants rows.
+pub async fn api_state_pg(store: Arc<PgStore>, allow_local_repos: bool) -> ApiState {
+    seed_cli_session(&store, "111", "alice", ALICE_TOKEN).await;
+    seed_cli_session(&store, "222", "bob", BOB_TOKEN).await;
+    let mut state = api_state(store.clone(), allow_local_repos);
+    state.identity_store = store;
+    state
+}
+
+/// AuthContext for a PG-seeded test user (direct store calls in tests).
+pub async fn seeded_auth(
+    store: &PgStore,
+    subject: &str,
+    login: &str,
+) -> factory_core::identity::AuthContext {
+    let outcome = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: subject.to_owned(),
+                login: login.to_owned(),
+                email: None,
+            },
+            &[],
+            fixed_now(),
+        )
+        .await
+        .unwrap();
+    factory_core::identity::AuthContext {
+        user_id: outcome.user_id,
+        tenant_id: outcome.personal_tenant_id,
+        tenant_slug: format!("github-user-{subject}"),
+        role: factory_core::identity::TenantRole::Owner,
+        login: login.to_owned(),
+    }
+}
+
 pub fn api_state_with_readiness(
     store: Arc<PgStore>,
     allow_local_repos: bool,

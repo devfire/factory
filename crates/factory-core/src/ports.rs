@@ -1,4 +1,5 @@
 use crate::error::{DomainError, HarnessError, StoreError};
+use crate::identity::AuthContext;
 use crate::ids::{
     ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RelativeArtifactPath,
     RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
@@ -220,10 +221,10 @@ pub const MAX_EVENTS_PAGE_QUERY: u32 = 501;
 #[async_trait]
 pub trait RunStore: Send + Sync + 'static {
     /// Atomically creates a workflow run and its initial `DraftPlan` task under
-    /// `(create_run:{principal}, idempotency_key)`.
+    /// `(create_run:{tenant_id}:{user_id}, idempotency_key)`.
     async fn create_run_idempotent(
         &self,
-        principal: &str,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
@@ -313,22 +314,33 @@ pub trait RunStore: Send + Sync + 'static {
     ) -> Result<SweepReport, StoreError>;
 
     /// Atomically resolves a pending approval gate under
-    /// `(approval:{reviewer}:{run_id}, key)` and schedules either `Implement`
-    /// (on approve) or a new `DraftPlan` visit with feedback (on reject).
+    /// `(approval:{tenant_id}:{user_id}:{run_id}, key)` and schedules either
+    /// `Implement` (on approve) or a new `DraftPlan` visit with feedback
+    /// (on reject). A run outside `auth.tenant_id` behaves as if it did
+    /// not exist.
     async fn decide_approval_idempotent(
         &self,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
-        reviewer: &str,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError>;
 
-    async fn get_run(&self, run_id: RunId) -> Result<WorkflowRun, StoreError>;
-    async fn list_runs(&self, limit: u32) -> Result<Vec<WorkflowRun>, StoreError>;
-    async fn list_tasks(&self, run_id: RunId) -> Result<Vec<WorkflowTask>, StoreError>;
+    async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError>;
+    async fn list_runs(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError>;
+    async fn list_tasks(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<WorkflowTask>, StoreError>;
     async fn get_latest_approval(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Option<ApprovalRequest>, StoreError>;
     /// Lists append-only run events strictly after `after_seq`, bounded to `1..=MAX_EVENTS_PAGE_QUERY`.
@@ -339,18 +351,26 @@ pub trait RunStore: Send + Sync + 'static {
     /// event that commits later, and a rolled-back writer leaves no gap.
     async fn list_events(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError>;
-    async fn get_revision(&self, revision_id: RevisionId) -> Result<WorkspaceRevision, StoreError>;
+    /// Fetches a workspace revision owned by a run in `auth.tenant_id`.
+    async fn get_revision(
+        &self,
+        auth: &AuthContext,
+        revision_id: RevisionId,
+    ) -> Result<WorkspaceRevision, StoreError>;
 }
 
 /// Content-addressed artifact storage port (PostgreSQL `BYTEA` in v1, swappable to S3 later).
 #[async_trait]
 pub trait ArtifactStore: Send + Sync + 'static {
+    #[allow(clippy::too_many_arguments)]
     async fn put_artifact(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
         task_id: TaskId,
         logical_path: RelativeArtifactPath,
@@ -359,14 +379,23 @@ pub trait ArtifactStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<Artifact, StoreError>;
 
-    async fn get_artifact(&self, artifact_id: ArtifactId) -> Result<Artifact, StoreError>;
-    async fn list_artifacts(&self, run_id: RunId) -> Result<Vec<Artifact>, StoreError>;
+    async fn get_artifact(
+        &self,
+        auth: &AuthContext,
+        artifact_id: ArtifactId,
+    ) -> Result<Artifact, StoreError>;
+    async fn list_artifacts(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<Artifact>, StoreError>;
     /// Lists artifact metadata for a run without loading binary payloads,
     /// in ascending chronological order (`created_at`, then `id`).
     /// Consumers that take the latest artifact for a path rely on this
     /// ordering (they scan from the end).
     async fn list_artifact_summaries(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Vec<ArtifactSummary>, StoreError>;
 }

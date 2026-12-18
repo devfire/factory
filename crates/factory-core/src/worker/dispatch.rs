@@ -271,7 +271,12 @@ async fn execute_wait_for_approval_state(
     claimed: &ClaimedTask,
     wait: &WaitForApprovalState,
 ) -> Result<(), StoreError> {
-    let summaries = match deps.artifacts.list_artifact_summaries(claimed.run.id).await {
+    let auth = crate::identity::AuthContext::system_for_tenant(claimed.tenant_id);
+    let summaries = match deps
+        .artifacts
+        .list_artifact_summaries(&auth, claimed.run.id)
+        .await
+    {
         Ok(summaries) => summaries,
         Err(err) => {
             return fail_claimed_on_permanent(
@@ -305,7 +310,10 @@ async fn execute_wait_for_approval_state(
             claimed,
             TaskStatus::Failed,
             "MissingArtifact",
-            format!("wait_for_approval artifact `{}` not found", wait.plan_artifact),
+            format!(
+                "wait_for_approval artifact `{}` not found",
+                wait.plan_artifact
+            ),
             CostUsd::ZERO,
             0,
             deps.clock.now(),
@@ -344,7 +352,9 @@ async fn execute_wait_for_approval_state(
 mod tests {
     use super::*;
     use crate::ids::{LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId};
-    use crate::model::{IdempotencyPolicy, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask};
+    use crate::model::{
+        IdempotencyPolicy, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask,
+    };
     use chrono::Utc;
 
     fn claimed(limits: RunLimits, active_seconds: u64, cost_usd: CostUsd) -> ClaimedTask {
@@ -352,6 +362,7 @@ mod tests {
         let run_id = RunId::new();
         let run = WorkflowRun {
             id: run_id,
+            tenant_id: uuid::Uuid::nil(),
             workflow_id: None,
             workflow_revision: None,
             workflow_name: "test".to_owned(),
@@ -389,6 +400,7 @@ mod tests {
             updated_at: now,
         };
         ClaimedTask {
+            tenant_id: uuid::Uuid::nil(),
             run,
             task,
             input_revision: None,
@@ -407,7 +419,8 @@ mod tests {
         // consistent with max_transitions (>=) and the post-step check.
         let at_active = pre_dispatch_budget_exceeded(&claimed(limits.clone(), 7200, CostUsd::ZERO));
         assert!(at_active.as_deref().unwrap().contains("max_active_seconds"));
-        let at_cost = pre_dispatch_budget_exceeded(&claimed(limits, 0, CostUsd::from_usd_whole(25)));
+        let at_cost =
+            pre_dispatch_budget_exceeded(&claimed(limits, 0, CostUsd::from_usd_whole(25)));
         assert!(at_cost.as_deref().unwrap().contains("max_cost_usd"));
     }
 }

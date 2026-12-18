@@ -1,4 +1,5 @@
 use crate::error::StoreError;
+use crate::identity::AuthContext;
 use crate::ids::{IdempotencyKey, WorkflowId};
 use crate::model::{
     CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
@@ -15,20 +16,20 @@ use chrono::{DateTime, Utc};
 #[async_trait]
 pub trait WorkflowStore: Send + Sync + 'static {
     /// Creates a new workflow and its initial revision `1`, deduplicated by
-    /// `(principal, idempotency_key)`.
+    /// `(create_workflow:{tenant_id}:{user_id}, idempotency_key)`.
     async fn create_workflow_idempotent(
         &self,
-        principal: &str,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError>;
 
     /// Publishes a new immutable revision of an existing active workflow,
-    /// deduplicated by `(principal, workflow_id, idempotency_key)`.
+    /// deduplicated by `(create_workflow_revision:{tenant_id}:{user_id}:{workflow_id}, idempotency_key)`.
     async fn create_workflow_revision_idempotent(
         &self,
-        principal: &str,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowRevisionRequest,
@@ -38,6 +39,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
     /// Updates mutable metadata (`description` only; `name` is immutable).
     async fn update_workflow_metadata(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         req: &UpdateWorkflowMetadataRequest,
         now: DateTime<Utc>,
@@ -47,17 +49,23 @@ pub trait WorkflowStore: Send + Sync + 'static {
     /// Idempotent if already archived; preserves revisions and run lineage.
     async fn archive_workflow(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
     /// Fetches a workflow and its latest revision (including archived workflows
     /// so historical run links remain inspectable).
-    async fn get_workflow(&self, workflow_id: WorkflowId) -> Result<WorkflowDetail, StoreError>;
+    async fn get_workflow(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+    ) -> Result<WorkflowDetail, StoreError>;
 
     /// Lists active (non-archived) workflows, optionally filtered by exact `name`.
     async fn list_workflows(
         &self,
+        auth: &AuthContext,
         name: Option<&str>,
         limit: u32,
     ) -> Result<Vec<Workflow>, StoreError>;
@@ -65,6 +73,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
     /// Lists revision summaries for a workflow in descending revision order.
     async fn list_workflow_revisions(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
     ) -> Result<Vec<WorkflowRevisionSummary>, StoreError>;
@@ -72,6 +81,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
     /// Fetches a specific immutable revision of a workflow.
     async fn get_workflow_revision(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         revision: u32,
     ) -> Result<WorkflowRevision, StoreError>;
@@ -79,6 +89,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
     /// Lists runs associated with `workflow_id` in descending creation order.
     async fn list_runs_for_workflow(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError>;

@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, WorkflowId};
 use factory_core::model::{
     CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
@@ -11,8 +12,7 @@ use factory_core::ports::WorkflowStore;
 
 use crate::PgStore;
 use crate::db::{
-    IdempotencyClaim, claim_idempotency_tx, complete_idempotency_tx, fingerprint_json,
-    map_sqlx_err,
+    IdempotencyClaim, claim_idempotency_tx, complete_idempotency_tx, fingerprint_json, map_sqlx_err,
 };
 use crate::mapping::row_to_run;
 use crate::workflow_rows::{
@@ -24,13 +24,13 @@ use crate::workflow_rows::{
 impl WorkflowStore for PgStore {
     async fn create_workflow_idempotent(
         &self,
-        principal: &str,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError> {
         validate_workflow_description(&req.description)?;
-        let scope = format!("create_workflow:{principal}");
+        let scope = format!("create_workflow:{}:{}", auth.tenant_id, auth.user_id);
         let fingerprint = fingerprint_json(req)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
@@ -51,13 +51,16 @@ impl WorkflowStore for PgStore {
         let workflow_id = WorkflowId::new();
         let insert_res = sqlx::query(
             "INSERT INTO workflows ( \
+                tenant_id, created_by_user_id, \
                 id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
-             ) VALUES ($1, $2, $3, 1, NULL, $4, $5, $5)",
+             ) VALUES ($1, $2, $3, $4, $5, 1, NULL, $6, $7, $7)",
         )
+        .bind(auth.tenant_id)
+        .bind(auth.user_id)
         .bind(workflow_id.as_uuid())
         .bind(&req.name)
         .bind(&req.description)
-        .bind(principal)
+        .bind(&auth.login)
         .bind(now)
         .execute(&mut *tx)
         .await;
@@ -74,14 +77,17 @@ impl WorkflowStore for PgStore {
         let layout_json = encode_layout(req.layout.as_ref())?;
         sqlx::query(
             "INSERT INTO workflow_revisions ( \
+                tenant_id, created_by_user_id, \
                 workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
-             ) VALUES ($1, 1, $2, $3, $4, $5, $6)",
+             ) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8)",
         )
+        .bind(auth.tenant_id)
+        .bind(auth.user_id)
         .bind(workflow_id.as_uuid())
         .bind(&req.workflow_yaml)
         .bind(req.workflow_sha256.as_str())
         .bind(layout_json)
-        .bind(principal)
+        .bind(&auth.login)
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -94,7 +100,7 @@ impl WorkflowStore for PgStore {
                 description: req.description.clone(),
                 latest_revision: 1,
                 archived_at: None,
-                created_by: principal.to_owned(),
+                created_by: auth.login.clone(),
                 created_at: now,
                 updated_at: now,
             },
@@ -104,7 +110,7 @@ impl WorkflowStore for PgStore {
                 workflow_yaml: req.workflow_yaml.clone(),
                 workflow_sha256: req.workflow_sha256.clone(),
                 layout: req.layout.clone(),
-                created_by: principal.to_owned(),
+                created_by: auth.login.clone(),
                 created_at: now,
             },
         };
@@ -116,13 +122,16 @@ impl WorkflowStore for PgStore {
 
     async fn create_workflow_revision_idempotent(
         &self,
-        principal: &str,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowRevisionRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError> {
-        let scope = format!("create_workflow_revision:{principal}:{workflow_id}");
+        let scope = format!(
+            "create_workflow_revision:{}:{}:{workflow_id}",
+            auth.tenant_id, auth.user_id
+        );
         let fingerprint = fingerprint_json(req)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
@@ -142,9 +151,10 @@ impl WorkflowStore for PgStore {
 
         let wf_row = sqlx::query_as::<_, WorkflowRow>(
             "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
-             FROM workflows WHERE id = $1 FOR UPDATE",
+             FROM workflows WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
         )
         .bind(workflow_id.as_uuid())
+        .bind(auth.tenant_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
@@ -171,29 +181,31 @@ impl WorkflowStore for PgStore {
             });
         }
 
-        let next_rev = wf
-            .latest_revision
-            .checked_add(1)
-            .ok_or_else(|| StoreError::InvalidTransition {
-                reason: format!("workflow {workflow_id} revision counter overflow"),
-            })?;
-        let next_rev_i32 =
-            i32::try_from(next_rev).map_err(|_| StoreError::InvalidTransition {
-                reason: format!("workflow {workflow_id} revision counter overflow"),
-            })?;
+        let next_rev =
+            wf.latest_revision
+                .checked_add(1)
+                .ok_or_else(|| StoreError::InvalidTransition {
+                    reason: format!("workflow {workflow_id} revision counter overflow"),
+                })?;
+        let next_rev_i32 = i32::try_from(next_rev).map_err(|_| StoreError::InvalidTransition {
+            reason: format!("workflow {workflow_id} revision counter overflow"),
+        })?;
 
         let layout_json = encode_layout(req.layout.as_ref())?;
         sqlx::query(
             "INSERT INTO workflow_revisions ( \
+                tenant_id, created_by_user_id, \
                 workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
+        .bind(auth.tenant_id)
+        .bind(auth.user_id)
         .bind(workflow_id.as_uuid())
         .bind(next_rev_i32)
         .bind(&req.workflow_yaml)
         .bind(req.workflow_sha256.as_str())
         .bind(layout_json)
-        .bind(principal)
+        .bind(&auth.login)
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -213,7 +225,7 @@ impl WorkflowStore for PgStore {
             workflow_yaml: req.workflow_yaml.clone(),
             workflow_sha256: req.workflow_sha256.clone(),
             layout: req.layout.clone(),
-            created_by: principal.to_owned(),
+            created_by: auth.login.clone(),
             created_at: now,
         };
 
@@ -225,18 +237,21 @@ impl WorkflowStore for PgStore {
 
     async fn update_workflow_metadata(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         req: &UpdateWorkflowMetadataRequest,
         now: DateTime<Utc>,
     ) -> Result<Workflow, StoreError> {
         validate_workflow_description(&req.description)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let archived_at: Option<Option<DateTime<Utc>>> =
-            sqlx::query_scalar("SELECT archived_at FROM workflows WHERE id = $1 FOR UPDATE")
-                .bind(workflow_id.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
+        let archived_at: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+            "SELECT archived_at FROM workflows WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+        )
+        .bind(workflow_id.as_uuid())
+        .bind(auth.tenant_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
         let Some(archived_at) = archived_at else {
             return Err(StoreError::WorkflowNotFound(workflow_id));
         };
@@ -244,12 +259,13 @@ impl WorkflowStore for PgStore {
             return Err(StoreError::WorkflowArchived(workflow_id));
         }
         let row = sqlx::query_as::<_, WorkflowRow>(
-            "UPDATE workflows SET description = $1, updated_at = $2 WHERE id = $3 \
+            "UPDATE workflows SET description = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4 \
              RETURNING id, name, description, latest_revision, archived_at, created_by, created_at, updated_at",
         )
         .bind(&req.description)
         .bind(now)
         .bind(workflow_id.as_uuid())
+        .bind(auth.tenant_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -259,15 +275,17 @@ impl WorkflowStore for PgStore {
 
     async fn archive_workflow(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let res = sqlx::query(
             "UPDATE workflows SET archived_at = COALESCE(archived_at, $1), updated_at = $1 \
-             WHERE id = $2",
+             WHERE id = $2 AND tenant_id = $3",
         )
         .bind(now)
         .bind(workflow_id.as_uuid())
+        .bind(auth.tenant_id)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -277,25 +295,31 @@ impl WorkflowStore for PgStore {
         Ok(())
     }
 
-    async fn get_workflow(&self, workflow_id: WorkflowId) -> Result<WorkflowDetail, StoreError> {
+    async fn get_workflow(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+    ) -> Result<WorkflowDetail, StoreError> {
         let wf_row = sqlx::query_as::<_, WorkflowRow>(
             "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
-             FROM workflows WHERE id = $1",
+             FROM workflows WHERE id = $1 AND tenant_id = $2",
         )
         .bind(workflow_id.as_uuid())
+        .bind(auth.tenant_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
         .ok_or(StoreError::WorkflowNotFound(workflow_id))?;
         let workflow = wf_row.into_domain()?;
         let revision = self
-            .get_workflow_revision(workflow_id, workflow.latest_revision)
+            .get_workflow_revision(auth, workflow_id, workflow.latest_revision)
             .await?;
         Ok(WorkflowDetail { workflow, revision })
     }
 
     async fn list_workflows(
         &self,
+        auth: &AuthContext,
         name: Option<&str>,
         limit: u32,
     ) -> Result<Vec<Workflow>, StoreError> {
@@ -304,9 +328,10 @@ impl WorkflowStore for PgStore {
             Some(exact) => {
                 sqlx::query_as::<_, WorkflowRow>(
                     "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
-                     FROM workflows WHERE archived_at IS NULL AND name = $1 \
-                     ORDER BY updated_at DESC, id ASC LIMIT $2",
+                     FROM workflows WHERE archived_at IS NULL AND tenant_id = $1 AND name = $2 \
+                     ORDER BY updated_at DESC, id ASC LIMIT $3",
                 )
+                .bind(auth.tenant_id)
                 .bind(exact)
                 .bind(limit_i64)
                 .fetch_all(&self.pool)
@@ -316,9 +341,10 @@ impl WorkflowStore for PgStore {
             None => {
                 sqlx::query_as::<_, WorkflowRow>(
                     "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
-                     FROM workflows WHERE archived_at IS NULL \
-                     ORDER BY updated_at DESC, id ASC LIMIT $1",
+                     FROM workflows WHERE archived_at IS NULL AND tenant_id = $1 \
+                     ORDER BY updated_at DESC, id ASC LIMIT $2",
                 )
+                .bind(auth.tenant_id)
                 .bind(limit_i64)
                 .fetch_all(&self.pool)
                 .await
@@ -330,17 +356,19 @@ impl WorkflowStore for PgStore {
 
     async fn list_workflow_revisions(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
     ) -> Result<Vec<WorkflowRevisionSummary>, StoreError> {
-        ensure_workflow_exists(&self.pool, workflow_id).await?;
+        ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
         let rows = sqlx::query_as::<_, RevisionSummaryRow>(
             "SELECT revision, workflow_sha256, created_by, created_at \
-             FROM workflow_revisions WHERE workflow_id = $1 \
-             ORDER BY revision DESC LIMIT $2",
+             FROM workflow_revisions WHERE workflow_id = $1 AND tenant_id = $2 \
+             ORDER BY revision DESC LIMIT $3",
         )
         .bind(workflow_id.as_uuid())
+        .bind(auth.tenant_id)
         .bind(limit_i64)
         .fetch_all(&self.pool)
         .await
@@ -352,6 +380,7 @@ impl WorkflowStore for PgStore {
 
     async fn get_workflow_revision(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         revision: u32,
     ) -> Result<WorkflowRevision, StoreError> {
@@ -368,10 +397,11 @@ impl WorkflowStore for PgStore {
         }
         let row = sqlx::query_as::<_, RevisionRow>(
             "SELECT workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
-             FROM workflow_revisions WHERE workflow_id = $1 AND revision = $2",
+             FROM workflow_revisions WHERE workflow_id = $1 AND revision = $2 AND tenant_id = $3",
         )
         .bind(workflow_id.as_uuid())
         .bind(rev_i32)
+        .bind(auth.tenant_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
@@ -384,15 +414,17 @@ impl WorkflowStore for PgStore {
 
     async fn list_runs_for_workflow(
         &self,
+        auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
-        ensure_workflow_exists(&self.pool, workflow_id).await?;
+        ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let limit_i64 = i64::from(limit.clamp(1, 500));
         let rows = sqlx::query(
-            "SELECT * FROM workflow_runs WHERE workflow_id = $1 ORDER BY created_at DESC LIMIT $2",
+            "SELECT * FROM workflow_runs WHERE workflow_id = $1 AND tenant_id = $2 ORDER BY created_at DESC LIMIT $3",
         )
         .bind(workflow_id.as_uuid())
+        .bind(auth.tenant_id)
         .bind(limit_i64)
         .fetch_all(&self.pool)
         .await

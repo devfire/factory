@@ -22,7 +22,7 @@ use sqlx::Executor;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{ServeArgs, WorkerArgs};
@@ -206,11 +206,27 @@ fn build_worker(
         ..BubblewrapConfig::default()
     };
     // Brokered forge access (issue #11): worker-only env tokens; serve
-    // never constructs this. Absent tokens leave the broker disabled and
-    // change-request workflows fail closed.
-    bwrap_cfg.forge = factory_harness::HttpForgeBroker::from_env()
-        .context("invalid forge configuration")?
-        .map(Arc::new);
+    // never constructs this. Phase-2 gate: one worker-wide token per
+    // host would let any tenant's run push/open PRs against any repo,
+    // so the global broker is constructed only when the deployment
+    // explicitly trusts it (single-trusted-tenant mode). Otherwise no
+    // broker exists and forge states fail closed; per-tenant forge
+    // credentials are a follow-up.
+    bwrap_cfg.forge = if global_forge_tokens_trusted() {
+        warn!(
+            "FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED=true: worker-wide global forge tokens enabled — \
+             any tenant's run can use them; only safe for single-trusted-tenant deployments"
+        );
+        factory_harness::HttpForgeBroker::from_env()
+            .context("invalid forge configuration")?
+            .map(Arc::new)
+    } else {
+        info!(
+            "global forge broker disabled (fail-closed): set \
+             FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED=true only for single-trusted-tenant deployments"
+        );
+        None
+    };
     if let Some(omp) = opts.omp_bin {
         bwrap_cfg.omp_bin = omp;
     }
@@ -251,12 +267,49 @@ fn build_worker(
     ))
 }
 
+/// Whether deployment-global forge tokens are explicitly trusted.
+fn global_forge_tokens_trusted() -> bool {
+    parse_global_forge_trusted(
+        std::env::var("FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_global_forge_trusted(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+/// `--allow-local-repos` is a deployment-trusted escape hatch: with more
+/// than one tenant, any tenant's run could reference host paths holding
+/// other tenants' checkouts. Loud error-level warning at startup.
+async fn warn_if_local_repos_multi_tenant(store: &PgStore, allow_local_repos: bool) {
+    if !allow_local_repos {
+        return;
+    }
+    match store.count_tenants().await {
+        Ok(tenant_count) if tenant_count > 1 => {
+            error!(
+                tenant_count,
+                "--allow-local-repos is enabled with multiple tenants: any tenant's run can \
+                 reference host local paths (including other tenants' checkouts); incompatible \
+                 with untrusted multi-tenancy"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, "failed to count tenants for --allow-local-repos startup check");
+        }
+    }
+}
+
 pub(crate) async fn run_serve(
     database_url: &str,
     auto_migrate: bool,
     opts: ServeArgs,
 ) -> Result<()> {
     let store = connect_pg_store(database_url, auto_migrate).await?;
+    warn_if_local_repos_multi_tenant(&store, opts.allow_local_repos).await;
     let draining = Arc::new(AtomicBool::new(false));
     let drain_timeout = Duration::from_secs(opts.drain_timeout_secs);
     let cancel = CancellationToken::new();
@@ -286,6 +339,7 @@ pub(crate) async fn run_dev(
     worker_opts: WorkerArgs,
 ) -> Result<()> {
     let store = connect_pg_store(database_url, auto_migrate).await?;
+    warn_if_local_repos_multi_tenant(&store, serve_opts.allow_local_repos).await;
     let clock = Arc::new(SystemClock);
     let draining = Arc::new(AtomicBool::new(false));
     let drain_timeout = Duration::from_secs(serve_opts.drain_timeout_secs);
@@ -398,4 +452,20 @@ fn spawn_shutdown_signal_listener(cancel: CancellationToken) {
         info!("shutdown signal received");
         cancel.cancel();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_global_forge_trusted;
+
+    #[test]
+    fn global_forge_trusted_requires_explicit_true() {
+        assert!(!parse_global_forge_trusted(None));
+        assert!(!parse_global_forge_trusted(Some("")));
+        assert!(!parse_global_forge_trusted(Some("false")));
+        assert!(!parse_global_forge_trusted(Some("1")));
+        assert!(!parse_global_forge_trusted(Some("yes")));
+        assert!(parse_global_forge_trusted(Some("true")));
+        assert!(parse_global_forge_trusted(Some(" TRUE ")));
+    }
 }

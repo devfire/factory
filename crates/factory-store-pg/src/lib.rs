@@ -18,6 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
 use factory_core::ids::{
     AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, TaskId, WorkerId,
 };
@@ -66,6 +67,18 @@ impl PgStore {
             })
     }
 
+    /// Counts tenant rows (used by the `--allow-local-repos` startup gate).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` when the count query fails.
+    pub async fn count_tenants(&self) -> Result<i64, StoreError> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM tenants")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_err)
+    }
+
     /// Lightweight connectivity check for `/health/ready`.
     ///
     /// # Errors
@@ -85,12 +98,12 @@ impl PgStore {
 impl RunStore for PgStore {
     async fn create_run_idempotent(
         &self,
-        principal: &str,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        self.create_run_idempotent_impl(principal, idempotency_key, req, now)
+        self.create_run_idempotent_impl(auth, idempotency_key, req, now)
             .await
     }
 
@@ -188,45 +201,59 @@ impl RunStore for PgStore {
 
     async fn decide_approval_idempotent(
         &self,
+        auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
-        reviewer: &str,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError> {
-        self.decide_approval_idempotent_impl(idempotency_key, run_id, reviewer, decision, now)
+        self.decide_approval_idempotent_impl(auth, idempotency_key, run_id, decision, now)
             .await
     }
 
-    async fn get_run(&self, run_id: RunId) -> Result<WorkflowRun, StoreError> {
-        self.get_run_impl(run_id).await
+    async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
+        self.get_run_impl(auth, run_id).await
     }
 
-    async fn list_runs(&self, limit: u32) -> Result<Vec<WorkflowRun>, StoreError> {
-        self.list_runs_impl(limit).await
+    async fn list_runs(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        self.list_runs_impl(auth, limit).await
     }
 
-    async fn list_tasks(&self, run_id: RunId) -> Result<Vec<WorkflowTask>, StoreError> {
-        self.list_tasks_impl(run_id).await
+    async fn list_tasks(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<WorkflowTask>, StoreError> {
+        self.list_tasks_impl(auth, run_id).await
     }
 
     async fn get_latest_approval(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Option<ApprovalRequest>, StoreError> {
-        self.get_latest_approval_impl(run_id).await
+        self.get_latest_approval_impl(auth, run_id).await
     }
 
     async fn list_events(
         &self,
+        auth: &AuthContext,
         run_id: RunId,
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
-        self.list_events_impl(run_id, after_seq, limit).await
+        self.list_events_impl(auth, run_id, after_seq, limit).await
     }
 
-    async fn get_revision(&self, revision_id: RevisionId) -> Result<WorkspaceRevision, StoreError> {
-        self.get_revision_impl(revision_id).await
+    async fn get_revision(
+        &self,
+        auth: &AuthContext,
+        revision_id: RevisionId,
+    ) -> Result<WorkspaceRevision, StoreError> {
+        self.get_revision_impl(auth, revision_id).await
     }
 }

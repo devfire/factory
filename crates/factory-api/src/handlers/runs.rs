@@ -83,7 +83,7 @@ pub async fn create_run(
 
     let outcome = state
         .run_store
-        .create_run_idempotent(auth.actor_label(), &key, &domain_req, state.clock.now())
+        .create_run_idempotent(&auth, &key, &domain_req, state.clock.now())
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 
@@ -115,6 +115,7 @@ pub async fn create_run(
 )]
 pub async fn list_runs(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Query(query): Query<ListRunsQuery>,
 ) -> Result<Json<RunListResponse>, ApiError> {
@@ -128,7 +129,7 @@ pub async fn list_runs(
 
     let runs = state
         .run_store
-        .list_runs(limit)
+        .list_runs(&auth, limit)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 
@@ -159,23 +160,24 @@ pub async fn list_runs(
 )]
 pub async fn get_run_detail(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<RunDetailResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
     let run = state
         .run_store
-        .get_run(id)
+        .get_run(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
     let tasks = state
         .run_store
-        .list_tasks(id)
+        .list_tasks(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
     let latest_approval = state
         .run_store
-        .get_latest_approval(id)
+        .get_latest_approval(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 
@@ -211,6 +213,7 @@ pub async fn get_run_detail(
 )]
 pub async fn list_events(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
     Query(query): Query<ListEventsQuery>,
@@ -231,14 +234,14 @@ pub async fn list_events(
     // Existence precheck so nonexistent runs return 404 instead of an empty page.
     let _ = state
         .run_store
-        .get_run(id)
+        .get_run(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
 
     // Request limit + 1 (port allows up to 501) so `has_more` is exact even at limit == 500.
     let mut rows = state
         .run_store
-        .list_events(id, after_seq, limit.saturating_add(1))
+        .list_events(&auth, id, after_seq, limit.saturating_add(1))
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 

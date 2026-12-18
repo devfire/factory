@@ -1,0 +1,183 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use async_trait::async_trait;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use chrono::{DateTime, TimeZone, Utc};
+use factory_api::auth::{LoginAllowlist, hash_session_token};
+use factory_api::github::GithubProvider;
+use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router};
+use factory_core::error::StoreError;
+use factory_core::identity::{
+    AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
+};
+use factory_core::ids::IdempotencyKey;
+use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
+use factory_core::ports::{Clock, RunStore};
+use factory_store_pg::PgStore;
+use secrecy::SecretString;
+use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+struct FixedClock;
+impl Clock for FixedClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap()
+    }
+}
+
+struct ReadyNow;
+#[async_trait]
+impl ReadinessCheck for ReadyNow {
+    async fn check_ready(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+const ALICE_BROWSER: &str = "alice-browser-token-1234567890";
+const BOB_BROWSER: &str = "bob-browser-token-1234567890";
+
+async fn seed_browser(store: &PgStore, subject: &str, login: &str, raw: &str) -> AuthContext {
+    let now = FixedClock.now();
+    let outcome = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: subject.to_owned(),
+                login: login.to_owned(),
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .create_session(&NewSession {
+            token_sha256: hash_session_token(raw),
+            user_id: outcome.user_id,
+            tenant_id: outcome.personal_tenant_id,
+            kind: SessionKind::Browser,
+            expires_at: now + chrono::Duration::days(30),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    AuthContext {
+        user_id: outcome.user_id,
+        tenant_id: outcome.personal_tenant_id,
+        tenant_slug: format!("github-user-{subject}"),
+        role: TenantRole::Owner,
+        login: login.to_owned(),
+    }
+}
+
+/// Phase-2 acceptance at the Web UI + SSE layer: bob's browser session
+/// cannot open alice's run page or event stream, and the dashboard
+/// lists only bob's runs.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let _bob = seed_browser(&store, "222", "bob", BOB_BROWSER).await;
+
+    let state = ApiState {
+        run_store: store.clone(),
+        artifact_store: store.clone(),
+        identity_store: store.clone(),
+        identity_provider: Arc::new(GithubProvider::new(
+            "test-client-id".to_owned(),
+            SecretString::from("test-client-secret"),
+        )),
+        allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+        workflow_store: store.clone(),
+        clock: Arc::new(FixedClock),
+        readiness: Arc::new(ReadyNow),
+        config: ApiConfig::default(),
+        draining: Arc::new(AtomicBool::new(false)),
+    };
+    let router = factory_web::mount_web_and_metrics(
+        build_router(state.clone()),
+        state,
+        None,
+        CancellationToken::new(),
+    );
+
+    let run = store
+        .create_run_idempotent(
+            &alice,
+            &IdempotencyKey::parse("ui-xt-1").unwrap(),
+            &CreateRunRequest {
+                workflow: RunWorkflowSource::Inline {
+                    workflow_name: "walking-skeleton".to_owned(),
+                    workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
+                        .to_owned(),
+                },
+                repo_url: "https://github.com/org/repo.git".to_owned(),
+                base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                prompt: "alice work".to_owned(),
+                verify_command: vec![],
+                limits: RunLimits::default(),
+            },
+            FixedClock.now(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = run.id.as_uuid();
+
+    let get = |uri: String, raw: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::COOKIE, format!("factory_session={raw}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+
+    // Bob: run page and SSE stream for alice's run both 404.
+    let resp = get(format!("/ui/runs/{run_id}"), BOB_BROWSER)
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "bob run page must 404"
+    );
+    let resp = get(format!("/ui/runs/{run_id}/events"), BOB_BROWSER)
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "bob SSE stream must 404"
+    );
+
+    // Bob: dashboard renders but never mentions alice's run.
+    let resp = get("/ui".to_owned(), BOB_BROWSER).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    assert!(
+        !String::from_utf8_lossy(&body).contains(&run_id.to_string()),
+        "bob dashboard must not list alice's run"
+    );
+
+    // Alice: own run page and stream work; dashboard lists the run.
+    let resp = get(format!("/ui/runs/{run_id}"), ALICE_BROWSER)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = get("/ui".to_owned(), ALICE_BROWSER).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains(&run_id.to_string()));
+    let resp = get(format!("/ui/runs/{run_id}/events"), ALICE_BROWSER)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "alice SSE stream must open");
+}

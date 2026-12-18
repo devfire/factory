@@ -5,13 +5,29 @@ use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use factory_core::error::{HarnessError, StoreError};
 use factory_core::ids::{IdempotencyKey, WorkerId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest,
-    HarnessCommand, HarnessRequest, RetryPolicy, RunLimits, RunStatus, RunWorkflowSource,
-    TaskOutcome, TaskStatus,
+    ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, HarnessCommand, HarnessRequest,
+    RetryPolicy, RunLimits, RunStatus, RunWorkflowSource, TaskOutcome, TaskStatus,
 };
 use factory_core::ports::{ArtifactStore, Clock, HarnessRunner, RunStore};
 use factory_core::worker::{Worker, WorkerConfig};
 use factory_store_pg::PgStore;
+
+/// Seeded legacy-tenant auth: inserts the user row the actor FKs require.
+async fn test_auth(store: &PgStore) -> factory_core::identity::AuthContext {
+    let user_id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, created_at) VALUES ($1, now())")
+        .bind(user_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    factory_core::identity::AuthContext {
+        user_id,
+        tenant_id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
+        tenant_slug: "legacy".to_owned(),
+        role: factory_core::identity::TenantRole::Owner,
+        login: "alice".to_owned(),
+    }
+}
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -152,6 +168,7 @@ fn base_req(workflow_name: &str, workflow_yaml: &str) -> CreateRunRequest {
 #[sqlx::test(migrations = "./migrations")]
 async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
     let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
     let harness = Arc::new(StubHarness::new(StubMode::Succeed));
     let (clock, _) = MovableClock::at(Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap());
     let worker = Worker::new(
@@ -164,9 +181,12 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
 
     let run = store
         .create_run_idempotent(
-            "test-principal",
+            &auth,
             &IdempotencyKey::parse("run-req-1").unwrap(),
-            &base_req("walking-skeleton", include_str!("../../../examples/walking-skeleton.yaml")),
+            &base_req(
+                "walking-skeleton",
+                include_str!("../../../examples/walking-skeleton.yaml"),
+            ),
             clock.now(),
         )
         .await
@@ -176,7 +196,7 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
     // DraftPlan -> pauses at WaitForApproval
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     assert!(matches!(
-        store.get_run(run.id).await.unwrap().status,
+        store.get_run(&auth, run.id).await.unwrap().status,
         RunStatus::WaitingApproval { .. }
     ));
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
@@ -184,9 +204,9 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
     // Reject with feedback -> re-runs DraftPlan with feedback
     let rejected = store
         .decide_approval_idempotent(
+            &auth,
             &IdempotencyKey::parse("reject-1").unwrap(),
             run.id,
-            "igor",
             &ApprovalDecision::Reject {
                 feedback: "Include readiness check too".to_owned(),
             },
@@ -206,9 +226,9 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
     // Approve -> Implement -> Verify -> Publish -> Succeeded
     let approved = store
         .decide_approval_idempotent(
+            &auth,
             &IdempotencyKey::parse("approve-1").unwrap(),
             run.id,
-            "igor",
             &ApprovalDecision::Approve { comment: None },
             clock.now(),
         )
@@ -220,8 +240,11 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     }
 
-    assert_eq!(store.get_run(run.id).await.unwrap().status, RunStatus::Succeeded);
-    let events = store.list_events(run.id, 0, 100).await.unwrap();
+    assert_eq!(
+        store.get_run(&auth, run.id).await.unwrap().status,
+        RunStatus::Succeeded
+    );
+    let events = store.list_events(&auth, run.id, 0, 100).await.unwrap();
     assert!(events.iter().any(|e| e.event_type == "ApprovalRejected"));
     assert!(events.iter().any(|e| e.event_type == "ApprovalGranted"));
     assert!(events.iter().any(|e| e.event_type == "RunCompleted"));
@@ -233,19 +256,22 @@ async fn transient_timeout_retries_and_sweep_promotes(pool: PgPool) {
     assert!(policy.backoff_with_unit_jitter(10, 1.0) <= policy.max_interval);
 
     let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
     let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
     let (clock, clock_cell) = MovableClock::at(t0);
     let worker = Worker::new(
         WorkerConfig::default_for(WorkerId::parse("w-retry").unwrap()),
         store.clone(),
         store.clone(),
-        Arc::new(StubHarness::new(StubMode::FailOnceTimeout(AtomicBool::new(false)))),
+        Arc::new(StubHarness::new(StubMode::FailOnceTimeout(
+            AtomicBool::new(false),
+        ))),
         clock,
     );
 
     let run = store
         .create_run_idempotent(
-            "test-principal",
+            &auth,
             &IdempotencyKey::parse("retry-run").unwrap(),
             &base_req("w", include_str!("../../../examples/walking-skeleton.yaml")),
             t0,
@@ -256,7 +282,7 @@ async fn transient_timeout_retries_and_sweep_promotes(pool: PgPool) {
 
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     assert_eq!(
-        store.list_tasks(run.id).await.unwrap()[0].status,
+        store.list_tasks(&auth, run.id).await.unwrap()[0].status,
         TaskStatus::RetryScheduled
     );
 
@@ -264,13 +290,13 @@ async fn transient_timeout_retries_and_sweep_promotes(pool: PgPool) {
     assert_eq!(worker.sweep_once().await.unwrap().promoted_retries, 1);
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     assert!(matches!(
-        store.get_run(run.id).await.unwrap().status,
+        store.get_run(&auth, run.id).await.unwrap().status,
         RunStatus::WaitingApproval { .. }
     ));
     // The timed-out attempt's proxy-observed spend ($0.04) was debited to
     // the run, not lost: $0.04 + $0.10 successful attempt = $0.14.
     assert_eq!(
-        store.get_run(run.id).await.unwrap().cost_usd,
+        store.get_run(&auth, run.id).await.unwrap().cost_usd,
         CostUsd::try_from_micros(140_000).unwrap()
     );
 }
@@ -317,6 +343,7 @@ states:
 "#;
 
     let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
     let (clock, _) = MovableClock::at(Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap());
     let worker = Worker::new(
         WorkerConfig::default_for(WorkerId::parse("w-dsl").unwrap()),
@@ -328,7 +355,7 @@ states:
 
     let run = store
         .create_run_idempotent(
-            "alice",
+            &auth,
             &IdempotencyKey::parse("dsl-custom-1").unwrap(),
             &base_req("custom-routing", yaml),
             clock.now(),
@@ -342,12 +369,16 @@ states:
         assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     }
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
-    assert_eq!(store.get_run(run.id).await.unwrap().status, RunStatus::Succeeded);
+    assert_eq!(
+        store.get_run(&auth, run.id).await.unwrap().status,
+        RunStatus::Succeeded
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool) {
     let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
     let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
     let (clock, clock_cell) = MovableClock::at(t0);
     let harness = Arc::new(StubHarness::new(StubMode::ExpireLeaseOnce {
@@ -365,7 +396,7 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
 
     let run = store
         .create_run_idempotent(
-            "alice",
+            &auth,
             &IdempotencyKey::parse("atomic-art-1").unwrap(),
             &base_req(
                 "walking-skeleton",
@@ -383,14 +414,24 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::StaleLease { .. }));
-    assert!(store.list_artifacts(run.id).await.unwrap().is_empty());
+    assert!(
+        store
+            .list_artifacts(&auth, run.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Reclaimed retry completes atomically with exactly one plan.md bound to approval.
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
-    let artifacts = store.list_artifacts(run.id).await.unwrap();
+    let artifacts = store.list_artifacts(&auth, run.id).await.unwrap();
     assert_eq!(artifacts.len(), 1);
     assert_eq!(artifacts[0].logical_path.as_str(), "plan.md");
-    let approval = store.get_latest_approval(run.id).await.unwrap().unwrap();
+    let approval = store
+        .get_latest_approval(&auth, run.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(approval.binding.plan_artifact_id, artifacts[0].id);
     assert_eq!(approval.binding.plan_sha256, artifacts[0].sha256);
 }
@@ -398,6 +439,7 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
 #[sqlx::test(migrations = "./migrations")]
 async fn budgets_enforce_cost_invocations_repairs_and_active_seconds(pool: PgPool) {
     let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
     let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
     let (clock, clock_cell) = MovableClock::at(t0);
     let two_step = r#"
@@ -415,11 +457,18 @@ states:
     end: true
 "#;
     let assert_budget_failed = |status: RunStatus, needle: &str| {
-        let RunStatus::Failed { error_code, message } = status else {
+        let RunStatus::Failed {
+            error_code,
+            message,
+        } = status
+        else {
             panic!("expected BudgetExceeded, got {status:?}");
         };
         assert_eq!(error_code, "BudgetExceeded");
-        assert!(message.contains(needle), "expected `{needle}` in `{message}`");
+        assert!(
+            message.contains(needle),
+            "expected `{needle}` in `{message}`"
+        );
     };
 
     // 1. max_cost_usd hard abort
@@ -441,12 +490,20 @@ states:
         .build()
         .unwrap();
     let r_cost = store
-        .create_run_idempotent("alice", &IdempotencyKey::parse("b-cost").unwrap(), &req, clock.now())
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("b-cost").unwrap(),
+            &req,
+            clock.now(),
+        )
         .await
         .unwrap()
         .into_inner();
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
-    assert_budget_failed(store.get_run(r_cost.id).await.unwrap().status, "max_cost_usd");
+    assert_budget_failed(
+        store.get_run(&auth, r_cost.id).await.unwrap().status,
+        "max_cost_usd",
+    );
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
 
     // 2. max_agent_invocations cap at attempt start
@@ -463,16 +520,27 @@ states:
         clock.clone(),
     );
     let mut req = base_req("two-step", two_step);
-    req.limits = RunLimits::builder().max_agent_invocations(1).build().unwrap();
+    req.limits = RunLimits::builder()
+        .max_agent_invocations(1)
+        .build()
+        .unwrap();
     let r_inv = store
-        .create_run_idempotent("alice", &IdempotencyKey::parse("b-inv").unwrap(), &req, clock.now())
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("b-inv").unwrap(),
+            &req,
+            clock.now(),
+        )
         .await
         .unwrap()
         .into_inner();
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     assert_eq!(harness.seen_prompts.lock().unwrap().len(), 1);
-    assert_budget_failed(store.get_run(r_inv.id).await.unwrap().status, "max_agent_invocations");
+    assert_budget_failed(
+        store.get_run(&auth, r_inv.id).await.unwrap().status,
+        "max_agent_invocations",
+    );
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
 
     // 3. max_repair_iterations cap on per-state visit_index
@@ -495,16 +563,27 @@ states:
     type: succeed
 "#;
     let mut req = base_req("repair-loop", loop_yaml);
-    req.limits = RunLimits::builder().max_repair_iterations(1).build().unwrap();
+    req.limits = RunLimits::builder()
+        .max_repair_iterations(1)
+        .build()
+        .unwrap();
     let r_rep = store
-        .create_run_idempotent("alice", &IdempotencyKey::parse("b-rep").unwrap(), &req, clock.now())
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("b-rep").unwrap(),
+            &req,
+            clock.now(),
+        )
         .await
         .unwrap()
         .into_inner();
     for _ in 0..4 {
         assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     }
-    assert_budget_failed(store.get_run(r_rep.id).await.unwrap().status, "max_repair_iterations");
+    assert_budget_failed(
+        store.get_run(&auth, r_rep.id).await.unwrap().status,
+        "max_repair_iterations",
+    );
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
 
     // 4. max_active_seconds excludes WaitingApproval pause, trips on active work
@@ -526,27 +605,35 @@ states:
     );
     req.limits = RunLimits::builder().max_active_seconds(60).build().unwrap();
     let r_act = store
-        .create_run_idempotent("alice", &IdempotencyKey::parse("b-act").unwrap(), &req, clock.now())
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("b-act").unwrap(),
+            &req,
+            clock.now(),
+        )
         .await
         .unwrap()
         .into_inner();
     assert!(worker.step_once(CancellationToken::new()).await.unwrap()); // DraftPlan: 40s -> WaitingApproval
     assert!(matches!(
-        store.get_run(r_act.id).await.unwrap().status,
+        store.get_run(&auth, r_act.id).await.unwrap().status,
         RunStatus::WaitingApproval { .. }
     ));
     *clock_cell.lock().unwrap() += ChronoDuration::seconds(3600); // WaitingApproval time excluded
     store
         .decide_approval_idempotent(
+            &auth,
             &IdempotencyKey::parse("b-act-approve").unwrap(),
             r_act.id,
-            "igor",
             &ApprovalDecision::Approve { comment: None },
             clock.now(),
         )
         .await
         .unwrap();
     assert!(worker.step_once(CancellationToken::new()).await.unwrap()); // Implement: +40s = 80s > 60s
-    assert_budget_failed(store.get_run(r_act.id).await.unwrap().status, "max_active_seconds");
+    assert_budget_failed(
+        store.get_run(&auth, r_act.id).await.unwrap().status,
+        "max_active_seconds",
+    );
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
 }

@@ -47,6 +47,7 @@ pub struct ListRevisionsQuery {
 )]
 pub async fn list_workflow_revisions(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
     Query(query): Query<ListRevisionsQuery>,
@@ -60,7 +61,7 @@ pub async fn list_workflow_revisions(
     }
     let revisions = state
         .workflow_store
-        .list_workflow_revisions(WorkflowId::from_uuid(workflow_id), limit)
+        .list_workflow_revisions(&auth, WorkflowId::from_uuid(workflow_id), limit)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
     Ok(Json(WorkflowRevisionListResponse {
@@ -114,7 +115,7 @@ pub async fn create_workflow_revision(
     let outcome = state
         .workflow_store
         .create_workflow_revision_idempotent(
-            auth.actor_label(),
+            &auth,
             WorkflowId::from_uuid(workflow_id),
             &key,
             &domain_req,
@@ -152,12 +153,13 @@ pub async fn create_workflow_revision(
 )]
 pub async fn get_workflow_revision(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path((workflow_id, revision)): Path<(Uuid, u32)>,
 ) -> Result<Json<WorkflowRevisionResponse>, ApiError> {
     let rev = state
         .workflow_store
-        .get_workflow_revision(WorkflowId::from_uuid(workflow_id), revision)
+        .get_workflow_revision(&auth, WorkflowId::from_uuid(workflow_id), revision)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
     Ok(Json(WorkflowRevisionResponse::from(rev)))

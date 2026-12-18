@@ -16,7 +16,8 @@ use tower::ServiceExt;
 
 #[tokio::test]
 async fn openapi_yaml_snapshot_matches_generated_spec() {
-    let (_router, openapi) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
+    let (_router, openapi) =
+        build_router_and_openapi(common::api_state(common::lazy_store(), false));
     let rendered = serde_saphyr::to_string(&openapi).expect("render OpenAPI YAML");
 
     assert!(
@@ -150,11 +151,16 @@ async fn workflow_validate_endpoint_and_invalid_run_yaml() {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
     let store = common::pg_store(pool);
-    let (router, _) = build_router_and_openapi(common::api_state(store.clone(), false));
+    let (router, _) = build_router_and_openapi(common::api_state_pg(store.clone(), false).await);
 
     let yaml_resp = router
         .clone()
-        .oneshot(Request::builder().uri("/openapi.yaml").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/openapi.yaml")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(yaml_resp.status(), StatusCode::OK);
@@ -163,7 +169,12 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
 
     let json_resp = router
         .clone()
-        .oneshot(Request::builder().uri("/openapi.json").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(json_resp.status(), StatusCode::OK);
@@ -190,14 +201,18 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
         not_found_resp.headers().get(header::CONTENT_TYPE).unwrap(),
         "application/problem+json"
     );
-    let problem: ProblemDetails =
-        serde_json::from_slice(&to_bytes(not_found_resp.into_body(), 64 * 1024).await.unwrap())
-            .unwrap();
+    let problem: ProblemDetails = serde_json::from_slice(
+        &to_bytes(not_found_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(problem.status, 404);
     assert_eq!(problem.error_type, "urn:factory:error:not-found");
     assert_eq!(problem.request_id.as_deref(), Some("req-smoke-404"));
 
     // Artifact download: run consistency, nosniff, ETag, and sanitized Content-Disposition.
+    let auth = common::seeded_auth(&store, "111", "alice").await;
     let now = common::FixedClock.now();
     let req = CreateRunRequest {
         workflow: RunWorkflowSource::Inline {
@@ -211,18 +226,19 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
         limits: RunLimits::default(),
     };
     let run1 = store
-        .create_run_idempotent("alice", &IdempotencyKey::parse("art-r1").unwrap(), &req, now)
+        .create_run_idempotent(&auth, &IdempotencyKey::parse("art-r1").unwrap(), &req, now)
         .await
         .unwrap()
         .into_inner();
     let run2 = store
-        .create_run_idempotent("alice", &IdempotencyKey::parse("art-r2").unwrap(), &req, now)
+        .create_run_idempotent(&auth, &IdempotencyKey::parse("art-r2").unwrap(), &req, now)
         .await
         .unwrap()
         .into_inner();
-    let task_id = store.list_tasks(run1.id).await.unwrap()[0].id;
+    let task_id = store.list_tasks(&auth, run1.id).await.unwrap()[0].id;
     let artifact = store
         .put_artifact(
+            &auth,
             run1.id,
             task_id,
             RelativeArtifactPath::parse("plans/evil\"name;x.md").unwrap(),
@@ -267,7 +283,10 @@ async fn openapi_problem_details_and_artifact_download_smoke(pool: PgPool) {
         .unwrap();
     assert_eq!(dl_resp.status(), StatusCode::OK);
     assert_eq!(
-        dl_resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        dl_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
         "nosniff"
     );
     assert_eq!(

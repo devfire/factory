@@ -14,6 +14,8 @@ use super::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowRun {
     pub id: RunId,
+    /// Owning tenant; every read/write path is scoped to it.
+    pub tenant_id: uuid::Uuid,
     #[serde(default)]
     pub workflow_id: Option<WorkflowId>,
     #[serde(default)]
@@ -109,6 +111,10 @@ pub struct WorkflowTask {
 #[derive(Debug, Clone)]
 pub struct ClaimedTask {
     pub run: WorkflowRun,
+    /// Tenant owning the run, denormalized so the worker plane
+    /// (forge gating, provider resolution) is tenant-aware without
+    /// reaching through the run.
+    pub tenant_id: uuid::Uuid,
     pub task: WorkflowTask,
     pub input_revision: Option<WorkspaceRevision>,
     pub lease_owner: WorkerId,

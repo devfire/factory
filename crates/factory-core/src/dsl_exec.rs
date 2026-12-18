@@ -1,7 +1,6 @@
 use crate::error::{DomainError, StoreError};
-use crate::ids::{
-    ArtifactId, ExternalExecutionId, RelativeArtifactPath, Sha256Hex, StateName,
-};
+use crate::identity::AuthContext;
+use crate::ids::{ArtifactId, ExternalExecutionId, RelativeArtifactPath, Sha256Hex, StateName};
 use crate::model::{
     ApprovalBinding, ApprovalStatus, Artifact, ClaimedTask, HarnessCommand, HarnessRequest,
     IdempotencyPolicy, NetworkAccess, RetryPolicy, RunStatus, WorkspaceMode,
@@ -109,10 +108,10 @@ pub async fn build_task_harness_request(
     task_state: &TaskState,
     external_id: &ExternalExecutionId,
 ) -> Result<HarnessRequest, StoreError> {
-    let input_commit_or_ref = claimed
-        .input_revision
-        .as_ref()
-        .map_or_else(|| claimed.run.base_commit_sha.clone(), |r| r.revision_ref.clone());
+    let input_commit_or_ref = claimed.input_revision.as_ref().map_or_else(
+        || claimed.run.base_commit_sha.clone(),
+        |r| r.revision_ref.clone(),
+    );
 
     match &task_state.action {
         TaskAction::OmpYolo {
@@ -246,9 +245,11 @@ pub async fn build_task_harness_request(
                         title.clone(),
                         body.clone(),
                     )
-                    .map_err(|e| StoreError::Domain(crate::error::DomainError::InvalidWorkflow {
-                        reason: e.to_string(),
-                    }))?,
+                    .map_err(|e| {
+                        StoreError::Domain(crate::error::DomainError::InvalidWorkflow {
+                            reason: e.to_string(),
+                        })
+                    })?,
                 ),
                 (None, None, None) => None,
                 _ => {
@@ -310,19 +311,25 @@ pub async fn resolve_next_action(
     }
     let Some(target_name) = input.next_target else {
         return Err(StoreError::InvalidTransition {
-            reason: format!("state `{}` has neither `next` nor `end`", claimed.task.state_name),
+            reason: format!(
+                "state `{}` has neither `next` nor `end`",
+                claimed.task.state_name
+            ),
         });
     };
-    let target_state = workflow.states.get(target_name).ok_or_else(|| {
-        StoreError::InvalidTransition {
-            reason: format!("unknown next state `{target_name}`"),
-        }
-    })?;
+    let target_state =
+        workflow
+            .states
+            .get(target_name)
+            .ok_or_else(|| StoreError::InvalidTransition {
+                reason: format!("unknown next state `{target_name}`"),
+            })?;
 
     match target_state {
         StateDef::WaitForApproval(wait) => {
             let (plan_artifact_id, plan_sha256) = find_artifact_ref_by_path(
                 artifacts,
+                claimed.tenant_id,
                 claimed.run.id,
                 &wait.plan_artifact,
                 input.pending_artifacts,
@@ -372,10 +379,7 @@ pub fn matching_retry_policy(rules: &[RetryRule], error_code: &str) -> Option<Re
 
 /// Finds the first matching `Catch` target state for `error_code`.
 #[must_use]
-pub fn matching_catch_target<'a>(
-    task_state: &'a TaskState,
-    error_code: &str,
-) -> Option<&'a str> {
+pub fn matching_catch_target<'a>(task_state: &'a TaskState, error_code: &str) -> Option<&'a str> {
     task_state
         .catch
         .iter()
@@ -413,8 +417,9 @@ async fn verify_approval_binding(
 
     // The binding carried in task input is untrusted: it must match an
     // Approved approval recorded in the store for this run.
+    let auth = AuthContext::system_for_tenant(claimed.tenant_id);
     let approval = store
-        .get_latest_approval(claimed.run.id)
+        .get_latest_approval(&auth, claimed.run.id)
         .await?
         .ok_or_else(|| {
             StoreError::Domain(DomainError::ApprovalBindingMismatch {
@@ -422,25 +427,19 @@ async fn verify_approval_binding(
             })
         })?;
     if approval.run_id != claimed.run.id {
-        return Err(StoreError::Domain(
-            DomainError::ApprovalBindingMismatch {
-                reason: "approval belongs to a different run".to_owned(),
-            },
-        ));
+        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            reason: "approval belongs to a different run".to_owned(),
+        }));
     }
     if approval.status != ApprovalStatus::Approved {
-        return Err(StoreError::Domain(
-            DomainError::ApprovalBindingMismatch {
-                reason: format!("approval `{}` is not approved", approval.id),
-            },
-        ));
+        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            reason: format!("approval `{}` is not approved", approval.id),
+        }));
     }
     if approval.binding != binding {
-        return Err(StoreError::Domain(
-            DomainError::ApprovalBindingMismatch {
-                reason: "approval binding does not match task input binding".to_owned(),
-            },
-        ));
+        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            reason: "approval binding does not match task input binding".to_owned(),
+        }));
     }
     if binding.base_commit_sha != claimed.run.base_commit_sha {
         return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
@@ -452,13 +451,13 @@ async fn verify_approval_binding(
             reason: "workflow_sha256 changed since approval".to_owned(),
         }));
     }
-    let plan_artifact = artifacts.get_artifact(binding.plan_artifact_id).await?;
+    let plan_artifact = artifacts
+        .get_artifact(&auth, binding.plan_artifact_id)
+        .await?;
     if plan_artifact.run_id != claimed.run.id {
-        return Err(StoreError::Domain(
-            DomainError::ApprovalBindingMismatch {
-                reason: "plan artifact belongs to a different run".to_owned(),
-            },
-        ));
+        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            reason: "plan artifact belongs to a different run".to_owned(),
+        }));
     }
     if plan_artifact.sha256 != binding.plan_sha256 {
         return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
@@ -477,7 +476,10 @@ async fn load_extra_inputs(
     if inputs.is_empty() {
         return Ok(());
     }
-    let summaries = artifacts.list_artifact_summaries(claimed.run.id).await?;
+    let auth = AuthContext::system_for_tenant(claimed.tenant_id);
+    let summaries = artifacts
+        .list_artifact_summaries(&auth, claimed.run.id)
+        .await?;
     for path_str in inputs {
         let rel = RelativeArtifactPath::parse(path_str)?;
         if out.iter().any(|(existing, _)| existing == &rel) {
@@ -490,7 +492,7 @@ async fn load_extra_inputs(
             .ok_or_else(|| StoreError::InvalidTransition {
                 reason: format!("required input artifact `{path_str}` not found for run"),
             })?;
-        let full = artifacts.get_artifact(summary.id).await?;
+        let full = artifacts.get_artifact(&auth, summary.id).await?;
         out.push((full.logical_path, full.body));
     }
     Ok(())
@@ -498,6 +500,7 @@ async fn load_extra_inputs(
 
 async fn find_artifact_ref_by_path(
     artifacts: &dyn ArtifactStore,
+    tenant_id: uuid::Uuid,
     run_id: crate::ids::RunId,
     path_str: &str,
     pending_artifacts: &[NewArtifact],
@@ -510,7 +513,8 @@ async fn find_artifact_ref_by_path(
     {
         return Ok((found.id(), found.sha256().clone()));
     }
-    let summaries = artifacts.list_artifact_summaries(run_id).await?;
+    let auth = AuthContext::system_for_tenant(tenant_id);
+    let summaries = artifacts.list_artifact_summaries(&auth, run_id).await?;
     let summary = summaries
         .iter()
         .rev()
@@ -607,25 +611,137 @@ mod tests {
     impl RunStore for FakeStore {
         async fn get_latest_approval(
             &self,
+            _: &crate::identity::AuthContext,
             _run_id: RunId,
         ) -> Result<Option<ApprovalRequest>, StoreError> {
             Ok(self.latest_approval.clone())
         }
-        async fn create_run_idempotent(&self, _: &str, _: &IdempotencyKey, _: &CreateRunRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> { unimplemented!() }
-        async fn claim_next_task(&self, _: &WorkerId, _: Duration, _: DateTime<Utc>) -> Result<Option<ClaimedTask>, StoreError> { unimplemented!() }
-        async fn renew_lease(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: Duration, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn record_attempt_started(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: &ExternalExecutionId, _: DateTime<Utc>) -> Result<TaskAttempt, StoreError> { unimplemented!() }
-        async fn record_attempt_finished(&self, _: AttemptId, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn complete_task_fenced(&self, _: CompleteTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn schedule_retry_fenced(&self, _: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn sweep_maintenance(&self, _: DateTime<Utc>, _: u32) -> Result<SweepReport, StoreError> { unimplemented!() }
-        async fn decide_approval_idempotent(&self, _: &IdempotencyKey, _: RunId, _: &str, _: &ApprovalDecision, _: DateTime<Utc>) -> Result<ApprovalRequest, StoreError> { unimplemented!() }
-        async fn get_run(&self, _: RunId) -> Result<WorkflowRun, StoreError> { unimplemented!() }
-        async fn list_runs(&self, _: u32) -> Result<Vec<WorkflowRun>, StoreError> { unimplemented!() }
-        async fn list_tasks(&self, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> { unimplemented!() }
-        async fn list_events(&self, _: RunId, _: i64, _: u32) -> Result<Vec<RunEvent>, StoreError> { unimplemented!() }
-        async fn get_revision(&self, _: RevisionId) -> Result<WorkspaceRevision, StoreError> { unimplemented!() }
+        async fn create_run_idempotent(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &IdempotencyKey,
+            _: &CreateRunRequest,
+            _: DateTime<Utc>,
+        ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+            unimplemented!()
+        }
+        async fn claim_next_task(
+            &self,
+            _: &WorkerId,
+            _: Duration,
+            _: DateTime<Utc>,
+        ) -> Result<Option<ClaimedTask>, StoreError> {
+            unimplemented!()
+        }
+        async fn renew_lease(
+            &self,
+            _: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            _: Duration,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn record_attempt_started(
+            &self,
+            _: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            _: &ExternalExecutionId,
+            _: DateTime<Utc>,
+        ) -> Result<TaskAttempt, StoreError> {
+            unimplemented!()
+        }
+        async fn record_attempt_finished(
+            &self,
+            _: AttemptId,
+            _: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            _: AttemptStatus,
+            _: Option<i32>,
+            _: Option<CostUsd>,
+            _: Option<AttemptErrorKind>,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn complete_task_fenced(
+            &self,
+            _: CompleteTaskTransition,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn fail_task_fenced(
+            &self,
+            _: FailTaskTransition,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn schedule_retry_fenced(
+            &self,
+            _: ScheduleRetryTransition,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn sweep_maintenance(
+            &self,
+            _: DateTime<Utc>,
+            _: u32,
+        ) -> Result<SweepReport, StoreError> {
+            unimplemented!()
+        }
+        async fn decide_approval_idempotent(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &IdempotencyKey,
+            _: RunId,
+            _: &ApprovalDecision,
+            _: DateTime<Utc>,
+        ) -> Result<ApprovalRequest, StoreError> {
+            unimplemented!()
+        }
+        async fn get_run(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<WorkflowRun, StoreError> {
+            unimplemented!()
+        }
+        async fn list_runs(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: u32,
+        ) -> Result<Vec<WorkflowRun>, StoreError> {
+            unimplemented!()
+        }
+        async fn list_tasks(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Vec<WorkflowTask>, StoreError> {
+            unimplemented!()
+        }
+        async fn list_events(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+            _: i64,
+            _: u32,
+        ) -> Result<Vec<RunEvent>, StoreError> {
+            unimplemented!()
+        }
+        async fn get_revision(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RevisionId,
+        ) -> Result<WorkspaceRevision, StoreError> {
+            unimplemented!()
+        }
     }
 
     struct FakeArtifacts {
@@ -634,12 +750,39 @@ mod tests {
 
     #[async_trait]
     impl ArtifactStore for FakeArtifacts {
-        async fn get_artifact(&self, _: ArtifactId) -> Result<Artifact, StoreError> {
+        async fn get_artifact(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: ArtifactId,
+        ) -> Result<Artifact, StoreError> {
             Ok(self.artifact.clone())
         }
-        async fn put_artifact(&self, _: RunId, _: TaskId, _: RelativeArtifactPath, _: &str, _: Vec<u8>, _: DateTime<Utc>) -> Result<Artifact, StoreError> { unimplemented!() }
-        async fn list_artifacts(&self, _: RunId) -> Result<Vec<Artifact>, StoreError> { unimplemented!() }
-        async fn list_artifact_summaries(&self, _: RunId) -> Result<Vec<ArtifactSummary>, StoreError> { unimplemented!() }
+        async fn put_artifact(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+            _: TaskId,
+            _: RelativeArtifactPath,
+            _: &str,
+            _: Vec<u8>,
+            _: DateTime<Utc>,
+        ) -> Result<Artifact, StoreError> {
+            unimplemented!()
+        }
+        async fn list_artifacts(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Vec<Artifact>, StoreError> {
+            unimplemented!()
+        }
+        async fn list_artifact_summaries(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Vec<ArtifactSummary>, StoreError> {
+            unimplemented!()
+        }
     }
 
     fn fixture() -> (ClaimedTask, ApprovalBinding, Artifact) {
@@ -655,6 +798,7 @@ mod tests {
         };
         let run = WorkflowRun {
             id: run_id,
+            tenant_id: uuid::Uuid::nil(),
             workflow_id: None,
             workflow_revision: None,
             workflow_name: "test".to_owned(),
@@ -703,6 +847,7 @@ mod tests {
         };
         (
             ClaimedTask {
+                tenant_id: uuid::Uuid::nil(),
                 run,
                 task,
                 input_revision: None,
@@ -734,7 +879,9 @@ mod tests {
     #[tokio::test]
     async fn missing_approval_in_store_is_rejected() {
         let (claimed, _, artifact) = fixture();
-        let store = FakeStore { latest_approval: None };
+        let store = FakeStore {
+            latest_approval: None,
+        };
         let artifacts = FakeArtifacts { artifact };
         let err = verify_approval_binding(&store, &artifacts, &claimed)
             .await

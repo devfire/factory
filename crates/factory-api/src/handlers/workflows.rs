@@ -110,7 +110,7 @@ pub async fn create_workflow(
     })?;
     let outcome = state
         .workflow_store
-        .create_workflow_idempotent(auth.actor_label(), &key, &domain_req, state.clock.now())
+        .create_workflow_idempotent(&auth, &key, &domain_req, state.clock.now())
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
     let (status, detail) = match outcome {
@@ -140,6 +140,7 @@ pub async fn create_workflow(
 )]
 pub async fn list_workflows(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Query(query): Query<ListWorkflowsQuery>,
 ) -> Result<Json<WorkflowListResponse>, ApiError> {
@@ -156,7 +157,7 @@ pub async fn list_workflows(
     }
     let workflows = state
         .workflow_store
-        .list_workflows(query.name.as_deref(), limit)
+        .list_workflows(&auth, query.name.as_deref(), limit)
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
     Ok(Json(WorkflowListResponse {
@@ -184,12 +185,13 @@ pub async fn list_workflows(
 )]
 pub async fn get_workflow(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
 ) -> Result<Json<WorkflowDetailResponse>, ApiError> {
     let detail = state
         .workflow_store
-        .get_workflow(WorkflowId::from_uuid(workflow_id))
+        .get_workflow(&auth, WorkflowId::from_uuid(workflow_id))
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
     Ok(Json(WorkflowDetailResponse::from(detail)))
@@ -219,6 +221,7 @@ pub async fn get_workflow(
 )]
 pub async fn update_workflow(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
     ApiJson(body): ApiJson<UpdateWorkflowMetadataApiRequest>,
@@ -229,6 +232,7 @@ pub async fn update_workflow(
     let updated = state
         .workflow_store
         .update_workflow_metadata(
+            &auth,
             WorkflowId::from_uuid(workflow_id),
             &domain_req,
             state.clock.now(),
@@ -258,12 +262,13 @@ pub async fn update_workflow(
 )]
 pub async fn delete_workflow(
     State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     state
         .workflow_store
-        .archive_workflow(WorkflowId::from_uuid(workflow_id), state.clock.now())
+        .archive_workflow(&auth, WorkflowId::from_uuid(workflow_id), state.clock.now())
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
     Ok(StatusCode::NO_CONTENT)

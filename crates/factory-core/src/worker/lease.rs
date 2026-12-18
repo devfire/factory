@@ -138,24 +138,142 @@ mod tests {
     struct TransientStore;
     #[async_trait]
     impl RunStore for TransientStore {
-        async fn renew_lease(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: Duration, _: DateTime<Utc>) -> Result<(), StoreError> {
-            Err(StoreError::Backend { message: "transient db blip".to_owned(), source: None })
+        async fn renew_lease(
+            &self,
+            _: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            _: Duration,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::Backend {
+                message: "transient db blip".to_owned(),
+                source: None,
+            })
         }
-        async fn create_run_idempotent(&self, _: &str, _: &IdempotencyKey, _: &CreateRunRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> { unimplemented!() }
-        async fn claim_next_task(&self, _: &WorkerId, _: Duration, _: DateTime<Utc>) -> Result<Option<ClaimedTask>, StoreError> { unimplemented!() }
-        async fn record_attempt_started(&self, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: &ExternalExecutionId, _: DateTime<Utc>) -> Result<TaskAttempt, StoreError> { unimplemented!() }
-        async fn record_attempt_finished(&self, _: AttemptId, _: TaskId, _: &WorkerId, _: LeaseEpoch, _: AttemptStatus, _: Option<i32>, _: Option<CostUsd>, _: Option<AttemptErrorKind>, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn complete_task_fenced(&self, _: CompleteTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn fail_task_fenced(&self, _: FailTaskTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn schedule_retry_fenced(&self, _: ScheduleRetryTransition, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
-        async fn sweep_maintenance(&self, _: DateTime<Utc>, _: u32) -> Result<SweepReport, StoreError> { unimplemented!() }
-        async fn decide_approval_idempotent(&self, _: &IdempotencyKey, _: RunId, _: &str, _: &ApprovalDecision, _: DateTime<Utc>) -> Result<ApprovalRequest, StoreError> { unimplemented!() }
-        async fn get_run(&self, _: RunId) -> Result<WorkflowRun, StoreError> { unimplemented!() }
-        async fn list_runs(&self, _: u32) -> Result<Vec<WorkflowRun>, StoreError> { unimplemented!() }
-        async fn list_tasks(&self, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> { unimplemented!() }
-        async fn get_latest_approval(&self, _: RunId) -> Result<Option<ApprovalRequest>, StoreError> { unimplemented!() }
-        async fn list_events(&self, _: RunId, _: i64, _: u32) -> Result<Vec<RunEvent>, StoreError> { unimplemented!() }
-        async fn get_revision(&self, _: RevisionId) -> Result<WorkspaceRevision, StoreError> { unimplemented!() }
+        async fn create_run_idempotent(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &IdempotencyKey,
+            _: &CreateRunRequest,
+            _: DateTime<Utc>,
+        ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+            unimplemented!()
+        }
+        async fn claim_next_task(
+            &self,
+            _: &WorkerId,
+            _: Duration,
+            _: DateTime<Utc>,
+        ) -> Result<Option<ClaimedTask>, StoreError> {
+            unimplemented!()
+        }
+        async fn record_attempt_started(
+            &self,
+            _: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            _: &ExternalExecutionId,
+            _: DateTime<Utc>,
+        ) -> Result<TaskAttempt, StoreError> {
+            unimplemented!()
+        }
+        async fn record_attempt_finished(
+            &self,
+            _: AttemptId,
+            _: TaskId,
+            _: &WorkerId,
+            _: LeaseEpoch,
+            _: AttemptStatus,
+            _: Option<i32>,
+            _: Option<CostUsd>,
+            _: Option<AttemptErrorKind>,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn complete_task_fenced(
+            &self,
+            _: CompleteTaskTransition,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn fail_task_fenced(
+            &self,
+            _: FailTaskTransition,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn schedule_retry_fenced(
+            &self,
+            _: ScheduleRetryTransition,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn sweep_maintenance(
+            &self,
+            _: DateTime<Utc>,
+            _: u32,
+        ) -> Result<SweepReport, StoreError> {
+            unimplemented!()
+        }
+        async fn decide_approval_idempotent(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &IdempotencyKey,
+            _: RunId,
+            _: &ApprovalDecision,
+            _: DateTime<Utc>,
+        ) -> Result<ApprovalRequest, StoreError> {
+            unimplemented!()
+        }
+        async fn get_run(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<WorkflowRun, StoreError> {
+            unimplemented!()
+        }
+        async fn list_runs(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: u32,
+        ) -> Result<Vec<WorkflowRun>, StoreError> {
+            unimplemented!()
+        }
+        async fn list_tasks(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Vec<WorkflowTask>, StoreError> {
+            unimplemented!()
+        }
+        async fn get_latest_approval(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+        ) -> Result<Option<ApprovalRequest>, StoreError> {
+            unimplemented!()
+        }
+        async fn list_events(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RunId,
+            _: i64,
+            _: u32,
+        ) -> Result<Vec<RunEvent>, StoreError> {
+            unimplemented!()
+        }
+        async fn get_revision(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: RevisionId,
+        ) -> Result<WorkspaceRevision, StoreError> {
+            unimplemented!()
+        }
     }
 
     #[tokio::test(start_paused = true)]

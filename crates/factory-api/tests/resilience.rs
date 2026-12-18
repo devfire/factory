@@ -75,7 +75,8 @@ async fn healthz_stays_200_when_readyz_is_503() {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
     let store = common::pg_store(pool);
-    let router = build_router(common::api_state(store.clone(), false));
+    let router = build_router(common::api_state_pg(store.clone(), false).await);
+    let auth = common::seeded_auth(&store, "111", "alice").await;
 
     let payload = serde_json::to_vec(&serde_json::json!({
         "repo_url": "https://github.com/org/repo.git",
@@ -184,7 +185,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
         ids.push(res.unwrap());
     }
     assert!(ids.iter().all(|id| *id == ids[0]));
-    assert_eq!(store.list_runs(50).await.unwrap().len(), 2);
+    assert_eq!(store.list_runs(&auth, 50).await.unwrap().len(), 2);
 
     // Missing run -> 404 on events, artifacts, and approval decision.
     let missing = uuid::Uuid::new_v4();
@@ -224,11 +225,12 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
 
     // Add 2 artifacts to r1 -> 3 total events (1 RunCreated + 2 ArtifactCreated).
     let run_id = RunId::from_uuid(r1.id);
-    let task_id = store.list_tasks(run_id).await.unwrap()[0].id;
+    let task_id = store.list_tasks(&auth, run_id).await.unwrap()[0].id;
     let now = common::FixedClock.now();
     for i in 0..2 {
         store
             .put_artifact(
+                &auth,
                 run_id,
                 task_id,
                 RelativeArtifactPath::parse(&format!("a/{i}.txt")).unwrap(),
@@ -313,9 +315,11 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
     let inner = common::pg_store(pool);
+    common::seed_cli_session(&inner, "111", "alice", common::ALICE_TOKEN).await;
+    let auth = common::seeded_auth(&inner, "111", "alice").await;
     let run = inner
         .create_run_idempotent(
-            "alice",
+            &auth,
             &IdempotencyKey::parse("shut-run").unwrap(),
             &CreateRunRequest {
                 workflow: RunWorkflowSource::Inline {
@@ -346,7 +350,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             release: Arc::clone(&release),
         }),
         artifact_store: inner.clone(),
-        identity_store: common::seeded_memory_identity(),
+        identity_store: inner.clone(),
         identity_provider: common::test_provider(),
         allowlist: common::test_allowlist(),
         workflow_store: inner.clone(),
@@ -394,7 +398,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             release: Arc::clone(&release2),
         }),
         artifact_store: inner.clone(),
-        identity_store: common::seeded_memory_identity(),
+        identity_store: inner.clone(),
         identity_provider: common::test_provider(),
         allowlist: common::test_allowlist(),
         workflow_store: inner,
