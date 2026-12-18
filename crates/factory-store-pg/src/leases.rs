@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
 use factory_core::model::{
@@ -10,7 +10,7 @@ use factory_core::model::{
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{map_sqlx_err, push_event_tx};
+use crate::db::{checked_deadline, map_sqlx_err, push_event_tx};
 use crate::mapping::{encode_run_status, row_to_revision, row_to_run, row_to_task};
 
 impl PgStore {
@@ -40,8 +40,7 @@ impl PgStore {
 
         let mut task = row_to_task(&row)?;
         let new_epoch = task.lease_epoch.next();
-        let lease_secs = i64::try_from(lease_ttl.as_secs()).unwrap_or(60);
-        let lease_expires_at = now + ChronoDuration::seconds(lease_secs);
+        let lease_expires_at = checked_deadline(now, lease_ttl, "lease")?;
 
         sqlx::query(
             "UPDATE workflow_tasks \
@@ -124,8 +123,7 @@ impl PgStore {
         lease_ttl: Duration,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let lease_secs = i64::try_from(lease_ttl.as_secs()).unwrap_or(60);
-        let lease_expires_at = now + ChronoDuration::seconds(lease_secs);
+        let lease_expires_at = checked_deadline(now, lease_ttl, "lease")?;
 
         let res = sqlx::query(
             "UPDATE workflow_tasks \

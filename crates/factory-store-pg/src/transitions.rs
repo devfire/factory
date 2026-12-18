@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
 use factory_core::model::{ApprovalBinding, CostUsd, IdempotencyPolicy, RunLimits, RunStatus};
@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::artifacts::insert_artifact_tx;
-use crate::db::{map_sqlx_err, push_event_tx};
+use crate::db::{checked_deadline, map_sqlx_err, push_event_tx};
 use crate::mapping::{RunBudgetsRow, TaskStateInputRow, encode_run_status};
 
 pub(crate) struct RunMetricsDelta {
@@ -117,7 +117,14 @@ impl PgStore {
 
         let metrics = RunMetricsDelta {
             run_id,
-            active_seconds_delta: i64::try_from(transition.active_seconds_delta).unwrap_or(0),
+            active_seconds_delta: i64::try_from(transition.active_seconds_delta).map_err(|_| {
+                StoreError::InvalidTransition {
+                    reason: format!(
+                        "active_seconds_delta out of range: {}",
+                        transition.active_seconds_delta
+                    ),
+                }
+            })?,
             cost_delta_usd: transition.cost_delta_usd,
         };
         let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
@@ -248,7 +255,11 @@ pub(crate) async fn apply_run_metrics_tx(
 
     Ok(UpdatedRunBudgets {
         limits,
-        active_seconds: u64::try_from(row.active_seconds).unwrap_or(0),
+        active_seconds: u64::try_from(row.active_seconds).map_err(|_| StoreError::Decode {
+            entity: "workflow_run",
+            message: format!("negative active_seconds: {}", row.active_seconds),
+            source: None,
+        })?,
         cost_usd: CostUsd::try_from_micros(row.cost_usd)?,
     })
 }
@@ -334,18 +345,28 @@ async fn enter_approval_wait_tx(
 ) -> Result<(), StoreError> {
     let approval_id = ApprovalId::new();
     let gate_task_id = TaskId::new();
-    let timeout_secs = i64::try_from(timeout.as_secs()).unwrap_or(86_400);
-    let expires_at = now + ChronoDuration::seconds(timeout_secs);
+    let expires_at = checked_deadline(now, timeout, "approval")?;
+
+    let existing_visits: i32 = sqlx::query_scalar(
+        "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
+         WHERE run_id = $1 AND state_name = $2",
+    )
+    .bind(run_id.as_uuid())
+    .bind(gate_state.as_str())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
 
     sqlx::query(
         "INSERT INTO workflow_tasks ( \
             id, run_id, state_name, visit_index, status, idempotency_policy, \
             input_revision_id, input_json, lease_epoch, created_at, updated_at \
-         ) VALUES ($1, $2, $3, 1, 'waiting_approval', 'safe_to_repeat', $4, $5, 0, $6, $6)",
+         ) VALUES ($1, $2, $3, $4, 'waiting_approval', 'safe_to_repeat', $5, $6, 0, $7, $7)",
     )
     .bind(gate_task_id.as_uuid())
     .bind(run_id.as_uuid())
     .bind(gate_state.as_str())
+    .bind(existing_visits.saturating_add(1))
     .bind(prev_input_rev)
     .bind(serde_json::json!({ "approval_id": approval_id }))
     .bind(now)

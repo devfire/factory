@@ -144,38 +144,56 @@ struct RunRow {
     wall_clock_deadline_at: DateTime<Utc>,
 }
 
+impl RunRow {
+    fn into_domain(self) -> Result<WorkflowRun, StoreError> {
+        let r = self;
+        let limits: RunLimits =
+            serde_json::from_value(r.limits_json).map_err(|e| StoreError::Decode {
+                entity: "workflow_run",
+                message: format!("invalid limits_json: {e}"),
+                source: Some(Box::new(e)),
+            })?;
+        let verify_command: Vec<String> =
+            serde_json::from_value(r.verify_command_json).map_err(|e| StoreError::Decode {
+                entity: "workflow_run",
+                message: format!("invalid verify_command_json: {e}"),
+                source: Some(Box::new(e)),
+            })?;
+        Ok(WorkflowRun {
+            id: RunId::from_uuid(r.id),
+            workflow_name: r.workflow_name,
+            workflow_yaml: r.workflow_yaml,
+            workflow_sha256: Sha256Hex::parse(&r.workflow_sha256)?,
+            repo_url: r.repo_url,
+            base_commit_sha: r.base_commit_sha,
+            prompt: r.prompt,
+            verify_command,
+            status: decode_run_status(&r.status, &r.status_detail_json)?,
+            limits,
+            transitions_count: u32::try_from(r.transitions_count).map_err(|_| {
+                StoreError::Decode {
+                    entity: "workflow_run",
+                    message: format!("negative transitions_count: {}", r.transitions_count),
+                    source: None,
+                }
+            })?,
+            active_seconds: u64::try_from(r.active_seconds).map_err(|_| StoreError::Decode {
+                entity: "workflow_run",
+                message: format!("negative active_seconds: {}", r.active_seconds),
+                source: None,
+            })?,
+            cost_usd: CostUsd::try_from_micros(r.cost_usd)?,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            wall_clock_deadline_at: r.wall_clock_deadline_at,
+        })
+    }
+}
+
 pub(crate) fn row_to_run(row: &PgRow) -> Result<WorkflowRun, StoreError> {
-    let r = RunRow::from_row(row).map_err(map_row_decode_err("workflow_run"))?;
-    let limits: RunLimits =
-        serde_json::from_value(r.limits_json).map_err(|e| StoreError::Decode {
-            entity: "workflow_run",
-            message: format!("invalid limits_json: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-    let verify_command: Vec<String> =
-        serde_json::from_value(r.verify_command_json).map_err(|e| StoreError::Decode {
-            entity: "workflow_run",
-            message: format!("invalid verify_command_json: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-    Ok(WorkflowRun {
-        id: RunId::from_uuid(r.id),
-        workflow_name: r.workflow_name,
-        workflow_yaml: r.workflow_yaml,
-        workflow_sha256: Sha256Hex::parse(&r.workflow_sha256)?,
-        repo_url: r.repo_url,
-        base_commit_sha: r.base_commit_sha,
-        prompt: r.prompt,
-        verify_command,
-        status: decode_run_status(&r.status, &r.status_detail_json)?,
-        limits,
-        transitions_count: u32::try_from(r.transitions_count).unwrap_or(0),
-        active_seconds: u64::try_from(r.active_seconds).unwrap_or(0),
-        cost_usd: CostUsd::try_from_micros(r.cost_usd)?,
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-        wall_clock_deadline_at: r.wall_clock_deadline_at,
-    })
+    RunRow::from_row(row)
+        .map_err(map_row_decode_err("workflow_run"))?
+        .into_domain()
 }
 
 #[derive(FromRow)]
@@ -211,7 +229,14 @@ impl TaskRow {
             id: TaskId::from_uuid(self.id),
             run_id: RunId::from_uuid(self.run_id),
             state_name: StateName::parse(&self.state_name)?,
-            visit_index: u32::try_from(self.visit_index).unwrap_or(1),
+            visit_index: u32::try_from(self.visit_index)
+                .ok()
+                .filter(|v| *v != 0)
+                .ok_or_else(|| StoreError::Decode {
+                    entity: "workflow_task",
+                    message: format!("invalid visit_index: {}", self.visit_index),
+                    source: None,
+                })?,
             status,
             idempotency_policy,
             input_revision_id: self.input_revision_id.map(RevisionId::from_uuid),
@@ -474,5 +499,65 @@ mod tests {
         ));
         let col_err = map_sqlx_err(sqlx::Error::ColumnNotFound("renamed_col".to_owned()));
         assert!(matches!(col_err, StoreError::Decode { .. }));
+    }
+
+    #[test]
+    fn negative_counters_are_decode_errors() {
+        let now = Utc::now();
+        let run_row = |transitions_count: i32, active_seconds: i64| RunRow {
+            id: Uuid::new_v4(),
+            workflow_name: "w".to_owned(),
+            workflow_yaml: "x".to_owned(),
+            workflow_sha256: "a".repeat(64),
+            repo_url: "https://example.com/r.git".to_owned(),
+            base_commit_sha: "abc".to_owned(),
+            prompt: String::new(),
+            verify_command_json: serde_json::json!([]),
+            status: "pending".to_owned(),
+            status_detail_json: serde_json::json!({}),
+            limits_json: serde_json::to_value(RunLimits::default()).unwrap(),
+            transitions_count,
+            active_seconds,
+            cost_usd: 0,
+            created_at: now,
+            updated_at: now,
+            wall_clock_deadline_at: now,
+        };
+        for row in [run_row(-1, 0), run_row(0, -1)] {
+            assert!(matches!(
+                row.into_domain(),
+                Err(StoreError::Decode {
+                    entity: "workflow_run",
+                    ..
+                })
+            ));
+        }
+        let task_row = |visit_index: i32| TaskRow {
+            id: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            state_name: "s".to_owned(),
+            visit_index,
+            status: "ready".to_owned(),
+            idempotency_policy: "safe_to_repeat".to_owned(),
+            input_revision_id: None,
+            output_revision_id: None,
+            input_json: serde_json::json!({}),
+            output_json: None,
+            lease_owner: None,
+            lease_epoch: 0,
+            lease_expires_at: None,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        for row in [task_row(0), task_row(-1)] {
+            assert!(matches!(
+                row.into_domain(),
+                Err(StoreError::Decode {
+                    entity: "workflow_task",
+                    ..
+                })
+            ));
+        }
     }
 }

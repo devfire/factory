@@ -69,6 +69,34 @@ pub(crate) fn map_row_decode_err(entity: &'static str) -> impl FnOnce(sqlx::Erro
     }
 }
 
+/// `now + ttl` without silent truncation or overflow: sub-second TTLs are
+/// preserved (not truncated to whole seconds) and a TTL that cannot be
+/// represented as a chrono duration, or that overflows the deadline, is
+/// an error instead of a panic (`ChronoDuration::seconds`) or a silently
+/// substituted default.
+pub(crate) fn checked_deadline(
+    now: DateTime<Utc>,
+    ttl: std::time::Duration,
+    what: &str,
+) -> Result<DateTime<Utc>, StoreError> {
+    let secs = i64::try_from(ttl.as_secs()).map_err(|_| StoreError::InvalidTransition {
+        reason: format!("{what} duration out of range: {ttl:?}"),
+    })?;
+    let ttl = chrono::Duration::try_seconds(secs)
+        .and_then(|d| {
+            // Sub-second nanos are < 1s, so `nanoseconds` cannot overflow.
+            let subsec = chrono::Duration::nanoseconds(i64::from(ttl.subsec_nanos()));
+            d.checked_add(&subsec)
+        })
+        .ok_or_else(|| StoreError::InvalidTransition {
+            reason: format!("{what} duration out of range: {ttl:?}"),
+        })?;
+    now.checked_add_signed(ttl)
+        .ok_or_else(|| StoreError::InvalidTransition {
+            reason: format!("{what} deadline out of range"),
+        })
+}
+
 pub(crate) fn fingerprint_json<T: Serialize>(value: &T) -> Result<Sha256Hex, StoreError> {
     let bytes = serde_json::to_vec(value).map_err(|e| StoreError::Backend {
         message: format!("fingerprint serialization failed: {e}"),
@@ -224,5 +252,17 @@ mod tests {
         assert!(is_retryable_sqlstate("40001"));
         assert!(!is_retryable_sqlstate("23505"));
         assert!(!is_retryable_sqlstate("57P01"));
+    }
+
+    #[test]
+    fn checked_deadline_preserves_subsecond_and_rejects_overflow() {
+        use std::time::Duration;
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        let deadline = checked_deadline(now, Duration::from_millis(500), "lease").unwrap();
+        assert_eq!(deadline, now + chrono::Duration::milliseconds(500));
+        assert!(matches!(
+            checked_deadline(now, Duration::from_secs(u64::MAX), "lease"),
+            Err(StoreError::InvalidTransition { .. })
+        ));
     }
 }

@@ -1,4 +1,6 @@
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::ids::{IdempotencyKey, RevisionId, RunId, TaskId};
@@ -6,8 +8,8 @@ use factory_core::model::{CostUsd, CreateRunRequest, IdempotentOutcome, RunStatu
 
 use crate::PgStore;
 use crate::db::{
-    IdempotencyClaim, claim_idempotency_tx, complete_idempotency_tx, fingerprint_json,
-    map_sqlx_err, push_event_tx,
+    IdempotencyClaim, checked_deadline, claim_idempotency_tx, complete_idempotency_tx,
+    fingerprint_json, map_sqlx_err, push_event_tx,
 };
 
 impl PgStore {
@@ -46,8 +48,11 @@ impl PgStore {
         let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
 
         let run_id = RunId::new();
-        let wall_secs = i64::try_from(req.limits.max_wall_clock_seconds()).unwrap_or(i64::MAX);
-        let wall_clock_deadline_at = now + ChronoDuration::seconds(wall_secs);
+        let wall_clock_deadline_at = checked_deadline(
+            now,
+            Duration::from_secs(req.limits.max_wall_clock_seconds()),
+            "wall clock",
+        )?;
         let limits_json = serde_json::to_value(&req.limits).map_err(|e| StoreError::Backend {
             message: format!("limits serialize failed: {e}"),
             source: Some(Box::new(e)),
