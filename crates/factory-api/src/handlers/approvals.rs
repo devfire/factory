@@ -6,10 +6,10 @@ use factory_core::model::ApprovalDecision;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::auth::Principal;
 use crate::dto::{ApprovalResponse, DecideApprovalApiRequest, PlanResponse};
 use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::{ApiJson, extract_idempotency_key};
+use factory_core::identity::AuthContext;
 
 /// Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for a run.
 ///
@@ -108,15 +108,16 @@ pub async fn get_plan(
 )]
 pub async fn decide_approval(
     State(state): State<ApiState>,
-    Extension(principal): Extension<Principal>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<DecideApprovalApiRequest>,
 ) -> Result<Json<ApprovalResponse>, ApiError> {
     let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
-    let decision = ApprovalDecision::try_from(body)
-        .map_err(|e| ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone())))?;
+    let decision = ApprovalDecision::try_from(body).map_err(|e| {
+        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
+    })?;
 
     let id = RunId::from_uuid(run_id);
     // Existence precheck so nonexistent runs return 404 while existing runs without a pending gate return 409.
@@ -128,7 +129,7 @@ pub async fn decide_approval(
 
     let approval = state
         .run_store
-        .decide_approval_idempotent(&key, id, principal.as_str(), &decision, state.clock.now())
+        .decide_approval_idempotent(&key, id, auth.actor_label(), &decision, state.clock.now())
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 

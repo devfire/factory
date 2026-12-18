@@ -24,9 +24,9 @@ impl Modify for SecurityAddon {
             SecurityScheme::Http(
                 Http::builder()
                     .scheme(HttpAuthScheme::Bearer)
-                    .bearer_format("API Key")
+                    .bearer_format("CLI session token")
                     .description(Some(
-                        "Bearer API key mapped to an authenticated principal (`Authorization: Bearer <token>`).",
+                        "Bearer CLI session token from `factory login` (`Authorization: Bearer <token>`). Browser cookies never authenticate `/v1/*`.",
                     ))
                     .build(),
             ),
@@ -76,6 +76,7 @@ impl Modify for SecurityAddon {
         WorkflowRevisionResponse,
         WorkflowDetailResponse,
         ProblemDetails,
+        crate::handlers::identity::MeResponse,
     )),
     tags(
         (name = "health", description = "Liveness/readiness probes and API specification"),
@@ -83,6 +84,7 @@ impl Modify for SecurityAddon {
         (name = "approvals", description = "Plan inspection and human-in-the-loop approval decisions"),
         (name = "artifacts", description = "Artifact metadata listing and raw downloads"),
         (name = "workflows", description = "First-class revisioned workflows, DSL validation, and canonical hashing"),
+        (name = "identity", description = "Authenticated caller identity (user, tenant, role)"),
     )
 )]
 pub struct ApiDoc;

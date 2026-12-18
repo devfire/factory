@@ -4,7 +4,7 @@ mod common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use factory_api::auth::{ApiKeyStore, AuthConfigError};
+use factory_api::auth::LoginAllowlist;
 use factory_api::build_router;
 use factory_api::client::FactoryClient;
 use factory_api::dto::{RunResponse, validate_base_commit_sha, validate_repo_url};
@@ -14,65 +14,26 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 
 #[test]
-fn api_key_store_fails_closed_and_redacts_debug() {
-    assert_eq!(
-        ApiKeyStore::from_spec(&SecretString::from(String::new())).unwrap_err(),
-        AuthConfigError::EmptyKeyStore
-    );
-    assert_eq!(
-        ApiKeyStore::from_spec(&SecretString::from("bad-no-colon".to_owned())).unwrap_err(),
-        AuthConfigError::MalformedEntry
-    );
-
+fn client_debug_redacts_token_and_rejects_userinfo_url() {
     let secret = "super-sensitive-bearer-token-12345";
-    let store = ApiKeyStore::from_spec(&SecretString::from(format!("alice:{secret}"))).unwrap();
-    assert!(!format!("{store:?}").contains(secret));
-
     let client = FactoryClient::new("http://127.0.0.1:8080", SecretString::from(secret)).unwrap();
     assert!(!format!("{client:?}").contains(secret));
+    assert!(
+        FactoryClient::new(
+            "https://user:pass@127.0.0.1:8080",
+            SecretString::from(secret)
+        )
+        .is_err()
+    );
 }
 
 #[test]
-fn api_key_digest_and_rotation_check() {
-    let store = ApiKeyStore::from_spec(&SecretString::from(
-        "alice:super-sensitive-bearer-token".to_owned(),
-    ))
-    .unwrap();
-    let (principal, digest) = store
-        .authenticate_with_digest("super-sensitive-bearer-token")
-        .unwrap();
-    assert_eq!(principal.as_str(), "alice");
-    assert!(store.is_key_active(&principal, &digest));
-    assert!(store.authenticate_with_digest("wrong-key").is_none());
-
-    // After rotating alice's key (or reassigning to another principal), the old digest is rejected.
-    let rotated = ApiKeyStore::from_spec(&SecretString::from(
-        "alice:replacement-bearer-token-99999".to_owned(),
-    ))
-    .unwrap();
-    assert!(!rotated.is_key_active(&principal, &digest));
-
-    let reassigned = ApiKeyStore::from_spec(&SecretString::from(
-        "bob:super-sensitive-bearer-token".to_owned(),
-    ))
-    .unwrap();
-    assert!(!reassigned.is_key_active(&principal, &digest));
-}
-
-#[test]
-fn api_key_store_rejects_short_and_duplicate_tokens() {
-    assert_eq!(
-        ApiKeyStore::from_spec(&SecretString::from("alice:short".to_owned())).unwrap_err(),
-        AuthConfigError::TokenTooShort { principal: "alice".to_owned(), min: 24 }
-    );
-    let dup = "alice:token-123456789012345678,bob:token-123456789012345678";
-    assert_eq!(
-        ApiKeyStore::from_spec(&SecretString::from(dup.to_owned())).unwrap_err(),
-        AuthConfigError::DuplicateToken { principal: "bob".to_owned() }
-    );
-    // Same principal may rotate multiple distinct tokens.
-    assert!(ApiKeyStore::from_spec(&SecretString::from("alice:token-123456789012345678,alice:token-abcdefghijklmnopqrstuv".to_owned())).is_ok());
-    assert!(FactoryClient::new("https://user:pass@127.0.0.1:8080", SecretString::from("token-123456789012345678")).is_err());
+fn login_allowlist_fails_closed_without_configuration() {
+    assert!(LoginAllowlist::parse(None, None, false).is_err());
+    assert!(LoginAllowlist::parse(Some("alice"), None, false).is_err());
+    assert!(LoginAllowlist::parse(None, Some("devfire"), false).is_err());
+    assert!(LoginAllowlist::parse(Some("111"), None, false).is_ok());
+    assert!(LoginAllowlist::parse(None, None, true).is_ok());
 }
 
 #[test]
@@ -121,7 +82,10 @@ async fn auth_unknown_fields_and_oversize_body_are_rejected() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(resp.headers().get(header::WWW_AUTHENTICATE).unwrap(), "Bearer");
+        assert_eq!(
+            resp.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+            "Bearer"
+        );
         assert_eq!(
             resp.headers().get(header::CONTENT_TYPE).unwrap(),
             "application/problem+json"
@@ -130,6 +94,26 @@ async fn auth_unknown_fields_and_oversize_body_are_rejected() {
             serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
         assert_eq!(problem.status, 401);
     }
+
+    // Cookie-only auth on /v1 is rejected: /v1 accepts Bearer CLI sessions only.
+    let cookie_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/runs")
+                .header(
+                    header::COOKIE,
+                    "factory_session=alice-secret-token-12345678",
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "cookie-auth-key")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_resp.status(), StatusCode::UNAUTHORIZED);
 
     // Unknown field rejected via #[serde(deny_unknown_fields)].
     let unknown_field_body = serde_json::json!({
@@ -173,6 +157,7 @@ async fn auth_unknown_fields_and_oversize_body_are_rejected() {
 
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool) {
+    // Actor labels (alice/bob logins from seeded CLI sessions) scope idempotency.
     let router = build_router(common::api_state(common::pg_store(pool), false));
 
     let payload = serde_json::json!({

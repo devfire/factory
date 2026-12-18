@@ -1,4 +1,6 @@
 pub mod auth;
+pub mod oauth;
+pub mod origin;
 pub mod sse;
 pub mod ui;
 
@@ -7,18 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::error_handling::HandleErrorLayer;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::error_handling::HandleErrorLayer;
 use factory_api::{
     ApiState,
     handlers::health,
-    middleware::{
-        MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
-    },
+    middleware::{MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware},
 };
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use tokio::sync::Semaphore;
@@ -51,7 +51,6 @@ pub struct WebState {
 /// Returns `BuildError` if a global recorder is already installed or the
 /// Prometheus recorder cannot be built and installed.
 pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
-
     PrometheusBuilder::new().install_recorder()
 }
 
@@ -64,8 +63,9 @@ pub fn mount_web_and_metrics(
     cancel: CancellationToken,
 ) -> Router {
     let auth_state = auth::AuthState {
-        api_keys: Arc::clone(&api_state.api_keys),
-        session_store: Arc::clone(&api_state.session_store),
+        identity_store: Arc::clone(&api_state.identity_store),
+        identity_provider: Arc::clone(&api_state.identity_provider),
+        allowlist: Arc::clone(&api_state.allowlist),
         clock: Arc::clone(&api_state.clock),
     };
     let api_config = api_state.config.clone();
@@ -78,7 +78,8 @@ pub fn mount_web_and_metrics(
     // Login submit alone is rate-limited (5 attempts/minute, 4 concurrent,
     // 5s) so credential spraying stays cheap to reject.
     let login_submit = Router::new()
-        .route("/ui/login", post(auth::login_submit))
+        .route("/auth/github", get(oauth::github_authorize))
+        .route("/auth/device/code", post(oauth::device_code))
         .with_state(auth_state.clone())
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
@@ -89,28 +90,53 @@ pub fn mount_web_and_metrics(
                 .layer(ConcurrencyLimitLayer::new(4))
                 .layer(TimeoutLayer::new(Duration::from_secs(5))),
         )
-        .route_layer(middleware::from_fn_with_state(LoginRateLimiter::new(), login_rate_limit))
+        .route_layer(middleware::from_fn_with_state(
+            LoginRateLimiter::new(),
+            login_rate_limit,
+        ))
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([
+            header::AUTHORIZATION,
+            header::COOKIE,
+        ]))
         .route_layer(middleware::from_fn(request_id_middleware))
         .route_layer(middleware::from_fn(security_headers_middleware));
 
     let login_routes = Router::new()
         .route("/ui/login", get(auth::login_page))
         .route("/ui/logout", post(auth::logout))
-        .route("/ui/login.js", get(|| async {
-            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/login.js"))
-        }))
+        .route("/auth/github/callback", get(oauth::github_callback))
+        .route("/auth/device", get(oauth::device_page))
+        .route("/auth/device/approve", post(oauth::device_approve))
+        .route("/auth/device/token", post(oauth::device_token))
+        .route("/auth/logout", post(oauth::bearer_logout))
+        .route("/auth/tenant/switch", post(oauth::tenant_switch))
+        .route(
+            "/ui/login.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../templates/login.js"),
+                )
+            }),
+        )
         .with_state(auth_state.clone())
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([
+            header::AUTHORIZATION,
+            header::COOKIE,
+        ]))
         .route_layer(middleware::from_fn(request_id_middleware))
         .route_layer(middleware::from_fn(security_headers_middleware))
         .merge(login_submit);
 
-    let web_state = WebState { api: api_state.clone(), cancel, sse_slots: Arc::new(Semaphore::new(sse::MAX_SSE_CONNECTIONS)) };
+    let web_state = WebState {
+        api: api_state.clone(),
+        cancel,
+        sse_slots: Arc::new(Semaphore::new(sse::MAX_SSE_CONNECTIONS)),
+    };
 
     // SSE is exempt from the per-request timeout (streams run until the run
     // closes) but still shares bounded concurrency/load-shedding, and auth.
@@ -127,20 +153,44 @@ pub fn mount_web_and_metrics(
     let ui_routes = Router::new()
         .route("/ui", get(ui::index))
         .route("/ui/csrf", get(auth::csrf_endpoint))
-        .route("/ui/workflows", get(ui::workflows).post(ui::create_workflow))
+        .route(
+            "/ui/workflows",
+            get(ui::workflows).post(ui::create_workflow),
+        )
         .route("/ui/workflows/new", get(ui::workflow_new))
         .route("/ui/workflows/validate", post(ui::workflow_validate))
-        .route("/ui/workflows/snapshots/{sha256}", get(ui::workflow_snapshot))
+        .route(
+            "/ui/workflows/snapshots/{sha256}",
+            get(ui::workflow_snapshot),
+        )
         .route("/ui/workflows/{workflow_id}", get(ui::workflow_detail))
         .route("/ui/workflows/{workflow_id}/edit", get(ui::workflow_edit))
-        .route("/ui/workflows/{workflow_id}/revisions", post(ui::create_workflow_revision))
-        .route("/ui/workflows/{workflow_id}/delete", post(ui::delete_workflow))
-        .route("/ui/workflow-editor.js", get(|| async {
-            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/workflow-editor.js"))
-        }))
-        .route("/ui/dashboard.js", get(|| async {
-            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/dashboard.js"))
-        }))
+        .route(
+            "/ui/workflows/{workflow_id}/revisions",
+            post(ui::create_workflow_revision),
+        )
+        .route(
+            "/ui/workflows/{workflow_id}/delete",
+            post(ui::delete_workflow),
+        )
+        .route(
+            "/ui/workflow-editor.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../templates/workflow-editor.js"),
+                )
+            }),
+        )
+        .route(
+            "/ui/dashboard.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../templates/dashboard.js"),
+                )
+            }),
+        )
         .route("/ui/runs/{run_id}/pipeline", get(ui::pipeline))
         .route("/ui/runs/{run_id}", get(ui::run_detail))
         .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
@@ -155,10 +205,16 @@ pub fn mount_web_and_metrics(
                 .layer(TimeoutLayer::new(request_timeout)),
         )
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([
+            header::AUTHORIZATION,
+            header::COOKIE,
+        ]))
         .route_layer(middleware::from_fn(request_id_middleware))
         .merge(sse_routes)
-        .route_layer(middleware::from_fn_with_state(auth_state, auth::require_ui_auth))
+        .route_layer(middleware::from_fn_with_state(
+            auth_state,
+            auth::require_ui_auth,
+        ))
         .route_layer(middleware::from_fn(security_headers_middleware));
 
     let mut misc_routes = Router::new()
@@ -171,7 +227,10 @@ pub fn mount_web_and_metrics(
     let misc_routes = misc_routes
         .route_layer(middleware::from_fn(security_headers_middleware))
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([
+            header::AUTHORIZATION,
+            header::COOKIE,
+        ]))
         .route_layer(middleware::from_fn(request_id_middleware));
 
     api_router
@@ -197,7 +256,10 @@ impl LoginRateLimiter {
 
     fn allowed(&self, key: &str) -> bool {
         let now = Instant::now();
-        let mut attempts = self.attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Evict expired windows so the map stays bounded by active peers
         // rather than every IP ever seen.
         attempts.retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(60));
@@ -207,7 +269,11 @@ impl LoginRateLimiter {
     }
 }
 
-async fn login_rate_limit(State(limiter): State<LoginRateLimiter>, req: Request, next: Next) -> Response {
+async fn login_rate_limit(
+    State(limiter): State<LoginRateLimiter>,
+    req: Request,
+    next: Next,
+) -> Response {
     // Key by IP only: `SocketAddr::to_string()` includes the ephemeral
     // source port, which would give every connection its own bucket.
     let key = req
@@ -223,7 +289,10 @@ async fn login_rate_limit(State(limiter): State<LoginRateLimiter>, req: Request,
 
 async fn prometheus_metrics(State(handle): State<PrometheusHandle>) -> Response {
     let mut res = (StatusCode::OK, handle.render()).into_response();
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"));
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
     res
 }
 
@@ -232,15 +301,24 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let headers = res.headers_mut();
     headers.insert(CSP_HEADER.clone(), HeaderValue::from_static(STRICT_UI_CSP));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(X_CONTENT_TYPE_OPTIONS.clone(), HeaderValue::from_static("nosniff"));
-    headers.insert(REFERRER_POLICY.clone(), HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        X_CONTENT_TYPE_OPTIONS.clone(),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        REFERRER_POLICY.clone(),
+        HeaderValue::from_static("no-referrer"),
+    );
     res
 }
 
 /// Records low-cardinality RED metrics (`method`, `route` template, `status_class`).
 async fn red_metrics_middleware(req: Request, next: Next) -> Response {
     let method = req.method().as_str().to_owned();
-    let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
     let start = Instant::now();
     let res = next.run(req).await;
     let status_class = match res.status().as_u16() {
@@ -259,70 +337,71 @@ async fn red_metrics_middleware(req: Request, next: Next) -> Response {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use chrono::{DateTime, TimeZone, Utc};
-    use factory_api::auth::ApiKeyStore;
-    use factory_core::error::StoreError;
-    use factory_core::ids::Sha256Hex;
-    use factory_core::ports::{Clock, NewUiSession, SessionStore, UiSession};
-    use secrecy::SecretString;
+    use factory_api::auth::{LoginAllowlist, hash_session_token};
+    use factory_core::identity::{
+        AuthenticatedIdentity, IdentityError, IdentityProvider, IdentityStore, ProviderKind,
+        SessionKind,
+    };
+    use factory_core::identity_memory::InMemoryIdentityStore;
+    use factory_core::ports::Clock;
     use tower::ServiceExt;
+    use url::Url;
 
-    #[derive(Default)]
-    struct FakeSessionStore {
-        rows: Mutex<HashMap<String, UiSession>>,
-    }
+    const BROWSER_TOKEN: &str = "browser-session-token-12345678";
+
+    struct FakeProvider;
 
     #[async_trait]
-    impl SessionStore for FakeSessionStore {
-        async fn create_session(&self, session: &NewUiSession) -> Result<(), StoreError> {
-            self.rows.lock().unwrap().insert(
-                session.token_sha256.as_str().to_owned(),
-                UiSession {
-                    principal: session.principal.clone(),
-                    api_key_sha256: session.api_key_sha256.clone(),
-                    expires_at: session.expires_at,
-                },
-            );
-            Ok(())
+    impl IdentityProvider for FakeProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Github
         }
-
-        async fn resolve_session(
+        fn authorize_url(&self, _state: &str, _challenge: &str) -> Url {
+            Url::parse("https://github.com/login/oauth/authorize").unwrap()
+        }
+        async fn authenticate(
             &self,
-            token_sha256: &Sha256Hex,
-            now: DateTime<Utc>,
-        ) -> Result<Option<UiSession>, StoreError> {
-            Ok(self
-                .rows
-                .lock()
-                .unwrap()
-                .get(token_sha256.as_str())
-                .filter(|row| row.expires_at > now)
-                .cloned())
+            _code: &str,
+            _verifier: &str,
+        ) -> Result<AuthenticatedIdentity, IdentityError> {
+            Err(IdentityError::ExchangeFailed)
         }
+    }
 
-        async fn revoke_session(&self, token_sha256: &Sha256Hex) -> Result<(), StoreError> {
-            self.rows.lock().unwrap().remove(token_sha256.as_str());
-            Ok(())
-        }
+    fn seed_browser(store: &InMemoryIdentityStore) {
+        let now = Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
+        store.seed_session(
+            "111",
+            "alice",
+            BROWSER_TOKEN,
+            SessionKind::Browser,
+            now + chrono::Duration::seconds(43_200),
+            now,
+        );
+    }
 
-        async fn purge_expired_sessions(
-            &self,
-            now: DateTime<Utc>,
-            _limit: u32,
-        ) -> Result<u64, StoreError> {
-            let mut rows = self.rows.lock().unwrap();
-            let before = rows.len();
-            rows.retain(|_, row| row.expires_at > now);
-            Ok(u64::try_from(before.saturating_sub(rows.len())).unwrap_or(u64::MAX))
-        }
+    fn test_store() -> Arc<InMemoryIdentityStore> {
+        let store = Arc::new(InMemoryIdentityStore::new());
+        seed_browser(&store);
+        store
+    }
+
+    fn browser_cookie() -> String {
+        format!("factory_session={BROWSER_TOKEN}")
+    }
+
+    fn session_csrf() -> String {
+        auth::csrf_token_for(hash_session_token(BROWSER_TOKEN).as_str())
     }
 
     struct FakeClock(Mutex<DateTime<Utc>>);
 
     impl FakeClock {
         fn new() -> Self {
-            Self(Mutex::new(Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap()))
+            Self(Mutex::new(
+                Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap(),
+            ))
         }
 
         fn advance_secs(&self, secs: i64) {
@@ -347,207 +426,364 @@ mod tests {
         assert!(!html.as_str().contains("onerror"));
     }
 
-    fn test_app_with(
-        keys: Arc<ApiKeyStore>,
-        session_store: Arc<dyn SessionStore>,
+    fn test_auth_state(
+        store: Arc<InMemoryIdentityStore>,
         clock: Arc<dyn Clock>,
-    ) -> Router {
-        let auth_state = auth::AuthState { api_keys: keys, session_store, clock };
+    ) -> auth::AuthState {
+        auth::AuthState {
+            identity_store: store,
+            identity_provider: Arc::new(FakeProvider),
+            allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+            clock,
+        }
+    }
+
+    fn test_app_with(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> Router {
+        let auth_state = test_auth_state(store, clock);
         let login_routes = Router::new()
-            .route("/ui/login", get(auth::login_page).post(auth::login_submit))
+            .route("/ui/login", get(auth::login_page))
             .route("/ui/logout", post(auth::logout))
             .with_state(auth_state.clone())
             .route_layer(middleware::from_fn(security_headers_middleware));
         Router::new()
             .route("/ui", get(|| async { "ok" }))
             .route("/ui/dashboard.js", get(|| async { "//js" }))
-            .route_layer(middleware::from_fn_with_state(auth_state, auth::require_ui_auth))
+            .route_layer(middleware::from_fn_with_state(
+                auth_state,
+                auth::require_ui_auth,
+            ))
             .route_layer(middleware::from_fn(security_headers_middleware))
             .merge(login_routes)
     }
 
-    fn test_app(keys: Arc<ApiKeyStore>) -> Router {
-        test_app_with(keys, Arc::new(FakeSessionStore::default()), Arc::new(FakeClock::new()))
-    }
-
-    fn test_keys() -> Arc<ApiKeyStore> {
-        Arc::new(ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token-12345678")).unwrap())
+    fn test_app() -> Router {
+        test_app_with(test_store(), Arc::new(FakeClock::new()))
     }
 
     #[tokio::test]
     async fn ui_auth_and_security_headers_enforced() {
-        let app = test_app(test_keys());
+        let app = test_app();
 
         // No WWW-Authenticate challenge: the browser must never show its
         // native prompt. Page loads get the in-page login screen instead.
-        let unauth = app.clone().oneshot(Request::builder().uri("/ui").body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-        assert!(!unauth.headers().contains_key(header::WWW_AUTHENTICATE));
-        // The 401 login page carries the security headers (they wrap auth).
-        assert_eq!(unauth.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
-        assert_eq!(unauth.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
-        let body = axum::body::to_bytes(unauth.into_body(), usize::MAX).await.unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("login-card"), "expected login page, got: {body:.200}");
-        assert!(body.contains("action=\"/ui/login\""));
-
-        // Script assets get a bare 401, never the login page.
-        let js = app.clone().oneshot(Request::builder().uri("/ui/dashboard.js").body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(js.status(), StatusCode::UNAUTHORIZED);
-        let js_body = axum::body::to_bytes(js.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(js_body.as_ref(), b"Unauthorized");
-
-        // Non-page requests get a bare 401, still with no challenge header.
-        let unauth_post = app.clone().oneshot(Request::builder().method("POST").uri("/ui").body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
-        assert!(!unauth_post.headers().contains_key(header::WWW_AUTHENTICATE));
-
-        let basic = format!("Basic {}", STANDARD.encode("ignored:super-secret-token-12345678"));
-        let ok = app.oneshot(Request::builder().uri("/ui").header(header::AUTHORIZATION, basic).body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(ok.status(), StatusCode::OK);
-        assert_eq!(ok.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
-        assert_eq!(ok.headers().get(&X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
-    }
-
-    #[tokio::test]
-    async fn login_flow_sets_session_cookie_and_rejects_bad_keys() {
-        let app = test_app(test_keys());
-        // Obtain the pre-auth double-submit CSRF cookie + token from the
-        // login page, as a browser would.
-        let page = app.clone().oneshot(Request::builder().uri("/ui/login").body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        let csrf_cookie = page.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
-        let csrf_token = csrf_cookie.split('=').nth(1).unwrap().to_owned();
-        let form = |body: String| {
-            Request::builder()
-                .method("POST")
-                .uri("/ui/login")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(header::COOKIE, &csrf_cookie)
-                .body(axum::body::Body::from(body))
-                .unwrap()
-        };
-
-        // No CSRF token: forbidden even before the key is checked.
-        let no_csrf = app.clone().oneshot(form("api_key=super-secret-token-12345678&next=%2Fui".to_owned())).await.unwrap();
-        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
-
-        // Bad key: login page re-rendered with an error, no session cookie.
-        let bad = app.clone().oneshot(form(format!("api_key=wrong-token&next=%2Fui&csrf_token={csrf_token}"))).await.unwrap();
-        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
-        assert!(!bad.headers().contains_key(header::SET_COOKIE));
-        let body = axum::body::to_bytes(bad.into_body(), usize::MAX).await.unwrap();
-        assert!(String::from_utf8(body.to_vec()).unwrap().contains("login-error"));
-
-        // Good key with an off-site `next`: lands on /ui, cookie is HttpOnly.
-        let good = app.clone().oneshot(form(format!("api_key=super-secret-token-12345678&next=https%3A%2F%2Fevil.example&csrf_token={csrf_token}"))).await.unwrap();
-        assert_eq!(good.status(), StatusCode::SEE_OTHER);
-        assert_eq!(good.headers().get(header::LOCATION).unwrap(), "/ui");
-        let cookie = good.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_owned();
-        assert!(cookie.contains("factory_session="));
-        assert!(cookie.contains("HttpOnly"));
-        assert!(cookie.contains("SameSite=Strict"));
-        assert!(!cookie.contains("super-secret-token-12345678"), "cookie must not carry the API key");
-
-        // The cookie alone authenticates later page loads.
-        let session_pair = cookie.split(';').next().unwrap().to_owned();
-        let authed = app.clone().oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(authed.status(), StatusCode::OK);
-
-        // Logout without the session-bound CSRF token is forbidden.
-        let no_token = app.clone().oneshot(Request::builder().method("POST").uri("/ui/logout").header(header::COOKIE, &session_pair).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(axum::body::Body::from("csrf_token=forged")).unwrap()).await.unwrap();
-        assert_eq!(no_token.status(), StatusCode::FORBIDDEN);
-
-        // Logout clears the cookie. The session-bound CSRF token is derived
-        // from the opaque session ID (not the API key).
-        let session_id = session_pair.split('=').nth(1).unwrap().to_owned();
-        let logout_token = auth::csrf_token_for(&session_id);
-        let out = app.oneshot(Request::builder().method("POST").uri("/ui/logout").header(header::COOKIE, &session_pair).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(axum::body::Body::from(format!("csrf_token={logout_token}"))).unwrap()).await.unwrap();
-        assert_eq!(out.status(), StatusCode::SEE_OTHER);
-        assert!(out.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
-    }
-
-    #[tokio::test]
-    async fn session_survives_across_pods_and_rejects_rotated_key_or_expiry() {
-        let sessions = Arc::new(FakeSessionStore::default());
-        let clock = Arc::new(FakeClock::new());
-        let pod_a = test_app_with(test_keys(), Arc::clone(&sessions) as Arc<dyn SessionStore>, Arc::clone(&clock) as Arc<dyn Clock>);
-        let pod_b = test_app_with(test_keys(), Arc::clone(&sessions) as Arc<dyn SessionStore>, Arc::clone(&clock) as Arc<dyn Clock>);
-
-        let page = pod_a.clone().oneshot(Request::builder().uri("/ui/login").body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        let csrf_cookie = page.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
-        let csrf_token = csrf_cookie.split('=').nth(1).unwrap().to_owned();
-        let login = pod_a
+        let unauth = app
+            .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
-                    .uri("/ui/login")
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .header(header::COOKIE, &csrf_cookie)
-                    .body(axum::body::Body::from(format!("api_key=super-secret-token-12345678&next=%2Fui&csrf_token={csrf_token}")))
+                    .uri("/ui")
+                    .body(axum::body::Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(login.status(), StatusCode::SEE_OTHER);
-        let session_pair = login.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
-        let raw_session_id = session_pair.split('=').nth(1).unwrap().to_owned();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert!(!unauth.headers().contains_key(header::WWW_AUTHENTICATE));
+        // The 401 login page carries the security headers (they wrap auth).
+        assert_eq!(unauth.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
+        assert_eq!(
+            unauth.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let body = axum::body::to_bytes(unauth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            body.contains("login-card"),
+            "expected login page, got: {body:.200}"
+        );
+        assert!(
+            body.contains("/auth/github?next="),
+            "expected GitHub sign-in link, got: {body:.200}"
+        );
 
-        // Raw session ID must never be stored directly; only its SHA-256 digest.
-        assert!(!sessions.rows.lock().unwrap().contains_key(&raw_session_id));
-        assert!(sessions.rows.lock().unwrap().contains_key(Sha256Hex::digest_bytes(raw_session_id.as_bytes()).as_str()));
+        // Script assets get a bare 401, never the login page.
+        let js = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/dashboard.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js.status(), StatusCode::UNAUTHORIZED);
+        let js_body = axum::body::to_bytes(js.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(js_body.as_ref(), b"Unauthorized");
 
-        // Pod B (different process/router) accepts the session minted by Pod A.
-        let ok = pod_b.clone().oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        // Non-page requests get a bare 401, still with no challenge header.
+        let unauth_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+        assert!(!unauth_post.headers().contains_key(header::WWW_AUTHENTICATE));
+
+        // Bearer/Basic headers no longer authenticate the UI (cookie only).
+        let basic = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::AUTHORIZATION, "Basic aWdub3JlZDpzZWNyZXQ=")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(basic.status(), StatusCode::UNAUTHORIZED);
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::COOKIE, browser_cookie())
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
+        assert_eq!(
+            ok.headers().get(&X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_cookie_authenticates_and_logout_requires_csrf() {
+        let app = test_app();
+        let cookie = browser_cookie();
+
+        let authed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::COOKIE, &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::COOKIE, "factory_session=wrong-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let no_token = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/logout")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("csrf_token=forged"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_token.status(), StatusCode::FORBIDDEN);
+
+        let out = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/logout")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!(
+                        "csrf_token={}",
+                        session_csrf()
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status(), StatusCode::SEE_OTHER);
+        assert!(
+            out.headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+
+        let again = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::COOKIE, &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn session_survives_across_pods_and_rejects_revocation_or_expiry() {
+        let store = test_store();
+        let clock = Arc::new(FakeClock::new());
+        let pod_a = test_app_with(store.clone(), Arc::clone(&clock) as Arc<dyn Clock>);
+        let pod_b = test_app_with(store.clone(), Arc::clone(&clock) as Arc<dyn Clock>);
+        let cookie = browser_cookie();
+
+        // Pod B (different router) accepts the session minted for Pod A:
+        // sessions are resolved from the shared store by token hash.
+        let ok = pod_b
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::COOKIE, &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
 
-        // Pod C with rotated API key immediately rejects the session created by the old key.
-        let rotated_keys = Arc::new(ApiKeyStore::from_spec(&SecretString::from("alice:rotated-replacement-token-9999")).unwrap());
-        let pod_c = test_app_with(rotated_keys, Arc::clone(&sessions) as Arc<dyn SessionStore>, Arc::clone(&clock) as Arc<dyn Clock>);
-        let rotated_res = pod_c.oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(rotated_res.status(), StatusCode::UNAUTHORIZED);
+        // Revocation immediately kills the session everywhere.
+        store
+            .revoke_session(&hash_session_token(BROWSER_TOKEN), clock.now())
+            .await
+            .unwrap();
+        let revoked = pod_a
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::COOKIE, &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
 
-        // Advancing the injected clock past 12h expires the session even with the original key.
-        clock.advance_secs(43_200);
-        let expired_res = pod_b.oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(expired_res.status(), StatusCode::UNAUTHORIZED);
+        // A fresh store+clock: advancing past the 12h expiry also rejects.
+        let store2 = test_store();
+        let clock2 = Arc::new(FakeClock::new());
+        let pod_c = test_app_with(store2, Arc::clone(&clock2) as Arc<dyn Clock>);
+        clock2.advance_secs(43_200);
+        let expired = pod_c
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::COOKIE, &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn script_json_escapes_and_csrf_validate_endpoints_work() {
-        let safe = ui::SafeScriptJson::from_value(&serde_json::json!({ "s": "</script>\u{2028}\u{2029}" })).unwrap();
-        assert!(!safe.as_str().contains("</") && !safe.as_str().contains('\u{2028}') && !safe.as_str().contains('\u{2029}'));
+        let safe = ui::SafeScriptJson::from_value(
+            &serde_json::json!({ "s": "</script>\u{2028}\u{2029}" }),
+        )
+        .unwrap();
+        assert!(
+            !safe.as_str().contains("</")
+                && !safe.as_str().contains('\u{2028}')
+                && !safe.as_str().contains('\u{2029}')
+        );
 
-        let auth_state = auth::AuthState { api_keys: test_keys(), session_store: Arc::new(FakeSessionStore::default()), clock: Arc::new(FakeClock::new()) };
+        let auth_state = test_auth_state(test_store(), Arc::new(FakeClock::new()));
         let app = Router::new()
             .route("/ui/csrf", get(auth::csrf_endpoint))
             .route("/ui/workflows/validate", post(ui::workflow_validate))
-            .route_layer(middleware::from_fn_with_state(auth_state, auth::require_ui_auth));
-        let unauth = app.clone().oneshot(Request::builder().uri("/ui/csrf").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            .route_layer(middleware::from_fn_with_state(
+                auth_state,
+                auth::require_ui_auth,
+            ));
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/csrf")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        let token = "super-secret-token-12345678";
-        let csrf = auth::csrf_token_for(token);
-        let ok = app.clone().oneshot(Request::builder().uri("/ui/csrf").header(header::AUTHORIZATION, format!("Bearer {token}")).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let csrf = session_csrf();
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/csrf")
+                    .header(header::COOKIE, browser_cookie())
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
         let val = app.oneshot(Request::builder().method("POST").uri("/ui/workflows/validate")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::COOKIE, browser_cookie())
             .header("x-csrf-token", csrf)
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(r#"{"yaml":"version: \"1\"\nname: d\nstart_at: S\nstates:\n  S: { type: succeed }\n"}"#)).unwrap()).await.unwrap();
         assert_eq!(val.status(), StatusCode::OK);
-        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(val.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(val.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["valid"], true);
     }
 
     #[tokio::test]
-    async fn login_page_emits_single_csrf_token_field() {
-        // Regression: the template emitted `csrf_token` twice, which
-        // `serde_urlencoded` rejects for the scalar `String` field (422).
-        let app = test_app(test_keys());
-        let page = app.oneshot(Request::builder().uri("/ui/login").body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        let body = axum::body::to_bytes(page.into_body(), usize::MAX).await.unwrap();
+    async fn login_page_links_to_github_oauth() {
+        let app = test_app();
+        let page = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/login")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
-        assert_eq!(body.matches("name=\"csrf_token\"").count(), 1, "login form must carry exactly one csrf_token field");
+        assert!(
+            body.contains("/auth/github"),
+            "expected GitHub sign-in link, got: {body:.200}"
+        );
+        assert!(!body.contains("api_key"), "token login form must be gone");
     }
 
     #[tokio::test]
@@ -557,12 +793,18 @@ mod tests {
         // `ConnectInfo` ("unknown") shared one bucket across all users.
         let app = Router::new()
             .route("/ui/login", post(|| async { "ok" }))
-            .route_layer(middleware::from_fn_with_state(LoginRateLimiter::new(), login_rate_limit));
+            .route_layer(middleware::from_fn_with_state(
+                LoginRateLimiter::new(),
+                login_rate_limit,
+            ));
         let req = |ip: &str, port: u16| {
             Request::builder()
                 .method("POST")
                 .uri("/ui/login")
-                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(ip.parse().unwrap(), port)))
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    ip.parse().unwrap(),
+                    port,
+                )))
                 .body(axum::body::Body::empty())
                 .unwrap()
         };
@@ -571,7 +813,11 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK, "attempt from port {port}");
         }
         // Sixth attempt from the same IP on yet another port: over the limit.
-        let res = app.clone().oneshot(req("203.0.113.7", 40_999)).await.unwrap();
+        let res = app
+            .clone()
+            .oneshot(req("203.0.113.7", 40_999))
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         // A different IP has its own bucket.
         let res = app.oneshot(req("198.51.100.9", 40_000)).await.unwrap();
@@ -581,12 +827,14 @@ mod tests {
     #[test]
     fn login_rate_limiter_evicts_expired_entries() {
         let limiter = LoginRateLimiter::new();
-        limiter
-            .attempts
-            .lock()
-            .unwrap()
-            .insert("stale".to_owned(), (Instant::now() - Duration::from_secs(61), 5));
+        limiter.attempts.lock().unwrap().insert(
+            "stale".to_owned(),
+            (Instant::now() - Duration::from_secs(61), 5),
+        );
         assert!(limiter.allowed("fresh"));
-        assert!(!limiter.attempts.lock().unwrap().contains_key("stale"), "expired window must be evicted");
+        assert!(
+            !limiter.attempts.lock().unwrap().contains_key("stale"),
+            "expired window must be evicted"
+        );
     }
 }

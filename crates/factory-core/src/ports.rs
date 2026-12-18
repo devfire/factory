@@ -1,13 +1,13 @@
 use crate::error::{DomainError, HarnessError, StoreError};
 use crate::ids::{
-    ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch,
-    RelativeArtifactPath, RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
+    ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RelativeArtifactPath,
+    RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
 };
 use crate::model::{
     ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary,
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest,
-    HarnessRequest, IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent,
-    RunStatus, TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, HarnessRequest,
+    IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent, RunStatus, TaskAttempt, TaskOutcome,
+    TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -113,7 +113,12 @@ impl NewArtifact {
 
     /// Converts this staged artifact into a persisted [`Artifact`] record.
     #[must_use]
-    pub fn into_artifact(self, run_id: RunId, task_id: TaskId, created_at: DateTime<Utc>) -> Artifact {
+    pub fn into_artifact(
+        self,
+        run_id: RunId,
+        task_id: TaskId,
+        created_at: DateTime<Utc>,
+    ) -> Artifact {
         Artifact {
             id: self.id,
             run_id,
@@ -366,54 +371,7 @@ pub trait ArtifactStore: Send + Sync + 'static {
     ) -> Result<Vec<ArtifactSummary>, StoreError>;
 }
 
-/// Persisted opaque UI session record resolved by `SHA-256(session_id)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UiSession {
-    pub principal: String,
-    /// `SHA-256` of the API key that minted this session; callers must verify
-    /// the key is still active so sessions do not outlive key rotation.
-    pub api_key_sha256: Sha256Hex,
-    pub expires_at: DateTime<Utc>,
-}
-
-/// Parameters for persisting a newly minted UI session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewUiSession {
-    /// `SHA-256` of the raw opaque session token sent in the `HttpOnly` cookie.
-    pub token_sha256: Sha256Hex,
-    pub principal: String,
-    /// `SHA-256` of the API key that minted this session.
-    pub api_key_sha256: Sha256Hex,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-}
-
-/// Shared persistence port for opaque Web UI sessions (PostgreSQL in production).
-///
-/// Only `SHA-256(session_id)` is stored—never the raw cookie value—so a read-only
-/// database leak cannot forge session cookies or prefix-derived CSRF tokens.
-#[async_trait]
-pub trait SessionStore: Send + Sync + 'static {
-    /// Persists a new session record.
-    async fn create_session(&self, session: &NewUiSession) -> Result<(), StoreError>;
-
-    /// Resolves a non-expired session by `SHA-256(session_id)` at `now`.
-    async fn resolve_session(
-        &self,
-        token_sha256: &Sha256Hex,
-        now: DateTime<Utc>,
-    ) -> Result<Option<UiSession>, StoreError>;
-
-    /// Revokes a session by `SHA-256(session_id)`. No-op if absent.
-    async fn revoke_session(&self, token_sha256: &Sha256Hex) -> Result<(), StoreError>;
-
-    /// Deletes up to `limit` expired sessions (`expires_at <= now`), returning the count removed.
-    async fn purge_expired_sessions(
-        &self,
-        now: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<u64, StoreError>;
-}
+// Session/identity persistence lives in `crate::identity::IdentityStore`.
 
 /// Isolated execution harness port (`BubblewrapRunner` in v1; locked by Phase 0 findings).
 #[async_trait]

@@ -21,7 +21,7 @@ use crate::dto::{
 use crate::error::ProblemDetails;
 use crate::middleware::IDEMPOTENCY_KEY_HEADER;
 
-const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const IDEMPOTENCY_IN_PROGRESS_URN: &str = "urn:factory:error:idempotency-in-progress";
 
 /// Client-grade retry & timeout configuration (separate from worker `RetryPolicy`).
@@ -97,12 +97,14 @@ pub enum ClientError {
     DeadlineExceeded,
 }
 
+pub use crate::client_auth::{DeviceCodeResponse, DeviceTokenOutcome};
+
 /// Typed HTTP client for the Dark Software Factory control plane, reusing [`crate::dto`] wire types.
 pub struct FactoryClient {
-    http: reqwest::Client,
-    base_url: Url,
-    api_key: SecretString,
-    policy: ClientRetryPolicy,
+    pub(crate) http: reqwest::Client,
+    pub(crate) base_url: Url,
+    api_key: Option<SecretString>,
+    pub(crate) policy: ClientRetryPolicy,
 }
 
 impl fmt::Debug for FactoryClient {
@@ -110,7 +112,10 @@ impl fmt::Debug for FactoryClient {
         f.debug_struct("FactoryClient")
             .field("http", &self.http)
             .field("base_url", &self.base_url.as_str())
-            .field("api_key", &"[REDACTED]")
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map_or("[none]", |_| "[REDACTED]"),
+            )
             .field("policy", &self.policy)
             .finish()
     }
@@ -137,6 +142,23 @@ impl FactoryClient {
     pub fn with_policy(
         base_url: &str,
         api_key: SecretString,
+        policy: ClientRetryPolicy,
+    ) -> Result<Self, ClientError> {
+        Self::with_token(base_url, Some(api_key), policy)
+    }
+
+    /// Creates an unauthenticated client (device-flow bootstrap only).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::new`].
+    pub fn anonymous(base_url: &str) -> Result<Self, ClientError> {
+        Self::with_token(base_url, None, ClientRetryPolicy::default())
+    }
+
+    fn with_token(
+        base_url: &str,
+        api_key: Option<SecretString>,
         policy: ClientRetryPolicy,
     ) -> Result<Self, ClientError> {
         let mut parsed =
@@ -474,11 +496,11 @@ impl FactoryClient {
             let mut req_builder = self
                 .http
                 .request(method.clone(), url.clone())
-                .timeout(attempt_timeout)
-                .header(
-                    AUTHORIZATION,
-                    format!("Bearer {}", self.api_key.expose_secret()),
-                );
+                .timeout(attempt_timeout);
+            if let Some(api_key) = &self.api_key {
+                req_builder = req_builder
+                    .header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
+            }
 
             if let Some(key) = idempotency_key {
                 req_builder = req_builder.header(IDEMPOTENCY_KEY_HEADER.as_str(), key.as_str());
@@ -606,7 +628,10 @@ async fn sleep_within_deadline(delay: Duration, deadline: Instant) -> bool {
     Instant::now() < deadline
 }
 
-async fn read_bounded_bytes(mut resp: Response, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+pub(crate) async fn read_bounded_bytes(
+    mut resp: Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ClientError> {
     if let Some(declared) = resp.content_length()
         && usize::try_from(declared).is_ok_and(|n| n > max_bytes)
     {

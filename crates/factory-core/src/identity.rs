@@ -1,0 +1,391 @@
+//! Provider-agnostic identity core (spec-multi-tenancy-identity, phase 1).
+//!
+//! The access token used during OAuth code exchange never leaves a
+//! [`IdentityProvider`] implementation: exchange + identity/membership fetch
+//! are one collapsed operation, and the token is discarded inside it.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+use uuid::Uuid;
+
+use crate::error::StoreError;
+use crate::ids::Sha256Hex;
+
+/// Identity provider kinds. Persisted as TEXT so new providers need no migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderKind {
+    Github,
+    Gitlab,
+}
+
+impl ProviderKind {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "github" => Some(Self::Github),
+            "gitlab" => Some(Self::Gitlab),
+            _ => None,
+        }
+    }
+}
+
+/// Role inside an external group (e.g. a GitHub org), before tenant mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExternalRole {
+    Admin,
+    Member,
+}
+
+/// Role inside a factory tenant. `Owner` exists only on personal/legacy tenants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TenantRole {
+    Owner,
+    Admin,
+    Member,
+}
+
+impl TenantRole {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "owner" => Some(Self::Owner),
+            "admin" => Some(Self::Admin),
+            "member" => Some(Self::Member),
+            _ => None,
+        }
+    }
+}
+
+/// How a session was minted: browser cookie vs device-flow CLI token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionKind {
+    Browser,
+    Cli,
+}
+
+impl SessionKind {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Cli => "cli",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "browser" => Some(Self::Browser),
+            "cli" => Some(Self::Cli),
+            _ => None,
+        }
+    }
+}
+
+/// Immutable external subject (e.g. numeric GitHub user id) + mutable login snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalIdentity {
+    pub subject: String,
+    pub login: String,
+    pub email: Option<String>,
+}
+
+/// One active external group membership (already filtered to active by the provider).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMembership {
+    pub external_group_id: String,
+    pub name: String,
+    pub role: ExternalRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedIdentity {
+    pub identity: ExternalIdentity,
+    pub memberships: Vec<ExternalMembership>,
+}
+
+#[derive(Debug, Error)]
+pub enum IdentityError {
+    #[error("OAuth code exchange failed")]
+    ExchangeFailed,
+    #[error("external identity fetch failed")]
+    IdentityFetchFailed,
+    #[error("external membership fetch failed")]
+    MembershipFetchFailed,
+    #[error("invalid response from identity provider: {0}")]
+    InvalidResponse(String),
+}
+
+/// Consumer-owned identity provider port. Implementations are workspace-only
+/// by convention; the trait stays unsealed so integration tests can substitute
+/// an in-memory fake.
+#[async_trait]
+pub trait IdentityProvider: Send + Sync + 'static {
+    fn kind(&self) -> ProviderKind;
+    fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url;
+    /// Exchanges `code` (with PKCE `verifier`) and fetches identity +
+    /// active memberships in one operation. The provider access token is
+    /// used internally and discarded — never returned, stored, or logged.
+    async fn authenticate(
+        &self,
+        code: &str,
+        verifier: &str,
+    ) -> Result<AuthenticatedIdentity, IdentityError>;
+}
+
+/// Authenticated caller context injected into request handlers.
+///
+/// `login` is a display snapshot for actor columns (`created_by`/`reviewer`
+/// TEXT); identity is the immutable `user_id`. Tenant scoping of store
+/// queries lands in phase 2 — until then handlers pass `login` as the actor
+/// string to the existing store ports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthContext {
+    pub user_id: Uuid,
+    pub tenant_id: Uuid,
+    pub tenant_slug: String,
+    pub role: TenantRole,
+    pub login: String,
+}
+
+impl AuthContext {
+    /// Actor label persisted in legacy TEXT actor columns (display snapshot).
+    #[must_use]
+    pub fn actor_label(&self) -> &str {
+        &self.login
+    }
+}
+
+/// A session resolved by token hash at `now`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSession {
+    pub user_id: Uuid,
+    pub tenant_id: Uuid,
+    pub tenant_slug: String,
+    pub role: TenantRole,
+    pub login: String,
+    pub kind: SessionKind,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl ResolvedSession {
+    #[must_use]
+    pub fn context(&self) -> AuthContext {
+        AuthContext {
+            user_id: self.user_id,
+            tenant_id: self.tenant_id,
+            tenant_slug: self.tenant_slug.clone(),
+            role: self.role,
+            login: self.login.clone(),
+        }
+    }
+}
+
+/// Parameters for persisting a newly minted factory session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    pub token_sha256: Sha256Hex,
+    pub user_id: Uuid,
+    pub tenant_id: Uuid,
+    pub kind: SessionKind,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Tenant membership info returned to callers (login sync, tenant lists).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantMembershipInfo {
+    pub tenant_id: Uuid,
+    pub slug: String,
+    pub display_name: String,
+    pub kind: String,
+    pub role: TenantRole,
+}
+
+/// Outcome of a login membership sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub user_id: Uuid,
+    pub personal_tenant_id: Uuid,
+    pub memberships: Vec<TenantMembershipInfo>,
+}
+
+/// A group tenant to upsert during login sync (admission already decided).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSync {
+    pub external_group_id: String,
+    pub name: String,
+    pub role: TenantRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAuthRequest {
+    pub state_sha256: Sha256Hex,
+    pub code_verifier: String,
+    pub next: String,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumedAuthRequest {
+    pub code_verifier: String,
+    pub next: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDeviceCode {
+    pub device_code_sha256: Sha256Hex,
+    pub user_code: String,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub next_poll_at: DateTime<Utc>,
+    pub interval_secs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCodeInfo {
+    pub user_code: String,
+    pub expires_at: DateTime<Utc>,
+    pub authorized_at: Option<DateTime<Utc>>,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub user_id: Option<Uuid>,
+    pub tenant_id: Option<Uuid>,
+}
+
+/// Result of one device-token poll. `Authorized` means the accompanying
+/// [`NewSession`] was persisted and the code marked consumed atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevicePoll {
+    Unknown,
+    Expired,
+    Consumed,
+    Pending,
+    SlowDown { interval_secs: i64 },
+    Authorized,
+}
+
+/// Persistence port for users, tenants, sessions, and OAuth transients.
+#[async_trait]
+pub trait IdentityStore: Send + Sync + 'static {
+    /// Upserts the external identity, ensures the personal tenant (owner),
+    /// reconciles group memberships for `provider` (removes stale ones,
+    /// upserts `groups`), and returns the outcome.
+    async fn sync_login(
+        &self,
+        provider: &str,
+        identity: &ExternalIdentity,
+        groups: &[GroupSync],
+        now: DateTime<Utc>,
+    ) -> Result<SyncOutcome, StoreError>;
+
+    /// Resolves a non-expired, non-revoked session by token hash.
+    async fn resolve_session(
+        &self,
+        token_sha256: &Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ResolvedSession>, StoreError>;
+
+    async fn create_session(&self, session: &NewSession) -> Result<(), StoreError>;
+
+    /// Marks a session revoked at `now`. No-op if absent.
+    async fn revoke_session(
+        &self,
+        token_sha256: &Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Rotates a session to another tenant of the same user: verifies the
+    /// membership, revokes `old`, inserts `new`. Errors if not a member.
+    async fn rotate_session(
+        &self,
+        old_token_sha256: &Sha256Hex,
+        new_session: &NewSession,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    async fn create_auth_request(&self, request: &NewAuthRequest) -> Result<(), StoreError>;
+
+    /// Atomically deletes and returns the auth request if still valid at `now`.
+    async fn consume_auth_request(
+        &self,
+        state_sha256: &Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ConsumedAuthRequest>, StoreError>;
+
+    /// Persists a device code. Errors on `user_code` conflict (caller retries
+    /// with a fresh code).
+    async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), StoreError>;
+
+    async fn get_device_code_by_user_code(
+        &self,
+        user_code: &str,
+    ) -> Result<Option<DeviceCodeInfo>, StoreError>;
+
+    /// Marks a device code authorized by (user, tenant). False if the code is
+    /// unknown, expired, or already consumed.
+    async fn authorize_device_code(
+        &self,
+        user_code: &str,
+        user_id: Uuid,
+        tenant_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+
+    /// Polls a device code. On `Authorized`, persists `new_session` (with the
+    /// tenant recorded at approval time) and marks the code consumed, in one
+    /// transaction. Early polls advance `next_poll_at` and double the interval.
+    async fn poll_device_code(
+        &self,
+        device_code_sha256: &Sha256Hex,
+        new_session: &NewSession,
+        now: DateTime<Utc>,
+    ) -> Result<DevicePoll, StoreError>;
+
+    /// Lists a user's tenant memberships (role order: owner, admin, member).
+    async fn list_user_tenants(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<TenantMembershipInfo>, StoreError>;
+
+    /// Offline break-glass grant: upserts user+identity for
+    /// (`provider`, `subject`) and grants `role` in the tenant named by slug
+    /// or UUID. Returns the user id. Used before any login exists, so the
+    /// identity's login snapshot starts empty.
+    async fn grant_tenant_access(
+        &self,
+        tenant_ref: &str,
+        provider: &str,
+        subject: &str,
+        role: TenantRole,
+        now: DateTime<Utc>,
+    ) -> Result<Uuid, StoreError>;
+
+    /// Deletes expired sessions/auth-requests/device-codes (bounded), returning
+    /// the number of sessions removed.
+    async fn purge_identity_transients(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
+}

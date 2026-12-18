@@ -1,4 +1,5 @@
 mod client_cmds;
+mod credentials;
 mod ops;
 mod workflow_cmds;
 
@@ -35,9 +36,8 @@ pub(crate) struct ApiClientArgs {
     /// Control-plane HTTP API base URL (or `FACTORY_API_URL` env var).
     #[arg(long, env = "FACTORY_API_URL", default_value = "http://127.0.0.1:8080")]
     pub api_url: String,
-    /// Bearer API key for authenticating to the control-plane API (or `FACTORY_API_KEY` env var).
-    #[arg(long, env = "FACTORY_API_KEY", hide = true, hide_env_values = true)]
-    pub api_key: String,
+    // Session token is loaded from the device-flow credentials file; see
+    // `factory login` (no api-key flag or env var anymore).
 }
 
 #[derive(Args)]
@@ -45,9 +45,26 @@ pub(crate) struct ServeArgs {
     /// Socket address to bind (defaults to loopback; remote exposure requires a TLS terminator).
     #[arg(long, env = "FACTORY_BIND", default_value = "127.0.0.1:8080")]
     pub bind: SocketAddr,
-    /// Comma-separated `principal:token` API key pairs (fail-closed if empty).
-    #[arg(long, env = "FACTORY_API_KEYS", hide = true, hide_env_values = true)]
-    pub api_keys: String,
+    /// GitHub OAuth app client id (or `FACTORY_GITHUB_CLIENT_ID`); required, fail-closed.
+    #[arg(long, env = "FACTORY_GITHUB_CLIENT_ID")]
+    pub github_client_id: Option<String>,
+    /// GitHub OAuth app client secret (or `FACTORY_GITHUB_CLIENT_SECRET`); required, fail-closed.
+    #[arg(
+        long,
+        env = "FACTORY_GITHUB_CLIENT_SECRET",
+        hide = true,
+        hide_env_values = true
+    )]
+    pub github_client_secret: Option<String>,
+    /// Comma-separated numeric GitHub user ids admitted to log in.
+    #[arg(long, env = "FACTORY_ALLOWED_GITHUB_USER_IDS")]
+    pub allowed_github_user_ids: Option<String>,
+    /// Comma-separated numeric GitHub org ids admitted (their active members may log in).
+    #[arg(long, env = "FACTORY_ALLOWED_GITHUB_ORG_IDS")]
+    pub allowed_github_org_ids: Option<String>,
+    /// Explicitly admit any GitHub user (open registration; loud at startup).
+    #[arg(long, env = "FACTORY_ALLOW_ANY_GITHUB_USER", default_value_t = false)]
+    pub allow_any_github_user: bool,
     /// Allow local paths and `file://` in `repo_url` (dev/testing only; leading `-` still rejected).
     #[arg(long, default_value_t = false)]
     pub allow_local_repos: bool,
@@ -71,7 +88,6 @@ impl std::fmt::Debug for ApiClientArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiClientArgs")
             .field("api_url", &self.api_url)
-            .field("api_key", &"[REDACTED]")
             .finish()
     }
 }
@@ -79,7 +95,11 @@ impl std::fmt::Debug for ServeArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServeArgs")
             .field("bind", &self.bind)
-            .field("api_keys", &"[REDACTED]")
+            .field("github_client_id", &self.github_client_id)
+            .field("github_client_secret", &"[REDACTED]")
+            .field("allowed_github_user_ids", &self.allowed_github_user_ids)
+            .field("allowed_github_org_ids", &self.allowed_github_org_ids)
+            .field("allow_any_github_user", &self.allow_any_github_user)
             .field("allow_local_repos", &self.allow_local_repos)
             .field("max_concurrency", &self.max_concurrency)
             .field("drain_timeout_secs", &self.drain_timeout_secs)
@@ -138,7 +158,27 @@ enum Commands {
         #[command(flatten)]
         worker: WorkerArgs,
     },
-    /// Start the HTTP control-plane API & Web UI server (requires `DATABASE_URL` and `FACTORY_API_KEYS`).
+    /// Log in via the OAuth device flow and store the CLI session token.
+    Login {
+        #[command(flatten)]
+        api: ApiClientArgs,
+    },
+    /// Revoke the stored CLI session and delete the credentials file.
+    Logout {
+        #[command(flatten)]
+        api: ApiClientArgs,
+    },
+    /// Print the authenticated user, active tenant, and role.
+    Whoami {
+        #[command(flatten)]
+        api: ApiClientArgs,
+    },
+    /// Tenant administration (offline grant, tenant switching).
+    Tenant {
+        #[command(subcommand)]
+        command: TenantCommand,
+    },
+    /// Start the HTTP control-plane API & Web UI server (requires `DATABASE_URL` and GitHub OAuth config).
     Serve {
         #[command(flatten)]
         db: DbArgs,
@@ -244,6 +284,31 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum TenantCommand {
+    /// Offline break-glass grant (DB-only, no HTTP): grant a GitHub user id
+    /// a role in a tenant, before any login exists.
+    Grant {
+        #[command(flatten)]
+        db: DbArgs,
+        /// Tenant slug or UUID (e.g. `legacy`).
+        tenant: String,
+        /// Immutable numeric GitHub user id (never a login).
+        #[arg(long)]
+        github_user_id: String,
+        /// Tenant role: owner, admin, or member.
+        #[arg(long, default_value = "owner")]
+        role: String,
+    },
+    /// Switch the stored CLI session to another tenant you belong to.
+    Use {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        /// Tenant slug or UUID.
+        slug: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -317,6 +382,18 @@ async fn main() -> Result<()> {
             after_seq,
             limit,
         } => client_cmds::cmd_events(&api, run_id, after_seq, limit).await,
+        Commands::Login { api } => client_cmds::cmd_login(&api).await,
+        Commands::Logout { api } => client_cmds::cmd_logout(&api).await,
+        Commands::Whoami { api } => client_cmds::cmd_whoami(&api).await,
+        Commands::Tenant { command } => match command {
+            TenantCommand::Grant {
+                db,
+                tenant,
+                github_user_id,
+                role,
+            } => ops::run_tenant_grant(&db.database_url, &tenant, &github_user_id, &role).await,
+            TenantCommand::Use { api, slug } => client_cmds::cmd_tenant_use(&api, &slug).await,
+        },
         Commands::Validate { file } => client_cmds::cmd_validate(&file),
         Commands::Workflow { api, command } => workflow_cmds::cmd_workflow(&api, command).await,
     }

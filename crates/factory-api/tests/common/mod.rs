@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
-use factory_api::auth::ApiKeyStore;
+use factory_api::auth::{LoginAllowlist, hash_session_token};
+use factory_api::github::GithubProvider;
 use factory_api::{ApiConfig, ApiState, ReadinessCheck};
 use factory_core::error::StoreError;
+use factory_core::identity::{ExternalIdentity, IdentityStore, NewSession, SessionKind};
 use factory_core::ports::Clock;
 use factory_store_pg::PgStore;
 use secrecy::SecretString;
@@ -51,13 +53,64 @@ pub fn pg_store(pool: PgPool) -> Arc<PgStore> {
     Arc::new(PgStore::new(pool))
 }
 
-pub fn test_keys() -> Arc<ApiKeyStore> {
-    Arc::new(
-        ApiKeyStore::from_spec(&SecretString::from(
-            "alice:alice-secret-token-12345678,bob:bob-secret-token-12345678".to_owned(),
-        ))
-        .unwrap(),
-    )
+pub const ALICE_TOKEN: &str = "alice-secret-token-12345678";
+pub const BOB_TOKEN: &str = "bob-secret-token-12345678";
+
+pub fn test_allowlist() -> Arc<LoginAllowlist> {
+    Arc::new(LoginAllowlist::parse(None, None, true).unwrap())
+}
+
+pub fn test_provider() -> Arc<factory_api::github::GithubProvider> {
+    Arc::new(GithubProvider::new(
+        "test-client-id".to_owned(),
+        SecretString::from("test-client-secret"),
+    ))
+}
+
+/// Fixed-clock instant used by all test state.
+pub fn fixed_now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap()
+}
+
+/// Seeds a GitHub identity plus a CLI-kind session for `token` in a real
+/// test database (the API authenticates Bearer tokens against `sessions`).
+pub async fn seed_cli_session(store: &PgStore, subject: &str, login: &str, token: &str) {
+    let now = fixed_now();
+    let outcome = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: subject.to_owned(),
+                login: login.to_owned(),
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .create_session(&NewSession {
+            token_sha256: hash_session_token(token),
+            user_id: outcome.user_id,
+            tenant_id: outcome.personal_tenant_id,
+            kind: SessionKind::Cli,
+            expires_at: now + chrono::Duration::days(30),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+}
+
+/// In-memory identity store seeded with alice+bob CLI sessions, so auth
+/// succeeds identically for lazy-store and real-PG run-store tests.
+pub fn seeded_memory_identity() -> Arc<factory_core::identity_memory::InMemoryIdentityStore> {
+    let store = factory_core::identity_memory::InMemoryIdentityStore::new();
+    let now = fixed_now();
+    let expires = now + chrono::Duration::days(30);
+    store.seed_cli_session("111", "alice", ALICE_TOKEN, expires, now);
+    store.seed_cli_session("222", "bob", BOB_TOKEN, expires, now);
+    Arc::new(store)
 }
 
 pub fn api_state(store: Arc<PgStore>, allow_local_repos: bool) -> ApiState {
@@ -78,11 +131,12 @@ pub fn api_state_with_readiness(
     ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
-        session_store: store.clone(),
+        identity_store: seeded_memory_identity(),
+        identity_provider: test_provider(),
+        allowlist: test_allowlist(),
         workflow_store: store,
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ToggleReadiness(ready)),
-        api_keys: test_keys(),
         config: ApiConfig {
             allow_local_repos,
             ..ApiConfig::default()

@@ -2,7 +2,7 @@
 source: crates/factory-dsl/tests/yaml_serialize.rs
 expression: rendered
 ---
-name: plan-review-loop
+name: python-plan-review-loop
 start_at: Plan
 states:
   ApprovePlan:
@@ -131,6 +131,13 @@ states:
     type: task
   Verify:
     action:
+      argv:
+      - python3
+      - -m
+      - unittest
+      - discover
+      - -s
+      - tests
       kind: command
       workspace: writable_worktree
     idempotency: safe_to_repeat

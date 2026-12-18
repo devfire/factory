@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use factory_api::client::FactoryClient;
+use factory_api::client::{DeviceTokenOutcome, FactoryClient};
 use factory_api::dto::{CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto};
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::CostUsd;
@@ -27,8 +27,97 @@ pub(crate) struct RunCmdArgs {
 }
 
 pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
-    FactoryClient::new(&api.api_url, SecretString::from(api.api_key.clone()))
+    let token = crate::credentials::load()
+        .context("no stored CLI session token; run `factory login` first")?;
+    FactoryClient::new(&api.api_url, SecretString::from(token))
         .context("failed to initialize control-plane API client")
+}
+
+/// `factory login` — OAuth device flow: request a code, print the
+/// verification URL + user code, poll until approved, store the token.
+pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
+    let client = FactoryClient::anonymous(&api.api_url)
+        .context("failed to initialize control-plane API client")?;
+    let code = client
+        .device_code()
+        .await
+        .context("failed to request device code")?;
+    let base = api.api_url.trim_end_matches('/');
+    println!(
+        "Open this URL in your browser to approve:\n  {base}{}",
+        code.verification_uri
+    );
+    println!("Enter this user code:              {}", code.user_code);
+    let mut interval = std::time::Duration::from_secs(code.interval.max(1) as u64);
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(code.expires_in.max(1) as u64);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("device code expired before approval; run `factory login` again");
+        }
+        tokio::time::sleep(interval).await;
+        match client
+            .device_token_poll(&code.device_code)
+            .await
+            .context("device token poll failed")?
+        {
+            DeviceTokenOutcome::Authorized { access_token } => {
+                crate::credentials::save(&access_token).context("failed to store credentials")?;
+                println!("Logged in.");
+                return Ok(());
+            }
+            DeviceTokenOutcome::Pending => {}
+            DeviceTokenOutcome::SlowDown { interval_secs } => {
+                interval = std::time::Duration::from_secs(interval_secs.max(1) as u64);
+            }
+            DeviceTokenOutcome::Expired => {
+                anyhow::bail!("device code expired before approval; run `factory login` again");
+            }
+            DeviceTokenOutcome::Consumed => {
+                anyhow::bail!("device code already used; run `factory login` again");
+            }
+            DeviceTokenOutcome::InvalidGrant => {
+                anyhow::bail!("device code rejected; run `factory login` again");
+            }
+        }
+    }
+}
+
+/// `factory logout` — revoke the CLI session server-side, drop the file.
+pub(crate) async fn cmd_logout(api: &ApiClientArgs) -> Result<()> {
+    match build_client(api) {
+        Ok(client) => {
+            if let Err(err) = client.logout().await {
+                eprintln!(
+                    "warning: server-side revocation failed ({err}); deleting local credentials anyway"
+                );
+            }
+        }
+        Err(err) => eprintln!("warning: {err}"),
+    }
+    crate::credentials::clear();
+    println!("Logged out.");
+    Ok(())
+}
+
+/// `factory whoami` — prints user, active tenant, and role as JSON.
+pub(crate) async fn cmd_whoami(api: &ApiClientArgs) -> Result<()> {
+    let client = build_client(api)?;
+    let me = client.me().await.context("whoami failed")?;
+    println!("{}", serde_json::to_string_pretty(&me)?);
+    Ok(())
+}
+
+/// `factory tenant use <slug>` — rotate the stored session to a tenant.
+pub(crate) async fn cmd_tenant_use(api: &ApiClientArgs, slug: &str) -> Result<()> {
+    let client = build_client(api)?;
+    let token = client
+        .switch_tenant(slug)
+        .await
+        .context("tenant switch failed")?;
+    crate::credentials::save(&token).context("failed to store credentials")?;
+    println!("Active tenant: {slug}");
+    Ok(())
 }
 
 pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()> {

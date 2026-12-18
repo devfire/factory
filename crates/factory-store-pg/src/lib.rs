@@ -2,12 +2,13 @@ mod approvals;
 mod artifacts;
 mod db;
 mod failures;
+mod identity;
+mod identity_helpers;
 mod leases;
 mod maintenance;
 mod mapping;
 mod queries;
 mod runs;
-mod sessions;
 mod transitions;
 mod workflow_rows;
 mod workflows;
@@ -72,7 +73,6 @@ impl PgStore {
     /// Returns `StoreError` when the `SELECT 1` connectivity probe fails,
     /// for example because the database is unreachable.
     pub async fn ping(&self) -> Result<(), StoreError> {
-
         sqlx::query("SELECT 1")
             .execute(&self.pool)
             .await

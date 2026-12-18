@@ -9,7 +9,6 @@ use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::auth::Principal;
 use crate::dto::{
     CreateWorkflowApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT, MAX_WORKFLOW_YAML_BYTES,
     MAX_WORKFLOWS_LIST_LIMIT, UpdateWorkflowMetadataApiRequest, ValidateWorkflowApiRequest,
@@ -17,6 +16,7 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::{ApiJson, extract_idempotency_key};
+use factory_core::identity::AuthContext;
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListWorkflowsQuery {
@@ -99,18 +99,18 @@ pub async fn validate_workflow(
 )]
 pub async fn create_workflow(
     State(state): State<ApiState>,
-    Extension(principal): Extension<Principal>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreateWorkflowApiRequest>,
 ) -> Result<Response, ApiError> {
     let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
-    let domain_req = body
-        .into_domain()
-        .map_err(|e| ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone())))?;
+    let domain_req = body.into_domain().map_err(|e| {
+        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
+    })?;
     let outcome = state
         .workflow_store
-        .create_workflow_idempotent(principal.as_str(), &key, &domain_req, state.clock.now())
+        .create_workflow_idempotent(auth.actor_label(), &key, &domain_req, state.clock.now())
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
     let (status, detail) = match outcome {
@@ -151,9 +151,8 @@ pub async fn list_workflows(
         .with_request_id(Some(req_id)));
     }
     if query.name.as_deref().is_some_and(|n| n.contains('\0')) {
-        return Err(
-            ApiError::unprocessable("name must not contain NUL bytes").with_request_id(Some(req_id))
-        );
+        return Err(ApiError::unprocessable("name must not contain NUL bytes")
+            .with_request_id(Some(req_id)));
     }
     let workflows = state
         .workflow_store
@@ -224,12 +223,16 @@ pub async fn update_workflow(
     Path(workflow_id): Path<Uuid>,
     ApiJson(body): ApiJson<UpdateWorkflowMetadataApiRequest>,
 ) -> Result<Json<WorkflowResponse>, ApiError> {
-    let domain_req = body
-        .into_domain()
-        .map_err(|e| ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone())))?;
+    let domain_req = body.into_domain().map_err(|e| {
+        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
+    })?;
     let updated = state
         .workflow_store
-        .update_workflow_metadata(WorkflowId::from_uuid(workflow_id), &domain_req, state.clock.now())
+        .update_workflow_metadata(
+            WorkflowId::from_uuid(workflow_id),
+            &domain_req,
+            state.clock.now(),
+        )
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
     Ok(Json(WorkflowResponse::from(updated)))

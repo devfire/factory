@@ -7,11 +7,11 @@
 - **PostgreSQL is the only infrastructure dependency**: No Redis, Kafka, or message broker. Multiple workers can run side by side and safely pick up jobs without stepping on each other. If a worker crashes or freezes, its temporary claim expires so another worker can take over—and the old worker is automatically blocked from overwriting results if it wakes back up. Every step is recorded in an append-only event log, letting both the API and live UI streams pick up right where they left off after a disconnect.
 - **Ephemeral Bubblewrap (`bwrap`) sandboxes**: Every agent or verification task runs inside an unprivileged Linux namespace (`--die-with-parent`) with a fresh scratch directory and bounded stdout/stderr/artifact capture. Real LLM API keys never enter the sandbox: the worker runs a Unix-socket-only credential proxy (see [LLM credential proxy](#llm-credential-proxy)) and sandboxed `omp` receives only a per-task ephemeral token.
 - **Fail-closed security posture**:
-  - The server refuses to start without `FACTORY_API_KEYS` (`principal:token` pairs) and verifies tokens in constant time (SHA-256 + `subtle`).
-  - Submitter and approval reviewer identities are derived exclusively from the authenticated API key principal—never trusted from request payloads.
+  - The server refuses to start without GitHub OAuth config and a fail-closed login allowlist (numeric GitHub user/org ids, or explicit `FACTORY_ALLOW_ANY_GITHUB_USER=true`); session tokens are verified server-side by SHA-256 hash lookup.
+  - Submitter and approval reviewer identities are derived exclusively from the authenticated session (GitHub user)—never trusted from request payloads.
   - Local filesystem paths / `file://` repository URLs are rejected unless `--allow-local-repos` is explicitly enabled.
   - Binds to `127.0.0.1:8080` by default and logs a warning if bound to a non-loopback address without TLS termination.
-  - **Single-tenant full-trust boundary**: Factory has no per-principal authorization. Any holder of a valid API key can list/read every run, plan, event, and artifact, and approve/reject any pending gate (including its own runs -- there is no separation of duties). Issue keys only to principals trusted with that full access; do not rely on principal identity for isolation between teams or tenants. Approval idempotency keys are scoped per reviewer only so independent reviewers do not collide, not as an access control.
+  - **Phase-1 identity, phase-2 scoping**: login is per-user GitHub OAuth with a tenant on every session, but store queries are not yet tenant-scoped — any admitted user can list/read every run, plan, event, and artifact, and approve/reject any pending gate (including its own runs -- there is no separation of duties). Tenant data scoping lands in the next phase; until then, only admit users trusted with full deployment access.
 - **Server-rendered Web UI**: Run details and approvals work without JavaScript. The dashboard adds interactive workflow maps, search and status filters. Agent-generated Markdown plans are sanitized before display.
 - **Canonical, content-addressed workflow DSL**: Workflows are defined in YAML supplied explicitly per run (no built-in default; e.g. `examples/walking-skeleton.yaml` passed via `--workflow-file`), strictly bounded on input size, statically validated, and snapshotted per run with a canonical JSON SHA-256 hash.
 - **Compiler-enforced defensive Rust**: Workspace-wide `#![forbid(unsafe_code)]`, `overflow-checks = true` in release builds, and Clippy lints guarding against `unwrap`/`expect`, slice indexing, wildcard enum matches, ignored `Result`s, and lossy casts.
@@ -65,7 +65,12 @@ cargo run -p factory -- migrate
 ### 3. Start the Local Control Plane & Worker
 `factory dev` runs the REST API, embedded Web UI, Prometheus `/metrics`, and a worker in one process:
 ```bash
-export FACTORY_API_KEYS="alice:dev-secret-token-12345678"
+# GitHub OAuth (required, fail-closed): register a localhost OAuth App with
+# callback http://127.0.0.1:8080/auth/github/callback, then admit yourself by
+# numeric GitHub user id (find yours at https://api.github.com/user) or org id.
+export FACTORY_GITHUB_CLIENT_ID="your-oauth-app-client-id"
+export FACTORY_GITHUB_CLIENT_SECRET="your-oauth-app-client-secret"
+export FACTORY_ALLOWED_GITHUB_USER_IDS="12345678"
 
 cargo run -p factory -- dev \
   --bind 127.0.0.1:8080 \
@@ -76,7 +81,7 @@ cargo run -p factory -- dev \
 
 ### 4. Interact via Web UI or CLI
 
-- **Web UI**: Open [http://127.0.0.1:8080/ui](http://127.0.0.1:8080/ui) and sign in on the in-page login screen with your API token (`dev-secret-token-12345678`, the part after `alice:` in `FACTORY_API_KEYS`). Sign-in plants a 12-hour HttpOnly session cookie backed by PostgreSQL (`ui_sessions`, storing only `SHA-256(session_id)` and `SHA-256(api_key)` so sessions survive restarts/non-sticky multi-pod routing and are immediately invalidated if the creating key is rotated out; expired rows are pruned by worker maintenance sweeps, and login rate limiting is enforced per pod at 5 attempts/min). `Authorization: Bearer dev-secret-token-12345678` (or Basic) still works for scripts.
+- **Web UI**: Open [http://127.0.0.1:8080/ui](http://127.0.0.1:8080/ui) and sign in with GitHub (OAuth authorization-code + PKCE). Sign-in plants a 12-hour HttpOnly session cookie backed by PostgreSQL (`sessions`, storing only `SHA-256(token)`; sessions survive restarts/non-sticky multi-pod routing, are revoked on logout, and expired rows are pruned by worker maintenance sweeps; login initiation is rate limited per pod at 5 attempts/min). Only allowlisted GitHub users/orgs can log in (fail-closed at startup); note that orgs restricting third-party OAuth Apps only appear after an org admin approves your app.
   - Select a workflow name to see its stages and branch destinations. Each stage shows its latest task status; select a stage to inspect visits or review an approval. Run IDs open the full run inspector.
   - Open **Workflows** (`/ui/workflows`) to browse active saved workflows (versioned as immutable revisions `r1`, `r2`, …; DSL `version` is shown as `schema`), inspect or archive a workflow, or open unregistered inline run snapshots in the embedded zero-build WYSIWYG editor (`/ui/workflows/new`, `/ui/workflows/{id}/edit`).
   - Metrics cover the latest 50 runs. Success rate counts only finished runs. Use **Refresh** to reload the dashboard.
@@ -87,7 +92,7 @@ cargo run -p factory -- dev \
 - **Submit and manage a run from the CLI**:
   ```bash
   export FACTORY_API_URL="http://127.0.0.1:8080"
-  export FACTORY_API_KEY="dev-secret-token-12345678"
+  cargo run -p factory -- login   # device flow; stores ~/.config/factory/credentials (0600)
 
   # Submit a run against a local repo (requires --allow-local-repos on the server)
   cargo run -p factory -- run \

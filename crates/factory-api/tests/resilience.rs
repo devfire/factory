@@ -10,9 +10,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use common::delay_store::DelayStore;
 use factory_api::client::{ClientError, ClientRetryPolicy, FactoryClient};
-use factory_api::dto::{
-    ArtifactListResponse, CreateRunApiRequest, EventListResponse, RunResponse,
-};
+use factory_api::dto::{ArtifactListResponse, CreateRunApiRequest, EventListResponse, RunResponse};
 use factory_api::{ApiConfig, ApiState, ServeError, build_router, serve_with_graceful_shutdown};
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, RunId};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
@@ -39,21 +37,36 @@ async fn healthz_stays_200_when_readyz_is_503() {
 
     let h = router
         .clone()
-        .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(h.status(), StatusCode::OK);
 
     let r = router
         .clone()
-        .oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     ready_flag.store(true, Ordering::Release);
     let r2 = router
-        .oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(r2.status(), StatusCode::OK);
@@ -155,10 +168,15 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
                 )
                 .await
                 .unwrap();
-            assert!(matches!(resp.status(), StatusCode::CREATED | StatusCode::OK));
-            serde_json::from_slice::<RunResponse>(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap())
-                .unwrap()
-                .id
+            assert!(matches!(
+                resp.status(),
+                StatusCode::CREATED | StatusCode::OK
+            ));
+            serde_json::from_slice::<RunResponse>(
+                &to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
+            )
+            .unwrap()
+            .id
         });
     }
     let mut ids = Vec::new();
@@ -171,8 +189,16 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
     // Missing run -> 404 on events, artifacts, and approval decision.
     let missing = uuid::Uuid::new_v4();
     for (method, uri, body) in [
-        (Method::GET, format!("/v1/runs/{missing}/events"), Body::empty()),
-        (Method::GET, format!("/v1/runs/{missing}/artifacts"), Body::empty()),
+        (
+            Method::GET,
+            format!("/v1/runs/{missing}/events"),
+            Body::empty(),
+        ),
+        (
+            Method::GET,
+            format!("/v1/runs/{missing}/artifacts"),
+            Body::empty(),
+        ),
         (
             Method::POST,
             format!("/v1/runs/{missing}/approvals/decision"),
@@ -294,13 +320,14 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             &CreateRunRequest {
                 workflow: RunWorkflowSource::Inline {
                     workflow_name: "w".to_owned(),
-                    workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+                    workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
+                        .to_owned(),
                 },
                 repo_url: "https://github.com/org/repo.git".to_owned(),
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "p".to_owned(),
                 verify_command: vec![],
-                    limits: RunLimits::default(),
+                limits: RunLimits::default(),
             },
             common::FixedClock.now(),
         )
@@ -319,11 +346,12 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             release: Arc::clone(&release),
         }),
         artifact_store: inner.clone(),
-        session_store: inner.clone(),
+        identity_store: common::seeded_memory_identity(),
+        identity_provider: common::test_provider(),
+        allowlist: common::test_allowlist(),
         workflow_store: inner.clone(),
         clock: Arc::new(common::FixedClock),
         readiness: Arc::new(common::ToggleReadiness(Arc::new(AtomicBool::new(true)))),
-        api_keys: common::test_keys(),
         config: ApiConfig::default(),
         draining: Arc::clone(&draining),
     });
@@ -366,11 +394,12 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             release: Arc::clone(&release2),
         }),
         artifact_store: inner.clone(),
-        session_store: inner.clone(),
+        identity_store: common::seeded_memory_identity(),
+        identity_provider: common::test_provider(),
+        allowlist: common::test_allowlist(),
         workflow_store: inner,
         clock: Arc::new(common::FixedClock),
         readiness: Arc::new(common::ToggleReadiness(Arc::new(AtomicBool::new(true)))),
-        api_keys: common::test_keys(),
         config: ApiConfig::default(),
         draining: Arc::clone(&draining2),
     });
@@ -544,11 +573,20 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
         .await
         .unwrap_err();
     let msg = err.to_string();
-    assert!(matches!(err, ClientError::UnexpectedStatus { status, .. } if status == StatusCode::NOT_FOUND), "got: {msg}");
+    assert!(
+        matches!(err, ClientError::UnexpectedStatus { status, .. } if status == StatusCode::NOT_FOUND),
+        "got: {msg}"
+    );
     assert!(msg.contains("POST"), "method missing: {msg}");
     assert!(msg.contains("/v1/runs"), "URL missing: {msg}");
-    assert!(msg.contains(r#"{"error":{"code":"not_found","message":"not found"}}"#), "foreign body missing: {msg}");
-    assert!(msg.contains("FACTORY_API_URL"), "actionable hint missing: {msg}");
+    assert!(
+        msg.contains(r#"{"error":{"code":"not_found","message":"not found"}}"#),
+        "foreign body missing: {msg}"
+    );
+    assert!(
+        msg.contains("FACTORY_API_URL"),
+        "actionable hint missing: {msg}"
+    );
 
     // A genuine Factory problem-details 404 renders title, detail and request_id.
     Mock::given(method("POST"))
@@ -570,7 +608,16 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
         .await
         .unwrap_err();
     let msg = err.to_string();
-    assert!(matches!(err, ClientError::Api { status, .. } if status == StatusCode::NOT_FOUND), "got: {msg}");
-    assert!(msg.contains("workflow run 00000000-0000-0000-0000-000000000000 not found"), "detail missing: {msg}");
-    assert!(msg.contains("request_id=req-404"), "request_id missing: {msg}");
+    assert!(
+        matches!(err, ClientError::Api { status, .. } if status == StatusCode::NOT_FOUND),
+        "got: {msg}"
+    );
+    assert!(
+        msg.contains("workflow run 00000000-0000-0000-0000-000000000000 not found"),
+        "detail missing: {msg}"
+    );
+    assert!(
+        msg.contains("request_id=req-404"),
+        "request_id missing: {msg}"
+    );
 }

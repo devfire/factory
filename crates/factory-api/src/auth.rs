@@ -1,251 +1,286 @@
-use std::fmt;
-use std::sync::Arc;
+//! Session-token authentication for `/v1/*` plus the fail-closed login
+//! allowlist (spec-multi-tenancy-identity, phase 1).
+//!
+//! `/v1/*` authenticates exclusively via `Authorization: Bearer <cli-kind
+//! session token>` — never via cookie (a bearer header is not an ambient
+//! credential, so no CSRF token/Origin check is needed). Browser sessions
+//! authenticate `/ui/*` and `/auth/*` via the `factory_session` cookie only
+//! (see `factory-web`).
+
+use std::collections::HashSet;
 
 use axum::extract::{Request, State};
 use axum::http::header;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use factory_core::identity::{
+    AuthContext, ExternalMembership, ExternalRole, GroupSync, IdentityStore, SessionKind,
+    TenantRole,
+};
 use factory_core::ids::Sha256Hex;
-use secrecy::{ExposeSecret, SecretString};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
-use thiserror::Error;
 
+use crate::ApiState;
 use crate::error::{ApiError, RequestId};
 
-const MAX_PRINCIPAL_LEN: usize = 64;
-const MIN_TOKEN_LEN: usize = 24;
-
-/// Authenticated caller identity derived from a Bearer API key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Principal(String);
-
-impl Principal {
-    /// Parses a principal identifier.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthConfigError::InvalidPrincipal`] if the trimmed value is empty, longer than
-    /// 64 characters, or contains characters other than ASCII alphanumerics, `-`, `_`, or `.`.
-    pub fn parse(raw: &str) -> Result<Self, AuthConfigError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_PRINCIPAL_LEN {
-            return Err(AuthConfigError::InvalidPrincipal {
-                principal: trimmed.to_owned(),
-            });
-        }
-        if !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            return Err(AuthConfigError::InvalidPrincipal {
-                principal: trimmed.to_owned(),
-            });
-        }
-        Ok(Self(trimmed.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+/// Fail-closed GitHub login allowlist, keyed on immutable numeric ids.
+///
+/// Configured iff `FACTORY_ALLOWED_GITHUB_USER_IDS`,
+/// `FACTORY_ALLOWED_GITHUB_ORG_IDS`, or `FACTORY_ALLOW_ANY_GITHUB_USER=true`
+/// is set; startup refuses to serve logins otherwise.
+#[derive(Debug, Clone, Default)]
+pub struct LoginAllowlist {
+    user_ids: HashSet<String>,
+    org_ids: HashSet<String>,
+    allow_any: bool,
 }
 
-impl fmt::Display for Principal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Errors encountered when loading API key configuration.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum AuthConfigError {
-    #[error("no API keys configured; refusing to start fail-open")]
-    EmptyKeyStore,
-    #[error("malformed API key entry (expected `principal:token`)")]
-    MalformedEntry,
-    #[error("invalid principal `{principal}` (must be 1..=64 ASCII alphanumeric/._- chars)")]
-    InvalidPrincipal { principal: String },
-    #[error("API token for principal `{principal}` is too short (minimum {min} bytes)")]
-    TokenTooShort { principal: String, min: usize },
-    #[error(
-        "duplicate API token for principal `{principal}` (token already assigned to another principal)"
-    )]
-    DuplicateToken { principal: String },
-}
-
-struct ApiKeyEntry {
-    principal: Principal,
-    token_sha256: [u8; 32],
-}
-
-/// Fail-closed store of SHA-256 hashed Bearer API keys with constant-time verification.
-pub struct ApiKeyStore {
-    entries: Vec<ApiKeyEntry>,
-}
-
-impl fmt::Debug for ApiKeyStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ApiKeyStore")
-            .field("key_count", &self.entries.len())
-            .finish()
-    }
-}
-
-impl ApiKeyStore {
-    /// Parses a comma-separated `principal:token` specification and hashes tokens immediately.
-    ///
-    /// Fails closed if the spec is empty or any entry is malformed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthConfigError::EmptyKeyStore`] if no non-empty entries are present,
-    /// [`AuthConfigError::MalformedEntry`] if an entry lacks the `principal:token` separator,
-    /// [`AuthConfigError::InvalidPrincipal`] if a principal fails [`Principal::parse`], or
-    /// [`AuthConfigError::TokenTooShort`] if a token is shorter than the minimum length.
-    pub fn from_spec(spec: &SecretString) -> Result<Self, AuthConfigError> {
-        let mut entries: Vec<ApiKeyEntry> = Vec::new();
-        for raw_entry in spec.expose_secret().split(',') {
-            let trimmed = raw_entry.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some((raw_principal, raw_token)) = trimmed.split_once(':') else {
-                return Err(AuthConfigError::MalformedEntry);
-            };
-            let principal = Principal::parse(raw_principal)?;
-            let token = raw_token.trim();
-            if token.len() < MIN_TOKEN_LEN {
-                return Err(AuthConfigError::TokenTooShort {
-                    principal: principal.0,
-                    min: MIN_TOKEN_LEN,
-                });
-            }
-            let digest = sha256_bytes(token.as_bytes());
-            if entries.iter().any(|e| e.token_sha256 == digest) {
-                return Err(AuthConfigError::DuplicateToken {
-                    principal: principal.0,
-                });
-            }
-            entries.push(ApiKeyEntry {
-                principal,
-                token_sha256: digest,
-            });
-        }
-        if entries.is_empty() {
-            return Err(AuthConfigError::EmptyKeyStore);
-        }
-        Ok(Self { entries })
-    }
-
-    /// Authenticates a Bearer token in constant time across all configured keys.
-    #[must_use]
-    pub fn authenticate(&self, bearer_token: &str) -> Option<Principal> {
-        self.authenticate_with_digest(bearer_token)
-            .map(|(principal, _)| principal)
-    }
-
-    /// Authenticates a Bearer token in constant time and returns its principal along with
-    /// the key's `SHA-256` digest so persisted UI sessions can be bound to the creating key
-    /// and rejected once that key is rotated or removed.
-    #[must_use]
-    pub fn authenticate_with_digest(&self, bearer_token: &str) -> Option<(Principal, Sha256Hex)> {
-        let candidate = sha256_bytes(bearer_token.as_bytes());
-        let mut matched: Option<&Principal> = None;
-        for entry in &self.entries {
-            let eq = entry.token_sha256.ct_eq(&candidate);
-            if bool::from(eq) {
-                matched = Some(&entry.principal);
-            }
-        }
-        matched.map(|principal| {
-            (
-                principal.clone(),
-                Sha256Hex::digest_bytes(bearer_token.as_bytes()),
-            )
-        })
-    }
-
-    /// Returns `true` if `key_sha256` is still loaded in this store for `principal`.
-    ///
-    /// Used when resolving persisted UI sessions so sessions never outlive API key rotation.
-    #[must_use]
-    pub fn is_key_active(&self, principal: &Principal, key_sha256: &Sha256Hex) -> bool {
-        let Ok(raw) = hex::decode(key_sha256.as_str()) else {
-            return false;
+impl LoginAllowlist {
+    /// Parses the env configuration. Id lists are comma-separated numeric
+    /// ids; any non-numeric entry is a hard error (slugs/logins are mutable
+    /// and must never be allowlisted).
+    pub fn parse(
+        user_ids_spec: Option<&str>,
+        org_ids_spec: Option<&str>,
+        allow_any: bool,
+    ) -> Result<Self, String> {
+        let user_ids = parse_id_list(user_ids_spec, "FACTORY_ALLOWED_GITHUB_USER_IDS")?;
+        let org_ids = parse_id_list(org_ids_spec, "FACTORY_ALLOWED_GITHUB_ORG_IDS")?;
+        let allowlist = Self {
+            user_ids,
+            org_ids,
+            allow_any,
         };
-        let Ok(candidate) = <[u8; 32]>::try_from(raw) else {
-            return false;
-        };
-        let mut active = false;
-        for entry in &self.entries {
-            let digest_eq = bool::from(entry.token_sha256.ct_eq(&candidate));
-            if digest_eq && entry.principal == *principal {
-                active = true;
-            }
+        if !allowlist.is_configured() {
+            return Err(
+                "no GitHub login allowlist configured: set FACTORY_ALLOWED_GITHUB_USER_IDS, \
+                 FACTORY_ALLOWED_GITHUB_ORG_IDS, or FACTORY_ALLOW_ANY_GITHUB_USER=true \
+                 (refusing to serve logins fail-open)"
+                    .to_owned(),
+            );
         }
-        active
+        Ok(allowlist)
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    pub fn is_configured(&self) -> bool {
+        self.allow_any || !self.user_ids.is_empty() || !self.org_ids.is_empty()
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub fn allow_any(&self) -> bool {
+        self.allow_any
+    }
+
+    /// Whether this GitHub subject may log in at all (personal tenant).
+    #[must_use]
+    pub fn admits(&self, subject: &str, memberships: &[ExternalMembership]) -> bool {
+        self.allow_any
+            || self.user_ids.contains(subject)
+            || memberships
+                .iter()
+                .any(|m| self.org_ids.contains(&m.external_group_id))
+    }
+
+    /// Whether membership in this group is synced as a tenant.
+    /// A user admitted by user-id alone does not join unlisted org tenants.
+    #[must_use]
+    pub fn admits_group(&self, external_group_id: &str) -> bool {
+        self.allow_any || self.org_ids.contains(external_group_id)
+    }
+
+    /// Group tenants to sync for an admitted login.
+    #[must_use]
+    pub fn admitted_groups(&self, memberships: &[ExternalMembership]) -> Vec<GroupSync> {
+        memberships
+            .iter()
+            .filter(|m| self.admits_group(&m.external_group_id))
+            .map(|m| GroupSync {
+                external_group_id: m.external_group_id.clone(),
+                name: m.name.clone(),
+                role: match m.role {
+                    ExternalRole::Admin => TenantRole::Admin,
+                    ExternalRole::Member => TenantRole::Member,
+                },
+            })
+            .collect()
     }
 }
 
-fn sha256_bytes(input: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(input);
-    hasher.finalize().into()
+fn parse_id_list(spec: Option<&str>, var_name: &str) -> Result<HashSet<String>, String> {
+    let mut ids = HashSet::new();
+    let Some(spec) = spec else {
+        return Ok(ids);
+    };
+    for entry in spec.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if !entry.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "{var_name}: entry `{entry}` is not a numeric id (logins/slugs are mutable and cannot be allowlisted)"
+            ));
+        }
+        ids.insert(entry.to_owned());
+    }
+    Ok(ids)
 }
 
-/// Axum middleware enforcing `Authorization: Bearer <token>` and injecting [`Principal`].
+/// Extracts the raw token from an `Authorization: Bearer <token>` header.
+#[must_use]
+pub fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+/// Hashes a raw session token for store lookup (only hashes are persisted).
+#[must_use]
+pub fn hash_session_token(raw: &str) -> Sha256Hex {
+    Sha256Hex::digest_bytes(raw.as_bytes())
+}
+
+/// Resolves a Bearer CLI session token to an [`AuthContext`].
+/// Returns `None` for missing/unknown/expired/revoked tokens and for
+/// browser-kind sessions (those authenticate via cookie only).
+pub async fn resolve_bearer_session(
+    store: &dyn IdentityStore,
+    raw_token: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<AuthContext> {
+    let resolved = store
+        .resolve_session(&hash_session_token(raw_token), now)
+        .await
+        .ok()??;
+    (resolved.kind == SessionKind::Cli).then(|| resolved.context())
+}
+
+/// Axum middleware enforcing `Authorization: Bearer <cli-session-token>` on
+/// `/v1/*` and injecting [`AuthContext`]. Cookies are never consulted here.
 pub async fn require_bearer_auth(
-    State(keys): State<Arc<ApiKeyStore>>,
+    State(state): State<ApiState>,
     mut req: Request,
     next: Next,
 ) -> Response {
     let request_id = req.extensions().get::<RequestId>().map(|r| r.0.clone());
-
-    let Some(auth_header) = req.headers().get(header::AUTHORIZATION) else {
-        return ApiError::unauthorized("missing Authorization header")
-            .with_request_id(request_id)
-            .into_response();
+    let unauthorized = |message: &str| {
+        ApiError::unauthorized(message)
+            .with_request_id(request_id.clone())
+            .into_response()
     };
 
-    let Ok(auth_str) = auth_header.to_str() else {
-        return ApiError::unauthorized("invalid Authorization header encoding")
-            .with_request_id(request_id)
-            .into_response();
+    let Some(token) = extract_bearer_token(req.headers()) else {
+        return unauthorized("expected `Authorization: Bearer <cli session token>`");
     };
+    match resolve_bearer_session(state.identity_store.as_ref(), &token, state.clock.now()).await {
+        Some(context) => {
+            req.extensions_mut().insert(context);
+            next.run(req).await
+        }
+        None => unauthorized("invalid or expired session token"),
+    }
+}
 
-    let Some(token) = auth_str
-        .strip_prefix("Bearer ")
-        .or_else(|| auth_str.strip_prefix("bearer "))
-    else {
-        return ApiError::unauthorized("expected `Authorization: Bearer <token>`")
-            .with_request_id(request_id)
-            .into_response();
-    };
+#[cfg(test)]
+mod tests {
+    use factory_core::identity::{ExternalIdentity, NewSession, SessionKind};
+    use factory_core::identity_memory::InMemoryIdentityStore;
 
-    let token = token.trim();
-    if token.is_empty() {
-        return ApiError::unauthorized("empty bearer token")
-            .with_request_id(request_id)
-            .into_response();
+    use super::*;
+
+    fn membership(group_id: &str, role: ExternalRole) -> ExternalMembership {
+        ExternalMembership {
+            external_group_id: group_id.to_owned(),
+            name: format!("org-{group_id}"),
+            role,
+        }
     }
 
-    let Some(principal) = keys.authenticate(token) else {
-        return ApiError::unauthorized("invalid API key")
-            .with_request_id(request_id)
-            .into_response();
-    };
+    #[test]
+    fn allowlist_requires_configuration() {
+        assert!(LoginAllowlist::parse(None, None, false).is_err());
+        assert!(LoginAllowlist::parse(Some("123"), None, false).is_ok());
+        assert!(LoginAllowlist::parse(None, Some("456"), false).is_ok());
+        assert!(LoginAllowlist::parse(None, None, true).is_ok());
+    }
 
-    req.extensions_mut().insert(principal);
-    next.run(req).await
+    #[test]
+    fn allowlist_rejects_non_numeric_ids() {
+        assert!(LoginAllowlist::parse(Some("alice"), None, false).is_err());
+        assert!(LoginAllowlist::parse(None, Some("devfire"), false).is_err());
+    }
+
+    #[test]
+    fn allowlist_admission_rules() {
+        let by_user = LoginAllowlist::parse(Some("111"), None, false).unwrap();
+        assert!(by_user.admits("111", &[]));
+        assert!(!by_user.admits("222", &[]));
+        // User-id admission alone does not join org tenants.
+        assert!(
+            by_user
+                .admitted_groups(&[membership("999", ExternalRole::Admin)])
+                .is_empty()
+        );
+
+        let by_org = LoginAllowlist::parse(None, Some("999"), false).unwrap();
+        assert!(by_org.admits("222", &[membership("999", ExternalRole::Member)]));
+        assert!(!by_org.admits("222", &[membership("888", ExternalRole::Member)]));
+        let groups = by_org.admitted_groups(&[membership("999", ExternalRole::Admin)]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].role, TenantRole::Admin);
+
+        let open = LoginAllowlist::parse(None, None, true).unwrap();
+        assert!(open.admits("222", &[]));
+        assert!(open.admits_group("888"));
+    }
+
+    #[tokio::test]
+    async fn bearer_resolution_accepts_cli_kind_only() {
+        let store = InMemoryIdentityStore::new();
+        let now = chrono::Utc::now();
+        let outcome = store
+            .sync_login(
+                "github",
+                &ExternalIdentity {
+                    subject: "42".to_owned(),
+                    login: "alice".to_owned(),
+                    email: None,
+                },
+                &[],
+                now,
+            )
+            .await
+            .unwrap();
+        for (raw, kind, expected) in [
+            ("cli-token", SessionKind::Cli, true),
+            ("browser-token", SessionKind::Browser, false),
+        ] {
+            store
+                .create_session(&NewSession {
+                    token_sha256: hash_session_token(raw),
+                    user_id: outcome.user_id,
+                    tenant_id: outcome.personal_tenant_id,
+                    kind,
+                    expires_at: now + chrono::Duration::hours(1),
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+            let resolved = resolve_bearer_session(&store, raw, now).await;
+            assert_eq!(resolved.is_some(), expected, "{raw}");
+        }
+        assert!(resolve_bearer_session(&store, "nope", now).await.is_none());
+    }
+
+    #[test]
+    fn extract_bearer_is_case_insensitive_on_scheme_only() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer abc".parse().unwrap());
+        assert_eq!(extract_bearer_token(&headers).as_deref(), Some("abc"));
+        headers.insert(header::AUTHORIZATION, "Basic abc".parse().unwrap());
+        assert_eq!(extract_bearer_token(&headers), None);
+    }
 }

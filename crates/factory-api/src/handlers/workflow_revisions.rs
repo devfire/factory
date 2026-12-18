@@ -9,13 +9,13 @@ use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::auth::Principal;
 use crate::dto::{
     CreateWorkflowRevisionApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT, MAX_WORKFLOWS_LIST_LIMIT,
     WorkflowRevisionListResponse, WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
 };
 use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::{ApiJson, extract_idempotency_key};
+use factory_core::identity::AuthContext;
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListRevisionsQuery {
@@ -101,20 +101,20 @@ pub async fn list_workflow_revisions(
 )]
 pub async fn create_workflow_revision(
     State(state): State<ApiState>,
-    Extension(principal): Extension<Principal>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreateWorkflowRevisionApiRequest>,
 ) -> Result<Response, ApiError> {
     let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
-    let domain_req = body
-        .into_domain()
-        .map_err(|e| ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone())))?;
+    let domain_req = body.into_domain().map_err(|e| {
+        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
+    })?;
     let outcome = state
         .workflow_store
         .create_workflow_revision_idempotent(
-            principal.as_str(),
+            auth.actor_label(),
             WorkflowId::from_uuid(workflow_id),
             &key,
             &domain_req,

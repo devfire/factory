@@ -1,7 +1,7 @@
+use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use factory_core::ids::RunId;
 use factory_core::model::IdempotentOutcome;
 use serde::Deserialize;
@@ -9,7 +9,6 @@ use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::auth::Principal;
 use crate::dto::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT, EventListResponse,
     EventResponse, MAX_EVENTS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT, RunDetailResponse, RunListResponse,
@@ -17,6 +16,7 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::{ApiJson, extract_idempotency_key};
+use factory_core::identity::AuthContext;
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListRunsQuery {
@@ -69,7 +69,7 @@ pub struct ListEventsQuery {
 )]
 pub async fn create_run(
     State(state): State<ApiState>,
-    Extension(principal): Extension<Principal>,
+    Extension(auth): Extension<AuthContext>,
     Extension(RequestId(req_id)): Extension<RequestId>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreateRunApiRequest>,
@@ -77,11 +77,13 @@ pub async fn create_run(
     let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
     let domain_req = body
         .into_domain(state.config.allow_local_repos)
-        .map_err(|e| ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone())))?;
+        .map_err(|e| {
+            ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
+        })?;
 
     let outcome = state
         .run_store
-        .create_run_idempotent(principal.as_str(), &key, &domain_req, state.clock.now())
+        .create_run_idempotent(auth.actor_label(), &key, &domain_req, state.clock.now())
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 
@@ -118,10 +120,10 @@ pub async fn list_runs(
 ) -> Result<Json<RunListResponse>, ApiError> {
     let limit = query.limit.unwrap_or(DEFAULT_RUNS_LIST_LIMIT);
     if limit == 0 || limit > MAX_RUNS_LIST_LIMIT {
-        return Err(ApiError::unprocessable(format!(
-            "limit must be in 1..={MAX_RUNS_LIST_LIMIT}"
-        ))
-        .with_request_id(Some(req_id)));
+        return Err(
+            ApiError::unprocessable(format!("limit must be in 1..={MAX_RUNS_LIST_LIMIT}"))
+                .with_request_id(Some(req_id)),
+        );
     }
 
     let runs = state
@@ -215,9 +217,7 @@ pub async fn list_events(
 ) -> Result<Json<EventListResponse>, ApiError> {
     let after_seq = query.after_seq.unwrap_or(0);
     if after_seq < 0 {
-        return Err(
-            ApiError::unprocessable("after_seq must be >= 0").with_request_id(Some(req_id)),
-        );
+        return Err(ApiError::unprocessable("after_seq must be >= 0").with_request_id(Some(req_id)));
     }
     let limit = query.limit.unwrap_or(DEFAULT_EVENTS_LIST_LIMIT);
     if limit == 0 || limit > MAX_EVENTS_LIST_LIMIT {

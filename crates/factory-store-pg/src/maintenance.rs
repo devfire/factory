@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::identity::IdentityStore;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
 use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunStatus};
 use factory_core::ports::SweepReport;
@@ -29,7 +30,7 @@ impl PgStore {
             .await?;
         self.enforce_wall_clock_deadlines(now, limit, &mut report)
             .await?;
-        report.expired_sessions = self.purge_expired_sessions_impl(now, limit).await?;
+        report.expired_sessions = self.purge_identity_transients(now, batch_limit).await?;
         report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
 
         Ok(report)
@@ -46,12 +47,10 @@ impl PgStore {
         limit: i64,
     ) -> Result<u64, StoreError> {
         // `checked_sub_signed` overflow: prune nothing rather than everything.
-        let Some(completed_before) = now.checked_sub_signed(IDEMPOTENCY_COMPLETED_RETENTION)
-        else {
+        let Some(completed_before) = now.checked_sub_signed(IDEMPOTENCY_COMPLETED_RETENTION) else {
             return Ok(0);
         };
-        let Some(abandoned_before) = now.checked_sub_signed(IDEMPOTENCY_ABANDONED_RETENTION)
-        else {
+        let Some(abandoned_before) = now.checked_sub_signed(IDEMPOTENCY_ABANDONED_RETENTION) else {
             return Ok(0);
         };
         let clamped = limit.clamp(1, 500);
@@ -313,10 +312,7 @@ impl PgStore {
         for run_uuid in runs {
             let mut attempt: u8 = 0;
             loop {
-                match self
-                    .enforce_one_wall_clock_deadline(now, run_uuid)
-                    .await
-                {
+                match self.enforce_one_wall_clock_deadline(now, run_uuid).await {
                     Ok(false) => break,
                     Ok(true) => {
                         report.timed_out_runs += 1;
@@ -402,7 +398,15 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        push_event_tx(&mut tx, rid, None, "RunTimedOut", serde_json::json!({"reason": "wall_clock_deadline_exceeded"}), now).await?;
+        push_event_tx(
+            &mut tx,
+            rid,
+            None,
+            "RunTimedOut",
+            serde_json::json!({"reason": "wall_clock_deadline_exceeded"}),
+            now,
+        )
+        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(true)
     }

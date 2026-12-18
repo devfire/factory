@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use factory_api::auth::ApiKeyStore;
+use factory_api::auth::LoginAllowlist;
+use factory_api::github::GithubProvider;
 use factory_api::{
     ApiConfig, ApiState, ReadinessCheck, build_router, serve_with_graceful_shutdown,
 };
 use factory_core::error::StoreError;
+use factory_core::identity::{IdentityStore, TenantRole};
 use factory_core::ids::WorkerId;
 use factory_core::ports::SystemClock;
 use factory_core::worker::{Worker, WorkerConfig};
@@ -62,6 +64,38 @@ async fn connect_pg_store(database_url: &str, auto_migrate: bool) -> Result<Arc<
     Ok(Arc::new(store))
 }
 
+/// `factory tenant grant` — offline break-glass grant (DB-only, no HTTP).
+pub(crate) async fn run_tenant_grant(
+    database_url: &str,
+    tenant_ref: &str,
+    github_user_id: &str,
+    role: &str,
+) -> Result<()> {
+    let role = TenantRole::parse(role.trim().to_ascii_lowercase().as_str())
+        .with_context(|| format!("invalid role `{role}` (expected owner, admin, or member)"))?;
+    let subject = github_user_id.trim();
+    if subject.is_empty() || !subject.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!(
+            "--github-user-id must be a numeric GitHub user id (logins are mutable and cannot be granted)"
+        );
+    }
+    let store = connect_pg_store(database_url, true).await?;
+    let user_id = store
+        .grant_tenant_access(
+            tenant_ref,
+            "github",
+            subject,
+            role,
+            factory_core::ports::Clock::now(&SystemClock),
+        )
+        .await
+        .context("tenant grant failed")?;
+    println!(
+        "Granted {role:?} on tenant `{tenant_ref}` to GitHub user {subject} (user_id {user_id})"
+    );
+    Ok(())
+}
+
 pub(crate) async fn run_migrate(database_url: &str) -> Result<()> {
     connect_pg_store(database_url, true).await?;
     info!("migrations applied successfully");
@@ -75,10 +109,31 @@ fn build_http_router(
     draining: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> Result<axum::Router> {
-    let api_keys = Arc::new(
-        ApiKeyStore::from_spec(&SecretString::from(opts.api_keys.clone()))
-            .context("invalid or empty FACTORY_API_KEYS (refusing to start fail-open)")?,
+    let allowlist = Arc::new(
+        LoginAllowlist::parse(
+            opts.allowed_github_user_ids.as_deref(),
+            opts.allowed_github_org_ids.as_deref(),
+            opts.allow_any_github_user,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!("invalid GitHub login allowlist: {e} (refusing to start fail-open)")
+        })?,
     );
+    if allowlist.allow_any() {
+        warn!(
+            "FACTORY_ALLOW_ANY_GITHUB_USER=true: open registration — any GitHub user can log in and create a personal tenant"
+        );
+    }
+    let github_client_id = opts
+        .github_client_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .context("missing FACTORY_GITHUB_CLIENT_ID (refusing to start without GitHub OAuth)")?;
+    let github_client_secret = opts
+        .github_client_secret
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .context("missing FACTORY_GITHUB_CLIENT_SECRET (refusing to start without GitHub OAuth)")?;
     if !opts.bind.ip().is_loopback() {
         warn!(bind = %opts.bind, "binding plaintext HTTP server to non-loopback; terminate TLS in front");
         if opts.allow_local_repos {
@@ -104,11 +159,15 @@ fn build_http_router(
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
-        session_store: store.clone(),
+        identity_store: store.clone(),
+        identity_provider: Arc::new(GithubProvider::new(
+            github_client_id,
+            SecretString::from(github_client_secret),
+        )),
+        allowlist,
         workflow_store: store.clone(),
         clock,
         readiness: Arc::new(PgStoreReadiness(store)),
-        api_keys,
         config,
         draining,
     };

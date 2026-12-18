@@ -1,6 +1,9 @@
 pub mod dsl_exec;
 pub mod error;
 pub mod forge;
+pub mod identity;
+pub mod identity_memory;
+pub mod identity_seed;
 pub mod ids;
 pub mod model;
 pub mod ports;

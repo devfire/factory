@@ -1,0 +1,203 @@
+//! Shared row types and transactional helpers for the identity store.
+
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::identity::{NewSession, SessionKind, TenantMembershipInfo, TenantRole};
+use sqlx::{FromRow, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::db::map_sqlx_err;
+
+pub(crate) fn backend(message: impl Into<String>) -> StoreError {
+    StoreError::Backend {
+        message: message.into(),
+        source: None,
+    }
+}
+
+pub(crate) fn parse_role(raw: &str) -> Result<TenantRole, StoreError> {
+    TenantRole::parse(raw).ok_or_else(|| backend(format!("unknown tenant role: {raw}")))
+}
+
+pub(crate) fn parse_kind(raw: &str) -> Result<SessionKind, StoreError> {
+    SessionKind::parse(raw).ok_or_else(|| backend(format!("unknown session kind: {raw}")))
+}
+
+#[derive(FromRow)]
+pub(crate) struct ResolvedRow {
+    pub(crate) user_id: Uuid,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) tenant_slug: String,
+    pub(crate) role: String,
+    pub(crate) login: String,
+    pub(crate) kind: String,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+#[derive(FromRow)]
+pub(crate) struct MembershipRow {
+    pub(crate) tenant_id: Uuid,
+    pub(crate) slug: String,
+    pub(crate) display_name: String,
+    pub(crate) kind: String,
+    pub(crate) role: String,
+}
+
+impl From<MembershipRow> for TenantMembershipInfo {
+    fn from(row: MembershipRow) -> Self {
+        // Role strings are validated on write (DB CHECK constraint); the
+        // fallback is unreachable in practice, not a silent default.
+        Self {
+            tenant_id: row.tenant_id,
+            slug: row.slug,
+            display_name: row.display_name,
+            kind: row.kind,
+            role: TenantRole::parse(&row.role).unwrap_or(TenantRole::Member),
+        }
+    }
+}
+
+#[derive(FromRow)]
+pub(crate) struct DeviceCodeRow {
+    pub(crate) user_code: String,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) interval_secs: i32,
+    pub(crate) next_poll_at: DateTime<Utc>,
+    pub(crate) authorized_at: Option<DateTime<Utc>>,
+    pub(crate) consumed_at: Option<DateTime<Utc>>,
+    pub(crate) user_id: Option<Uuid>,
+    pub(crate) tenant_id: Option<Uuid>,
+}
+
+/// Finds or creates the user for (`provider`, `subject`), updating the
+/// login snapshot when `login` is `Some`. Caller holds a transaction.
+pub(crate) async fn ensure_identity(
+    tx: &mut Transaction<'_, Postgres>,
+    provider: &str,
+    subject: &str,
+    login: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Uuid, StoreError> {
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM identities WHERE provider = $1 AND external_subject = $2",
+    )
+    .bind(provider)
+    .bind(subject)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    if let Some(user_id) = existing {
+        if let Some(login) = login {
+            sqlx::query(
+                "UPDATE identities SET external_login = $3 \
+                 WHERE provider = $1 AND external_subject = $2",
+            )
+            .bind(provider)
+            .bind(subject)
+            .bind(login)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        return Ok(user_id);
+    }
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, created_at) VALUES ($1, $2)")
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    sqlx::query(
+        "INSERT INTO identities (provider, external_subject, user_id, external_login) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(provider)
+    .bind(subject)
+    .bind(user_id)
+    .bind(login)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(user_id)
+}
+
+/// Creates the tenant for `slug` if absent and returns its id.
+pub(crate) async fn ensure_tenant(
+    tx: &mut Transaction<'_, Postgres>,
+    slug: &str,
+    display_name: &str,
+    kind: &str,
+    source_provider: Option<&str>,
+    source_external_group_id: Option<&str>,
+) -> Result<Uuid, StoreError> {
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO tenants (id, slug, display_name, kind, source_provider, source_external_group_id) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (slug) DO NOTHING RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(slug)
+    .bind(display_name)
+    .bind(kind)
+    .bind(source_provider)
+    .bind(source_external_group_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    if let Some(id) = inserted {
+        return Ok(id);
+    }
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM tenants WHERE slug = $1")
+        .bind(slug)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| backend("tenant insert conflicted but row missing"))
+}
+
+pub(crate) async fn upsert_membership(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    role: TenantRole,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO tenant_memberships (tenant_id, user_id, role, synced_at) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (tenant_id, user_id) \
+         DO UPDATE SET role = EXCLUDED.role, synced_at = EXCLUDED.synced_at",
+    )
+    .bind(tenant_id)
+    .bind(user_id)
+    .bind(role.as_str())
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+pub(crate) async fn insert_session(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &NewSession,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO sessions (token_sha256, user_id, tenant_id, kind, expires_at, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(session.token_sha256.as_str())
+    .bind(session.user_id)
+    .bind(session.tenant_id)
+    .bind(session.kind.as_str())
+    .bind(session.expires_at)
+    .bind(session.created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+pub(crate) const MEMBERSHIP_ORDER: &str =
+    "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, slug ASC";

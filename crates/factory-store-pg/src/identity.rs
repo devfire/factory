@@ -1,0 +1,478 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use factory_core::error::StoreError;
+use factory_core::identity::{
+    ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync, IdentityStore,
+    NewAuthRequest, NewDeviceCode, NewSession, ResolvedSession, SyncOutcome, TenantMembershipInfo,
+    TenantRole,
+};
+use factory_core::ids::Sha256Hex;
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::PgStore;
+use crate::db::map_sqlx_err;
+
+use crate::identity_helpers::{
+    DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, ResolvedRow, backend, ensure_identity,
+    ensure_tenant, insert_session, parse_kind, parse_role, upsert_membership,
+};
+
+#[async_trait]
+impl IdentityStore for PgStore {
+    async fn sync_login(
+        &self,
+        provider: &str,
+        identity: &ExternalIdentity,
+        groups: &[GroupSync],
+        now: DateTime<Utc>,
+    ) -> Result<SyncOutcome, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        let user_id = ensure_identity(
+            &mut tx,
+            provider,
+            &identity.subject,
+            Some(&identity.login),
+            now,
+        )
+        .await?;
+
+        // Personal tenant (owner membership).
+        let personal_slug = format!("{provider}-user-{}", identity.subject);
+        let personal_tenant_id = ensure_tenant(
+            &mut tx,
+            &personal_slug,
+            &identity.login,
+            "personal",
+            Some(provider),
+            Some(&identity.subject),
+        )
+        .await?;
+        upsert_membership(&mut tx, personal_tenant_id, user_id, TenantRole::Owner, now).await?;
+
+        // Remove stale group memberships for this provider (tenant rows stay).
+        let wanted: Vec<&str> = groups
+            .iter()
+            .map(|g| g.external_group_id.as_str())
+            .collect();
+        sqlx::query(
+            "DELETE FROM tenant_memberships \
+             WHERE user_id = $1 AND tenant_id IN ( \
+                 SELECT id FROM tenants \
+                 WHERE kind = 'group' AND source_provider = $2 \
+                   AND NOT (source_external_group_id = ANY($3::text[])) \
+             )",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(&wanted)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        for group in groups {
+            let slug = format!("{provider}-org-{}", group.external_group_id);
+            let tenant_id = ensure_tenant(
+                &mut tx,
+                &slug,
+                &group.name,
+                "group",
+                Some(provider),
+                Some(&group.external_group_id),
+            )
+            .await?;
+            upsert_membership(&mut tx, tenant_id, user_id, group.role, now).await?;
+        }
+
+        let rows = sqlx::query_as::<_, MembershipRow>(&format!(
+            "SELECT m.tenant_id, t.slug, t.display_name, t.kind, m.role \
+                 FROM tenant_memberships m JOIN tenants t ON t.id = m.tenant_id \
+                 WHERE m.user_id = $1 {MEMBERSHIP_ORDER}"
+        ))
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let memberships: Vec<TenantMembershipInfo> = rows.into_iter().map(Into::into).collect();
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(SyncOutcome {
+            user_id,
+            personal_tenant_id,
+            memberships,
+        })
+    }
+
+    async fn resolve_session(
+        &self,
+        token_sha256: &Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ResolvedSession>, StoreError> {
+        let row = sqlx::query_as::<_, ResolvedRow>(
+            "SELECT s.user_id, s.tenant_id, t.slug AS tenant_slug, m.role, s.kind, s.expires_at, \
+                    COALESCE((SELECT i.external_login FROM identities i \
+                              WHERE i.user_id = s.user_id \
+                              ORDER BY i.provider ASC LIMIT 1), '') AS login \
+             FROM sessions s \
+             JOIN tenant_memberships m ON m.tenant_id = s.tenant_id AND m.user_id = s.user_id \
+             JOIN tenants t ON t.id = s.tenant_id \
+             WHERE s.token_sha256 = $1 AND s.revoked_at IS NULL AND s.expires_at > $2",
+        )
+        .bind(token_sha256.as_str())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ResolvedSession {
+            user_id: row.user_id,
+            tenant_id: row.tenant_id,
+            tenant_slug: row.tenant_slug,
+            role: parse_role(&row.role)?,
+            login: row.login,
+            kind: parse_kind(&row.kind)?,
+            expires_at: row.expires_at,
+        }))
+    }
+
+    async fn create_session(&self, session: &NewSession) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        insert_session(&mut tx, session).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn revoke_session(
+        &self,
+        token_sha256: &Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE sessions SET revoked_at = $2 WHERE token_sha256 = $1")
+            .bind(token_sha256.as_str())
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn rotate_session(
+        &self,
+        old_token_sha256: &Sha256Hex,
+        new_session: &NewSession,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let old_user: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM sessions \
+             WHERE token_sha256 = $1 AND revoked_at IS NULL AND expires_at > $2 \
+             FOR UPDATE",
+        )
+        .bind(old_token_sha256.as_str())
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(old_user_id) = old_user else {
+            return Err(backend("session not found"));
+        };
+        if old_user_id != new_session.user_id {
+            return Err(backend("not a tenant member"));
+        }
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tenant_memberships \
+             WHERE tenant_id = $1 AND user_id = $2)",
+        )
+        .bind(new_session.tenant_id)
+        .bind(new_session.user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if !is_member {
+            return Err(backend("not a tenant member"));
+        }
+        sqlx::query("UPDATE sessions SET revoked_at = $2 WHERE token_sha256 = $1")
+            .bind(old_token_sha256.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        insert_session(&mut tx, new_session).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn create_auth_request(&self, request: &NewAuthRequest) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO oauth_auth_requests (state_sha256, code_verifier, next, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(request.state_sha256.as_str())
+        .bind(&request.code_verifier)
+        .bind(&request.next)
+        .bind(request.expires_at)
+        .bind(request.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn consume_auth_request(
+        &self,
+        state_sha256: &Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ConsumedAuthRequest>, StoreError> {
+        #[derive(FromRow)]
+        struct ConsumedRow {
+            code_verifier: String,
+            next: String,
+        }
+        let row = sqlx::query_as::<_, ConsumedRow>(
+            "DELETE FROM oauth_auth_requests \
+             WHERE state_sha256 = $1 AND expires_at > $2 \
+             RETURNING code_verifier, next",
+        )
+        .bind(state_sha256.as_str())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row.map(|r| ConsumedAuthRequest {
+            code_verifier: r.code_verifier,
+            next: r.next,
+        }))
+    }
+
+    async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO oauth_device_codes \
+                 (device_code_sha256, user_code, interval_secs, next_poll_at, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(code.device_code_sha256.as_str())
+        .bind(&code.user_code)
+        .bind(i32::try_from(code.interval_secs).map_err(|_| backend("interval_secs out of range"))?)
+        .bind(code.next_poll_at)
+        .bind(code.expires_at)
+        .bind(code.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn get_device_code_by_user_code(
+        &self,
+        user_code: &str,
+    ) -> Result<Option<DeviceCodeInfo>, StoreError> {
+        let row = sqlx::query_as::<_, DeviceCodeRow>(
+            "SELECT user_code, expires_at, interval_secs, next_poll_at, \
+                    authorized_at, consumed_at, user_id, tenant_id \
+             FROM oauth_device_codes WHERE user_code = $1",
+        )
+        .bind(user_code)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row.map(|r| DeviceCodeInfo {
+            user_code: r.user_code,
+            expires_at: r.expires_at,
+            authorized_at: r.authorized_at,
+            consumed_at: r.consumed_at,
+            user_id: r.user_id,
+            tenant_id: r.tenant_id,
+        }))
+    }
+
+    async fn authorize_device_code(
+        &self,
+        user_code: &str,
+        user_id: Uuid,
+        tenant_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let res = sqlx::query(
+            "UPDATE oauth_device_codes \
+             SET authorized_at = $2, user_id = $3, tenant_id = $4 \
+             WHERE user_code = $1 AND consumed_at IS NULL \
+               AND expires_at > $2 AND authorized_at IS NULL",
+        )
+        .bind(user_code)
+        .bind(now)
+        .bind(user_id)
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn poll_device_code(
+        &self,
+        device_code_sha256: &Sha256Hex,
+        new_session: &NewSession,
+        now: DateTime<Utc>,
+    ) -> Result<DevicePoll, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let row = sqlx::query_as::<_, DeviceCodeRow>(
+            "SELECT user_code, expires_at, interval_secs, next_poll_at, \
+                    authorized_at, consumed_at, user_id, tenant_id \
+             FROM oauth_device_codes WHERE device_code_sha256 = $1 FOR UPDATE",
+        )
+        .bind(device_code_sha256.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(row) = row else {
+            return Ok(DevicePoll::Unknown);
+        };
+        // Consumed is checked before expiry: a consumed code stays consumed.
+        if row.consumed_at.is_some() {
+            return Ok(DevicePoll::Consumed);
+        }
+        if row.expires_at <= now {
+            return Ok(DevicePoll::Expired);
+        }
+        if row.authorized_at.is_some() {
+            let mut session = new_session.clone();
+            session.user_id = row.user_id.unwrap_or(new_session.user_id);
+            session.tenant_id = row.tenant_id.unwrap_or(new_session.tenant_id);
+            insert_session(&mut tx, &session).await?;
+            sqlx::query(
+                "UPDATE oauth_device_codes SET consumed_at = $2 WHERE device_code_sha256 = $1",
+            )
+            .bind(device_code_sha256.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(DevicePoll::Authorized);
+        }
+        if now < row.next_poll_at {
+            let interval_secs = i64::from((row.interval_secs * 2).min(60));
+            let next_poll_at = now + Duration::seconds(interval_secs);
+            sqlx::query(
+                "UPDATE oauth_device_codes SET interval_secs = $2, next_poll_at = $3 \
+                 WHERE device_code_sha256 = $1",
+            )
+            .bind(device_code_sha256.as_str())
+            .bind(i32::try_from(interval_secs).map_err(|_| backend("interval_secs out of range"))?)
+            .bind(next_poll_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(DevicePoll::SlowDown { interval_secs });
+        }
+        let next_poll_at = now + Duration::seconds(i64::from(row.interval_secs));
+        sqlx::query(
+            "UPDATE oauth_device_codes SET next_poll_at = $2 WHERE device_code_sha256 = $1",
+        )
+        .bind(device_code_sha256.as_str())
+        .bind(next_poll_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(DevicePoll::Pending)
+    }
+
+    async fn list_user_tenants(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<TenantMembershipInfo>, StoreError> {
+        let rows = sqlx::query_as::<_, MembershipRow>(&format!(
+            "SELECT m.tenant_id, t.slug, t.display_name, t.kind, m.role \
+                 FROM tenant_memberships m JOIN tenants t ON t.id = m.tenant_id \
+                 WHERE m.user_id = $1 {MEMBERSHIP_ORDER}"
+        ))
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn grant_tenant_access(
+        &self,
+        tenant_ref: &str,
+        provider: &str,
+        subject: &str,
+        role: TenantRole,
+        now: DateTime<Utc>,
+    ) -> Result<Uuid, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let tenant_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM tenants WHERE slug = $1 OR id::text = $1 ORDER BY slug ASC LIMIT 1",
+        )
+        .bind(tenant_ref)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(tenant_id) = tenant_id else {
+            return Err(backend("tenant not found"));
+        };
+        // Keep the existing user for this identity if there is one; only a
+        // first-ever grant creates a user (login snapshot stays NULL).
+        let user_id = ensure_identity(&mut tx, provider, subject, None, now).await?;
+        upsert_membership(&mut tx, tenant_id, user_id, role, now).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(user_id)
+    }
+
+    async fn purge_identity_transients(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let clamped = i64::from(limit).clamp(1, 500);
+        let sessions = sqlx::query(
+            "DELETE FROM sessions \
+             WHERE token_sha256 IN ( \
+                 SELECT token_sha256 FROM sessions \
+                 WHERE expires_at <= $1 \
+                 ORDER BY expires_at ASC \
+                 LIMIT $2 \
+             )",
+        )
+        .bind(now)
+        .bind(clamped)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "DELETE FROM oauth_auth_requests \
+             WHERE state_sha256 IN ( \
+                 SELECT state_sha256 FROM oauth_auth_requests \
+                 WHERE expires_at <= $1 \
+                 ORDER BY expires_at ASC \
+                 LIMIT $2 \
+             )",
+        )
+        .bind(now)
+        .bind(clamped)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "DELETE FROM oauth_device_codes \
+             WHERE device_code_sha256 IN ( \
+                 SELECT device_code_sha256 FROM oauth_device_codes \
+                 WHERE expires_at <= $1 \
+                 ORDER BY expires_at ASC \
+                 LIMIT $2 \
+             )",
+        )
+        .bind(now)
+        .bind(clamped)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(sessions.rows_affected())
+    }
+}

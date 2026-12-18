@@ -1,8 +1,10 @@
 pub mod auth;
 pub mod client;
+pub mod client_auth;
 mod client_workflows;
 pub mod dto;
 pub mod error;
+pub mod github;
 pub mod handlers;
 pub mod middleware;
 pub mod openapi;
@@ -20,7 +22,8 @@ use axum::http::header;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
-use factory_core::ports::{ArtifactStore, Clock, RunStore, SessionStore, WorkflowStore};
+use factory_core::identity::{IdentityProvider, IdentityStore};
+use factory_core::ports::{ArtifactStore, Clock, RunStore, WorkflowStore};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -36,9 +39,11 @@ use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::{ApiKeyStore, require_bearer_auth};
+use crate::auth::{LoginAllowlist, require_bearer_auth};
 use crate::error::{ApiError, RequestId};
-use crate::handlers::{approvals, artifacts, health, runs, workflow_revisions, workflows};
+use crate::handlers::{
+    approvals, artifacts, health, identity, runs, workflow_revisions, workflows,
+};
 use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
 };
@@ -79,11 +84,12 @@ impl Default for ApiConfig {
 pub struct ApiState {
     pub run_store: Arc<dyn RunStore>,
     pub artifact_store: Arc<dyn ArtifactStore>,
-    pub session_store: Arc<dyn SessionStore>,
+    pub identity_store: Arc<dyn IdentityStore>,
+    pub identity_provider: Arc<dyn IdentityProvider>,
+    pub allowlist: Arc<LoginAllowlist>,
     pub workflow_store: Arc<dyn WorkflowStore>,
     pub clock: Arc<dyn Clock>,
     pub readiness: Arc<dyn ReadinessCheck>,
-    pub api_keys: Arc<ApiKeyStore>,
     pub config: ApiConfig,
     pub draining: Arc<AtomicBool>,
 }
@@ -99,7 +105,7 @@ pub enum ServeError {
 
 /// Builds the Axum router and the generated `OpenAPI` 3.1.0 specification atomically via `utoipa-axum`.
 pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::OpenApi) {
-    let api_keys = Arc::clone(&state.api_keys);
+    let auth_state = state.clone();
     let max_concurrency = state.config.max_concurrency.max(1);
     let request_timeout = state.config.request_timeout;
 
@@ -112,7 +118,10 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(artifacts::list_artifacts))
         .routes(routes!(artifacts::download_artifact))
         .routes(routes!(workflows::validate_workflow))
-        .routes(routes!(workflows::create_workflow, workflows::list_workflows))
+        .routes(routes!(
+            workflows::create_workflow,
+            workflows::list_workflows
+        ))
         .routes(routes!(
             workflows::get_workflow,
             workflows::update_workflow,
@@ -122,6 +131,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             workflow_revisions::list_workflow_revisions,
             workflow_revisions::create_workflow_revision
         ))
+        .routes(routes!(identity::me))
         .routes(routes!(workflow_revisions::get_workflow_revision))
         .split_for_parts();
     let (health_router, health_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
@@ -136,16 +146,16 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
 
     let v1_protected = v1_router
         .with_state(state.clone())
-        .route_layer(axum_mw::from_fn_with_state(api_keys, require_bearer_auth));
+        .route_layer(axum_mw::from_fn_with_state(auth_state, require_bearer_auth));
 
     let spec_yaml = Arc::new(
         serde_saphyr::to_string(&openapi)
             .unwrap_or_else(|e| format!("# OpenAPI YAML serialization failed: {e}\n")),
     );
-    let spec_json = Arc::new(
-        serde_json::to_string_pretty(&openapi)
-            .unwrap_or_else(|e| format!("{{\"error\":\"OpenAPI JSON serialization failed: {e}\"}}")),
-    );
+    let spec_json =
+        Arc::new(serde_json::to_string_pretty(&openapi).unwrap_or_else(|e| {
+            format!("{{\"error\":\"OpenAPI JSON serialization failed: {e}\"}}")
+        }));
 
     // Health probes stay outside the shared load-shed/concurrency/timeout pool:
     // an unauthenticated flood (or a slow /readyz DB ping) must not shed
@@ -224,7 +234,11 @@ pub async fn serve_with_graceful_shutdown(
     let shutdown_draining = Arc::clone(&draining);
     let shutdown_cancel = cancel.clone();
 
-    let server = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         shutdown_cancel.cancelled().await;
         shutdown_draining.store(true, Ordering::Release);
         info!("shutdown signal received; readiness flipped to 503, draining in-flight requests");

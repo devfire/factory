@@ -59,6 +59,25 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+  /v1/me:
+    get:
+      tags:
+      - identity
+      summary: Returns the caller's user/tenant/role for the Bearer CLI session.
+      operationId: me
+      responses:
+        "200":
+          description: Authenticated caller identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeResponse"
+        "401":
+          description: Missing or invalid session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
   /v1/runs:
     get:
       tags:
@@ -1300,6 +1319,28 @@ components:
       properties:
         status:
           type: string
+    MeResponse:
+      type: object
+      description: "`GET /v1/me` response: the authenticated user, active tenant, and role."
+      required:
+      - user_id
+      - login
+      - tenant_id
+      - tenant_slug
+      - role
+      properties:
+        login:
+          type: string
+        role:
+          type: string
+        tenant_id:
+          type: string
+          format: uuid
+        tenant_slug:
+          type: string
+        user_id:
+          type: string
+          format: uuid
     NodePositionDto:
       type: object
       description: 2D node position in the visual workflow editor.
@@ -1863,8 +1904,8 @@ components:
     bearer:
       type: http
       scheme: bearer
-      bearerFormat: API Key
-      description: "Bearer API key mapped to an authenticated principal (`Authorization: Bearer <token>`)."
+      bearerFormat: CLI session token
+      description: "Bearer CLI session token from `factory login` (`Authorization: Bearer <token>`). Browser cookies never authenticate `/v1/*`."
 tags:
 - name: health
   description: Liveness/readiness probes and API specification
@@ -1876,3 +1917,5 @@ tags:
   description: Artifact metadata listing and raw downloads
 - name: workflows
   description: First-class revisioned workflows, DSL validation, and canonical hashing
+- name: identity
+  description: Authenticated caller identity (user, tenant, role)

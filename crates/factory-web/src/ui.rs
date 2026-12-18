@@ -2,25 +2,27 @@ use askama::Template;
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use factory_api::auth::Principal;
 use factory_api::error::ApiError;
+use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RunId};
 use factory_core::model::{ApprovalDecision, ApprovalStatus, CostUsd, RunStatus, WorkflowRun};
-use factory_dsl::{IdempotencyMode, NetworkPolicy, StateDef, TaskAction, WorkflowDef, WorkspaceAccess};
+use factory_dsl::{
+    IdempotencyMode, NetworkPolicy, StateDef, TaskAction, WorkflowDef, WorkspaceAccess,
+};
 use pulldown_cmark::{Options, Parser, html};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::{CsrfToken, csrf_matches};
 use crate::WebState;
+use crate::auth::{CsrfToken, csrf_matches};
 
 mod workflow;
 mod workflows;
+use workflow::{Pipeline, Status};
 pub use workflows::{
     SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_detail,
     workflow_edit, workflow_new, workflow_snapshot, workflow_validate, workflows,
 };
-use workflow::{Pipeline, Status};
 
 const MAX_UI_RUNS: u32 = 50;
 /// `PgStore::list_runs` caps at 500; scanning that window finds every distinct
@@ -37,7 +39,13 @@ impl SanitizedHtml {
     #[must_use]
     pub fn from_markdown(markdown: &str) -> Self {
         let mut raw = String::new();
-        html::push_html(&mut raw, Parser::new_ext(markdown, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH));
+        html::push_html(
+            &mut raw,
+            Parser::new_ext(
+                markdown,
+                Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+            ),
+        );
         Self(ammonia::clean(&raw))
     }
 
@@ -76,7 +84,11 @@ struct TaskRow {
     status: Status,
     lease_owner: String,
 }
-struct EventRow { seq: i64, event_type: String, created_at: String }
+struct EventRow {
+    seq: i64,
+    event_type: String,
+    created_at: String,
+}
 
 #[derive(Template)]
 #[template(path = "index.html")]
@@ -155,7 +167,9 @@ fn internal_error(detail: &str) -> ApiError {
 }
 
 fn render_html<T: Template>(tmpl: &T) -> Result<Response, ApiError> {
-    let body = tmpl.render().map_err(|_| internal_error("failed to render HTML template"))?;
+    let body = tmpl
+        .render()
+        .map_err(|_| internal_error("failed to render HTML template"))?;
     Ok((StatusCode::OK, Html(body)).into_response())
 }
 
@@ -171,16 +185,23 @@ fn state_kind(state: &StateDef) -> &'static str {
 }
 
 fn state_rows(def: &WorkflowDef) -> Vec<WorkflowStateRow> {
-    def.states.iter().map(|(name, state)| {
-        let targets = factory_dsl::validate::outgoing_targets(state);
-        WorkflowStateRow {
-            name: name.clone(),
-            kind: state_kind(state),
-            is_start: *name == def.start_at,
-            targets: if targets.is_empty() { "— (terminal)".to_owned() } else { targets.join(", ") },
-            details: state_details(state),
-        }
-    }).collect()
+    def.states
+        .iter()
+        .map(|(name, state)| {
+            let targets = factory_dsl::validate::outgoing_targets(state);
+            WorkflowStateRow {
+                name: name.clone(),
+                kind: state_kind(state),
+                is_start: *name == def.start_at,
+                targets: if targets.is_empty() {
+                    "— (terminal)".to_owned()
+                } else {
+                    targets.join(", ")
+                },
+                details: state_details(state),
+            }
+        })
+        .collect()
 }
 
 fn workspace_label(workspace: WorkspaceAccess) -> &'static str {
@@ -208,15 +229,24 @@ fn state_details(state: &StateDef) -> String {
     match state {
         StateDef::Task(task) => {
             let (action, workspace, network) = match task.action {
-                TaskAction::OmpYolo { workspace, network, .. } => ("omp_yolo", workspace, network),
-                TaskAction::Command { workspace, network, .. } => ("command", workspace, network),
-                TaskAction::GitPublish { workspace, network, .. } => ("git_publish", workspace, network),
+                TaskAction::OmpYolo {
+                    workspace, network, ..
+                } => ("omp_yolo", workspace, network),
+                TaskAction::Command {
+                    workspace, network, ..
+                } => ("command", workspace, network),
+                TaskAction::GitPublish {
+                    workspace, network, ..
+                } => ("git_publish", workspace, network),
             };
             let mut parts = vec![
                 format!("action: {action}"),
                 format!("workspace: {}", workspace_label(workspace)),
                 format!("network: {}", network_label(network)),
-                format!("idempotency: {}", idempotency_label(task.effective_idempotency())),
+                format!(
+                    "idempotency: {}",
+                    idempotency_label(task.effective_idempotency())
+                ),
             ];
             if !task.retry.is_empty() {
                 parts.push(format!("retry: {} rule(s)", task.retry.len()));
@@ -230,21 +260,26 @@ fn state_details(state: &StateDef) -> String {
             parts.join(" · ")
         }
         StateDef::WaitForApproval(gate) => {
-            format!("plan: {} · timeout: {}s · prompt: {}", gate.plan_artifact, gate.timeout_secs, gate.prompt)
+            format!(
+                "plan: {} · timeout: {}s · prompt: {}",
+                gate.plan_artifact, gate.timeout_secs, gate.prompt
+            )
         }
         StateDef::Choice(choice) => match &choice.default {
             Some(default) => format!("{} choice(s) · default: {default}", choice.choices.len()),
             None => format!("{} choice(s) · no default", choice.choices.len()),
         },
         StateDef::Pass(pass) => {
-            if pass.end { "end: true".to_owned() } else { "—".to_owned() }
+            if pass.end {
+                "end: true".to_owned()
+            } else {
+                "—".to_owned()
+            }
         }
         StateDef::Succeed(_) => "terminal success".to_owned(),
         StateDef::Fail(fail) => format!("{}: {}", fail.error_code, fail.cause),
     }
 }
-
-
 
 /// # Errors
 ///
@@ -252,17 +287,40 @@ fn state_details(state: &StateDef) -> String {
 /// latest run's pipeline tasks fails.
 // Counts are bounded by the UI run-list limit, far below 2^53, so the f64 percentage cannot lose precision in practice.
 #[allow(clippy::cast_precision_loss)]
-pub async fn index(State(state): State<WebState>, Extension(csrf): Extension<CsrfToken>) -> Result<Response, ApiError> {
-    let runs = state.api.run_store.list_runs(MAX_UI_RUNS).await.map_err(|e| ApiError::from_store(e, None))?;
+pub async fn index(
+    State(state): State<WebState>,
+    Extension(csrf): Extension<CsrfToken>,
+) -> Result<Response, ApiError> {
+    let runs = state
+        .api
+        .run_store
+        .list_runs(MAX_UI_RUNS)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
     let selected = match runs.first() {
         Some(run) => Some(load_pipeline(&state, run).await?),
         None => None,
     };
-    let running = runs.iter().filter(|r| r.status == RunStatus::Running).count();
-    let completed = runs.iter().filter(|r| matches!(r.status,
-        RunStatus::Succeeded | RunStatus::Failed { .. } | RunStatus::Cancelled | RunStatus::TimedOut
-    )).count();
-    let succeeded = runs.iter().filter(|r| r.status == RunStatus::Succeeded).count();
+    let running = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Running)
+        .count();
+    let completed = runs
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.status,
+                RunStatus::Succeeded
+                    | RunStatus::Failed { .. }
+                    | RunStatus::Cancelled
+                    | RunStatus::TimedOut
+            )
+        })
+        .count();
+    let succeeded = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Succeeded)
+        .count();
     let success_rate = if completed == 0 {
         "—".to_owned()
     } else {
@@ -272,17 +330,33 @@ pub async fn index(State(state): State<WebState>, Extension(csrf): Extension<Csr
     render_html(&IndexTemplate {
         csrf_token: csrf.0,
         runs: runs.into_iter().map(RunRow::from).collect(),
-        success_rate, total_cost, running, selected,
+        success_rate,
+        total_cost,
+        running,
+        selected,
     })
 }
 
 async fn load_pipeline(state: &WebState, run: &WorkflowRun) -> Result<Pipeline, ApiError> {
-    let tasks = state.api.run_store.list_tasks(run.id).await.map_err(|e| ApiError::from_store(e, None))?;
+    let tasks = state
+        .api
+        .run_store
+        .list_tasks(run.id)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
     Ok(Pipeline::new(run, &tasks))
 }
 
-pub(crate) async fn pipeline(State(state): State<WebState>, Path(run_id): Path<Uuid>) -> Result<Response, ApiError> {
-    let run = state.api.run_store.get_run(RunId::from_uuid(run_id)).await.map_err(|e| ApiError::from_store(e, None))?;
+pub(crate) async fn pipeline(
+    State(state): State<WebState>,
+    Path(run_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let run = state
+        .api
+        .run_store
+        .get_run(RunId::from_uuid(run_id))
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
     let line = load_pipeline(&state, &run).await?;
     render_html(&PipelineTemplate { line: &line })
 }
@@ -291,20 +365,55 @@ pub(crate) async fn pipeline(State(state): State<WebState>, Path(run_id): Path<U
 ///
 /// Returns the store-derived `ApiError` when loading the run, its tasks,
 /// its latest approval, or its events fails.
-pub async fn run_detail(State(state): State<WebState>, Extension(csrf): Extension<CsrfToken>, Path(run_id): Path<Uuid>) -> Result<Response, ApiError> {
+pub async fn run_detail(
+    State(state): State<WebState>,
+    Extension(csrf): Extension<CsrfToken>,
+    Path(run_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
     let id = RunId::from_uuid(run_id);
-    let run = state.api.run_store.get_run(id).await.map_err(|e| ApiError::from_store(e, None))?;
-    let tasks = state.api.run_store.list_tasks(id).await.map_err(|e| ApiError::from_store(e, None))?;
-    let approval = state.api.run_store.get_latest_approval(id).await.map_err(|e| ApiError::from_store(e, None))?;
-    let events = state.api.run_store.list_events(id, 0, MAX_UI_EVENTS).await.map_err(|e| ApiError::from_store(e, None))?;
+    let run = state
+        .api
+        .run_store
+        .get_run(id)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
+    let tasks = state
+        .api
+        .run_store
+        .list_tasks(id)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
+    let approval = state
+        .api
+        .run_store
+        .get_latest_approval(id)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
+    let events = state
+        .api
+        .run_store
+        .list_events(id, 0, MAX_UI_EVENTS)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
 
     let (plan_html, approval_status, approval_plan_sha256) = match approval {
         Some(ref req) => {
-            let html = match state.api.artifact_store.get_artifact(req.binding.plan_artifact_id).await {
-                Ok(art) => Some(SanitizedHtml::from_markdown(&String::from_utf8_lossy(&art.body))),
+            let html = match state
+                .api
+                .artifact_store
+                .get_artifact(req.binding.plan_artifact_id)
+                .await
+            {
+                Ok(art) => Some(SanitizedHtml::from_markdown(&String::from_utf8_lossy(
+                    &art.body,
+                ))),
                 Err(_) => None,
             };
-            (html, Some(req.status), req.binding.plan_sha256.as_str().to_owned())
+            (
+                html,
+                Some(req.status),
+                req.binding.plan_sha256.as_str().to_owned(),
+            )
         }
         None => (None, None, String::new()),
     };
@@ -320,17 +429,23 @@ pub async fn run_detail(State(state): State<WebState>, Extension(csrf): Extensio
         plan_html,
         approval_status,
         approval_plan_sha256,
-        tasks: tasks.into_iter().map(|t| TaskRow {
-            state_name: t.state_name.to_string(),
-            visit_index: t.visit_index,
-            status: Status::task(t.status),
-            lease_owner: t.lease_owner.map_or_else(String::new, |w| w.to_string()),
-        }).collect(),
-        events: events.into_iter().map(|e| EventRow {
-            seq: e.seq,
-            event_type: e.event_type,
-            created_at: e.created_at.to_rfc3339(),
-        }).collect(),
+        tasks: tasks
+            .into_iter()
+            .map(|t| TaskRow {
+                state_name: t.state_name.to_string(),
+                visit_index: t.visit_index,
+                status: Status::task(t.status),
+                lease_owner: t.lease_owner.map_or_else(String::new, |w| w.to_string()),
+            })
+            .collect(),
+        events: events
+            .into_iter()
+            .map(|e| EventRow {
+                seq: e.seq,
+                event_type: e.event_type,
+                created_at: e.created_at.to_rfc3339(),
+            })
+            .collect(),
     })
 }
 
@@ -342,9 +457,8 @@ pub async fn run_detail(State(state): State<WebState>, Extension(csrf): Extensio
 /// generated; and the store-derived `ApiError` when recording the decision
 /// fails.
 pub async fn decide_approval(
-
     State(state): State<WebState>,
-    Extension(principal): Extension<Principal>,
+    Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
     Path(run_id): Path<Uuid>,
     Form(form): Form<UiDecisionForm>,
@@ -357,20 +471,41 @@ pub async fn decide_approval(
         return Err(ApiError::unprocessable("comment exceeds 4096 bytes"));
     }
     let (decision, label) = match form.decision.as_str() {
-        "approve" => (ApprovalDecision::Approve { comment: (!comment.is_empty()).then(|| comment.to_owned()) }, "approved"),
-        "reject" if !comment.is_empty() => (ApprovalDecision::Reject { feedback: comment.to_owned() }, "rejected"),
+        "approve" => (
+            ApprovalDecision::Approve {
+                comment: (!comment.is_empty()).then(|| comment.to_owned()),
+            },
+            "approved",
+        ),
+        "reject" if !comment.is_empty() => (
+            ApprovalDecision::Reject {
+                feedback: comment.to_owned(),
+            },
+            "rejected",
+        ),
         "reject" => return Err(ApiError::unprocessable("rejection feedback is required")),
-        _ => return Err(ApiError::unprocessable("decision must be approve or reject")),
+        _ => {
+            return Err(ApiError::unprocessable(
+                "decision must be approve or reject",
+            ));
+        }
     };
 
     let key = IdempotencyKey::parse(&format!("ui-{}-{}", run_id, Uuid::new_v4()))
         .map_err(|_| internal_error("failed to generate idempotency key"))?;
-    let _ = state.api.run_store
-        .decide_approval_idempotent(&key, RunId::from_uuid(run_id), principal.as_str(), &decision, state.api.clock.now())
+    let _ = state
+        .api
+        .run_store
+        .decide_approval_idempotent(
+            &key,
+            RunId::from_uuid(run_id),
+            auth.actor_label(),
+            &decision,
+            state.api.clock.now(),
+        )
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
 
     metrics::counter!("factory_approvals_total", "decision" => label).increment(1);
     Ok(Redirect::to(&format!("/ui/runs/{run_id}")))
 }
-

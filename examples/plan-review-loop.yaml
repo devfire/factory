@@ -1,5 +1,5 @@
 version: "1"
-name: plan-review-loop
+name: python-plan-review-loop
 start_at: Plan
 states:
   Plan:
@@ -151,7 +151,13 @@ states:
     type: task
     action:
       kind: command
-      argv: []
+      argv:
+        - python3
+        - "-m"
+        - unittest
+        - discover
+        - "-s"
+        - tests
       workspace: writable_worktree
       network: disabled
     idempotency: safe_to_repeat
