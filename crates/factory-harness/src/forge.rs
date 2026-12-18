@@ -36,6 +36,7 @@ impl std::fmt::Debug for HttpForgeBroker {
 #[derive(Clone)]
 pub struct GitAuth {
     pub username: String,
+    host: String,
     token: ForgeToken,
 }
 
@@ -43,6 +44,7 @@ impl std::fmt::Debug for GitAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GitAuth")
             .field("username", &self.username)
+            .field("host", &self.host)
             .field("token", &"<redacted>")
             .finish()
     }
@@ -52,6 +54,11 @@ impl GitAuth {
     #[must_use]
     pub fn token(&self) -> &str {
         self.token.expose()
+    }
+
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
     }
 }
 
@@ -175,6 +182,7 @@ impl HttpForgeBroker {
         let token = self.token_for(&target).ok()?;
         Some(GitAuth {
             username: target.git_username().to_owned(),
+            host: target.host.clone(),
             token: token.clone(),
         })
     }

@@ -1,31 +1,39 @@
 use crate::forge::GitAuth;
 use factory_core::error::HarnessError;
-use std::path::Path;
+use nix::fcntl::OFlag;
+use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
-/// Host-side git isolation (issue #12): untrusted worktree `.git/config` must
-/// never yield code execution or leak worker API keys. Env is cleared (no
-/// provider keys, no `GIT_SSH*`/`SSH_AUTH_SOCK`), global/system config is
-/// dropped, hooks/fsmonitor are pinned off, and only file/https/http/ssh
-/// transports are allowed (denies `ext::` RCE).
+/// Git isolation: host git dir lives outside the sandbox-bound worktree
+/// (`--separate-git-dir`, sibling `.factory-git`); every host invocation
+/// pins `GIT_DIR`/`GIT_WORK_TREE`, so sandbox-writable `.git` is never
+/// read — `filter.*`/`gpg.program`/`receivepack`/`askPass`/`helper`/
+/// `include.path` in it cannot execute. Env cleared, no redirects.
 const GIT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const GIT_ALLOW_PROTOCOL: &str = "file:https:http:ssh";
-/// `-c` overrides are prepended to every git invocation so local
-/// `.git/config` values (hooksPath, fsmonitor, sshCommand, uploadPack, ...)
-/// cannot hijack the host process. Commits also pass `--no-verify`.
+const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_GIT_OUTPUT: usize = 4 * 1024 * 1024;
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const GIT_ISOLATION: &[&str] = &[
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
     "core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
     "credential.helper=",
     "protocol.ext.allow=never",
+    "commit.gpgsign=false",
+    "tag.gpgsign=false",
+    "http.followRedirects=false",
 ];
 
-/// Brokered HTTPS credentials (issue #11): the token lives only in the
-/// host git process environment, read by a temp `GIT_ASKPASS` script that
-/// is deleted when the call returns. Never in argv, the remote URL, or
-/// `.git/config` (the credential-free assertion still runs before the
-/// workspace is bind-mounted).
+/// Brokered credentials (#11): token only in host git env via temp
+/// `GIT_ASKPASS`, deleted on return. Askpass echoes it only when the
+/// prompt's URL host (userinfo stripped, so `github.com@attacker` fails)
+/// exactly equals the brokered host; else fails closed.
 fn apply_askpass(cmd: &mut Command, auth: &GitAuth) -> Result<tempfile::TempDir, HarnessError> {
     let fail = || HarnessError::WorkspaceFailed {
         message: "failed to stage brokered git credentials".to_owned(),
@@ -36,7 +44,7 @@ fn apply_askpass(cmd: &mut Command, auth: &GitAuth) -> Result<tempfile::TempDir,
     let script = dir.path().join("askpass.sh");
     std::fs::write(
         &script,
-        "#!/bin/sh\ncase \"$1\" in *sername*) echo \"$FACTORY_GIT_USERNAME\";; *) echo \"$FACTORY_GIT_TOKEN\";; esac\n",
+        "#!/bin/sh\nprompt=\"$1\"\ncase \"$prompt\" in *\"://\"*) host=${prompt#*://};; *) exit 1;; esac\nhost=${host##*@}\nhost=${host%%:*}\nhost=${host%%/*}\nhost=${host%'}\n[ \"$host\" = \"$FACTORY_GIT_HOST\" ] || exit 1\ncase \"$prompt\" in *sername*) echo \"$FACTORY_GIT_USERNAME\";; *) echo \"$FACTORY_GIT_TOKEN\";; esac\n",
     )
     .map_err(|_| fail())?;
     #[cfg(unix)]
@@ -47,22 +55,41 @@ fn apply_askpass(cmd: &mut Command, auth: &GitAuth) -> Result<tempfile::TempDir,
     }
     cmd.env("GIT_ASKPASS", &script)
         .env("FACTORY_GIT_USERNAME", &auth.username)
+        .env("FACTORY_GIT_HOST", auth.host())
         .env("FACTORY_GIT_TOKEN", auth.token());
     Ok(dir)
 }
 
+/// Host git dir: absolute sibling of the worktree, never bind-mounted.
+fn host_git_dir(worktree: &Path) -> PathBuf {
+    let base = match worktree.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => std::env::current_dir().unwrap_or_default().join(p),
+        None => std::env::current_dir().unwrap_or_default(),
+    };
+    base.join(".factory-git")
+}
+
 fn git_command(cwd: Option<&Path>, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
     cmd.env_clear()
         .env("PATH", GIT_PATH)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Env beats `core.askPass`; default fails closed.
+        .env("GIT_ASKPASS", "/bin/false")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir)
+            .env("GIT_DIR", host_git_dir(dir))
+            .env("GIT_WORK_TREE", dir);
+    }
     for cfg in GIT_ISOLATION {
         cmd.arg("-c").arg(cfg);
     }
@@ -98,11 +125,8 @@ fn redact_userinfo(s: &str) -> String {
     result
 }
 
-/// Whether `url` embeds credentials in its userinfo, mirroring the API-side
-/// `validate_repo_url` policy (issue #10: no secret may ever reach a clone
-/// URL, the `/workspace/.git/config` bound into the sandbox, or argv).
-/// Non-URL remotes (scp-like `git@host:path`) carry no password by
-/// construction and return `false`.
+/// Whether `url` embeds credentials (mirror of API `validate_repo_url`);
+/// scp-like `git@host:path` carries no password, returns `false`.
 fn url_embeds_credentials(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
@@ -114,9 +138,7 @@ fn url_embeds_credentials(url: &str) -> bool {
     }
 }
 
-/// Whether the git config text sets a credentialed remote `url`. Only
-/// `url = ...` entries are inspected; comments are skipped. Values are
-/// matched against [`url_embeds_credentials`].
+/// Whether config text sets a credentialed remote `url`.
 fn git_config_has_credentialed_remote(config: &str) -> bool {
     config.lines().any(|line| {
         let line = line.trim();
@@ -130,30 +152,12 @@ fn git_config_has_credentialed_remote(config: &str) -> bool {
     })
 }
 
-/// Fail-closed check (issue #10) that the worktree's `.git/config` contains
-/// no credentialed remote URL. Runs after the host-side clone and again
-/// before the host-side push, so a token can never persist in the config
-/// bind-mounted into the sandbox (`/workspace/.git/config`). The error
-/// never echoes the URL (it may contain the secret).
+/// Fail-closed: *host* git dir config has no credentialed remote.
+/// Bounded read (`O_NONBLOCK|O_NOFOLLOW`, regular file, `MAX+1`), never
+/// the sandbox-writable worktree `.git`, no `gitdir:` following.
 fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
-    let git = worktree.join(".git");
-    let config_path = if git.is_dir() {
-        git.join("config")
-    } else {
-        // Linked worktree / submodule: `.git` is a file `gitdir: <path>`.
-        let pointer = std::fs::read_to_string(&git).unwrap_or_default();
-        let Some(dir) = pointer.trim().strip_prefix("gitdir:") else {
-            return Err(unreadable_git_config());
-        };
-        let dir = dir.trim();
-        let dir = if Path::new(dir).is_absolute() {
-            std::path::PathBuf::from(dir)
-        } else {
-            worktree.join(dir)
-        };
-        dir.join("config")
-    };
-    let config = std::fs::read_to_string(&config_path).map_err(|_| unreadable_git_config())?;
+    let config = read_bounded_file(&host_git_dir(worktree).join("config"))
+        .map_err(|()| unreadable_git_config())?;
     if git_config_has_credentialed_remote(&config) {
         return Err(HarnessError::WorkspaceFailed {
             message: ".git/config contains a credentialed remote URL".to_owned(),
@@ -164,6 +168,24 @@ fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
     Ok(())
 }
 
+fn read_bounded_file(path: &Path) -> Result<String, ()> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits())
+        .open(path)
+        .map_err(|_| ())?;
+    if !file.metadata().map_err(|_| ())?.is_file() {
+        return Err(());
+    }
+    let cap = u64::try_from(MAX_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).map_err(|_| ())?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        return Err(());
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn unreadable_git_config() -> HarnessError {
     HarnessError::WorkspaceFailed {
         message: "cannot read .git/config to verify it is credential-free".to_owned(),
@@ -172,13 +194,8 @@ fn unreadable_git_config() -> HarnessError {
     }
 }
 
-/// Clones `repo_url` into `dest` and checks out `commit_or_ref` (handling both commit SHAs and `refs/...`).
-///
-/// # Errors
-///
-/// Returns `HarnessError::WorkspaceFailed` if `repo_url` or `commit_or_ref`
-/// starts with `-`, if `git` cannot be spawned, or if the clone, fetch, or
-/// checkout command exits unsuccessfully.
+/// Clones `repo_url` into `dest`, checks out SHA or `refs/...`.
+/// Errors: `WorkspaceFailed` on `-`-prefixed/credentialed args or git failure.
 pub async fn checkout_revision(
     repo_url: &str,
     commit_or_ref: &str,
@@ -200,11 +217,16 @@ pub async fn checkout_revision(
         });
     }
 
+    let git_dir_arg = format!(
+        "--separate-git-dir={}",
+        host_git_dir(dest).to_string_lossy()
+    );
     run_git(
         None,
         &[
             "clone",
             "--quiet",
+            &git_dir_arg,
             "--",
             repo_url,
             &dest.to_string_lossy(),
@@ -212,18 +234,28 @@ pub async fn checkout_revision(
         auth,
     )
     .await?;
-    // Before the workspace is bind-mounted into the sandbox, prove the
-    // clone's `.git/config` carries no credentialed remote URL.
+    // Prove host clone config is credential-free pre-bind-mount.
     assert_no_credentialed_remote(dest)?;
 
     if commit_or_ref.starts_with("refs/") {
         let refspec = format!("{commit_or_ref}:FETCH_HEAD");
-        run_git(Some(dest), &["fetch", "--quiet", "origin", "--", &refspec], auth).await?;
-        run_git(Some(dest), &["checkout", "--quiet", "--detach", "FETCH_HEAD"], None).await?;
+        // Fetch from the validated URL, never a rewritable remote.
+        run_git(
+            Some(dest),
+            &["fetch", "--quiet", repo_url, "--", &refspec],
+            auth,
+        )
+        .await?;
+        run_git(
+            Some(dest),
+            &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+            None,
+        )
+        .await?;
     } else {
         run_git(
             Some(dest),
-            &["checkout", "--quiet", "--detach", "--", commit_or_ref],
+            &["checkout", "--quiet", "--detach", commit_or_ref],
             None,
         )
         .await?;
@@ -232,29 +264,25 @@ pub async fn checkout_revision(
     Ok(())
 }
 
-/// Stages any remaining uncommitted changes (if present), commits them, and pushes `HEAD` to `target_ref`.
-/// Returns the resulting commit SHA.
-///
-/// # Errors
-///
-/// Returns `HarnessError::WorkspaceFailed` if `target_ref` starts with `-`,
-/// if `git` cannot be spawned, or if the status, add, commit, rev-parse, or
-/// push command exits unsuccessfully.
+/// Stages/commits dirty files, pushes `HEAD` to `target_ref` at the
+/// validated `repo_url`; returns the commit SHA.
 pub async fn publish_revision(
     worktree: &Path,
+    repo_url: &str,
     target_ref: &str,
     commit_message: &str,
     auth: Option<&GitAuth>,
 ) -> Result<String, HarnessError> {
-    if target_ref.starts_with('-') {
+    if target_ref.starts_with('-') || repo_url.starts_with('-') || url_embeds_credentials(repo_url)
+    {
         return Err(HarnessError::WorkspaceFailed {
-            message: "target_ref cannot start with '-'".to_owned(),
+            message: "target_ref/repo_url invalid or credentialed".to_owned(),
             retryable: false,
             cost_usd: None,
         });
     }
 
-    // Ensure git author identity exists for automated commits if the agent left dirty files.
+    // Author identity for automated commits of agent-dirty files.
     let status = run_git(Some(worktree), &["status", "--porcelain"], None).await?;
     if !status.trim().is_empty() {
         run_git(Some(worktree), &["add", "-A"], None).await?;
@@ -281,14 +309,29 @@ pub async fn publish_revision(
         .trim()
         .to_owned();
 
-    // The sandbox ran against this worktree and may have rewritten
-    // `.git/config`; re-verify before the host pushes to its remote.
+    // Push target is the validated URL, never `origin`.
     assert_no_credentialed_remote(worktree)?;
     let push_spec = format!("HEAD:{target_ref}");
-    run_git(Some(worktree), &["push", "--quiet", "origin", "--", &push_spec], auth).await?;
+    run_git(
+        Some(worktree),
+        &["push", "--quiet", repo_url, "--", &push_spec],
+        auth,
+    )
+    .await?;
     Ok(head_sha)
 }
 
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(r: R) -> Result<Vec<u8>, ()> {
+    let cap = u64::try_from(MAX_GIT_OUTPUT.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    r.take(cap).read_to_end(&mut buf).await.map_err(|_| ())?;
+    if buf.len() > MAX_GIT_OUTPUT {
+        return Err(());
+    }
+    Ok(buf)
+}
+
+/// Spawned git: deadline + `kill_on_drop` + bounded output capture.
 async fn run_git(
     cwd: Option<&Path>,
     args: &[&str],
@@ -301,22 +344,39 @@ async fn run_git(
         Some(a) => Some(apply_askpass(&mut cmd, a)?),
         None => None,
     };
-
-    let output = cmd.output().await.map_err(|e| HarnessError::WorkspaceFailed {
+    let spawn_err = |e: std::io::Error| HarnessError::WorkspaceFailed {
         message: format!("failed to spawn git: {e}"),
         retryable: true,
         cost_usd: None,
-    })?;
-
-    if !output.status.success() {
-        let stderr = redact_stderr(&String::from_utf8_lossy(&output.stderr));
-        return Err(HarnessError::WorkspaceFailed {
-            message: format!("git {args:?} failed: {stderr}"),
-            retryable: false,
-            cost_usd: None,
-        });
+    };
+    let mut child = cmd.spawn().map_err(spawn_err)?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| spawn_err(std::io::Error::other("no stdout")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| spawn_err(std::io::Error::other("no stderr")))?;
+    let fail = |message: String, retryable: bool| HarnessError::WorkspaceFailed {
+        message,
+        retryable,
+        cost_usd: None,
+    };
+    let collected = async {
+        let (out, err) = tokio::try_join!(read_bounded(stdout), read_bounded(stderr))
+            .map_err(|()| fail("git output exceeded limit".to_owned(), false))?;
+        let status = child.wait().await.map_err(spawn_err)?;
+        Ok::<_, HarnessError>((status, out, err))
+    };
+    let (status, out, err) = tokio::time::timeout(GIT_TIMEOUT, collected)
+        .await
+        .map_err(|_| fail("git timed out".to_owned(), true))??;
+    if !status.success() {
+        let stderr = redact_stderr(&String::from_utf8_lossy(&err));
+        return Err(fail(format!("git {args:?} failed: {stderr}"), false));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 #[cfg(test)]
 mod tests {
@@ -329,7 +389,11 @@ mod tests {
         assert!(out.contains("***@example.com"));
         assert!(GIT_ISOLATION.contains(&"core.hooksPath=/dev/null"));
         assert!(GIT_ISOLATION.contains(&"credential.helper="));
-        assert!(GIT_ALLOW_PROTOCOL.split(':').all(|p| p == "file" || p == "https" || p == "http" || p == "ssh"));
+        assert!(
+            GIT_ALLOW_PROTOCOL
+                .split(':')
+                .all(|p| p == "file" || p == "https" || p == "http" || p == "ssh")
+        );
     }
 
     #[test]
@@ -360,5 +424,68 @@ mod tests {
         let credentialed =
             "[remote \"origin\"]\n\turl = https://oauth2:canary-secret@gitlab.com/g/p.git\n";
         assert!(git_config_has_credentialed_remote(credentialed));
+    }
+
+    #[test]
+    fn host_git_dir_is_outside_worktree() {
+        assert_eq!(
+            host_git_dir(Path::new("/tmp/x/workspace")),
+            Path::new("/tmp/x/.factory-git")
+        );
+        assert!(GIT_ISOLATION.contains(&"http.followRedirects=false"));
+        assert!(GIT_ISOLATION.contains(&"commit.gpgsign=false"));
+    }
+
+    fn sh_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn tampered_worktree_git_cannot_hijack_publish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        sh_git(&src, &["init", "-q", "-b", "main", "."]);
+        sh_git(&src, &["config", "user.email", "a@b"]);
+        sh_git(&src, &["config", "user.name", "t"]);
+        std::fs::write(src.join("f.txt"), "hi").unwrap();
+        sh_git(&src, &["add", "."]);
+        sh_git(&src, &["commit", "-qm", "init"]);
+        let sha = sh_git(&src, &["rev-parse", "HEAD"]);
+        let url = src.to_string_lossy().into_owned();
+        let ws = tmp.path().join("workspace");
+        // SHA checkout (regression: no `--` before the revision).
+        checkout_revision(&url, sha.trim(), &ws, None)
+            .await
+            .unwrap();
+        assert!(host_git_dir(&ws).join("config").is_file());
+        // Sandbox plants a malicious `.git` dir + FIFO config; host git
+        // must ignore it entirely (pinned host git dir, explicit URL).
+        let marker = tmp.path().join("pwned");
+        std::fs::remove_file(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::process::Command::new("mkfifo")
+            .arg(ws.join(".git/config"))
+            .status()
+            .unwrap();
+        let sha2 = publish_revision(&ws, &url, "refs/heads/factory/test", "msg", None)
+            .await
+            .unwrap();
+        assert_eq!(sha2, sha.trim());
+        assert!(!marker.exists());
+        assert_eq!(
+            sh_git(&src, &["rev-parse", "refs/heads/factory/test"]).trim(),
+            sha2
+        );
     }
 }

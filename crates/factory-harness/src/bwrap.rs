@@ -664,6 +664,7 @@ impl HarnessRunner for BubblewrapRunner {
             if let Some(target_ref) = &req.publish_revision_ref {
                 let sha = git::publish_revision(
                     &workspace_dir,
+                    &req.repo_url,
                     target_ref,
                     &format!("factory: run {} task {}", req.run_id, req.task_id),
                     git_auth.as_ref(),
