@@ -53,6 +53,15 @@ export DATABASE_URL="postgres://factory:factory_dev_password@127.0.0.1:5432/fact
 cargo run -p factory -- migrate
 ```
 
+> Migrations are immutable once applied: SQLx records a checksum per migration, so changing an applied file fails startup with `migration N was previously applied but has been modified`. Schema changes always go in a new numbered file under `crates/factory-store-pg/migrations/`.
+>
+> Databases created on 2026-12-18 between `1d12dcd` and the `0008` fix applied an edited `0001` and hit the same error in reverse. Preserve their data by pointing migration 1 back at the original checksum, then re-run `migrate` (migration `0008` is a no-op for them):
+> ```sql
+> UPDATE _sqlx_migrations
+> SET checksum = decode('5267af1ba0292804998c51802293cf22aa7e61501af36b0ff865a201e41c87a46df23691efdc4ac78609441112db7417', 'hex')
+> WHERE version = 1;
+> ```
+
 ### 3. Start the Local Control Plane & Worker
 `factory dev` runs the REST API, embedded Web UI, Prometheus `/metrics`, and a worker in one process:
 ```bash
