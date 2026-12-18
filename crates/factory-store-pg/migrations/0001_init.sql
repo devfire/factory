@@ -135,9 +135,14 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     scope TEXT NOT NULL,
     key TEXT NOT NULL,
     request_fingerprint TEXT NOT NULL,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('in_progress', 'completed')),
     response_json JSONB,
     lease_expires_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (scope, key)
 );
+
+-- Supports the maintenance sweep's batched pruning of completed and
+-- abandoned keys by `created_at` (see maintenance.rs).
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_state_created_at
+    ON idempotency_keys (state, created_at);

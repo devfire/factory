@@ -181,6 +181,7 @@ pub struct SweepReport {
     pub expired_approvals: u64,
     pub timed_out_runs: u64,
     pub expired_sessions: u64,
+    pub pruned_idempotency_keys: u64,
 }
 
 /// Atomic next action committed alongside task completion.
@@ -282,7 +283,9 @@ pub trait RunStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
-    /// Atomically fails a fenced task and marks the run failed (or `OutcomeUnknown`).
+    /// Atomically fails a fenced task. `Failed` also marks the run failed;
+    /// `OutcomeUnknown` leaves the run untouched (shutdown/lease-expiry
+    /// reconciliation, not a run failure).
     async fn fail_task_fenced(
         &self,
         failure: FailTaskTransition,

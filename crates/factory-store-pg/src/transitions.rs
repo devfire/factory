@@ -17,6 +17,10 @@ pub(crate) struct RunMetricsDelta {
     pub(crate) run_id: RunId,
     pub(crate) active_seconds_delta: i64,
     pub(crate) cost_delta_usd: CostUsd,
+    /// Whether this delta is a budgeted state transition (`complete_task`).
+    /// Fail/retry debits spend and active time without consuming the
+    /// `max_transitions` budget or inflating `transitions_count`.
+    pub(crate) count_transition: bool,
 }
 
 pub(crate) struct UpdatedRunBudgets {
@@ -126,6 +130,7 @@ impl PgStore {
                 }
             })?,
             cost_delta_usd: transition.cost_delta_usd,
+            count_transition: true,
         };
         let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
         let has_more_work = matches!(
@@ -232,15 +237,16 @@ pub(crate) async fn apply_run_metrics_tx(
 ) -> Result<UpdatedRunBudgets, StoreError> {
     let row = sqlx::query_as::<_, RunBudgetsRow>(
         "UPDATE workflow_runs \
-         SET transitions_count = transitions_count + 1, \
+         SET transitions_count = transitions_count + (CASE WHEN $4 THEN 1 ELSE 0 END), \
              active_seconds = active_seconds + $1, \
              cost_usd = cost_usd + $2, updated_at = $3 \
-         WHERE id = $4 \
+         WHERE id = $5 \
          RETURNING limits_json, active_seconds, cost_usd",
     )
     .bind(metrics.active_seconds_delta)
     .bind(metrics.cost_delta_usd.as_micros())
     .bind(now)
+    .bind(metrics.count_transition)
     .bind(metrics.run_id.as_uuid())
     .fetch_one(&mut **tx)
     .await

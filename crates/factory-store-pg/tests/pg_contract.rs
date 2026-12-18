@@ -5,9 +5,12 @@ use factory_core::ids::{
 };
 use factory_core::model::{
     ApprovalBinding, ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, RunLimits,
-    RunStatus, RunWorkflowSource,
+    RunStatus, RunWorkflowSource, TaskStatus,
 };
-use factory_core::ports::{ArtifactStore, CompleteTaskTransition, NextRunAction, RunStore};
+use factory_core::ports::{
+    ArtifactStore, CompleteTaskTransition, FailTaskTransition, NextRunAction, RunStore,
+    ScheduleRetryTransition,
+};
 use factory_store_pg::PgStore;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -315,4 +318,108 @@ async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool
     // A poller resuming from the middle sees exactly the remainder.
     let rest = store.list_events(run1.id, 5, 100).await.unwrap();
     assert_eq!(rest.iter().map(|e| e.seq).collect::<Vec<_>>(), (6..=10).collect::<Vec<_>>());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(pool: PgPool) {
+    let pool_clone = pool.clone();
+    let store = PgStore::new(pool);
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let mk_req = || CreateRunRequest {
+        workflow: RunWorkflowSource::Inline {
+            workflow_name: "w".to_owned(),
+            workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        },
+        repo_url: "/r".to_owned(),
+        base_commit_sha: "abc".to_owned(),
+        prompt: "p".to_owned(),
+        verify_command: vec![],
+        limits: RunLimits::default(),
+    };
+    let cost = CostUsd::try_from_micros(100_000).unwrap();
+    let w1 = WorkerId::parse("w1").unwrap();
+
+    // Retry debit: cost/active charged, transitions_count untouched.
+    let run1 = store
+        .create_run_idempotent("alice", &IdempotencyKey::parse("debit-run-1").unwrap(), &mk_req(), t0)
+        .await
+        .unwrap()
+        .into_inner();
+    let c1 = store.claim_next_task(&w1, Duration::from_secs(60), t0).await.unwrap().unwrap();
+    store
+        .schedule_retry_fenced(
+            ScheduleRetryTransition {
+                run_id: run1.id,
+                task_id: c1.task.id,
+                lease_owner: w1.clone(),
+                lease_epoch: c1.lease_epoch,
+                next_run_at: t0 + chrono::Duration::seconds(60),
+                error_code: "HarnessError".to_owned(),
+                message: "boom".to_owned(),
+                cost_delta_usd: cost,
+                active_seconds_delta: 5,
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+    let after_retry = store.get_run(run1.id).await.unwrap();
+    assert_eq!(after_retry.transitions_count, 0);
+    assert_eq!(after_retry.active_seconds, 5);
+    assert_eq!(after_retry.cost_usd, cost);
+
+    // OutcomeUnknown (shutdown reconciliation): run is NOT failed.
+    let run2 = store
+        .create_run_idempotent("alice", &IdempotencyKey::parse("debit-run-2").unwrap(), &mk_req(), t0)
+        .await
+        .unwrap()
+        .into_inner();
+    let c2 = store.claim_next_task(&w1, Duration::from_secs(60), t0).await.unwrap().unwrap();
+    assert_eq!(c2.task.run_id, run2.id);
+    store
+        .fail_task_fenced(
+            FailTaskTransition {
+                run_id: run2.id,
+                task_id: c2.task.id,
+                lease_owner: w1.clone(),
+                lease_epoch: c2.lease_epoch,
+                task_status: TaskStatus::OutcomeUnknown,
+                error_code: "WorkerShutdown".to_owned(),
+                message: "shut down mid-task".to_owned(),
+                cost_delta_usd: cost,
+                active_seconds_delta: 7,
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+    let after_ou = store.get_run(run2.id).await.unwrap();
+    assert!(!matches!(after_ou.status, RunStatus::Failed { .. }));
+    assert_eq!(after_ou.transitions_count, 0);
+    assert_eq!(after_ou.active_seconds, 7);
+    let tasks2 = store.list_tasks(run2.id).await.unwrap();
+    assert!(tasks2.iter().any(|t| t.status == TaskStatus::OutcomeUnknown));
+
+    // Pruning: both completed keys + one abandoned in_progress key go at +31d.
+    sqlx::query(
+        "INSERT INTO idempotency_keys (scope, key, request_fingerprint, state, created_at) \
+         VALUES ('create_run:alice', 'abandoned-1', 'fp', 'in_progress', $1)",
+    )
+    .bind(t0)
+    .execute(&pool_clone)
+    .await
+    .unwrap();
+    let report = store
+        .sweep_maintenance(t0 + chrono::Duration::days(31), 500)
+        .await
+        .unwrap();
+    assert_eq!(report.pruned_idempotency_keys, 3);
+
+    // A pruned key no longer replays: same request creates a fresh run.
+    let again = store
+        .create_run_idempotent("alice", &IdempotencyKey::parse("debit-run-1").unwrap(), &mk_req(), t0 + chrono::Duration::days(31))
+        .await
+        .unwrap();
+    assert!(matches!(again, factory_core::model::IdempotentOutcome::Created(_)));
+    assert_ne!(again.into_inner().id, run1.id);
 }

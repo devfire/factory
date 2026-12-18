@@ -32,10 +32,16 @@ CREATE TABLE IF NOT EXISTS workflow_revisions (
 );
 
 ALTER TABLE workflow_runs
-    ADD COLUMN IF NOT EXISTS workflow_id UUID NULL REFERENCES workflows(id) ON DELETE RESTRICT,
+    ADD COLUMN IF NOT EXISTS workflow_id UUID NULL,
     ADD COLUMN IF NOT EXISTS workflow_revision INT NULL CHECK (workflow_revision IS NULL OR workflow_revision >= 1),
     ADD CONSTRAINT workflow_runs_workflow_ref_pair
-        CHECK ((workflow_id IS NULL) = (workflow_revision IS NULL));
+        CHECK ((workflow_id IS NULL) = (workflow_revision IS NULL)),
+    -- Composite FK: (workflow_id, workflow_revision) must name an existing
+    -- revision, not just any workflow. MATCH SIMPLE still allows both-NULL
+    -- (inline runs), so the pair CHECK above remains required for half-NULL.
+    ADD CONSTRAINT workflow_runs_workflow_revision_ref
+        FOREIGN KEY (workflow_id, workflow_revision)
+        REFERENCES workflow_revisions(workflow_id, revision) ON DELETE RESTRICT;
 
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow_id
     ON workflow_runs (workflow_id, created_at DESC)

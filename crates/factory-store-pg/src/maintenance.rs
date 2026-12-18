@@ -9,6 +9,11 @@ use crate::PgStore;
 use crate::db::{is_retryable_store_error, map_sqlx_err, push_event_tx};
 use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow, encode_run_status};
 
+/// Completed idempotency keys are replayable for this long, then pruned.
+const IDEMPOTENCY_COMPLETED_RETENTION: chrono::Duration = chrono::Duration::days(30);
+/// An `in_progress` claim this old never completed; prune it so the key frees up.
+const IDEMPOTENCY_ABANDONED_RETENTION: chrono::Duration = chrono::Duration::days(1);
+
 impl PgStore {
     pub(crate) async fn sweep_maintenance_impl(
         &self,
@@ -25,8 +30,48 @@ impl PgStore {
         self.enforce_wall_clock_deadlines(now, limit, &mut report)
             .await?;
         report.expired_sessions = self.purge_expired_sessions_impl(now, limit).await?;
+        report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
 
         Ok(report)
+    }
+
+    /// Step 5: prune `idempotency_keys` — completed keys past the replay
+    /// retention and abandoned `in_progress` claims (a committed claim is
+    /// only abandoned if its transaction never completed it; without
+    /// pruning it would block the key as `IdempotencyInProgress` forever).
+    /// Batched and bounded by `created_at`, mirroring the session purge.
+    async fn prune_idempotency_keys(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<u64, StoreError> {
+        // `checked_sub_signed` overflow: prune nothing rather than everything.
+        let Some(completed_before) = now.checked_sub_signed(IDEMPOTENCY_COMPLETED_RETENTION)
+        else {
+            return Ok(0);
+        };
+        let Some(abandoned_before) = now.checked_sub_signed(IDEMPOTENCY_ABANDONED_RETENTION)
+        else {
+            return Ok(0);
+        };
+        let clamped = limit.clamp(1, 500);
+        let res = sqlx::query(
+            "DELETE FROM idempotency_keys \
+             WHERE (scope, key) IN ( \
+                 SELECT scope, key FROM idempotency_keys \
+                 WHERE (state = 'completed' AND created_at <= $1) \
+                    OR (state = 'in_progress' AND created_at <= $2) \
+                 ORDER BY created_at ASC \
+                 LIMIT $3 \
+             )",
+        )
+        .bind(completed_before)
+        .bind(abandoned_before)
+        .bind(clamped)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
     }
 
     /// 1. Reclaim expired running leases (`SKIP LOCKED` across active-active replicas).

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::RunId;
-use factory_core::model::{CostUsd, RunStatus};
+use factory_core::model::{CostUsd, RunStatus, TaskStatus};
 use factory_core::ports::{FailTaskTransition, ScheduleRetryTransition};
 
 use crate::PgStore;
@@ -76,25 +76,31 @@ impl PgStore {
                     }
                 })?,
                 cost_delta_usd: failure.cost_delta_usd,
+                count_transition: false,
             };
             let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
         }
 
-        let (status_str, detail_json) = encode_run_status(&RunStatus::Failed {
-            error_code: failure.error_code.clone(),
-            message: failure.message.clone(),
-        });
-        sqlx::query(
-            "UPDATE workflow_runs SET status = $1, status_detail_json = $2, updated_at = $3 \
-             WHERE id = $4",
-        )
-        .bind(status_str)
-        .bind(detail_json)
-        .bind(now)
-        .bind(run_id.as_uuid())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        // Only a genuine task failure fails the run. `OutcomeUnknown`
+        // (worker-shutdown reconciliation) leaves the run untouched, per
+        // the task_exec contract: shutdown is not a task failure.
+        if matches!(failure.task_status, TaskStatus::Failed) {
+            let (status_str, detail_json) = encode_run_status(&RunStatus::Failed {
+                error_code: failure.error_code.clone(),
+                message: failure.message.clone(),
+            });
+            sqlx::query(
+                "UPDATE workflow_runs SET status = $1, status_detail_json = $2, updated_at = $3 \
+                 WHERE id = $4",
+            )
+            .bind(status_str)
+            .bind(detail_json)
+            .bind(now)
+            .bind(run_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
 
         push_event_tx(
             &mut tx,
@@ -194,6 +200,7 @@ impl PgStore {
                     }
                 })?,
                 cost_delta_usd: retry.cost_delta_usd,
+                count_transition: false,
             };
             let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
         }
