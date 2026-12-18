@@ -201,6 +201,9 @@ async fn authenticate_request(headers: &HeaderMap, auth: &AuthState) -> Option<(
             return None;
         }
     };
+    if record.expires_at <= now {
+        return None;
+    }
     let principal = Principal::parse(&record.principal).ok()?;
     if !auth.api_keys.is_key_active(&principal, &record.api_key_sha256) {
         return None;
