@@ -538,7 +538,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/ui")
-                    .header(header::AUTHORIZATION, "Basic aWdub3JlZDpzZWNyZXQ=")
+                    .header(header::AUTHORIZATION, "Basic invalid")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
