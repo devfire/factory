@@ -79,11 +79,17 @@ pub fn resolve_grant_scope(
 /// Replaces every occurrence of each secret (len >= 4) in `text`.
 #[must_use]
 pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    // Longest first: a shorter substring secret must not break matching of
+    // a longer one that contains it.
+    let mut sorted: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.len() >= 4)
+        .collect();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));
     let mut out = text.to_owned();
-    for secret in secrets {
-        if secret.len() >= 4 {
-            out = out.replace(secret.as_str(), REDACTED);
-        }
+    for secret in sorted {
+        out = out.replace(secret, REDACTED);
     }
     out
 }
@@ -100,8 +106,13 @@ pub fn redact_json_value(value: &mut serde_json::Value, secrets: &[String]) {
             }
         }
         serde_json::Value::Object(map) => {
-            for item in map.values_mut() {
-                redact_json_value(item, secrets);
+            // Keys can carry secrets too (e.g. a secret used as a field name).
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if let Some(mut value) = map.remove(&key) {
+                    redact_json_value(&mut value, secrets);
+                    map.insert(redact_secrets(&key, secrets), value);
+                }
             }
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}

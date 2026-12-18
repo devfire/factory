@@ -237,4 +237,8 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || (seg[0] == 0x0064 && seg[1] == 0xff9b) // 64:ff9b::/96 NAT64 translation
         || seg[0] == 0x2002 // 2002::/16 6to4 translation
         || (seg[0] == 0x2001 && seg[1] == 0) // 2001::/32 Teredo translation
+        || seg[0] & 0xffc0 == 0xfec0 // fec0::/10 site-local deprecated
+        || (seg[0] == 0x2001 && seg[1] & 0xfff0 == 0x0010) // 2001:10::/28 ORCHID
+        || (seg[0] == 0x2001 && seg[1] & 0xfff0 == 0x0020) // 2001:20::/28 ORCHIDv2
+        || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff) // ::ffff:0:0:0/96
 }

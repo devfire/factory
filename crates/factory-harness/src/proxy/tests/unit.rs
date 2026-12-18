@@ -11,6 +11,20 @@ fn redaction_scrubs_canary_secret() {
 }
 
 #[test]
+fn redaction_longest_first_and_json_keys() {
+    // A shorter substring secret (REAL_KEY) must not break a longer one.
+    let secrets = vec!["key".to_owned(), REAL_KEY.to_owned()];
+    let text = format!("x {REAL_KEY} y key z");
+    let scrubbed = redact_secrets(&text, &secrets);
+    assert_eq!(scrubbed, format!("x {REDACTED} y key z"));
+    let mut value = serde_json::json!({"field": "v", REAL_KEY: 1});
+    redact_json_value(&mut value, &secrets);
+    let obj = value.as_object().unwrap();
+    assert!(obj.keys().all(|k| !k.contains(REAL_KEY)));
+    assert!(obj.values().all(|v| !v.as_str().unwrap_or("").contains(REAL_KEY)));
+}
+
+#[test]
 fn grant_scope_pins_prefixed_provider_and_model() {
     let available = vec![Provider::Anthropic, Provider::OpenRouter];
     let (providers, model) =

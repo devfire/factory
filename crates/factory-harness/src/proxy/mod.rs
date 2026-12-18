@@ -134,6 +134,9 @@ impl CredentialProxy {
             // injected real provider key to an attacker-chosen host.
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(180))
                 .build()?,
         });
         Ok(Self { state, providers })
@@ -204,7 +207,7 @@ impl CredentialProxy {
             egress_hosts,
             limits,
             usage: Arc::clone(&usage),
-            expires_at: Instant::now() + ttl,
+            expires_at: Instant::now().checked_add(ttl).unwrap_or_else(std::time::Instant::now),
             task_label,
         };
         tracing::debug!(

@@ -100,6 +100,10 @@ fn main() {
                         forward(client, &upstream_path);
                     });
                 }
+                Err(e) if matches!(e.raw_os_error(), Some(24) | Some(103) | Some(11)) => {
+                    // Transient (EMFILE/ECONNABORTED/EAGAIN): retry.
+                    eprintln!("factory-netbridge: accept transient error: {e}");
+                }
                 Err(e) => {
                     eprintln!("factory-netbridge: accept failed: {e}");
                     break;
@@ -214,6 +218,9 @@ fn reap_children(child_pid: Pid, child_status: &mut Option<WaitStatus>) -> bool 
 fn die_by_signal(signals: Signals, signal: Signal) -> ! {
     drop(signals);
     drop(signal_hook::low_level::emulate_default_handler(signal as i32));
+    // A self-kill with SIG_DFL does not re-terminate a Linux PID 1 (the
+    // kernel ignores unhandled signals for init), so the emulation above
+    // is what actually delivers the disposition in that case.
     // If self-kill fails, the `128 + signo` exit below still reports the death as a signal failure.
     if kill(Pid::this(), signal).is_err() {
         eprintln!("factory-netbridge: failed to re-raise signal {signal}");

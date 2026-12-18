@@ -13,6 +13,7 @@ use factory_core::model::{
     NetworkAccess, TaskOutcome, WorkspaceMode,
 };
 use factory_core::ports::HarnessRunner;
+use secrecy::ExposeSecret as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -291,9 +292,18 @@ impl HarnessRunner for BubblewrapRunner {
                 token_guard = Some(guard);
             }
         }
-        // Defence in depth: also scrub any real provider key present in the
-        // worker environment (loaded once at runner construction) from
-        // captured output, proxy or not.
+        // Defence in depth: also scrub real provider keys from captured
+        // output — both explicitly configured proxy credentials (for any
+        // command kind, not only proxied OmpYolo) and worker-environment
+        // keys loaded once at runner construction.
+        if let Some(providers) = &self.config.proxy_providers {
+            for provider in providers {
+                let value = provider.api_key.expose_secret().to_owned();
+                if !value.is_empty() && !redaction_secrets.contains(&value) {
+                    redaction_secrets.push(value);
+                }
+            }
+        }
         for value in &self.env_secret_values {
             if !redaction_secrets.contains(value) {
                 redaction_secrets.push(value.clone());
@@ -316,10 +326,15 @@ impl HarnessRunner for BubblewrapRunner {
             "--ro-bind",
             "/bin",
             "/bin",
-            "--ro-bind",
-            "/etc",
-            "/etc",
         ]);
+        // Bind only the /etc entries the sandbox needs (never the whole
+        // /etc, which may carry host policy files); each is read-only.
+        for etc_entry in ["ssl", "resolv.conf", "nsswitch.conf", "hosts"] {
+            let src = format!("/etc/{etc_entry}");
+            if PathBuf::from(&src).exists() {
+                cmd.arg("--ro-bind").arg(&src).arg(&src);
+            }
+        }
         if PathBuf::from("/lib64").exists() {
             cmd.args(["--ro-bind", "/lib64", "/lib64"]);
         }
@@ -363,8 +378,12 @@ impl HarnessRunner for BubblewrapRunner {
         cmd.args([
             "--tmpfs",
             "/tmp",
+            "--size",
+            "256M",
             "--tmpfs",
             "/home/sandbox",
+            "--size",
+            "1G",
             "--proc",
             "/proc",
             "--dev",
@@ -372,6 +391,10 @@ impl HarnessRunner for BubblewrapRunner {
             "--unshare-pid",
             "--unshare-ipc",
             "--unshare-uts",
+            "--unshare-user-try",
+            "--unshare-cgroup-try",
+            "--cap-drop",
+            "ALL",
             "--die-with-parent",
             "--new-session",
             "--chdir",
@@ -593,6 +616,15 @@ impl HarnessRunner for BubblewrapRunner {
                 source: e,
                 cost_usd: proxy_cost,
             })?;
+            // Collected artifacts are task output too: scrub secrets before
+            // they are returned to the caller.
+            for (_, bytes) in &mut collected_artifacts {
+                let redacted = redact_secrets(
+                    &String::from_utf8_lossy(bytes),
+                    &redaction_secrets,
+                );
+                *bytes = redacted.into_bytes();
+            }
         }
 
         let (output_revision_ref, output_commit_sha) = if exit_code == 0

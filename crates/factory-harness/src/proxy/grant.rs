@@ -38,6 +38,7 @@ pub struct TokenGuard {
     token: String,
     usage: Arc<GrantUsage>,
     socket_task: Option<tokio::task::JoinHandle<()>>,
+    socket_path: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for TokenGuard {
@@ -61,6 +62,7 @@ impl TokenGuard {
             token,
             usage,
             socket_task: None,
+            socket_path: None,
         }
     }
 
@@ -112,6 +114,16 @@ impl TokenGuard {
                 path: path.to_path_buf(),
                 source,
             })?;
+        // Only the sandbox (same UID via the bind-mount) should reach it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            drop(std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(0o600),
+            ));
+        }
+        self.socket_path = Some(path.to_path_buf());
         let state = Arc::clone(&self.state);
         let digest = self.digest;
         let usage = Arc::clone(&self.usage);
@@ -137,6 +149,14 @@ impl TokenGuard {
                             let _permit = permit;
                             handle_task_connection(conn_state, digest, stream, cancel).await;
                         });
+                    }
+                    Err(err) if matches!(
+                        err.raw_os_error(),
+                        // EMFILE (24), ECONNABORTED (103), EAGAIN (11) on Linux.
+                        Some(24) | Some(103) | Some(11)
+                    ) => {
+                        // Transient: retry instead of killing the socket.
+                        tracing::warn!(error = %err, "task proxy socket accept transient error; retrying");
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "task proxy socket accept failed");
@@ -193,6 +213,9 @@ impl Drop for TokenGuard {
         if let Some(task) = &self.socket_task {
             task.abort();
         }
+        if let Some(path) = self.socket_path.take() {
+            drop(std::fs::remove_file(path));
+        }
         if let Ok(mut grants) = self.state.grants.lock() {
             grants.remove(&self.digest);
         }
@@ -222,7 +245,9 @@ pub(crate) fn grant_for(state: &ProxyState, digest: &[u8; 32]) -> Result<Grant, 
         .map(|(stored, grant)| (*stored, grant.clone()));
     match found {
         Some((_, g)) if g.expires_at > Instant::now() => Ok(g),
-        Some((stored, _)) => {
+        Some((stored, grant)) => {
+            // Cancel in-flight work so expiry really stops spending.
+            grant.usage.cancel.cancel();
             grants.remove(&stored);
             Err(error_response(
                 StatusCode::UNAUTHORIZED,
