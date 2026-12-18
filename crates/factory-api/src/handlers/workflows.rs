@@ -150,6 +150,11 @@ pub async fn list_workflows(
         ))
         .with_request_id(Some(req_id)));
     }
+    if query.name.as_deref().is_some_and(|n| n.contains('\0')) {
+        return Err(
+            ApiError::unprocessable("name must not contain NUL bytes").with_request_id(Some(req_id))
+        );
+    }
     let workflows = state
         .workflow_store
         .list_workflows(query.name.as_deref(), limit)

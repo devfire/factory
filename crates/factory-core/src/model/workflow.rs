@@ -49,6 +49,11 @@ impl WorkflowLayout {
     /// Returns [`DomainError::InvalidWorkflow`] if any coordinate, zoom factor,
     /// node count, serialized byte size, or state key is invalid.
     pub fn validate(&self, def: &WorkflowDef) -> Result<(), DomainError> {
+        if self.nodes.len() > MAX_STATES {
+            return Err(DomainError::InvalidWorkflow {
+                reason: format!("workflow layout exceeds maximum of {MAX_STATES} nodes"),
+            });
+        }
         let encoded_len = serde_json::to_vec(self)
             .map_err(|err| DomainError::InvalidWorkflow {
                 reason: format!("failed to serialize workflow layout: {err}"),
@@ -59,11 +64,6 @@ impl WorkflowLayout {
                 reason: format!(
                     "workflow layout exceeds maximum size of {MAX_WORKFLOW_LAYOUT_BYTES} bytes"
                 ),
-            });
-        }
-        if self.nodes.len() > MAX_STATES {
-            return Err(DomainError::InvalidWorkflow {
-                reason: format!("workflow layout exceeds maximum of {MAX_STATES} nodes"),
             });
         }
         for (state, pos) in &self.nodes {
@@ -112,6 +112,11 @@ pub fn validate_workflow_description(description: &str) -> Result<(), DomainErro
             reason: format!(
                 "workflow description exceeds maximum size of {MAX_WORKFLOW_DESCRIPTION_BYTES} bytes"
             ),
+        });
+    }
+    if description.contains('\0') {
+        return Err(DomainError::InvalidWorkflow {
+            reason: "workflow description must not contain NUL bytes".to_owned(),
         });
     }
     Ok(())
@@ -223,5 +228,6 @@ mod tests {
 
         assert!(validate_workflow_description(&"a".repeat(MAX_WORKFLOW_DESCRIPTION_BYTES)).is_ok());
         assert!(validate_workflow_description(&"a".repeat(MAX_WORKFLOW_DESCRIPTION_BYTES + 1)).is_err());
+        assert!(validate_workflow_description("bad\0desc").is_err());
     }
 }

@@ -159,7 +159,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
-          description: Idempotency payload conflict or request in progress
+          description: >-
+            Idempotency payload conflict, request in progress, or referenced workflow is
+            archived
           headers:
             Retry-After:
               schema:

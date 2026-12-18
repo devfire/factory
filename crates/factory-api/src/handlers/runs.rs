@@ -57,7 +57,7 @@ pub struct ListEventsQuery {
         (status = 404, description = "Referenced saved workflow or revision not found", body = ProblemDetails),
         (
             status = 409,
-            description = "Idempotency payload conflict or request in progress",
+            description = "Idempotency payload conflict, request in progress, or referenced workflow is archived",
             body = ProblemDetails,
             headers(
                 ("Retry-After" = Option<u64>, description = "Seconds to wait when an identical idempotency key is still in progress")

@@ -51,6 +51,12 @@ pub(crate) fn is_retryable_store_error(err: &StoreError) -> bool {
         | StoreError::TaskNotFound(_)
         | StoreError::ApprovalNotFound(_)
         | StoreError::ArtifactNotFound(_)
+        | StoreError::WorkflowNotFound(_)
+        | StoreError::WorkflowRevisionNotFound { .. }
+        | StoreError::WorkflowNameConflict { .. }
+        | StoreError::WorkflowRevisionConflict { .. }
+        | StoreError::WorkflowArchived(_)
+        | StoreError::WorkflowNameMismatch { .. }
         | StoreError::StaleLease { .. }
         | StoreError::IdempotencyConflict { .. }
         | StoreError::IdempotencyInProgress { .. }
