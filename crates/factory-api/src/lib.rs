@@ -132,6 +132,8 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             workflow_revisions::create_workflow_revision
         ))
         .routes(routes!(identity::me))
+        .routes(routes!(identity::revoke_user_sessions))
+        .routes(routes!(identity::list_membership_audit))
         .routes(routes!(workflow_revisions::get_workflow_revision))
         .split_for_parts();
     let (health_router, health_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())

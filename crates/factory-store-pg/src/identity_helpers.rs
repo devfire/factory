@@ -179,6 +179,12 @@ pub(crate) async fn upsert_membership(
     Ok(())
 }
 
+/// Appends one membership audit row. Caller holds a transaction.
+pub(crate) async fn insert_membership_audit(tx: &mut Transaction<'_, Postgres>, tenant_id: Uuid, actor_user_id: Option<Uuid>, target_user_id: Uuid, event_type: &str, role: Option<TenantRole>, now: DateTime<Utc>) -> Result<(), StoreError> {
+    sqlx::query("INSERT INTO tenant_membership_audit_events (tenant_id, actor_user_id, target_user_id, event_type, role, created_at) VALUES ($1, $2, $3, $4, $5, $6)").bind(tenant_id).bind(actor_user_id).bind(target_user_id).bind(event_type).bind(role.map(|r| r.as_str())).bind(now).execute(&mut **tx).await.map_err(map_sqlx_err)?;
+    Ok(())
+}
+
 pub(crate) async fn insert_session(
     tx: &mut Transaction<'_, Postgres>,
     session: &NewSession,

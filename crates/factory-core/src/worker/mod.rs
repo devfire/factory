@@ -306,6 +306,7 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::InvalidTransition { .. }
         | StoreError::BudgetExceeded { .. }
         | StoreError::Domain(_)
+        | StoreError::Forbidden { .. }
         | StoreError::Decode { .. } => false,
     }
 }

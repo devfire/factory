@@ -79,6 +79,19 @@ impl ApiError {
     }
 
     #[must_use]
+    pub fn forbidden(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            error_type: "urn:factory:error:forbidden",
+            title: "Forbidden",
+            detail: detail.into(),
+            request_id: None,
+            retry_after_secs: None,
+            www_authenticate_bearer: false,
+        }
+    }
+
+    #[must_use]
     pub fn not_found(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
@@ -178,6 +191,7 @@ impl ApiError {
                 retry_after_secs: None,
                 www_authenticate_bearer: false,
             },
+            StoreError::Forbidden { reason } => Self::forbidden(reason),
             StoreError::WorkflowNameMismatch {
                 workflow_id,
                 expected,
@@ -318,10 +332,9 @@ impl IntoResponse for ApiError {
         }
 
         if self.www_authenticate_bearer {
-            response.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer"),
-            );
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
 
         response

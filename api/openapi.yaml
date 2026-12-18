@@ -545,6 +545,82 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
       security:
       - bearer: []
+  "/v1/tenants/{tenant_id}/membership-audit":
+    get:
+      tags:
+      - identity
+      summary: |-
+        Admin-only: newest-first membership audit for the caller's tenant.
+        # Errors `404` cross-tenant; `403` non-admin; store-mapped otherwise.
+      operationId: list_membership_audit
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Membership audit events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MembershipAuditEventResponse"
+        "403":
+          description: Requires tenant admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Tenant not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+  "/v1/tenants/{tenant_id}/memberships/{user_id}/revoke-sessions":
+    post:
+      tags:
+      - identity
+      summary: |-
+        Admin-only: revoke every live session of a tenant member (re-sync lever).
+        # Errors `404` cross-tenant; `403` non-admin/self; store-mapped otherwise.
+      operationId: revoke_user_sessions
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeSessionsResponse"
+        "403":
+          description: Requires tenant admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Tenant not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
   /v1/workflows:
     get:
       tags:
@@ -1341,6 +1417,39 @@ components:
         user_id:
           type: string
           format: uuid
+    MembershipAuditEventResponse:
+      type: object
+      description: One membership audit row on the wire.
+      required:
+      - id
+      - tenant_id
+      - target_user_id
+      - event_type
+      - created_at
+      properties:
+        actor_user_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        event_type:
+          type: string
+        id:
+          type: integer
+          format: int64
+        role:
+          type:
+          - string
+          - "null"
+        target_user_id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
     NodePositionDto:
       type: object
       description: 2D node position in the visual workflow editor.
@@ -1403,6 +1512,16 @@ components:
         type:
           type: string
           description: Stable URN identifying the error category.
+    RevokeSessionsResponse:
+      type: object
+      description: "`POST .../revoke-sessions` response."
+      required:
+      - revoked
+      properties:
+        revoked:
+          type: integer
+          format: int64
+          minimum: 0
     RunDetailResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}`.

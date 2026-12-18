@@ -1,10 +1,13 @@
 use chrono::{Duration, TimeZone, Utc};
 use factory_core::identity::{
-    DevicePoll, ExternalIdentity, GroupSync, IdentityStore, NewAuthRequest, NewDeviceCode,
+    AuthContext, DevicePoll, ExternalIdentity, GroupSync, IdentityStore, NewAuthRequest, NewDeviceCode,
     NewSession, SessionKind, TenantRole,
 };
 use factory_core::ids::Sha256Hex;
-use factory_core::ports::RunStore;
+use factory_core::error::StoreError;
+use factory_core::ids::IdempotencyKey;
+use factory_core::model::CreateWorkflowRequest;
+use factory_core::ports::{RunStore, WorkflowStore};
 use factory_store_pg::PgStore;
 use sqlx::PgPool;
 
@@ -270,4 +273,38 @@ async fn pg_sweep_prunes_expired_sessions_bounded(pool: PgPool) {
             .unwrap()
             .is_some()
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_phase3_audit_revoke_and_workflow_admin_gate(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let now = now();
+    let grp = |role| vec![GroupSync { external_group_id: "999".to_owned(), name: "acme".to_owned(), role }];
+    let alice = store.sync_login("github", &identity("42", "alice"), &grp(TenantRole::Admin), now).await.unwrap();
+    let bob = store.sync_login("github", &identity("43", "bob"), &grp(TenantRole::Member), now).await.unwrap();
+    let org = alice.memberships.iter().find(|m| m.slug == "github-org-999").unwrap();
+    let admin = AuthContext { user_id: alice.user_id, tenant_id: org.tenant_id, tenant_slug: org.slug.clone(), role: TenantRole::Admin, login: "alice".to_owned() };
+    let member = AuthContext { user_id: bob.user_id, tenant_id: org.tenant_id, tenant_slug: org.slug.clone(), role: TenantRole::Member, login: "bob".to_owned() };
+    // Login sync audited bob's grant in the org tenant.
+    let audit = store.list_membership_audit(&admin, 50).await.unwrap();
+    assert!(audit.iter().any(|e| e.target_user_id == bob.user_id && e.event_type == "membership_granted" && e.role == Some(TenantRole::Member)));
+    assert!(matches!(store.list_membership_audit(&member, 50).await.unwrap_err(), StoreError::Forbidden { .. }));
+    // Member cannot create workflows; admin can.
+    let yaml = include_str!("../../../examples/walking-skeleton.yaml").to_owned();
+    let req = CreateWorkflowRequest { name: "demo".to_owned(), description: String::new(), workflow_sha256: Sha256Hex::digest_bytes(yaml.as_bytes()), workflow_yaml: yaml, layout: None };
+    assert!(matches!(store.create_workflow_idempotent(&member, &IdempotencyKey::parse("m1").unwrap(), &req, now).await.unwrap_err(), StoreError::Forbidden { .. }));
+    store.create_workflow_idempotent(&admin, &IdempotencyKey::parse("a1").unwrap(), &req, now).await.unwrap();
+    // Admin revokes bob's sessions (re-sync lever); member/self may not.
+    let hash = Sha256Hex::digest_bytes(b"bob-cli");
+    store.create_session(&NewSession { token_sha256: hash.clone(), user_id: bob.user_id, tenant_id: org.tenant_id, kind: SessionKind::Cli, expires_at: now + Duration::hours(1), created_at: now }).await.unwrap();
+    assert!(matches!(store.revoke_user_sessions(&member, alice.user_id, now).await.unwrap_err(), StoreError::Forbidden { .. }));
+    assert!(matches!(store.revoke_user_sessions(&admin, alice.user_id, now).await.unwrap_err(), StoreError::Forbidden { .. }));
+    assert_eq!(store.revoke_user_sessions(&admin, bob.user_id, now).await.unwrap(), 1);
+    assert!(store.resolve_session(&hash, now).await.unwrap().is_none());
+    let audit = store.list_membership_audit(&admin, 50).await.unwrap();
+    assert!(audit.iter().any(|e| e.event_type == "sessions_revoked" && e.actor_user_id == Some(alice.user_id)));
+    // Re-login with no orgs audits the removal exactly once.
+    store.sync_login("github", &identity("43", "bob"), &[], now).await.unwrap();
+    let audit = store.list_membership_audit(&admin, 50).await.unwrap();
+    assert_eq!(audit.iter().filter(|e| e.event_type == "membership_removed" && e.target_user_id == bob.user_id).count(), 1);
 }

@@ -29,6 +29,7 @@ impl WorkflowStore for PgStore {
         req: &CreateWorkflowRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError> {
+        auth.require_admin("creating workflows")?;
         validate_workflow_description(&req.description)?;
         let scope = format!("create_workflow:{}:{}", auth.tenant_id, auth.user_id);
         let fingerprint = fingerprint_json(req)?;
@@ -128,6 +129,7 @@ impl WorkflowStore for PgStore {
         req: &CreateWorkflowRevisionRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError> {
+        auth.require_admin("publishing workflow revisions")?;
         let scope = format!(
             "create_workflow_revision:{}:{}:{workflow_id}",
             auth.tenant_id, auth.user_id
@@ -242,6 +244,7 @@ impl WorkflowStore for PgStore {
         req: &UpdateWorkflowMetadataRequest,
         now: DateTime<Utc>,
     ) -> Result<Workflow, StoreError> {
+        auth.require_admin("updating workflows")?;
         validate_workflow_description(&req.description)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let archived_at: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
@@ -279,6 +282,7 @@ impl WorkflowStore for PgStore {
         workflow_id: WorkflowId,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        auth.require_admin("archiving workflows")?;
         let res = sqlx::query(
             "UPDATE workflows SET archived_at = COALESCE(archived_at, $1), updated_at = $1 \
              WHERE id = $2 AND tenant_id = $3",

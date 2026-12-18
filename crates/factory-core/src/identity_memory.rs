@@ -12,9 +12,9 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 use crate::identity::{
-    ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync, IdentityStore,
-    NewAuthRequest, NewDeviceCode, NewSession, ResolvedSession, SessionKind, SyncOutcome,
-    TenantMembershipInfo, TenantRole,
+    AuthContext, ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync,
+    IdentityStore, MembershipAuditEvent, NewAuthRequest, NewDeviceCode, NewSession,
+    ResolvedSession, SessionKind, SyncOutcome, TenantMembershipInfo, TenantRole,
 };
 use crate::ids::Sha256Hex;
 
@@ -59,6 +59,12 @@ pub(crate) struct Inner {
     pub(crate) sessions: HashMap<String, SessionRec>,
     pub(crate) auth_requests: HashMap<String, (NewAuthRequest, DateTime<Utc>)>,
     pub(crate) device_codes: HashMap<String, DeviceRec>,
+    pub(crate) audit: Vec<MembershipAuditEvent>,
+}
+
+fn push_audit(inner: &mut Inner, tenant_id: Uuid, actor: Option<Uuid>, target: Uuid, event_type: &str, role: Option<TenantRole>, now: DateTime<Utc>) {
+    let id = i64::try_from(inner.audit.len() + 1).unwrap_or(i64::MAX);
+    inner.audit.push(MembershipAuditEvent { id, tenant_id, actor_user_id: actor, target_user_id: target, event_type: event_type.to_owned(), role, created_at: now });
 }
 
 /// In-memory identity store (test support; not for production deployments).
@@ -117,6 +123,12 @@ impl IdentityStore for InMemoryIdentityStore {
         let key = (provider.to_owned(), identity.subject.clone());
         let user_id = *inner.identities.entry(key).or_insert_with(Uuid::new_v4);
         inner.logins.insert(user_id, identity.login.clone());
+        let before: HashMap<Uuid, TenantRole> = inner
+            .memberships
+            .iter()
+            .filter(|((_, u), _)| *u == user_id)
+            .map(|((t, _), r)| (*t, *r))
+            .collect();
 
         // Personal tenant (owner membership).
         let personal_slug = format!("{provider}-user-{}", identity.subject);
@@ -196,6 +208,10 @@ impl IdentityStore for InMemoryIdentityStore {
         }
 
         let memberships = Self::memberships_of(&inner, user_id);
+        let after: HashMap<Uuid, TenantRole> = memberships.iter().map(|m| (m.tenant_id, m.role)).collect();
+        for (tenant_id, event, role) in crate::identity::membership_audit_diff(&before, &after) {
+            push_audit(&mut inner, tenant_id, Some(user_id), user_id, event, role, _now);
+        }
         Ok(SyncOutcome {
             user_id,
             personal_tenant_id,
@@ -462,7 +478,41 @@ impl IdentityStore for InMemoryIdentityStore {
         let user_id = *inner.identities.entry(key).or_insert_with(Uuid::new_v4);
         inner.logins.entry(user_id).or_default();
         inner.memberships.insert((tenant_id, user_id), role);
+        push_audit(
+            &mut inner,
+            tenant_id,
+            None,
+            user_id,
+            "membership_granted",
+            Some(role),
+            _now,
+        );
         Ok(user_id)
+    }
+
+    async fn revoke_user_sessions(&self, actor: &AuthContext, target_user_id: Uuid, now: DateTime<Utc>) -> Result<u64, StoreError> {
+        if actor.user_id == target_user_id {
+            return Err(StoreError::Forbidden { reason: "cannot revoke own sessions (use logout)".to_owned() });
+        }
+        let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
+        if !inner.memberships.get(&(actor.tenant_id, actor.user_id)).is_some_and(TenantRole::is_admin) {
+            return Err(StoreError::Forbidden { reason: "revoking sessions requires tenant admin role".to_owned() });
+        }
+        let mut count = 0u64;
+        for rec in inner.sessions.values_mut().filter(|r| r.user_id == target_user_id && r.tenant_id == actor.tenant_id && r.revoked_at.is_none() && r.expires_at > now) {
+            rec.revoked_at = Some(now); count += 1;
+        }
+        if count > 0 { push_audit(&mut inner, actor.tenant_id, Some(actor.user_id), target_user_id, "sessions_revoked", None, now); }
+        Ok(count)
+    }
+
+    async fn list_membership_audit(&self, actor: &AuthContext, limit: u32) -> Result<Vec<MembershipAuditEvent>, StoreError> {
+        actor.require_admin("listing membership audit")?;
+        let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
+        let mut out: Vec<MembershipAuditEvent> = inner.audit.iter().filter(|e| e.tenant_id == actor.tenant_id).cloned().collect();
+        out.reverse();
+        out.truncate(usize::try_from(limit.clamp(1, 200)).unwrap_or(200));
+        Ok(out)
     }
 
     async fn purge_identity_transients(

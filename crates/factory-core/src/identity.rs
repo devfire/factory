@@ -4,6 +4,9 @@
 //! [`IdentityProvider`] implementation: exchange + identity/membership fetch
 //! are one collapsed operation, and the token is discarded inside it.
 
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -73,6 +76,12 @@ impl TenantRole {
             "member" => Some(Self::Member),
             _ => None,
         }
+    }
+
+    /// Admin gate: `owner` and `admin` may administer the tenant; `member` may not.
+    #[must_use]
+    pub fn is_admin(&self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
     }
 }
 
@@ -195,6 +204,22 @@ impl AuthContext {
     }
 }
 
+impl AuthContext {
+    /// Fails closed unless the caller's tenant role is admin/owner.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Forbidden`] for member-role callers.
+    pub fn require_admin(&self, action: &str) -> Result<(), StoreError> {
+        if self.role.is_admin() {
+            Ok(())
+        } else {
+            Err(StoreError::Forbidden {
+                reason: format!("{action} requires tenant admin role"),
+            })
+        }
+    }
+}
+
 /// A session resolved by token hash at `now`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSession {
@@ -228,6 +253,41 @@ pub struct NewSession {
     pub tenant_id: Uuid,
     pub kind: SessionKind,
     pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Diff `before`→`after` memberships into audit `(tenant, event, new_role)` rows.
+#[must_use]
+pub fn membership_audit_diff<S1: BuildHasher, S2: BuildHasher>(
+    before: &HashMap<Uuid, TenantRole, S1>,
+    after: &HashMap<Uuid, TenantRole, S2>,
+) -> Vec<(Uuid, &'static str, Option<TenantRole>)> {
+    let mut out = Vec::new();
+    for (tenant_id, role) in after {
+        match before.get(tenant_id) {
+            None => out.push((*tenant_id, "membership_granted", Some(*role))),
+            Some(old) if old != role => out.push((*tenant_id, "membership_role_changed", Some(*role))),
+            Some(_) => {}
+        }
+    }
+    for tenant_id in before.keys() {
+        if !after.contains_key(tenant_id) {
+            out.push((*tenant_id, "membership_removed", None));
+        }
+    }
+    out
+}
+
+/// One membership audit row (migration `0011`); `actor_user_id` is `None`
+/// only for the offline grant. `role` is the post-change role, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipAuditEvent {
+    pub id: i64,
+    pub tenant_id: Uuid,
+    pub actor_user_id: Option<Uuid>,
+    pub target_user_id: Uuid,
+    pub event_type: String,
+    pub role: Option<TenantRole>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -399,6 +459,22 @@ pub trait IdentityStore: Send + Sync + 'static {
         role: TenantRole,
         now: DateTime<Utc>,
     ) -> Result<Uuid, StoreError>;
+
+    /// Admin-only (re-checked vs `tenant_memberships`): revoke target's live
+    /// sessions in actor's tenant; returns count. Non-admin/self = `Forbidden`.
+    async fn revoke_user_sessions(
+        &self,
+        actor: &AuthContext,
+        target_user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError>;
+
+    /// Admin-only: newest-first membership audit events for the actor's tenant.
+    async fn list_membership_audit(
+        &self,
+        actor: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<MembershipAuditEvent>, StoreError>;
 
     /// Deletes expired sessions/auth-requests/device-codes (bounded), returning
     /// the number of sessions removed.
