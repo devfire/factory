@@ -81,15 +81,17 @@ pub fn mount_web_and_metrics(
         .route("/ui/login", post(auth::login_submit))
         .with_state(auth_state.clone())
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
+        .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
         .route_layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(handle_tower_error))
+                .layer(LoadShedLayer::new())
                 .layer(ConcurrencyLimitLayer::new(4))
                 .layer(TimeoutLayer::new(Duration::from_secs(5))),
         )
         .route_layer(middleware::from_fn_with_state(LoginRateLimiter::new(), login_rate_limit))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
         .route_layer(middleware::from_fn(request_id_middleware))
         .route_layer(middleware::from_fn(security_headers_middleware));
 
@@ -102,8 +104,8 @@ pub fn mount_web_and_metrics(
         .with_state(auth_state.clone())
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
         .route_layer(middleware::from_fn(request_id_middleware))
         .route_layer(middleware::from_fn(security_headers_middleware))
         .merge(login_submit);
@@ -152,8 +154,8 @@ pub fn mount_web_and_metrics(
                 .layer(ConcurrencyLimitLayer::new(max_concurrency))
                 .layer(TimeoutLayer::new(request_timeout)),
         )
-        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
         .route_layer(middleware::from_fn(request_id_middleware))
         .merge(sse_routes)
         .route_layer(middleware::from_fn_with_state(auth_state, auth::require_ui_auth))
@@ -168,8 +170,8 @@ pub fn mount_web_and_metrics(
     }
     let misc_routes = misc_routes
         .route_layer(middleware::from_fn(security_headers_middleware))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+        .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
         .route_layer(middleware::from_fn(request_id_middleware));
 
     api_router

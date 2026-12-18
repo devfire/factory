@@ -61,6 +61,15 @@
   const markVisual = fn => { push(); fn(); S.visualDirty = true; S.regenNotice = true; S.idemKey = null; saveDraft(); render(); };
   const markLayout = fn => { push(); fn(); S.layoutDirty = true; S.idemKey = null; saveDraft(); renderCanvas(); renderBanners(); };
 
+  // Layout keys must track the current state names: the server validates
+  // layout against the def (unknown node -> 422), so a YAML rename/delete
+  // must not leave orphaned positions behind on save.
+  function pruneLayout() {
+    const states = S.def.states || {};
+    for (const k of Object.keys(S.layout.nodes || {})) if (!Object.prototype.hasOwnProperty.call(states, k)) delete S.layout.nodes[k];
+    if (S.selected && !Object.prototype.hasOwnProperty.call(states, S.selected)) S.selected = null;
+  }
+
   const edgesOf = def => {
     const out = [];
     for (const [from, st] of Object.entries(def.states || {})) {
@@ -94,7 +103,7 @@
   const defaultState = k => ({
     task: { type: 'task', action: { kind: 'command', argv: ['true'] }, end: true },
     wait_for_approval: { type: 'wait_for_approval', prompt: 'Review plan', plan_artifact: 'plan.md', timeout_secs: 86400, on_approve: '', on_reject: '' },
-    choice: { type: 'choice', choices: [], default: '' }, pass: { type: 'pass', end: true },
+    choice: { type: 'choice', choices: [] }, pass: { type: 'pass', end: true },
     fail: { type: 'fail', error_code: 'FAILED', cause: 'Workflow failed' }, succeed: { type: 'succeed' },
   }[k] || { type: 'succeed' });
 
@@ -207,7 +216,9 @@
       box.append(field('Action', el('select', { onChange: e => markVisual(() => { const k = e.target.value; st.action = k === 'omp_yolo' ? { kind: k, prompt: '', model: 'anthropic/claude-sonnet-4-5' } : k === 'git_publish' ? { kind: k } : { kind: 'command', argv: [] }; }) }, ...['omp_yolo', 'command', 'git_publish'].map(k => el('option', { value: k, text: k, selected: a.kind === k })))));
       if (a.kind === 'omp_yolo') box.append(field('Model', el('input', { value: a.model || '', onChange: e => markVisual(() => { a.model = e.target.value; }) })), field('Prompt', el('textarea', { rows: 3, value: a.prompt || '', onChange: e => markVisual(() => { a.prompt = e.target.value; }) })));
       else if (a.kind === 'command') box.append(field('argv (JSON)', el('input', { value: JSON.stringify(a.argv || []), onChange: e => { try { const v = JSON.parse(e.target.value); if (Array.isArray(v)) markVisual(() => { a.argv = v; }); } catch (_) {} } })));
-      else box.append(field('PR/MR base', el('input', { value: a.change_request_base || '', onChange: e => markVisual(() => { a.change_request_base = e.target.value || undefined; }) })));
+      else box.append(field('PR/MR base', el('input', { value: a.change_request_base || '', onChange: e => markVisual(() => { a.change_request_base = e.target.value || undefined; }) })),
+        field('PR/MR title', el('input', { value: a.change_request_title || '', onChange: e => markVisual(() => { a.change_request_title = e.target.value || undefined; }) })),
+        field('PR/MR body', el('textarea', { rows: 3, value: a.change_request_body || '', onChange: e => markVisual(() => { a.change_request_body = e.target.value || undefined; }) })));
       box.append(field('Next', stSel(st.next || '', v => markVisual(() => { if (v) { st.next = v; delete st.end; } else delete st.next; }))),
         field('End', el('input', { type: 'checkbox', checked: Boolean(st.end), onChange: e => markVisual(() => { st.end = e.target.checked; if (st.end) delete st.next; }) })),
         jsonF('Retry rules (JSON)', st.retry || [], v => markVisual(() => { st.retry = Array.isArray(v) ? v : []; })),
@@ -262,7 +273,7 @@
     const res = await post('/ui/workflows/validate', { yaml }); if (res.status === 401) return on401();
     const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.valid) { S.validErr = d.error || d.detail || 'Validation failed'; renderBanners(); renderCanvas(); return false; }
-    S.validErr = ''; S.def = d.def; if (!isEdit) $('wfName').value = S.def.name || '';
+    S.validErr = ''; S.def = d.def; pruneLayout(); if (!isEdit) $('wfName').value = S.def.name || '';
     renderCanvas(); renderInspector(); renderBanners(); return true;
   }
 
@@ -278,6 +289,8 @@
   async function saveWorkflow() {
     S.pendingSave = true; S.conflict = ''; S.statusMsg = '';
     if (S.visualDirty && !(await syncAstToYaml())) return;
+    if (!S.visualDirty && S.yamlDirty && !(await validateYaml(S.yaml))) return;
+    pruneLayout();
     S.idemKey ||= `ui-wf-${crypto.randomUUID()}`;
     const url = isEdit ? `/ui/workflows/${init.workflowId}/revisions` : '/ui/workflows';
     const body = isEdit ? { workflow_yaml: S.yaml, layout: S.layout, expected_revision: init.latestRevision } : { workflow_yaml: S.yaml, description: S.description, layout: S.layout };
