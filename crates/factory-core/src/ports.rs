@@ -301,8 +301,9 @@ pub trait RunStore: Send + Sync + 'static {
         batch_limit: u32,
     ) -> Result<SweepReport, StoreError>;
 
-    /// Atomically resolves a pending approval gate under `(scope, key)` and schedules
-    /// either `Implement` (on approve) or a new `DraftPlan` visit with feedback (on reject).
+    /// Atomically resolves a pending approval gate under
+    /// `(approval:{reviewer}:{run_id}, key)` and schedules either `Implement`
+    /// (on approve) or a new `DraftPlan` visit with feedback (on reject).
     async fn decide_approval_idempotent(
         &self,
         idempotency_key: &IdempotencyKey,

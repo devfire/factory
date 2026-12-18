@@ -11,6 +11,15 @@ use crate::db::{
 };
 use crate::mapping::{TaskStateInputRow, row_to_approval};
 
+/// Idempotency scope for an approval decision. Keyed by reviewer as well
+/// as run so two principals reusing the same client key on one run do not
+/// collide (mirrors create_run scope). Reviewer is always a validated
+/// Principal (ASCII alphanumerics plus -_., see factory-api), so it cannot
+/// inject a ':' separator.
+fn approval_idempotency_scope(run_id: RunId, reviewer: &str) -> String {
+    format!("approval:{reviewer}:{run_id}")
+}
+
 impl PgStore {
     // Cohesive single-transaction idempotency + approval decision; splitting it would fragment the atomic SQL flow.
     #[allow(clippy::too_many_lines)]
@@ -23,7 +32,7 @@ impl PgStore {
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError> {
-        let scope = format!("approval:{run_id}");
+        let scope = approval_idempotency_scope(run_id, reviewer);
         let fingerprint = fingerprint_json(&serde_json::json!({
             "run_id": run_id,
             "reviewer": reviewer,
@@ -199,5 +208,24 @@ impl PgStore {
 
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(approval)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::approval_idempotency_scope;
+    use factory_core::ids::RunId;
+
+    #[test]
+    fn approval_scope_is_namespaced_per_reviewer() {
+        let run_id = RunId::new();
+        assert_ne!(
+            approval_idempotency_scope(run_id, "alice"),
+            approval_idempotency_scope(run_id, "bob")
+        );
+        assert_eq!(
+            approval_idempotency_scope(run_id, "alice"),
+            format!("approval:alice:{run_id}")
+        );
     }
 }
