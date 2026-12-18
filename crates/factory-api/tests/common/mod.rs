@@ -108,8 +108,8 @@ pub fn seeded_memory_identity() -> Arc<factory_core::identity_memory::InMemoryId
     let store = factory_core::identity_memory::InMemoryIdentityStore::new();
     let now = fixed_now();
     let expires = now + chrono::Duration::days(30);
-    store.seed_cli_session("111", "alice", ALICE_TOKEN, expires, now);
-    store.seed_cli_session("222", "bob", BOB_TOKEN, expires, now);
+    let _alice_id = store.seed_cli_session("111", "alice", ALICE_TOKEN, expires, now);
+    let _bob_id = store.seed_cli_session("222", "bob", BOB_TOKEN, expires, now);
     Arc::new(store)
 }
 

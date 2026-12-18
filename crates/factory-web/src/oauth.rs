@@ -245,7 +245,7 @@ pub struct DeviceTokenForm {
     device_code: String,
 }
 
-/// `POST /auth/device/token` — RFC 8628 §3.4 (device_code in the body, never
+/// `POST /auth/device/token` — RFC 8628 §3.4 (`device_code` in the body, never
 /// a query string). The raw session token is returned exactly once, on the
 /// first poll after browser approval; repeats get `410`.
 pub async fn device_token(
@@ -334,12 +334,19 @@ pub async fn device_page(
     let csrf = csrf_token_for(&seed);
     let user_code = html_escape(query.user_code.as_deref().unwrap_or_default());
     let mut options = String::new();
-    for t in &tenants {
-        options.push_str(&format!(
-            "<option value=\"{}\">{}</option>",
-            html_escape(&t.slug),
-            html_escape(&format!("{} ({})", t.display_name, t.role.as_str()))
-        ));
+    {
+        use std::fmt::Write as _;
+        for t in &tenants {
+            match write!(
+                options,
+                "<option value=\"{}\">{}</option>",
+                html_escape(&t.slug),
+                html_escape(&format!("{} ({})", t.display_name, t.role.as_str()))
+            ) {
+                Ok(()) => {}
+                Err(_) => break,
+            }
+        }
     }
     let html = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Approve device — Factory</title></head>\
@@ -374,11 +381,8 @@ pub async fn device_approve(
     if !tokens_match(&csrf_token_for(&seed), &form.csrf_token) {
         return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
     }
-    let tenants = match auth.identity_store.list_user_tenants(context.user_id).await {
-        Ok(t) => t,
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed").into_response();
-        }
+    let Ok(tenants) = auth.identity_store.list_user_tenants(context.user_id).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed").into_response();
     };
     let Some(tenant) = tenants.iter().find(|t| t.slug == form.tenant) else {
         return (StatusCode::BAD_REQUEST, "unknown tenant").into_response();
@@ -407,9 +411,8 @@ pub async fn tenant_switch(
     let Some(record) = authenticate_any(&headers, &auth).await else {
         return device_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    let tenants = match auth.identity_store.list_user_tenants(record.user_id).await {
-        Ok(t) => t,
-        Err(_) => return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    let Ok(tenants) = auth.identity_store.list_user_tenants(record.user_id).await else {
+        return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
     };
     let Some(tenant) = tenants
         .iter()

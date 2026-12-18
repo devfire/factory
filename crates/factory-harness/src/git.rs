@@ -195,7 +195,10 @@ fn unreadable_git_config() -> HarnessError {
 }
 
 /// Clones `repo_url` into `dest`, checks out SHA or `refs/...`.
-/// Errors: `WorkspaceFailed` on `-`-prefixed/credentialed args or git failure.
+///
+/// # Errors
+///
+/// `WorkspaceFailed` on `-`-prefixed/credentialed args or git failure.
 pub async fn checkout_revision(
     repo_url: &str,
     commit_or_ref: &str,
@@ -266,6 +269,10 @@ pub async fn checkout_revision(
 
 /// Stages/commits dirty files, pushes `HEAD` to `target_ref` at the
 /// validated `repo_url`; returns the commit SHA.
+///
+/// # Errors
+///
+/// `WorkspaceFailed` on invalid/credentialed args or git failure.
 pub async fn publish_revision(
     worktree: &Path,
     repo_url: &str,

@@ -33,6 +33,12 @@ pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
         .context("failed to initialize control-plane API client")
 }
 
+/// Device-flow poll interval: server-supplied seconds (i64) clamped to >= 1s;
+/// non-positive/unrepresentable values fall back to 1s rather than wrapping.
+fn poll_interval(secs: i64) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::try_from(secs).unwrap_or(1).max(1))
+}
+
 /// `factory login` — OAuth device flow: request a code, print the
 /// verification URL + user code, poll until approved, store the token.
 pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
@@ -48,9 +54,8 @@ pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
         code.verification_uri
     );
     println!("Enter this user code:              {}", code.user_code);
-    let mut interval = std::time::Duration::from_secs(code.interval.max(1) as u64);
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(code.expires_in.max(1) as u64);
+    let mut interval = poll_interval(code.interval);
+    let deadline = std::time::Instant::now() + poll_interval(code.expires_in);
     loop {
         if std::time::Instant::now() >= deadline {
             anyhow::bail!("device code expired before approval; run `factory login` again");
@@ -68,7 +73,7 @@ pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
             }
             DeviceTokenOutcome::Pending => {}
             DeviceTokenOutcome::SlowDown { interval_secs } => {
-                interval = std::time::Duration::from_secs(interval_secs.max(1) as u64);
+                interval = poll_interval(interval_secs);
             }
             DeviceTokenOutcome::Expired => {
                 anyhow::bail!("device code expired before approval; run `factory login` again");

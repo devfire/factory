@@ -120,27 +120,26 @@ impl IdentityStore for InMemoryIdentityStore {
 
         // Personal tenant (owner membership).
         let personal_slug = format!("{provider}-user-{}", identity.subject);
-        let personal_tenant_id = match inner
+        let existing_personal = inner
             .tenants
             .iter()
             .find(|(_, t)| t.slug == personal_slug)
-            .map(|(id, _)| *id)
-        {
-            Some(id) => id,
-            None => {
-                let id = Uuid::new_v4();
-                inner.tenants.insert(
-                    id,
-                    TenantRec {
-                        slug: personal_slug,
-                        display_name: identity.login.clone(),
-                        kind: "personal".to_owned(),
-                        source_provider: Some(provider.to_owned()),
-                        source_group_id: Some(identity.subject.clone()),
-                    },
-                );
-                id
-            }
+            .map(|(id, _)| *id);
+        let personal_tenant_id = if let Some(id) = existing_personal {
+            id
+        } else {
+            let id = Uuid::new_v4();
+            inner.tenants.insert(
+                id,
+                TenantRec {
+                    slug: personal_slug,
+                    display_name: identity.login.clone(),
+                    kind: "personal".to_owned(),
+                    source_provider: Some(provider.to_owned()),
+                    source_group_id: Some(identity.subject.clone()),
+                },
+            );
+            id
         };
         inner
             .memberships
@@ -169,30 +168,29 @@ impl IdentityStore for InMemoryIdentityStore {
 
         for group in groups {
             let slug = format!("{provider}-org-{}", group.external_group_id);
-            let tenant_id = match inner
+            let existing_group = inner
                 .tenants
                 .iter()
                 .find(|(_, t)| {
                     t.source_provider.as_deref() == Some(provider)
                         && t.source_group_id.as_deref() == Some(group.external_group_id.as_str())
                 })
-                .map(|(id, _)| *id)
-            {
-                Some(id) => id,
-                None => {
-                    let id = Uuid::new_v4();
-                    inner.tenants.insert(
-                        id,
-                        TenantRec {
-                            slug,
-                            display_name: group.name.clone(),
-                            kind: "group".to_owned(),
-                            source_provider: Some(provider.to_owned()),
-                            source_group_id: Some(group.external_group_id.clone()),
-                        },
-                    );
-                    id
-                }
+                .map(|(id, _)| *id);
+            let tenant_id = if let Some(id) = existing_group {
+                id
+            } else {
+                let id = Uuid::new_v4();
+                inner.tenants.insert(
+                    id,
+                    TenantRec {
+                        slug,
+                        display_name: group.name.clone(),
+                        kind: "group".to_owned(),
+                        source_provider: Some(provider.to_owned()),
+                        source_group_id: Some(group.external_group_id.clone()),
+                    },
+                );
+                id
             };
             inner.memberships.insert((tenant_id, user_id), group.role);
         }

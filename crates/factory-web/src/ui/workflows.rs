@@ -34,6 +34,11 @@ const STARTER_YAML: &str =
 pub struct SafeScriptJson(String);
 
 impl SafeScriptJson {
+    /// Serializes `value` to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ApiError` if serialization fails.
     pub fn from_value<T: Serialize>(value: &T) -> Result<Self, ApiError> {
         let raw = serde_json::to_string(value)
             .map_err(|_| internal_error("failed to serialize editor payload"))?;
@@ -235,6 +240,10 @@ fn fill_from_yaml(yaml: &str) -> (String, String, Vec<Stage>, Vec<WorkflowStateR
 }
 
 /// `GET /ui/workflows` — active saved workflows catalog plus unregistered inline run snapshots.
+///
+/// # Errors
+///
+/// Returns `ApiError` on store failure.
 pub async fn workflows(
     State(state): State<WebState>,
     Extension(csrf): Extension<CsrfToken>,
@@ -291,6 +300,10 @@ pub async fn workflows(
 }
 
 /// `GET /ui/workflows/{workflow_id}?revision=N` — saved workflow detail & revision history.
+///
+/// # Errors
+///
+/// Returns `ApiError` on store failure or unknown workflow.
 pub async fn workflow_detail(
     State(state): State<WebState>,
     Extension(csrf): Extension<CsrfToken>,
@@ -323,7 +336,7 @@ pub async fn workflow_detail(
         .into_iter()
         .map(RunRow::from)
         .collect();
-    let (schema, start_at, stages, states) = fill_from_yaml(&rev.workflow_yaml);
+    let (schema, start_at, ordered_stages, state_table) = fill_from_yaml(&rev.workflow_yaml);
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
         workflow_id: Some(id.to_string()),
@@ -337,14 +350,18 @@ pub async fn workflow_detail(
         latest_revision: Some(detail.workflow.latest_revision),
         archived_at: detail.workflow.archived_at.map(fmt_ts),
         revisions,
-        stages,
-        states,
+        stages: ordered_stages,
+        states: state_table,
         runs,
         yaml: rev.workflow_yaml,
     })
 }
 
 /// `GET /ui/workflows/snapshots/{sha256}` — read-only view for historical inline run snapshots.
+///
+/// # Errors
+///
+/// Returns `ApiError` on store failure or unknown snapshot.
 pub async fn workflow_snapshot(
     State(state): State<WebState>,
     Extension(csrf): Extension<CsrfToken>,
@@ -356,7 +373,7 @@ pub async fn workflow_snapshot(
     };
     let (yaml, fallback) = (first.workflow_yaml.clone(), first.workflow_name.clone());
     let name = factory_dsl::parse_and_validate(&yaml).map_or(fallback, |d| d.name);
-    let (schema, start_at, stages, states) = fill_from_yaml(&yaml);
+    let (schema, start_at, ordered_stages, state_table) = fill_from_yaml(&yaml);
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
         workflow_id: None,
@@ -370,14 +387,18 @@ pub async fn workflow_snapshot(
         latest_revision: None,
         archived_at: None,
         revisions: Vec::new(),
-        stages,
-        states,
+        stages: ordered_stages,
+        states: state_table,
         runs: runs.into_iter().map(RunRow::from).collect(),
         yaml,
     })
 }
 
 /// `GET /ui/workflows/new` — editor initialized with a starter template or inline run snapshot.
+///
+/// # Errors
+///
+/// Returns `ApiError` on store failure or unknown snapshot.
 pub async fn workflow_new(
     State(state): State<WebState>,
     Extension(csrf): Extension<CsrfToken>,
@@ -402,6 +423,10 @@ pub async fn workflow_new(
 }
 
 /// `GET /ui/workflows/{workflow_id}/edit?revision=N` — editor preloaded with a revision.
+///
+/// # Errors
+///
+/// Returns `ApiError` on store failure or unknown workflow.
 pub async fn workflow_edit(
     State(state): State<WebState>,
     Extension(csrf): Extension<CsrfToken>,
@@ -420,6 +445,10 @@ pub async fn workflow_edit(
 }
 
 /// `POST /ui/workflows/validate` — stateless live validation & AST ↔ YAML conversion.
+///
+/// # Errors
+///
+/// Returns `ApiError` when the CSRF check fails.
 pub async fn workflow_validate(
     Extension(csrf): Extension<CsrfToken>,
     headers: HeaderMap,
@@ -463,6 +492,10 @@ pub async fn workflow_validate(
 }
 
 /// `POST /ui/workflows` — create a new saved workflow (`r1`).
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF check, validation, or store failure.
 pub async fn create_workflow(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -493,6 +526,10 @@ pub async fn create_workflow(
 }
 
 /// `POST /ui/workflows/{workflow_id}/revisions` — publish `rN+1`.
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF check, validation, or store failure.
 pub async fn create_workflow_revision(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -517,6 +554,10 @@ pub async fn create_workflow_revision(
 }
 
 /// `POST /ui/workflows/{workflow_id}/delete` — archive (soft-delete) workflow → `303` to `/ui/workflows`.
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF check or store failure.
 pub async fn delete_workflow(
     State(state): State<WebState>,
     Extension(csrf): Extension<CsrfToken>,

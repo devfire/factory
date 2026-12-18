@@ -10,6 +10,7 @@ use crate::identity_memory::{InMemoryIdentityStore, SessionRec, TenantRec};
 
 impl InMemoryIdentityStore {
     /// Creates a GitHub user + personal tenant + CLI session for `raw_token`.
+    #[must_use]
     pub fn seed_cli_session(
         &self,
         subject: &str,
@@ -22,6 +23,7 @@ impl InMemoryIdentityStore {
     }
 
     /// Like [`Self::seed_cli_session`] with an explicit session kind.
+    #[must_use]
     pub fn seed_session(
         &self,
         subject: &str,
@@ -31,7 +33,7 @@ impl InMemoryIdentityStore {
         expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Uuid {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let user_id = Uuid::new_v4();
         inner
             .identities

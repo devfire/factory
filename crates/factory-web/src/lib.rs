@@ -56,6 +56,9 @@ pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
 
 /// Mounts the embedded Web UI, SSE event stream, `/health/live`, `/health/ready`,
 /// optional `/metrics`, and low-cardinality RED metrics middleware onto `api_router`.
+// Route assembly reads top-down (layer ordering is load-bearing); splitting
+// it across helpers would scatter that ordering without simplifying any part.
+#[allow(clippy::too_many_lines)]
 pub fn mount_web_and_metrics(
     api_router: Router,
     api_state: ApiState,
@@ -371,7 +374,7 @@ mod tests {
 
     fn seed_browser(store: &InMemoryIdentityStore) {
         let now = Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
-        store.seed_session(
+        let _alice_id = store.seed_session(
             "111",
             "alice",
             BROWSER_TOKEN,
@@ -829,7 +832,12 @@ mod tests {
         let limiter = LoginRateLimiter::new();
         limiter.attempts.lock().unwrap().insert(
             "stale".to_owned(),
-            (Instant::now() - Duration::from_secs(61), 5),
+            (
+                Instant::now()
+                    .checked_sub(Duration::from_secs(61))
+                    .expect("61s before now is representable"),
+                5,
+            ),
         );
         assert!(limiter.allowed("fresh"));
         assert!(

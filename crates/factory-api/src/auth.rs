@@ -38,6 +38,11 @@ impl LoginAllowlist {
     /// Parses the env configuration. Id lists are comma-separated numeric
     /// ids; any non-numeric entry is a hard error (slugs/logins are mutable
     /// and must never be allowlisted).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a non-numeric id entry, or when neither an id
+    /// list nor `allow_any` is configured.
     pub fn parse(
         user_ids_spec: Option<&str>,
         org_ids_spec: Option<&str>,

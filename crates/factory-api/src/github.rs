@@ -47,7 +47,13 @@ struct GithubUser {
 }
 
 impl GithubProvider {
-    #[allow(clippy::expect_used)] // fatal config error: no fallback client
+    /// Builds the provider with a 10-second-timeout HTTP client.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the HTTP client cannot be built (fatal config error:
+    /// no fallback client exists).
+    #[allow(clippy::expect_used)]
     #[must_use]
     pub fn new(client_id: String, client_secret: SecretString) -> Self {
         let client = reqwest::Client::builder()
@@ -241,7 +247,7 @@ pub fn parse_memberships(body: &serde_json::Value) -> Vec<ExternalMembership> {
             continue;
         };
         let role = match item.get("role").and_then(serde_json::Value::as_str) {
-            Some("admin") | Some("administrator") => ExternalRole::Admin,
+            Some("admin" | "administrator") => ExternalRole::Admin,
             _ => ExternalRole::Member,
         };
         memberships.push(ExternalMembership {
