@@ -18,7 +18,7 @@ use axum::http::header;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
-use factory_core::ports::{ArtifactStore, Clock, RunStore};
+use factory_core::ports::{ArtifactStore, Clock, RunStore, SessionStore};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -77,6 +77,7 @@ impl Default for ApiConfig {
 pub struct ApiState {
     pub run_store: Arc<dyn RunStore>,
     pub artifact_store: Arc<dyn ArtifactStore>,
+    pub session_store: Arc<dyn SessionStore>,
     pub clock: Arc<dyn Clock>,
     pub readiness: Arc<dyn ReadinessCheck>,
     pub api_keys: Arc<ApiKeyStore>,

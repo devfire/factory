@@ -24,6 +24,7 @@ impl PgStore {
             .await?;
         self.enforce_wall_clock_deadlines(now, limit, &mut report)
             .await?;
+        report.expired_sessions = self.purge_expired_sessions_impl(now, limit).await?;
 
         Ok(report)
     }

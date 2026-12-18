@@ -844,8 +844,10 @@ version = "0.1.0"
 dependencies = [
  "ammonia",
  "askama",
+ "async-trait",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "factory-api",
  "factory-core",
  "factory-dsl",
@@ -862,6 +864,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tower-http",
+ "tracing",
  "uuid",
 ]
 

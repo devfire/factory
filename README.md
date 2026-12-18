@@ -67,7 +67,7 @@ cargo run -p factory -- dev \
 
 ### 4. Interact via Web UI or CLI
 
-- **Web UI**: Open [http://127.0.0.1:8080/ui](http://127.0.0.1:8080/ui) and sign in on the in-page login screen with your API token (`dev-secret-token-12345678`, the part after `alice:` in `FACTORY_API_KEYS`). Sign-in plants a 12-hour HttpOnly session cookie; `Authorization: Bearer dev-secret-token-12345678` (or Basic) still works for scripts.
+- **Web UI**: Open [http://127.0.0.1:8080/ui](http://127.0.0.1:8080/ui) and sign in on the in-page login screen with your API token (`dev-secret-token-12345678`, the part after `alice:` in `FACTORY_API_KEYS`). Sign-in plants a 12-hour HttpOnly session cookie backed by PostgreSQL (`ui_sessions`, storing only `SHA-256(session_id)` and `SHA-256(api_key)` so sessions survive restarts/non-sticky multi-pod routing and are immediately invalidated if the creating key is rotated out; expired rows are pruned by worker maintenance sweeps, and login rate limiting is enforced per pod at 5 attempts/min). `Authorization: Bearer dev-secret-token-12345678` (or Basic) still works for scripts.
   - Select a workflow name to see its stages and branch destinations. Each stage shows its latest task status; select a stage to inspect visits or review an approval. Run IDs open the full run inspector.
   - Metrics cover the latest 50 runs. Success rate counts only finished runs. Use **Refresh** to reload the dashboard.
 - **Health & Metrics**:

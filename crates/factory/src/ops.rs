@@ -104,6 +104,7 @@ fn build_http_router(
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
+        session_store: store.clone(),
         clock,
         readiness: Arc::new(PgStoreReadiness(store)),
         api_keys,

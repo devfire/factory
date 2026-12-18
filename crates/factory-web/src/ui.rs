@@ -11,7 +11,7 @@ use pulldown_cmark::{Options, Parser, html};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::{CsrfToken, csrf_valid};
+use crate::auth::{CsrfToken, csrf_matches};
 use crate::WebState;
 
 mod workflow;
@@ -502,11 +502,11 @@ pub async fn decide_approval(
 
     State(state): State<WebState>,
     Extension(principal): Extension<Principal>,
-    headers: axum::http::HeaderMap,
+    Extension(csrf): Extension<CsrfToken>,
     Path(run_id): Path<Uuid>,
     Form(form): Form<UiDecisionForm>,
 ) -> Result<Redirect, ApiError> {
-    if !csrf_valid(&headers, &state.api.api_keys, Some(&form.csrf_token)) {
+    if !csrf_matches(&csrf, Some(&form.csrf_token)) {
         return Err(csrf_error());
     }
     let comment = form.comment.trim();

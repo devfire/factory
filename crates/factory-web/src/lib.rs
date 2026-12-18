@@ -63,7 +63,11 @@ pub fn mount_web_and_metrics(
     metrics_handle: Option<PrometheusHandle>,
     cancel: CancellationToken,
 ) -> Router {
-    let api_keys = Arc::clone(&api_state.api_keys);
+    let auth_state = auth::AuthState {
+        api_keys: Arc::clone(&api_state.api_keys),
+        session_store: Arc::clone(&api_state.session_store),
+        clock: Arc::clone(&api_state.clock),
+    };
     let api_config = api_state.config.clone();
     let max_concurrency = api_config.max_concurrency.max(1);
     let request_timeout = api_config.request_timeout;
@@ -75,7 +79,7 @@ pub fn mount_web_and_metrics(
     // 5s) so credential spraying stays cheap to reject.
     let login_submit = Router::new()
         .route("/ui/login", post(auth::login_submit))
-        .with_state(Arc::clone(&api_keys))
+        .with_state(auth_state.clone())
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
         .route_layer(
             ServiceBuilder::new()
@@ -95,7 +99,7 @@ pub fn mount_web_and_metrics(
         .route("/ui/login.js", get(|| async {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../templates/login.js"))
         }))
-        .with_state(Arc::clone(&api_keys))
+        .with_state(auth_state.clone())
         .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
         .route_layer(SetSensitiveRequestHeadersLayer::new([header::AUTHORIZATION, header::COOKIE]))
@@ -142,7 +146,7 @@ pub fn mount_web_and_metrics(
         .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
         .route_layer(middleware::from_fn(request_id_middleware))
         .merge(sse_routes)
-        .route_layer(middleware::from_fn_with_state(api_keys, auth::require_ui_auth))
+        .route_layer(middleware::from_fn_with_state(auth_state, auth::require_ui_auth))
         .route_layer(middleware::from_fn(security_headers_middleware));
 
     let mut misc_routes = Router::new()
@@ -165,9 +169,10 @@ pub fn mount_web_and_metrics(
         .route_layer(middleware::from_fn(red_metrics_middleware))
 }
 
-/// Fixed-window login throttle: at most 5 submits per key per minute, keyed
-/// by the peer address (`unknown` when the connection has no peer info,
-/// e.g. in-process tests). State is per-router and bounded by window expiry.
+/// Fixed-window, **per-pod** login throttle: at most 5 submits per peer key per
+/// minute, keyed by the peer address (`unknown` when the connection has no peer
+/// info, e.g. in-process tests). State is in-memory per process/router (not
+/// shared across replicas behind a load balancer) and bounded by window expiry.
 #[derive(Clone, Default)]
 struct LoginRateLimiter {
     attempts: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
@@ -239,10 +244,84 @@ async fn red_metrics_middleware(req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use base64::{Engine, engine::general_purpose::STANDARD};
+    use chrono::{DateTime, TimeZone, Utc};
     use factory_api::auth::ApiKeyStore;
+    use factory_core::error::StoreError;
+    use factory_core::ids::Sha256Hex;
+    use factory_core::ports::{Clock, NewUiSession, SessionStore, UiSession};
     use secrecy::SecretString;
     use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct FakeSessionStore {
+        rows: Mutex<HashMap<String, UiSession>>,
+    }
+
+    #[async_trait]
+    impl SessionStore for FakeSessionStore {
+        async fn create_session(&self, session: &NewUiSession) -> Result<(), StoreError> {
+            self.rows.lock().unwrap().insert(
+                session.token_sha256.as_str().to_owned(),
+                UiSession {
+                    principal: session.principal.clone(),
+                    api_key_sha256: session.api_key_sha256.clone(),
+                    expires_at: session.expires_at,
+                },
+            );
+            Ok(())
+        }
+
+        async fn resolve_session(
+            &self,
+            token_sha256: &Sha256Hex,
+            now: DateTime<Utc>,
+        ) -> Result<Option<UiSession>, StoreError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(token_sha256.as_str())
+                .filter(|row| row.expires_at > now)
+                .cloned())
+        }
+
+        async fn revoke_session(&self, token_sha256: &Sha256Hex) -> Result<(), StoreError> {
+            self.rows.lock().unwrap().remove(token_sha256.as_str());
+            Ok(())
+        }
+
+        async fn purge_expired_sessions(
+            &self,
+            now: DateTime<Utc>,
+            _limit: u32,
+        ) -> Result<u64, StoreError> {
+            let mut rows = self.rows.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|_, row| row.expires_at > now);
+            Ok(u64::try_from(before.saturating_sub(rows.len())).unwrap_or(u64::MAX))
+        }
+    }
+
+    struct FakeClock(Mutex<DateTime<Utc>>);
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self(Mutex::new(Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap()))
+        }
+
+        fn advance_secs(&self, secs: i64) {
+            let mut guard = self.0.lock().unwrap();
+            *guard += chrono::Duration::seconds(secs);
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> DateTime<Utc> {
+            *self.0.lock().unwrap()
+        }
+    }
 
     #[test]
     fn markdown_sanitizer_strips_xss_and_javascript_urls() {
@@ -254,18 +333,27 @@ mod tests {
         assert!(!html.as_str().contains("onerror"));
     }
 
-    fn test_app(keys: Arc<ApiKeyStore>) -> Router {
+    fn test_app_with(
+        keys: Arc<ApiKeyStore>,
+        session_store: Arc<dyn SessionStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Router {
+        let auth_state = auth::AuthState { api_keys: keys, session_store, clock };
         let login_routes = Router::new()
             .route("/ui/login", get(auth::login_page).post(auth::login_submit))
             .route("/ui/logout", post(auth::logout))
-            .with_state(Arc::clone(&keys))
+            .with_state(auth_state.clone())
             .route_layer(middleware::from_fn(security_headers_middleware));
         Router::new()
             .route("/ui", get(|| async { "ok" }))
             .route("/ui/dashboard.js", get(|| async { "//js" }))
-            .route_layer(middleware::from_fn_with_state(keys, auth::require_ui_auth))
+            .route_layer(middleware::from_fn_with_state(auth_state, auth::require_ui_auth))
             .route_layer(middleware::from_fn(security_headers_middleware))
             .merge(login_routes)
+    }
+
+    fn test_app(keys: Arc<ApiKeyStore>) -> Router {
+        test_app_with(keys, Arc::new(FakeSessionStore::default()), Arc::new(FakeClock::new()))
     }
 
     fn test_keys() -> Arc<ApiKeyStore> {
@@ -362,5 +450,51 @@ mod tests {
         let out = app.oneshot(Request::builder().method("POST").uri("/ui/logout").header(header::COOKIE, &session_pair).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(axum::body::Body::from(format!("csrf_token={logout_token}"))).unwrap()).await.unwrap();
         assert_eq!(out.status(), StatusCode::SEE_OTHER);
         assert!(out.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
+    }
+
+    #[tokio::test]
+    async fn session_survives_across_pods_and_rejects_rotated_key_or_expiry() {
+        let sessions = Arc::new(FakeSessionStore::default());
+        let clock = Arc::new(FakeClock::new());
+        let pod_a = test_app_with(test_keys(), Arc::clone(&sessions) as Arc<dyn SessionStore>, Arc::clone(&clock) as Arc<dyn Clock>);
+        let pod_b = test_app_with(test_keys(), Arc::clone(&sessions) as Arc<dyn SessionStore>, Arc::clone(&clock) as Arc<dyn Clock>);
+
+        let page = pod_a.clone().oneshot(Request::builder().uri("/ui/login").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let csrf_cookie = page.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+        let csrf_token = csrf_cookie.split('=').nth(1).unwrap().to_owned();
+        let login = pod_a
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .body(axum::body::Body::from(format!("api_key=super-secret-token-12345678&next=%2Fui&csrf_token={csrf_token}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::SEE_OTHER);
+        let session_pair = login.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+        let raw_session_id = session_pair.split('=').nth(1).unwrap().to_owned();
+
+        // Raw session ID must never be stored directly; only its SHA-256 digest.
+        assert!(!sessions.rows.lock().unwrap().contains_key(&raw_session_id));
+        assert!(sessions.rows.lock().unwrap().contains_key(Sha256Hex::digest_bytes(raw_session_id.as_bytes()).as_str()));
+
+        // Pod B (different process/router) accepts the session minted by Pod A.
+        let ok = pod_b.clone().oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        // Pod C with rotated API key immediately rejects the session created by the old key.
+        let rotated_keys = Arc::new(ApiKeyStore::from_spec(&SecretString::from("alice:rotated-replacement-token-9999")).unwrap());
+        let pod_c = test_app_with(rotated_keys, Arc::clone(&sessions) as Arc<dyn SessionStore>, Arc::clone(&clock) as Arc<dyn Clock>);
+        let rotated_res = pod_c.oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(rotated_res.status(), StatusCode::UNAUTHORIZED);
+
+        // Advancing the injected clock past 12h expires the session even with the original key.
+        clock.advance_secs(43_200);
+        let expired_res = pod_b.oneshot(Request::builder().uri("/ui").header(header::COOKIE, &session_pair).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(expired_res.status(), StatusCode::UNAUTHORIZED);
     }
 }

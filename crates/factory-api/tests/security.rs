@@ -33,20 +33,30 @@ fn api_key_store_fails_closed_and_redacts_debug() {
 }
 
 #[test]
-fn opaque_session_resolves_expires_and_revokes() {
-    let store = ApiKeyStore::from_spec(&SecretString::from("alice:super-sensitive-bearer-token")).unwrap();
-    let session = store
-        .create_session("super-sensitive-bearer-token", std::time::Duration::from_secs(60))
+fn api_key_digest_and_rotation_check() {
+    let store = ApiKeyStore::from_spec(&SecretString::from(
+        "alice:super-sensitive-bearer-token".to_owned(),
+    ))
+    .unwrap();
+    let (principal, digest) = store
+        .authenticate_with_digest("super-sensitive-bearer-token")
         .unwrap();
-    assert!(!session.contains("super-sensitive-bearer-token"));
-    assert_eq!(store.resolve_session(&session).unwrap().as_str(), "alice");
-    store.revoke_session(&session);
-    assert!(store.resolve_session(&session).is_none());
-    let expired = store
-        .create_session("super-sensitive-bearer-token", std::time::Duration::ZERO)
-        .unwrap();
-    assert!(store.resolve_session(&expired).is_none());
-    assert!(store.create_session("wrong-key", std::time::Duration::from_secs(60)).is_none());
+    assert_eq!(principal.as_str(), "alice");
+    assert!(store.is_key_active(&principal, &digest));
+    assert!(store.authenticate_with_digest("wrong-key").is_none());
+
+    // After rotating alice's key (or reassigning to another principal), the old digest is rejected.
+    let rotated = ApiKeyStore::from_spec(&SecretString::from(
+        "alice:replacement-bearer-token-99999".to_owned(),
+    ))
+    .unwrap();
+    assert!(!rotated.is_key_active(&principal, &digest));
+
+    let reassigned = ApiKeyStore::from_spec(&SecretString::from(
+        "bob:super-sensitive-bearer-token".to_owned(),
+    ))
+    .unwrap();
+    assert!(!reassigned.is_key_active(&principal, &digest));
 }
 
 #[test]

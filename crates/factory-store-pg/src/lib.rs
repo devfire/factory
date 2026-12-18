@@ -7,6 +7,7 @@ mod maintenance;
 mod mapping;
 mod queries;
 mod runs;
+mod sessions;
 mod transitions;
 
 use std::time::Duration;

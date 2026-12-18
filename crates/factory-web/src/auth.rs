@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use askama::Template;
 use axum::extract::{Form, Query, Request, State};
@@ -7,9 +6,11 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use sha2::{Digest, Sha256};
 use factory_api::auth::{ApiKeyStore, Principal};
+use factory_core::ids::Sha256Hex;
+use factory_core::ports::{Clock, NewUiSession, SessionStore};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 const MAX_AUTH_HEADER_BYTES: usize = 512;
 
@@ -20,9 +21,18 @@ pub const CSRF_COOKIE: &str = "factory_csrf";
 /// Form field carrying the CSRF token on every state-changing UI POST.
 pub const CSRF_FIELD: &str = "csrf_token";
 /// Session lifetime: long enough for a working shift. Expiry is enforced
-/// server-side (see `ApiKeyStore::create_session`); a leaked session ID
-/// stops working at expiry or on logout revocation.
+/// server-side via [`SessionStore`] using the injected [`Clock`]; a leaked
+/// session ID stops working at expiry, on logout revocation, or as soon as
+/// the API key that minted it is removed/rotated out of `FACTORY_API_KEYS`.
 const SESSION_MAX_AGE_SECS: u32 = 43_200; // 12h
+
+/// Shared dependencies for Web UI authentication routes and middleware.
+#[derive(Clone)]
+pub struct AuthState {
+    pub api_keys: Arc<ApiKeyStore>,
+    pub session_store: Arc<dyn SessionStore>,
+    pub clock: Arc<dyn Clock>,
+}
 
 #[derive(Template)]
 #[template(path = "login.html")]
@@ -62,15 +72,14 @@ fn tokens_match(expected: &str, provided: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// True when the session credential on this request may authorize a
-/// state-changing POST carrying `provided` in the `csrf_token` form field.
+/// True when `provided` matches the session-bound [`CsrfToken`] extension
+/// populated once by [`require_ui_auth`].
 ///
-/// The expected token is derived one-way from the resolved credential: the
-/// Bearer key for header auth, or the opaque session ID for cookie auth.
+/// Performs a pure constant-time comparison without hitting [`SessionStore`]
+/// a second time.
 #[must_use]
-pub fn csrf_valid(headers: &HeaderMap, keys: &ApiKeyStore, provided: Option<&str>) -> bool {
-    let Some(provided) = provided else { return false };
-    authenticate_request(headers, keys).is_some_and(|(_, seed)| tokens_match(&csrf_token_for(&seed), provided))
+pub fn csrf_matches(expected: &CsrfToken, provided: Option<&str>) -> bool {
+    provided.is_some_and(|candidate| tokens_match(&expected.0, candidate))
 }
 
 /// Rejects cross-origin state-changing requests. If `Origin` (preferred) or
@@ -172,22 +181,44 @@ fn header_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Resolves the request credential: Bearer/Basic header first, else the
-/// opaque `factory_session` cookie. Returns the principal plus the seed the
-/// CSRF token is derived from (the key itself for header auth, the session
-/// ID for cookie auth).
-fn authenticate_request(headers: &HeaderMap, keys: &ApiKeyStore) -> Option<(Principal, String)> {
+/// opaque `factory_session` cookie (looked up by `SHA-256(session_id)` in
+/// [`SessionStore`] and verified against the currently loaded API keys so
+/// sessions cannot outlive key rotation). Returns the principal plus the seed
+/// the CSRF token is derived from (the key itself for header auth, the raw
+/// session ID for cookie auth).
+async fn authenticate_request(headers: &HeaderMap, auth: &AuthState) -> Option<(Principal, String)> {
     if let Some(token) = header_token(headers) {
-        return keys.authenticate(&token).map(|principal| (principal, token));
+        return auth.api_keys.authenticate(&token).map(|principal| (principal, token));
     }
     let session_id = cookie_session_id(headers)?;
-    keys.resolve_session(&session_id).map(|principal| (principal, session_id))
+    let token_sha256 = Sha256Hex::digest_bytes(session_id.as_bytes());
+    let now = auth.clock.now();
+    let record = match auth.session_store.resolve_session(&token_sha256, now).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::warn!(error = %err, "ui session lookup failed; failing closed");
+            return None;
+        }
+    };
+    let principal = Principal::parse(&record.principal).ok()?;
+    if !auth.api_keys.is_key_active(&principal, &record.api_key_sha256) {
+        return None;
+    }
+    Some((principal, session_id))
+}
+
+/// Mints a 64-hex-char opaque session ID from two UUIDv4 values (244 bits of
+/// OS CSPRNG entropy, no extra crate dependency).
+fn mint_session_id() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
 /// `GET /ui/login` — the in-page sign-in screen. Already-authenticated
 /// visitors are sent straight to their destination.
-pub async fn login_page(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderMap, Query(query): Query<LoginQuery>) -> Response {
+pub async fn login_page(State(auth): State<AuthState>, headers: HeaderMap, Query(query): Query<LoginQuery>) -> Response {
     let next = safe_next(query.next.as_deref());
-    if authenticate_request(&headers, &keys).is_some() {
+    if authenticate_request(&headers, &auth).await.is_some() {
         return Redirect::to(&next).into_response();
     }
     let (csrf_token, generated) = pre_auth_csrf_token(&headers);
@@ -195,10 +226,11 @@ pub async fn login_page(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderMap
     if generated { with_csrf_cookie(res, &csrf_token, request_is_https(&headers)) } else { res }
 }
 
-/// `POST /ui/login` — verifies the API key and plants the session cookie.
-/// A bad key re-renders the page with an error; no `WWW-Authenticate`
-/// header is ever sent, so the browser's native prompt never appears.
-pub async fn login_submit(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderMap, Form(form): Form<LoginForm>) -> Response {
+/// `POST /ui/login` — verifies the API key, persists a hashed session via
+/// [`SessionStore`], and plants the session cookie. A bad key re-renders the
+/// page with an error; no `WWW-Authenticate` header is ever sent, so the
+/// browser's native prompt never appears.
+pub async fn login_submit(State(auth): State<AuthState>, headers: HeaderMap, Form(form): Form<LoginForm>) -> Response {
     let next = safe_next(form.next.as_deref());
     // Login CSRF: the submitted token must match the pre-auth double-submit
     // cookie planted by `login_page`. Origin is enforced by middleware.
@@ -208,13 +240,29 @@ pub async fn login_submit(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderM
     }
     let csrf_token = cookie_token.unwrap_or_default();
     let token = form.api_key.trim();
-    if token.is_empty() || keys.authenticate(token).is_none() {
+    let Some((principal, api_key_sha256)) = (!token.is_empty()).then(|| auth.api_keys.authenticate_with_digest(token)).flatten() else {
         return render_login(true, &next, &csrf_token, StatusCode::UNAUTHORIZED);
+    };
+
+    let now = auth.clock.now();
+    let Some(expires_at) = now.checked_add_signed(chrono::Duration::seconds(i64::from(SESSION_MAX_AGE_SECS))) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Session expiry out of range.").into_response();
+    };
+    let session_id = mint_session_id();
+    let new_session = NewUiSession {
+        token_sha256: Sha256Hex::digest_bytes(session_id.as_bytes()),
+        principal: principal.as_str().to_owned(),
+        api_key_sha256,
+        expires_at,
+        created_at: now,
+    };
+    if let Err(err) = auth.session_store.create_session(&new_session).await {
+        tracing::error!(error = %err, "failed to persist ui session");
+        return (StatusCode::SERVICE_UNAVAILABLE, "Unable to create session; try again.").into_response();
     }
+
     let mut res = Redirect::to(&next).into_response();
-    if let Some(session_id) = keys.create_session(token, Duration::from_secs(u64::from(SESSION_MAX_AGE_SECS)))
-        && let Ok(cookie) = HeaderValue::try_from(session_cookie_value(&session_id, request_is_https(&headers), Some(SESSION_MAX_AGE_SECS)))
-    {
+    if let Ok(cookie) = HeaderValue::try_from(session_cookie_value(&session_id, request_is_https(&headers), Some(SESSION_MAX_AGE_SECS))) {
         res.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     res
@@ -222,13 +270,19 @@ pub async fn login_submit(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderM
 
 /// `POST /ui/logout` — revokes the server-side session and clears the
 /// cookie. Requires the session-bound CSRF token; origin is enforced by
-/// middleware.
-pub async fn logout(State(keys): State<Arc<ApiKeyStore>>, headers: HeaderMap, Form(form): Form<LogoutForm>) -> Response {
-    if !csrf_valid(&headers, &keys, Some(&form.csrf_token)) {
+/// middleware. Resolves the session once (this route sits outside `require_ui_auth`).
+pub async fn logout(State(auth): State<AuthState>, headers: HeaderMap, Form(form): Form<LogoutForm>) -> Response {
+    let Some((_, seed)) = authenticate_request(&headers, &auth).await else {
+        return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
+    };
+    if !tokens_match(&csrf_token_for(&seed), &form.csrf_token) {
         return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
     }
     if let Some(session_id) = cookie_session_id(&headers) {
-        keys.revoke_session(&session_id);
+        let token_sha256 = Sha256Hex::digest_bytes(session_id.as_bytes());
+        if let Err(err) = auth.session_store.revoke_session(&token_sha256).await {
+            tracing::warn!(error = %err, "failed to revoke ui session in store");
+        }
     }
     let mut res = Redirect::to("/ui/login").into_response();
     if let Ok(cookie) = HeaderValue::try_from(session_cookie_value("", request_is_https(&headers), None)) {
@@ -269,14 +323,14 @@ pub struct LogoutForm {
 
 /// Authenticates UI/SSE requests via `Bearer <token>`, `Basic <base64(user:token)>`,
 /// or the opaque `factory_session` cookie planted by [`login_submit`]
-/// (resolved server-side via `ApiKeyStore::resolve_session`). Principal
-/// always comes from the key store.
+/// (resolved once per request via [`SessionStore::resolve_session`] and checked
+/// against the active key set). Principal always comes from the key store.
 ///
 /// Unauthenticated page loads get the in-page login screen (never a
 /// `WWW-Authenticate` challenge, so no native browser prompt); other
 /// unauthenticated requests get a bare `401`.
-pub async fn require_ui_auth(State(keys): State<Arc<ApiKeyStore>>, mut req: Request, next: Next) -> Response {
-    let resolved = authenticate_request(req.headers(), &keys);
+pub async fn require_ui_auth(State(auth): State<AuthState>, mut req: Request, next: Next) -> Response {
+    let resolved = authenticate_request(req.headers(), &auth).await;
 
     let Some((principal, seed)) = resolved else {
         // Script assets, the SSE stream, and non-browser clients get a bare
@@ -332,16 +386,14 @@ mod tests {
 
     #[test]
     fn csrf_token_is_bound_to_the_session_credential() {
-        use secrecy::SecretString;
-        let keys = ApiKeyStore::from_spec(&SecretString::from("alice:super-secret-token-12345678")).unwrap();
         let token = csrf_token_for("super-secret-token-12345678");
         assert_ne!(token, "super-secret-token-12345678");
         assert_ne!(token, csrf_token_for("other-token"));
+        let expected = CsrfToken(token.clone());
+        assert!(csrf_matches(&expected, Some(&token)));
+        assert!(!csrf_matches(&expected, Some("forged")));
+        assert!(!csrf_matches(&expected, None));
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_str("Bearer super-secret-token-12345678").unwrap());
-        assert!(csrf_valid(&headers, &keys, Some(&token)));
-        assert!(!csrf_valid(&headers, &keys, Some("forged")));
-        assert!(!csrf_valid(&headers, &keys, None));
         // Cross-origin Origin is rejected; same-origin and absent pass.
         headers.insert(header::HOST, HeaderValue::from_static("factory.internal"));
         headers.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
