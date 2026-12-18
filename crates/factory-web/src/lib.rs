@@ -196,20 +196,22 @@ impl LoginRateLimiter {
     fn allowed(&self, key: &str) -> bool {
         let now = Instant::now();
         let mut attempts = self.attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Evict expired windows so the map stays bounded by active peers
+        // rather than every IP ever seen.
+        attempts.retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(60));
         let entry = attempts.entry(key.to_owned()).or_insert((now, 0));
-        if now.duration_since(entry.0) >= Duration::from_secs(60) {
-            *entry = (now, 0);
-        }
         entry.1 = entry.1.saturating_add(1);
         entry.1 <= 5
     }
 }
 
 async fn login_rate_limit(State(limiter): State<LoginRateLimiter>, req: Request, next: Next) -> Response {
+    // Key by IP only: `SocketAddr::to_string()` includes the ephemeral
+    // source port, which would give every connection its own bucket.
     let key = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map_or_else(|| "unknown".to_owned(), |info| info.0.to_string());
+        .map_or_else(|| "unknown".to_owned(), |info| info.0.ip().to_string());
     if limiter.allowed(&key) {
         next.run(req).await
     } else {
@@ -533,5 +535,56 @@ mod tests {
         assert_eq!(val.status(), StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(val.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(body["valid"], true);
+    }
+
+    #[tokio::test]
+    async fn login_page_emits_single_csrf_token_field() {
+        // Regression: the template emitted `csrf_token` twice, which
+        // `serde_urlencoded` rejects for the scalar `String` field (422).
+        let app = test_app(test_keys());
+        let page = app.oneshot(Request::builder().uri("/ui/login").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let body = axum::body::to_bytes(page.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(body.matches("name=\"csrf_token\"").count(), 1, "login form must carry exactly one csrf_token field");
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_keys_by_ip_not_port() {
+        // Regression: keying on `SocketAddr::to_string()` (incl. ephemeral
+        // port) gave every connection a fresh bucket; keying on the absent
+        // `ConnectInfo` ("unknown") shared one bucket across all users.
+        let app = Router::new()
+            .route("/ui/login", post(|| async { "ok" }))
+            .route_layer(middleware::from_fn_with_state(LoginRateLimiter::new(), login_rate_limit));
+        let req = |ip: &str, port: u16| {
+            Request::builder()
+                .method("POST")
+                .uri("/ui/login")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(ip.parse().unwrap(), port)))
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        for port in 40_000..40_005 {
+            let res = app.clone().oneshot(req("203.0.113.7", port)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "attempt from port {port}");
+        }
+        // Sixth attempt from the same IP on yet another port: over the limit.
+        let res = app.clone().oneshot(req("203.0.113.7", 40_999)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        // A different IP has its own bucket.
+        let res = app.oneshot(req("198.51.100.9", 40_000)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn login_rate_limiter_evicts_expired_entries() {
+        let limiter = LoginRateLimiter::new();
+        limiter
+            .attempts
+            .lock()
+            .unwrap()
+            .insert("stale".to_owned(), (Instant::now() - Duration::from_secs(61), 5));
+        assert!(limiter.allowed("fresh"));
+        assert!(!limiter.attempts.lock().unwrap().contains_key("stale"), "expired window must be evicted");
     }
 }

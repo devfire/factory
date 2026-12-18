@@ -7,6 +7,7 @@ pub mod handlers;
 pub mod middleware;
 pub mod openapi;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -223,7 +224,7 @@ pub async fn serve_with_graceful_shutdown(
     let shutdown_draining = Arc::clone(&draining);
     let shutdown_cancel = cancel.clone();
 
-    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+    let server = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
         shutdown_cancel.cancelled().await;
         shutdown_draining.store(true, Ordering::Release);
         info!("shutdown signal received; readiness flipped to 503, draining in-flight requests");
