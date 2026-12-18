@@ -8,9 +8,10 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::auth::hash_session_token;
 use factory_api::error::ApiError;
-use factory_core::identity::AuthContext;
-use factory_core::ids::RunId;
+use factory_core::identity::{AuthContext, IdentityStore};
+use factory_core::ids::{RunId, Sha256Hex};
 use factory_core::model::RunStatus;
+use factory_core::ports::{Clock, RunStore};
 use serde::Deserialize;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{Semaphore, mpsc};
@@ -66,6 +67,45 @@ fn is_terminal(status: &RunStatus) -> bool {
     }
 }
 
+/// One re-validation of a live stream: the session must still resolve to
+/// the same user/tenant the stream was opened with, and the run must
+/// still be visible in that tenant. Any failure terminates the stream.
+async fn stream_still_authorized(
+    identity_store: &dyn IdentityStore,
+    session_token_sha256: Option<&Sha256Hex>,
+    auth: &AuthContext,
+    clock: &dyn Clock,
+    run_store: &dyn RunStore,
+    run_id: RunId,
+) -> bool {
+    let session_ok = match session_token_sha256 {
+        Some(token_sha256) => identity_store
+            .resolve_session(token_sha256, clock.now())
+            .await
+            .is_ok_and(|record| {
+                record.is_some_and(|r| r.user_id == auth.user_id && r.tenant_id == auth.tenant_id)
+            }),
+        None => false,
+    };
+    session_ok && run_store.get_run(auth, run_id).await.is_ok()
+}
+
+/// Initial event cursor: `Last-Event-ID` header wins over `after_seq`.
+fn initial_cursor(headers: &HeaderMap, query: &SseEventsQuery) -> Result<i64, ApiError> {
+    let cursor = match headers.get("last-event-id") {
+        Some(val) => val
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .ok_or_else(|| ApiError::unprocessable("Last-Event-ID must be an integer"))?,
+        None => query.after_seq.unwrap_or(0),
+    };
+    if cursor < 0 {
+        return Err(ApiError::unprocessable("after_seq must be >= 0"));
+    }
+    Ok(cursor)
+}
+
 /// Streams append-only `run_events` over SSE, replaying from `Last-Event-ID` or `after_seq`.
 ///
 /// # Errors
@@ -82,17 +122,7 @@ pub async fn stream_run_events(
     headers: HeaderMap,
     Query(query): Query<SseEventsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let mut cursor = match headers.get("last-event-id") {
-        Some(val) => val
-            .to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .ok_or_else(|| ApiError::unprocessable("Last-Event-ID must be an integer"))?,
-        None => query.after_seq.unwrap_or(0),
-    };
-    if cursor < 0 {
-        return Err(ApiError::unprocessable("after_seq must be >= 0"));
-    }
+    let mut cursor = initial_cursor(&headers, &query)?;
 
     let permit = try_acquire_sse_permit(&state.sse_slots)?;
 
@@ -120,18 +150,16 @@ pub async fn stream_run_events(
         loop {
             if last_revalidated.elapsed() >= SSE_REVALIDATE_INTERVAL {
                 last_revalidated = tokio::time::Instant::now();
-                let session_ok = match &session_token_sha256 {
-                    Some(token_sha256) => identity_store
-                        .resolve_session(token_sha256, clock.now())
-                        .await
-                        .is_ok_and(|record| {
-                            record.is_some_and(|r| {
-                                r.user_id == auth.user_id && r.tenant_id == auth.tenant_id
-                            })
-                        }),
-                    None => false,
-                };
-                if !session_ok || run_store.get_run(&auth, id).await.is_err() {
+                let still_authorized = stream_still_authorized(
+                    &*identity_store,
+                    session_token_sha256.as_ref(),
+                    &auth,
+                    &*clock,
+                    &*run_store,
+                    id,
+                )
+                .await;
+                if !still_authorized {
                     break;
                 }
             }
