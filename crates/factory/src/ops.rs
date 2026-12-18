@@ -175,10 +175,10 @@ fn build_worker(
     };
     let mut wcfg = WorkerConfig::default_for(wid.clone());
     wcfg.max_concurrent_tasks = max_concurrent_tasks;
-    if opts.drain_timeout_secs == 0 {
-        anyhow::bail!("--drain-timeout-secs must be >= 1");
+    if opts.worker_drain_timeout_secs == 0 {
+        anyhow::bail!("--worker-drain-timeout-secs must be >= 1");
     }
-    wcfg.drain_timeout = Duration::from_secs(opts.drain_timeout_secs);
+    wcfg.drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs);
 
     Ok((
         Worker::new(
@@ -239,7 +239,7 @@ pub(crate) async fn run_dev(
         Arc::clone(&draining),
         cancel.clone(),
     )?;
-    let worker_drain_timeout = Duration::from_secs(worker_opts.drain_timeout_secs);
+    let worker_drain_timeout = Duration::from_secs(worker_opts.worker_drain_timeout_secs);
     let (worker, wid) = build_worker(worker_opts, store, clock)?;
     let listener = TcpListener::bind(serve_opts.bind)
         .await

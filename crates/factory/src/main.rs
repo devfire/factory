@@ -95,9 +95,10 @@ pub(crate) struct WorkerArgs {
     pub concurrency: usize,
     /// Graceful-shutdown drain deadline in seconds: in-flight tasks get
     /// this long to finish before their execution is cancelled (and
-    /// requeued, not failed).
-    #[arg(long, default_value_t = 30)]
-    pub drain_timeout_secs: u64,
+    /// requeued, not failed). Named `--worker-drain-timeout-secs` so the
+    /// `dev` subcommand can flatten both `ServeArgs` and `WorkerArgs`.
+    #[arg(long = "worker-drain-timeout-secs", default_value_t = 30)]
+    pub worker_drain_timeout_secs: u64,
     #[arg(long)]
     pub omp_bin: Option<PathBuf>,
     #[arg(long, default_value = "/usr/bin/bwrap")]
