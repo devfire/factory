@@ -67,6 +67,80 @@ fn redact_userinfo(s: &str) -> String {
     result
 }
 
+/// Whether `url` embeds credentials in its userinfo, mirroring the API-side
+/// `validate_repo_url` policy (issue #10: no secret may ever reach a clone
+/// URL, the `/workspace/.git/config` bound into the sandbox, or argv).
+/// Non-URL remotes (scp-like `git@host:path`) carry no password by
+/// construction and return `false`.
+fn url_embeds_credentials(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" => !parsed.username().is_empty() || parsed.password().is_some(),
+        // `ssh://git@host/...` is fine; only a password is a credential.
+        _ => parsed.password().is_some(),
+    }
+}
+
+/// Whether the git config text sets a credentialed remote `url`. Only
+/// `url = ...` entries are inspected; comments are skipped. Values are
+/// matched against [`url_embeds_credentials`].
+fn git_config_has_credentialed_remote(config: &str) -> bool {
+    config.lines().any(|line| {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            return false;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        key.trim().eq_ignore_ascii_case("url") && url_embeds_credentials(value.trim())
+    })
+}
+
+/// Fail-closed check (issue #10) that the worktree's `.git/config` contains
+/// no credentialed remote URL. Runs after the host-side clone and again
+/// before the host-side push, so a token can never persist in the config
+/// bind-mounted into the sandbox (`/workspace/.git/config`). The error
+/// never echoes the URL (it may contain the secret).
+fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
+    let git = worktree.join(".git");
+    let config_path = if git.is_dir() {
+        git.join("config")
+    } else {
+        // Linked worktree / submodule: `.git` is a file `gitdir: <path>`.
+        let pointer = std::fs::read_to_string(&git).unwrap_or_default();
+        let Some(dir) = pointer.trim().strip_prefix("gitdir:") else {
+            return Err(unreadable_git_config());
+        };
+        let dir = dir.trim();
+        let dir = if Path::new(dir).is_absolute() {
+            std::path::PathBuf::from(dir)
+        } else {
+            worktree.join(dir)
+        };
+        dir.join("config")
+    };
+    let config = std::fs::read_to_string(&config_path).map_err(|_| unreadable_git_config())?;
+    if git_config_has_credentialed_remote(&config) {
+        return Err(HarnessError::WorkspaceFailed {
+            message: ".git/config contains a credentialed remote URL".to_owned(),
+            retryable: false,
+            cost_usd: None,
+        });
+    }
+    Ok(())
+}
+
+fn unreadable_git_config() -> HarnessError {
+    HarnessError::WorkspaceFailed {
+        message: "cannot read .git/config to verify it is credential-free".to_owned(),
+        retryable: false,
+        cost_usd: None,
+    }
+}
+
 /// Clones `repo_url` into `dest` and checks out `commit_or_ref` (handling both commit SHAs and `refs/...`).
 ///
 /// # Errors
@@ -79,6 +153,13 @@ pub async fn checkout_revision(
     commit_or_ref: &str,
     dest: &Path,
 ) -> Result<(), HarnessError> {
+    if url_embeds_credentials(repo_url) {
+        return Err(HarnessError::WorkspaceFailed {
+            message: "repo_url must not embed credentials".to_owned(),
+            retryable: false,
+            cost_usd: None,
+        });
+    }
     if repo_url.starts_with('-') || commit_or_ref.starts_with('-') {
         return Err(HarnessError::WorkspaceFailed {
             message: "repo_url or commit_or_ref cannot start with '-'".to_owned(),
@@ -98,6 +179,9 @@ pub async fn checkout_revision(
         ],
     )
     .await?;
+    // Before the workspace is bind-mounted into the sandbox, prove the
+    // clone's `.git/config` carries no credentialed remote URL.
+    assert_no_credentialed_remote(dest)?;
 
     if commit_or_ref.starts_with("refs/") {
         let refspec = format!("{commit_or_ref}:FETCH_HEAD");
@@ -161,6 +245,9 @@ pub async fn publish_revision(
         .trim()
         .to_owned();
 
+    // The sandbox ran against this worktree and may have rewritten
+    // `.git/config`; re-verify before the host pushes to its remote.
+    assert_no_credentialed_remote(worktree)?;
     let push_spec = format!("HEAD:{target_ref}");
     run_git(Some(worktree), &["push", "--quiet", "origin", "--", &push_spec]).await?;
     Ok(head_sha)
@@ -197,5 +284,35 @@ mod tests {
         assert!(GIT_ISOLATION.contains(&"core.hooksPath=/dev/null"));
         assert!(GIT_ISOLATION.contains(&"credential.helper="));
         assert!(GIT_ALLOW_PROTOCOL.split(':').all(|p| p == "file" || p == "https" || p == "http" || p == "ssh"));
+    }
+
+    #[test]
+    fn embedded_credentials_in_repo_url_are_detected() {
+        for url in [
+            "https://token@github.com/org/repo.git",
+            "https://user:pass@github.com/org/repo.git",
+            "https://oauth2:secret@gitlab.com/g/p.git",
+            "ssh://user:pass@github.com/org/repo.git",
+        ] {
+            assert!(url_embeds_credentials(url), "{url}");
+        }
+        for url in [
+            "https://github.com/org/repo.git",
+            "ssh://git@github.com/org/repo.git",
+            "git@github.com:org/repo.git",
+            // '@' in the path is not userinfo.
+            "https://github.com/org/repo@2.git",
+        ] {
+            assert!(!url_embeds_credentials(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn git_config_with_credentialed_origin_is_detected() {
+        let clean = "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n";
+        assert!(!git_config_has_credentialed_remote(clean));
+        let credentialed =
+            "[remote \"origin\"]\n\turl = https://oauth2:canary-secret@gitlab.com/g/p.git\n";
+        assert!(git_config_has_credentialed_remote(credentialed));
     }
 }
