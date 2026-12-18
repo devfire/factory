@@ -78,6 +78,7 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
         input_files: Vec::new(),
         expected_output_artifacts: Vec::new(),
         publish_revision_ref: None,
+        change_request: None,
     }
 }
 

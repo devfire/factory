@@ -1,3 +1,4 @@
+use crate::forge::GitAuth;
 use factory_core::error::HarnessError;
 use std::path::Path;
 use tokio::process::Command;
@@ -19,6 +20,36 @@ const GIT_ISOLATION: &[&str] = &[
     "credential.helper=",
     "protocol.ext.allow=never",
 ];
+
+/// Brokered HTTPS credentials (issue #11): the token lives only in the
+/// host git process environment, read by a temp `GIT_ASKPASS` script that
+/// is deleted when the call returns. Never in argv, the remote URL, or
+/// `.git/config` (the credential-free assertion still runs before the
+/// workspace is bind-mounted).
+fn apply_askpass(cmd: &mut Command, auth: &GitAuth) -> Result<tempfile::TempDir, HarnessError> {
+    let fail = || HarnessError::WorkspaceFailed {
+        message: "failed to stage brokered git credentials".to_owned(),
+        retryable: true,
+        cost_usd: None,
+    };
+    let dir = tempfile::tempdir().map_err(|_| fail())?;
+    let script = dir.path().join("askpass.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncase \"$1\" in *sername*) echo \"$FACTORY_GIT_USERNAME\";; *) echo \"$FACTORY_GIT_TOKEN\";; esac\n",
+    )
+    .map_err(|_| fail())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| fail())?;
+    }
+    cmd.env("GIT_ASKPASS", &script)
+        .env("FACTORY_GIT_USERNAME", &auth.username)
+        .env("FACTORY_GIT_TOKEN", auth.token());
+    Ok(dir)
+}
 
 fn git_command(cwd: Option<&Path>, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
@@ -152,6 +183,7 @@ pub async fn checkout_revision(
     repo_url: &str,
     commit_or_ref: &str,
     dest: &Path,
+    auth: Option<&GitAuth>,
 ) -> Result<(), HarnessError> {
     if url_embeds_credentials(repo_url) {
         return Err(HarnessError::WorkspaceFailed {
@@ -177,6 +209,7 @@ pub async fn checkout_revision(
             repo_url,
             &dest.to_string_lossy(),
         ],
+        auth,
     )
     .await?;
     // Before the workspace is bind-mounted into the sandbox, prove the
@@ -185,12 +218,13 @@ pub async fn checkout_revision(
 
     if commit_or_ref.starts_with("refs/") {
         let refspec = format!("{commit_or_ref}:FETCH_HEAD");
-        run_git(Some(dest), &["fetch", "--quiet", "origin", "--", &refspec]).await?;
-        run_git(Some(dest), &["checkout", "--quiet", "--detach", "FETCH_HEAD"]).await?;
+        run_git(Some(dest), &["fetch", "--quiet", "origin", "--", &refspec], auth).await?;
+        run_git(Some(dest), &["checkout", "--quiet", "--detach", "FETCH_HEAD"], None).await?;
     } else {
         run_git(
             Some(dest),
             &["checkout", "--quiet", "--detach", "--", commit_or_ref],
+            None,
         )
         .await?;
     }
@@ -210,6 +244,7 @@ pub async fn publish_revision(
     worktree: &Path,
     target_ref: &str,
     commit_message: &str,
+    auth: Option<&GitAuth>,
 ) -> Result<String, HarnessError> {
     if target_ref.starts_with('-') {
         return Err(HarnessError::WorkspaceFailed {
@@ -220,9 +255,9 @@ pub async fn publish_revision(
     }
 
     // Ensure git author identity exists for automated commits if the agent left dirty files.
-    let status = run_git(Some(worktree), &["status", "--porcelain"]).await?;
+    let status = run_git(Some(worktree), &["status", "--porcelain"], None).await?;
     if !status.trim().is_empty() {
-        run_git(Some(worktree), &["add", "-A"]).await?;
+        run_git(Some(worktree), &["add", "-A"], None).await?;
         run_git(
             Some(worktree),
             &[
@@ -236,11 +271,12 @@ pub async fn publish_revision(
                 "-m",
                 commit_message,
             ],
+            None,
         )
         .await?;
     }
 
-    let head_sha = run_git(Some(worktree), &["rev-parse", "HEAD"])
+    let head_sha = run_git(Some(worktree), &["rev-parse", "HEAD"], None)
         .await?
         .trim()
         .to_owned();
@@ -249,12 +285,22 @@ pub async fn publish_revision(
     // `.git/config`; re-verify before the host pushes to its remote.
     assert_no_credentialed_remote(worktree)?;
     let push_spec = format!("HEAD:{target_ref}");
-    run_git(Some(worktree), &["push", "--quiet", "origin", "--", &push_spec]).await?;
+    run_git(Some(worktree), &["push", "--quiet", "origin", "--", &push_spec], auth).await?;
     Ok(head_sha)
 }
 
-async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String, HarnessError> {
+async fn run_git(
+    cwd: Option<&Path>,
+    args: &[&str],
+    auth: Option<&GitAuth>,
+) -> Result<String, HarnessError> {
     let mut cmd = git_command(cwd, args);
+    // The tempdir lives until the child exits; dropping it deletes the
+    // askpass script (and with it, any reference to the token file).
+    let _askpass_dir = match auth {
+        Some(a) => Some(apply_askpass(&mut cmd, a)?),
+        None => None,
+    };
 
     let output = cmd.output().await.map_err(|e| HarnessError::WorkspaceFailed {
         message: format!("failed to spawn git: {e}"),

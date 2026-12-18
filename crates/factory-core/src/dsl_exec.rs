@@ -176,6 +176,7 @@ pub async fn build_task_harness_request(
                 input_files,
                 expected_output_artifacts,
                 publish_revision_ref,
+                change_request: None,
             })
         }
         TaskAction::Command {
@@ -222,10 +223,43 @@ pub async fn build_task_harness_request(
                 input_files,
                 expected_output_artifacts,
                 publish_revision_ref,
+                change_request: None,
             })
         }
-        TaskAction::GitPublish { network, .. } => {
+        TaskAction::GitPublish {
+            network,
+            change_request_base,
+            change_request_title,
+            change_request_body,
+            ..
+        } => {
             let publish_branch = format!("refs/heads/factory/{}", claimed.run.id);
+            let change_request = match (
+                change_request_base,
+                change_request_title,
+                change_request_body,
+            ) {
+                (Some(base), Some(title), Some(body)) => Some(
+                    crate::forge::ChangeRequestInput::new(
+                        format!("factory/{}", claimed.run.id),
+                        base.clone(),
+                        title.clone(),
+                        body.clone(),
+                    )
+                    .map_err(|e| StoreError::Domain(crate::error::DomainError::InvalidWorkflow {
+                        reason: e.to_string(),
+                    }))?,
+                ),
+                (None, None, None) => None,
+                _ => {
+                    return Err(StoreError::Domain(
+                        crate::error::DomainError::InvalidWorkflow {
+                            reason: "git_publish change-request fields must be set together"
+                                .to_owned(),
+                        },
+                    ));
+                }
+            };
             Ok(HarnessRequest {
                 run_id: claimed.run.id,
                 task_id: claimed.task.id,
@@ -240,6 +274,7 @@ pub async fn build_task_harness_request(
                 input_files: Vec::new(),
                 expected_output_artifacts: Vec::new(),
                 publish_revision_ref: Some(publish_branch),
+                change_request,
             })
         }
     }

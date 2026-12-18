@@ -220,6 +220,7 @@ pub(super) async fn handle_task_outcome(
         "structured_output": outcome.structured_output,
         "output_revision_ref": outcome.output_revision_ref,
         "output_commit_sha": outcome.output_commit_sha,
+        "change_request_url": outcome.change_request_url,
     });
 
     let next = match dsl_exec::resolve_next_action(

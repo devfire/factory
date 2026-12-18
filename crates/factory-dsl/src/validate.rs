@@ -265,7 +265,49 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
             validate_artifact_paths(name, "inputs", inputs, issues);
             validate_artifact_paths(name, "outputs", outputs, issues);
         }
-        TaskAction::GitPublish { .. } => {}
+        TaskAction::GitPublish {
+            change_request_base,
+            change_request_title,
+            change_request_body,
+            ..
+        } => {
+            let set = [
+                change_request_base,
+                change_request_title,
+                change_request_body,
+            ];
+            if set.iter().any(|o| o.is_some()) && set.iter().any(|o| o.is_none()) {
+                issues.push(format!(
+                    "state `{name}`: git_publish change-request fields must be set together (base, title, body)"
+                ));
+            }
+            if let Some(base) = change_request_base {
+                let invalid = base.is_empty()
+                    || base.len() > 256
+                    || base.starts_with('-')
+                    || base.contains("..")
+                    || base.chars().any(|c| c.is_control() || c.is_whitespace());
+                if invalid {
+                    issues.push(format!(
+                        "state `{name}`: git_publish change_request_base is not a valid branch name"
+                    ));
+                }
+            }
+            if let Some(title) = change_request_title
+                && (title.is_empty() || title.chars().count() > 200)
+            {
+                issues.push(format!(
+                    "state `{name}`: git_publish change_request_title must be 1..=200 chars"
+                ));
+            }
+            if let Some(body) = change_request_body
+                && body.len() > 16_384
+            {
+                issues.push(format!(
+                    "state `{name}`: git_publish change_request_body exceeds 16384 bytes"
+                ));
+            }
+        }
     }
 }
 

@@ -305,7 +305,7 @@ fn state_details(state: &StateDef) -> String {
             let (action, workspace, network) = match task.action {
                 TaskAction::OmpYolo { workspace, network, .. } => ("omp_yolo", workspace, network),
                 TaskAction::Command { workspace, network, .. } => ("command", workspace, network),
-                TaskAction::GitPublish { workspace, network } => ("git_publish", workspace, network),
+                TaskAction::GitPublish { workspace, network, .. } => ("git_publish", workspace, network),
             };
             let mut parts = vec![
                 format!("action: {action}"),

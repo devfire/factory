@@ -1,3 +1,4 @@
+use crate::forge::ChangeRequestInput;
 use crate::ids::{ExternalExecutionId, RelativeArtifactPath, RunId, TaskId};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -37,6 +38,10 @@ pub struct HarnessRequest {
     pub expected_output_artifacts: Vec<RelativeArtifactPath>,
     /// If set, push resulting commits to this Git ref on `repo_url` (for `WritableWorktree`).
     pub publish_revision_ref: Option<String>,
+    /// If set, open/reuse a forge change request (PR/MR) host-side after
+    /// the publish push. The head branch is derived from
+    /// `publish_revision_ref` (`refs/heads/factory/<run>`).
+    pub change_request: Option<ChangeRequestInput>,
 }
 
 /// Output collected from a completed sandbox invocation (distinguished from `HarnessError`).
@@ -51,4 +56,6 @@ pub struct TaskOutcome {
     /// Set when `WritableWorktree` produced a new commit and pushed it to a revision ref.
     pub output_revision_ref: Option<String>,
     pub output_commit_sha: Option<String>,
+    /// Forge-neutral change-request URL created/reused host-side, if any.
+    pub change_request_url: Option<String>,
 }

@@ -1,3 +1,4 @@
+use crate::forge::HttpForgeBroker;
 use crate::git;
 use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
 use crate::path::{read_bounded_artifact, write_input_file};
@@ -8,6 +9,7 @@ use crate::proxy::{
 };
 use async_trait::async_trait;
 use factory_core::error::HarnessError;
+use factory_core::forge::ForgeBroker as _;
 use factory_core::model::{
     CostUsd, HarnessCommand, HarnessRequest, MAX_ARTIFACT_BYTES,
     NetworkAccess, TaskOutcome, WorkspaceMode,
@@ -57,6 +59,10 @@ pub struct BubblewrapConfig {
     /// every grant. Request-body size is capped inside the proxy; USD
     /// enforcement there is soft/post-hoc (provider-reported cost only).
     pub proxy_grant_limits: GrantLimits,
+    /// Host-side forge broker (issue #11). `None` disables brokered git
+    /// credentials and change-request creation; workflows requesting a
+    /// change request then fail closed.
+    pub forge: Option<Arc<HttpForgeBroker>>,
 }
 
 impl Default for BubblewrapConfig {
@@ -73,6 +79,7 @@ impl Default for BubblewrapConfig {
             bridge_bin: default_bridge_bin(),
             egress_allowlist: Vec::new(),
             proxy_grant_limits: GrantLimits::default(),
+            forge: None,
         }
     }
 }
@@ -165,7 +172,22 @@ impl HarnessRunner for BubblewrapRunner {
             cost_usd: None,
         })?;
 
-        git::checkout_revision(&req.repo_url, &req.input_commit_or_ref, &workspace_dir).await?;
+        // Brokered credentials (issue #11): host git authenticates with a
+        // repo-scoped token via GIT_ASKPASS env; the sandbox never sees it.
+        // Forge tokens join the redaction set (same discipline as proxy
+        // secrets) so they cannot leak via captured output/artifacts.
+        let git_auth = self
+            .config
+            .forge
+            .as_ref()
+            .and_then(|b| b.git_auth_for(&req.repo_url));
+        git::checkout_revision(
+            &req.repo_url,
+            &req.input_commit_or_ref,
+            &workspace_dir,
+            git_auth.as_ref(),
+        )
+        .await?;
 
         for (rel_path, body) in &req.input_files {
             write_input_file(&in_dir, rel_path, body)?;
@@ -307,6 +329,15 @@ impl HarnessRunner for BubblewrapRunner {
         for value in &self.env_secret_values {
             if !redaction_secrets.contains(value) {
                 redaction_secrets.push(value.clone());
+            }
+        }
+        // Forge tokens (issue #11): same redaction discipline as proxy
+        // secrets — host-side only, scrubbed from all captured output.
+        if let Some(broker) = &self.config.forge {
+            for value in broker.token_values() {
+                if !value.is_empty() && !redaction_secrets.contains(&value) {
+                    redaction_secrets.push(value);
+                }
             }
         }
 
@@ -635,6 +666,7 @@ impl HarnessRunner for BubblewrapRunner {
                     &workspace_dir,
                     target_ref,
                     &format!("factory: run {} task {}", req.run_id, req.task_id),
+                    git_auth.as_ref(),
                 )
                 .await
                 .map_err(|e| e.with_observed_cost(proxy_cost))?;
@@ -646,6 +678,39 @@ impl HarnessRunner for BubblewrapRunner {
             (None, None)
         };
 
+        // Host-side change request (issue #11): runs only after the
+        // sandbox has exited and the head branch is published; the agent
+        // never sees the token or the API call. Re-runs reuse the open
+        // PR/MR for the head branch (broker-side idempotency).
+        let change_request_url = if let Some(input) = &req.change_request {
+            let Some(broker) = &self.config.forge else {
+                return Err(HarnessError::LaunchFailed {
+                    message: "change request requested but no forge broker is configured"
+                        .to_owned(),
+                    retryable: false,
+                    cost_usd: proxy_cost,
+                });
+            };
+            let target = broker
+                .resolve_target(&req.repo_url)
+                .map_err(|e| HarnessError::LaunchFailed {
+                    message: format!("cannot resolve forge for repo_url: {e}"),
+                    retryable: false,
+                    cost_usd: proxy_cost,
+                })?;
+            let created = broker
+                .create_change_request(&target, input)
+                .await
+                .map_err(|e| HarnessError::LaunchFailed {
+                    message: format!("forge change-request creation failed: {e}"),
+                    retryable: true,
+                    cost_usd: proxy_cost,
+                })?;
+            Some(created.url)
+        } else {
+            None
+        };
+
         Ok(TaskOutcome {
             exit_code,
             stdout,
@@ -655,6 +720,7 @@ impl HarnessRunner for BubblewrapRunner {
             collected_artifacts,
             output_revision_ref,
             output_commit_sha,
+            change_request_url,
         })
     }
 }

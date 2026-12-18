@@ -144,6 +144,12 @@ fn build_worker(
         bwrap_bin: opts.bwrap_bin,
         ..BubblewrapConfig::default()
     };
+    // Brokered forge access (issue #11): worker-only env tokens; serve
+    // never constructs this. Absent tokens leave the broker disabled and
+    // change-request workflows fail closed.
+    bwrap_cfg.forge = factory_harness::HttpForgeBroker::from_env()
+        .context("invalid forge configuration")?
+        .map(Arc::new);
     if let Some(omp) = opts.omp_bin {
         bwrap_cfg.omp_bin = omp;
     }

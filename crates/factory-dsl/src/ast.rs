@@ -128,6 +128,16 @@ pub enum TaskAction {
         workspace: WorkspaceAccess,
         #[serde(default = "default_network_enabled")]
         network: NetworkPolicy,
+        /// When set (all three together), open/reuse a forge change
+        /// request (GitHub PR / GitLab MR) host-side after publishing the
+        /// `refs/heads/factory/<run>` head branch. Skipped during
+        /// serialization when unset so existing workflow hashes are stable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_request_base: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_request_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_request_body: Option<String>,
     },
 }
 
