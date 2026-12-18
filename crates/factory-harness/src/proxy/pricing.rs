@@ -74,9 +74,12 @@ const PRICING_TABLE: &[(&str, ModelPricing)] = &[
 /// Strips a trailing dated-snapshot suffix (`-20250929`, `-2025-09-29`)
 /// so dated pins price like their base model.
 fn strip_date_suffix(model: &str) -> &str {
-    // `-YYYY-MM-DD` (11 chars incl. the leading dash).
-    if model.len() > 11 {
-        let (base, suffix) = model.split_at(model.len() - 11);
+    // `-YYYY-MM-DD` (11 chars incl. the leading dash). `get`, not
+    // `split_at`: a multibyte char straddling the cut is not a char
+    // boundary and `split_at` would panic on untrusted model ids.
+    if model.len() > 11
+        && let Some((base, suffix)) = model.split_at_checked(model.len() - 11)
+    {
         let bytes = suffix.as_bytes();
         let dashed = bytes.first() == Some(&b'-')
             && bytes.get(5) == Some(&b'-')
@@ -140,4 +143,17 @@ pub(crate) fn price_usage_micros(
         .saturating_add(bill(usage.cache_read_tokens, pricing.cache_read))
         .saturating_add(bill(usage.cache_write_tokens, pricing.cache_write))
         .saturating_add(bill(billable_output, pricing.output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_date_suffix;
+
+    #[test]
+    fn strip_date_suffix_never_panics_on_multibyte_input() {
+        // Multibyte chars straddling the 11-byte cut are not a char
+        // boundary; the suffix must pass through unchanged.
+        assert_eq!(strip_date_suffix("éééééé"), "éééééé");
+        assert_eq!(strip_date_suffix("model-é-20250929"), "model-é");
+    }
 }

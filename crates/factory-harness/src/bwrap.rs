@@ -683,7 +683,9 @@ impl HarnessRunner for BubblewrapRunner {
         // sandbox has exited and the head branch is published; the agent
         // never sees the token or the API call. Re-runs reuse the open
         // PR/MR for the head branch (broker-side idempotency).
-        let change_request_url = if let Some(input) = &req.change_request {
+        // Only a successful task may create a change request: opening a
+        // PR/MR for a failed run would publish work that never passed.
+        let change_request_url = if exit_code == 0 && let Some(input) = &req.change_request {
             let Some(broker) = &self.config.forge else {
                 return Err(HarnessError::LaunchFailed {
                     message: "change request requested but no forge broker is configured"
@@ -704,7 +706,9 @@ impl HarnessRunner for BubblewrapRunner {
                 .await
                 .map_err(|e| HarnessError::LaunchFailed {
                     message: format!("forge change-request creation failed: {e}"),
-                    retryable: true,
+                    // Only transport-level failures are retryable;
+                    // validation/auth/parse errors are terminal.
+                    retryable: matches!(e, factory_core::forge::ForgeError::Api),
                     cost_usd: proxy_cost,
                 })?;
             Some(created.url)

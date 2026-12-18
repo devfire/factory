@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 /// Host-side HTTP adapter for [`ForgeBroker`] (issue #11). Tokens come from
-/// the worker environment only (`FACTORY_FORGE_TOKEN` global fallback,
-/// `FACTORY_FORGE_TOKEN_<HOST>` per-host override, host uppercased with
-/// `-`/`.` mapped to `_`); the allowlist comes from
-/// `FACTORY_FORGE_HOSTS` (`host=github|gitlab[:api_base],...`) on top of
-/// the public defaults. Operators mint short-lived, repo-scoped tokens
+/// the worker environment only, per host (`FACTORY_FORGE_TOKEN_<HOST>`,
+/// host uppercased with `-`/`.` mapped to `_`); there is deliberately no
+/// cross-host fallback, so one forge token is never sent to another forge.
+/// The allowlist comes from `FACTORY_FORGE_HOSTS`
+/// (`host=github|gitlab[:api_base],...`) merged on top of the public
+/// defaults. Operators mint short-lived, repo-scoped tokens
 /// (GitHub App installation token / GitLab project access token) and
 /// rotate them out-of-band; no token ever enters the sandbox.
 pub struct HttpForgeBroker {
@@ -89,28 +90,27 @@ impl HttpForgeBroker {
     /// # Errors
     ///
     /// Returns [`ForgeError::InvalidApiBase`] for malformed
-    /// `FACTORY_FORGE_HOSTS` entries.
+    /// `FACTORY_FORGE_HOSTS` entries, or [`ForgeError::ClientBuild`] if
+    /// the HTTP client cannot be constructed.
     pub fn from_env() -> Result<Option<Self>, ForgeError> {
-        let global = std::env::var("FACTORY_FORGE_TOKEN")
-            .ok()
-            .filter(|v| !v.is_empty());
-        let mut tokens = HashMap::new();
-        if let Some(tok) = global {
-            // Applied per-host below via the "*" sentinel.
-            tokens.insert("*".to_owned(), ForgeToken::new(tok));
-        }
-        // Per-host overrides discovered from the allowlist hosts below.
+        // Merge custom hosts onto the public defaults (never replace
+        // them), then load a token for every configured host so
+        // self-managed hosts resolve instead of failing MissingToken.
         let mut config = ForgeConfig::with_public_defaults();
         if let Ok(raw) = std::env::var("FACTORY_FORGE_HOSTS")
             && !raw.trim().is_empty()
         {
-            let mut hosts = Vec::new();
+            let mut extra = Vec::new();
             for entry in raw.split(',') {
-                let Some((host, spec)) = entry.trim().split_once('=') else {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let Some((host, spec)) = entry.split_once('=') else {
                     return Err(ForgeError::InvalidApiBase);
                 };
                 let (kind, api_base) = match spec.split_once(':') {
-                    Some((k, base)) => (parse_kind(k)?, base.to_owned()),
+                    Some((k, base)) => (parse_kind(k)?, base.trim().to_owned()),
                     None => match parse_kind(spec)? {
                         ForgeKind::GitHub => {
                             (ForgeKind::GitHub, "https://api.github.com".to_owned())
@@ -118,38 +118,31 @@ impl HttpForgeBroker {
                         ForgeKind::GitLab => (ForgeKind::GitLab, format!("https://{host}/api/v4")),
                     },
                 };
-                hosts.push(ForgeHost {
+                extra.push(ForgeHost {
                     host: host.trim().to_ascii_lowercase(),
                     kind,
                     api_base,
                 });
             }
-            config = ForgeConfig::new(hosts)?;
+            config = ForgeConfig::with_defaults_plus(extra)?;
         }
-        for host in ["github.com", "gitlab.com"] {
+        let mut tokens = HashMap::new();
+        for host in config.hosts() {
             let key = format!(
                 "FACTORY_FORGE_TOKEN_{}",
-                host.to_ascii_uppercase().replace(['-', '.'], "_")
+                host.host.to_ascii_uppercase().replace(['-', '.'], "_")
             );
             if let Ok(tok) = std::env::var(&key)
                 && !tok.is_empty()
             {
-                tokens.insert(host.to_owned(), ForgeToken::new(tok));
+                tokens.insert(host.host.clone(), ForgeToken::new(tok));
             }
         }
         if tokens.is_empty() {
             return Ok(None);
         }
-        // Expand the global fallback to the configured hosts.
-        if let Some(fallback) = tokens.get("*").cloned() {
-            for host in ["github.com", "gitlab.com"] {
-                tokens
-                    .entry(host.to_owned())
-                    .or_insert_with(|| fallback.clone());
-            }
-        }
         Ok(Some(Self {
-            client: default_client(),
+            client: default_client()?,
             config,
             tokens,
         }))
@@ -232,12 +225,17 @@ fn parse_kind(s: &str) -> Result<ForgeKind, ForgeError> {
     }
 }
 
-fn default_client() -> reqwest::Client {
+fn default_client() -> Result<reqwest::Client, ForgeError> {
+    // No silent fallback: a client without the timeout / no-redirect
+    // policy would follow redirects (carrying the token to another
+    // host) and wait unboundedly. GitHub REST also requires a
+    // non-empty User-Agent, so set one explicitly.
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("factory-forge/", env!("CARGO_PKG_VERSION")))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|_| ForgeError::ClientBuild)
 }
 
 #[async_trait::async_trait]
@@ -291,7 +289,7 @@ mod tests {
         }])
         .unwrap();
         HttpForgeBroker::new(
-            default_client(),
+            default_client().unwrap(),
             config,
             HashMap::from([(
                 "forge.example.com".to_owned(),

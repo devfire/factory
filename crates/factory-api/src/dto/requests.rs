@@ -208,6 +208,12 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
 /// private, link-local (incl. cloud metadata 169.254.169.254), multicast,
 /// unspecified, documentation, and IPv6 ULA / site-local ranges.
 fn is_blocked_ip_literal(host: &str) -> bool {
+    // Url::host_str() keeps IPv6 brackets (`[::1]`), which IpAddr
+    // cannot parse; strip them so the check actually runs.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     let Ok(ip) = host.parse::<std::net::IpAddr>() else {
         return false;
     };
@@ -222,7 +228,10 @@ fn is_blocked_ip_literal(host: &str) -> bool {
             }
             // ULA fc00::/7 and site-local fec0::/10; v4-mapped/compat unwrap.
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_private() || v4.is_loopback();
+                return v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_documentation();
             }
             let seg = v6.segments()[0];
             (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfec0
@@ -438,5 +447,21 @@ impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
                 Ok(Self::Reject { feedback })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_blocked_ip_literal, validate_repo_url};
+
+    #[test]
+    fn bracketed_ipv6_literals_are_blocked() {
+        // Url::host_str() wraps IPv6 in brackets; the SSRF check must
+        // strip them or `[::1]` parses as no IP at all and slips through.
+        assert!(is_blocked_ip_literal("[::1]"));
+        assert!(is_blocked_ip_literal("[::ffff:127.0.0.1]"));
+        assert!(is_blocked_ip_literal("[fe80::1]"));
+        assert!(!is_blocked_ip_literal("[2606:4700:4700::1111]"));
+        assert!(validate_repo_url("https://[::1]/o/r.git", false).is_err());
     }
 }

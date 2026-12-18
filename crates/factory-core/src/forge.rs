@@ -7,7 +7,8 @@
 //! Token minting itself (GitHub App installation tokens, GitLab project
 //! access tokens) is operator configuration: the worker is given an
 //! already-scoped, short-lived token per host via environment
-//! (`FACTORY_FORGE_TOKEN` / `FACTORY_FORGE_TOKEN_<HOST>`). Classic PATs and
+//! (`FACTORY_FORGE_TOKEN_<HOST>` only; there is no cross-host fallback,
+//! so one forge token is never sent to another forge). Classic PATs and
 //! broad SSH keys must not be used in production; see README. Tokens are
 //! never placed in URLs, argv, DB rows, events, or artifacts, and are
 //! scrubbed from captured output by [`scrub_secret`].
@@ -80,6 +81,30 @@ impl ForgeConfig {
         Self { hosts }
     }
 
+    /// Configured hosts, in allowlist order.
+    #[must_use]
+    pub fn hosts(&self) -> &[ForgeHost] {
+        &self.hosts
+    }
+
+    /// Public defaults merged with operator hosts; an operator entry
+    /// replaces a default with the same host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::InvalidApiBase`] when an entry is malformed.
+    pub fn with_defaults_plus(extra: Vec<ForgeHost>) -> Result<Self, ForgeError> {
+        let mut hosts = Self::with_public_defaults().hosts;
+        for host in extra {
+            if let Some(slot) = hosts.iter_mut().find(|h| h.host == host.host) {
+                *slot = host;
+            } else {
+                hosts.push(host);
+            }
+        }
+        Self::new(hosts)
+    }
+
     /// Resolve `repo_url` to a forge target, failing closed on embedded
     /// credentials, non-HTTPS schemes, and unconfigured hosts.
     ///
@@ -130,7 +155,9 @@ impl ForgeConfig {
 }
 
 fn is_valid_project_segment(s: &str) -> bool {
-    !s.is_empty()
+    // Url::parse normalizes paths, so `...git` arrives here as `..`
+    // after the `.git` strip; `.`/`..` must never be a project segment.
+    !s.is_empty() && s != "." && s != ".."
         && !s.starts_with('-')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -278,6 +305,8 @@ pub enum ForgeError {
     Api,
     #[error("forge API returned an unexpected response")]
     UnexpectedResponse,
+    #[error("forge HTTP client could not be built")]
+    ClientBuild,
 }
 
 /// Consumer-owned port: host-side PR (GitHub) / MR (GitLab) creation with
@@ -398,6 +427,16 @@ mod tests {
             },
         ])
         .unwrap();
+        // Operator hosts merge onto the public defaults (never replace
+        // them), so github.com still resolves alongside self-managed ones.
+        let merged = ForgeConfig::with_defaults_plus(vec![ForgeHost {
+            host: "ghes.example.com".to_owned(),
+            kind: ForgeKind::GitHub,
+            api_base: "https://ghes.example.com/api/v3".to_owned(),
+        }])
+        .unwrap();
+        assert!(merged.resolve("https://github.com/o/r.git").is_ok());
+        assert!(merged.resolve("https://ghes.example.com/o/r.git").is_ok());
         let mut cfg = cfg;
         cfg.hosts.extend(ForgeConfig::with_public_defaults().hosts);
         let gh = cfg
@@ -409,6 +448,10 @@ mod tests {
             .resolve("https://gitlab.example.com/g/sub/p.git")
             .unwrap();
         assert_eq!(gl.encoded_project(), "g%2Fsub%2Fp");
+        // `...git` strips to `..` after Url::parse normalization; both
+        // dot segments must fail closed, never become the project.
+        assert!(cfg.resolve("https://ghes.example.com/o/...git").is_err());
+        assert!(cfg.resolve("https://ghes.example.com/o/..git").is_err());
         assert!(cfg.resolve("https://unknown.example.com/o/r.git").is_err());
         assert!(cfg.resolve("https://oauth2:x@github.com/o/r.git").is_err());
         assert!(cfg.resolve("ssh://git@github.com/o/r.git").is_err());
