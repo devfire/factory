@@ -53,29 +53,13 @@ fn is_retryable_sqlx_err(err: &sqlx::Error) -> bool {
 /// True when `err` is a deadlock/serialization failure that a transaction
 /// retry can resolve; other backend errors must not be retried blindly.
 pub(crate) fn is_retryable_store_error(err: &StoreError) -> bool {
-    match err {
-        StoreError::Backend { source, .. } => source
-            .as_deref()
-            .and_then(|e| e.downcast_ref::<sqlx::Error>())
-            .is_some_and(is_retryable_sqlx_err),
-        StoreError::RunNotFound(_)
-        | StoreError::TaskNotFound(_)
-        | StoreError::ApprovalNotFound(_)
-        | StoreError::ArtifactNotFound(_)
-        | StoreError::WorkflowNotFound(_)
-        | StoreError::WorkflowRevisionNotFound { .. }
-        | StoreError::WorkflowNameConflict { .. }
-        | StoreError::WorkflowRevisionConflict { .. }
-        | StoreError::WorkflowArchived(_)
-        | StoreError::WorkflowNameMismatch { .. }
-        | StoreError::StaleLease { .. }
-        | StoreError::IdempotencyConflict { .. }
-        | StoreError::IdempotencyInProgress { .. }
-        | StoreError::InvalidTransition { .. }
-        | StoreError::BudgetExceeded { .. }
-        | StoreError::Domain(_)
-        | StoreError::Decode { .. } | _ => false,
-    }
+    let StoreError::Backend { source, .. } = err else {
+        return false;
+    };
+    source
+        .as_deref()
+        .and_then(|e| e.downcast_ref::<sqlx::Error>())
+        .is_some_and(is_retryable_sqlx_err)
 }
 
 /// `now + ttl` without silent truncation or overflow: sub-second TTLs are

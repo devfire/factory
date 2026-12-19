@@ -313,33 +313,17 @@ impl WorkflowStore for PgStore {
         limit: u32,
     ) -> Result<Vec<Workflow>, StoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
-        let rows = match name {
-            Some(exact) => {
-                sqlx::query_as::<_, WorkflowRow>(
-                    "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
-                     FROM workflows WHERE archived_at IS NULL AND tenant_id = $1 AND name = $2 \
-                     ORDER BY updated_at DESC, id ASC LIMIT $3",
-                )
-                .bind(auth.tenant_id)
-                .bind(exact)
-                .bind(limit_i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?
-            }
-            None => {
-                sqlx::query_as::<_, WorkflowRow>(
-                    "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
-                     FROM workflows WHERE archived_at IS NULL AND tenant_id = $1 \
-                     ORDER BY updated_at DESC, id ASC LIMIT $2",
-                )
-                .bind(auth.tenant_id)
-                .bind(limit_i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?
-            }
-        };
+        let rows = sqlx::query_as::<_, WorkflowRow>(
+            "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
+             FROM workflows WHERE archived_at IS NULL AND tenant_id = $1 AND ($2::text IS NULL OR name = $2) \
+             ORDER BY updated_at DESC, id ASC LIMIT $3",
+        )
+        .bind(auth.tenant_id)
+        .bind(name)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         rows.into_iter().map(WorkflowRow::into_domain).collect()
     }
 

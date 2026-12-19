@@ -468,7 +468,6 @@ impl IdentityStore for PgStore {
         // Re-check admin against current membership, not the session snapshot.
         let actor_role: Option<String> = sqlx::query_scalar("SELECT role FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2").bind(actor.tenant_id).bind(actor.user_id).fetch_optional(&mut *tx).await.map_err(map_sqlx_err)?;
         if !actor_role.as_deref().and_then(TenantRole::parse).is_some_and(|r| r.is_admin()) {
-            tx.rollback().await.map_err(map_sqlx_err)?;
             return Err(StoreError::Forbidden { reason: "revoking sessions requires tenant admin role".to_owned() });
         }
         let res = sqlx::query("UPDATE sessions SET revoked_at = $3 WHERE user_id = $1 AND tenant_id = $2 AND revoked_at IS NULL AND expires_at > $3").bind(target_user_id).bind(actor.tenant_id).bind(now).execute(&mut *tx).await.map_err(map_sqlx_err)?;
