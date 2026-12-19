@@ -185,4 +185,67 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "alice SSE stream must open");
+
+    // The run-list stream (`/ui/events`) is tenant-scoped the same way:
+    // bob's first snapshot never mentions alice's run, alice's does, and
+    // an unauthenticated request is a bare 401 (not the login page).
+    use tokio_stream::StreamExt;
+    async fn first_snapshot(
+        router: &axum::Router,
+        uri: &str,
+        raw: &str,
+    ) -> String {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, format!("factory_session={raw}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "list SSE must open");
+        let mut stream = resp.into_body().into_data_stream();
+        let mut text = String::new();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !text.contains("\"total\"") {
+                match stream.next().await {
+                    Some(Ok(chunk)) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                    _ => break,
+                }
+            }
+        })
+        .await;
+        assert!(read.is_ok(), "list SSE snapshot must arrive promptly");
+        text
+    }
+
+    let bob_snapshot = first_snapshot(&router, "/ui/events", BOB_BROWSER).await;
+    assert!(
+        !bob_snapshot.contains(&run_id.to_string()),
+        "bob list stream must not mention alice's run"
+    );
+    let alice_snapshot = first_snapshot(&router, "/ui/events", ALICE_BROWSER).await;
+    assert!(
+        alice_snapshot.contains(&run_id.to_string()),
+        "alice list stream must mention her run"
+    );
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated list stream must 401"
+    );
 }

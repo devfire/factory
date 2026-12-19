@@ -198,6 +198,7 @@ pub fn mount_web_and_metrics(
     // SSE is exempt from the per-request timeout (streams run until the run
     // closes) but still shares bounded concurrency/load-shedding, and auth.
     let sse_routes = Router::new()
+        .route("/ui/events", get(sse::stream_runs))
         .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
         .with_state(web_state.clone())
         .route_layer(

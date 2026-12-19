@@ -27,7 +27,7 @@ Factory uses a ports-and-adapters (hexagonal) workspace layout so domain logic, 
 | [`factory-store-pg`](crates/factory-store-pg) | PostgreSQL implementation of `RunStore` & `ArtifactStore`, embedded SQLx migrations, idempotent mutations & fenced transitions |
 | [`factory-harness`](crates/factory-harness) | `BubblewrapRunner` (`bwrap` namespace isolation, git checkout, `omp` invocation, bounded artifact I/O) |
 | [`factory-api`](crates/factory-api) | Axum REST API (`/v1/...`), OpenAPI (`utoipa`), constant-time Bearer auth, body/concurrency/timeout/load-shedding layers, HTTP client |
-| [`factory-web`](crates/factory-web) | Embedded HTML UI (`/ui`) with in-page login + HttpOnly session cookie (Bearer/Basic still accepted), `SanitizedHtml` Markdown rendering, resumable SSE stream, Prometheus RED & domain metrics (`/metrics`) |
+| [`factory-web`](crates/factory-web) | Embedded HTML UI (`/ui`) with in-page login + HttpOnly session cookie (Bearer/Basic still accepted), `SanitizedHtml` Markdown rendering, live SSE updates (run list at `/ui/events`, per-run detail stream at `/ui/runs/{run_id}/events`), Prometheus RED & domain metrics (`/metrics`) |
 | [`factory`](crates/factory) | Single `factory` binary exposing `dev`, `serve`, `worker`, `migrate`, and client subcommands (`run`, `status`, `plan`, `approve`, `reject`, `events`, `validate`) |
 
 ### Operational Highlights

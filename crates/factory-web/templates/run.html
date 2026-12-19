@@ -2,7 +2,7 @@
 {% block title %}Run {{ line.id }}{% endblock %}
 {% block main %}
   <div id="workflow">{% include "pipeline.html" %}</div>
-  <section class="table-card" id="details" aria-label="Run details">
+  <section class="table-card" id="details" data-run-id="{{ line.id }}" aria-label="Run details">
     <div class="detail-header">
       <div>
         <div class="detail-title-row">
@@ -10,6 +10,7 @@
           <span class="status-pill status-{{ line.status.class }}"><span class="status-dot"></span>{{ line.status.label }}</span>
         </div>
         <div class="detail-sub">
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
           <span class="font-mono">{{ line.id }}</span>
           <span>${{ cost_usd }}</span>
           <span>{{ created }}</span>
@@ -76,7 +77,7 @@
       <section id="events" class="event-list">
         <a class="run-id-link" href="/ui/runs/{{ line.id }}/events">Live SSE Stream ↗</a>
         {% for event in events %}
-          <div class="event-row">
+          <div class="event-row" data-seq="{{ event.seq }}">
             <span class="event-time">#{{ event.seq }}</span>
             <div>{{ event.event_type }}<div class="detail-sub">{{ event.created_at }}</div></div>
           </div>

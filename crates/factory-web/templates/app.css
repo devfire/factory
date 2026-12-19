@@ -493,6 +493,25 @@ h1, h2, h3, .font-display {
   color: var(--teal-ink);
 }
 
+/* SSE live indicator (index + run detail) */
+.live-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary, #64748b);
+}
+.live-indicator .status-dot {
+  background: var(--rose);
+}
+.live-indicator.is-live .status-dot {
+  background: var(--teal-ink);
+}
+.live-indicator.is-live {
+  color: var(--teal-ink);
+}
+
 /* Hero: Interactive Factory Pipeline Bay */
 .pipeline-bay {
   background: var(--glass-bg);

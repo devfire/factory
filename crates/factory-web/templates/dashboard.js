@@ -9,9 +9,9 @@
   for (const item of document.querySelectorAll('.nav-item')) {
     item.classList.toggle('active', item.getAttribute('href') === navPage);
   }
-  const rows = document.querySelectorAll('tr[data-run-id]');
   const search = document.getElementById('searchInput');
   const filters = document.querySelectorAll('[data-filter]');
+  const runRows = () => document.querySelectorAll('tr[data-run-id]');
 
   function showSection(root, hash) {
     const stage = hash.startsWith('#stage-') ? hash.slice(7) : '';
@@ -35,6 +35,118 @@
     root.querySelector('.detail-body').scrollTop = 0;
   }
 
+  // ---------- Live updates over SSE ----------
+  // Index page: `/ui/events` pushes run-list snapshots; the page re-renders
+  // the table/KPIs from them. Both pages: `/ui/runs/{id}/events` pushes a
+  // normalized `change` per event batch, answered by refetching the run
+  // page fragment (templates stay the single source of rendering truth).
+  const TERMINAL_PILLS = ['status-completed', 'status-failed', 'status-cancelled'];
+  let drawerRunId = null;
+  let watchedRunId = null;
+  let runSource = null;
+  let refreshTimer = null;
+  let refreshAbort = null;
+  let refreshSeq = 0;
+  let lastSnapshotRuns = null;
+
+  const onIndex = Boolean(document.getElementById('runsTableBody'));
+
+  function updateLiveIndicator(state) {
+    const el = document.getElementById('liveStatus');
+    if (!el) return;
+    el.classList.toggle('is-live', state === 'live');
+    el.classList.toggle('is-down', state !== 'live');
+    const label = document.getElementById('liveLabel');
+    if (label) {
+      label.textContent = state === 'live' ? 'Live' : state === 'down' ? 'Reconnecting…' : 'Live updates off';
+    }
+  }
+
+  function stopWatching() {
+    runSource?.close();
+    runSource = null;
+    watchedRunId = null;
+  }
+
+  function watchRun(runId) {
+    if (!runId || watchedRunId === runId) return;
+    runSource?.close();
+    watchedRunId = runId;
+    const source = new EventSource(`/ui/runs/${runId}/events`);
+    runSource = source;
+    // On the index the indicator tracks the list stream (never closes);
+    // standalone, it tracks this per-run stream.
+    source.onopen = () => { if (!onIndex) updateLiveIndicator('live'); };
+    source.onerror = () => { if (!onIndex) updateLiveIndicator('down'); };
+    source.addEventListener('change', () => scheduleRefresh(runId));
+    source.addEventListener('done', () => {
+      scheduleRefresh(runId);
+      if (runSource === source) {
+        runSource = null;
+        watchedRunId = null;
+        if (!onIndex) updateLiveIndicator('off');
+      }
+      source.close();
+    });
+  }
+
+  function scheduleRefresh(runId) {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => refreshRun(runId), 200);
+  }
+
+  async function refreshRun(runId) {
+    const mine = ++refreshSeq;
+    refreshAbort?.abort();
+    const controller = new AbortController();
+    refreshAbort = controller;
+    try {
+      const response = await fetch(`/ui/runs/${runId}`, { signal: controller.signal });
+      if (!response.ok || mine !== refreshSeq) return;
+      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (mine !== refreshSeq) return;
+      applyRunPage(page, runId);
+    } catch {
+      // Aborted, or a transient failure: the next `change` retries.
+    }
+  }
+
+  function applyRunPage(page, runId) {
+    const newLine = page.querySelector('[data-line]');
+    const newDetails = page.getElementById('details');
+    if (!newLine || !newDetails) return;
+    const inDrawer = Boolean(drawer?.open && drawerRunId === runId);
+    const standaloneDetails = document.getElementById('details');
+    const isStandalone = Boolean(standaloneDetails && standaloneDetails.dataset.runId === runId);
+    const inPipeline = workflow?.querySelector('[data-line]')?.dataset.line === runId;
+    const target = inDrawer ? drawer : isStandalone ? standaloneDetails : null;
+    if (!target && !inPipeline) return;
+
+    // Preserve in-progress approval comment, active tab, and scroll across
+    // the swap; the refetched page knows nothing of them.
+    const comment = target?.querySelector('#approval input[name="comment"]')?.value ?? '';
+    const activeTab = target?.querySelector('.detail-tab.active')?.hash;
+    const body = target?.querySelector('.detail-body');
+    const scrollTop = body?.scrollTop ?? 0;
+    const winY = window.scrollY;
+
+    if (inPipeline || isStandalone) workflow.replaceChildren(newLine);
+    if (target) {
+      target.replaceChildren(...newDetails.children);
+      const input = target.querySelector('#approval input[name="comment"]');
+      if (input && comment) input.value = comment;
+      showSection(target, activeTab || location.hash);
+      const newBody = target.querySelector('.detail-body');
+      if (newBody) newBody.scrollTop = scrollTop;
+      if (isStandalone) window.scrollTo(0, winY);
+    }
+
+    const pill = newLine.querySelector('.pipeline-header .status-pill');
+    if (pill && TERMINAL_PILLS.some(cls => pill.classList.contains(cls))) stopWatching();
+    // The swap reset the indicator to its SSR state; reflect the stream.
+    if (!onIndex) updateLiveIndicator(runSource ? 'live' : 'off');
+  }
+
   if (!drawer) {
     const details = document.getElementById('details');
     if (!details) return;
@@ -44,21 +156,23 @@
     };
     update();
     window.addEventListener('hashchange', update);
+    watchRun(details.dataset.runId);
     return;
   }
 
-  drawer.addEventListener('close', () => drawer.replaceChildren());
   let filter = 'all';
   function filterRows() {
+    if (!search) return;
     const query = search.value.trim().toLowerCase();
     let visible = 0;
-    for (const row of rows) {
+    for (const row of runRows()) {
       const name = row.querySelector('.workflow-cell').textContent.toLowerCase();
       row.hidden = (filter !== 'all' && row.dataset.status !== filter) ||
         !(name.includes(query) || row.dataset.runId.includes(query));
       if (!row.hidden) visible++;
     }
-    document.getElementById('emptyRow').hidden = visible !== 0;
+    const emptyRow = document.getElementById('emptyRow');
+    if (emptyRow) emptyRow.hidden = visible !== 0;
   }
 
   function setFilter(value) {
@@ -73,12 +187,115 @@
   for (const button of filters) {
     button.addEventListener('click', () => setFilter(button.dataset.filter));
   }
-  search.addEventListener('input', filterRows);
+  search?.addEventListener('input', filterRows);
   document.addEventListener('keydown', event => {
     if (event.key === '/' && !drawer.open && document.activeElement !== search) {
       event.preventDefault();
       search.focus();
     }
+  });
+
+  // Render one pushed snapshot: rebuild rows from text nodes only (snapshot
+  // strings are data, never markup), restore selection, re-apply the
+  // active search/filter, and refresh the watched run's pipeline when its
+  // row actually changed.
+  const INSPECT_ARROW = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>';
+  function renderRuns(snapshot) {
+    const tbody = document.getElementById('runsTableBody');
+    if (!tbody) return;
+    const setText = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value;
+    };
+    setText('kpiRuns', String(snapshot.total));
+    setText('kpiSuccessRate', snapshot.success_rate);
+    setText('kpiSpend', `$${snapshot.total_cost}`);
+    setText('kpiRunning', String(snapshot.running));
+
+    const selectedId = document.querySelector('tr[data-run-id].is-selected')?.dataset.runId ||
+      workflow?.querySelector('[data-line]')?.dataset.line;
+    const chosenId = snapshot.runs.some(run => run.id === selectedId) ? selectedId : snapshot.runs[0]?.id;
+    const prevWatched = lastSnapshotRuns?.find(run => run.id === watchedRunId);
+    const nextWatched = snapshot.runs.find(run => run.id === watchedRunId);
+
+    const rows = snapshot.runs.map(run => {
+      const tr = document.createElement('tr');
+      tr.dataset.runId = run.id;
+      tr.dataset.status = run.status_class;
+      if (run.id === chosenId) tr.className = 'is-selected';
+
+      const idCell = document.createElement('td');
+      const inspect = document.createElement('a');
+      inspect.className = 'run-id-link';
+      inspect.href = `/ui/runs/${run.id}`;
+      inspect.title = run.id;
+      inspect.setAttribute('data-inspect', '');
+      inspect.append(document.createTextNode(`${run.display_id} `));
+      inspect.insertAdjacentHTML('beforeend', INSPECT_ARROW);
+      idCell.append(inspect);
+
+      const nameCell = document.createElement('td');
+      nameCell.className = 'workflow-cell';
+      const select = document.createElement('a');
+      select.href = `/ui/runs/${run.id}#workflow`;
+      select.title = 'Show workflow stages';
+      select.setAttribute('data-select', '');
+      select.textContent = run.workflow_name;
+      nameCell.append(select);
+
+      const statusCell = document.createElement('td');
+      const pill = document.createElement('span');
+      pill.className = `status-pill status-${run.status_class}`;
+      const dot = document.createElement('span');
+      dot.className = 'status-dot';
+      pill.append(dot, document.createTextNode(run.status_label));
+      statusCell.append(pill);
+
+      const costCell = document.createElement('td');
+      costCell.className = 'cost-cell';
+      costCell.textContent = `$${run.cost_usd}`;
+
+      const createdCell = document.createElement('td');
+      createdCell.className = 'created-cell';
+      createdCell.textContent = run.created;
+
+      tr.append(idCell, nameCell, statusCell, costCell, createdCell);
+      return tr;
+    });
+    const emptyRow = document.createElement('tr');
+    emptyRow.id = 'emptyRow';
+    const emptyCell = document.createElement('td');
+    emptyCell.colSpan = 5;
+    emptyCell.className = 'empty-state';
+    emptyCell.textContent = 'No workflow runs match your filter.';
+    emptyRow.append(emptyCell);
+
+    tbody.replaceChildren(...rows, emptyRow);
+    lastSnapshotRuns = snapshot.runs;
+    filterRows();
+    if (watchedRunId && nextWatched &&
+      (!prevWatched || prevWatched.status_class !== nextWatched.status_class ||
+        prevWatched.cost_usd !== nextWatched.cost_usd)) {
+      scheduleRefresh(watchedRunId);
+    }
+  }
+
+  const listSource = new EventSource('/ui/events');
+  listSource.onopen = () => updateLiveIndicator('live');
+  listSource.onerror = () => updateLiveIndicator('down');
+  listSource.addEventListener('runs', event => {
+    try {
+      renderRuns(JSON.parse(event.data));
+    } catch {
+      // Malformed snapshot: keep the SSR table; the next push resyncs.
+    }
+  });
+  watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
+
+  drawer.addEventListener('close', () => {
+    drawerRunId = null;
+    drawer.replaceChildren();
+    watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
   });
   // Select one run at a time. A slower, earlier response must never replace a newer selection.
   let request;
@@ -98,16 +315,18 @@
       if (!line) throw new Error('Missing pipeline');
       // Keep the original trigger in place so closing the inspector restores focus.
       if (row) workflow.replaceChildren(line);
-      for (const candidate of rows) {
+      for (const candidate of runRows()) {
         candidate.classList.toggle('is-selected', candidate.dataset.runId === line.dataset.line);
       }
       if (inspect) {
+        drawerRunId = line.dataset.line;
         drawer.replaceChildren(...page.getElementById('details').children);
         showSection(drawer, link.hash);
         drawer.showModal();
       } else {
         workflow.scrollIntoView({ block: 'nearest' });
       }
+      watchRun(line.dataset.line);
     } catch (error) {
       if (!controller.signal.aborted) location.assign(link?.href || path);
     } finally {

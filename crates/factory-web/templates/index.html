@@ -9,6 +9,7 @@
           </span>
         </div>
         <div class="topbar-actions">
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
           <a class="btn btn-primary" href="/ui">Refresh</a>
         </div>
       </header>
@@ -17,19 +18,19 @@
       <section class="kpi-grid" aria-label="Summary metrics">
         <div class="kpi-card">
           <span class="kpi-label">Runs</span>
-          <span class="kpi-value" title="Latest 50 runs">{{ runs.len() }}</span>
+          <span class="kpi-value" id="kpiRuns" title="Latest 50 runs">{{ runs.len() }}</span>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Success Rate</span>
-          <span class="kpi-value" title="Succeeded / finished runs">{{ success_rate }}</span>
+          <span class="kpi-value" id="kpiSuccessRate" title="Succeeded / finished runs">{{ success_rate }}</span>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Spend</span>
-          <span class="kpi-value">${{ total_cost }}</span>
+          <span class="kpi-value" id="kpiSpend">${{ total_cost }}</span>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Running</span>
-          <span class="kpi-value accent-teal">{{ running }}</span>
+          <span class="kpi-value accent-teal" id="kpiRunning">{{ running }}</span>
         </div>
       </section>
 
