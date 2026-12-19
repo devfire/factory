@@ -38,7 +38,7 @@ static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
 const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Loopback-dev variant: `'self'` is one exact origin, but a local server is
-/// reached under several loopback aliases (`localhost`, `127.0.0.1`, `[::1]`)
+/// reached under several loopback aliases (`localhost`, `127.0.0.1`)
 /// and previews/proxies may resolve relative actions against a different
 /// alias than the page's origin — the browser then blocks e.g. the
 /// OpenRouter connect form (`form-action 'self'` vs an absolute
@@ -54,9 +54,12 @@ const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https
 /// public deployments keep the strict policy.
 fn loopback_csp(port: Option<&str>) -> String {
     let suffix = port.map_or(String::new(), |p| format!(":{p}"));
+    // No `[::1]` source: the CSP host-source grammar has no IPv6-literal
+    // syntax, so engines reject it as an invalid source (console noise).
+    // `[::1]` pages are covered by `'self'` for same-origin subresources.
     let mut sources = String::from("'self'");
     for scheme in ["http", "https"] {
-        for host in ["127.0.0.1", "localhost", "[::1]"] {
+        for host in ["127.0.0.1", "localhost"] {
             sources.push_str(&format!(" {scheme}://{host}{suffix}"));
         }
     }
