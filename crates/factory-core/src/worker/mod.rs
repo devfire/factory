@@ -307,6 +307,8 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::BudgetExceeded { .. }
         | StoreError::Domain(_)
         | StoreError::Forbidden { .. }
+        | StoreError::LlmProviderNotFound(_)
+        | StoreError::LlmProviderConflict { .. }
         | StoreError::Decode { .. } => false,
     }
 }

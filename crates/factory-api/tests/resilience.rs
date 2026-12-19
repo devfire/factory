@@ -354,6 +354,11 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         identity_provider: common::test_provider(),
         allowlist: common::test_allowlist(),
         workflow_store: inner.clone(),
+        llm_provider_store: inner.clone(),
+        llm_enrollments: std::sync::Arc::new(
+            factory_core::llm_provider::LlmEnrollmentRegistry::new(),
+        ),
+        secret_sealer: None,
         clock: Arc::new(common::FixedClock),
         readiness: Arc::new(common::ToggleReadiness(Arc::new(AtomicBool::new(true)))),
         config: ApiConfig::default(),
@@ -401,7 +406,12 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         identity_store: inner.clone(),
         identity_provider: common::test_provider(),
         allowlist: common::test_allowlist(),
-        workflow_store: inner,
+        workflow_store: inner.clone(),
+        llm_provider_store: inner,
+        llm_enrollments: std::sync::Arc::new(
+            factory_core::llm_provider::LlmEnrollmentRegistry::new(),
+        ),
+        secret_sealer: None,
         clock: Arc::new(common::FixedClock),
         readiness: Arc::new(common::ToggleReadiness(Arc::new(AtomicBool::new(true)))),
         config: ApiConfig::default(),
@@ -491,6 +501,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         workflow_revision: None,
         workflow_name: Some("walking-skeleton".to_owned()),
         workflow_yaml: Some(include_str!("../../../examples/walking-skeleton.yaml").to_owned()),
+        llm_provider_ids: vec![],
         verify_command: vec![],
         limits: None,
     };
@@ -568,6 +579,7 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
         workflow_revision: None,
         workflow_name: Some("walking-skeleton".to_owned()),
         workflow_yaml: Some(include_str!("../../../examples/walking-skeleton.yaml").to_owned()),
+        llm_provider_ids: vec![],
         verify_command: vec![],
         limits: None,
     };

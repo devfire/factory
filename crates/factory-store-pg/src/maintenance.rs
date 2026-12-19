@@ -31,6 +31,8 @@ impl PgStore {
         self.enforce_wall_clock_deadlines(now, limit, &mut report)
             .await?;
         report.expired_sessions = self.purge_identity_transients(now, batch_limit).await?;
+        self.purge_expired_llm_auth_requests_impl(now, batch_limit)
+            .await?;
         report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
 
         Ok(report)

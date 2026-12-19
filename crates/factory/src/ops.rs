@@ -156,10 +156,36 @@ fn build_http_router(
         drain_timeout: Duration::from_secs(opts.drain_timeout_secs),
         ..ApiConfig::default()
     };
+    let secret_sealer = match (
+        &opts.secret_encryption_pubkey,
+        &opts.secret_encryption_key_id,
+    ) {
+        (Some(pubkey), Some(key_id)) => Some(
+            factory_core::llm_crypto::SecretEncryption::from_base64(key_id, pubkey)
+                .context("invalid FACTORY_SECRET_ENCRYPTION_PUBKEY/KEY_ID")?,
+        ),
+        (None, None) => None,
+        _ => anyhow::bail!(
+            "FACTORY_SECRET_ENCRYPTION_PUBKEY and FACTORY_SECRET_ENCRYPTION_KEY_ID must be set together"
+        ),
+    };
+    if secret_sealer.is_none() {
+        warn!(
+            "no FACTORY_SECRET_ENCRYPTION_PUBKEY: LLM provider login routes (/auth/llm/*) disabled"
+        );
+    }
+    let llm_enrollments = Arc::new(
+        factory_core::llm_provider::LlmEnrollmentRegistry::new().register(Arc::new(
+            factory_api::llm_openrouter::OpenRouterEnrollment::new(),
+        )),
+    );
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
+        llm_provider_store: store.clone(),
+        llm_enrollments,
+        secret_sealer,
         identity_provider: Arc::new(GithubProvider::new(
             github_client_id,
             SecretString::from(github_client_secret),
@@ -200,6 +226,14 @@ fn build_worker(
     let wid = WorkerId::parse(&wid_raw).context("invalid worker_id")?;
     let max_concurrent_tasks =
         NonZeroUsize::new(opts.concurrency).context("concurrency must be >= 1")?;
+
+    // Fail fast on a malformed ring. The parsed ring is consumed by
+    // execution wiring (Phase 2); an unset ring resolves no stored-secret
+    // connections (fail closed per task).
+    if let Some(ring) = &opts.secret_decryption_keys {
+        factory_core::llm_crypto::SecretDecryptionRing::parse_ring(ring)
+            .context("invalid FACTORY_SECRET_DECRYPTION_KEYS")?;
+    }
 
     let mut bwrap_cfg = BubblewrapConfig {
         bwrap_bin: opts.bwrap_bin,

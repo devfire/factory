@@ -74,6 +74,14 @@ pub(crate) struct ServeArgs {
     /// Graceful shutdown drain deadline in seconds before truncating remaining connections.
     #[arg(long, default_value_t = 15)]
     pub drain_timeout_secs: u64,
+    /// HPKE public key (base64 raw X25519) for sealing LLM provider secrets
+    /// at rest (issue #52). Serve never holds the private key. Unset:
+    /// `/auth/llm/*` routes refuse with 503.
+    #[arg(long, env = "FACTORY_SECRET_ENCRYPTION_PUBKEY", hide_env_values = true)]
+    pub secret_encryption_pubkey: Option<String>,
+    /// Key id paired with `--secret-encryption-pubkey` (e.g. `v1`).
+    #[arg(long, env = "FACTORY_SECRET_ENCRYPTION_KEY_ID")]
+    pub secret_encryption_key_id: Option<String>,
 }
 
 impl std::fmt::Debug for DbArgs {
@@ -100,6 +108,8 @@ impl std::fmt::Debug for ServeArgs {
             .field("allowed_github_user_ids", &self.allowed_github_user_ids)
             .field("allowed_github_org_ids", &self.allowed_github_org_ids)
             .field("allow_any_github_user", &self.allow_any_github_user)
+            .field("secret_encryption_pubkey", &"[REDACTED]")
+            .field("secret_encryption_key_id", &self.secret_encryption_key_id)
             .field("allow_local_repos", &self.allow_local_repos)
             .field("max_concurrency", &self.max_concurrency)
             .field("drain_timeout_secs", &self.drain_timeout_secs)
@@ -107,7 +117,7 @@ impl std::fmt::Debug for ServeArgs {
     }
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 pub(crate) struct WorkerArgs {
     #[arg(long)]
     pub worker_id: Option<String>,
@@ -140,6 +150,32 @@ pub(crate) struct WorkerArgs {
     /// credential proxy (or `FACTORY_PROXY_MAX_CONCURRENT`).
     #[arg(long, env = "FACTORY_PROXY_MAX_CONCURRENT", default_value_t = 8)]
     pub proxy_max_concurrent: u32,
+    /// HPKE private-key ring for decrypting LLM provider secrets
+    /// (`key_id=base64,...`; issue #52). Workers only — never set on serve.
+    #[arg(
+        long,
+        env = "FACTORY_SECRET_DECRYPTION_KEYS",
+        hide = true,
+        hide_env_values = true
+    )]
+    pub secret_decryption_keys: Option<String>,
+}
+
+impl std::fmt::Debug for WorkerArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerArgs")
+            .field("worker_id", &self.worker_id)
+            .field("concurrency", &self.concurrency)
+            .field("worker_drain_timeout_secs", &self.worker_drain_timeout_secs)
+            .field("omp_bin", &self.omp_bin)
+            .field("bwrap_bin", &self.bwrap_bin)
+            .field("bridge_bin", &self.bridge_bin)
+            .field("egress_allowlist", &self.egress_allowlist)
+            .field("proxy_max_requests", &self.proxy_max_requests)
+            .field("proxy_max_concurrent", &self.proxy_max_concurrent)
+            .field("secret_decryption_keys", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -157,6 +193,13 @@ enum Commands {
         serve: ServeArgs,
         #[command(flatten)]
         worker: WorkerArgs,
+    },
+    /// Generate an HPKE keypair for LLM provider secret sealing (issue #52).
+    /// Prints the serve/worker env lines; keep the private key worker-only.
+    SecretKeygen {
+        /// Key id embedded in the printed env lines.
+        #[arg(long, default_value = "v1")]
+        key_id: String,
     },
     /// Log in via the OAuth device flow and store the CLI session token.
     Login {
@@ -225,6 +268,10 @@ enum Commands {
         idempotency_key: Option<String>,
         #[arg(long, default_value_t = 25.0)]
         max_cost_usd: f64,
+        /// Tenant LLM provider connection UUID for an inline run
+        /// (repeatable, ≤1 per provider kind; issue #52).
+        #[arg(long = "llm-provider-id")]
+        llm_provider_ids: Vec<Uuid>,
     },
     /// Show run status, tasks, and pending approval metadata via the control-plane API.
     Status {
@@ -323,6 +370,13 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Migrate { db } => ops::run_migrate(&db.database_url).await,
+        Commands::SecretKeygen { key_id } => {
+            let (public_key, private_key) = factory_core::llm_crypto::generate_keypair();
+            println!("FACTORY_SECRET_ENCRYPTION_PUBKEY={public_key}");
+            println!("FACTORY_SECRET_ENCRYPTION_KEY_ID={key_id}");
+            println!("FACTORY_SECRET_DECRYPTION_KEYS={key_id}={private_key}");
+            Ok(())
+        }
         Commands::Dev { db, serve, worker } => {
             ops::run_dev(&db.database_url, !db.skip_migrations, serve, worker).await
         }
@@ -344,6 +398,7 @@ async fn main() -> Result<()> {
             verify,
             idempotency_key,
             max_cost_usd,
+            llm_provider_ids,
         } => {
             client_cmds::cmd_run(
                 &api,
@@ -358,6 +413,7 @@ async fn main() -> Result<()> {
                     verify,
                     idempotency_key,
                     max_cost_usd,
+                    llm_provider_ids,
                 },
             )
             .await

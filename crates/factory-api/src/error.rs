@@ -149,9 +149,19 @@ impl ApiError {
                 Self::not_found(format!("approval request {id} not found"))
             }
             StoreError::ArtifactNotFound(id) => Self::not_found(format!("artifact {id} not found")),
-            StoreError::WorkflowNotFound(id) => {
-                Self::not_found(format!("workflow {id} not found"))
+            StoreError::WorkflowNotFound(id) => Self::not_found(format!("workflow {id} not found")),
+            StoreError::LlmProviderNotFound(id) => {
+                Self::not_found(format!("LLM provider connection {id} not found"))
             }
+            StoreError::LlmProviderConflict { reason } => Self {
+                status: StatusCode::CONFLICT,
+                error_type: "urn:factory:error:llm-provider-conflict",
+                title: "LLM Provider Conflict",
+                detail: reason,
+                request_id: None,
+                retry_after_secs: None,
+                www_authenticate_bearer: false,
+            },
             StoreError::WorkflowRevisionNotFound {
                 workflow_id,
                 revision,

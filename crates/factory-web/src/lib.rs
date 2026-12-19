@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod llm_auth;
 pub mod oauth;
 pub mod origin;
 pub mod sse;
@@ -70,6 +71,9 @@ pub fn mount_web_and_metrics(
         identity_provider: Arc::clone(&api_state.identity_provider),
         allowlist: Arc::clone(&api_state.allowlist),
         clock: Arc::clone(&api_state.clock),
+        llm_provider_store: Some(Arc::clone(&api_state.llm_provider_store)),
+        llm_enrollments: Arc::clone(&api_state.llm_enrollments),
+        secret_sealer: api_state.secret_sealer.clone(),
     };
     let api_config = api_state.config.clone();
     let max_concurrency = api_config.max_concurrency.max(1);
@@ -114,6 +118,12 @@ pub fn mount_web_and_metrics(
         .route("/auth/device/token", post(oauth::device_token))
         .route("/auth/logout", post(oauth::bearer_logout))
         .route("/auth/tenant/switch", post(oauth::tenant_switch))
+        .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
+        .route(
+            "/auth/llm/connections/{id}/relogin",
+            post(llm_auth::relogin),
+        )
+        .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
         .route(
             "/ui/login.js",
             get(|| async {
@@ -438,6 +448,9 @@ mod tests {
             identity_provider: Arc::new(FakeProvider),
             allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
             clock,
+            llm_provider_store: None,
+            llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
+            secret_sealer: None,
         }
     }
 

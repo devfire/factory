@@ -64,6 +64,10 @@ pub struct CreateRunApiRequest {
     /// Inline workflow definition YAML (required together with `workflow_name` when `workflow_id` is unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_yaml: Option<String>,
+    /// Tenant LLM provider connections for an **inline** run (issue #52).
+    /// Rejected on saved-workflow runs; validated same-tenant, ≤1 per kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub llm_provider_ids: Vec<Uuid>,
     #[serde(default)]
     pub verify_command: Vec<String>,
     #[serde(default)]

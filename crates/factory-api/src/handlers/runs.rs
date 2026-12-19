@@ -75,15 +75,40 @@ pub async fn create_run(
     ApiJson(body): ApiJson<CreateRunApiRequest>,
 ) -> Result<Response, ApiError> {
     let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
+    let llm_provider_ids = body.llm_provider_ids.clone();
     let domain_req = body
         .into_domain(state.config.allow_local_repos)
         .map_err(|e| {
             ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
         })?;
 
+    if !llm_provider_ids.is_empty() {
+        use factory_core::model::RunWorkflowSource;
+        if matches!(domain_req.workflow, RunWorkflowSource::Saved { .. }) {
+            return Err(ApiError::unprocessable(
+                "llm_provider_ids is only valid on inline runs".to_owned(),
+            )
+            .with_request_id(Some(req_id)));
+        }
+        // Same-tenant/enabled/≤1-per-kind validation before creation;
+        // foreign or disabled ids 404, duplicate kinds 409. The PG store
+        // re-validates inside the creation transaction.
+        state
+            .llm_provider_store
+            .validate_run_llm_providers(&auth, &llm_provider_ids)
+            .await
+            .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
+    }
+
     let outcome = state
         .run_store
-        .create_run_idempotent(&auth, &key, &domain_req, state.clock.now())
+        .create_run_idempotent_with_llm_providers(
+            &auth,
+            &key,
+            &domain_req,
+            &llm_provider_ids,
+            state.clock.now(),
+        )
         .await
         .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
 

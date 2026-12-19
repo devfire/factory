@@ -5,6 +5,9 @@ mod failures;
 mod identity;
 mod identity_helpers;
 mod leases;
+mod llm_bindings;
+mod llm_oauth;
+mod llm_providers;
 mod maintenance;
 mod mapping;
 mod queries;
@@ -103,7 +106,19 @@ impl RunStore for PgStore {
         req: &CreateRunRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        self.create_run_idempotent_impl(auth, idempotency_key, req, now)
+        self.create_run_idempotent_impl(auth, idempotency_key, req, &[], now)
+            .await
+    }
+
+    async fn create_run_idempotent_with_llm_providers(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateRunRequest,
+        llm_provider_ids: &[uuid::Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+        self.create_run_idempotent_impl(auth, idempotency_key, req, llm_provider_ids, now)
             .await
     }
 

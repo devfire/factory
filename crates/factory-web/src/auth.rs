@@ -9,6 +9,8 @@ use factory_api::auth::{LoginAllowlist, extract_bearer_token, hash_session_token
 use factory_core::identity::{
     AuthContext, IdentityProvider, IdentityStore, ResolvedSession, SessionKind,
 };
+use factory_core::llm_crypto::SecretEncryption;
+use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
 use factory_core::ports::Clock;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -36,6 +38,11 @@ pub struct AuthState {
     pub identity_provider: Arc<dyn IdentityProvider>,
     pub allowlist: Arc<LoginAllowlist>,
     pub clock: Arc<dyn Clock>,
+    pub llm_provider_store: Option<Arc<dyn LlmProviderStore>>,
+    pub llm_enrollments: Arc<LlmEnrollmentRegistry>,
+    /// Serve-side HPKE sealer (public key only); `None` disables the
+    /// `/auth/llm/*` routes with 503.
+    pub secret_sealer: Option<SecretEncryption>,
 }
 
 #[derive(Template)]

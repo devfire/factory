@@ -1,6 +1,7 @@
 use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, TaskId, WorkflowId};
 use crate::model::CostUsd;
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Domain validation errors for IDs, paths, and invariants.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -72,7 +73,10 @@ pub enum StoreError {
         actual: String,
     },
     #[error("stale lease for task {task_id}: expected epoch {expected}")]
-    StaleLease { task_id: TaskId, expected: LeaseEpoch },
+    StaleLease {
+        task_id: TaskId,
+        expected: LeaseEpoch,
+    },
     #[error("idempotency conflict for scope `{scope}` key `{key}`: payload fingerprint mismatch")]
     IdempotencyConflict { scope: String, key: String },
     #[error("idempotency request still in progress for scope `{scope}` key `{key}`")]
@@ -83,6 +87,10 @@ pub enum StoreError {
     Forbidden { reason: String },
     #[error("run budget exceeded: {reason}")]
     BudgetExceeded { reason: String },
+    #[error("LLM provider connection {0} not found")]
+    LlmProviderNotFound(Uuid),
+    #[error("LLM provider conflict: {reason}")]
+    LlmProviderConflict { reason: String },
     #[error("domain validation failed: {0}")]
     Domain(#[from] DomainError),
     #[error("storage row decode failed for {entity}: {message}")]
@@ -173,9 +181,7 @@ impl HarnessError {
             Self::Timeout { .. } => true,
             Self::Cancelled { .. }
             | Self::ArtifactCollection { .. }
-            | Self::OutputTooLarge { .. } => {
-                false
-            }
+            | Self::OutputTooLarge { .. } => false,
         }
     }
 
@@ -201,9 +207,7 @@ impl HarnessError {
     pub fn with_observed_cost(self, cost_usd: Option<CostUsd>) -> Self {
         match self {
             Self::LaunchFailed {
-                message,
-                retryable,
-                ..
+                message, retryable, ..
             } => Self::LaunchFailed {
                 message,
                 retryable,
@@ -212,16 +216,19 @@ impl HarnessError {
             Self::Timeout { .. } => Self::Timeout { cost_usd },
             Self::Cancelled { .. } => Self::Cancelled { cost_usd },
             Self::WorkspaceFailed {
-                message,
-                retryable,
-                ..
+                message, retryable, ..
             } => Self::WorkspaceFailed {
                 message,
                 retryable,
                 cost_usd,
             },
-            Self::ArtifactCollection { source, .. } => Self::ArtifactCollection { source, cost_usd },
-            Self::OutputTooLarge { max_bytes, .. } => Self::OutputTooLarge { max_bytes, cost_usd },
+            Self::ArtifactCollection { source, .. } => {
+                Self::ArtifactCollection { source, cost_usd }
+            }
+            Self::OutputTooLarge { max_bytes, .. } => Self::OutputTooLarge {
+                max_bytes,
+                cost_usd,
+            },
         }
     }
 }

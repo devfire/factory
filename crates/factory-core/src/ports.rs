@@ -230,6 +230,23 @@ pub trait RunStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError>;
 
+    /// Like [`Self::create_run_idempotent`], persisting inline-run LLM
+    /// provider attachments in the creation transaction (issue #52).
+    /// The default implementation ignores `llm_provider_ids` (stores
+    /// without a join table); execution then fails closed for attached
+    /// kinds. The PG store overrides this with the atomic version.
+    async fn create_run_idempotent_with_llm_providers(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateRunRequest,
+        _llm_provider_ids: &[uuid::Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+        self.create_run_idempotent(auth, idempotency_key, req, now)
+            .await
+    }
+
     /// Atomically claims the next `Ready` task using `FOR UPDATE SKIP LOCKED`,
     /// incrementing `lease_epoch` and setting `lease_expires_at`.
     async fn claim_next_task(

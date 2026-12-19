@@ -6,6 +6,7 @@ pub mod dto;
 pub mod error;
 pub mod github;
 pub mod handlers;
+pub mod llm_openrouter;
 pub mod middleware;
 pub mod openapi;
 
@@ -23,6 +24,8 @@ use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
 use factory_core::identity::{IdentityProvider, IdentityStore};
+use factory_core::llm_crypto::SecretEncryption;
+use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
 use factory_core::ports::{ArtifactStore, Clock, RunStore, WorkflowStore};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -42,7 +45,7 @@ use utoipa_axum::routes;
 use crate::auth::{LoginAllowlist, require_bearer_auth};
 use crate::error::{ApiError, RequestId};
 use crate::handlers::{
-    approvals, artifacts, health, identity, runs, workflow_revisions, workflows,
+    approvals, artifacts, health, identity, llm_providers, runs, workflow_revisions, workflows,
 };
 use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
@@ -88,6 +91,12 @@ pub struct ApiState {
     pub identity_provider: Arc<dyn IdentityProvider>,
     pub allowlist: Arc<LoginAllowlist>,
     pub workflow_store: Arc<dyn WorkflowStore>,
+    pub llm_provider_store: Arc<dyn LlmProviderStore>,
+    pub llm_enrollments: Arc<LlmEnrollmentRegistry>,
+    /// Serve-side HPKE sealer (public key only). `None` when
+    /// `FACTORY_SECRET_ENCRYPTION_PUBKEY` is unset: connect/callback
+    /// routes then refuse (503) while the rest of the API serves.
+    pub secret_sealer: Option<SecretEncryption>,
     pub clock: Arc<dyn Clock>,
     pub readiness: Arc<dyn ReadinessCheck>,
     pub config: ApiConfig,
@@ -134,6 +143,20 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(identity::me))
         .routes(routes!(identity::revoke_user_sessions))
         .routes(routes!(identity::list_membership_audit))
+        .routes(routes!(llm_providers::list_llm_providers))
+        .routes(routes!(llm_providers::get_llm_provider))
+        .routes(routes!(
+            llm_providers::patch_llm_provider,
+            llm_providers::delete_llm_provider
+        ))
+        .routes(routes!(
+            llm_providers::list_workflow_llm_bindings,
+            llm_providers::replace_workflow_llm_bindings
+        ))
+        .routes(routes!(
+            llm_providers::bind_workflow_llm_provider,
+            llm_providers::unbind_workflow_llm_provider
+        ))
         .routes(routes!(workflow_revisions::get_workflow_revision))
         .split_for_parts();
     let (health_router, health_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())

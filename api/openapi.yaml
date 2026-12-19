@@ -59,6 +59,173 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+  /v1/llm-providers:
+    get:
+      tags:
+      - llm-providers
+      summary: List the caller's tenant LLM provider connections (metadata only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, or the store-mapped
+        status on storage failure.
+      operationId: list_llm_providers
+      responses:
+        "200":
+          description: Own tenant's LLM provider connections (metadata only)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LlmProviderListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/llm-providers/{id}":
+    get:
+      tags:
+      - llm-providers
+      summary: Fetch one connection's metadata in the caller's tenant.
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `404` for absent or
+        cross-tenant ids, or the store-mapped status on storage failure.
+      operationId: get_llm_provider
+      parameters:
+      - name: id
+        in: path
+        description: LLM provider connection UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Connection metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LlmProviderResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Connection not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - llm-providers
+      summary: |-
+        Disconnect a connection (admin only); surfaces the provider-side
+        revocation instruction.
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
+        callers, `404` for absent ids, or the store-mapped status on failure.
+      operationId: delete_llm_provider
+      parameters:
+      - name: id
+        in: path
+        description: LLM provider connection UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Disconnected; provider-side revocation remains the admin's action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DisconnectLlmProviderResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Connection not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - llm-providers
+      summary: Update local policy fields of one connection (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
+        callers, `404` for absent ids, `422` on validation failure, or the
+        store-mapped status on storage failure.
+      operationId: patch_llm_provider
+      parameters:
+      - name: id
+        in: path
+        description: LLM provider connection UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchLlmProviderRequest"
+        required: true
+      responses:
+        "200":
+          description: Updated connection metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LlmProviderResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Connection not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   /v1/me:
     get:
       tags:
@@ -931,6 +1098,208 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
       security:
       - bearer: []
+  "/v1/workflows/{workflow_id}/llm-providers":
+    get:
+      tags:
+      - llm-providers
+      summary: List a workflow's LLM bindings in the caller's tenant.
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `404` for absent or
+        cross-tenant workflows, or the store-mapped status on failure.
+      operationId: list_workflow_llm_bindings
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Workflow LLM bindings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowLlmBindingsResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    put:
+      tags:
+      - llm-providers
+      summary: Replace a workflow's whole LLM binding set (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
+        callers, `404` for absent ids, `409` on duplicate provider kinds, or
+        the store-mapped status on storage failure.
+      operationId: replace_workflow_llm_bindings
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplaceWorkflowLlmBindingsRequest"
+        required: true
+      responses:
+        "200":
+          description: Replaced binding set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowLlmBindingsResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow or connection not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Two connections of the same provider kind
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/workflows/{workflow_id}/llm-providers/{llm_provider_id}":
+    post:
+      tags:
+      - llm-providers
+      summary: Bind one connection to a workflow (admin only; ≤1 per kind).
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
+        callers, `404` for absent ids, `409` when the kind is already bound,
+        or the store-mapped status on storage failure.
+      operationId: bind_workflow_llm_provider
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: llm_provider_id
+        in: path
+        description: LLM provider connection UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "201":
+          description: Binding created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LlmProviderBindingResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow or connection not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Kind already bound on this workflow
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - llm-providers
+      summary: Unbind one connection from a workflow (admin only, idempotent).
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
+        callers, `404` for absent workflows, or the store-mapped status.
+      operationId: unbind_workflow_llm_provider
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: llm_provider_id
+        in: path
+        description: LLM provider connection UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Unbound (idempotent)
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   "/v1/workflows/{workflow_id}/revisions":
     get:
       tags:
@@ -1243,6 +1612,14 @@ components:
           oneOf:
           - type: "null"
           - $ref: "#/components/schemas/RunLimitsApiDto"
+        llm_provider_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: |-
+            Tenant LLM provider connections for an **inline** run (issue #52).
+            Rejected on saved-workflow runs; validated same-tenant, ≤1 per kind.
         prompt:
           type: string
         repo_url:
@@ -1343,6 +1720,25 @@ components:
           feedback:
             type: string
       description: Request body for `POST /v1/runs/{run_id}/approvals/decision`.
+    DisconnectLlmProviderResponse:
+      type: object
+      description: |-
+        Disconnect acknowledgement. Deleting Factory's copy does NOT revoke a
+        standard minted provider key (revocation needs a Provisioning Key);
+        the admin must revoke `key_label` at the provider.
+      required:
+      - disconnected
+      properties:
+        disconnected:
+          type: boolean
+        key_label:
+          type:
+          - string
+          - "null"
+        revoke_instruction:
+          type:
+          - string
+          - "null"
     EventListResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}/events`.
@@ -1395,6 +1791,101 @@ components:
       properties:
         status:
           type: string
+    LlmProviderBindingResponse:
+      type: object
+      required:
+      - llm_provider_id
+      - kind
+      properties:
+        kind:
+          type: string
+        llm_provider_id:
+          type: string
+          format: uuid
+    LlmProviderListResponse:
+      type: object
+      required:
+      - llm_providers
+      properties:
+        llm_providers:
+          type: array
+          items:
+            $ref: "#/components/schemas/LlmProviderResponse"
+    LlmProviderResponse:
+      type: object
+      description: Metadata view of one connection. Deliberately has no secret fields.
+      required:
+      - id
+      - tenant_id
+      - kind
+      - display_name
+      - has_secret
+      - spent_micros_usd
+      - enabled
+      - created_at
+      - updated_at
+      properties:
+        account_label:
+          type:
+          - string
+          - "null"
+        connected_by_user_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        created_by_user_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        display_name:
+          type: string
+        enabled:
+          type: boolean
+        has_secret:
+          type: boolean
+        id:
+          type: string
+          format: uuid
+        key_label:
+          type:
+          - string
+          - "null"
+        kind:
+          type: string
+        last_validated_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        local_expires_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        provider_expires_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        spend_ceiling_micros_usd:
+          type:
+          - integer
+          - "null"
+          format: int64
+        spent_micros_usd:
+          type: integer
+          format: int64
+        tenant_id:
+          type: string
+          format: uuid
+        updated_at:
+          type: string
+          format: date-time
     MeResponse:
       type: object
       description: "`GET /v1/me` response: the authenticated user, active tenant, and role."
@@ -1464,6 +1955,31 @@ components:
           type: number
           format: double
       additionalProperties: false
+    PatchLlmProviderRequest:
+      type: object
+      description: Local-policy patch fields only; secret material rotates via relogin.
+      properties:
+        display_name:
+          type:
+          - string
+          - "null"
+        enabled:
+          type:
+          - boolean
+          - "null"
+        local_expires_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+          description: Present-with-null clears the policy expiry.
+        spend_ceiling_micros_usd:
+          type:
+          - integer
+          - "null"
+          format: int64
+          description: Present-with-null clears the spend ceiling.
+      additionalProperties: false
     PlanResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}/plan`.
@@ -1512,6 +2028,17 @@ components:
         type:
           type: string
           description: Stable URN identifying the error category.
+    ReplaceWorkflowLlmBindingsRequest:
+      type: object
+      required:
+      - llm_provider_ids
+      properties:
+        llm_provider_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+      additionalProperties: false
     RevokeSessionsResponse:
       type: object
       description: "`POST .../revoke-sessions` response."
@@ -1922,6 +2449,19 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/WorkflowResponse"
+    WorkflowLlmBindingsResponse:
+      type: object
+      required:
+      - workflow_id
+      - bindings
+      properties:
+        bindings:
+          type: array
+          items:
+            $ref: "#/components/schemas/LlmProviderBindingResponse"
+        workflow_id:
+          type: string
+          format: uuid
     WorkflowResponse:
       type: object
       description: Wire representation of a saved `Workflow`.

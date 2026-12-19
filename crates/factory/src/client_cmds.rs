@@ -24,6 +24,7 @@ pub(crate) struct RunCmdArgs {
     pub verify: Vec<String>,
     pub idempotency_key: Option<String>,
     pub max_cost_usd: f64,
+    pub llm_provider_ids: Vec<Uuid>,
 }
 
 pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
@@ -162,6 +163,7 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         workflow_revision,
         workflow_name,
         workflow_yaml,
+        llm_provider_ids: args.llm_provider_ids,
         verify_command: args.verify,
         limits: Some(RunLimitsApiDto {
             max_cost_micros_usd: Some(max_cost_usd.as_micros()),

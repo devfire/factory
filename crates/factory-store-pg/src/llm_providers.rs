@@ -1,0 +1,409 @@
+//! PG connection rows + audit for per-tenant LLM providers (issue #52).
+//! Bindings live in `llm_bindings.rs`, transient login state in
+//! `llm_oauth.rs`. Every query is tenant-scoped; cross-tenant ids never
+//! resolve.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
+use factory_core::llm_provider::{
+    LlmProviderConnection, LlmProviderKind, LlmProviderPatch, LlmProviderStore,
+    NewLlmProviderConnection, audit,
+};
+use sqlx::{FromRow, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::PgStore;
+use crate::db::map_sqlx_err;
+
+pub(crate) const CONNECTION_COLUMNS: &str = "id, tenant_id, kind, display_name, key_label, \
+    account_label, config_json, secret_encrypted, key_id, provider_expires_at, \
+    local_expires_at, spend_ceiling_micros_usd, spent_micros_usd, last_validated_at, \
+    enabled, connected_by_user_id, created_by_user_id, created_at, updated_at";
+
+#[derive(FromRow)]
+pub(crate) struct ConnectionRow {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub kind: String,
+    pub display_name: String,
+    pub key_label: Option<String>,
+    pub account_label: Option<String>,
+    pub config_json: serde_json::Value,
+    pub secret_encrypted: Option<Vec<u8>>,
+    pub key_id: Option<String>,
+    pub provider_expires_at: Option<DateTime<Utc>>,
+    pub local_expires_at: Option<DateTime<Utc>>,
+    pub spend_ceiling_micros_usd: Option<i64>,
+    pub spent_micros_usd: i64,
+    pub last_validated_at: Option<DateTime<Utc>>,
+    pub enabled: bool,
+    pub connected_by_user_id: Option<Uuid>,
+    pub created_by_user_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ConnectionRow {
+    pub(crate) fn into_connection(self) -> Result<LlmProviderConnection, StoreError> {
+        Ok(LlmProviderConnection {
+            id: self.id,
+            tenant_id: self.tenant_id,
+            kind: LlmProviderKind::parse(&self.kind).map_err(|e| StoreError::Decode {
+                entity: "llm_providers",
+                message: e.to_string(),
+                source: Some(Box::new(e)),
+            })?,
+            display_name: self.display_name,
+            key_label: self.key_label,
+            account_label: self.account_label,
+            config_json: self.config_json,
+            secret_encrypted: self.secret_encrypted,
+            key_id: self.key_id,
+            provider_expires_at: self.provider_expires_at,
+            local_expires_at: self.local_expires_at,
+            spend_ceiling_micros_usd: self.spend_ceiling_micros_usd,
+            spent_micros_usd: self.spent_micros_usd,
+            last_validated_at: self.last_validated_at,
+            enabled: self.enabled,
+            connected_by_user_id: self.connected_by_user_id,
+            created_by_user_id: self.created_by_user_id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+pub(crate) async fn insert_audit_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    actor_user_id: Uuid,
+    llm_provider_id: Option<Uuid>,
+    action: &str,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO llm_provider_audit_events \
+         (tenant_id, actor_user_id, llm_provider_id, action, created_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(tenant_id)
+    .bind(actor_user_id)
+    .bind(llm_provider_id)
+    .bind(action)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+#[async_trait]
+impl LlmProviderStore for PgStore {
+    async fn insert_connection(
+        &self,
+        auth: &AuthContext,
+        new: &NewLlmProviderConnection,
+        now: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let row = sqlx::query_as::<_, ConnectionRow>(
+            &format!(
+                "INSERT INTO llm_providers (id, tenant_id, kind, display_name, key_label, \
+                 account_label, config_json, secret_encrypted, key_id, provider_expires_at, \
+                 last_validated_at, connected_by_user_id, created_by_user_id, created_at, updated_at) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13,$13) \
+                 RETURNING {CONNECTION_COLUMNS}"
+            ),
+        )
+        .bind(new.id)
+        .bind(auth.tenant_id)
+        .bind(new.kind.as_str())
+        .bind(&new.display_name)
+        .bind(&new.key_label)
+        .bind(&new.account_label)
+        .bind(&new.config_json)
+        .bind(&new.secret_encrypted)
+        .bind(&new.key_id)
+        .bind(new.provider_expires_at)
+        .bind(now)
+        .bind(auth.user_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        insert_audit_tx(
+            &mut tx,
+            auth.tenant_id,
+            auth.user_id,
+            Some(new.id),
+            audit::CONNECTED,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_connection()
+    }
+
+    async fn update_connection_secret(
+        &self,
+        auth: &AuthContext,
+        id: Uuid,
+        secret: &factory_core::llm_provider::ReloginSecret,
+        now: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError> {
+        let secret_encrypted = secret.secret_encrypted.clone();
+        let key_id = secret.key_id.clone();
+        let provider_expires_at = secret.provider_expires_at;
+        let account_label = secret.account_label.clone();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let row = sqlx::query_as::<_, ConnectionRow>(&format!(
+            "UPDATE llm_providers SET secret_encrypted = $3, key_id = $4, \
+                 provider_expires_at = $5, account_label = COALESCE($6, account_label), \
+                 last_validated_at = $7, connected_by_user_id = $8, updated_at = $7 \
+                 WHERE tenant_id = $1 AND id = $2 RETURNING {CONNECTION_COLUMNS}"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id)
+        .bind(secret_encrypted)
+        .bind(key_id)
+        .bind(provider_expires_at)
+        .bind(account_label)
+        .bind(now)
+        .bind(auth.user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(row) = row else {
+            return Err(StoreError::LlmProviderNotFound(id));
+        };
+        insert_audit_tx(
+            &mut tx,
+            auth.tenant_id,
+            auth.user_id,
+            Some(id),
+            audit::RELOGIN,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_connection()
+    }
+
+    async fn get_connection(
+        &self,
+        auth: &AuthContext,
+        id: Uuid,
+    ) -> Result<Option<LlmProviderConnection>, StoreError> {
+        let row = sqlx::query_as::<_, ConnectionRow>(&format!(
+            "SELECT {CONNECTION_COLUMNS} FROM llm_providers WHERE tenant_id = $1 AND id = $2"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.map(ConnectionRow::into_connection).transpose()
+    }
+
+    async fn list_connections(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+        let rows = sqlx::query_as::<_, ConnectionRow>(&format!(
+            "SELECT {CONNECTION_COLUMNS} FROM llm_providers \
+                 WHERE tenant_id = $1 ORDER BY created_at, id"
+        ))
+        .bind(auth.tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter()
+            .map(ConnectionRow::into_connection)
+            .collect()
+    }
+
+    async fn patch_connection(
+        &self,
+        auth: &AuthContext,
+        id: Uuid,
+        patch: &LlmProviderPatch,
+        now: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let current = sqlx::query_as::<_, ConnectionRow>(&format!(
+            "SELECT {CONNECTION_COLUMNS} FROM llm_providers \
+                 WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(current) = current else {
+            return Err(StoreError::LlmProviderNotFound(id));
+        };
+        let display_name = patch
+            .display_name
+            .clone()
+            .unwrap_or_else(|| current.display_name.clone());
+        let enabled = patch.enabled.unwrap_or(current.enabled);
+        let local_expires_at = match patch.local_expires_at {
+            Some(value) => value,
+            None => current.local_expires_at,
+        };
+        let ceiling = match patch.spend_ceiling_micros_usd {
+            Some(value) => value,
+            None => current.spend_ceiling_micros_usd,
+        };
+        let action = if patch.enabled.is_some_and(|e| e != current.enabled) {
+            if enabled {
+                audit::ENABLED
+            } else {
+                audit::DISABLED
+            }
+        } else {
+            audit::UPDATED
+        };
+        let row = sqlx::query_as::<_, ConnectionRow>(&format!(
+            "UPDATE llm_providers SET display_name = $3, enabled = $4, \
+                 local_expires_at = $5, spend_ceiling_micros_usd = $6, updated_at = $7 \
+                 WHERE tenant_id = $1 AND id = $2 RETURNING {CONNECTION_COLUMNS}"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id)
+        .bind(&display_name)
+        .bind(enabled)
+        .bind(local_expires_at)
+        .bind(ceiling)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        insert_audit_tx(&mut tx, auth.tenant_id, auth.user_id, Some(id), action, now).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_connection()
+    }
+
+    async fn delete_connection(
+        &self,
+        auth: &AuthContext,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let deleted = sqlx::query("DELETE FROM llm_providers WHERE tenant_id = $1 AND id = $2")
+            .bind(auth.tenant_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        if deleted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        insert_audit_tx(
+            &mut tx,
+            auth.tenant_id,
+            auth.user_id,
+            Some(id),
+            audit::DISCONNECTED,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(true)
+    }
+
+    async fn create_llm_auth_request(
+        &self,
+        request: &factory_core::llm_provider::NewLlmAuthRequest,
+    ) -> Result<(), StoreError> {
+        self.create_llm_auth_request_impl(request).await
+    }
+
+    async fn consume_llm_auth_request(
+        &self,
+        state_sha256: &factory_core::ids::Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<Option<factory_core::llm_provider::ConsumedLlmAuthRequest>, StoreError> {
+        self.consume_llm_auth_request_impl(state_sha256, now).await
+    }
+
+    async fn purge_expired_llm_auth_requests(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        self.purge_expired_llm_auth_requests_impl(now, limit).await
+    }
+
+    async fn list_workflow_bindings(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+    ) -> Result<Vec<factory_core::llm_provider::LlmProviderBinding>, StoreError> {
+        self.list_workflow_bindings_impl(auth, workflow_id).await
+    }
+
+    async fn bind_workflow_llm_provider(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        llm_provider_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<factory_core::llm_provider::LlmProviderBinding, StoreError> {
+        self.bind_workflow_llm_provider_impl(auth, workflow_id, llm_provider_id, now)
+            .await
+    }
+
+    async fn unbind_workflow_llm_provider(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        llm_provider_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.unbind_workflow_llm_provider_impl(auth, workflow_id, llm_provider_id, now)
+            .await
+    }
+
+    async fn replace_workflow_bindings(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        llm_provider_ids: &[Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<factory_core::llm_provider::LlmProviderBinding>, StoreError> {
+        self.replace_workflow_bindings_impl(auth, workflow_id, llm_provider_ids, now)
+            .await
+    }
+
+    async fn validate_run_llm_providers(
+        &self,
+        auth: &AuthContext,
+        llm_provider_ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
+        self.validate_run_llm_providers_impl(auth, llm_provider_ids)
+            .await
+    }
+
+    async fn attach_run_llm_providers(
+        &self,
+        auth: &AuthContext,
+        run_id: Uuid,
+        llm_provider_ids: &[Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.attach_run_llm_providers_impl(auth, run_id, llm_provider_ids, now)
+            .await
+    }
+
+    async fn list_run_llm_providers(
+        &self,
+        auth: &AuthContext,
+        run_id: Uuid,
+    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+        self.list_run_llm_providers_impl(auth, run_id).await
+    }
+}

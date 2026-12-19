@@ -173,7 +173,12 @@ pub fn api_state_with_readiness(
         identity_store: seeded_memory_identity(),
         identity_provider: test_provider(),
         allowlist: test_allowlist(),
-        workflow_store: store,
+        workflow_store: store.clone(),
+        llm_provider_store: store,
+        llm_enrollments: std::sync::Arc::new(
+            factory_core::llm_provider::LlmEnrollmentRegistry::new(),
+        ),
+        secret_sealer: None,
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ToggleReadiness(ready)),
         config: ApiConfig {

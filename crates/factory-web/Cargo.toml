@@ -38,6 +38,7 @@ async-trait.workspace = true
 chrono.workspace = true
 factory-store-pg.workspace = true
 secrecy.workspace = true
+wiremock.workspace = true
 sqlx = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 tower.workspace = true

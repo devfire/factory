@@ -1,0 +1,276 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use factory_api::build_router;
+use factory_core::identity::{IdentityStore, NewSession, SessionKind};
+use factory_core::ids::{IdempotencyKey, Sha256Hex};
+use factory_core::llm_provider::{
+    LlmProviderKind, LlmProviderStore, NewLlmProviderConnection,
+};
+use factory_core::model::CreateWorkflowRequest;
+use factory_core::ports::WorkflowStore;
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const WF: &str =
+    "version: \"1\"\nname: api-demo\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+
+fn conn(id: Uuid) -> NewLlmProviderConnection {
+    NewLlmProviderConnection {
+        id,
+        kind: LlmProviderKind::openrouter(),
+        display_name: "OpenRouter".to_owned(),
+        key_label: Some("factory-test".to_owned()),
+        account_label: None,
+        config_json: serde_json::json!({}),
+        secret_encrypted: Some(b"ciphertext-bytes".to_vec()),
+        key_id: Some("v1".to_owned()),
+        provider_expires_at: None,
+    }
+}
+
+async fn request(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+    idempotency_key: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(key) = idempotency_key {
+        builder = builder.header("Idempotency-Key", key);
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, json)
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPool) {
+    let store = common::pg_store(pool);
+    let state = common::api_state_pg(store.clone(), false).await;
+    let app = build_router(state);
+    let alice = common::seeded_auth(&store, "111", "alice").await;
+    let bob = common::seeded_auth(&store, "222", "bob").await;
+    let now = common::fixed_now();
+
+    let conn_id = Uuid::new_v4();
+    store.insert_connection(&alice, &conn(conn_id), now).await.unwrap();
+
+    // List: metadata only — ciphertext marker never appears on the wire.
+    let (status, body) = request(&app, "GET", "/v1/llm-providers", common::ALICE_TOKEN, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = body.to_string();
+    assert!(text.contains("factory-test"), "key_label visible: {text}");
+    assert!(!text.contains("ciphertext-bytes"), "secret material leaked: {text}");
+    assert!(!text.contains("secret_encrypted"), "ciphertext field leaked: {text}");
+    assert_eq!(body["llm_providers"][0]["has_secret"], true);
+
+    // Cross-tenant: bob gets 404 (never 403) and an empty list.
+    let (status, _) = request(
+        &app,
+        "GET",
+        &format!("/v1/llm-providers/{conn_id}"),
+        common::BOB_TOKEN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = request(&app, "GET", "/v1/llm-providers", common::BOB_TOKEN, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["llm_providers"].as_array().unwrap().len(), 0);
+
+    // Member read ok, mutation 403: carol is a member of alice's tenant.
+    let carol = common::seeded_auth(&store, "333", "carol").await;
+    sqlx::query(
+        "INSERT INTO tenant_memberships (tenant_id, user_id, role, synced_at) VALUES ($1,$2,'member',$3)",
+    )
+    .bind(alice.tenant_id)
+    .bind(carol.user_id)
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let carol_token = "carol-cli-token-value";
+    store
+        .create_session(&NewSession {
+            token_sha256: factory_api::auth::hash_session_token(carol_token),
+            user_id: carol.user_id,
+            tenant_id: alice.tenant_id,
+            kind: SessionKind::Cli,
+            expires_at: now + chrono::Duration::days(30),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    let (status, _) = request(
+        &app,
+        "GET",
+        &format!("/v1/llm-providers/{conn_id}"),
+        carol_token,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "members read metadata");
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &format!("/v1/llm-providers/{conn_id}"),
+        carol_token,
+        Some(serde_json::json!({"enabled": false})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "member mutations are 403");
+
+    // Workflow + bindings.
+    let wf = store
+        .create_workflow_idempotent(
+            &alice,
+            &IdempotencyKey::parse("llm-api-wf").unwrap(),
+            &CreateWorkflowRequest {
+                name: "llm-api".to_owned(),
+                description: String::new(),
+                workflow_yaml: WF.to_owned(),
+                workflow_sha256: Sha256Hex::digest_bytes(b"wf"),
+                layout: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .workflow
+        .id
+        .as_uuid();
+    let (status, body) = request(
+        &app,
+        "POST",
+        &format!("/v1/workflows/{wf}/llm-providers/{conn_id}"),
+        common::ALICE_TOKEN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = request(
+        &app,
+        "GET",
+        &format!("/v1/workflows/{wf}/llm-providers"),
+        common::BOB_TOKEN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "foreign workflow bindings 404: {body}");
+
+    // Inline run with ids attaches; saved run with ids rejected; foreign
+    // connection id 404s before creation.
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/v1/runs",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "repo_url": "https://github.com/org/repo.git",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "prompt": "inline llm",
+            "workflow_name": "api-demo",
+            "workflow_yaml": WF,
+            "llm_provider_ids": [conn_id],
+        })),
+        Some("llm-inline-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let run_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let attached = store
+        .list_run_llm_providers(&alice, run_id)
+        .await
+        .unwrap();
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].id, conn_id);
+
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/v1/runs",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "repo_url": "https://github.com/org/repo.git",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "prompt": "saved llm",
+            "workflow_id": wf,
+            "llm_provider_ids": [conn_id],
+        })),
+        Some("llm-saved-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let bob_conn = Uuid::new_v4();
+    store.insert_connection(&bob, &conn(bob_conn), now).await.unwrap();
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/v1/runs",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "repo_url": "https://github.com/org/repo.git",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "prompt": "foreign llm",
+            "workflow_name": "api-demo",
+            "workflow_yaml": WF,
+            "llm_provider_ids": [bob_conn],
+        })),
+        Some("llm-foreign-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "foreign connection id 404: {body}");
+
+    // Disconnect surfaces the provider-side revoke instruction + key_label.
+    let (status, body) = request(
+        &app,
+        "DELETE",
+        &format!("/v1/llm-providers/{conn_id}"),
+        common::ALICE_TOKEN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["key_label"], "factory-test");
+    assert!(body["revoke_instruction"]
+        .as_str()
+        .unwrap()
+        .contains("factory-test"));
+}

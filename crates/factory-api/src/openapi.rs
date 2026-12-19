@@ -76,6 +76,13 @@ impl Modify for SecurityAddon {
         WorkflowRevisionResponse,
         WorkflowDetailResponse,
         ProblemDetails,
+        crate::handlers::llm_providers::LlmProviderResponse,
+        crate::handlers::llm_providers::LlmProviderListResponse,
+        crate::handlers::llm_providers::PatchLlmProviderRequest,
+        crate::handlers::llm_providers::DisconnectLlmProviderResponse,
+        crate::handlers::llm_providers::LlmProviderBindingResponse,
+        crate::handlers::llm_providers::WorkflowLlmBindingsResponse,
+        crate::handlers::llm_providers::ReplaceWorkflowLlmBindingsRequest,
         crate::handlers::identity::MeResponse,
     )),
     tags(

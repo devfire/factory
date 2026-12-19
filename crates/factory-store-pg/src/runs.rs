@@ -24,8 +24,12 @@ impl PgStore {
         auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
+        llm_provider_ids: &[uuid::Uuid],
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+        let validated_llm = self
+            .validate_conn_ids(auth.tenant_id, llm_provider_ids)
+            .await?;
         let scope = format!("create_run:{}:{}", auth.tenant_id, auth.user_id);
         let fingerprint = fingerprint_json(req)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
@@ -121,6 +125,15 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+
+        self.insert_run_llm_providers_tx(
+            &mut tx,
+            auth.tenant_id,
+            run_id.as_uuid(),
+            &validated_llm,
+            now,
+        )
+        .await?;
 
         let base_rev_id = RevisionId::new();
         sqlx::query(

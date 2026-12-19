@@ -2,6 +2,7 @@ pub mod approvals;
 pub mod artifacts;
 pub mod health;
 pub mod identity;
+pub mod llm_providers;
 pub mod runs;
 pub mod workflow_revisions;
 pub mod workflows;

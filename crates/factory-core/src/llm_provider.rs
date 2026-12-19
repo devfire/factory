@@ -1,0 +1,307 @@
+//! Per-tenant LLM provider connections (issue #52, Phase 4 of #51):
+//! domain types, the enrollment/materialization seams, and the
+//! [`LlmProviderStore`] persistence port. Secrets exist here only as HPKE
+//! ciphertext ([`LlmProviderConnection::secret_encrypted`]); plaintext lives
+//! briefly in [`MintedCredential`] / [`ResolvedCredential`] and is zeroized
+//! on drop via `SecretString`/`SecretBox`.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::error::StoreError;
+use crate::identity::AuthContext;
+use crate::ids::Sha256Hex;
+
+pub use crate::llm_enrollment::{
+    CredentialResolveError, CredentialSource, LlmEnrollmentRegistry, LlmLoginError,
+    LlmProviderEnrollment, LlmProviderKind, MintedCredential, ResolvedCredential,
+};
+
+/// One tenant's provider connection (migration `0012`). `secret_encrypted`
+/// is HPKE ciphertext or `None` for federation connections — plaintext
+/// never appears in this struct.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmProviderConnection {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub kind: LlmProviderKind,
+    pub display_name: String,
+    pub key_label: Option<String>,
+    pub account_label: Option<String>,
+    pub config_json: Value,
+    pub secret_encrypted: Option<Vec<u8>>,
+    pub key_id: Option<String>,
+    pub provider_expires_at: Option<DateTime<Utc>>,
+    pub local_expires_at: Option<DateTime<Utc>>,
+    pub spend_ceiling_micros_usd: Option<i64>,
+    pub spent_micros_usd: i64,
+    pub last_validated_at: Option<DateTime<Utc>>,
+    pub enabled: bool,
+    /// Actor of the latest connect/relogin.
+    pub connected_by_user_id: Option<Uuid>,
+    /// Immutable actor of the first connect.
+    pub created_by_user_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl LlmProviderConnection {
+    /// Federation connections have no stored secret (`secret_encrypted` and
+    /// `key_id` both `None`, enforced by the `0012` CHECK).
+    #[must_use]
+    pub fn has_secret(&self) -> bool {
+        self.secret_encrypted.is_some()
+    }
+
+    /// Factory-local eligibility at grant-mint time (Phase 2 enforces):
+    /// enabled and not past either expiry.
+    #[must_use]
+    pub fn is_usable_at(&self, now: DateTime<Utc>) -> bool {
+        self.enabled
+            && self.local_expires_at.is_none_or(|e| now < e)
+            && self.provider_expires_at.is_none_or(|e| now < e)
+    }
+}
+
+/// Replacement credential material for a relogin (sealed ciphertext +
+/// its key id, from the fresh provider login).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReloginSecret {
+    pub secret_encrypted: Option<Vec<u8>>,
+    pub key_id: Option<String>,
+    pub provider_expires_at: Option<DateTime<Utc>>,
+    pub account_label: Option<String>,
+}
+
+/// Insert payload for a newly connected credential. `id` must be generated
+/// by the caller BEFORE sealing (it is part of the HPKE AAD).
+#[derive(Debug, Clone)]
+pub struct NewLlmProviderConnection {
+    pub id: Uuid,
+    pub kind: LlmProviderKind,
+    pub display_name: String,
+    pub key_label: Option<String>,
+    pub account_label: Option<String>,
+    pub config_json: Value,
+    pub secret_encrypted: Option<Vec<u8>>,
+    pub key_id: Option<String>,
+    pub provider_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Local-policy patch for `PATCH /v1/llm-providers/{id}`. Outer `Option`
+/// = field present in the patch; inner `Option` = new value (`None` clears
+/// a nullable policy). Secret material is never patchable — relogin only.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LlmProviderPatch {
+    pub display_name: Option<String>,
+    pub enabled: Option<bool>,
+    pub local_expires_at: Option<Option<DateTime<Utc>>>,
+    pub spend_ceiling_micros_usd: Option<Option<i64>>,
+}
+
+/// One workflow binding row (metadata: which connection, which kind).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmProviderBinding {
+    pub llm_provider_id: Uuid,
+    pub kind: LlmProviderKind,
+}
+
+/// Transient PKCE state for `POST /auth/llm/{kind}/connect` (10-min rows,
+/// atomically consumed at callback).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewLlmAuthRequest {
+    pub state_sha256: Sha256Hex,
+    pub code_verifier: String,
+    pub provider_kind: LlmProviderKind,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    /// `Some` only for relogin of that exact connection.
+    pub relogin_provider_id: Option<Uuid>,
+    /// Provider-side label sent at authorize time; persisted onto the
+    /// connection row at callback (disconnect surfaces it for revocation).
+    pub key_label: Option<String>,
+    pub next: String,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A consumed auth request that passed expiry + still-admin re-verification
+/// inside the consuming store call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsumedLlmAuthRequest {
+    pub code_verifier: String,
+    pub provider_kind: LlmProviderKind,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub relogin_provider_id: Option<Uuid>,
+    pub key_label: Option<String>,
+    pub next: String,
+}
+
+/// Audit action names persisted in `llm_provider_audit_events` (CHECK list
+/// in migration `0012` — keep in sync).
+pub mod audit {
+    pub const CONNECTED: &str = "connected";
+    pub const DISCONNECTED: &str = "disconnected";
+    pub const RELOGIN: &str = "relogin";
+    pub const UPDATED: &str = "updated";
+    pub const ENABLED: &str = "enabled";
+    pub const DISABLED: &str = "disabled";
+    pub const BOUND: &str = "bound";
+    pub const UNBOUND: &str = "unbound";
+    pub const BINDINGS_REPLACED: &str = "bindings_replaced";
+}
+
+/// Persistence port for LLM provider connections, bindings, and transient
+/// login state. Every method is tenant-scoped through [`AuthContext`];
+/// cross-tenant ids resolve to `None`/`NotFound` (404, never 403).
+/// Mutations write audit rows in the same transaction as the change.
+#[async_trait]
+pub trait LlmProviderStore: Send + Sync + 'static {
+    async fn create_llm_auth_request(&self, request: &NewLlmAuthRequest) -> Result<(), StoreError>;
+
+    /// Atomically deletes and returns the auth request iff it is unexpired
+    /// AND `user_id` is still an owner/admin of `tenant_id` at `now`
+    /// (callback role-revocation fails closed; the row is consumed either
+    /// way, so a replay is impossible).
+    async fn consume_llm_auth_request(
+        &self,
+        state_sha256: &Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ConsumedLlmAuthRequest>, StoreError>;
+
+    /// Deletes expired auth requests (bounded), returning the count.
+    async fn purge_expired_llm_auth_requests(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
+
+    /// Persists a freshly minted connection (+ `connected` audit).
+    /// `created_by` and `connected_by` are both the actor.
+    async fn insert_connection(
+        &self,
+        auth: &AuthContext,
+        new: &NewLlmProviderConnection,
+        now: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError>;
+
+    /// Replaces secret material (+ `key_id`, expiries, labels) on the
+    /// exact row, bumps `connected_by`, preserves `created_by` and
+    /// `spent_micros_usd` (cumulative ceiling — never reset by relogin).
+    async fn update_connection_secret(
+        &self,
+        auth: &AuthContext,
+        id: Uuid,
+        secret: &ReloginSecret,
+        now: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError>;
+
+    /// Full row including ciphertext — internal callers only (worker
+    /// decrypt, tests). API responses must map through metadata DTOs.
+    async fn get_connection(
+        &self,
+        auth: &AuthContext,
+        id: Uuid,
+    ) -> Result<Option<LlmProviderConnection>, StoreError>;
+
+    async fn list_connections(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<Vec<LlmProviderConnection>, StoreError>;
+
+    /// Applies a local-policy patch (+ audit). Neither actor column moves.
+    async fn patch_connection(
+        &self,
+        auth: &AuthContext,
+        id: Uuid,
+        patch: &LlmProviderPatch,
+        now: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError>;
+
+    /// Disconnect: deletes the row, cascading bindings. Returns whether a
+    /// row existed. (Provider-side revocation is the admin's action —
+    /// standard minted keys cannot self-revoke.)
+    async fn delete_connection(
+        &self,
+        auth: &AuthContext,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+
+    /// Bindings for a workflow owned by the actor's tenant.
+    ///
+    /// # Errors
+    /// [`StoreError::WorkflowNotFound`] when the workflow is absent or
+    /// belongs to another tenant.
+    async fn list_workflow_bindings(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+    ) -> Result<Vec<LlmProviderBinding>, StoreError>;
+
+    /// Binds one connection. At most one binding per kind per workflow is
+    /// enforced by the database (`UNIQUE` in `0012`).
+    ///
+    /// # Errors
+    /// [`StoreError::WorkflowNotFound`] / [`StoreError::LlmProviderNotFound`]
+    /// for absent or cross-tenant ids;
+    /// [`StoreError::LlmProviderConflict`] when the kind is already bound.
+    async fn bind_workflow_llm_provider(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        llm_provider_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<LlmProviderBinding, StoreError>;
+
+    /// Unbinds one pair; returns whether a binding existed.
+    async fn unbind_workflow_llm_provider(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        llm_provider_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+
+    /// Atomically replaces a workflow's whole binding set.
+    async fn replace_workflow_bindings(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        llm_provider_ids: &[Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<LlmProviderBinding>, StoreError>;
+
+    /// Validates inline-run `llm_provider_ids` against the actor's tenant:
+    /// every id exists, is enabled, and kinds are unique. Returns the
+    /// resolved `(id, kind)` pairs in input order.
+    ///
+    /// # Errors
+    /// [`StoreError::LlmProviderNotFound`] for absent/cross-tenant/disabled
+    /// ids; [`StoreError::LlmProviderConflict`] for duplicate kinds.
+    async fn validate_run_llm_providers(
+        &self,
+        auth: &AuthContext,
+        llm_provider_ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError>;
+
+    /// Records validated inline-run connections. Called inside run creation
+    /// by the PG store; the trait default wires the API-handler path.
+    async fn attach_run_llm_providers(
+        &self,
+        auth: &AuthContext,
+        run_id: Uuid,
+        llm_provider_ids: &[Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Connections snapshotted onto a run (execution resolution, Phase 2).
+    async fn list_run_llm_providers(
+        &self,
+        auth: &AuthContext,
+        run_id: Uuid,
+    ) -> Result<Vec<LlmProviderConnection>, StoreError>;
+}
