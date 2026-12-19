@@ -249,6 +249,14 @@ impl ResponsePump {
         };
         if known > 0 {
             add_saturating(&self.usage.known_cost_micros, known);
+            for (slot_provider, counter) in Provider::ALL
+                .iter()
+                .zip(self.usage.known_cost_micros_by_provider.iter())
+            {
+                if *slot_provider == self.provider {
+                    add_saturating(counter, known);
+                }
+            }
         } else if !priced_or_reported {
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
         }

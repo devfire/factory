@@ -27,18 +27,40 @@ fn redaction_longest_first_and_json_keys() {
 #[test]
 fn grant_scope_pins_prefixed_provider_and_model() {
     let available = vec![Provider::Anthropic, Provider::OpenRouter];
-    let (providers, model) =
-        resolve_grant_scope(Some("openrouter/anthropic/claude-sonnet-4.5"), &available);
+    let (providers, model) = resolve_grant_scope(
+        Some("openrouter/anthropic/claude-sonnet-4.5"),
+        &available,
+    )
+    .expect("scoped");
     assert_eq!(providers, vec![Provider::OpenRouter]);
     assert_eq!(model.as_deref(), Some("anthropic/claude-sonnet-4.5"));
 
-    let (providers, model) = resolve_grant_scope(Some("deepseek/deepseek-v4"), &available);
+    let (providers, model) =
+        resolve_grant_scope(Some("deepseek/deepseek-v4"), &available).expect("fuzzy");
     assert_eq!(providers, available);
     assert_eq!(model.as_deref(), Some("deepseek/deepseek-v4"));
 
-    let (providers, model) = resolve_grant_scope(None, &available);
+    let (providers, model) = resolve_grant_scope(None, &available).expect("none");
     assert_eq!(providers, available);
     assert_eq!(model, None);
+}
+
+#[test]
+fn grant_scope_fails_closed_on_unbound_provider() {
+    let available = vec![Provider::OpenRouter];
+    // Explicit anthropic selector with only OpenRouter materialized: never
+    // a reroute (issue #52 Phase 2).
+    assert_eq!(
+        resolve_grant_scope(Some("anthropic/claude-sonnet-4"), &available),
+        Err(GrantScopeError::UnboundProvider {
+            provider: Provider::Anthropic,
+            model: "anthropic/claude-sonnet-4".to_owned(),
+        })
+    );
+    assert_eq!(
+        resolve_grant_scope(Some("openrouter/vendor/model"), &[]),
+        Err(GrantScopeError::NoProvidersBound)
+    );
 }
 
 #[test]

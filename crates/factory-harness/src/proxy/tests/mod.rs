@@ -19,10 +19,10 @@ fn start_proxy(upstream: &MockServer) -> (CredentialProxy, TokenGuard, TaskSocke
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
         .mint(
-            vec![Provider::OpenAi],
+            vec![config],
             Some("gpt-5.2".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),

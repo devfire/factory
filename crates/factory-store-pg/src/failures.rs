@@ -64,7 +64,10 @@ impl PgStore {
 
         // Debit spend and active time observed before the failure so a
         // terminally failed attempt is not free.
-        if failure.cost_delta_usd > CostUsd::ZERO || failure.active_seconds_delta > 0 {
+        if failure.cost_delta_usd > CostUsd::ZERO
+            || failure.active_seconds_delta > 0
+            || !failure.llm_debits.is_empty()
+        {
             let metrics = RunMetricsDelta {
                 run_id,
                 active_seconds_delta: i64::try_from(failure.active_seconds_delta).map_err(|_| {
@@ -77,6 +80,7 @@ impl PgStore {
                 })?,
                 cost_delta_usd: failure.cost_delta_usd,
                 count_transition: false,
+                llm_debits: failure.llm_debits.clone(),
             };
             let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
         }
@@ -201,6 +205,7 @@ impl PgStore {
                 })?,
                 cost_delta_usd: retry.cost_delta_usd,
                 count_transition: false,
+                llm_debits: Vec::new(),
             };
             let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
         }

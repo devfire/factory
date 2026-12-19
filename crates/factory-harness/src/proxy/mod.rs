@@ -57,12 +57,12 @@ pub use egress::{EgressHost, parse_egress_allowlist};
 pub use grant::TokenGuard;
 pub use provider::{Provider, ProviderConfig};
 pub use support::{
-    reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml, resolve_grant_scope,
+    GrantScopeError, reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
+    resolve_grant_scope,
 };
 pub use usage::{GrantLimits, GrantUsageSnapshot, TokenUsage};
 
 use factory_core::model::CostUsd;
-use secrecy::ExposeSecret as _;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -77,7 +77,6 @@ pub const REDACTED: &str = "[REDACTED]";
 
 #[derive(Debug)]
 pub(crate) struct ProxyState {
-    pub(crate) configs: HashMap<Provider, ProviderConfig>,
     pub(crate) grants: Mutex<HashMap<[u8; 32], Grant>>,
     pub(crate) client: reqwest::Client,
     /// Test stand-in for DNS+ dial of an allowlisted egress host: maps
@@ -112,7 +111,6 @@ pub enum ProxyError {
 #[derive(Debug)]
 pub struct CredentialProxy {
     state: Arc<ProxyState>,
-    providers: Vec<Provider>,
 }
 
 impl CredentialProxy {
@@ -123,10 +121,8 @@ impl CredentialProxy {
     ///
     /// Returns `ProxyError::Client` if the internal HTTP client (configured
     /// to never follow redirects) cannot be built.
-    pub fn new(configs: Vec<ProviderConfig>) -> Result<Self, ProxyError> {
-        let providers: Vec<Provider> = configs.iter().map(|c| c.provider).collect();
+    pub fn new() -> Result<Self, ProxyError> {
         let state = Arc::new(ProxyState {
-            configs: configs.into_iter().map(|c| (c.provider, c)).collect(),
             grants: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_egress_dial: Mutex::new(HashMap::new()),
@@ -139,7 +135,7 @@ impl CredentialProxy {
                 .timeout(Duration::from_secs(180))
                 .build()?,
         });
-        Ok(Self { state, providers })
+        Ok(Self { state })
     }
 
     /// Registers the loopback listener standing in for an allowlisted
@@ -156,24 +152,10 @@ impl CredentialProxy {
         }
     }
 
-    /// Providers that have a real credential configured.
-    #[must_use]
-    pub fn providers(&self) -> &[Provider] {
-        &self.providers
-    }
-
-    /// Real key values, for scrubbing captured sandbox output. Never logged.
-    #[must_use]
-    pub fn secret_values(&self) -> Vec<String> {
-        self.state
-            .configs
-            .values()
-            .map(|c| c.api_key.expose_secret().to_owned())
-            .collect()
-    }
-
     /// Mints a per-task token valid for `ttl` (callers pass the remaining
-    /// time to the task deadline). Dropping the returned guard revokes it.
+    /// time to the task deadline), carrying this task's materialized
+    /// provider configs (issue #52 Phase 2: per-grant, never global).
+    /// Dropping the returned guard revokes it.
     ///
     /// # Errors
     ///
@@ -182,7 +164,7 @@ impl CredentialProxy {
     #[allow(clippy::too_many_arguments)]
     pub fn mint(
         &self,
-        providers: Vec<Provider>,
+        provider_configs: Vec<ProviderConfig>,
         allowed_model: Option<String>,
         budget_usd: CostUsd,
         egress_hosts: Vec<EgressHost>,
@@ -197,10 +179,12 @@ impl CredentialProxy {
         let token = format!("factory-proxy.{}", hex::encode(raw));
         let digest = token_digest(&token);
         let usage = Arc::new(GrantUsage::new(limits.max_connections));
+        let providers: Vec<Provider> = provider_configs.iter().map(|c| c.provider).collect();
         let grant = Grant {
-            providers: providers
+            providers,
+            provider_configs: provider_configs
                 .into_iter()
-                .filter(|p| self.providers.contains(p))
+                .map(|c| (c.provider, c))
                 .collect(),
             allowed_model,
             budget_usd,

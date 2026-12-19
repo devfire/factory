@@ -306,6 +306,7 @@ impl PgStore {
         exit_code: Option<i32>,
         cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
+        llm_provider_id: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         // Fenced on the live lease: a worker whose lease was reclaimed
@@ -313,7 +314,8 @@ impl PgStore {
         // epoch) must not overwrite the recorded outcome.
         let res = sqlx::query(
             "UPDATE task_attempts a \
-             SET status = $1, exit_code = $2, cost_usd = $3, error_kind = $4, finished_at = $5 \
+             SET status = $1, exit_code = $2, cost_usd = $3, error_kind = $4, finished_at = $5, \
+                 llm_provider_id = $10 \
              FROM workflow_tasks t \
              WHERE a.id = $6 AND a.task_id = $7 AND a.status = 'running' \
                AND t.id = a.task_id AND t.status = 'running' \
@@ -328,6 +330,7 @@ impl PgStore {
         .bind(task_id.as_uuid())
         .bind(lease_owner.as_str())
         .bind(lease_epoch.as_i64())
+        .bind(llm_provider_id)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

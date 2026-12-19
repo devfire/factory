@@ -1,4 +1,6 @@
 use factory_core::model::CostUsd;
+
+use super::provider::Provider;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -41,6 +43,9 @@ pub(crate) struct GrantUsage {
     /// `PRICING_TABLE`). This is the floor the harness trusts for
     /// `TaskOutcome.cost_usd`.
     pub(crate) known_cost_micros: AtomicU64,
+    /// Known cost split per provider, parallel to [`Provider::ALL`]
+    /// (issue #52 Phase 2: debited per tenant connection at finalization).
+    pub(crate) known_cost_micros_by_provider: [AtomicU64; 4],
     /// A response carried token usage that could be neither provider-priced
     /// nor table-priced (unpriced model): known cost is then partial.
     pub(crate) cost_unknown: AtomicBool,
@@ -64,6 +69,7 @@ impl GrantUsage {
             in_flight: AtomicU64::new(0),
             reported_cost_micros: AtomicU64::new(0),
             known_cost_micros: AtomicU64::new(0),
+            known_cost_micros_by_provider: std::array::from_fn(|_| AtomicU64::new(0)),
             cost_unknown: AtomicBool::new(false),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
@@ -103,6 +109,9 @@ pub struct GrantUsageSnapshot {
     /// Provider-reported or table-priced spend summed over completed
     /// responses. Always a floor on true spend, never an overestimate.
     pub known_cost_usd: CostUsd,
+    /// `known_cost_usd` split per provider, parallel to
+    /// [`Provider::ALL`]; entries sum to `known_cost_usd`.
+    pub known_cost_by_provider: [CostUsd; 4],
     /// Summed token usage across completed responses.
     pub tokens: TokenUsage,
     /// True when `known_cost_usd` covers every usage-bearing response (no
@@ -149,6 +158,13 @@ impl GrantUsage {
             in_flight: self.in_flight.load(Ordering::SeqCst),
             reported_cost_usd: micros(self.reported_cost_micros.load(Ordering::SeqCst)),
             known_cost_usd: micros(known),
+            known_cost_by_provider: Provider::ALL
+                .iter()
+                .zip(self.known_cost_micros_by_provider.iter())
+                .map(|(_provider, counter)| micros(counter.load(Ordering::SeqCst)))
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap_or([CostUsd::ZERO; 4]),
             tokens: TokenUsage {
                 input_tokens: self.input_tokens.load(Ordering::SeqCst),
                 output_tokens: self.output_tokens.load(Ordering::SeqCst),

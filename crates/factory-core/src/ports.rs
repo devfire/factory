@@ -46,6 +46,10 @@ pub struct CompleteTaskTransition {
     pub cost_delta_usd: CostUsd,
     pub active_seconds_delta: u64,
     pub next: NextRunAction,
+    /// Per-connection known spend (issue #52 Phase 2) debited to
+    /// `llm_providers.spent_micros_usd` in the same transaction as the
+    /// run-cost debit. Empty for non-LLM tasks and env-global spend.
+    pub llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 /// Validated, pre-hashed artifact staged for atomic persistence during task completion.
@@ -158,6 +162,10 @@ pub struct FailTaskTransition {
     /// Active harness time before the failure, in whole seconds (rounded
     /// up); charged against the run so it cannot be evaded by failing.
     pub active_seconds_delta: u64,
+    /// Per-connection known spend debited alongside the run debit
+    /// (issue #52 Phase 2); empty on the harness-error path, whose
+    /// observed cost carries no per-provider breakdown.
+    pub llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 /// Parameters for atomically scheduling a fenced retry with persisted `next_run_at`.
@@ -295,6 +303,9 @@ pub trait RunStore: Send + Sync + 'static {
         exit_code: Option<i32>,
         cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
+        // Pinned LLM connection for single-provider grants (issue #52
+        // Phase 2 spend-ledger attribution); `None` otherwise.
+        llm_provider_id: Option<uuid::Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 

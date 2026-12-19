@@ -4,6 +4,12 @@ use url::Url;
 
 use super::REDACTED;
 
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.segment())
+    }
+}
+
 /// LLM provider reachable through the proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Provider {
@@ -34,6 +40,31 @@ impl Provider {
 
     pub(crate) fn from_segment(segment: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|p| p.segment() == segment)
+    }
+
+    /// Stable index into [`Provider::ALL`]-parallel arrays (usage counters).
+    #[must_use]
+    pub const fn idx(self) -> usize {
+        match self {
+            Self::Anthropic => 0,
+            Self::OpenAi => 1,
+            Self::OpenRouter => 2,
+            Self::Google => 3,
+        }
+    }
+
+    /// Maps a tenant connection kind (`llm_providers.kind`, issue #52) to
+    /// a proxy provider. `gemini` aliases Google; unknown/federation
+    /// kinds (`bedrock`, …) return `None` until Phase 3 materializes them.
+    #[must_use]
+    pub fn from_kind_str(kind: &str) -> Option<Self> {
+        match kind {
+            "anthropic" => Some(Self::Anthropic),
+            "openai" => Some(Self::OpenAi),
+            "openrouter" => Some(Self::OpenRouter),
+            "google" | "gemini" => Some(Self::Google),
+            _ => None,
+        }
     }
 
     /// Environment variable holding the real key in the worker process.

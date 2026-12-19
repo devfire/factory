@@ -124,12 +124,7 @@ impl BubblewrapRunner {
     async fn credential_proxy(&self) -> Result<Arc<CredentialProxy>, HarnessError> {
         self.proxy
             .get_or_try_init(|| async {
-                CredentialProxy::new(
-                    self.config
-                        .proxy_providers
-                        .clone()
-                        .unwrap_or_else(ProviderConfig::from_env),
-                )
+                CredentialProxy::new()
                 .map(Arc::new)
                 .map_err(|e| HarnessError::LaunchFailed {
                     message: format!("failed to start LLM credential proxy: {e}"),
@@ -231,20 +226,96 @@ impl HarnessRunner for BubblewrapRunner {
         let mut redaction_secrets: Vec<String> = Vec::new();
         let mut models_yml_path: Option<PathBuf> = None;
         let mut proxy_socket_host_path: Option<PathBuf> = None;
+        // Provider -> tenant connection pin (issue #52 Phase 2), for
+        // per-connection spend attribution in the outcome.
+        let offer_providers: std::collections::HashMap<Provider, _> = req
+            .llm_credentials
+            .iter()
+            .filter_map(|offer| {
+                Provider::from_kind_str(offer.kind.as_str())
+                    .map(|provider| (provider, offer.connection_id))
+            })
+            .collect();
+        let mut scoped_providers: Vec<Provider> = Vec::new();
         if self.config.llm_proxy_enabled
             && matches!(req.network_access, NetworkAccess::Enabled)
         {
             let proxy = self.credential_proxy().await?;
-            let (grant_providers, allowed_model, max_cost) = match &req.command {
+            let (grant_configs, allowed_model, max_cost) = match &req.command {
                 HarnessCommand::OmpYolo {
                     model, max_cost_usd, ..
                 } => {
-                    let (providers, allowed) =
-                        resolve_grant_scope(Some(model), proxy.providers());
-                    (providers, allowed, *max_cost_usd)
+                    // Tenant-bound credentials first (decrypted at task
+                    // start by the worker); trusted env-global configs
+                    // (explicit deployment opt-in, wired as
+                    // `proxy_providers`) fill providers the tenant did
+                    // not bind — never the reverse (issue #52 Phase 2).
+                    let mut merged: Vec<ProviderConfig> = Vec::new();
+                    for offer in &req.llm_credentials {
+                        match Provider::from_kind_str(offer.kind.as_str()) {
+                            Some(provider) if !merged.iter().any(|c| c.provider == provider) => {
+                                match url::Url::parse(provider.default_upstream()) {
+                                    Ok(upstream_base) => merged.push(ProviderConfig {
+                                        provider,
+                                        upstream_base,
+                                        api_key: offer.secret.clone(),
+                                    }),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            provider = %provider,
+                                            error = %err,
+                                            "skipping tenant credential with invalid default upstream"
+                                        );
+                                    }
+                                }
+                            }
+                            Some(provider) => {
+                                tracing::warn!(
+                                    provider = %provider,
+                                    "duplicate tenant credential for provider; keeping the first"
+                                );
+                            }
+                            None => {
+                                tracing::warn!(
+                                    kind = offer.kind.as_str(),
+                                    "tenant credential kind has no proxy provider (Phase 3)"
+                                );
+                            }
+                        }
+                    }
+                    let env_configs = self
+                        .config
+                        .proxy_providers
+                        .clone()
+                        .unwrap_or_else(ProviderConfig::from_env);
+                    for config in env_configs {
+                        if !merged.iter().any(|c| c.provider == config.provider) {
+                            merged.push(config);
+                        }
+                    }
+                    let available: Vec<Provider> =
+                        merged.iter().map(|c| c.provider).collect();
+                    let (scoped, allowed) =
+                        resolve_grant_scope(Some(model), &available).map_err(|err| {
+                            HarnessError::LaunchFailed {
+                                message: format!(
+                                    "llm provider scope resolution failed: {err}"
+                                ),
+                                retryable: false,
+                                cost_usd: None,
+                            }
+                        })?;
+                    let scoped_configs: Vec<ProviderConfig> = merged
+                        .into_iter()
+                        .filter(|c| scoped.contains(&c.provider))
+                        .collect();
+                    scoped_providers = scoped;
+                    (scoped_configs, allowed, *max_cost_usd)
                 }
                 HarnessCommand::Command { .. } => (Vec::new(), None, CostUsd::ZERO),
             };
+            let grant_providers: Vec<Provider> =
+                grant_configs.iter().map(|c| c.provider).collect();
             if grant_providers.is_empty() && self.config.egress_allowlist.is_empty() {
                 tracing::warn!(
                     "network-enabled task has no proxy providers or egress allowlist; sandbox will have no outbound network"
@@ -260,7 +331,7 @@ impl HarnessRunner for BubblewrapRunner {
                 let ttl = deadline.saturating_duration_since(Instant::now());
                 let mut guard = proxy
                     .mint(
-                        grant_providers.clone(),
+                        grant_configs.clone(),
                         allowed_model,
                         max_cost,
                         self.config.egress_allowlist.clone(),
@@ -307,7 +378,13 @@ impl HarnessRunner for BubblewrapRunner {
                         retryable: true,
                         cost_usd: None,
                     })?;
-                    redaction_secrets = proxy.secret_values();
+                    // Per-task redaction set (issue #52 Phase 2): only
+                    // this grant's materialized secrets, dropped with
+                    // the task — never a worker-global list.
+                    redaction_secrets = grant_configs
+                        .iter()
+                        .map(|c| c.api_key.expose_secret().to_owned())
+                        .collect();
                     redaction_secrets.push(guard.token().to_owned());
                     models_yml_path = Some(models_path);
                 }
@@ -716,6 +793,31 @@ impl HarnessRunner for BubblewrapRunner {
             None
         };
 
+        // Per-connection spend attribution (issue #52 Phase 2): the
+        // proxy's known cost per provider, mapped through this task's
+        // tenant offers. Env-global providers have no connection and
+        // are never attributed.
+        let (llm_provider_costs, llm_provider_id) = match &usage_snapshot {
+            Some(usage) => {
+                let costs: Vec<(_, CostUsd)> = Provider::ALL
+                    .iter()
+                    .zip(usage.known_cost_by_provider)
+                    .filter_map(|(provider, cost)| {
+                        if cost.is_zero() {
+                            None
+                        } else {
+                            offer_providers.get(provider).map(|id| (*id, cost))
+                        }
+                    })
+                    .collect();
+                let pinned = match scoped_providers.as_slice() {
+                    [only] => offer_providers.get(only).copied(),
+                    _ => None,
+                };
+                (costs, pinned)
+            }
+            None => (Vec::new(), None),
+        };
         Ok(TaskOutcome {
             exit_code,
             stdout,
@@ -726,6 +828,8 @@ impl HarnessRunner for BubblewrapRunner {
             output_revision_ref,
             output_commit_sha,
             change_request_url,
+            llm_provider_costs,
+            llm_provider_id,
         })
     }
 }

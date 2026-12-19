@@ -166,6 +166,7 @@ impl RunStore for PgStore {
         exit_code: Option<i32>,
         cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
+        llm_provider_id: Option<uuid::Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         self.record_attempt_finished_impl(
@@ -177,6 +178,7 @@ impl RunStore for PgStore {
             exit_code,
             cost_usd,
             error_kind,
+            llm_provider_id,
             now,
         )
         .await

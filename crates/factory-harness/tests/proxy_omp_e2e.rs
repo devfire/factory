@@ -51,15 +51,15 @@ async fn omp_completes_through_credential_proxy() {
         .mount(&upstream)
         .await;
 
-    let proxy = CredentialProxy::new(vec![ProviderConfig {
+    let config = ProviderConfig {
         provider: Provider::Anthropic,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
-    }])
-    .expect("proxy created");
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
         .mint(
-            vec![Provider::Anthropic],
+            vec![config],
             Some("claude-sonnet-4-5".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),

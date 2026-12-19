@@ -140,7 +140,11 @@ async fn revoked_and_expired_tokens_are_rejected() {
 
     let mut expired = proxy
         .mint(
-            vec![Provider::OpenAi],
+            vec![ProviderConfig {
+                provider: Provider::OpenAi,
+                upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+                api_key: SecretString::from(REAL_KEY),
+            }],
             None,
             CostUsd::ZERO,
             Vec::new(),

@@ -176,6 +176,7 @@ pub async fn build_task_harness_request(
                 expected_output_artifacts,
                 publish_revision_ref,
                 change_request: None,
+                llm_credentials: Vec::new(),
             })
         }
         TaskAction::Command {
@@ -223,6 +224,7 @@ pub async fn build_task_harness_request(
                 expected_output_artifacts,
                 publish_revision_ref,
                 change_request: None,
+                llm_credentials: Vec::new(),
             })
         }
         TaskAction::GitPublish {
@@ -276,6 +278,7 @@ pub async fn build_task_harness_request(
                 expected_output_artifacts: Vec::new(),
                 publish_revision_ref: Some(publish_branch),
                 change_request,
+                llm_credentials: Vec::new(),
             })
         }
     }
@@ -663,6 +666,7 @@ mod tests {
             _: Option<i32>,
             _: Option<CostUsd>,
             _: Option<AttemptErrorKind>,
+            _: Option<uuid::Uuid>,
             _: DateTime<Utc>,
         ) -> Result<(), StoreError> {
             unimplemented!()

@@ -21,6 +21,9 @@ pub(crate) struct RunMetricsDelta {
     /// Fail/retry debits spend and active time without consuming the
     /// `max_transitions` budget or inflating `transitions_count`.
     pub(crate) count_transition: bool,
+    /// Per-connection known spend debited to `llm_providers` in this
+    /// same transaction (issue #52 Phase 2).
+    pub(crate) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 pub(crate) struct UpdatedRunBudgets {
@@ -131,6 +134,7 @@ impl PgStore {
             })?,
             cost_delta_usd: transition.cost_delta_usd,
             count_transition: true,
+            llm_debits: transition.llm_debits.clone(),
         };
         let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
         let has_more_work = matches!(
@@ -251,6 +255,25 @@ pub(crate) async fn apply_run_metrics_tx(
     .fetch_one(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
+
+    // Spend-ceiling ledger (issue #52 Phase 2): debit each pinned
+    // connection's known cost atomically with the run debit above.
+    for (connection_id, cost) in &metrics.llm_debits {
+        if cost.is_zero() {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE llm_providers \
+             SET spent_micros_usd = spent_micros_usd + $1, updated_at = $3 \
+             WHERE id = $2",
+        )
+        .bind(cost.as_micros())
+        .bind(connection_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    }
 
     let limits: RunLimits =
         serde_json::from_value(row.limits_json).map_err(|e| StoreError::Decode {

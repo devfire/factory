@@ -406,4 +406,14 @@ impl LlmProviderStore for PgStore {
     ) -> Result<Vec<LlmProviderConnection>, StoreError> {
         self.list_run_llm_providers_impl(auth, run_id).await
     }
+
+    async fn load_execution_connections(
+        &self,
+        tenant_id: Uuid,
+        workflow_id: Option<Uuid>,
+        run_id: Uuid,
+    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+        self.load_execution_connections_impl(tenant_id, workflow_id, run_id)
+            .await
+    }
 }

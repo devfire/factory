@@ -1,4 +1,6 @@
 use crate::forge::ChangeRequestInput;
+use crate::llm_enrollment::LlmProviderKind;
+use secrecy::SecretString;
 use crate::ids::{ExternalExecutionId, RelativeArtifactPath, RunId, TaskId};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -42,6 +44,31 @@ pub struct HarnessRequest {
     /// the publish push. The head branch is derived from
     /// `publish_revision_ref` (`refs/heads/factory/<run>`).
     pub change_request: Option<ChangeRequestInput>,
+    /// Tenant LLM credentials resolved at task start (issue #52 Phase 2):
+    /// decrypted host-side only, handed to the harness for grant minting,
+    /// never serialized into the sandbox. Empty for non-LLM commands and
+    /// when no connection is bound (the harness then fails closed unless
+    /// deployment-global env credentials were explicitly trusted).
+    pub llm_credentials: Vec<LlmCredentialOffer>,
+}
+
+/// One tenant credential resolved for a single task grant. The secret is
+/// zeroized with the offer and joins only that task's redaction set.
+#[derive(Clone)]
+pub struct LlmCredentialOffer {
+    pub connection_id: uuid::Uuid,
+    pub kind: LlmProviderKind,
+    pub secret: SecretString,
+}
+
+impl std::fmt::Debug for LlmCredentialOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmCredentialOffer")
+            .field("connection_id", &self.connection_id)
+            .field("kind", &self.kind)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Output collected from a completed sandbox invocation (distinguished from `HarnessError`).
@@ -58,4 +85,14 @@ pub struct TaskOutcome {
     pub output_commit_sha: Option<String>,
     /// Forge-neutral change-request URL created/reused host-side, if any.
     pub change_request_url: Option<String>,
+    /// Proxy-known cost attributed per tenant LLM connection
+    /// (issue #52 Phase 2): debited to each connection's
+    /// `spent_micros_usd` alongside the run-cost debit at finalization.
+    /// Env-global providers have no connection and never appear here.
+    #[serde(default)]
+    pub llm_provider_costs: Vec<(uuid::Uuid, CostUsd)>,
+    /// The pinned connection when the grant served exactly one tenant
+    /// provider; recorded on the task attempt as the spend ledger pin.
+    #[serde(default)]
+    pub llm_provider_id: Option<uuid::Uuid>,
 }

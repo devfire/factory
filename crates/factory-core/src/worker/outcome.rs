@@ -26,6 +26,9 @@ pub(super) struct TaskCompletion {
     pub(super) cost_delta_usd: CostUsd,
     pub(super) active_seconds_delta: u64,
     pub(super) next: NextRunAction,
+    /// Per-connection known spend debited in the completion transaction
+    /// (issue #52 Phase 2); empty for caught-error completions.
+    pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 /// Parameters for routing a caught task error to a DSL `Catch` target state.
@@ -262,6 +265,7 @@ pub(super) async fn handle_task_outcome(
             cost_delta_usd: cost_delta,
             active_seconds_delta: ctx.active_delta,
             next,
+            llm_debits: outcome.llm_provider_costs,
         },
         ctx.now,
     )
@@ -318,6 +322,7 @@ pub(super) async fn transition_to_catch(
             cost_delta_usd: catch.cost_delta_usd,
             active_seconds_delta: catch.active_seconds_delta,
             next,
+            llm_debits: Vec::new(),
         },
         now,
     )
@@ -343,6 +348,7 @@ pub(super) async fn complete_claimed(
                 cost_delta_usd: completion.cost_delta_usd,
                 active_seconds_delta: completion.active_seconds_delta,
                 next: completion.next,
+                llm_debits: completion.llm_debits,
             },
             now,
         )
@@ -372,6 +378,7 @@ pub(super) async fn fail_claimed(
                 message,
                 cost_delta_usd,
                 active_seconds_delta,
+                llm_debits: Vec::new(),
             },
             now,
         )

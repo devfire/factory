@@ -22,10 +22,10 @@ async fn priced_tokens_become_authoritative_known_cost() {
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
         .mint(
-            vec![Provider::Anthropic],
+            vec![config],
             Some("claude-sonnet-4-5".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),
@@ -72,10 +72,10 @@ async fn unpriced_model_marks_cost_non_authoritative() {
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
         .mint(
-            vec![Provider::OpenAi],
+            vec![config],
             Some("unpriced-model-9000".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),
@@ -165,6 +165,7 @@ fn reconcile_never_lets_omp_undercut_proxy() {
         in_flight: 0,
         reported_cost_usd: CostUsd::ZERO,
         known_cost_usd: CostUsd::try_from_micros(known_micros).expect("cost"),
+        known_cost_by_provider: [CostUsd::ZERO; 4],
         tokens: TokenUsage::default(),
         cost_authoritative: authoritative,
     };

@@ -140,6 +140,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                 artifacts: Vec::new(),
                 cost_delta_usd: CostUsd::try_from_micros(100_000).unwrap(),
                 active_seconds_delta: 5,
+                llm_debits: Vec::new(),
                 next: NextRunAction::FinishRun {
                     status: RunStatus::Succeeded,
                 },
@@ -163,6 +164,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                 artifacts: Vec::new(),
                 cost_delta_usd: CostUsd::try_from_micros(100_000).unwrap(),
                 active_seconds_delta: 5,
+                llm_debits: Vec::new(),
                 next: NextRunAction::WaitForApproval {
                     state_name: StateName::parse("WaitForApproval").unwrap(),
                     binding: ApprovalBinding {
@@ -276,6 +278,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 artifacts: Vec::new(),
                 cost_delta_usd: CostUsd::ZERO,
                 active_seconds_delta: 1,
+                llm_debits: Vec::new(),
                 next: NextRunAction::FinishRun {
                     status: RunStatus::Succeeded,
                 },
@@ -317,6 +320,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 artifacts: Vec::new(),
                 cost_delta_usd: CostUsd::ZERO,
                 active_seconds_delta: 1,
+                llm_debits: Vec::new(),
                 next: NextRunAction::WaitForApproval {
                     state_name: StateName::parse("WaitForApproval").unwrap(),
                     binding: ApprovalBinding {
@@ -392,6 +396,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 artifacts: Vec::new(),
                 cost_delta_usd: CostUsd::ZERO,
                 active_seconds_delta: 1,
+                llm_debits: Vec::new(),
                 next: NextRunAction::ScheduleTask {
                     state_name: StateName::parse("Publish").unwrap(),
                     idempotency_policy:
@@ -479,6 +484,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
             claimed.lease_epoch,
             factory_core::model::AttemptStatus::Completed,
             Some(0),
+            None,
             None,
             None,
             t0,
@@ -704,6 +710,7 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
                 message: "shut down mid-task".to_owned(),
                 cost_delta_usd: cost,
                 active_seconds_delta: 7,
+                llm_debits: Vec::new(),
             },
             t0,
         )

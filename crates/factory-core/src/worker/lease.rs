@@ -188,6 +188,7 @@ mod tests {
             _: Option<i32>,
             _: Option<CostUsd>,
             _: Option<AttemptErrorKind>,
+            _: Option<uuid::Uuid>,
             _: DateTime<Utc>,
         ) -> Result<(), StoreError> {
             unimplemented!()

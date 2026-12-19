@@ -52,28 +52,60 @@ pub fn render_models_yml(proxy_base_url: &str, token: &str, providers: &[Provide
     out
 }
 
-/// Resolves the grant scope for a harness model selector: an exact
-/// `provider/model` selector pins that provider and the model id `omp` will
-/// send; anything else (fuzzy name, bare id, `None`) allows every configured
-/// provider and pins the literal selector as the request model when present
-/// (e.g. OpenRouter-style `vendor/model` ids are sent verbatim).
-#[must_use]
+/// Why a model selector could not be resolved to a grant scope
+/// (issue #52 Phase 2: scope resolution fails closed).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GrantScopeError {
+    #[error("no LLM providers are bound for this task")]
+    NoProvidersBound,
+    #[error("LLM provider `{provider}` named by model selector `{model}` is not bound for this task")]
+    UnboundProvider { provider: Provider, model: String },
+}
+
+/// Resolves the grant scope for a harness model selector, failing closed
+/// (issue #52 Phase 2): an explicit `<provider>/<model>` selector
+/// (including the `gemini` alias and the `openrouter/<vendor>/<model>`
+/// disambiguation, where the full remainder is the model id) pins that
+/// provider and is [`GrantScopeError::UnboundProvider`] when no
+/// credential is materialized for it — never a reroute to another
+/// provider. Anything else (fuzzy name, bare id, `None`) allows every
+/// available provider and pins the literal selector as the request model
+/// when present (e.g. OpenRouter-style `vendor/model` ids are sent
+/// verbatim); an empty available set is
+/// [`GrantScopeError::NoProvidersBound`].
+///
+/// # Errors
+/// See [`GrantScopeError`].
 pub fn resolve_grant_scope(
     model: Option<&str>,
     available: &[Provider],
-) -> (Vec<Provider>, Option<String>) {
-    let Some(model) = model else {
-        return (available.to_vec(), None);
-    };
-    if let Some((prefix, rest)) = model.split_once('/')
-        && let Some(provider) = Provider::ALL.iter().copied().find(|p| {
-            p.segment() == prefix || (matches!(p, Provider::Google) && prefix == "gemini")
-        })
-        && available.contains(&provider)
-    {
-        return (vec![provider], Some(rest.to_owned()));
+) -> Result<(Vec<Provider>, Option<String>), GrantScopeError> {
+    if available.is_empty() {
+        return Err(GrantScopeError::NoProvidersBound);
     }
-    (available.to_vec(), Some(model.to_owned()))
+    let Some(model) = model else {
+        return Ok((available.to_vec(), None));
+    };
+    if let Some((prefix, rest)) = model.split_once('/') {
+        let named = if prefix == Provider::OpenRouter.segment() {
+            Some(Provider::OpenRouter)
+        } else {
+            Provider::ALL.iter().copied().find(|p| {
+                p.segment() == prefix || (matches!(p, Provider::Google) && prefix == "gemini")
+            })
+        };
+        if let Some(provider) = named {
+            return if available.contains(&provider) {
+                Ok((vec![provider], Some(rest.to_owned())))
+            } else {
+                Err(GrantScopeError::UnboundProvider {
+                    provider,
+                    model: model.to_owned(),
+                })
+            };
+        }
+    }
+    Ok((available.to_vec(), Some(model.to_owned())))
 }
 
 /// Replaces every occurrence of each secret (len >= 4) in `text`.

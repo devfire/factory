@@ -1,5 +1,6 @@
 mod dispatch;
 mod lease;
+mod llm_credentials;
 mod outcome;
 mod task_exec;
 
@@ -64,6 +65,10 @@ pub(super) struct WorkerDeps {
     pub(super) artifacts: Arc<dyn ArtifactStore>,
     pub(super) harness: Arc<dyn HarnessRunner>,
     pub(super) clock: Arc<dyn Clock>,
+    /// Tenant LLM execution deps (issue #52 Phase 2); `None` when the
+    /// worker holds no decryption ring — stored-secret connections then
+    /// resolve to nothing and tasks fail closed.
+    pub(super) llm: Option<Arc<llm_credentials::LlmExecutionDeps>>,
 }
 
 /// Active-active task-claiming worker loop.
@@ -87,8 +92,21 @@ impl Worker {
                 artifacts,
                 harness,
                 clock,
+                llm: None,
             },
         }
+    }
+
+    /// Enables tenant LLM credential resolution at task start (issue #52
+    /// Phase 2): bound rows are loaded and decrypted per task (no cache).
+    #[must_use]
+    pub fn with_llm_execution(
+        mut self,
+        store: Arc<dyn crate::llm_provider::LlmProviderStore>,
+        ring: Arc<crate::llm_crypto::SecretDecryptionRing>,
+    ) -> Self {
+        self.deps.llm = Some(Arc::new(llm_credentials::LlmExecutionDeps::new(store, ring)));
+        self
     }
 
     /// Runs the polling & execution loop until `cancel` is triggered, then drains in-flight tasks.
@@ -568,6 +586,7 @@ mod tests {
             _: Option<i32>,
             _: Option<CostUsd>,
             _: Option<AttemptErrorKind>,
+            _: Option<uuid::Uuid>,
             _: DateTime<Utc>,
         ) -> Result<(), StoreError> {
             if status == AttemptStatus::Cancelled {

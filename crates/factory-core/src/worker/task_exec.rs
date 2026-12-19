@@ -7,8 +7,8 @@ use crate::dsl_exec;
 use crate::error::{HarnessError, StoreError};
 use crate::ids::ExternalExecutionId;
 use crate::model::{
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, IdempotencyPolicy, TaskAttempt,
-    TaskStatus,
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand, IdempotencyPolicy,
+    TaskAttempt, TaskStatus,
 };
 use crate::ports::ScheduleRetryTransition;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -88,6 +88,7 @@ pub(super) async fn execute_dsl_task_state(
                     None,
                     None,
                     Some(error_kind),
+                    None,
                     deps.clock.now(),
                 )
                 .await?;
@@ -103,6 +104,36 @@ pub(super) async fn execute_dsl_task_state(
             )
             .await;
         }
+    };
+
+    // Tenant LLM credentials resolve at task start (issue #52 Phase 2):
+    // load bound rows, decrypt into the request, clamp the omp budget to
+    // the smallest in-scope remaining spend ceiling. Failures land in the
+    // harness-error path as non-retryable errors.
+    let mut req = req;
+    let credential_error = match (&deps.llm, &req.command) {
+        (Some(llm), HarnessCommand::OmpYolo { model, .. }) => {
+            match super::llm_credentials::resolve_task_credentials(
+                llm,
+                claimed,
+                Some(model),
+                deps.clock.now(),
+            )
+            .await
+            {
+                Ok((offers, clamp)) => {
+                    req.llm_credentials = offers;
+                    if let (Some(clamp), HarnessCommand::OmpYolo { max_cost_usd, .. }) =
+                        (clamp, &mut req.command)
+                    {
+                        *max_cost_usd = (*max_cost_usd).min(clamp);
+                    }
+                    None
+                }
+                Err(herr) => Some(herr),
+            }
+        }
+        _ => None,
     };
 
     info!(
@@ -123,7 +154,10 @@ pub(super) async fn execute_dsl_task_state(
         exec_cancel.clone(),
     );
 
-    let outcome_res = deps.harness.execute(req, deadline, exec_cancel).await;
+    let outcome_res = match credential_error {
+        Some(herr) => Err(herr),
+        None => deps.harness.execute(req, deadline, exec_cancel).await,
+    };
     if heartbeater.stop_and_check_lost().await {
         warn!(
             run_id = %run_id,
@@ -154,6 +188,7 @@ pub(super) async fn execute_dsl_task_state(
                     Some(outcome.exit_code),
                     outcome.cost_usd,
                     None,
+                    outcome.llm_provider_id,
                     finished_at,
                 )
                 .await?;
@@ -230,6 +265,7 @@ async fn handle_harness_error(
             None,
             observed_cost,
             Some(AttemptErrorKind::HarnessError),
+            None,
             finished_at,
         )
         .await?;

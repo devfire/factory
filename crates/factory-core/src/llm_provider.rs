@@ -304,4 +304,21 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         auth: &AuthContext,
         run_id: Uuid,
     ) -> Result<Vec<LlmProviderConnection>, StoreError>;
+
+    /// Execution-plane load for the worker (issue #52 Phase 2): full rows
+    /// (including ciphertext) bound to a saved workflow, or snapshotted
+    /// onto an inline run when `workflow_id` is `None`. Tenant-scoped by
+    /// construction — the worker plane is trusted and carries no user
+    /// session, so the tenant id comes from the claimed run row, never
+    /// from client input. No caching: callers load at task start.
+    ///
+    /// # Errors
+    /// Propagates storage failures; an absent workflow/run simply yields
+    /// no rows (resolution then fails closed as unbound).
+    async fn load_execution_connections(
+        &self,
+        tenant_id: Uuid,
+        workflow_id: Option<Uuid>,
+        run_id: Uuid,
+    ) -> Result<Vec<LlmProviderConnection>, StoreError>;
 }

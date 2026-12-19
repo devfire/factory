@@ -175,10 +175,6 @@ pub(crate) async fn process_request(
     {
         return error_response(StatusCode::NOT_FOUND, "route not allowed");
     }
-    let Some(config) = state.configs.get(&provider) else {
-        return error_response(StatusCode::NOT_FOUND, "provider not configured");
-    };
-
     // Authorize the task socket's implicit grant. The grant is cloned out
     // under a short std Mutex; the guard is never held across an await.
     let grant = match grant_for(&state, &digest) {
@@ -188,6 +184,11 @@ pub(crate) async fn process_request(
     if !grant.providers.contains(&provider) {
         return error_response(StatusCode::FORBIDDEN, "provider not allowed for this task");
     }
+    // Per-grant materialized credential (issue #52 Phase 2): the config
+    // lives on the grant, never in worker-global proxy state.
+    let Some(config) = grant.provider_configs.get(&provider) else {
+        return error_response(StatusCode::NOT_FOUND, "provider not configured");
+    };
 
     // Hard v1 caps: request count + concurrency (body size is enforced by
     // the bounded read below). USD budget here is soft/post-hoc: it only

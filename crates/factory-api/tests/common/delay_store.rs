@@ -84,6 +84,7 @@ impl RunStore for DelayStore {
         exit_code: Option<i32>,
         cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
+        llm_provider_id: Option<uuid::Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         self.inner
@@ -96,6 +97,7 @@ impl RunStore for DelayStore {
                 exit_code,
                 cost_usd,
                 error_kind,
+                llm_provider_id,
                 now,
             )
             .await

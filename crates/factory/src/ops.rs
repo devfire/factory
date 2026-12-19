@@ -227,17 +227,39 @@ fn build_worker(
     let max_concurrent_tasks =
         NonZeroUsize::new(opts.concurrency).context("concurrency must be >= 1")?;
 
-    // Fail fast on a malformed ring. The parsed ring is consumed by
-    // execution wiring (Phase 2); an unset ring resolves no stored-secret
-    // connections (fail closed per task).
-    if let Some(ring) = &opts.secret_decryption_keys {
-        factory_core::llm_crypto::SecretDecryptionRing::parse_ring(ring)
-            .context("invalid FACTORY_SECRET_DECRYPTION_KEYS")?;
-    }
+    // Fail fast on a malformed ring. An unset ring resolves no
+    // stored-secret connections (fail closed per task, issue #52 Phase 2).
+    let llm_ring = opts
+        .secret_decryption_keys
+        .as_deref()
+        .map(|ring| {
+            factory_core::llm_crypto::SecretDecryptionRing::parse_ring(ring)
+                .context("invalid FACTORY_SECRET_DECRYPTION_KEYS")
+        })
+        .transpose()?;
+    let llm_ring = llm_ring.map(Arc::new);
 
     let mut bwrap_cfg = BubblewrapConfig {
         bwrap_bin: opts.bwrap_bin,
         ..BubblewrapConfig::default()
+    };
+    // Deployment-global env LLM keys (issue #52 Phase 2): the operator's
+    // keys, usable by any tenant's run, so they load only behind the
+    // explicit single-trusted-tenant opt-in — mirroring the forge gate
+    // below. Tenant-bound connections always take priority per task;
+    // env globals only fill providers the tenant did not bind.
+    bwrap_cfg.proxy_providers = if global_llm_providers_trusted() {
+        warn!(
+            "FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true: worker-environment LLM provider keys \
+             enabled for all tenants — only safe for single-trusted-tenant deployments"
+        );
+        Some(factory_harness::ProviderConfig::from_env())
+    } else {
+        info!(
+            "global LLM env providers disabled (fail-closed): set \
+             FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true only for single-trusted-tenant deployments"
+        );
+        Some(Vec::new())
     };
     // Brokered forge access (issue #11): worker-only env tokens; serve
     // never constructs this. Phase-2 gate: one worker-wide token per
@@ -289,16 +311,26 @@ fn build_worker(
     }
     wcfg.drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs);
 
-    Ok((
-        Worker::new(
-            wcfg,
-            store.clone(),
-            store,
-            Arc::new(BubblewrapRunner::new(bwrap_cfg)),
-            clock,
-        ),
-        wid,
-    ))
+    let mut worker = Worker::new(
+        wcfg,
+        store.clone(),
+        store.clone(),
+        Arc::new(BubblewrapRunner::new(bwrap_cfg)),
+        clock,
+    );
+    if let Some(ring) = llm_ring {
+        worker = worker.with_llm_execution(store, ring);
+    }
+    Ok((worker, wid))
+}
+
+/// Whether deployment-global env LLM provider keys are explicitly trusted.
+fn global_llm_providers_trusted() -> bool {
+    parse_global_forge_trusted(
+        std::env::var("FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// Whether deployment-global forge tokens are explicitly trusted.

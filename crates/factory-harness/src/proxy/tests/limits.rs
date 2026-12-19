@@ -192,10 +192,10 @@ async fn request_count_cap_refuses_over_limit() {
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
         .mint(
-            vec![Provider::OpenAi],
+            vec![config.clone()],
             Some("gpt-5.2".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),
@@ -248,10 +248,10 @@ async fn concurrency_cap_refuses_parallel_overflow() {
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    let proxy = CredentialProxy::new(vec![config]).expect("proxy created");
+    let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
         .mint(
-            vec![Provider::OpenAi],
+            vec![config.clone()],
             Some("gpt-5.2".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),
@@ -397,13 +397,16 @@ async fn redirects_are_not_followed_with_real_key() {
 
 /// Mint helper for lifecycle tests that need a custom-grant proxy without
 /// going through `start_proxy`'s fixed `OpenAI` grant.
-fn lifecycle_proxy(upstream_uri: &str) -> CredentialProxy {
+fn lifecycle_proxy(upstream_uri: &str) -> (CredentialProxy, ProviderConfig) {
     let config = ProviderConfig {
         provider: Provider::OpenAi,
         upstream_base: Url::parse(upstream_uri).expect("upstream uri"),
         api_key: SecretString::from(REAL_KEY),
     };
-    CredentialProxy::new(vec![config]).expect("proxy created")
+    (
+        CredentialProxy::new().expect("proxy created"),
+        config,
+    )
 }
 
 #[tokio::test]
@@ -417,10 +420,10 @@ async fn connection_cap_drops_excess_idle_connections() {
         )
         .mount(&upstream)
         .await;
-    let proxy = lifecycle_proxy(&upstream.uri());
+    let (proxy, config) = lifecycle_proxy(&upstream.uri());
     let mut guard = proxy
         .mint(
-            vec![Provider::OpenAi],
+            vec![config],
             Some("gpt-5.2".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),
@@ -586,10 +589,10 @@ async fn dropping_guard_tears_down_active_sse_stream() {
         }
     });
 
-    let proxy = lifecycle_proxy(&format!("http://{upstream_addr}"));
+    let (proxy, config) = lifecycle_proxy(&format!("http://{upstream_addr}"));
     let mut guard = proxy
         .mint(
-            vec![Provider::OpenAi],
+            vec![config],
             Some("gpt-5.2".to_owned()),
             CostUsd::from_usd_whole(5),
             Vec::new(),

@@ -235,3 +235,51 @@ pub trait CredentialSource: Send + Sync + 'static {
         conn: &LlmProviderConnection,
     ) -> Result<ResolvedCredential, CredentialResolveError>;
 }
+
+/// [`CredentialSource`] for stored-secret connections (OpenRouter-class):
+/// HPKE-opens the row's ciphertext under its row-bound AAD with the
+/// worker's decryption ring. Federation connections (no ciphertext) are
+/// Phase 3 and fail closed here.
+pub struct StoredSecretCredentialSource {
+    ring: std::sync::Arc<crate::llm_crypto::SecretDecryptionRing>,
+}
+
+impl StoredSecretCredentialSource {
+    #[must_use]
+    pub fn new(ring: std::sync::Arc<crate::llm_crypto::SecretDecryptionRing>) -> Self {
+        Self { ring }
+    }
+}
+
+#[async_trait]
+impl CredentialSource for StoredSecretCredentialSource {
+    async fn resolve(
+        &self,
+        conn: &LlmProviderConnection,
+    ) -> Result<ResolvedCredential, CredentialResolveError> {
+        let (Some(ciphertext), Some(key_id)) = (&conn.secret_encrypted, &conn.key_id) else {
+            return Err(CredentialResolveError::Failed {
+                reason: format!(
+                    "connection {} has no stored secret (federation materialization is Phase 3)",
+                    conn.id
+                ),
+            });
+        };
+        let aad = crate::llm_crypto::canonical_aad(
+            conn.tenant_id,
+            conn.id,
+            conn.kind.as_str(),
+            key_id,
+        );
+        let opened = self.ring.open(key_id, ciphertext, &aad)?;
+        let secret = String::from_utf8(opened.expose_secret().to_vec()).map_err(|_| {
+            CredentialResolveError::Failed {
+                reason: format!("decrypted credential for connection {} is not UTF-8", conn.id),
+            }
+        })?;
+        Ok(ResolvedCredential {
+            secret: SecretString::from(secret),
+            expires_at: conn.provider_expires_at,
+        })
+    }
+}

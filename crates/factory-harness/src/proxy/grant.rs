@@ -9,7 +9,7 @@ use subtle::ConstantTimeEq as _;
 
 use super::ProxyState;
 use super::egress::EgressHost;
-use super::provider::Provider;
+use super::provider::{Provider, ProviderConfig};
 use super::server::{error_response, process_request};
 use super::usage::{GrantLimits, GrantUsage, GrantUsageSnapshot};
 use super::{ProxyError, REDACTED};
@@ -17,6 +17,11 @@ use super::{ProxyError, REDACTED};
 #[derive(Debug, Clone)]
 pub(crate) struct Grant {
     pub(crate) providers: Vec<Provider>,
+    /// Materialized credentials for this task only (issue #52 Phase 2):
+    /// tenant-bound secrets decrypted at task start, plus trusted
+    /// env-global configs merged as fallback. Zeroized with the grant;
+    /// never worker-global.
+    pub(crate) provider_configs: std::collections::HashMap<Provider, ProviderConfig>,
     /// Exact request `model` value allowed; `None` allows any model (used
     /// when the harness has no concrete model to pin, e.g. fuzzy selectors).
     pub(crate) allowed_model: Option<String>,

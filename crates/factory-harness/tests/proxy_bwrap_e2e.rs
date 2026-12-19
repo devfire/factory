@@ -66,6 +66,7 @@ fn make_repo() -> tempfile::TempDir {
 
 fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> HarnessRequest {
     HarnessRequest {
+        llm_credentials: Vec::new(),
         run_id: RunId::new(),
         task_id: TaskId::new(),
         external_id: ExternalExecutionId::parse("e2e-exec")

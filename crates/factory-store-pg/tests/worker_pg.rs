@@ -147,6 +147,8 @@ impl HarnessRunner for StubHarness {
             output_revision_ref: req.publish_revision_ref,
             change_request_url: None,
             output_commit_sha: Some("deadbeef".to_owned()),
+            llm_provider_costs: Vec::new(),
+            llm_provider_id: None,
         })
     }
 }
