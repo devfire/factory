@@ -101,9 +101,13 @@ pub enum TaskAction {
     /// Headless `omp` agent invocation inside Bubblewrap.
     OmpYolo {
         prompt: String,
-        /// Required: every `omp_yolo` state must name its model explicitly.
-        /// Omitting it fails workflow parsing (abort before any run starts);
-        /// empty values are rejected by validation.
+        /// Required: every `omp_yolo` state must name its model explicitly,
+        /// as `<provider>/<model>` (anthropic, openai, openrouter,
+        /// google/gemini, bedrock; OpenRouter ids keep the full
+        /// `<vendor>/<model>` remainder). Omitting it fails workflow
+        /// parsing; empty values and bare/fuzzy selectors with no explicit
+        /// provider are rejected by validation, so a saved workflow can
+        /// never silently bill whichever connection is bound at dispatch.
         model: String,
         /// Optional pin to one exact tenant LLM-provider connection, named
         /// by its stable provider ref (`<kind>-<12 hex>`, see the

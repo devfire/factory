@@ -41,12 +41,12 @@ fn bedrock_routes_and_scope() {
     ));
     assert_eq!(Provider::from_kind_str("bedrock"), Some(Provider::Bedrock));
     let (providers, model) =
-        resolve_grant_scope(Some("bedrock/amazon.nova-pro-v1:0"), &[Provider::Bedrock])
+        resolve_grant_scope("bedrock/amazon.nova-pro-v1:0", &[Provider::Bedrock])
             .expect("bedrock scoped");
     assert_eq!(providers, vec![Provider::Bedrock]);
-    assert_eq!(model.as_deref(), Some("amazon.nova-pro-v1:0"));
+    assert_eq!(model, "amazon.nova-pro-v1:0");
     assert!(matches!(
-        resolve_grant_scope(Some("bedrock/amazon.nova-pro-v1:0"), &[Provider::OpenAi]),
+        resolve_grant_scope("bedrock/amazon.nova-pro-v1:0", &[Provider::OpenAi]),
         Err(GrantScopeError::UnboundProvider { provider: Provider::Bedrock, .. })
     ));
     // Bedrock model ids price from the table.
@@ -58,21 +58,24 @@ fn bedrock_routes_and_scope() {
 fn grant_scope_pins_prefixed_provider_and_model() {
     let available = vec![Provider::Anthropic, Provider::OpenRouter];
     let (providers, model) = resolve_grant_scope(
-        Some("openrouter/anthropic/claude-sonnet-4.5"),
+        "openrouter/anthropic/claude-sonnet-4.5",
         &available,
     )
     .expect("scoped");
     assert_eq!(providers, vec![Provider::OpenRouter]);
-    assert_eq!(model.as_deref(), Some("anthropic/claude-sonnet-4.5"));
+    assert_eq!(model, "anthropic/claude-sonnet-4.5");
 
-    let (providers, model) =
-        resolve_grant_scope(Some("deepseek/deepseek-v4"), &available).expect("fuzzy");
-    assert_eq!(providers, available);
-    assert_eq!(model.as_deref(), Some("deepseek/deepseek-v4"));
-
-    let (providers, model) = resolve_grant_scope(None, &available).expect("none");
-    assert_eq!(providers, available);
-    assert_eq!(model, None);
+    // No fuzzy scope: bare ids and vendor prefixes without an explicit
+    // provider are rejected, never "any bound provider".
+    for selector in ["deepseek/deepseek-v4", "claude-sonnet-4-5", "anthropic/", ""] {
+        assert_eq!(
+            resolve_grant_scope(selector, &available),
+            Err(GrantScopeError::MissingProvider {
+                model: selector.to_owned(),
+            }),
+            "selector {selector:?}"
+        );
+    }
 }
 
 #[test]
@@ -81,14 +84,14 @@ fn grant_scope_fails_closed_on_unbound_provider() {
     // Explicit anthropic selector with only OpenRouter materialized: never
     // a reroute (issue #52 Phase 2).
     assert_eq!(
-        resolve_grant_scope(Some("anthropic/claude-sonnet-4"), &available),
+        resolve_grant_scope("anthropic/claude-sonnet-4", &available),
         Err(GrantScopeError::UnboundProvider {
             provider: Provider::Anthropic,
             model: "anthropic/claude-sonnet-4".to_owned(),
         })
     );
     assert_eq!(
-        resolve_grant_scope(Some("openrouter/vendor/model"), &[]),
+        resolve_grant_scope("openrouter/vendor/model", &[]),
         Err(GrantScopeError::NoProvidersBound)
     );
     // The operator-facing message must name both remediation paths, not

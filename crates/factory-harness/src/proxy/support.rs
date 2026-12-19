@@ -62,52 +62,58 @@ pub enum GrantScopeError {
     NoProvidersBound,
     #[error("LLM provider `{provider}` named by model selector `{model}` is not bound for this task")]
     UnboundProvider { provider: Provider, model: String },
+    #[error(
+        "model selector `{model}` must name an explicit provider as `<provider>/<model>` \
+         (anthropic, openai, openrouter, google/gemini, or bedrock)"
+    )]
+    MissingProvider { model: String },
 }
 
 /// Resolves the grant scope for a harness model selector, failing closed
-/// (issue #52 Phase 2): an explicit `<provider>/<model>` selector
-/// (including the `gemini` alias and the `openrouter/<vendor>/<model>`
-/// disambiguation, where the full remainder is the model id) pins that
-/// provider and is [`GrantScopeError::UnboundProvider`] when no
-/// credential is materialized for it — never a reroute to another
-/// provider. Anything else (fuzzy name, bare id, `None`) allows every
-/// available provider and pins the literal selector as the request model
-/// when present (e.g. OpenRouter-style `vendor/model` ids are sent
-/// verbatim); an empty available set is
-/// [`GrantScopeError::NoProvidersBound`].
+/// (issue #52 Phase 2): only an explicit `<provider>/<model>` selector is
+/// accepted (including the `gemini` alias and the
+/// `openrouter/<vendor>/<model>` disambiguation, where the full remainder
+/// is the model id). It pins that provider — [`GrantScopeError::UnboundProvider`]
+/// when no credential is materialized for it, never a reroute to another
+/// provider — and allows exactly the remainder as the request model.
+/// Bare ids and fuzzy vendor prefixes (`meta/…`) are
+/// [`GrantScopeError::MissingProvider`]: there is no "any bound provider"
+/// scope. An empty available set is [`GrantScopeError::NoProvidersBound`].
 ///
 /// # Errors
 /// See [`GrantScopeError`].
 pub fn resolve_grant_scope(
-    model: Option<&str>,
+    model: &str,
     available: &[Provider],
-) -> Result<(Vec<Provider>, Option<String>), GrantScopeError> {
+) -> Result<(Vec<Provider>, String), GrantScopeError> {
     if available.is_empty() {
         return Err(GrantScopeError::NoProvidersBound);
     }
-    let Some(model) = model else {
-        return Ok((available.to_vec(), None));
+    let Some((prefix, rest)) = model.split_once('/') else {
+        return Err(GrantScopeError::MissingProvider {
+            model: model.to_owned(),
+        });
     };
-    if let Some((prefix, rest)) = model.split_once('/') {
-        let named = if prefix == Provider::OpenRouter.segment() {
-            Some(Provider::OpenRouter)
-        } else {
-            Provider::ALL.iter().copied().find(|p| {
-                p.segment() == prefix || (matches!(p, Provider::Google) && prefix == "gemini")
-            })
-        };
-        if let Some(provider) = named {
-            return if available.contains(&provider) {
-                Ok((vec![provider], Some(rest.to_owned())))
-            } else {
-                Err(GrantScopeError::UnboundProvider {
-                    provider,
-                    model: model.to_owned(),
-                })
-            };
-        }
+    let named = if prefix == Provider::OpenRouter.segment() {
+        Some(Provider::OpenRouter)
+    } else {
+        Provider::ALL.iter().copied().find(|p| {
+            p.segment() == prefix || (matches!(p, Provider::Google) && prefix == "gemini")
+        })
+    };
+    let Some(provider) = named.filter(|_| !rest.trim().is_empty()) else {
+        return Err(GrantScopeError::MissingProvider {
+            model: model.to_owned(),
+        });
+    };
+    if available.contains(&provider) {
+        Ok((vec![provider], rest.to_owned()))
+    } else {
+        Err(GrantScopeError::UnboundProvider {
+            provider,
+            model: model.to_owned(),
+        })
     }
-    Ok((available.to_vec(), Some(model.to_owned())))
 }
 
 /// Replaces every occurrence of each secret (len >= 4) in `text`.

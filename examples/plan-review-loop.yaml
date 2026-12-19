@@ -6,7 +6,7 @@ states:
     type: task
     action:
       kind: omp_yolo
-      model: meta/muse-ember-1.1
+      model: openrouter/meta/muse-ember-1.1
       prompt: |
         Analyze the repository at /workspace (read-only) and create the file
         /out/plan.md containing a clear, actionable implementation plan.
@@ -33,7 +33,7 @@ states:
     type: task
     action:
       kind: omp_yolo
-      model: meta/muse-ember-1.1
+      model: openrouter/meta/muse-ember-1.1
       prompt: |
         Revise the implementation plan at /in/plan.md addressing every
         point in the reviewer feedback at /in/review.md. Write the
@@ -63,7 +63,7 @@ states:
     type: task
     action:
       kind: omp_yolo
-      model: deepseek/deepseek-v4.1-flash-1214
+      model: openrouter/deepseek/deepseek-v4.1-flash-1214
       prompt: |
         Review the implementation plan at /in/plan.md against the repo
         at /workspace (read-only). Write detailed, actionable feedback
@@ -125,7 +125,7 @@ states:
     type: task
     action:
       kind: omp_yolo
-      model: meta/muse-ember-1.1
+      model: openrouter/meta/muse-ember-1.1
       prompt: |
         Implement the approved plan located at /in/plan.md inside /workspace.
         Original request:

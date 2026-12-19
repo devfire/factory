@@ -226,6 +226,29 @@ fn validate_task_state(
     }
 }
 
+/// The provider kind explicitly named by a `<provider>/<model>` selector,
+/// with a non-empty model remainder (`openrouter/<vendor>/<model>` keeps
+/// the full remainder as the model id). `gemini` aliases `google`.
+/// Bare ids and fuzzy vendor prefixes (`meta/…`) name no provider: a saved
+/// workflow must not silently bill whichever connection happens to be
+/// bound at dispatch, so validation rejects them (see
+/// [`validate_task_action`]).
+fn explicit_model_provider(model: &str) -> Option<&'static str> {
+    let (prefix, rest) = model.split_once('/')?;
+    if rest.trim().is_empty() {
+        return None;
+    }
+    match prefix {
+        "anthropic" => Some("anthropic"),
+        "openai" => Some("openai"),
+        "openrouter" => Some("openrouter"),
+        "google" => Some("google"),
+        "gemini" => Some("google"),
+        "bedrock" => Some("bedrock"),
+        _ => None,
+    }
+}
+
 /// A pin must be a well-formed provider ref, and when the model selector
 /// names an explicit provider (`<provider>/<model>`), the pin's kind must
 /// be that provider — pinning an `OpenRouter` connection for a `Bedrock` model
@@ -238,13 +261,7 @@ fn validate_llm_provider_ref(name: &str, model: &str, pin: &str, issues: &mut Ve
         ));
         return;
     };
-    let model_kind = model.split_once('/').and_then(|(prefix, _rest)| {
-        match prefix {
-            "anthropic" | "openai" | "openrouter" | "google" | "bedrock" => Some(prefix),
-            "gemini" => Some("google"),
-            _ => None,
-        }
-    });
+    let model_kind = explicit_model_provider(model);
     if let Some(model_kind) = model_kind
         && model_kind != pin_kind
     {
@@ -268,6 +285,15 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
         } => {
             validate_text(name, "omp_yolo.prompt", prompt, issues);
             validate_text(name, "omp_yolo.model", model, issues);
+            if explicit_model_provider(model).is_none() {
+                issues.push(format!(
+                    "state `{name}`: omp_yolo.model `{model}` must name an explicit \
+                     provider as `<provider>/<model>` (anthropic, openai, openrouter, \
+                     google/gemini, or bedrock), e.g. `openrouter/meta/muse-ember-1.1`; \
+                     bare or fuzzy selectors would bill whichever LLM provider \
+                     connection is bound at dispatch"
+                ));
+            }
             if let Some(pin) = llm_provider_ref {
                 validate_llm_provider_ref(name, model, pin, issues);
             }

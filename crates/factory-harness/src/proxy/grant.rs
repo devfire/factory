@@ -23,7 +23,8 @@ pub(crate) struct Grant {
     /// never worker-global.
     pub(crate) provider_configs: std::collections::HashMap<Provider, ProviderConfig>,
     /// Exact request `model` value allowed; `None` allows any model (used
-    /// when the harness has no concrete model to pin, e.g. fuzzy selectors).
+    /// for non-`omp` tasks with no concrete model to pin). `omp_yolo`
+    /// tasks always pin the explicit selector's remainder.
     pub(crate) allowed_model: Option<String>,
     /// Remaining run budget bound to the token (enforced client-side by
     /// `omp --max-cost`; recorded here for logging/audit).

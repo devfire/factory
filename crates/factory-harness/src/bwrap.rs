@@ -334,7 +334,7 @@ impl HarnessRunner for BubblewrapRunner {
                     let available: Vec<Provider> =
                         merged.iter().map(|c| c.provider).collect();
                     let (scoped, allowed) =
-                        resolve_grant_scope(Some(model), &available).map_err(|err| {
+                        resolve_grant_scope(model, &available).map_err(|err| {
                             HarnessError::LaunchFailed {
                                 message: format!(
                                     "llm provider scope resolution failed: {err}"
@@ -348,7 +348,7 @@ impl HarnessRunner for BubblewrapRunner {
                         .filter(|c| scoped.contains(&c.provider))
                         .collect();
                     scoped_providers = scoped;
-                    (scoped_configs, allowed, *max_cost_usd)
+                    (scoped_configs, Some(allowed), *max_cost_usd)
                 }
                 HarnessCommand::Command { .. } => (Vec::new(), None, CostUsd::ZERO),
             };

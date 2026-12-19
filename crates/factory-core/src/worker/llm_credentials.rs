@@ -93,10 +93,14 @@ fn non_retryable(message: String) -> HarnessError {
 /// The provider kind explicitly named by a `<provider>/<model>` selector,
 /// mirroring the harness scope rules: an `openrouter/` prefix names
 /// `OpenRouter` (full remainder is the model id), `gemini` aliases `Google`.
-/// Bare/fuzzy selectors name no kind.
+/// Bare ids and fuzzy vendor prefixes name no kind and are rejected by
+/// [`plan`] — there is no "any bound provider" scope.
 #[must_use]
 pub(super) fn selector_provider_kind(model: &str) -> Option<&'static str> {
-    let (prefix, _rest) = model.split_once('/')?;
+    let (prefix, rest) = model.split_once('/')?;
+    if rest.trim().is_empty() {
+        return None;
+    }
     match prefix {
         "anthropic" => Some("anthropic"),
         "openai" => Some("openai"),
@@ -114,8 +118,9 @@ fn ceiling_remaining_micros(conn: &LlmProviderConnection) -> Option<i64> {
 
 /// Usable rows (enabled, unexpired, ceiling not exhausted) plus the grant
 /// budget clamp: the minimum remaining ceiling over in-scope rows
-/// (`None` = no in-scope connection carries a ceiling). An explicit
-/// selector scopes by its provider kind; fuzzy selectors scope to all.
+/// (`None` = no in-scope connection carries a ceiling). A selector scopes
+/// strictly by its explicit provider kind; a selector naming no provider
+/// fails closed.
 ///
 /// Provider pinning: when the workflow revision pinned an exact
 /// connection (`provider_ref`), only that connection is in scope and a
@@ -140,7 +145,16 @@ fn plan<'a>(
                 && ceiling_remaining_micros(conn).is_none_or(|remaining| remaining > 0)
         })
         .collect();
-    let selector_kind = model.and_then(selector_provider_kind);
+    let selector_kind = match model {
+        Some(model) => Some(selector_provider_kind(model).ok_or_else(|| {
+            format!(
+                "model selector `{model}` must name an explicit provider as \
+                 `<provider>/<model>` (anthropic, openai, openrouter, \
+                 google/gemini, or bedrock)"
+            )
+        })?),
+        None => None,
+    };
     let scoped = if let Some(pin) = provider_ref {
         let pin_kind = factory_dsl::ast::llm_provider_ref_kind(pin)
             .ok_or_else(|| format!("malformed llm_provider_ref `{pin}`"))?;
@@ -187,6 +201,14 @@ fn plan<'a>(
              connection is currently bound",
             bound.provider_ref()
         ));
+    } else if let Some(kind) = selector_kind {
+        // Inline runs (submitter's `llm_provider_ids` are the run-level
+        // pin) and unbound saved-workflow kinds: only connections of the
+        // named kind are in scope — never every bound connection.
+        usable
+            .into_iter()
+            .filter(|conn| conn.kind.as_str() == kind)
+            .collect()
     } else {
         usable
     };
@@ -360,6 +382,21 @@ mod tests {
         let (scoped, _) = plan(&rows, Some("bedrock/amazon.nova-pro-v1:0"), None, false, now())
             .unwrap();
         assert_eq!(scoped.len(), 1);
+    }
+
+    #[test]
+    fn plan_rejects_selectors_without_an_explicit_provider() {
+        let rows = vec![conn_with_id(1, "openrouter")];
+        for model in ["meta/muse-ember-1.1", "claude-sonnet-4-5", "openrouter/"] {
+            let err = plan(&rows, Some(model), None, false, now()).unwrap_err();
+            assert!(err.contains("must name an explicit provider"), "{model}: {err}");
+        }
+        // Inline explicit selectors scope strictly to the named kind.
+        let rows = vec![conn_with_id(1, "openrouter"), conn_with_id(2, "anthropic")];
+        let (scoped, _) = plan(&rows, Some("openrouter/vendor/model"), None, false, now())
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped.first().map(|conn| conn.kind.as_str()), Some("openrouter"));
     }
 
     #[test]

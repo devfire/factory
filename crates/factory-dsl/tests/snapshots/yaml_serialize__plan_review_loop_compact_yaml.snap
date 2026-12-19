@@ -42,7 +42,7 @@ states:
       inputs:
       - plan.md
       kind: omp_yolo
-      model: meta/muse-ember-1.1
+      model: openrouter/meta/muse-ember-1.1
       prompt: |
         Implement the approved plan located at /in/plan.md inside /workspace.
         Original request:
@@ -60,7 +60,7 @@ states:
   Plan:
     action:
       kind: omp_yolo
-      model: meta/muse-ember-1.1
+      model: openrouter/meta/muse-ember-1.1
       outputs:
       - plan.md
       prompt: |
@@ -83,7 +83,7 @@ states:
       - plan.md
       - review.md
       kind: omp_yolo
-      model: meta/muse-ember-1.1
+      model: openrouter/meta/muse-ember-1.1
       outputs:
       - plan.md
       prompt: |
@@ -111,7 +111,7 @@ states:
       inputs:
       - plan.md
       kind: omp_yolo
-      model: deepseek/deepseek-v4.1-flash-1214
+      model: openrouter/deepseek/deepseek-v4.1-flash-1214
       output_schema: "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"approved\",\"changes_requested\"]},\"summary\":{\"type\":\"string\"}},\"required\":[\"verdict\"],\"additionalProperties\":false}"
       outputs:
       - review.md

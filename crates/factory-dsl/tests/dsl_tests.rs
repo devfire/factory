@@ -98,6 +98,52 @@ states:
 }
 
 #[test]
+fn omp_yolo_model_must_name_an_explicit_provider() {
+    let with_model = |model: &str| {
+        format!(
+            r#"
+version: "1"
+name: explicit-provider
+start_at: Plan
+states:
+  Plan:
+    type: task
+    action:
+      kind: omp_yolo
+      model: "{model}"
+      prompt: "plan"
+    end: true
+"#
+        )
+    };
+    // Fuzzy vendor prefixes, bare ids, and empty remainders name no
+    // provider: they would bill whichever connection is bound at dispatch.
+    for model in ["meta/muse-ember-1.1", "deepseek/deepseek-v4.1-flash-1214", "claude-sonnet-4-5", "anthropic/", "openrouter/"] {
+        let err = parse_and_validate(&with_model(model)).unwrap_err();
+        assert!(
+            err.to_string().contains("must name an explicit provider"),
+            "model {model:?} must be rejected: {err}"
+        );
+    }
+    // Every explicit provider kind validates, including the gemini alias
+    // and OpenRouter's slash-carrying vendor/model ids.
+    for model in [
+        "anthropic/claude-sonnet-4-5",
+        "openai/gpt-5",
+        "openrouter/meta/muse-ember-1.1",
+        "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "google/gemini-2.5-flash",
+        "gemini/gemini-2.5-flash",
+        "bedrock/amazon.nova-pro-v1:0",
+    ] {
+        assert!(
+            parse_and_validate(&with_model(model)).is_ok(),
+            "model {model:?} must validate"
+        );
+    }
+}
+
+#[test]
 fn llm_provider_ref_must_be_well_formed_and_match_model_provider() {
     let pinned = |model: &str, pin: &str| {
         format!(
