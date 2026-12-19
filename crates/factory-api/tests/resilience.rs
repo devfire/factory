@@ -11,6 +11,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use common::delay_store::DelayStore;
 use factory_api::client::{ClientError, ClientRetryPolicy, FactoryClient};
 use factory_api::dto::{ArtifactListResponse, CreateRunApiRequest, EventListResponse, RunResponse};
+use factory_api::error::ProblemDetails;
+use factory_api::middleware::{handle_tower_error, request_id_middleware};
 use factory_api::{ApiConfig, ApiState, ServeError, build_router, serve_with_graceful_shutdown};
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, RunId};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
@@ -52,12 +54,16 @@ async fn healthz_stays_200_when_readyz_is_503() {
         .oneshot(
             Request::builder()
                 .uri("/readyz")
+                .header("x-request-id", "req-readyz-503")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let problem: ProblemDetails =
+        serde_json::from_slice(&to_bytes(r.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(problem.request_id.as_deref(), Some("req-readyz-503"));
 
     ready_flag.store(true, Ordering::Release);
     let r2 = router
@@ -70,6 +76,70 @@ async fn healthz_stays_200_when_readyz_is_503() {
         .await
         .unwrap();
     assert_eq!(r2.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn identity_and_tower_errors_stamp_request_id() {
+    let router = build_router(common::api_state(common::lazy_store(), false));
+    let other_tenant = uuid::Uuid::new_v4();
+    let target_user = uuid::Uuid::new_v4();
+
+    for (method, uri, req_id) in [
+        (
+            Method::POST,
+            format!("/v1/tenants/{other_tenant}/memberships/{target_user}/revoke-sessions"),
+            "req-identity-revoke",
+        ),
+        (
+            Method::GET,
+            format!("/v1/tenants/{other_tenant}/membership-audit"),
+            "req-identity-audit",
+        ),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", common::ALICE_TOKEN))
+                    .header("x-request-id", req_id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let problem: ProblemDetails =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(problem.request_id.as_deref(), Some(req_id));
+    }
+
+    let timeout_app = axum::Router::new()
+        .route("/slow", axum::routing::get(std::future::pending::<()>))
+        .layer(
+            tower::ServiceBuilder::new()
+                .layer(axum::error_handling::HandleErrorLayer::new(
+                    handle_tower_error,
+                ))
+                .layer(tower::timeout::TimeoutLayer::new(Duration::ZERO)),
+        )
+        .layer(axum::middleware::from_fn(request_id_middleware));
+
+    let resp = timeout_app
+        .oneshot(
+            Request::builder()
+                .uri("/slow")
+                .header("x-request-id", "req-tower-timeout")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let problem: ProblemDetails =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(problem.request_id.as_deref(), Some("req-tower-timeout"));
 }
 
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]

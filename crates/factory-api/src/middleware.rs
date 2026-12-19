@@ -1,4 +1,4 @@
-use axum::extract::{MatchedPath, Request};
+use axum::extract::{Extension, MatchedPath, Request};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -56,14 +56,18 @@ pub fn make_http_span<B>(req: &axum::http::Request<B>) -> tracing::Span {
 }
 
 /// Translates `tower` load-shedding and timeout errors into RFC 9457 `ProblemDetails`.
-pub async fn handle_tower_error(err: BoxError) -> Response {
+pub async fn handle_tower_error(
+    request_id: Option<Extension<RequestId>>,
+    err: BoxError,
+) -> Response {
+    let request_id = request_id.map(|Extension(RequestId(id))| id);
     if err.is::<tower::timeout::error::Elapsed>() {
         return ApiError {
             status: StatusCode::GATEWAY_TIMEOUT,
             error_type: "urn:factory:error:timeout",
             title: "Gateway Timeout",
             detail: "request exceeded server timeout".to_owned(),
-            request_id: None,
+            request_id,
             retry_after_secs: None,
             www_authenticate_bearer: false,
         }
@@ -75,7 +79,7 @@ pub async fn handle_tower_error(err: BoxError) -> Response {
             error_type: "urn:factory:error:overloaded",
             title: "Service Unavailable",
             detail: "server concurrency limit reached; retry later".to_owned(),
-            request_id: None,
+            request_id,
             retry_after_secs: Some(1),
             www_authenticate_bearer: false,
         }
@@ -86,7 +90,7 @@ pub async fn handle_tower_error(err: BoxError) -> Response {
         error_type: "urn:factory:error:internal",
         title: "Internal Server Error",
         detail: "middleware error".to_owned(),
-        request_id: None,
+        request_id,
         retry_after_secs: None,
         www_authenticate_bearer: false,
     }
