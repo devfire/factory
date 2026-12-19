@@ -355,62 +355,16 @@ async fn execute_wait_for_approval_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId};
-    use crate::model::{
-        IdempotencyPolicy, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask,
-    };
+    use crate::model::RunLimits;
+    use crate::test_support::test_claimed_task;
     use chrono::Utc;
 
     fn claimed(limits: RunLimits, active_seconds: u64, cost_usd: CostUsd) -> ClaimedTask {
-        let now = Utc::now();
-        let run_id = RunId::new();
-        let run = WorkflowRun {
-            id: run_id,
-            tenant_id: uuid::Uuid::nil(),
-            workflow_id: None,
-            workflow_revision: None,
-            workflow_name: "test".to_owned(),
-            workflow_yaml: "version: \"1\"\n".to_owned(),
-            workflow_sha256: Sha256Hex::digest_bytes(b"yaml"),
-            repo_url: "https://example.invalid/repo.git".to_owned(),
-            base_commit_sha: "deadbeef".to_owned(),
-            prompt: "noop".to_owned(),
-            verify_command: Vec::new(),
-            status: RunStatus::Running,
-            limits,
-            transitions_count: 0,
-            active_seconds,
-            cost_usd,
-            created_at: now,
-            updated_at: now,
-            wall_clock_deadline_at: now + chrono::Duration::hours(1),
-        };
-        let task = WorkflowTask {
-            id: TaskId::new(),
-            run_id,
-            state_name: StateName::parse("Done").unwrap(),
-            visit_index: 1,
-            status: TaskStatus::Running,
-            idempotency_policy: IdempotencyPolicy::SafeToRepeat,
-            input_revision_id: None,
-            output_revision_id: None,
-            input_json: serde_json::json!({}),
-            output_json: None,
-            lease_owner: None,
-            lease_epoch: LeaseEpoch::from_i64(1),
-            lease_expires_at: None,
-            next_run_at: None,
-            created_at: now,
-            updated_at: now,
-        };
-        ClaimedTask {
-            tenant_id: uuid::Uuid::nil(),
-            run,
-            task,
-            input_revision: None,
-            lease_owner: WorkerId::parse("worker-1.prod").unwrap(),
-            lease_epoch: LeaseEpoch::from_i64(1),
-        }
+        let mut claimed = test_claimed_task(Utc::now());
+        claimed.run.limits = limits;
+        claimed.run.active_seconds = active_seconds;
+        claimed.run.cost_usd = cost_usd;
+        claimed
     }
 
     #[test]

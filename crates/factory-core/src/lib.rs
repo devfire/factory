@@ -11,5 +11,7 @@ pub mod llm_enrollment;
 pub mod llm_provider;
 pub mod model;
 pub mod ports;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod worker;
 mod workflow_port;

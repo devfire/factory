@@ -593,160 +593,24 @@ const fn map_network(policy: NetworkPolicy) -> NetworkAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{
-        ApprovalId, ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch,
-        RelativeArtifactPath, RevisionId, RunId, TaskId, WorkerId,
-    };
-    use crate::model::{
-        ApprovalDecision, ApprovalRequest, ArtifactSummary, AttemptErrorKind, AttemptStatus,
-        CostUsd, CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, RunEvent, RunLimits,
-        TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
-    };
-    use crate::ports::{
-        CompleteTaskTransition, FailTaskTransition, ScheduleRetryTransition, SweepReport,
-    };
+    use crate::ids::{ApprovalId, ArtifactId, RelativeArtifactPath, RunId};
+    use crate::model::ApprovalRequest;
+    use crate::test_support::{StubArtifactStore, StubRunStore, test_claimed_task};
     use async_trait::async_trait;
-    use chrono::{DateTime, Utc};
+    use chrono::Utc;
 
     struct FakeStore {
         latest_approval: Option<ApprovalRequest>,
     }
 
     #[async_trait]
-    impl RunStore for FakeStore {
+    impl StubRunStore for FakeStore {
         async fn get_latest_approval(
             &self,
             _: &crate::identity::AuthContext,
             _run_id: RunId,
         ) -> Result<Option<ApprovalRequest>, StoreError> {
             Ok(self.latest_approval.clone())
-        }
-        async fn create_run_idempotent(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: &IdempotencyKey,
-            _: &CreateRunRequest,
-            _: DateTime<Utc>,
-        ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-            unimplemented!()
-        }
-        async fn claim_next_task(
-            &self,
-            _: &WorkerId,
-            _: Duration,
-            _: DateTime<Utc>,
-        ) -> Result<Option<ClaimedTask>, StoreError> {
-            unimplemented!()
-        }
-        async fn renew_lease(
-            &self,
-            _: TaskId,
-            _: &WorkerId,
-            _: LeaseEpoch,
-            _: Duration,
-            _: DateTime<Utc>,
-        ) -> Result<(), StoreError> {
-            unimplemented!()
-        }
-        async fn record_attempt_started(
-            &self,
-            _: TaskId,
-            _: &WorkerId,
-            _: LeaseEpoch,
-            _: &ExternalExecutionId,
-            _: DateTime<Utc>,
-        ) -> Result<TaskAttempt, StoreError> {
-            unimplemented!()
-        }
-        async fn record_attempt_finished(
-            &self,
-            _: AttemptId,
-            _: TaskId,
-            _: &WorkerId,
-            _: LeaseEpoch,
-            _: AttemptStatus,
-            _: Option<i32>,
-            _: Option<CostUsd>,
-            _: Option<AttemptErrorKind>,
-            _: Option<uuid::Uuid>,
-            _: DateTime<Utc>,
-        ) -> Result<(), StoreError> {
-            unimplemented!()
-        }
-        async fn complete_task_fenced(
-            &self,
-            _: CompleteTaskTransition,
-            _: DateTime<Utc>,
-        ) -> Result<(), StoreError> {
-            unimplemented!()
-        }
-        async fn fail_task_fenced(
-            &self,
-            _: FailTaskTransition,
-            _: DateTime<Utc>,
-        ) -> Result<(), StoreError> {
-            unimplemented!()
-        }
-        async fn schedule_retry_fenced(
-            &self,
-            _: ScheduleRetryTransition,
-            _: DateTime<Utc>,
-        ) -> Result<(), StoreError> {
-            unimplemented!()
-        }
-        async fn sweep_maintenance(
-            &self,
-            _: DateTime<Utc>,
-            _: u32,
-        ) -> Result<SweepReport, StoreError> {
-            unimplemented!()
-        }
-        async fn decide_approval_idempotent(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: &IdempotencyKey,
-            _: RunId,
-            _: &ApprovalDecision,
-            _: DateTime<Utc>,
-        ) -> Result<ApprovalRequest, StoreError> {
-            unimplemented!()
-        }
-        async fn get_run(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: RunId,
-        ) -> Result<WorkflowRun, StoreError> {
-            unimplemented!()
-        }
-        async fn list_runs(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: u32,
-        ) -> Result<Vec<WorkflowRun>, StoreError> {
-            unimplemented!()
-        }
-        async fn list_tasks(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: RunId,
-        ) -> Result<Vec<WorkflowTask>, StoreError> {
-            unimplemented!()
-        }
-        async fn list_events(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: RunId,
-            _: i64,
-            _: u32,
-        ) -> Result<Vec<RunEvent>, StoreError> {
-            unimplemented!()
-        }
-        async fn get_revision(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: RevisionId,
-        ) -> Result<WorkspaceRevision, StoreError> {
-            unimplemented!()
         }
     }
 
@@ -755,7 +619,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ArtifactStore for FakeArtifacts {
+    impl StubArtifactStore for FakeArtifacts {
         async fn get_artifact(
             &self,
             _: &crate::identity::AuthContext,
@@ -763,106 +627,33 @@ mod tests {
         ) -> Result<Artifact, StoreError> {
             Ok(self.artifact.clone())
         }
-        async fn put_artifact(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: RunId,
-            _: TaskId,
-            _: RelativeArtifactPath,
-            _: &str,
-            _: Vec<u8>,
-            _: DateTime<Utc>,
-        ) -> Result<Artifact, StoreError> {
-            unimplemented!()
-        }
-        async fn list_artifacts(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: RunId,
-        ) -> Result<Vec<Artifact>, StoreError> {
-            unimplemented!()
-        }
-        async fn list_artifact_summaries(
-            &self,
-            _: &crate::identity::AuthContext,
-            _: RunId,
-        ) -> Result<Vec<ArtifactSummary>, StoreError> {
-            unimplemented!()
-        }
     }
 
     fn fixture() -> (ClaimedTask, ApprovalBinding, Artifact) {
         let now = Utc::now();
-        let run_id = RunId::new();
-        let workflow_sha256 = Sha256Hex::digest_bytes(b"yaml");
+        let mut claimed = test_claimed_task(now);
+        claimed.run.workflow_yaml = "yaml".to_owned();
+        claimed.run.workflow_sha256 = Sha256Hex::digest_bytes(b"yaml");
+        claimed.task.state_name = StateName::parse("Implement").unwrap();
         let plan_sha256 = Sha256Hex::digest_bytes(b"plan");
         let binding = ApprovalBinding {
             plan_artifact_id: ArtifactId::new(),
             plan_sha256: plan_sha256.clone(),
-            base_commit_sha: "deadbeef".to_owned(),
-            workflow_sha256: workflow_sha256.clone(),
+            base_commit_sha: claimed.run.base_commit_sha.clone(),
+            workflow_sha256: claimed.run.workflow_sha256.clone(),
         };
-        let run = WorkflowRun {
-            id: run_id,
-            tenant_id: uuid::Uuid::nil(),
-            workflow_id: None,
-            workflow_revision: None,
-            workflow_name: "test".to_owned(),
-            workflow_yaml: "yaml".to_owned(),
-            workflow_sha256,
-            repo_url: "https://example.invalid/repo.git".to_owned(),
-            base_commit_sha: "deadbeef".to_owned(),
-            prompt: "noop".to_owned(),
-            verify_command: Vec::new(),
-            status: RunStatus::Running,
-            limits: RunLimits::default(),
-            transitions_count: 0,
-            active_seconds: 0,
-            cost_usd: CostUsd::ZERO,
-            created_at: now,
-            updated_at: now,
-            wall_clock_deadline_at: now + chrono::Duration::hours(1),
-        };
-        let task = WorkflowTask {
-            id: TaskId::new(),
-            run_id,
-            state_name: StateName::parse("Implement").unwrap(),
-            visit_index: 1,
-            status: TaskStatus::Running,
-            idempotency_policy: IdempotencyPolicy::SafeToRepeat,
-            input_revision_id: None,
-            output_revision_id: None,
-            input_json: serde_json::json!({ "binding": binding }),
-            output_json: None,
-            lease_owner: None,
-            lease_epoch: LeaseEpoch::from_i64(1),
-            lease_expires_at: None,
-            next_run_at: None,
-            created_at: now,
-            updated_at: now,
-        };
+        claimed.task.input_json = serde_json::json!({ "binding": binding });
         let artifact = Artifact {
             id: binding.plan_artifact_id,
-            run_id,
-            task_id: task.id,
+            run_id: claimed.run.id,
+            task_id: claimed.task.id,
             logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
             content_type: "text/markdown".to_owned(),
             sha256: plan_sha256,
             body: b"plan".to_vec(),
             created_at: now,
         };
-        (
-            ClaimedTask {
-                tenant_id: uuid::Uuid::nil(),
-                run,
-                task,
-                input_revision: None,
-                lease_owner: WorkerId::parse("worker-1.prod").unwrap(),
-                lease_epoch: LeaseEpoch::from_i64(1),
-            },
-            binding,
-            artifact,
-        )
+        (claimed, binding, artifact)
     }
 
     fn approved_request(claimed: &ClaimedTask, binding: &ApprovalBinding) -> ApprovalRequest {
