@@ -66,7 +66,11 @@ cargo run -p factory -- migrate
 `factory dev` runs the REST API, embedded Web UI, Prometheus `/metrics`, and a worker in one process:
 ```bash
 # GitHub OAuth (required, fail-closed): register a localhost OAuth App with
-# callback http://127.0.0.1:8080/auth/github/callback, then admit yourself by
+# callback http://127.0.0.1:8080/auth/github/callback (use the `127.0.0.1`
+# literal, not `localhost`: OAuth cookies are host-only, so a callback on a
+# different loopback alias than the page you opened loses them and sign-in
+# fails; the server redirects `localhost` auth pages to `127.0.0.1` for the
+# same reason), then admit yourself by
 # numeric GitHub user id (find yours at https://api.github.com/user) or org id.
 export FACTORY_GITHUB_CLIENT_ID="your-oauth-app-client-id"
 export FACTORY_GITHUB_CLIENT_SECRET="your-oauth-app-client-secret"

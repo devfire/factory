@@ -105,10 +105,16 @@ pub(crate) fn safe_next(next: Option<&str>) -> String {
     let Some(next) = next.map(str::trim).filter(|n| !n.is_empty()) else {
         return "/ui".to_owned();
     };
+    // The device-approval page is the one non-`/ui` post-login destination:
+    // `factory login` sends unauthenticated browsers there, and sign-in must
+    // return them to it (with `?user_code=…`) so they can approve the CLI.
     let is_ui_path = next == "/ui"
         || next.starts_with("/ui/")
         || next.starts_with("/ui?")
-        || next.starts_with("/ui#");
+        || next.starts_with("/ui#")
+        || next == "/auth/device"
+        || next.starts_with("/auth/device?")
+        || next.starts_with("/auth/device#");
     // `is_ascii` matters: `Redirect::to` panics on non-ASCII bytes in axum 0.8.
     if next.is_ascii() && is_ui_path && !next.contains('\\') && !next.chars().any(char::is_control)
     {
@@ -426,6 +432,11 @@ mod tests {
     fn safe_next_only_allows_ui_paths() {
         assert_eq!(safe_next(Some("/ui/workflows")), "/ui/workflows");
         assert_eq!(safe_next(Some("/ui/runs/abc#plan")), "/ui/runs/abc#plan");
+        assert_eq!(
+            safe_next(Some("/auth/device?user_code=ABCD2345")),
+            "/auth/device?user_code=ABCD2345"
+        );
+        assert_eq!(safe_next(Some("/auth/device/approve")), "/ui");
         assert_eq!(safe_next(Some("https://evil.example/ui")), "/ui");
         assert_eq!(safe_next(Some("//evil.example/ui")), "/ui");
         assert_eq!(safe_next(Some("/ui\\@evil.example")), "/ui");

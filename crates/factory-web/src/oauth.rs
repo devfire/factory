@@ -98,12 +98,17 @@ pub async fn github_callback(
         res
     };
     let (Some(code), Some(query_state)) = (query.code, query.state) else {
+        tracing::warn!("github callback missing code/state (provider error redirect?)");
         return login_error(StatusCode::BAD_REQUEST);
     };
     let Some(cookie_state) = cookie_named(&headers, STATE_COOKIE) else {
+        // Host-only cookie: absent when the flow started on a different host
+        // alias than the registered callback (e.g. `localhost` vs `127.0.0.1`).
+        tracing::warn!("github callback without state cookie (host alias mismatch?)");
         return login_error(StatusCode::BAD_REQUEST);
     };
     if !tokens_match(&cookie_state, &query_state) {
+        tracing::warn!("github callback state mismatch");
         return login_error(StatusCode::BAD_REQUEST);
     }
     let now = auth.clock.now();
@@ -115,7 +120,10 @@ pub async fn github_callback(
         .await
     {
         Ok(Some(c)) => c,
-        Ok(None) => return login_error(StatusCode::BAD_REQUEST),
+        Ok(None) => {
+            tracing::warn!("github callback state unknown or expired");
+            return login_error(StatusCode::BAD_REQUEST);
+        }
         Err(err) => {
             tracing::error!(error = %err, "failed to consume oauth auth request");
             return login_error(StatusCode::INTERNAL_SERVER_ERROR);
@@ -301,6 +309,20 @@ pub async fn device_token(
     }
 }
 
+/// Percent-encodes everything outside the RFC 3986 unreserved set, for
+/// embedding a path+query as a single query parameter value.
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn html_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -321,7 +343,20 @@ pub async fn device_page(
     Query(query): Query<DevicePageQuery>,
 ) -> Response {
     let Some((context, seed)) = authenticate_request(&headers, &auth).await else {
-        return Redirect::to("/ui/login").into_response();
+        // Preserve the approval destination (incl. the CLI's user code)
+        // through sign-in; dropping it stranded approved logins on `/ui`.
+        let destination = match query.user_code.as_deref() {
+            Some(code)
+                if !code.is_empty()
+                    && code.len() <= 16
+                    && code.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+            {
+                format!("/auth/device?user_code={code}")
+            }
+            _ => "/auth/device".to_owned(),
+        };
+        return Redirect::to(&format!("/ui/login?next={}", percent_encode(&destination)))
+            .into_response();
     };
     let tenants = auth
         .identity_store

@@ -186,7 +186,8 @@ pub fn mount_web_and_metrics(
         ]))
         .route_layer(middleware::from_fn(request_id_middleware))
         .route_layer(middleware::from_fn(security_headers_middleware))
-        .merge(login_submit);
+        .merge(login_submit)
+        .layer(middleware::from_fn(origin::canonical_loopback_redirect));
 
     let web_state = WebState {
         api: api_state.clone(),

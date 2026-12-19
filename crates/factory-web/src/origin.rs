@@ -171,6 +171,63 @@ fn normalize_authority(authority: &str, scheme: &str) -> String {
     }
 }
 
+/// Canonical loopback location for an auth entry point, if the request was
+/// addressed to a `localhost` alias: the same scheme/port/path+query on the
+/// `127.0.0.1` literal. GitHub OAuth callbacks are registered for the IP
+/// literal (README; RFC 8252 §7.3 prefers it over `localhost`), and cookies
+/// are host-only — a flow started on `localhost` loses the OAuth state (and
+/// session) cookie when GitHub redirects back to `127.0.0.1`, so every
+/// sign-in failed with the generic login error. Canonicalizing at the entry
+/// points keeps the whole browser journey on the registered host. Public
+/// (non-loopback) hosts and non-auth paths are untouched.
+#[must_use]
+pub fn canonical_loopback_location(headers: &HeaderMap, path_and_query: &str) -> Option<String> {
+    let authority = effective_authority(headers)?;
+    let (host, port) = split_authority(&authority);
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare != "localhost" && !bare.ends_with(".localhost") {
+        return None;
+    }
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map_or("http", |p| {
+            if p.trim().eq_ignore_ascii_case("https") {
+                "https"
+            } else {
+                "http"
+            }
+        });
+    let port = port.map_or(String::new(), |p| format!(":{p}"));
+    Some(format!("{scheme}://127.0.0.1{port}{path_and_query}"))
+}
+
+/// Browser entry points of the sign-in/device journey, canonicalized by
+/// [`canonical_loopback_redirect`]. The GitHub callback itself is excluded:
+/// it must serve whichever host GitHub was registered with.
+const CANONICALIZED_PATHS: [&str; 3] = ["/auth/device", "/auth/github", "/ui/login"];
+
+/// Redirects `localhost`-alias requests for the auth entry points to
+/// `127.0.0.1` (see [`canonical_loopback_location`]).
+pub async fn canonical_loopback_redirect(req: Request, next: Next) -> Response {
+    if matches!(req.method(), &Method::GET | &Method::HEAD)
+        && CANONICALIZED_PATHS.contains(&req.uri().path())
+        && let Some(path_and_query) = req.uri().path_and_query().map(|pq| pq.as_str())
+        && let Some(location) =
+            canonical_loopback_location(req.headers(), path_and_query)
+        && let Ok(location) = HeaderValue::from_str(&location)
+    {
+        return (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response();
+    }
+    next.run(req).await
+}
+
 /// Middleware applying `same_origin` to every non-GET/HEAD request.
 pub async fn reject_cross_origin_post(mut req: Request, next: Next) -> Response {
     if !matches!(req.method(), &Method::GET | &Method::HEAD) {
@@ -215,6 +272,51 @@ mod tests {
             );
         }
         headers
+    }
+
+    #[test]
+    fn canonical_loopback_location_rewrites_only_localhost_aliases() {
+        assert_eq!(
+            canonical_loopback_location(
+                &headers_with(&[("host", "localhost:8888")]),
+                "/auth/device?user_code=ABCD2345"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:8888/auth/device?user_code=ABCD2345")
+        );
+        assert_eq!(
+            canonical_loopback_location(
+                &headers_with(&[("host", "app.localhost")]),
+                "/ui/login"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1/ui/login")
+        );
+        // Already-canonical, public, and proxied-public hosts are untouched.
+        assert_eq!(
+            canonical_loopback_location(
+                &headers_with(&[("host", "127.0.0.1:8888")]),
+                "/ui/login"
+            ),
+            None
+        );
+        assert_eq!(
+            canonical_loopback_location(
+                &headers_with(&[("host", "factory.example.com")]),
+                "/ui/login"
+            ),
+            None
+        );
+        assert_eq!(
+            canonical_loopback_location(
+                &headers_with(&[
+                    ("host", "localhost:8888"),
+                    ("x-forwarded-host", "factory.example.com"),
+                ]),
+                "/ui/login"
+            ),
+            None
+        );
     }
 
     #[test]
