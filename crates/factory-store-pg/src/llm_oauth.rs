@@ -5,11 +5,12 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::Sha256Hex;
-use factory_core::llm_provider::{ConsumedLlmAuthRequest, LlmProviderKind, NewLlmAuthRequest};
+use factory_core::llm_provider::{ConsumedLlmAuthRequest, NewLlmAuthRequest};
 use sqlx::FromRow;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{map_sqlx_err, purge_expired_rows};
+use crate::llm_providers::parse_llm_kind;
 
 impl PgStore {
     pub(crate) async fn create_llm_auth_request_impl(
@@ -81,13 +82,7 @@ impl PgStore {
         row.map(|r| {
             Ok(ConsumedLlmAuthRequest {
                 code_verifier: r.code_verifier,
-                provider_kind: LlmProviderKind::parse(&r.provider_kind).map_err(|e| {
-                    StoreError::Decode {
-                        entity: "llm_oauth_auth_requests",
-                        message: e.to_string(),
-                        source: Some(Box::new(e)),
-                    }
-                })?,
+                provider_kind: parse_llm_kind("llm_oauth_auth_requests", &r.provider_kind)?,
                 tenant_id: r.tenant_id,
                 user_id: r.user_id,
                 relogin_provider_id: r.relogin_provider_id,
@@ -103,19 +98,13 @@ impl PgStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let bounded = i64::from(limit.clamp(1, 500));
-        let deleted = sqlx::query(
-            "DELETE FROM llm_oauth_auth_requests \
-             WHERE state_sha256 IN ( \
-                 SELECT state_sha256 FROM llm_oauth_auth_requests \
-                 WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2 \
-             )",
+        purge_expired_rows(
+            &self.pool,
+            "llm_oauth_auth_requests",
+            "state_sha256",
+            now,
+            limit,
         )
-        .bind(now)
-        .bind(bounded)
-        .execute(&self.pool)
         .await
-        .map_err(map_sqlx_err)?;
-        Ok(deleted.rows_affected())
     }
 }

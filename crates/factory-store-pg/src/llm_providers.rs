@@ -22,6 +22,19 @@ pub(crate) const CONNECTION_COLUMNS: &str = "id, tenant_id, kind, display_name, 
     local_expires_at, spend_ceiling_micros_usd, spent_micros_usd, last_validated_at, \
     enabled, connected_by_user_id, created_by_user_id, created_at, updated_at";
 
+pub(crate) const PREFIXED_CONNECTION_COLUMNS: &str = "c.id, c.tenant_id, c.kind, c.display_name, c.key_label, \
+    c.account_label, c.config_json, c.secret_encrypted, c.key_id, c.provider_expires_at, \
+    c.local_expires_at, c.spend_ceiling_micros_usd, c.spent_micros_usd, c.last_validated_at, \
+    c.enabled, c.connected_by_user_id, c.created_by_user_id, c.created_at, c.updated_at";
+
+pub(crate) fn parse_llm_kind(entity: &'static str, kind: &str) -> Result<LlmProviderKind, StoreError> {
+    LlmProviderKind::parse(kind).map_err(|e| StoreError::Decode {
+        entity,
+        message: e.to_string(),
+        source: Some(Box::new(e)),
+    })
+}
+
 #[derive(FromRow)]
 pub(crate) struct ConnectionRow {
     pub id: Uuid,
@@ -50,11 +63,7 @@ impl ConnectionRow {
         Ok(LlmProviderConnection {
             id: self.id,
             tenant_id: self.tenant_id,
-            kind: LlmProviderKind::parse(&self.kind).map_err(|e| StoreError::Decode {
-                entity: "llm_providers",
-                message: e.to_string(),
-                source: Some(Box::new(e)),
-            })?,
+            kind: parse_llm_kind("llm_providers", &self.kind)?,
             display_name: self.display_name,
             key_label: self.key_label,
             account_label: self.account_label,

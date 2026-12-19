@@ -10,10 +10,7 @@ use factory_core::model::{
     WorkspaceRevision,
 };
 use sqlx::FromRow;
-use sqlx::postgres::PgRow;
 use uuid::Uuid;
-
-use crate::db::map_row_decode_err;
 
 pub(crate) fn encode_run_status(status: &RunStatus) -> (&'static str, serde_json::Value) {
     match status {
@@ -124,7 +121,7 @@ pub(crate) struct ExpiredApprovalRow {
 }
 
 #[derive(FromRow)]
-struct RunRow {
+pub(crate) struct RunRow {
     id: Uuid,
     tenant_id: Uuid,
     workflow_id: Option<Uuid>,
@@ -148,7 +145,7 @@ struct RunRow {
 }
 
 impl RunRow {
-    fn into_domain(self) -> Result<WorkflowRun, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<WorkflowRun, StoreError> {
         let r = self;
         let limits: RunLimits =
             serde_json::from_value(r.limits_json).map_err(|e| StoreError::Decode {
@@ -213,14 +210,8 @@ impl RunRow {
     }
 }
 
-pub(crate) fn row_to_run(row: &PgRow) -> Result<WorkflowRun, StoreError> {
-    RunRow::from_row(row)
-        .map_err(map_row_decode_err("workflow_run"))?
-        .into_domain()
-}
-
 #[derive(FromRow)]
-struct TaskRow {
+pub(crate) struct TaskRow {
     id: Uuid,
     run_id: Uuid,
     state_name: String,
@@ -240,7 +231,7 @@ struct TaskRow {
 }
 
 impl TaskRow {
-    fn into_domain(self) -> Result<WorkflowTask, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<WorkflowTask, StoreError> {
         let status = TaskStatus::try_from(self.status.as_str())?;
         let idempotency_policy = IdempotencyPolicy::try_from(self.idempotency_policy.as_str())?;
         let lease_owner = self
@@ -276,14 +267,8 @@ impl TaskRow {
     }
 }
 
-pub(crate) fn row_to_task(row: &PgRow) -> Result<WorkflowTask, StoreError> {
-    TaskRow::from_row(row)
-        .map_err(map_row_decode_err("workflow_task"))?
-        .into_domain()
-}
-
 #[derive(FromRow)]
-struct RevisionRow {
+pub(crate) struct RevisionRow {
     id: Uuid,
     run_id: Uuid,
     repo_url: String,
@@ -294,22 +279,23 @@ struct RevisionRow {
     created_at: DateTime<Utc>,
 }
 
-pub(crate) fn row_to_revision(row: &PgRow) -> Result<WorkspaceRevision, StoreError> {
-    let r = RevisionRow::from_row(row).map_err(map_row_decode_err("workspace_revision"))?;
-    Ok(WorkspaceRevision {
-        id: RevisionId::from_uuid(r.id),
-        run_id: RunId::from_uuid(r.run_id),
-        repo_url: r.repo_url,
-        base_commit_sha: r.base_commit_sha,
-        revision_ref: r.revision_ref,
-        parent_revision_id: r.parent_revision_id.map(RevisionId::from_uuid),
-        created_by_task_id: r.created_by_task_id.map(TaskId::from_uuid),
-        created_at: r.created_at,
-    })
+impl RevisionRow {
+    pub(crate) fn into_domain(self) -> Result<WorkspaceRevision, StoreError> {
+        Ok(WorkspaceRevision {
+            id: RevisionId::from_uuid(self.id),
+            run_id: RunId::from_uuid(self.run_id),
+            repo_url: self.repo_url,
+            base_commit_sha: self.base_commit_sha,
+            revision_ref: self.revision_ref,
+            parent_revision_id: self.parent_revision_id.map(RevisionId::from_uuid),
+            created_by_task_id: self.created_by_task_id.map(TaskId::from_uuid),
+            created_at: self.created_at,
+        })
+    }
 }
 
 #[derive(FromRow)]
-struct ApprovalRow {
+pub(crate) struct ApprovalRow {
     id: Uuid,
     run_id: Uuid,
     task_id: Uuid,
@@ -326,31 +312,32 @@ struct ApprovalRow {
     resolved_at: Option<DateTime<Utc>>,
 }
 
-pub(crate) fn row_to_approval(row: &PgRow) -> Result<ApprovalRequest, StoreError> {
-    let r = ApprovalRow::from_row(row).map_err(map_row_decode_err("approval_request"))?;
-    let status = ApprovalStatus::try_from(r.status.as_str())?;
-    Ok(ApprovalRequest {
-        id: ApprovalId::from_uuid(r.id),
-        run_id: RunId::from_uuid(r.run_id),
-        task_id: TaskId::from_uuid(r.task_id),
-        binding: ApprovalBinding {
-            plan_artifact_id: ArtifactId::from_uuid(r.plan_artifact_id),
-            plan_sha256: Sha256Hex::parse(&r.plan_sha256)?,
-            base_commit_sha: r.base_commit_sha,
-            workflow_sha256: Sha256Hex::parse(&r.workflow_sha256)?,
-        },
-        prompt: r.prompt,
-        status,
-        reviewer: r.reviewer,
-        feedback: r.feedback,
-        created_at: r.created_at,
-        expires_at: r.expires_at,
-        resolved_at: r.resolved_at,
-    })
+impl ApprovalRow {
+    pub(crate) fn into_domain(self) -> Result<ApprovalRequest, StoreError> {
+        let status = ApprovalStatus::try_from(self.status.as_str())?;
+        Ok(ApprovalRequest {
+            id: ApprovalId::from_uuid(self.id),
+            run_id: RunId::from_uuid(self.run_id),
+            task_id: TaskId::from_uuid(self.task_id),
+            binding: ApprovalBinding {
+                plan_artifact_id: ArtifactId::from_uuid(self.plan_artifact_id),
+                plan_sha256: Sha256Hex::parse(&self.plan_sha256)?,
+                base_commit_sha: self.base_commit_sha,
+                workflow_sha256: Sha256Hex::parse(&self.workflow_sha256)?,
+            },
+            prompt: self.prompt,
+            status,
+            reviewer: self.reviewer,
+            feedback: self.feedback,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            resolved_at: self.resolved_at,
+        })
+    }
 }
 
 #[derive(FromRow)]
-struct EventRow {
+pub(crate) struct EventRow {
     seq: i64,
     run_id: Uuid,
     task_id: Option<Uuid>,
@@ -359,20 +346,21 @@ struct EventRow {
     created_at: DateTime<Utc>,
 }
 
-pub(crate) fn row_to_event(row: &PgRow) -> Result<RunEvent, StoreError> {
-    let r = EventRow::from_row(row).map_err(map_row_decode_err("run_event"))?;
-    Ok(RunEvent {
-        seq: r.seq,
-        run_id: RunId::from_uuid(r.run_id),
-        task_id: r.task_id.map(TaskId::from_uuid),
-        event_type: r.event_type,
-        payload_json: r.payload_json,
-        created_at: r.created_at,
-    })
+impl EventRow {
+    pub(crate) fn into_domain(self) -> RunEvent {
+        RunEvent {
+            seq: self.seq,
+            run_id: RunId::from_uuid(self.run_id),
+            task_id: self.task_id.map(TaskId::from_uuid),
+            event_type: self.event_type,
+            payload_json: self.payload_json,
+            created_at: self.created_at,
+        }
+    }
 }
 
 #[derive(FromRow)]
-struct ArtifactRow {
+pub(crate) struct ArtifactRow {
     id: Uuid,
     run_id: Uuid,
     task_id: Uuid,
@@ -383,22 +371,23 @@ struct ArtifactRow {
     created_at: DateTime<Utc>,
 }
 
-pub(crate) fn row_to_artifact(row: &PgRow) -> Result<Artifact, StoreError> {
-    let r = ArtifactRow::from_row(row).map_err(map_row_decode_err("artifact"))?;
-    Ok(Artifact {
-        id: ArtifactId::from_uuid(r.id),
-        run_id: RunId::from_uuid(r.run_id),
-        task_id: TaskId::from_uuid(r.task_id),
-        logical_path: RelativeArtifactPath::parse(&r.logical_path)?,
-        content_type: r.content_type,
-        sha256: Sha256Hex::parse(&r.sha256)?,
-        body: r.body,
-        created_at: r.created_at,
-    })
+impl ArtifactRow {
+    pub(crate) fn into_domain(self) -> Result<Artifact, StoreError> {
+        Ok(Artifact {
+            id: ArtifactId::from_uuid(self.id),
+            run_id: RunId::from_uuid(self.run_id),
+            task_id: TaskId::from_uuid(self.task_id),
+            logical_path: RelativeArtifactPath::parse(&self.logical_path)?,
+            content_type: self.content_type,
+            sha256: Sha256Hex::parse(&self.sha256)?,
+            body: self.body,
+            created_at: self.created_at,
+        })
+    }
 }
 
 #[derive(FromRow)]
-struct ArtifactSummaryRow {
+pub(crate) struct ArtifactSummaryRow {
     id: Uuid,
     run_id: Uuid,
     task_id: Uuid,
@@ -410,7 +399,7 @@ struct ArtifactSummaryRow {
 }
 
 impl ArtifactSummaryRow {
-    fn into_domain(self) -> Result<ArtifactSummary, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<ArtifactSummary, StoreError> {
         let size_bytes = u64::try_from(self.size_bytes).map_err(|_| StoreError::Decode {
             entity: "artifact_summary",
             message: format!("negative artifact size_bytes: {}", self.size_bytes),
@@ -427,12 +416,6 @@ impl ArtifactSummaryRow {
             created_at: self.created_at,
         })
     }
-}
-
-pub(crate) fn row_to_artifact_summary(row: &PgRow) -> Result<ArtifactSummary, StoreError> {
-    ArtifactSummaryRow::from_row(row)
-        .map_err(map_row_decode_err("artifact_summary"))?
-        .into_domain()
 }
 
 #[cfg(test)]

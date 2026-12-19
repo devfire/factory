@@ -11,10 +11,8 @@ use factory_core::model::{
 use factory_core::ports::WorkflowStore;
 
 use crate::PgStore;
-use crate::db::{
-    IdempotencyClaim, claim_idempotency_tx, complete_idempotency_tx, fingerprint_json, map_sqlx_err,
-};
-use crate::mapping::row_to_run;
+use crate::db::{fingerprint_json, map_sqlx_err, run_idempotent_tx};
+use crate::mapping::RunRow;
 use crate::workflow_rows::{
     RevisionRow, RevisionSummaryRow, WorkflowRow, encode_layout, ensure_workflow_exists,
     is_active_name_conflict,
@@ -33,21 +31,14 @@ impl WorkflowStore for PgStore {
         validate_workflow_description(&req.description)?;
         let scope = format!("create_workflow:{}:{}", auth.tenant_id, auth.user_id);
         let fingerprint = fingerprint_json(req)?;
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-
-        if let IdempotencyClaim::Replay(detail) = claim_idempotency_tx::<WorkflowDetail>(
-            &mut tx,
+        run_idempotent_tx(
+            &self.pool,
             &scope,
             idempotency_key,
             &fingerprint,
             now,
             "workflow",
-        )
-        .await?
-        {
-            tx.rollback().await.map_err(map_sqlx_err)?;
-            return Ok(IdempotentOutcome::Replayed(detail));
-        }
+            async |tx| {
 
         let workflow_id = WorkflowId::new();
         let insert_res = sqlx::query(
@@ -63,7 +54,7 @@ impl WorkflowStore for PgStore {
         .bind(&req.description)
         .bind(&auth.login)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await;
 
         if let Err(err) = insert_res {
@@ -90,7 +81,7 @@ impl WorkflowStore for PgStore {
         .bind(layout_json)
         .bind(&auth.login)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
 
@@ -116,9 +107,10 @@ impl WorkflowStore for PgStore {
             },
         };
 
-        complete_idempotency_tx(&mut tx, &scope, idempotency_key, &detail, "workflow").await?;
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(IdempotentOutcome::Created(detail))
+        Ok(detail)
+            },
+        )
+        .await
     }
 
     async fn create_workflow_revision_idempotent(
@@ -135,21 +127,14 @@ impl WorkflowStore for PgStore {
             auth.tenant_id, auth.user_id
         );
         let fingerprint = fingerprint_json(req)?;
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-
-        if let IdempotencyClaim::Replay(rev) = claim_idempotency_tx::<WorkflowRevision>(
-            &mut tx,
+        run_idempotent_tx(
+            &self.pool,
             &scope,
             idempotency_key,
             &fingerprint,
             now,
             "workflow_revision",
-        )
-        .await?
-        {
-            tx.rollback().await.map_err(map_sqlx_err)?;
-            return Ok(IdempotentOutcome::Replayed(rev));
-        }
+            async |tx| {
 
         let wf_row = sqlx::query_as::<_, WorkflowRow>(
             "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
@@ -157,7 +142,7 @@ impl WorkflowStore for PgStore {
         )
         .bind(workflow_id.as_uuid())
         .bind(auth.tenant_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx_err)?
         .ok_or(StoreError::WorkflowNotFound(workflow_id))?;
@@ -209,7 +194,7 @@ impl WorkflowStore for PgStore {
         .bind(layout_json)
         .bind(&auth.login)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
 
@@ -217,7 +202,7 @@ impl WorkflowStore for PgStore {
             .bind(next_rev_i32)
             .bind(now)
             .bind(workflow_id.as_uuid())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(map_sqlx_err)?;
 
@@ -231,10 +216,10 @@ impl WorkflowStore for PgStore {
             created_at: now,
         };
 
-        complete_idempotency_tx(&mut tx, &scope, idempotency_key, &rev, "workflow_revision")
-            .await?;
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(IdempotentOutcome::Created(rev))
+        Ok(rev)
+            },
+        )
+        .await
     }
 
     async fn update_workflow_metadata(
@@ -424,7 +409,7 @@ impl WorkflowStore for PgStore {
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let limit_i64 = i64::from(limit.clamp(1, 500));
-        let rows = sqlx::query(
+        let rows = sqlx::query_as::<_, RunRow>(
             "SELECT * FROM workflow_runs WHERE workflow_id = $1 AND tenant_id = $2 ORDER BY created_at DESC LIMIT $3",
         )
         .bind(workflow_id.as_uuid())
@@ -433,6 +418,6 @@ impl WorkflowStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.iter().map(row_to_run).collect()
+        rows.into_iter().map(RunRow::into_domain).collect()
     }
 }

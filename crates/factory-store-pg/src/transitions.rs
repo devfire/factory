@@ -3,15 +3,20 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
-use factory_core::model::{ApprovalBinding, CostUsd, IdempotencyPolicy, RunLimits, RunStatus};
+use factory_core::model::{
+    ApprovalBinding, CostUsd, IdempotencyPolicy, RunLimits, RunStatus, TaskStatus,
+};
 use factory_core::ports::{CompleteTaskTransition, NextRunAction};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
 use crate::artifacts::insert_artifact_tx;
-use crate::db::{checked_deadline, map_sqlx_err, push_event_tx};
-use crate::mapping::{RunBudgetsRow, TaskStateInputRow, encode_run_status};
+use crate::db::{
+    checked_deadline, insert_workflow_task_tx, lock_fenced_task_tx, map_sqlx_err, push_event_tx,
+    set_run_status_tx,
+};
+use crate::mapping::{RunBudgetsRow, encode_run_status};
 
 pub(crate) struct RunMetricsDelta {
     pub(crate) run_id: RunId,
@@ -24,6 +29,28 @@ pub(crate) struct RunMetricsDelta {
     /// Per-connection known spend debited to `llm_providers` in this
     /// same transaction (issue #52 Phase 2).
     pub(crate) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
+}
+
+impl RunMetricsDelta {
+    pub(crate) fn try_new(
+        run_id: RunId,
+        active_seconds_delta: u64,
+        cost_delta_usd: CostUsd,
+        count_transition: bool,
+        llm_debits: Vec<(uuid::Uuid, CostUsd)>,
+    ) -> Result<Self, StoreError> {
+        let active_seconds_delta =
+            i64::try_from(active_seconds_delta).map_err(|_| StoreError::InvalidTransition {
+                reason: format!("active_seconds_delta out of range: {active_seconds_delta}"),
+            })?;
+        Ok(Self {
+            run_id,
+            active_seconds_delta,
+            cost_delta_usd,
+            count_transition,
+            llm_debits,
+        })
+    }
 }
 
 pub(crate) struct UpdatedRunBudgets {
@@ -42,25 +69,13 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        let task_row = sqlx::query_as::<_, TaskStateInputRow>(
-            "SELECT run_id, state_name, input_revision_id FROM workflow_tasks \
-             WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
-             FOR UPDATE",
+        let task_row = lock_fenced_task_tx(
+            &mut tx,
+            transition.task_id,
+            &transition.lease_owner,
+            transition.lease_epoch,
         )
-        .bind(transition.task_id.as_uuid())
-        .bind(transition.lease_owner.as_str())
-        .bind(transition.lease_epoch.as_i64())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let Some(task_row) = task_row else {
-            tx.rollback().await.map_err(map_sqlx_err)?;
-            return Err(StoreError::StaleLease {
-                task_id: transition.task_id,
-                expected: transition.lease_epoch,
-            });
-        };
+        .await?;
 
         // Derive `run_id` from the locked task row (never trust the
         // caller-supplied id) so artifacts/events/metrics cannot be
@@ -122,20 +137,13 @@ impl PgStore {
         )
         .await?;
 
-        let metrics = RunMetricsDelta {
+        let metrics = RunMetricsDelta::try_new(
             run_id,
-            active_seconds_delta: i64::try_from(transition.active_seconds_delta).map_err(|_| {
-                StoreError::InvalidTransition {
-                    reason: format!(
-                        "active_seconds_delta out of range: {}",
-                        transition.active_seconds_delta
-                    ),
-                }
-            })?,
-            cost_delta_usd: transition.cost_delta_usd,
-            count_transition: true,
-            llm_debits: transition.llm_debits.clone(),
-        };
+            transition.active_seconds_delta,
+            transition.cost_delta_usd,
+            true,
+            transition.llm_debits.clone(),
+        )?;
         let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
         let has_more_work = matches!(
             transition.next,
@@ -339,24 +347,19 @@ async fn schedule_next_task_tx(
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     let next_task_id = TaskId::new();
-
-    sqlx::query(
-        "INSERT INTO workflow_tasks ( \
-            id, run_id, state_name, visit_index, status, idempotency_policy, \
-            input_revision_id, input_json, lease_epoch, created_at, updated_at \
-         ) VALUES ($1, $2, $3, $4, 'ready', $5, $6, $7, 0, $8, $8)",
+    insert_workflow_task_tx(
+        tx,
+        next_task_id,
+        run_id,
+        next_state,
+        existing_visits.saturating_add(1),
+        TaskStatus::Ready,
+        policy,
+        next_rev,
+        input_json,
+        now,
     )
-    .bind(next_task_id.as_uuid())
-    .bind(run_id.as_uuid())
-    .bind(next_state.as_str())
-    .bind(existing_visits.saturating_add(1))
-    .bind(policy.as_db_str())
-    .bind(next_rev)
-    .bind(input_json)
-    .bind(now)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
+    .await?;
 
     Ok(())
 }
@@ -386,22 +389,19 @@ async fn enter_approval_wait_tx(
     .await
     .map_err(map_sqlx_err)?;
 
-    sqlx::query(
-        "INSERT INTO workflow_tasks ( \
-            id, run_id, state_name, visit_index, status, idempotency_policy, \
-            input_revision_id, input_json, lease_epoch, created_at, updated_at \
-         ) VALUES ($1, $2, $3, $4, 'waiting_approval', 'safe_to_repeat', $5, $6, 0, $7, $7)",
+    insert_workflow_task_tx(
+        tx,
+        gate_task_id,
+        run_id,
+        gate_state,
+        existing_visits.saturating_add(1),
+        TaskStatus::WaitingApproval,
+        IdempotencyPolicy::SafeToRepeat,
+        prev_input_rev,
+        serde_json::json!({ "approval_id": approval_id }),
+        now,
     )
-    .bind(gate_task_id.as_uuid())
-    .bind(run_id.as_uuid())
-    .bind(gate_state.as_str())
-    .bind(existing_visits.saturating_add(1))
-    .bind(prev_input_rev)
-    .bind(serde_json::json!({ "approval_id": approval_id }))
-    .bind(now)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
+    .await?;
 
     sqlx::query(
         "INSERT INTO approval_requests ( \
@@ -423,19 +423,7 @@ async fn enter_approval_wait_tx(
     .await
     .map_err(map_sqlx_err)?;
 
-    let (status_str, detail_json) = encode_run_status(&RunStatus::WaitingApproval { approval_id });
-    sqlx::query(
-        "UPDATE workflow_runs \
-         SET status = $1, status_detail_json = $2, updated_at = $3 \
-         WHERE id = $4",
-    )
-    .bind(status_str)
-    .bind(detail_json)
-    .bind(now)
-    .bind(run_id.as_uuid())
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
+    set_run_status_tx(tx, run_id, &RunStatus::WaitingApproval { approval_id }, now).await?;
 
     push_event_tx(
         tx,
@@ -461,26 +449,14 @@ async fn finish_run_tx(
     status: &RunStatus,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    let (status_str, detail_json) = encode_run_status(status);
-    sqlx::query(
-        "UPDATE workflow_runs \
-         SET status = $1, status_detail_json = $2, updated_at = $3 \
-         WHERE id = $4",
-    )
-    .bind(status_str)
-    .bind(detail_json)
-    .bind(now)
-    .bind(run_id.as_uuid())
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
+    set_run_status_tx(tx, run_id, status, now).await?;
 
     push_event_tx(
         tx,
         run_id,
         Some(task_id),
         "RunCompleted",
-        serde_json::json!({ "status": status_str }),
+        serde_json::json!({ "status": encode_run_status(status).0 }),
         now,
     )
     .await?;

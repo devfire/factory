@@ -188,8 +188,8 @@ pub(crate) async fn resolve_saved_workflow_tx(
     })
 }
 
-pub(crate) async fn ensure_workflow_exists(
-    pool: &sqlx::PgPool,
+pub(crate) async fn ensure_workflow_exists<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
     tenant_id: Uuid,
     workflow_id: WorkflowId,
 ) -> Result<(), StoreError> {
@@ -197,7 +197,7 @@ pub(crate) async fn ensure_workflow_exists(
         sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1 AND tenant_id = $2")
             .bind(workflow_id.as_uuid())
             .bind(tenant_id)
-            .fetch_optional(pool)
+            .fetch_optional(exec)
             .await
             .map_err(map_sqlx_err)?;
     if exists.is_none() {

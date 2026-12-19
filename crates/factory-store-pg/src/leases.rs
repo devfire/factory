@@ -10,8 +10,10 @@ use factory_core::model::{
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{checked_deadline, map_sqlx_err, push_event_tx};
-use crate::mapping::{encode_run_status, row_to_revision, row_to_run, row_to_task};
+use crate::db::{
+    checked_deadline, lock_fenced_task_tx, map_sqlx_err, push_event_tx, set_run_status_tx,
+};
+use crate::mapping::{RevisionRow, RunRow, TaskRow};
 
 impl PgStore {
     pub(crate) async fn claim_next_task_impl(
@@ -22,7 +24,7 @@ impl PgStore {
     ) -> Result<Option<ClaimedTask>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        let maybe_row = sqlx::query(
+        let maybe_row = sqlx::query_as::<_, TaskRow>(
             "SELECT * FROM workflow_tasks \
              WHERE status = 'ready' \
              ORDER BY created_at ASC, id ASC \
@@ -38,7 +40,7 @@ impl PgStore {
             return Ok(None);
         };
 
-        let mut task = row_to_task(&row)?;
+        let mut task = row.into_domain()?;
         let new_epoch = task.lease_epoch.next();
         let lease_expires_at = checked_deadline(now, lease_ttl, "lease")?;
 
@@ -73,20 +75,22 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        let run_row = sqlx::query("SELECT * FROM workflow_runs WHERE id = $1")
+        let run_row = sqlx::query_as::<_, RunRow>("SELECT * FROM workflow_runs WHERE id = $1")
             .bind(task.run_id.as_uuid())
             .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
-        let run = row_to_run(&run_row)?;
+        let run = run_row.into_domain()?;
 
         let input_revision = if let Some(rev_id) = task.input_revision_id {
-            let rev_row = sqlx::query("SELECT * FROM workspace_revisions WHERE id = $1")
-                .bind(rev_id.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
-            rev_row.as_ref().map(row_to_revision).transpose()?
+            let rev_row = sqlx::query_as::<_, RevisionRow>(
+                "SELECT * FROM workspace_revisions WHERE id = $1",
+            )
+            .bind(rev_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            rev_row.map(RevisionRow::into_domain).transpose()?
         } else {
             None
         };
@@ -161,26 +165,8 @@ impl PgStore {
     ) -> Result<TaskAttempt, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        let owner_run_id: Option<Uuid> = sqlx::query_scalar(
-            "SELECT run_id FROM workflow_tasks \
-             WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
-             FOR UPDATE",
-        )
-        .bind(task_id.as_uuid())
-        .bind(lease_owner.as_str())
-        .bind(lease_epoch.as_i64())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let Some(owner_run_id) = owner_run_id else {
-            tx.rollback().await.map_err(map_sqlx_err)?;
-            return Err(StoreError::StaleLease {
-                task_id,
-                expected: lease_epoch,
-            });
-        };
-        let run_id = RunId::from_uuid(owner_run_id);
+        let task_row = lock_fenced_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
+        let run_id = RunId::from_uuid(task_row.run_id);
 
         // Lock the parent run row so concurrent attempt starts cannot race past the cap.
         let limits_json: serde_json::Value =
@@ -223,21 +209,16 @@ impl PgStore {
             .await
             .map_err(map_sqlx_err)?;
 
-            let (status_str, detail_json) = encode_run_status(&RunStatus::Failed {
-                error_code: "BudgetExceeded".to_owned(),
-                message: reason.clone(),
-            });
-            sqlx::query(
-                "UPDATE workflow_runs SET status = $1, status_detail_json = $2, updated_at = $3 \
-                 WHERE id = $4",
+            set_run_status_tx(
+                &mut tx,
+                run_id,
+                &RunStatus::Failed {
+                    error_code: "BudgetExceeded".to_owned(),
+                    message: reason.clone(),
+                },
+                now,
             )
-            .bind(status_str)
-            .bind(detail_json)
-            .bind(now)
-            .bind(run_id.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+            .await?;
 
             push_event_tx(
                 &mut tx,

@@ -18,29 +18,10 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{is_unique_violation, map_sqlx_err};
-use crate::llm_providers::{CONNECTION_COLUMNS, ConnectionRow, insert_audit_tx};
-
-async fn ensure_workflow_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    tenant_id: Uuid,
-    workflow_id: Uuid,
-) -> Result<(), StoreError> {
-    let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM workflows WHERE tenant_id = $1 AND id = $2)",
-    )
-    .bind(tenant_id)
-    .bind(workflow_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
-    if exists {
-        Ok(())
-    } else {
-        Err(StoreError::WorkflowNotFound(WorkflowId::from_uuid(
-            workflow_id,
-        )))
-    }
-}
+use crate::llm_providers::{
+    ConnectionRow, PREFIXED_CONNECTION_COLUMNS, insert_audit_tx, parse_llm_kind,
+};
+use crate::workflow_rows::ensure_workflow_exists;
 
 async fn connection_kind_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -80,12 +61,28 @@ struct KindRow {
 fn into_binding(row: &BindingRow) -> Result<LlmProviderBinding, StoreError> {
     Ok(LlmProviderBinding {
         llm_provider_id: row.llm_provider_id,
-        kind: LlmProviderKind::parse(&row.kind).map_err(|e| StoreError::Decode {
-            entity: "workflow_llm_providers",
-            message: e.to_string(),
-            source: Some(Box::new(e)),
-        })?,
+        kind: parse_llm_kind("workflow_llm_providers", &row.kind)?,
     })
+}
+
+async fn fetch_run_connections(
+    pool: &sqlx::PgPool,
+    tenant_id: Uuid,
+    run_id: Uuid,
+) -> Result<Vec<LlmProviderConnection>, StoreError> {
+    let rows = sqlx::query_as::<_, ConnectionRow>(&format!(
+        "SELECT {PREFIXED_CONNECTION_COLUMNS} FROM llm_providers c \
+         JOIN run_llm_providers r ON r.llm_provider_id = c.id AND r.tenant_id = c.tenant_id \
+         WHERE r.tenant_id = $1 AND r.run_id = $2 ORDER BY c.created_at, c.id"
+    ))
+    .bind(tenant_id)
+    .bind(run_id)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    rows.into_iter()
+        .map(ConnectionRow::into_connection)
+        .collect()
 }
 
 impl PgStore {
@@ -95,7 +92,8 @@ impl PgStore {
         workflow_id: Uuid,
     ) -> Result<Vec<LlmProviderBinding>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        ensure_workflow_tx(&mut tx, auth.tenant_id, workflow_id).await?;
+        ensure_workflow_exists(&mut *tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id))
+            .await?;
         let rows = sqlx::query_as::<_, BindingRow>(
             "SELECT llm_provider_id, kind FROM workflow_llm_providers \
              WHERE tenant_id = $1 AND workflow_id = $2 ORDER BY kind",
@@ -117,7 +115,8 @@ impl PgStore {
         now: DateTime<Utc>,
     ) -> Result<LlmProviderBinding, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        ensure_workflow_tx(&mut tx, auth.tenant_id, workflow_id).await?;
+        ensure_workflow_exists(&mut *tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id))
+            .await?;
         let kind = connection_kind_tx(&mut tx, auth.tenant_id, llm_provider_id).await?;
         let inserted = sqlx::query(
             "INSERT INTO workflow_llm_providers \
@@ -161,7 +160,8 @@ impl PgStore {
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        ensure_workflow_tx(&mut tx, auth.tenant_id, workflow_id).await?;
+        ensure_workflow_exists(&mut *tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id))
+            .await?;
         let deleted = sqlx::query(
             "DELETE FROM workflow_llm_providers \
              WHERE tenant_id = $1 AND workflow_id = $2 AND llm_provider_id = $3",
@@ -196,7 +196,8 @@ impl PgStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<LlmProviderBinding>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        ensure_workflow_tx(&mut tx, auth.tenant_id, workflow_id).await?;
+        ensure_workflow_exists(&mut *tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id))
+            .await?;
         let mut kinds: Vec<(Uuid, String)> = Vec::with_capacity(llm_provider_ids.len());
         let mut seen_kinds: HashSet<String> = HashSet::new();
         for id in llm_provider_ids {
@@ -289,14 +290,7 @@ impl PgStore {
                     reason: format!("multiple `{}` LLM providers selected", row.kind),
                 });
             }
-            out.push((
-                *id,
-                LlmProviderKind::parse(&row.kind).map_err(|e| StoreError::Decode {
-                    entity: "llm_providers",
-                    message: e.to_string(),
-                    source: Some(Box::new(e)),
-                })?,
-            ));
+            out.push((*id, parse_llm_kind("llm_providers", &row.kind)?));
         }
         Ok(out)
     }
@@ -359,32 +353,15 @@ impl PgStore {
         workflow_id: Option<Uuid>,
         run_id: Uuid,
     ) -> Result<Vec<LlmProviderConnection>, StoreError> {
-        let prefixed = CONNECTION_COLUMNS
-            .split(", ")
-            .map(|c| format!("c.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let snapshot = sqlx::query_as::<_, ConnectionRow>(&format!(
-            "SELECT {prefixed} FROM llm_providers c \
-             JOIN run_llm_providers r ON r.llm_provider_id = c.id AND r.tenant_id = c.tenant_id \
-             WHERE r.tenant_id = $1 AND r.run_id = $2 ORDER BY c.created_at, c.id"
-        ))
-        .bind(tenant_id)
-        .bind(run_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        let snapshot = fetch_run_connections(&self.pool, tenant_id, run_id).await?;
         if !snapshot.is_empty() {
-            return snapshot
-                .into_iter()
-                .map(ConnectionRow::into_connection)
-                .collect();
+            return Ok(snapshot);
         }
         let Some(workflow_id) = workflow_id else {
             return Ok(Vec::new());
         };
         let rows = sqlx::query_as::<_, ConnectionRow>(&format!(
-            "SELECT {prefixed} FROM llm_providers c \
+            "SELECT {PREFIXED_CONNECTION_COLUMNS} FROM llm_providers c \
              JOIN workflow_llm_providers b ON b.llm_provider_id = c.id AND b.tenant_id = c.tenant_id \
              WHERE b.tenant_id = $1 AND b.workflow_id = $2 ORDER BY c.created_at, c.id"
         ))
@@ -403,25 +380,6 @@ impl PgStore {
         auth: &AuthContext,
         run_id: Uuid,
     ) -> Result<Vec<LlmProviderConnection>, StoreError> {
-        let prefixed = CONNECTION_COLUMNS
-            .split(", ")
-            .map(|c| format!("c.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let rows = sqlx::query_as::<_, ConnectionRow>(
-            &format!(
-                "SELECT {prefixed} FROM llm_providers c \
-                 JOIN run_llm_providers r ON r.llm_provider_id = c.id AND r.tenant_id = c.tenant_id \
-                 WHERE r.tenant_id = $1 AND r.run_id = $2 ORDER BY c.created_at, c.id"
-            ),
-        )
-        .bind(auth.tenant_id)
-        .bind(run_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        rows.into_iter()
-            .map(ConnectionRow::into_connection)
-            .collect()
+        fetch_run_connections(&self.pool, auth.tenant_id, run_id).await
     }
 }

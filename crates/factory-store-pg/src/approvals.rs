@@ -3,14 +3,15 @@ use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RunId, TaskId};
-use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus};
+use factory_core::model::{
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotentOutcome, TaskStatus,
+};
 
 use crate::PgStore;
 use crate::db::{
-    IdempotencyClaim, claim_idempotency_tx, complete_idempotency_tx, fingerprint_json,
-    map_sqlx_err, push_event_tx,
+    fingerprint_json, insert_workflow_task_tx, map_sqlx_err, push_event_tx, run_idempotent_tx,
 };
-use crate::mapping::{TaskStateInputRow, row_to_approval};
+use crate::mapping::{ApprovalRow, TaskStateInputRow};
 
 /// Idempotency scope for an approval decision. Keyed by tenant and
 /// reviewer user id as well as run so two users reusing the same client
@@ -39,47 +40,34 @@ impl PgStore {
             "reviewer": auth.login,
             "decision": decision,
         }))?;
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-
-        match claim_idempotency_tx::<ApprovalRequest>(
-            &mut tx,
+        let outcome = run_idempotent_tx(
+            &self.pool,
             &scope,
             idempotency_key,
             &fingerprint,
             now,
             "approval",
-        )
-        .await?
-        {
-            IdempotencyClaim::Replay(approval) => {
-                tx.rollback().await.map_err(map_sqlx_err)?;
-                return Ok(approval);
-            }
-            IdempotencyClaim::Claimed => {}
-        }
+            async |tx| {
 
         // Cross-tenant runs are indistinguishable from missing runs.
         let run_row: Option<(uuid::Uuid, Option<uuid::Uuid>)> =
             sqlx::query_as("SELECT tenant_id, created_by_user_id FROM workflow_runs WHERE id = $1")
                 .bind(run_id.as_uuid())
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(map_sqlx_err)?;
         let Some((run_tenant, run_creator)) = run_row else {
-            tx.rollback().await.map_err(map_sqlx_err)?;
             return Err(StoreError::RunNotFound(run_id));
         };
         if run_tenant != auth.tenant_id {
-            tx.rollback().await.map_err(map_sqlx_err)?;
             return Err(StoreError::RunNotFound(run_id));
         }
         // Separation of duties (phase 3): the run's creator may not decide
         // its approval gate when another tenant member could review instead.
         // Single-member tenants (personal) are exempt — nobody else can review.
         if run_creator == Some(auth.user_id) {
-            let other_member: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tenant_memberships WHERE tenant_id = $1 AND user_id <> $2)").bind(auth.tenant_id).bind(auth.user_id).fetch_one(&mut *tx).await.map_err(map_sqlx_err)?;
+            let other_member: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tenant_memberships WHERE tenant_id = $1 AND user_id <> $2)").bind(auth.tenant_id).bind(auth.user_id).fetch_one(&mut **tx).await.map_err(map_sqlx_err)?;
             if other_member {
-                tx.rollback().await.map_err(map_sqlx_err)?;
                 return Err(StoreError::Forbidden {
                     reason: "run creator cannot decide its own approval (separation of duties)"
                         .to_owned(),
@@ -87,27 +75,25 @@ impl PgStore {
             }
         }
 
-        let approval_row = sqlx::query(
+        let approval_row = sqlx::query_as::<_, ApprovalRow>(
             "SELECT * FROM approval_requests \
              WHERE run_id = $1 AND status = 'pending' \
              ORDER BY created_at DESC LIMIT 1 \
              FOR UPDATE",
         )
         .bind(run_id.as_uuid())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
 
         let Some(approval_row) = approval_row else {
-            tx.rollback().await.map_err(map_sqlx_err)?;
             return Err(StoreError::InvalidTransition {
                 reason: format!("no pending approval for run {run_id}"),
             });
         };
 
-        let mut approval = row_to_approval(&approval_row)?;
+        let mut approval = approval_row.into_domain()?;
         if approval.expires_at <= now {
-            tx.rollback().await.map_err(map_sqlx_err)?;
             return Err(StoreError::InvalidTransition {
                 reason: format!("approval {} has expired", approval.id),
             });
@@ -131,7 +117,7 @@ impl PgStore {
         .bind(&feedback_opt)
         .bind(now)
         .bind(approval.id.as_uuid())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
 
@@ -146,7 +132,7 @@ impl PgStore {
         )
         .bind(now)
         .bind(approval.task_id.as_uuid())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
         let gate_state_name = gate_rev.state_name;
@@ -155,7 +141,7 @@ impl PgStore {
         let workflow_yaml: String =
             sqlx::query_scalar("SELECT workflow_yaml FROM workflow_runs WHERE id = $1")
                 .bind(run_id.as_uuid())
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(map_sqlx_err)?;
         let (workflow, _) = dsl_exec::parse_workflow(&workflow_yaml)?;
@@ -187,28 +173,24 @@ impl PgStore {
         )
         .bind(run_id.as_uuid())
         .bind(next_state_name.as_str())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
 
         let next_task_id = TaskId::new();
-        sqlx::query(
-            "INSERT INTO workflow_tasks ( \
-                id, run_id, state_name, visit_index, status, idempotency_policy, \
-                input_revision_id, input_json, lease_epoch, created_at, updated_at \
-             ) VALUES ($1, $2, $3, $4, 'ready', $5, $6, $7, 0, $8, $8)",
+        insert_workflow_task_tx(
+            tx,
+            next_task_id,
+            run_id,
+            &next_state_name,
+            cnt.saturating_add(1),
+            TaskStatus::Ready,
+            next_policy,
+            input_rev_id,
+            input_json,
+            now,
         )
-        .bind(next_task_id.as_uuid())
-        .bind(run_id.as_uuid())
-        .bind(next_state_name.as_str())
-        .bind(cnt.saturating_add(1))
-        .bind(next_policy.as_db_str())
-        .bind(input_rev_id)
-        .bind(input_json)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        .await?;
 
         sqlx::query(
             "UPDATE workflow_runs \
@@ -218,12 +200,12 @@ impl PgStore {
         )
         .bind(now)
         .bind(run_id.as_uuid())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
 
         push_event_tx(
-            &mut tx,
+            tx,
             run_id,
             Some(approval.task_id),
             event_type,
@@ -235,10 +217,13 @@ impl PgStore {
         )
         .await?;
 
-        complete_idempotency_tx(&mut tx, &scope, idempotency_key, &approval, "approval").await?;
-
-        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(approval)
+            },
+        )
+        .await?;
+        Ok(match outcome {
+            IdempotentOutcome::Created(a) | IdempotentOutcome::Replayed(a) => a,
+        })
     }
 }
 

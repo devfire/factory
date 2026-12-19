@@ -4,17 +4,18 @@ use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::llm_provider::LlmProviderKind;
 use factory_core::ids::{IdempotencyKey, RevisionId, RunId, TaskId};
 use factory_core::model::{
-    CostUsd, CreateRunRequest, IdempotentOutcome, RunStatus, RunWorkflowSource, WorkflowRun,
+    CostUsd, CreateRunRequest, IdempotentOutcome, RunStatus, RunWorkflowSource, TaskStatus,
+    WorkflowRun,
 };
 
 use crate::PgStore;
 use crate::db::{
-    IdempotencyClaim, checked_deadline, claim_idempotency_tx, complete_idempotency_tx,
-    fingerprint_json, map_sqlx_err, push_event_tx,
+    checked_deadline, fingerprint_json, insert_workflow_task_tx, map_sqlx_err, push_event_tx,
+    run_idempotent_tx,
 };
+use crate::llm_providers::parse_llm_kind;
 use crate::workflow_rows::resolve_saved_workflow_tx;
 
 impl PgStore {
@@ -33,24 +34,14 @@ impl PgStore {
             .await?;
         let scope = format!("create_run:{}:{}", auth.tenant_id, auth.user_id);
         let fingerprint = fingerprint_json(req)?;
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-
-        match claim_idempotency_tx::<WorkflowRun>(
-            &mut tx,
+        run_idempotent_tx(
+            &self.pool,
             &scope,
             idempotency_key,
             &fingerprint,
             now,
             "run",
-        )
-        .await?
-        {
-            IdempotencyClaim::Replay(run) => {
-                tx.rollback().await.map_err(map_sqlx_err)?;
-                return Ok(IdempotentOutcome::Replayed(run));
-            }
-            IdempotencyClaim::Claimed => {}
-        }
+            async |tx| {
 
         let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match &req.workflow {
             RunWorkflowSource::Inline {
@@ -62,7 +53,7 @@ impl PgStore {
                 revision,
             } => {
                 let resolved =
-                    resolve_saved_workflow_tx(&mut tx, auth.tenant_id, *workflow_id, *revision)
+                    resolve_saved_workflow_tx(tx, auth.tenant_id, *workflow_id, *revision)
                         .await?;
                 (
                     Some(resolved.workflow_id),
@@ -92,17 +83,13 @@ impl PgStore {
             )
             .bind(auth.tenant_id)
             .bind(saved_workflow_id.as_uuid())
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await
             .map_err(map_sqlx_err)?;
             for (llm_provider_id, kind) in bound {
                 validated_llm.push((
                     llm_provider_id,
-                    LlmProviderKind::parse(&kind).map_err(|e| StoreError::Decode {
-                        entity: "workflow_llm_providers",
-                        message: e.to_string(),
-                        source: Some(Box::new(e)),
-                    })?,
+                    parse_llm_kind("workflow_llm_providers", &kind)?,
                 ));
             }
         }
@@ -150,12 +137,12 @@ impl PgStore {
         .bind(limits_json)
         .bind(now)
         .bind(wall_clock_deadline_at)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
 
         self.insert_run_llm_providers_tx(
-            &mut tx,
+            tx,
             auth.tenant_id,
             run_id.as_uuid(),
             &validated_llm,
@@ -175,30 +162,27 @@ impl PgStore {
         .bind(&req.base_commit_sha)
         .bind(&req.base_commit_sha)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
 
         let task_id = TaskId::new();
-        sqlx::query(
-            "INSERT INTO workflow_tasks ( \
-                id, run_id, state_name, visit_index, status, idempotency_policy, \
-                input_revision_id, input_json, lease_epoch, created_at, updated_at \
-             ) VALUES ($1, $2, $3, 1, 'ready', $4, $5, $6, 0, $7, $7)",
+        insert_workflow_task_tx(
+            tx,
+            task_id,
+            run_id,
+            &initial_state,
+            1,
+            TaskStatus::Ready,
+            initial_policy,
+            Some(base_rev_id.as_uuid()),
+            serde_json::json!({ "prompt": req.prompt }),
+            now,
         )
-        .bind(task_id.as_uuid())
-        .bind(run_id.as_uuid())
-        .bind(initial_state.as_str())
-        .bind(initial_policy.as_db_str())
-        .bind(base_rev_id.as_uuid())
-        .bind(serde_json::json!({ "prompt": req.prompt }))
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        .await?;
 
         push_event_tx(
-            &mut tx,
+            tx,
             run_id,
             Some(task_id),
             "RunCreated",
@@ -229,9 +213,9 @@ impl PgStore {
             wall_clock_deadline_at,
         };
 
-        complete_idempotency_tx(&mut tx, &scope, idempotency_key, &run, "run").await?;
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(IdempotentOutcome::Created(run))
+                Ok(run)
+            },
+        )
+        .await
     }
 }

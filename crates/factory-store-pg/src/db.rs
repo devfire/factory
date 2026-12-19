@@ -1,11 +1,13 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, TaskId};
+use factory_core::ids::{IdempotencyKey, LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId};
+use factory_core::model::{IdempotencyPolicy, IdempotentOutcome, RunStatus, TaskStatus};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
 
-use crate::mapping::IdempotencyKeyRow;
+use crate::mapping::{IdempotencyKeyRow, TaskStateInputRow, encode_run_status};
 
 pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
     if matches!(
@@ -73,14 +75,6 @@ pub(crate) fn is_retryable_store_error(err: &StoreError) -> bool {
         | StoreError::BudgetExceeded { .. }
         | StoreError::Domain(_)
         | StoreError::Decode { .. } | _ => false,
-    }
-}
-
-pub(crate) fn map_row_decode_err(entity: &'static str) -> impl FnOnce(sqlx::Error) -> StoreError {
-    move |err| StoreError::Decode {
-        entity,
-        message: err.to_string(),
-        source: Some(Box::new(err)),
     }
 }
 
@@ -255,6 +249,148 @@ pub(crate) async fn complete_idempotency_tx<T: Serialize>(
     .await
     .map_err(map_sqlx_err)?;
     Ok(())
+}
+
+/// Locks a running task row only if `lease_owner` and `lease_epoch` still match.
+///
+/// Returns `StoreError::StaleLease` when the task is missing, not running, or fenced.
+pub(crate) async fn lock_fenced_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: TaskId,
+    lease_owner: &WorkerId,
+    lease_epoch: LeaseEpoch,
+) -> Result<TaskStateInputRow, StoreError> {
+    sqlx::query_as::<_, TaskStateInputRow>(
+        "SELECT run_id, state_name, input_revision_id FROM workflow_tasks \
+         WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
+         FOR UPDATE",
+    )
+    .bind(task_id.as_uuid())
+    .bind(lease_owner.as_str())
+    .bind(lease_epoch.as_i64())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?
+    .ok_or(StoreError::StaleLease {
+        task_id,
+        expected: lease_epoch,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_workflow_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: TaskId,
+    run_id: RunId,
+    state_name: &StateName,
+    visit_index: i32,
+    status: TaskStatus,
+    policy: IdempotencyPolicy,
+    input_revision_id: Option<Uuid>,
+    input_json: serde_json::Value,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO workflow_tasks ( \
+            id, run_id, state_name, visit_index, status, idempotency_policy, \
+            input_revision_id, input_json, lease_epoch, created_at, updated_at \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $9)",
+    )
+    .bind(task_id.as_uuid())
+    .bind(run_id.as_uuid())
+    .bind(state_name.as_str())
+    .bind(visit_index)
+    .bind(status.as_db_str())
+    .bind(policy.as_db_str())
+    .bind(input_revision_id)
+    .bind(input_json)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+pub(crate) async fn set_run_status_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: RunId,
+    status: &RunStatus,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let (status_str, detail_json) = encode_run_status(status);
+    sqlx::query(
+        "UPDATE workflow_runs \
+         SET status = $1, status_detail_json = $2, updated_at = $3 \
+         WHERE id = $4",
+    )
+    .bind(status_str)
+    .bind(detail_json)
+    .bind(now)
+    .bind(run_id.as_uuid())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+/// Deletes up to `limit` (clamped to `1..=500`) expired rows from `table` keyed by `pk_col`.
+///
+/// `table` and `pk_col` must be static SQL identifiers (never caller-supplied).
+pub(crate) async fn purge_expired_rows(
+    pool: &PgPool,
+    table: &'static str,
+    pk_col: &'static str,
+    now: DateTime<Utc>,
+    limit: u32,
+) -> Result<u64, StoreError> {
+    let bounded = i64::from(limit.clamp(1, 500));
+    let sql = format!(
+        "DELETE FROM {table} WHERE {pk_col} IN ( \
+             SELECT {pk_col} FROM {table} \
+             WHERE expires_at <= $1 ORDER BY expires_at ASC LIMIT $2 \
+         )"
+    );
+    let res = sqlx::query(&sql)
+        .bind(now)
+        .bind(bounded)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    Ok(res.rows_affected())
+}
+
+pub(crate) async fn run_idempotent_tx<T, F>(
+    pool: &PgPool,
+    scope: &str,
+    idempotency_key: &IdempotencyKey,
+    fingerprint: &Sha256Hex,
+    now: DateTime<Utc>,
+    label: &str,
+    op: F,
+) -> Result<IdempotentOutcome<T>, StoreError>
+where
+    T: Serialize + DeserializeOwned,
+    F: AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, StoreError>,
+{
+    let mut tx = pool.begin().await.map_err(map_sqlx_err)?;
+    if let IdempotencyClaim::Replay(cached) = claim_idempotency_tx::<T>(
+        &mut tx,
+        scope,
+        idempotency_key,
+        fingerprint,
+        now,
+        label,
+    )
+    .await?
+    {
+        tx.rollback().await.map_err(map_sqlx_err)?;
+        return Ok(IdempotentOutcome::Replayed(cached));
+    }
+
+    let result = op(&mut tx).await?;
+    complete_idempotency_tx(&mut tx, scope, idempotency_key, &result, label).await?;
+    tx.commit().await.map_err(map_sqlx_err)?;
+    Ok(IdempotentOutcome::Created(result))
 }
 
 #[cfg(test)]

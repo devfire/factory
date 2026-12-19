@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
-use crate::mapping::{row_to_artifact, row_to_artifact_summary};
+use crate::mapping::{ArtifactRow, ArtifactSummaryRow};
 
 pub(crate) async fn insert_artifact_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -110,7 +110,7 @@ impl ArtifactStore for PgStore {
         auth: &AuthContext,
         artifact_id: ArtifactId,
     ) -> Result<Artifact, StoreError> {
-        let row = sqlx::query(
+        let row = sqlx::query_as::<_, ArtifactRow>(
             "SELECT a.* FROM artifacts a \
              JOIN workflow_runs r ON r.id = a.run_id \
              WHERE a.id = $1 AND r.tenant_id = $2",
@@ -122,7 +122,7 @@ impl ArtifactStore for PgStore {
         .map_err(map_sqlx_err)?
         .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
 
-        row_to_artifact(&row)
+        row.into_domain()
     }
 
     async fn list_artifacts(
@@ -130,7 +130,7 @@ impl ArtifactStore for PgStore {
         auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Vec<Artifact>, StoreError> {
-        let rows = sqlx::query(
+        let rows = sqlx::query_as::<_, ArtifactRow>(
             "SELECT a.* FROM artifacts a \
              JOIN workflow_runs r ON r.id = a.run_id \
              WHERE a.run_id = $1 AND r.tenant_id = $2 \
@@ -142,7 +142,7 @@ impl ArtifactStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        rows.iter().map(row_to_artifact).collect()
+        rows.into_iter().map(ArtifactRow::into_domain).collect()
     }
 
     async fn list_artifact_summaries(
@@ -150,7 +150,7 @@ impl ArtifactStore for PgStore {
         auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Vec<ArtifactSummary>, StoreError> {
-        let rows = sqlx::query(
+        let rows = sqlx::query_as::<_, ArtifactSummaryRow>(
             "SELECT a.id, a.run_id, a.task_id, a.logical_path, a.content_type, a.sha256, a.size_bytes, a.created_at \
              FROM artifacts a \
              JOIN workflow_runs r ON r.id = a.run_id \
@@ -163,6 +163,8 @@ impl ArtifactStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        rows.iter().map(row_to_artifact_summary).collect()
+        rows.into_iter()
+            .map(ArtifactSummaryRow::into_domain)
+            .collect()
     }
 }

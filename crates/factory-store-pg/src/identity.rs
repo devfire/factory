@@ -13,7 +13,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{map_sqlx_err, purge_expired_rows};
 
 use crate::identity_helpers::{
     DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, ResolvedRow, backend, ensure_identity,
@@ -492,49 +492,17 @@ impl IdentityStore for PgStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let clamped = i64::from(limit).clamp(1, 500);
-        let sessions = sqlx::query(
-            "DELETE FROM sessions \
-             WHERE token_sha256 IN ( \
-                 SELECT token_sha256 FROM sessions \
-                 WHERE expires_at <= $1 \
-                 ORDER BY expires_at ASC \
-                 LIMIT $2 \
-             )",
+        let sessions =
+            purge_expired_rows(&self.pool, "sessions", "token_sha256", now, limit).await?;
+        purge_expired_rows(&self.pool, "oauth_auth_requests", "state_sha256", now, limit).await?;
+        purge_expired_rows(
+            &self.pool,
+            "oauth_device_codes",
+            "device_code_sha256",
+            now,
+            limit,
         )
-        .bind(now)
-        .bind(clamped)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        sqlx::query(
-            "DELETE FROM oauth_auth_requests \
-             WHERE state_sha256 IN ( \
-                 SELECT state_sha256 FROM oauth_auth_requests \
-                 WHERE expires_at <= $1 \
-                 ORDER BY expires_at ASC \
-                 LIMIT $2 \
-             )",
-        )
-        .bind(now)
-        .bind(clamped)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        sqlx::query(
-            "DELETE FROM oauth_device_codes \
-             WHERE device_code_sha256 IN ( \
-                 SELECT device_code_sha256 FROM oauth_device_codes \
-                 WHERE expires_at <= $1 \
-                 ORDER BY expires_at ASC \
-                 LIMIT $2 \
-             )",
-        )
-        .bind(now)
-        .bind(clamped)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(sessions.rows_affected())
+        .await?;
+        Ok(sessions)
     }
 }

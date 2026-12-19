@@ -7,8 +7,8 @@ use factory_core::ports::SweepReport;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{is_retryable_store_error, map_sqlx_err, push_event_tx};
-use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow, encode_run_status};
+use crate::db::{is_retryable_store_error, map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow};
 
 /// Completed idempotency keys are replayable for this long, then pruned.
 const IDEMPOTENCY_COMPLETED_RETENTION: chrono::Duration = chrono::Duration::days(30);
@@ -132,21 +132,16 @@ impl PgStore {
             .map_err(map_sqlx_err)?;
 
             if requires_reconciliation {
-                let (st, detail) = encode_run_status(&RunStatus::Failed {
-                    error_code: "OutcomeUnknown".to_owned(),
-                    message: "lease expired on non-idempotent task".to_owned(),
-                });
-                sqlx::query(
-                    "UPDATE workflow_runs SET status = $1, status_detail_json = $2, updated_at = $3 \
-                     WHERE id = $4",
+                set_run_status_tx(
+                    &mut tx,
+                    rid,
+                    &RunStatus::Failed {
+                        error_code: "OutcomeUnknown".to_owned(),
+                        message: "lease expired on non-idempotent task".to_owned(),
+                    },
+                    now,
                 )
-                .bind(st)
-                .bind(detail)
-                .bind(now)
-                .bind(rid.as_uuid())
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
+                .await?;
                 push_event_tx(
                     &mut tx,
                     rid,
