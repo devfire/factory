@@ -109,7 +109,10 @@ impl IdentityStore for PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        let memberships: Vec<TenantMembershipInfo> = rows.into_iter().map(Into::into).collect();
+        let memberships: Vec<TenantMembershipInfo> = rows
+            .into_iter()
+            .map(TenantMembershipInfo::try_from)
+            .collect::<Result<_, _>>()?;
 
         let after: HashMap<Uuid, TenantRole> = memberships.iter().map(|m| (m.tenant_id, m.role)).collect();
         for (tenant_id, event, role) in factory_core::identity::membership_audit_diff(&before, &after) {
@@ -415,7 +418,9 @@ impl IdentityStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter()
+            .map(TenantMembershipInfo::try_from)
+            .collect()
     }
 
     async fn grant_tenant_access(

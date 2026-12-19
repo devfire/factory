@@ -43,17 +43,22 @@ pub(crate) struct MembershipRow {
     pub(crate) role: String,
 }
 
-impl From<MembershipRow> for TenantMembershipInfo {
-    fn from(row: MembershipRow) -> Self {
-        // Role strings are validated on write (DB CHECK constraint); the
-        // fallback is unreachable in practice, not a silent default.
-        Self {
+impl TryFrom<MembershipRow> for TenantMembershipInfo {
+    type Error = StoreError;
+
+    fn try_from(row: MembershipRow) -> Result<Self, Self::Error> {
+        let role = TenantRole::parse(&row.role).ok_or_else(|| StoreError::Decode {
+            entity: "tenant_membership",
+            message: format!("unknown tenant role `{}`", row.role),
+            source: None,
+        })?;
+        Ok(Self {
             tenant_id: row.tenant_id,
             slug: row.slug,
             display_name: row.display_name,
             kind: row.kind,
-            role: TenantRole::parse(&row.role).unwrap_or(TenantRole::Member),
-        }
+            role,
+        })
     }
 }
 
@@ -207,3 +212,27 @@ pub(crate) async fn insert_session(
 
 pub(crate) const MEMBERSHIP_ORDER: &str =
     "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, slug ASC";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_membership_role_returns_decode_error() {
+        let row = MembershipRow {
+            tenant_id: Uuid::nil(),
+            slug: "acme".to_owned(),
+            display_name: "Acme".to_owned(),
+            kind: "group".to_owned(),
+            role: "bogus".to_owned(),
+        };
+        let err = TenantMembershipInfo::try_from(row).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Decode {
+                entity: "tenant_membership",
+                ..
+            }
+        ));
+    }
+}
