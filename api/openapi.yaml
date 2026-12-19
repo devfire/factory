@@ -2664,3 +2664,5 @@ tags:
   description: First-class revisioned workflows, DSL validation, and canonical hashing
 - name: identity
   description: Authenticated caller identity (user, tenant, role)
+- name: llm-providers
+  description: Per-tenant LLM provider connections, enrollment, and workflow bindings

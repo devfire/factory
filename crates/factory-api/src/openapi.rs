@@ -76,6 +76,7 @@ impl Modify for SecurityAddon {
         WorkflowRevisionResponse,
         WorkflowDetailResponse,
         ProblemDetails,
+        crate::handlers::llm_enroll::EnrollLlmProviderRequest,
         crate::handlers::llm_providers::LlmProviderResponse,
         crate::handlers::llm_providers::LlmProviderListResponse,
         crate::handlers::llm_providers::PatchLlmProviderRequest,
@@ -84,6 +85,8 @@ impl Modify for SecurityAddon {
         crate::handlers::llm_providers::WorkflowLlmBindingsResponse,
         crate::handlers::llm_providers::ReplaceWorkflowLlmBindingsRequest,
         crate::handlers::identity::MeResponse,
+        crate::handlers::identity::RevokeSessionsResponse,
+        crate::handlers::identity::MembershipAuditEventResponse,
     )),
     tags(
         (name = "health", description = "Liveness/readiness probes and API specification"),
@@ -92,6 +95,7 @@ impl Modify for SecurityAddon {
         (name = "artifacts", description = "Artifact metadata listing and raw downloads"),
         (name = "workflows", description = "First-class revisioned workflows, DSL validation, and canonical hashing"),
         (name = "identity", description = "Authenticated caller identity (user, tenant, role)"),
+        (name = "llm-providers", description = "Per-tenant LLM provider connections, enrollment, and workflow bindings"),
     )
 )]
 pub struct ApiDoc;

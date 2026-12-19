@@ -2,22 +2,76 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use factory_api::build_router_and_openapi;
+use factory_api::{ApiDoc, build_router_and_openapi};
 use factory_api::error::ProblemDetails;
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{ArtifactStore, Clock, RunStore};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use utoipa::OpenApi;
 
 #[tokio::test]
 async fn openapi_yaml_snapshot_matches_generated_spec() {
     let (_router, openapi) =
         build_router_and_openapi(common::api_state(common::lazy_store(), false));
+
+    let apidoc = ApiDoc::openapi();
+    let apidoc_schemas: BTreeSet<&str> = apidoc
+        .components
+        .as_ref()
+        .map(|c| c.schemas.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let router_schemas: BTreeSet<&str> = openapi
+        .components
+        .as_ref()
+        .map(|c| c.schemas.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let missing_schemas: Vec<&str> = router_schemas.difference(&apidoc_schemas).copied().collect();
+    assert!(
+        missing_schemas.is_empty(),
+        "handler schemas missing from ApiDoc::openapi(): {missing_schemas:?}"
+    );
+
+    let declared_tags: BTreeSet<&str> = openapi
+        .tags
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    let used_tags: BTreeSet<&str> = openapi
+        .paths
+        .paths
+        .values()
+        .flat_map(|item| {
+            [
+                &item.get,
+                &item.put,
+                &item.post,
+                &item.delete,
+                &item.options,
+                &item.head,
+                &item.patch,
+                &item.trace,
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .flat_map(|op| op.tags.iter().flatten())
+        .map(String::as_str)
+        .collect();
+    let missing_tags: Vec<&str> = used_tags.difference(&declared_tags).copied().collect();
+    assert!(
+        missing_tags.is_empty(),
+        "operation tags missing from ApiDoc tags(): {missing_tags:?}"
+    );
+
     let rendered = serde_saphyr::to_string(&openapi).expect("render OpenAPI YAML");
 
     assert!(
