@@ -186,6 +186,15 @@ pub fn mount_web_and_metrics(
             "/ui/workflows/{workflow_id}/delete",
             post(ui::delete_workflow),
         )
+        .route("/ui/llm-providers", get(ui::list_llm_providers))
+        .route(
+            "/ui/llm-providers/{id}/disconnect",
+            post(ui::disconnect_llm_provider),
+        )
+        .route(
+            "/ui/llm-providers/{id}/enabled",
+            post(ui::set_llm_provider_enabled),
+        )
         .route(
             "/ui/workflow-editor.js",
             get(|| async {

@@ -16,8 +16,12 @@ use uuid::Uuid;
 use crate::WebState;
 use crate::auth::{CsrfToken, csrf_matches};
 
+mod llm_providers;
 mod workflow;
 mod workflows;
+pub use llm_providers::{
+    disconnect_llm_provider, list_llm_providers, set_llm_provider_enabled,
+};
 use workflow::{Pipeline, Status};
 pub use workflows::{
     SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_detail,

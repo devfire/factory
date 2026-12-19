@@ -156,6 +156,14 @@ pub trait LlmProviderEnrollment: Send + Sync + 'static {
         pkce_challenge: &str,
         key_label: &str,
     ) -> Option<Url>;
+    /// Whether this kind establishes connections via interactive browser
+    /// login (`authorize_url` returns `Some`). Federation kinds keep the
+    /// `false` default and enroll by config via the API instead. Listing
+    /// code (UI) uses this to decide whether to offer a connect button;
+    /// the connect route itself stays authoritative via `authorize_url`.
+    fn supports_interactive_login(&self) -> bool {
+        false
+    }
     /// Exchanges a one-time provider code (+ PKCE verifier) for the minted
     /// credential. The plaintext is returned only to be sealed immediately.
     async fn exchange(&self, code: &str, verifier: &str)
@@ -200,6 +208,17 @@ impl LlmEnrollmentRegistry {
     #[must_use]
     pub fn get(&self, kind: &str) -> Option<Arc<dyn LlmProviderEnrollment>> {
         self.by_kind.get(kind).cloned()
+    }
+
+    /// All registered enrollments sorted by kind. The sort pins a
+    /// deterministic order (map iteration order is unspecified) for
+    /// listings and tests.
+    #[must_use]
+    pub fn enrollments(&self) -> Vec<Arc<dyn LlmProviderEnrollment>> {
+        let mut all: Vec<Arc<dyn LlmProviderEnrollment>> =
+            self.by_kind.values().cloned().collect();
+        all.sort_by(|a, b| a.kind().as_str().cmp(b.kind().as_str()));
+        all
     }
 }
 
@@ -292,5 +311,73 @@ impl CredentialSource for StoredSecretCredentialSource {
             expires_at: conn.provider_expires_at,
             federated: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeEnrollment {
+        kind: LlmProviderKind,
+        interactive: bool,
+    }
+
+    #[async_trait]
+    impl LlmProviderEnrollment for FakeEnrollment {
+        fn kind(&self) -> LlmProviderKind {
+            self.kind.clone()
+        }
+
+        fn authorize_url(
+            &self,
+            _callback_url: &Url,
+            _state: &str,
+            _pkce_challenge: &str,
+            _key_label: &str,
+        ) -> Option<Url> {
+            None
+        }
+
+        fn supports_interactive_login(&self) -> bool {
+            self.interactive
+        }
+
+        async fn exchange(&self, _code: &str, _verifier: &str) -> Result<MintedCredential, LlmLoginError> {
+            Err(LlmLoginError::ExchangeFailed {
+                reason: "fake".to_owned(),
+            })
+        }
+    }
+
+    fn fake(kind: &str, interactive: bool) -> Arc<FakeEnrollment> {
+        Arc::new(FakeEnrollment {
+            kind: LlmProviderKind::parse(kind).unwrap(),
+            interactive,
+        })
+    }
+
+    #[test]
+    fn enrollments_sorted_by_kind_with_interactive_flags() {
+        let registry = LlmEnrollmentRegistry::new()
+            .register(fake("openrouter", true))
+            .register(fake("bedrock", false));
+        let listed: Vec<(String, bool)> = registry
+            .enrollments()
+            .iter()
+            .map(|e| (e.kind().as_str().to_owned(), e.supports_interactive_login()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("bedrock".to_owned(), false),
+                ("openrouter".to_owned(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn enrollments_empty_registry_is_empty() {
+        assert!(LlmEnrollmentRegistry::new().enrollments().is_empty());
     }
 }

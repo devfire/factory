@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}LLM Providers{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">LLM Providers</h1>
+          <span class="env-badge">
+            <span class="status-dot" style="background: var(--teal-ink);"></span>
+            Production Line
+          </span>
+        </div>
+        <div class="topbar-actions">
+          {% for k in connect_kinds %}
+          {% if is_admin %}
+          <form method="post" action="/auth/llm/{{ k.kind }}/connect">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <input type="hidden" name="next" value="/ui/llm-providers" />
+            <button class="btn btn-primary" type="submit">Connect {{ k.label }}</button>
+          </form>
+          {% endif %}
+          {% endfor %}
+          <a class="btn btn-ghost" href="/ui/llm-providers">Refresh</a>
+        </div>
+      </header>
+
+      <section class="kpi-grid" aria-label="Summary metrics">
+        <div class="kpi-card">
+          <span class="kpi-label">Connections</span>
+          <span class="kpi-value">{{ providers.len() }}</span>
+        </div>
+      </section>
+
+      {% if !is_admin %}
+      <section class="table-card" aria-label="Admin notice">
+        <p class="detail-sub">Connecting, relogging in, toggling, and disconnecting providers requires the tenant admin role.</p>
+      </section>
+      {% endif %}
+
+      <section class="table-card" aria-label="LLM provider connections">
+        <div class="detail-sub">Connected Providers</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Provider</th><th>Kind</th><th>Account</th><th>Status</th><th>Expires</th><th>Spend</th><th></th></tr></thead>
+            <tbody>
+              {% for p in providers %}
+              <tr>
+                <td class="workflow-cell">{{ p.display_name }}<div class="font-mono">{{ p.provider_ref }}</div></td>
+                <td>{{ p.kind }}</td>
+                <td>{{ p.account }}</td>
+                <td>{{ p.status }}</td>
+                <td class="created-cell">{{ p.expires }}</td>
+                <td class="font-mono">{{ p.spend }}</td>
+                <td>
+                  {% if is_admin %}
+                  {% if p.enabled %}
+                  <form method="post" action="/ui/llm-providers/{{ p.id }}/enabled">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="enabled" value="false" />
+                    <button class="btn btn-ghost" type="submit">Disable</button>
+                  </form>
+                  {% else %}
+                  <form method="post" action="/ui/llm-providers/{{ p.id }}/enabled">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="enabled" value="true" />
+                    <button class="btn btn-ghost" type="submit">Enable</button>
+                  </form>
+                  {% endif %}
+                  {% if p.can_relogin %}
+                  <form method="post" action="/auth/llm/connections/{{ p.id }}/relogin">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="next" value="/ui/llm-providers" />
+                    <button class="btn btn-ghost" type="submit">Relogin</button>
+                  </form>
+                  {% endif %}
+                  <form method="post" action="/ui/llm-providers/{{ p.id }}/disconnect">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Disconnect</button>
+                  </form>
+                  {% endif %}
+                </td>
+              </tr>
+              {% else %}
+              <tr><td colspan="7" class="empty-state">No LLM provider connections yet.{% if is_admin %} Use “Connect” above to add one.{% else %} Ask a tenant admin to connect one.{% endif %}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% endblock %}

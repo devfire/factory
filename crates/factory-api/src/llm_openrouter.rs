@@ -87,6 +87,10 @@ impl LlmProviderEnrollment for OpenRouterEnrollment {
         LlmProviderKind::openrouter()
     }
 
+    fn supports_interactive_login(&self) -> bool {
+        true
+    }
+
     fn authorize_url(
         &self,
         callback_url: &Url,
