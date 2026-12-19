@@ -357,10 +357,14 @@ impl PgStore {
         Ok(())
     }
 
-    /// Execution-plane load (issue #52 Phase 2): full connection rows for
-    /// a saved workflow's bindings, or an inline run's snapshot rows.
-    /// Tenant-scoped by construction; callers pass the claimed run's
-    /// tenant. No caching — workers call this at every task start.
+    /// Execution-plane load (issue #52 Phase 2): full connection rows from
+    /// the run's creation-time snapshot (`run_llm_providers`). Saved-workflow
+    /// runs snapshot their bindings at creation, so a later admin rebind
+    /// cannot switch an in-flight run's billing. Runs created before
+    /// snapshotting existed have no snapshot rows and fall back to the
+    /// workflow's live bindings. Tenant-scoped by construction; callers
+    /// pass the claimed run's tenant. No caching — workers call this at
+    /// every task start.
     pub(crate) async fn load_execution_connections_impl(
         &self,
         tenant_id: Uuid,
@@ -372,30 +376,34 @@ impl PgStore {
             .map(|c| format!("c.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let rows = match workflow_id {
-            Some(workflow_id) => {
-                sqlx::query_as::<_, ConnectionRow>(&format!(
-                    "SELECT {prefixed} FROM llm_providers c \
-                     JOIN workflow_llm_providers b ON b.llm_provider_id = c.id AND b.tenant_id = c.tenant_id \
-                     WHERE b.tenant_id = $1 AND b.workflow_id = $2 ORDER BY c.created_at, c.id"
-                ))
-                .bind(tenant_id)
-                .bind(workflow_id)
-                .fetch_all(&self.pool)
-                .await
-            }
-            None => {
-                sqlx::query_as::<_, ConnectionRow>(&format!(
-                    "SELECT {prefixed} FROM llm_providers c \
-                     JOIN run_llm_providers r ON r.llm_provider_id = c.id AND r.tenant_id = c.tenant_id \
-                     WHERE r.tenant_id = $1 AND r.run_id = $2 ORDER BY c.created_at, c.id"
-                ))
-                .bind(tenant_id)
-                .bind(run_id)
-                .fetch_all(&self.pool)
-                .await
-            }
+        let snapshot = sqlx::query_as::<_, ConnectionRow>(&format!(
+            "SELECT {prefixed} FROM llm_providers c \
+             JOIN run_llm_providers r ON r.llm_provider_id = c.id AND r.tenant_id = c.tenant_id \
+             WHERE r.tenant_id = $1 AND r.run_id = $2 ORDER BY c.created_at, c.id"
+        ))
+        .bind(tenant_id)
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if !snapshot.is_empty() {
+            return snapshot
+                .into_iter()
+                .map(ConnectionRow::into_connection)
+                .collect();
         }
+        let Some(workflow_id) = workflow_id else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query_as::<_, ConnectionRow>(&format!(
+            "SELECT {prefixed} FROM llm_providers c \
+             JOIN workflow_llm_providers b ON b.llm_provider_id = c.id AND b.tenant_id = c.tenant_id \
+             WHERE b.tenant_id = $1 AND b.workflow_id = $2 ORDER BY c.created_at, c.id"
+        ))
+        .bind(tenant_id)
+        .bind(workflow_id)
+        .fetch_all(&self.pool)
+        .await
         .map_err(map_sqlx_err)?;
         rows.into_iter()
             .map(ConnectionRow::into_connection)

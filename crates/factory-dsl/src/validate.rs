@@ -226,11 +226,41 @@ fn validate_task_state(
     }
 }
 
+/// A pin must be a well-formed provider ref, and when the model selector
+/// names an explicit provider (`<provider>/<model>`), the pin's kind must
+/// be that provider — pinning an `OpenRouter` connection for a `Bedrock` model
+/// could only ever fail at dispatch, so reject it here.
+fn validate_llm_provider_ref(name: &str, model: &str, pin: &str, issues: &mut Vec<String>) {
+    let Some(pin_kind) = crate::ast::llm_provider_ref_kind(pin) else {
+        issues.push(format!(
+            "state `{name}`: omp_yolo.llm_provider_ref `{pin}` must look like \
+             `<kind>-<12 hex>` (the provider ref from GET /v1/llm-providers)"
+        ));
+        return;
+    };
+    let model_kind = model.split_once('/').and_then(|(prefix, _rest)| {
+        match prefix {
+            "anthropic" | "openai" | "openrouter" | "google" | "bedrock" => Some(prefix),
+            "gemini" => Some("google"),
+            _ => None,
+        }
+    });
+    if let Some(model_kind) = model_kind
+        && model_kind != pin_kind
+    {
+        issues.push(format!(
+            "state `{name}`: omp_yolo.llm_provider_ref kind `{pin_kind}` does not match \
+             omp_yolo.model provider `{model_kind}`"
+        ));
+    }
+}
+
 fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String>) {
     match action {
         TaskAction::OmpYolo {
             prompt,
             model,
+            llm_provider_ref,
             output_schema,
             inputs,
             outputs,
@@ -238,6 +268,9 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
         } => {
             validate_text(name, "omp_yolo.prompt", prompt, issues);
             validate_text(name, "omp_yolo.model", model, issues);
+            if let Some(pin) = llm_provider_ref {
+                validate_llm_provider_ref(name, model, pin, issues);
+            }
             if let Some(schema) = output_schema {
                 validate_text(name, "omp_yolo.output_schema", schema, issues);
             }

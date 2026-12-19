@@ -15,6 +15,11 @@ pub enum HarnessCommand {
         prompt: String,
         /// Required model selector; workflows that omit it never parse.
         model: String,
+        /// Pinned tenant LLM-provider connection (`<kind>-<12 hex>` provider
+        /// ref) this task may bill, when the workflow revision named one.
+        /// Resolution fails closed if the workflow's current binding for
+        /// that kind is a different connection.
+        llm_provider_ref: Option<String>,
         max_cost_usd: CostUsd,
         max_time: Duration,
         output_schema: Option<String>,

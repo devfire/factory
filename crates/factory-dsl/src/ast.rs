@@ -80,6 +80,19 @@ pub enum NetworkPolicy {
     Enabled,
 }
 
+/// The provider kind named by a well-formed LLM provider ref
+/// (`<kind>-<12 lowercase hex>`), or `None` when the shape is wrong.
+/// The kind segment is lowercase ASCII letters (every provider kind).
+#[must_use]
+pub fn llm_provider_ref_kind(pin: &str) -> Option<&str> {
+    let (kind, suffix) = pin.rsplit_once('-')?;
+    let shape_ok = !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_lowercase())
+        && suffix.len() == 12
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    shape_ok.then_some(kind)
+}
+
 /// Action executed by a `Task` state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -92,6 +105,13 @@ pub enum TaskAction {
         /// Omitting it fails workflow parsing (abort before any run starts);
         /// empty values are rejected by validation.
         model: String,
+        /// Optional pin to one exact tenant LLM-provider connection, named
+        /// by its stable provider ref (`<kind>-<12 hex>`, see the
+        /// llm-providers API). When set, the run bills only that connection:
+        /// rebinding the workflow to a different connection of the same kind
+        /// fails the task closed instead of silently billing the new one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        llm_provider_ref: Option<String>,
         #[serde(default)]
         output_schema: Option<String>,
         #[serde(default)]

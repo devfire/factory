@@ -48,6 +48,17 @@ pub struct LlmProviderConnection {
 }
 
 impl LlmProviderConnection {
+    /// Stable, immutable human-readable reference for this connection:
+    /// `<kind>-<first 12 hex of the UUID>`. Derived only from `kind` + `id`
+    /// (both immutable after insert), so it can be pinned from a workflow
+    /// revision (`llm_provider_ref`) and compared against the live binding
+    /// at grant-mint time. Tenant scope always comes from the caller's
+    /// auth context + composite FKs — the ref itself authorizes nothing.
+    #[must_use]
+    pub fn provider_ref(&self) -> String {
+        provider_ref_for(&self.kind, self.id)
+    }
+
     /// Federation connections have no stored secret (`secret_encrypted` and
     /// `key_id` both `None`, enforced by the `0012` CHECK).
     #[must_use]
@@ -102,6 +113,14 @@ pub struct LlmProviderPatch {
     pub config_json: Option<Value>,
     pub local_expires_at: Option<Option<DateTime<Utc>>>,
     pub spend_ceiling_micros_usd: Option<Option<i64>>,
+}
+
+/// Derives the [`LlmProviderConnection::provider_ref`] for a kind + id pair
+/// (binding rows carry only those two fields).
+#[must_use]
+pub fn provider_ref_for(kind: &LlmProviderKind, id: Uuid) -> String {
+    let short: String = id.simple().to_string().chars().take(12).collect();
+    format!("{}-{short}", kind.as_str())
 }
 
 /// One workflow binding row (metadata: which connection, which kind).
@@ -309,8 +328,9 @@ pub trait LlmProviderStore: Send + Sync + 'static {
     ) -> Result<Vec<LlmProviderConnection>, StoreError>;
 
     /// Execution-plane load for the worker (issue #52 Phase 2): full rows
-    /// (including ciphertext) bound to a saved workflow, or snapshotted
-    /// onto an inline run when `workflow_id` is `None`. Tenant-scoped by
+    /// (including ciphertext) from the run's creation-time snapshot;
+    /// legacy saved-workflow runs without a snapshot fall back to the
+    /// workflow's live bindings. Tenant-scoped by
     /// construction — the worker plane is trusted and carries no user
     /// session, so the tenant id comes from the claimed run row, never
     /// from client input. No caching: callers load at task start.

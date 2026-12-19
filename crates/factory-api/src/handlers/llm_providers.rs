@@ -24,13 +24,15 @@ use crate::handlers::ApiJson;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct LlmProviderResponse {
     pub id: Uuid,
+    /// Stable pin for workflow revisions (`llm_provider_ref`): `<kind>-<12 hex of id>`.
+    /// Authorization never comes from the ref; tenant scope comes from auth + composite FKs.
+    pub provider_ref: String,
     pub tenant_id: Uuid,
     pub kind: String,
     pub display_name: String,
     pub key_label: Option<String>,
     pub account_label: Option<String>,
-    /// Non-secret provider config (federation `role_arn`/`region`/`external_id`);
-    /// never carries secret material by construction.
+    /// Non-secret provider config; never carries secret material by construction.
     pub config_json: serde_json::Value,
     pub has_secret: bool,
     pub provider_expires_at: Option<DateTime<Utc>>,
@@ -49,6 +51,7 @@ impl From<&LlmProviderConnection> for LlmProviderResponse {
     fn from(conn: &LlmProviderConnection) -> Self {
         Self {
             id: conn.id,
+            provider_ref: conn.provider_ref(),
             tenant_id: conn.tenant_id,
             kind: conn.kind.as_str().to_owned(),
             display_name: conn.display_name.clone(),
@@ -89,8 +92,7 @@ pub struct PatchLlmProviderRequest {
     /// Present-with-null clears the spend ceiling.
     #[serde(default)]
     pub spend_ceiling_micros_usd: Option<Option<i64>>,
-    /// Non-secret federation config replacement (validated against the
-    /// connection kind's enrollment).
+    /// Non-secret federation config replacement (validated per kind enrollment).
     #[serde(default)]
     pub config_json: Option<serde_json::Value>,
 }

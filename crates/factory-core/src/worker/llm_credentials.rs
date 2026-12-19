@@ -116,11 +116,23 @@ fn ceiling_remaining_micros(conn: &LlmProviderConnection) -> Option<i64> {
 /// budget clamp: the minimum remaining ceiling over in-scope rows
 /// (`None` = no in-scope connection carries a ceiling). An explicit
 /// selector scopes by its provider kind; fuzzy selectors scope to all.
+///
+/// Provider pinning: when the workflow revision pinned an exact
+/// connection (`provider_ref`), only that connection is in scope and a
+/// binding pointing at any other connection of the kind fails closed —
+/// an admin rebinding A→B can therefore never silently bill B under an
+/// A-pinned revision. Saved-workflow tasks whose selector names an
+/// explicit provider kind likewise require a pin whenever a usable
+/// tenant connection of that kind is bound. Inline runs are exempt
+/// (the submitter's `llm_provider_ids` are the run-level pin). The
+/// `Err(String)` is the non-retryable failure message.
 fn plan<'a>(
     rows: &'a [LlmProviderConnection],
     model: Option<&str>,
+    provider_ref: Option<&str>,
+    saved_workflow: bool,
     now: DateTime<Utc>,
-) -> (Vec<&'a LlmProviderConnection>, Option<CostUsd>) {
+) -> Result<(Vec<&'a LlmProviderConnection>, Option<CostUsd>), String> {
     let usable: Vec<&LlmProviderConnection> = rows
         .iter()
         .filter(|conn| {
@@ -129,16 +141,63 @@ fn plan<'a>(
         })
         .collect();
     let selector_kind = model.and_then(selector_provider_kind);
-    let clamp = usable
+    let scoped = if let Some(pin) = provider_ref {
+        let pin_kind = factory_dsl::ast::llm_provider_ref_kind(pin)
+            .ok_or_else(|| format!("malformed llm_provider_ref `{pin}`"))?;
+        if let Some(kind) = selector_kind
+            && kind != pin_kind
+        {
+            return Err(format!(
+                "llm_provider_ref `{pin}` pins kind `{pin_kind}` but the model selector \
+                 names provider `{kind}`"
+            ));
+        }
+        match usable.iter().find(|conn| conn.provider_ref() == pin) {
+            Some(conn) => vec![*conn],
+            None => {
+                return Err(
+                    if rows.iter().any(|conn| conn.provider_ref() == pin) {
+                        format!(
+                            "pinned llm_provider_ref `{pin}` is bound but disabled, \
+                             expired, or spend-exhausted"
+                        )
+                    } else if let Some(other) =
+                        rows.iter().find(|conn| conn.kind.as_str() == pin_kind)
+                    {
+                        format!(
+                            "workflow pins llm_provider_ref `{pin}` but is bound to `{}` \
+                             (kind `{pin_kind}`); refusing to bill the rebound connection — \
+                             publish a new workflow revision pinning the intended \
+                             connection to switch providers",
+                            other.provider_ref()
+                        )
+                    } else {
+                        format!("pinned llm_provider_ref `{pin}` is not bound to this workflow")
+                    },
+                );
+            }
+        }
+    } else if saved_workflow
+        && let Some(kind) = selector_kind
+        && let Some(bound) = usable.iter().find(|conn| conn.kind.as_str() == kind)
+    {
+        return Err(format!(
+            "saved-workflow task with an explicit provider model must pin \
+             llm_provider_ref (bound connection is `{}`); refusing to bill whichever \
+             connection is currently bound",
+            bound.provider_ref()
+        ));
+    } else {
+        usable
+    };
+    let clamp = scoped
         .iter()
-        .filter(|conn| {
-            selector_kind.is_none_or(|kind| conn.kind.as_str() == kind)
-        })
+        .filter(|conn| selector_kind.is_none_or(|kind| conn.kind.as_str() == kind))
         .filter_map(|conn| ceiling_remaining_micros(conn))
         .min()
         .and_then(|micros| CostUsd::try_from_micros(micros).ok())
         .filter(|clamp| !clamp.is_zero());
-    (usable, clamp)
+    Ok((scoped, clamp))
 }
 
 /// Loads, filters, and decrypts the tenant credentials for one task.
@@ -152,6 +211,7 @@ pub(super) async fn resolve_task_credentials(
     deps: &LlmExecutionDeps,
     claimed: &ClaimedTask,
     model: Option<&str>,
+    provider_ref: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<(Vec<LlmCredentialOffer>, Option<CostUsd>), HarnessError> {
     let rows = deps
@@ -163,7 +223,14 @@ pub(super) async fn resolve_task_credentials(
         )
         .await
         .map_err(|err| non_retryable(format!("llm credential load failed: {err}")))?;
-    let (usable, clamp) = plan(&rows, model, now);
+    let (usable, clamp) = plan(
+        &rows,
+        model,
+        provider_ref,
+        claimed.run.workflow_id.is_some(),
+        now,
+    )
+    .map_err(non_retryable)?;
     let mut offers = Vec::with_capacity(usable.len());
     for conn in usable {
         let resolved = deps
@@ -218,6 +285,12 @@ mod tests {
         }
     }
 
+    fn conn_with_id(id: u128, kind: &str) -> LlmProviderConnection {
+        let mut conn = conn(kind, None, 0, true);
+        conn.id = Uuid::from_u128(id);
+        conn
+    }
+
     fn now() -> DateTime<Utc> {
         Utc.timestamp_opt(1_700_000_000, 0).unwrap()
     }
@@ -229,12 +302,64 @@ mod tests {
             conn("anthropic", Some(100), 100, true), // exhausted -> excluded
             conn("openai", None, 0, false),          // disabled -> excluded
         ];
-        let (usable, clamp) = plan(&rows, Some("openrouter/vendor/model"), now());
+        let (usable, clamp) =
+            plan(&rows, Some("openrouter/vendor/model"), None, false, now()).unwrap();
         assert_eq!(usable.len(), 1);
         assert_eq!(clamp, CostUsd::try_from_micros(750_000).ok());
         // Explicit selector naming an unbound kind: no in-scope clamp.
-        let (_, clamp) = plan(&rows, Some("anthropic/claude-x"), now());
+        let (_, clamp) = plan(&rows, Some("anthropic/claude-x"), None, false, now()).unwrap();
         assert_eq!(clamp, None);
+    }
+
+    // High-bit UUIDs: provider refs use the first 12 hex chars, so the
+    // synthetic ids must differ there (sequential small ids would collide).
+    const CONN_A: u128 = 1 << 120;
+    const CONN_B: u128 = 2 << 120;
+
+    #[test]
+    fn plan_pinned_ref_bills_only_the_pinned_connection() {
+        let a = conn_with_id(CONN_A, "bedrock");
+        let pin_a = a.provider_ref();
+        let rows = vec![a, conn_with_id(CONN_B, "bedrock")];
+        let (scoped, _) = plan(
+            &rows,
+            Some("bedrock/amazon.nova-pro-v1:0"),
+            Some(pin_a.as_str()),
+            true,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            scoped.first().map(|conn| conn.id),
+            Some(Uuid::from_u128(CONN_A))
+        );
+    }
+
+    #[test]
+    fn plan_pinned_ref_rejects_rebound_connection() {
+        // Revision pinned connection A; admin rebound the workflow to B.
+        let pin_a = conn_with_id(CONN_A, "bedrock").provider_ref();
+        let rows = vec![conn_with_id(CONN_B, "bedrock")];
+        let err = plan(
+            &rows,
+            Some("bedrock/amazon.nova-pro-v1:0"),
+            Some(pin_a.as_str()),
+            true,
+            now(),
+        )
+        .unwrap_err();
+        assert!(err.contains("refusing to bill"), "{err}");
+    }
+
+    #[test]
+    fn plan_saved_explicit_selector_requires_pin_but_inline_does_not() {
+        let rows = vec![conn_with_id(1, "bedrock")];
+        let err = plan(&rows, Some("bedrock/amazon.nova-pro-v1:0"), None, true, now())
+            .unwrap_err();
+        assert!(err.contains("must pin"), "{err}");
+        let (scoped, _) = plan(&rows, Some("bedrock/amazon.nova-pro-v1:0"), None, false, now())
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
     }
 
     #[test]

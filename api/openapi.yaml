@@ -1891,6 +1891,7 @@ components:
       description: Metadata view of one connection. Deliberately has no secret fields.
       required:
       - id
+      - provider_ref
       - tenant_id
       - kind
       - display_name
@@ -1906,9 +1907,7 @@ components:
           - string
           - "null"
         config_json:
-          description: |-
-            Non-secret provider config (federation `role_arn`/`region`/`external_id`);
-            never carries secret material by construction.
+          description: Non-secret provider config; never carries secret material by construction.
         connected_by_user_id:
           type:
           - string
@@ -1952,6 +1951,11 @@ components:
           - string
           - "null"
           format: date-time
+        provider_ref:
+          type: string
+          description: |-
+            Stable pin for workflow revisions (`llm_provider_ref`): `<kind>-<12 hex of id>`.
+            Authorization never comes from the ref; tenant scope comes from auth + composite FKs.
         spend_ceiling_micros_usd:
           type:
           - integer
@@ -2040,9 +2044,7 @@ components:
       description: Local-policy patch fields only; secret material rotates via relogin.
       properties:
         config_json:
-          description: |-
-            Non-secret federation config replacement (validated against the
-            connection kind's enrollment).
+          description: Non-secret federation config replacement (validated per kind enrollment).
         display_name:
           type:
           - string

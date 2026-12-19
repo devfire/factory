@@ -194,6 +194,7 @@ impl HarnessRunner for BubblewrapRunner {
                 max_cost_usd,
                 max_time,
                 output_schema,
+                ..
             } => build_omp_yolo_argv(
                 OMP_SANDBOX_PATH,
                 prompt,

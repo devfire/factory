@@ -3,7 +3,7 @@
 use chrono::{Duration, TimeZone, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::{AuthContext, ExternalIdentity, IdentityStore, TenantRole};
-use factory_core::ids::{IdempotencyKey, Sha256Hex};
+use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
 use factory_core::llm_crypto::{SecretDecryptionRing, SecretEncryption, canonical_aad};
 use factory_core::llm_provider::{
     LlmProviderKind, LlmProviderStore, NewLlmAuthRequest, NewLlmProviderConnection, ReloginSecret,
@@ -157,6 +157,53 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
         .unwrap();
     assert_eq!(attached.len(), 1);
     assert_eq!(attached[0].id, conn_id);
+
+    // Saved-workflow run creation snapshots bindings: rebinding the
+    // workflow afterwards must not change what the run bills.
+    let saved_run = store
+        .create_run_idempotent_with_llm_providers(
+            &alice,
+            &IdempotencyKey::parse("llm-saved-run-1").unwrap(),
+            &CreateRunRequest {
+                workflow: RunWorkflowSource::Saved {
+                    workflow_id: WorkflowId::from_uuid(wf),
+                    revision: None,
+                },
+                repo_url: "https://github.com/org/repo.git".to_owned(),
+                base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                prompt: "p".to_owned(),
+                verify_command: vec![],
+                limits: RunLimits::default(),
+            },
+            &[],
+            now(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    store
+        .unbind_workflow_llm_provider(&alice, wf, conn_id, now())
+        .await
+        .unwrap();
+    store
+        .bind_workflow_llm_provider(&alice, wf, second, now())
+        .await
+        .unwrap();
+    let loaded = store
+        .load_execution_connections(alice.tenant_id, Some(wf), saved_run.id.as_uuid())
+        .await
+        .unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, conn_id, "run snapshot must win over live binding");
+    // Restore the original binding for the cascade assertions below.
+    store
+        .unbind_workflow_llm_provider(&alice, wf, second, now())
+        .await
+        .unwrap();
+    store
+        .bind_workflow_llm_provider(&alice, wf, conn_id, now())
+        .await
+        .unwrap();
 
     // Foreign ids 404 at validation; duplicate kinds conflict.
     assert!(matches!(

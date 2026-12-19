@@ -138,6 +138,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                 HarnessCommand::OmpYolo {
                     prompt: "say hi".to_owned(),
                     model: "anthropic/claude-sonnet-4-5".to_owned(),
+                    llm_provider_ref: None,
                     max_cost_usd: CostUsd::from_usd_whole(5),
                     max_time: Duration::from_secs(120),
                     output_schema: None,

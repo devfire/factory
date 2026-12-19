@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
+use factory_core::llm_provider::LlmProviderKind;
 use factory_core::ids::{IdempotencyKey, RevisionId, RunId, TaskId};
 use factory_core::model::{
     CostUsd, CreateRunRequest, IdempotentOutcome, RunStatus, RunWorkflowSource, WorkflowRun,
@@ -78,6 +79,33 @@ impl PgStore {
                 })
             })
             .transpose()?;
+
+        // Snapshot a saved workflow's current LLM bindings onto the run
+        // (in this transaction) so a later admin rebind cannot change
+        // which connection an in-flight run bills. Inline runs already
+        // snapshot the submitter's explicit `llm_provider_ids`.
+        let mut validated_llm = validated_llm;
+        if let Some(saved_workflow_id) = workflow_id {
+            let bound = sqlx::query_as::<_, (uuid::Uuid, String)>(
+                "SELECT llm_provider_id, kind FROM workflow_llm_providers \
+                 WHERE tenant_id = $1 AND workflow_id = $2 ORDER BY created_at, llm_provider_id",
+            )
+            .bind(auth.tenant_id)
+            .bind(saved_workflow_id.as_uuid())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            for (llm_provider_id, kind) in bound {
+                validated_llm.push((
+                    llm_provider_id,
+                    LlmProviderKind::parse(&kind).map_err(|e| StoreError::Decode {
+                        entity: "workflow_llm_providers",
+                        message: e.to_string(),
+                        source: Some(Box::new(e)),
+                    })?,
+                ));
+            }
+        }
 
         let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&workflow_yaml)?;
         let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;

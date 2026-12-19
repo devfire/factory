@@ -98,6 +98,37 @@ states:
 }
 
 #[test]
+fn llm_provider_ref_must_be_well_formed_and_match_model_provider() {
+    let pinned = |model: &str, pin: &str| {
+        format!(
+            r#"
+version: "1"
+name: pinned
+start_at: Plan
+states:
+  Plan:
+    type: task
+    action:
+      kind: omp_yolo
+      model: "{model}"
+      llm_provider_ref: "{pin}"
+      prompt: "plan"
+    end: true
+"#
+        )
+    };
+    // Matching kind pins cleanly.
+    assert!(parse_and_validate(&pinned("bedrock/amazon.nova-pro-v1:0", "bedrock-0123456789ab")).is_ok());
+    // Pinning a different kind than the model's provider is rejected.
+    let err = parse_and_validate(&pinned("bedrock/amazon.nova-pro-v1:0", "openrouter-0123456789ab"))
+        .unwrap_err();
+    assert!(err.to_string().contains("does not match"), "{err}");
+    // Malformed refs are rejected.
+    let err = parse_and_validate(&pinned("bedrock/amazon.nova-pro-v1:0", "bedrock-XYZ")).unwrap_err();
+    assert!(err.to_string().contains("must look like"), "{err}");
+}
+
+#[test]
 fn rejects_path_traversal_in_artifact_refs() {
     let bad_artifact = r#"
 version: "1"

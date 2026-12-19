@@ -112,11 +112,19 @@ pub(super) async fn execute_dsl_task_state(
     // harness-error path as non-retryable errors.
     let mut req = req;
     let credential_error = match (&deps.llm, &req.command) {
-        (Some(llm), HarnessCommand::OmpYolo { model, .. }) => {
+        (
+            Some(llm),
+            HarnessCommand::OmpYolo {
+                model,
+                llm_provider_ref,
+                ..
+            },
+        ) => {
             match super::llm_credentials::resolve_task_credentials(
                 llm,
                 claimed,
                 Some(model),
+                llm_provider_ref.as_deref(),
                 deps.clock.now(),
             )
             .await

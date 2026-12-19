@@ -117,6 +117,7 @@ pub async fn build_task_harness_request(
         TaskAction::OmpYolo {
             prompt,
             model,
+            llm_provider_ref,
             output_schema,
             workspace,
             network,
@@ -168,6 +169,7 @@ pub async fn build_task_harness_request(
                 command: HarnessCommand::OmpYolo {
                     prompt: rendered_prompt,
                     model: model.clone(),
+                    llm_provider_ref: llm_provider_ref.clone(),
                     max_cost_usd: remaining_budget,
                     max_time: step_timeout,
                     output_schema: output_schema.clone(),

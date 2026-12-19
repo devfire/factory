@@ -92,6 +92,11 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     assert!(!text.contains("ciphertext-bytes"), "secret material leaked: {text}");
     assert!(!text.contains("secret_encrypted"), "ciphertext field leaked: {text}");
     assert_eq!(body["llm_providers"][0]["has_secret"], true);
+    let expected_ref = format!(
+        "openrouter-{}",
+        conn_id.simple().to_string().chars().take(12).collect::<String>()
+    );
+    assert_eq!(body["llm_providers"][0]["provider_ref"], expected_ref);
 
     // Cross-tenant: bob gets 404 (never 403) and an empty list.
     let (status, _) = request(
