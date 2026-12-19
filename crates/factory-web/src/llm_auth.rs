@@ -31,6 +31,7 @@ use crate::auth::{
     clear_state_cookie_value, cookie_named, csrf_token_for, mint_session_id, request_is_https,
     safe_next, state_cookie_value, tokens_match,
 };
+use crate::origin::effective_authority;
 
 #[derive(Debug, Deserialize)]
 pub struct LlmConnectForm {
@@ -62,12 +63,19 @@ fn callback_url(headers: &HeaderMap, kind: &str) -> Option<Url> {
     } else {
         "http"
     };
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .filter(|h| !h.is_empty())
-        .unwrap_or("127.0.0.1");
-    Url::parse(&format!("{scheme}://{host}/auth/llm/{kind}/callback")).ok()
+    let authority = effective_authority(headers);
+    let host = authority.as_deref().unwrap_or("127.0.0.1");
+    let expected_path = format!("/auth/llm/{kind}/callback");
+    let url = Url::parse(&format!("{scheme}://{host}{expected_path}")).ok()?;
+    if url.path() != expected_path
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url)
 }
 
 fn default_display_name(kind: &str) -> String {
@@ -415,4 +423,70 @@ async fn persist_minted(
         )
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderName;
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn callback_url_uses_effective_authority_and_rejects_injection() {
+        let forwarded_host = callback_url(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "factory.example.com"),
+                ("x-forwarded-port", "8443"),
+                ("x-forwarded-proto", "https"),
+            ]),
+            "openrouter",
+        );
+        assert_eq!(
+            forwarded_host.as_ref().map(Url::as_str),
+            Some("https://factory.example.com:8443/auth/llm/openrouter/callback")
+        );
+
+        let rfc7239 = callback_url(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("forwarded", "for=203.0.113.1;host=\"proxy.example.com\""),
+                ("x-forwarded-proto", "https"),
+            ]),
+            "openrouter",
+        );
+        assert_eq!(
+            rfc7239.as_ref().map(Url::as_str),
+            Some("https://proxy.example.com/auth/llm/openrouter/callback")
+        );
+
+        let raw_host = callback_url(&headers_with(&[("host", "localhost:8888")]), "openrouter");
+        assert_eq!(
+            raw_host.as_ref().map(Url::as_str),
+            Some("http://localhost:8888/auth/llm/openrouter/callback")
+        );
+
+        let default_host = callback_url(&HeaderMap::new(), "openrouter");
+        assert_eq!(
+            default_host.as_ref().map(Url::as_str),
+            Some("http://127.0.0.1/auth/llm/openrouter/callback")
+        );
+
+        for bad in ["evil.example/path?", "user@evil.example"] {
+            assert!(
+                callback_url(&headers_with(&[("x-forwarded-host", bad)]), "openrouter").is_none(),
+                "must reject smuggled authority {bad:?}"
+            );
+        }
+    }
 }
