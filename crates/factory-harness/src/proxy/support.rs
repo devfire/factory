@@ -56,7 +56,9 @@ pub fn render_models_yml(proxy_base_url: &str, token: &str, providers: &[Provide
 /// (issue #52 Phase 2: scope resolution fails closed).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GrantScopeError {
-    #[error("no LLM providers are bound for this task")]
+    #[error(
+        "no LLM providers are bound for this task: bind a tenant LLM provider connection to the workflow with `factory workflow bind-llm <workflow> --provider <kind>` (or pass it on an inline run; the worker needs FACTORY_SECRET_DECRYPTION_KEYS), or restart the worker with FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true and a provider key in its environment (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY — loopback `factory dev` trusts these by default) — keys set only in the `factory run` client shell are not visible to the worker"
+    )]
     NoProvidersBound,
     #[error("LLM provider `{provider}` named by model selector `{model}` is not bound for this task")]
     UnboundProvider { provider: Provider, model: String },

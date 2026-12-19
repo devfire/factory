@@ -30,7 +30,7 @@ pub(crate) struct RunCmdArgs {
 pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
     let token = crate::credentials::load()
         .context("no stored CLI session token; run `factory login` first")?;
-    FactoryClient::new(&api.api_url, SecretString::from(token))
+    FactoryClient::new(&api.resolved_api_url(), SecretString::from(token))
         .context("failed to initialize control-plane API client")
 }
 
@@ -43,13 +43,14 @@ fn poll_interval(secs: i64) -> std::time::Duration {
 /// `factory login` — OAuth device flow: request a code, print the
 /// verification URL + user code, poll until approved, store the token.
 pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
-    let client = FactoryClient::anonymous(&api.api_url)
+    let client = FactoryClient::anonymous(&api.resolved_api_url())
         .context("failed to initialize control-plane API client")?;
     let code = client
         .device_code()
         .await
         .context("failed to request device code")?;
-    let base = api.api_url.trim_end_matches('/');
+    let api_url = api.resolved_api_url();
+    let base = api_url.trim_end_matches('/');
     println!(
         "Open this URL in your browser to approve:\n  {base}{}",
         code.verification_uri

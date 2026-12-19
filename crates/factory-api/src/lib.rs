@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod client;
 pub mod client_auth;
+mod client_llm;
 mod client_workflows;
 pub mod dto;
 pub mod error;

@@ -71,6 +71,30 @@ pub(crate) enum WorkflowCommand {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// Bind an LLM provider connection to a workflow (tenant admin).
+    /// `--provider` accepts a connection UUID, its provider ref
+    /// (`<kind>-<12 hex>`, shown in the Web UI), or a kind (`openrouter`)
+    /// when exactly one enabled connection of that kind exists.
+    BindLlm {
+        /// Workflow UUID or exact active name.
+        target: String,
+        /// LLM provider connection UUID, provider ref, or kind.
+        #[arg(long)]
+        provider: String,
+    },
+    /// Unbind an LLM provider connection from a workflow (tenant admin).
+    UnbindLlm {
+        /// Workflow UUID or exact active name.
+        target: String,
+        /// LLM provider connection UUID, provider ref, or kind.
+        #[arg(long)]
+        provider: String,
+    },
+    /// List a workflow's bound LLM provider connections.
+    LlmBindings {
+        /// Workflow UUID or exact active name.
+        target: String,
+    },
 }
 
 pub(crate) async fn resolve_workflow_id(client: &FactoryClient, target: &str) -> Result<Uuid> {
@@ -85,6 +109,60 @@ pub(crate) async fn resolve_workflow_id(client: &FactoryClient, target: &str) ->
         [wf] => Ok(wf.id),
         [] => bail!("no active workflow named `{target}`"),
         _ => bail!("multiple active workflows named `{target}`; pass a UUID instead"),
+    }
+}
+
+/// Resolves a `--provider` argument (UUID, provider ref, or unique enabled
+/// kind) to a connection id in the caller's tenant, listing what exists
+/// when the argument matches nothing (or too much).
+async fn resolve_llm_provider_id(client: &FactoryClient, provider: &str) -> Result<Uuid> {
+    let resp = client
+        .list_llm_providers()
+        .await
+        .context("failed to list LLM provider connections")?;
+    let described = resp
+        .llm_providers
+        .iter()
+        .map(|p| {
+            format!(
+                "{} ({}, {})",
+                p.provider_ref,
+                p.kind,
+                if p.enabled { "enabled" } else { "disabled" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Ok(id) = Uuid::parse_str(provider) {
+        return match resp.llm_providers.iter().find(|p| p.id == id) {
+            Some(_) => Ok(id),
+            None => bail!(
+                "no LLM provider connection {id} in this tenant; available: {described}"
+            ),
+        };
+    }
+    if let Some(conn) = resp.llm_providers.iter().find(|p| p.provider_ref == provider) {
+        return Ok(conn.id);
+    }
+    let by_kind: Vec<_> = resp
+        .llm_providers
+        .iter()
+        .filter(|p| p.enabled && p.kind.eq_ignore_ascii_case(provider))
+        .collect();
+    match by_kind.as_slice() {
+        [conn] => Ok(conn.id),
+        [] => bail!(
+            "no enabled LLM provider connection matching `{provider}`; \
+             connect one at /ui/llm-providers first. Available: {described}"
+        ),
+        many => bail!(
+            "multiple enabled `{provider}` connections; pass a UUID or provider ref. \
+             Matching: {}",
+            many.iter()
+                .map(|p| p.provider_ref.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -186,6 +264,38 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .list_workflow_revisions(id, limit)
                 .await
                 .context("failed to list workflow revisions")?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        WorkflowCommand::BindLlm { target, provider } => {
+            let workflow_id = resolve_workflow_id(&client, &target).await?;
+            let provider_id = resolve_llm_provider_id(&client, &provider).await?;
+            let resp = client
+                .bind_workflow_llm_provider(workflow_id, provider_id)
+                .await
+                .context(
+                    "failed to bind LLM provider to workflow (tenant admin required; \
+                     one connection per provider kind — unbind the current one first)",
+                )?;
+            println!(
+                "bound {} connection {provider_id} to workflow {workflow_id}",
+                resp.kind
+            );
+        }
+        WorkflowCommand::UnbindLlm { target, provider } => {
+            let workflow_id = resolve_workflow_id(&client, &target).await?;
+            let provider_id = resolve_llm_provider_id(&client, &provider).await?;
+            client
+                .unbind_workflow_llm_provider(workflow_id, provider_id)
+                .await
+                .context("failed to unbind LLM provider from workflow (tenant admin required)")?;
+            println!("unbound connection {provider_id} from workflow {workflow_id}");
+        }
+        WorkflowCommand::LlmBindings { target } => {
+            let id = resolve_workflow_id(&client, &target).await?;
+            let resp = client
+                .list_workflow_llm_bindings(id)
+                .await
+                .context("failed to list workflow LLM bindings")?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }

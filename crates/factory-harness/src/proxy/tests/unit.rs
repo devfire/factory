@@ -91,6 +91,18 @@ fn grant_scope_fails_closed_on_unbound_provider() {
         resolve_grant_scope(Some("openrouter/vendor/model"), &[]),
         Err(GrantScopeError::NoProvidersBound)
     );
+    // The operator-facing message must name both remediation paths, not
+    // just restate the failure (regression: local `factory run` failed
+    // with only "no LLM providers are bound for this task").
+    let message = GrantScopeError::NoProvidersBound.to_string();
+    assert!(
+        message.contains("FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED"),
+        "{message}"
+    );
+    assert!(
+        message.contains("FACTORY_SECRET_DECRYPTION_KEYS"),
+        "{message}"
+    );
 }
 
 #[test]

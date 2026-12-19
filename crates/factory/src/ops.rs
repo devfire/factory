@@ -223,6 +223,11 @@ fn build_worker(
     opts: WorkerArgs,
     store: Arc<PgStore>,
     clock: Arc<SystemClock>,
+    // True only for `factory dev` bound to loopback: local single-operator
+    // mode trusts worker-env LLM keys by default (below), so the local
+    // flow is just `OPENROUTER_API_KEY=… factory dev`. Standalone
+    // `factory worker` never inherits this.
+    dev_loopback: bool,
 ) -> Result<(Worker, WorkerId)> {
     let wid_raw = opts
         .worker_id
@@ -266,19 +271,57 @@ fn build_worker(
     // explicit single-trusted-tenant opt-in — mirroring the forge gate
     // below. Tenant-bound connections always take priority per task;
     // env globals only fill providers the tenant did not bind.
-    bwrap_cfg.proxy_providers = if global_llm_providers_trusted() {
-        warn!(
-            "FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true: worker-environment LLM provider keys \
-             enabled for all tenants — only safe for single-trusted-tenant deployments"
-        );
-        Some(factory_harness::ProviderConfig::from_env())
+    let llm_trusted_env = std::env::var("FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED").ok();
+    let global_trusted = resolve_global_llm_trusted(llm_trusted_env.as_deref(), dev_loopback);
+    bwrap_cfg.proxy_providers = if global_trusted {
+        if dev_loopback && llm_trusted_env.is_none() {
+            warn!(
+                "factory dev (loopback): trusting worker-environment LLM provider keys by \
+                 default — set FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=false to disable. Keys are \
+                 usable by any admitted tenant; only safe for single-operator local dev"
+            );
+        } else {
+            warn!(
+                "FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true: worker-environment LLM provider keys \
+                 enabled for all tenants — only safe for single-trusted-tenant deployments"
+            );
+        }
+        let env_configs = factory_harness::ProviderConfig::from_env();
+        if env_configs.is_empty() {
+            warn!(
+                "FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true but no provider key found in the \
+                 worker environment (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, \
+                 GEMINI_API_KEY); omp_yolo tasks will fail closed"
+            );
+        }
+        Some(env_configs)
     } else {
         info!(
             "global LLM env providers disabled (fail-closed): set \
-             FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true only for single-trusted-tenant deployments"
+             FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true only for single-trusted-tenant deployments \
+             (loopback `factory dev` trusts worker-env keys by default)"
         );
         Some(Vec::new())
     };
+    // Fail loud at startup, not per-task, when neither credential source
+    // can ever resolve: tenant-bound connections need the decryption
+    // ring (or Bedrock federation) below; env globals need the opt-in
+    // above plus a key in this process's environment.
+    let has_env_llm = bwrap_cfg
+        .proxy_providers
+        .as_ref()
+        .is_some_and(|configs| !configs.is_empty());
+    let has_tenant_llm = llm_ring.is_some() || federated_source.is_some();
+    if !has_env_llm && !has_tenant_llm {
+        warn!(
+            "no LLM credential source configured for this worker: omp_yolo tasks will fail \
+             with 'no LLM providers are bound for this task'. Either bind a tenant LLM \
+             provider connection (worker needs FACTORY_SECRET_DECRYPTION_KEYS) or, for \
+             single-trusted-tenant local runs, restart with \
+             FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true and e.g. OPENROUTER_API_KEY in this \
+             worker/dev process's environment (not only in the `factory run` client shell)"
+        );
+    }
     // Brokered forge access (issue #11): worker-only env tokens; serve
     // never constructs this. Phase-2 gate: one worker-wide token per
     // host would let any tenant's run push/open PRs against any repo,
@@ -371,13 +414,15 @@ fn sts_caller_from_env() -> anyhow::Result<
     }
 }
 
-/// Whether deployment-global env LLM provider keys are explicitly trusted.
-fn global_llm_providers_trusted() -> bool {
-    parse_global_forge_trusted(
-        std::env::var("FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED")
-            .ok()
-            .as_deref(),
-    )
+/// Whether deployment-global env LLM provider keys are trusted for this
+/// worker. An explicit `FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED` value always
+/// wins (parsed strictly: only `true`, case-insensitive); unset defaults
+/// to trusted only in loopback `factory dev`, fail-closed elsewhere.
+fn resolve_global_llm_trusted(env_value: Option<&str>, dev_loopback: bool) -> bool {
+    match env_value {
+        Some(value) => parse_global_forge_trusted(Some(value)),
+        None => dev_loopback,
+    }
 }
 
 /// Whether deployment-global forge tokens are explicitly trusted.
@@ -466,7 +511,8 @@ pub(crate) async fn run_dev(
         cancel.clone(),
     )?;
     let worker_drain_timeout = Duration::from_secs(worker_opts.worker_drain_timeout_secs);
-    let (worker, wid) = build_worker(worker_opts, store, clock)?;
+    let dev_loopback = serve_opts.bind.ip().is_loopback();
+    let (worker, wid) = build_worker(worker_opts, store, clock, dev_loopback)?;
     let listener = TcpListener::bind(serve_opts.bind)
         .await
         .with_context(|| format!("failed to bind {}", serve_opts.bind))?;
@@ -520,7 +566,7 @@ pub(crate) async fn run_worker(
     opts: WorkerArgs,
 ) -> Result<()> {
     let store = connect_pg_store(database_url, auto_migrate).await?;
-    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock))?;
+    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false)?;
     let cancel = CancellationToken::new();
     spawn_shutdown_signal_listener(cancel.clone());
 
@@ -569,7 +615,7 @@ fn spawn_shutdown_signal_listener(cancel: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_global_forge_trusted;
+    use super::{parse_global_forge_trusted, resolve_global_llm_trusted};
 
     #[test]
     fn global_forge_trusted_requires_explicit_true() {
@@ -580,5 +626,17 @@ mod tests {
         assert!(!parse_global_forge_trusted(Some("yes")));
         assert!(parse_global_forge_trusted(Some("true")));
         assert!(parse_global_forge_trusted(Some(" TRUE ")));
+    }
+
+    #[test]
+    fn global_llm_trusted_defaults_only_for_loopback_dev() {
+        // Unset: loopback dev trusts env keys, standalone worker does not.
+        assert!(resolve_global_llm_trusted(None, true));
+        assert!(!resolve_global_llm_trusted(None, false));
+        // Explicit values always win, in both modes.
+        assert!(!resolve_global_llm_trusted(Some("false"), true));
+        assert!(!resolve_global_llm_trusted(Some(""), true));
+        assert!(resolve_global_llm_trusted(Some("true"), false));
+        assert!(resolve_global_llm_trusted(Some(" TRUE "), true));
     }
 }
