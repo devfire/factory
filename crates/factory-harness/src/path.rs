@@ -4,6 +4,59 @@ use nix::fcntl::OFlag;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+/// Reads an existing regular file with `O_NONBLOCK | O_NOFOLLOW` and a strict
+/// `max_bytes` cap (`MAX + 1` read, rejecting oversize files instead of truncating).
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits())
+        .open(path)
+        .map_err(BoundedReadError::Io)?;
+    if !file.metadata().map_err(BoundedReadError::Io)?.is_file() {
+        return Err(BoundedReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(cap)
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
+/// Reads an async stream up to `max_bytes`, rejecting oversize streams instead of truncating.
+pub(crate) async fn read_bounded_async<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    reader
+        .take(cap)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(buf)
+}
 
 /// Reads an artifact file from `base_dir` safely:
 /// 1. Validates `rel` contains only `Component::Normal` (enforced by `RelativeArtifactPath`).
@@ -34,33 +87,13 @@ pub fn read_bounded_artifact(
     if !canonical_target.starts_with(&canonical_base) {
         return Err(invalid());
     }
-    // Open the canonical path with `O_NONBLOCK` (a FIFO would otherwise
-    // block `open` until a writer appears, stalling the caller thread) and
-    // `O_NOFOLLOW` (the final component must not be a symlink), then verify
-    // via fstat on the open fd that it is a regular file. The child has
-    // already been reaped and `base_dir` is a private scratch dir, so the
-    // canonicalize-to-open window cannot be raced by a sandboxed process;
-    // the flags + fstat close the remaining FIFO/symlink cases regardless.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits())
-        .open(&canonical_target)
-        .map_err(|_| invalid())?;
-    if !file.metadata().map_err(|_| invalid())?.is_file() {
-        return Err(invalid());
-    }
-    let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut buf = Vec::new();
-    file.take(cap)
-        .read_to_end(&mut buf)
-        .map_err(|_| invalid())?;
-    if buf.len() > max_bytes {
-        return Err(DomainError::ArtifactTooLarge {
+    read_bounded_file(&canonical_target, max_bytes).map_err(|err| match err {
+        BoundedReadError::Io(_) => invalid(),
+        BoundedReadError::TooLarge => DomainError::ArtifactTooLarge {
             path: rel.as_str(),
             max_bytes,
-        });
-    }
-    Ok(buf)
+        },
+    })
 }
 
 /// Safely writes an input file inside `base_dir`, creating parent directories inside `base_dir`.

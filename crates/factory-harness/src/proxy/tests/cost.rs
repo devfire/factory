@@ -1,6 +1,5 @@
 use super::*;
-use crate::proxy::pricing::{price_usage_micros, pricing_for};
-use crate::proxy::response::extract_response_usage;
+use crate::proxy::response::{extract_response_usage, price_usage_micros, pricing_for};
 
 #[tokio::test]
 async fn priced_tokens_become_authoritative_known_cost() {

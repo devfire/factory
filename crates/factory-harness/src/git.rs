@@ -1,12 +1,9 @@
 use crate::forge::GitAuth;
+use crate::path::{read_bounded_async, read_bounded_file};
 use factory_core::error::HarnessError;
-use nix::fcntl::OFlag;
-use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 /// Git isolation: host git dir lives outside the sandbox-bound worktree
@@ -156,8 +153,9 @@ fn git_config_has_credentialed_remote(config: &str) -> bool {
 /// Bounded read (`O_NONBLOCK|O_NOFOLLOW`, regular file, `MAX+1`), never
 /// the sandbox-writable worktree `.git`, no `gitdir:` following.
 fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
-    let config = read_bounded_file(&host_git_dir(worktree).join("config"))
-        .map_err(|()| unreadable_git_config())?;
+    let bytes = read_bounded_file(&host_git_dir(worktree).join("config"), MAX_CONFIG_BYTES)
+        .map_err(|_| unreadable_git_config())?;
+    let config = String::from_utf8_lossy(&bytes);
     if git_config_has_credentialed_remote(&config) {
         return Err(HarnessError::WorkspaceFailed {
             message: ".git/config contains a credentialed remote URL".to_owned(),
@@ -166,24 +164,6 @@ fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
         });
     }
     Ok(())
-}
-
-fn read_bounded_file(path: &Path) -> Result<String, ()> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits())
-        .open(path)
-        .map_err(|_| ())?;
-    if !file.metadata().map_err(|_| ())?.is_file() {
-        return Err(());
-    }
-    let cap = u64::try_from(MAX_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut buf = Vec::new();
-    file.take(cap).read_to_end(&mut buf).map_err(|_| ())?;
-    if buf.len() > MAX_CONFIG_BYTES {
-        return Err(());
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn unreadable_git_config() -> HarnessError {
@@ -329,13 +309,7 @@ pub async fn publish_revision(
 }
 
 async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(r: R) -> Result<Vec<u8>, ()> {
-    let cap = u64::try_from(MAX_GIT_OUTPUT.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut buf = Vec::new();
-    r.take(cap).read_to_end(&mut buf).await.map_err(|_| ())?;
-    if buf.len() > MAX_GIT_OUTPUT {
-        return Err(());
-    }
-    Ok(buf)
+    read_bounded_async(r, MAX_GIT_OUTPUT).await.map_err(|_| ())
 }
 
 /// Spawned git: deadline + `kill_on_drop` + bounded output capture.

@@ -4,11 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::ProxyState;
-use super::connect::handle_connect;
-use super::grant::grant_for;
-use super::provider::Provider;
+use super::egress::handle_connect;
+use super::grant::{InFlightGuard, grant_for};
+use super::provider::{BedrockAuth, Provider, ProviderConfig};
 use super::response::pump_body;
-use super::usage::InFlightGuard;
 
 /// Maximum LLM request body the proxy buffers to inspect the `model` field.
 /// Deliberate hard cap: LLM contexts can be a few MiB, not tens of MiB.
@@ -135,11 +134,77 @@ fn allowlist_rejection(body_json: Option<&serde_json::Value>, allowed: &str) -> 
     (!models.iter().all(|model| *model == allowed)).then_some(StatusCode::FORBIDDEN)
 }
 
+/// Builds upstream request headers: strips credential, hop-by-hop,
+/// `accept-encoding`, and OpenAI org/project headers, then injects the
+/// real provider credential.
+fn build_upstream_headers(
+    headers: &HeaderMap,
+    provider: Provider,
+    config: &ProviderConfig,
+) -> HeaderMap {
+    let connection_headers = connection_header_names(headers);
+    let mut upstream_headers = HeaderMap::new();
+    for (name, value) in headers {
+        let lower = name.as_str();
+        // `accept-encoding` is stripped too: the proxy client cannot
+        // decompress (no gzip/brotli/deflate features), so a compressed
+        // upstream response would pass through unpriced. Forcing identity
+        // keeps usage parsing (and the sandbox client) on plain bytes.
+        if Provider::is_credential_header(lower)
+            || is_hop_by_hop_header(lower)
+            || lower == "accept-encoding"
+            || connection_headers.iter().any(|listed| listed == lower)
+            || matches!(lower, "openai-organization" | "openai-project")
+        {
+            continue;
+        }
+        upstream_headers.append(name.clone(), value.clone());
+    }
+    provider.inject_auth(&mut upstream_headers, &config.api_key);
+    upstream_headers
+}
+
+/// SigV4-signs a Bedrock request in-place with the grant's federated credentials.
+fn sign_bedrock_request(
+    method: &Method,
+    url: &url::Url,
+    upstream_headers: &mut HeaderMap,
+    body_bytes: &[u8],
+    bedrock: &BedrockAuth,
+) {
+    let header_pairs: Vec<(String, String)> = upstream_headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+    let signed = factory_core::llm_bedrock::sigv4_sign_headers(
+        method.as_str(),
+        url,
+        &header_pairs,
+        body_bytes,
+        &bedrock.caller_credentials(),
+        &bedrock.region,
+        "bedrock",
+        now,
+    );
+    for (name, value) in signed {
+        if let (Ok(header_name), Ok(header_value)) = (
+            axum::http::HeaderName::from_bytes(name.as_bytes()),
+            axum::http::HeaderValue::from_str(&value),
+        ) {
+            upstream_headers.insert(header_name, header_value);
+        }
+    }
+}
+
 /// Request path for per-task Unix sockets only. The socket's grant
 /// (`digest`) implicitly authenticates every connection on it; there is no
 /// token-header auth and no shared TCP listener.
-// Cohesive route/auth/cap/forward sequence for one request; splitting it would scatter per-request grant state across helpers.
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn process_request(
     state: Arc<ProxyState>,
     digest: [u8; 32],
@@ -263,30 +328,7 @@ pub(crate) async fn process_request(
     url.set_path(&format!("{}/{}", url.path().trim_end_matches('/'), rest));
     url.set_query(strip_api_key_query(parts.uri.query()).as_deref());
 
-    // Hop-by-hop headers (plus any header named in Connection) and the
-    // OpenAI org/project switchers never reach the upstream: the proxy
-    // bills the host key, so the sandbox must not pick the billed
-    // org/project. Duplicate headers are appended, never collapsed.
-    // (openai-organization / openai-project strip: billed-org switching.)
-    let connection_headers = connection_header_names(&parts.headers);
-    let mut upstream_headers = HeaderMap::new();
-    for (name, value) in &parts.headers {
-        let lower = name.as_str();
-        // `accept-encoding` is stripped too: the proxy client cannot
-        // decompress (no gzip/brotli/deflate features), so a compressed
-        // upstream response would pass through unpriced. Forcing identity
-        // keeps usage parsing (and the sandbox client) on plain bytes.
-        if Provider::is_credential_header(lower)
-            || is_hop_by_hop_header(lower)
-            || lower == "accept-encoding"
-            || connection_headers.iter().any(|listed| listed == lower)
-            || matches!(lower, "openai-organization" | "openai-project")
-        {
-            continue;
-        }
-        upstream_headers.append(name.clone(), value.clone());
-    }
-    provider.inject_auth(&mut upstream_headers, &config.api_key);
+    let mut upstream_headers = build_upstream_headers(&parts.headers, provider, config);
     // Bedrock (Phase 3): SigV4-sign with this grant's federated
     // credentials — the signature covers method, URL (incl. query),
     // headers, and body hash, so it can only be computed per request.
@@ -294,34 +336,13 @@ pub(crate) async fn process_request(
         let Some(bedrock) = &config.bedrock else {
             return error_response(StatusCode::BAD_GATEWAY, "provider not configured");
         };
-        let header_pairs: Vec<(String, String)> = upstream_headers
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    value.to_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect();
-        let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
-        let signed = factory_core::llm_bedrock::sigv4_sign_headers(
-            parts.method.as_str(),
+        sign_bedrock_request(
+            &parts.method,
             &url,
-            &header_pairs,
+            &mut upstream_headers,
             &body_bytes,
-            &bedrock.caller_credentials(),
-            &bedrock.region,
-            "bedrock",
-            now,
+            bedrock,
         );
-        for (name, value) in signed {
-            if let (Ok(header_name), Ok(header_value)) = (
-                axum::http::HeaderName::from_bytes(name.as_bytes()),
-                axum::http::HeaderValue::from_str(&value),
-            ) {
-                upstream_headers.insert(header_name, header_value);
-            }
-        }
     }
 
     let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {

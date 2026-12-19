@@ -1,7 +1,7 @@
 use crate::forge::HttpForgeBroker;
 use crate::git;
 use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
-use crate::path::{read_bounded_artifact, write_input_file};
+use crate::path::{BoundedReadError, read_bounded_artifact, read_bounded_async, write_input_file};
 use crate::proxy::{
     CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, Provider, ProviderConfig,
     TokenGuard, reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
@@ -20,7 +20,7 @@ use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tempfile::tempdir;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
@@ -881,7 +881,19 @@ fn spawn_bounded_reader<R: AsyncRead + Unpin + Send + 'static>(
 ) -> tokio::task::JoinHandle<Result<Vec<u8>, HarnessError>> {
     tokio::spawn(async move {
         match handle {
-            Some(r) => read_bounded_stream(r, MAX_STREAM_BYTES).await,
+            Some(r) => read_bounded_async(r, MAX_STREAM_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedReadError::Io(e) => HarnessError::LaunchFailed {
+                        message: format!("failed reading harness stream: {e}"),
+                        retryable: false,
+                        cost_usd: None,
+                    },
+                    BoundedReadError::TooLarge => HarnessError::OutputTooLarge {
+                        max_bytes: MAX_STREAM_BYTES,
+                        cost_usd: None,
+                    },
+                }),
             None => Ok(Vec::new()),
         }
     })
@@ -963,26 +975,7 @@ async fn kill_and_reap(child: &mut tokio::process::Child) {
     }
 }
 
-async fn read_bounded_stream<R: AsyncRead + Unpin>(
-    reader: R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, HarnessError> {
-    let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut buf = Vec::new();
-    reader
-        .take(cap)
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| HarnessError::LaunchFailed {
-            message: format!("failed reading harness stream: {e}"),
-            retryable: false,
-            cost_usd: None,
-        })?;
-    if buf.len() > max_bytes {
-        return Err(HarnessError::OutputTooLarge { max_bytes, cost_usd: None });
-    }
-    Ok(buf)
-}
+
 
 #[cfg(test)]
 mod tests {

@@ -40,27 +40,22 @@
 //! a re-resolved hostname, and plain-HTTP absolute-URI forward-proxy
 //! requests are rejected outright.
 
-mod connect;
 mod egress;
 mod grant;
-mod pricing;
 mod provider;
 mod response;
 mod server;
-mod support;
-mod usage;
 
 #[cfg(test)]
 mod tests;
 
 pub use egress::{EgressHost, parse_egress_allowlist};
-pub use grant::TokenGuard;
-pub use provider::{BedrockAuth, Provider, ProviderConfig};
-pub use support::{
-    GrantScopeError, reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
-    resolve_grant_scope,
+pub use grant::{GrantLimits, GrantUsageSnapshot, TokenGuard, TokenUsage};
+pub use provider::{
+    BedrockAuth, GrantScopeError, Provider, ProviderConfig, redact_json_value, redact_secrets,
+    render_models_yml, resolve_grant_scope,
 };
-pub use usage::{GrantLimits, GrantUsageSnapshot, TokenUsage};
+pub use response::reconcile_task_cost;
 
 use factory_core::model::CostUsd;
 use std::collections::HashMap;
@@ -69,8 +64,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use grant::{Grant, token_digest};
-use usage::GrantUsage;
+use grant::{Grant, GrantUsage, token_digest};
 
 /// Replacement text used when scrubbing secrets from captured output.
 pub const REDACTED: &str = "[REDACTED]";

@@ -26,7 +26,7 @@ fn redaction_longest_first_and_json_keys() {
 
 #[test]
 fn bedrock_routes_and_scope() {
-    use crate::proxy::pricing::pricing_for;
+    use crate::proxy::response::pricing_for;
     // OpenAI-compatible Bedrock surface only (Phase 3): native
     // InvokeModel routes are not exposed to the sandbox.
     assert!(Provider::Bedrock.route_allowed(

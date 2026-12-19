@@ -4,14 +4,15 @@ use factory_core::model::CostUsd;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use subtle::ConstantTimeEq as _;
+use tokio_util::sync::CancellationToken;
 
 use super::ProxyState;
 use super::egress::EgressHost;
 use super::provider::{Provider, ProviderConfig};
 use super::server::{error_response, process_request};
-use super::usage::{GrantLimits, GrantUsage, GrantUsageSnapshot};
 use super::{ProxyError, REDACTED};
 
 #[derive(Debug, Clone)]
@@ -264,6 +265,203 @@ pub(crate) fn grant_for(state: &ProxyState, digest: &[u8; 32]) -> Result<Grant, 
             StatusCode::UNAUTHORIZED,
             "invalid proxy token",
         )),
+    }
+}
+
+/// Hard per-grant v1 enforcement caps (request count + concurrency +
+/// live socket connections/tunnels). Body size is capped by
+/// `MAX_REQUEST_BODY_BYTES`; USD spend is soft (see the module docs), not
+/// a hard cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantLimits {
+    pub max_requests: u64,
+    pub max_concurrent: u32,
+    /// Maximum simultaneously live task-socket connections plus `CONNECT`
+    /// tunnels for this grant. Bounds the file descriptors / tasks one
+    /// runaway task can pin on the worker: idle connections and idle
+    /// tunnels count, not just requests in flight.
+    pub max_connections: u32,
+}
+
+impl Default for GrantLimits {
+    fn default() -> Self {
+        Self {
+            max_requests: 512,
+            max_concurrent: 8,
+            max_connections: 32,
+        }
+    }
+}
+
+/// Live per-grant counters shared by every clone of a [`Grant`]. The
+/// `cancel` token is cancelled when the owning [`TokenGuard`] drops, which
+/// aborts in-flight upstream sends/streams and `CONNECT` tunnels.
+#[derive(Debug)]
+pub(crate) struct GrantUsage {
+    pub(crate) requests: AtomicU64,
+    pub(crate) in_flight: AtomicU64,
+    pub(crate) reported_cost_micros: AtomicU64,
+    /// Best known USD spend in micro-USD: provider-reported cost where the
+    /// provider returns it, else priced from token usage (see
+    /// `PRICING_TABLE`). This is the floor the harness trusts for
+    /// `TaskOutcome.cost_usd`.
+    pub(crate) known_cost_micros: AtomicU64,
+    /// Known cost split per provider, parallel to [`Provider::ALL`]
+    /// (issue #52 Phase 2: debited per tenant connection at finalization).
+    pub(crate) known_cost_micros_by_provider: [AtomicU64; 5],
+    /// A response carried token usage that could be neither provider-priced
+    /// nor table-priced (unpriced model): known cost is then partial.
+    pub(crate) cost_unknown: AtomicBool,
+    pub(crate) input_tokens: AtomicU64,
+    pub(crate) output_tokens: AtomicU64,
+    pub(crate) cache_read_tokens: AtomicU64,
+    pub(crate) cache_write_tokens: AtomicU64,
+    pub(crate) reasoning_tokens: AtomicU64,
+    pub(crate) cancel: CancellationToken,
+    /// Slots for live task-socket connections and `CONNECT` tunnels
+    /// (sized by `GrantLimits::max_connections`). Acquired with
+    /// `try_acquire_owned`: excess connections are refused immediately
+    /// rather than queued, so a flood cannot grow worker FD usage.
+    pub(crate) connection_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl GrantUsage {
+    pub(crate) fn new(max_connections: u32) -> Self {
+        Self {
+            requests: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            reported_cost_micros: AtomicU64::new(0),
+            known_cost_micros: AtomicU64::new(0),
+            known_cost_micros_by_provider: std::array::from_fn(|_| AtomicU64::new(0)),
+            cost_unknown: AtomicBool::new(false),
+            input_tokens: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
+            cache_read_tokens: AtomicU64::new(0),
+            cache_write_tokens: AtomicU64::new(0),
+            reasoning_tokens: AtomicU64::new(0),
+            cancel: CancellationToken::new(),
+            connection_slots: Arc::new(tokio::sync::Semaphore::new(
+                usize::try_from(max_connections.max(1)).unwrap_or(usize::MAX),
+            )),
+        }
+    }
+}
+
+/// Token usage summed across a grant's responses, all provider dialects
+/// normalized: `input`/`output` are the provider's headline counts (for
+/// OpenAI/Google, `input` includes the cached subset in
+/// `cache_read_tokens`; for Anthropic it excludes cache tokens, which are
+/// reported separately). `reasoning_tokens` is informational: Anthropic and
+/// `OpenAI` already include it in `output_tokens`, Google reports it apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+/// Point-in-time view of a grant's counters (harness cost reconciliation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantUsageSnapshot {
+    pub requests: u64,
+    pub in_flight: u64,
+    /// Provider-reported cost only (soft/post-hoc; see module docs).
+    pub reported_cost_usd: CostUsd,
+    /// Provider-reported or table-priced spend summed over completed
+    /// responses. Always a floor on true spend, never an overestimate.
+    pub known_cost_usd: CostUsd,
+    /// `known_cost_usd` split per provider, parallel to
+    /// [`Provider::ALL`]; entries sum to `known_cost_usd`.
+    pub known_cost_by_provider: [CostUsd; 5],
+    /// Summed token usage across completed responses.
+    pub tokens: TokenUsage,
+    /// True when `known_cost_usd` covers every usage-bearing response (no
+    /// unpriced model was seen), so it may override `omp`'s self-report.
+    pub cost_authoritative: bool,
+}
+
+impl GrantUsageSnapshot {
+    /// Proxy-computed cost when it is known to cover the whole grant.
+    #[must_use]
+    pub fn authoritative_cost_usd(&self) -> Option<CostUsd> {
+        (self.cost_authoritative && self.known_cost_usd > CostUsd::ZERO)
+            .then_some(self.known_cost_usd)
+    }
+}
+
+/// Saturating counter increment: token/cost counters must never wrap
+/// (a wrap would silently understate spend).
+pub(crate) fn add_saturating(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let next = current.saturating_add(delta);
+        if next == current {
+            return; // already saturated
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+impl GrantUsage {
+    pub(crate) fn snapshot(&self) -> GrantUsageSnapshot {
+        let micros = |v: u64| {
+            CostUsd::try_from_micros(i64::try_from(v).unwrap_or(i64::MAX)).unwrap_or(CostUsd::ZERO)
+        };
+        let known = self.known_cost_micros.load(Ordering::SeqCst);
+        GrantUsageSnapshot {
+            requests: self.requests.load(Ordering::SeqCst),
+            in_flight: self.in_flight.load(Ordering::SeqCst),
+            reported_cost_usd: micros(self.reported_cost_micros.load(Ordering::SeqCst)),
+            known_cost_usd: micros(known),
+            known_cost_by_provider: Provider::ALL
+                .iter()
+                .zip(self.known_cost_micros_by_provider.iter())
+                .map(|(_provider, counter)| micros(counter.load(Ordering::SeqCst)))
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap_or([CostUsd::ZERO; 5]),
+            tokens: TokenUsage {
+                input_tokens: self.input_tokens.load(Ordering::SeqCst),
+                output_tokens: self.output_tokens.load(Ordering::SeqCst),
+                cache_read_tokens: self.cache_read_tokens.load(Ordering::SeqCst),
+                cache_write_tokens: self.cache_write_tokens.load(Ordering::SeqCst),
+                reasoning_tokens: self.reasoning_tokens.load(Ordering::SeqCst),
+            },
+            cost_authoritative: !self.cost_unknown.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// RAII in-flight slot: decrements the grant's concurrency counter on drop,
+/// including on cancellation/panic paths.
+pub(crate) struct InFlightGuard {
+    usage: Arc<GrantUsage>,
+}
+
+impl InFlightGuard {
+    pub(crate) fn try_acquire(usage: &Arc<GrantUsage>, max_concurrent: u32) -> Option<Self> {
+        let current = usage.in_flight.fetch_add(1, Ordering::SeqCst);
+        if current >= u64::from(max_concurrent) {
+            usage.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self {
+            usage: Arc::clone(usage),
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.usage.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
