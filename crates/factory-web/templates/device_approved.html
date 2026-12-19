@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Device approved — Dark Software Factory</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <style>{% include "app.css" %}</style>
+  <style>{% include "login.css" %}</style>
+  <style>{% include "device.css" %}</style>
+</head>
+<body class="login-page">
+  <div class="login-ambient" aria-hidden="true">
+    <span class="orb orb-cobalt"></span>
+    <span class="orb orb-violet"></span>
+    <span class="orb orb-teal"></span>
+    <span class="login-grid"></span>
+  </div>
+
+  <main class="login-shell">
+    <section class="login-card device-done" aria-labelledby="deviceDoneTitle">
+      <span class="login-sheen" aria-hidden="true"></span>
+
+      <span class="device-done-mark" aria-hidden="true">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="20 6 9 17 4 12" />
+        </svg>
+      </span>
+
+      <h1 class="login-title" id="deviceDoneTitle">Device approved</h1>
+      <p class="login-sub">Return to your terminal — <code>factory login</code> has picked up the approval and stored your session.</p>
+
+      <footer class="login-foot">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>You can close this tab.</span>
+      </footer>
+    </section>
+
+    <p class="login-tagline" aria-hidden="true">
+      <span></span><span></span><span></span>
+      dark software factory &middot; production line
+    </p>
+  </main>
+</body>
+</html>

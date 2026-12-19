@@ -1,0 +1,72 @@
+/* Device approval: form controls layered on the sign-in glass card
+   (login.css). Only the device-specific pieces live here — the user-code
+   well, the tenant select, and the approved-state mark. */
+
+.device-form {
+  position: relative;
+  margin-top: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.login-sub code {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+/* Codes are machine-generated: mono, spaced, always shouted. */
+.device-code-input {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.device-select-field { padding-right: 12px; }
+
+.device-select {
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+
+.device-select:disabled { cursor: not-allowed; opacity: 0.55; }
+
+.device-select-chevron {
+  width: 16px;
+  height: 16px;
+  color: var(--ink-faint);
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.device-form .login-submit { margin-top: 4px; width: 100%; }
+.device-form .login-submit:disabled {
+  cursor: not-allowed;
+  filter: saturate(0.6) brightness(1.04);
+  opacity: 0.65;
+  transform: none;
+}
+
+/* ---- Approved state -------------------------------------------------- */
+.device-done { text-align: center; }
+.device-done .login-foot { justify-content: center; }
+
+.device-done-mark {
+  width: 64px;
+  height: 64px;
+  margin: 6px auto 20px;
+  border-radius: 50%;
+  background: linear-gradient(150deg, #34d399, #0f766e);
+  display: grid;
+  place-items: center;
+  box-shadow:
+    0 16px 32px rgba(15, 118, 110, 0.35),
+    0 4px 10px rgba(15, 118, 110, 0.25),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    inset 0 -2px 4px rgba(3, 7, 22, 0.18);
+}

@@ -2,6 +2,7 @@
 //! logout (spec-multi-tenancy-identity, phase 1). Cookie/session plumbing
 //! shared with the UI lives in [`crate::auth`].
 
+use askama::Template;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
@@ -323,13 +324,23 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn html_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+/// One tenant `<option>` on the device approval page.
+struct DeviceTenantOption {
+    slug: String,
+    label: String,
 }
+
+#[derive(Template)]
+#[template(path = "device.html")]
+struct DeviceTemplate {
+    csrf: String,
+    user_code: String,
+    tenants: Vec<DeviceTenantOption>,
+}
+
+#[derive(Template)]
+#[template(path = "device_approved.html")]
+struct DeviceApprovedTemplate;
 
 #[derive(Debug, Deserialize)]
 pub struct DevicePageQuery {
@@ -366,33 +377,24 @@ pub async fn device_page(
             tracing::warn!(error = %err, "tenant list failed for device approval page");
             Vec::new()
         });
-    let csrf = csrf_token_for(&seed);
-    let user_code = html_escape(query.user_code.as_deref().unwrap_or_default());
-    let mut options = String::new();
-    {
-        use std::fmt::Write as _;
-        for t in &tenants {
-            match write!(
-                options,
-                "<option value=\"{}\">{}</option>",
-                html_escape(&t.slug),
-                html_escape(&format!("{} ({})", t.display_name, t.role.as_str()))
-            ) {
-                Ok(()) => {}
-                Err(_) => break,
-            }
+    let template = DeviceTemplate {
+        csrf: csrf_token_for(&seed),
+        user_code: query.user_code.as_deref().unwrap_or_default().to_owned(),
+        tenants: tenants
+            .iter()
+            .map(|t| DeviceTenantOption {
+                slug: t.slug.clone(),
+                label: format!("{} ({})", t.display_name, t.role.as_str()),
+            })
+            .collect(),
+    };
+    match template.render() {
+        Ok(html) => Html(html).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to render device approval page");
+            (StatusCode::INTERNAL_SERVER_ERROR, "device page failed").into_response()
         }
     }
-    let html = format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Approve device — Factory</title></head>\
-         <body><h1>Approve device sign-in</h1>\
-         <form method=\"post\" action=\"/auth/device/approve\">\
-         <input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\">\
-         <label>User code <input name=\"user_code\" value=\"{user_code}\" required></label>\
-         <label>Tenant <select name=\"tenant\">{options}</select></label>\
-         <button type=\"submit\">Approve</button></form></body></html>"
-    );
-    Html(html).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -425,7 +427,13 @@ pub async fn device_approve(
     let now = auth.clock.now();
     let user_code = form.user_code.trim().to_ascii_uppercase();
     match auth.identity_store.authorize_device_code(&user_code, context.user_id, tenant.tenant_id, now).await {
-        Ok(true) => Html("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Approved</title></head><body><h1>Device approved</h1><p>Return to your terminal.</p></body></html>").into_response(),
+        Ok(true) => match DeviceApprovedTemplate.render() {
+            Ok(html) => Html(html).into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to render device approved page");
+                (StatusCode::INTERNAL_SERVER_ERROR, "approval failed").into_response()
+            }
+        },
         Ok(false) => (StatusCode::BAD_REQUEST, "code unknown, expired, or already used").into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "approval failed").into_response(),
     }

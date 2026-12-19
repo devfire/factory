@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Approve device — Dark Software Factory</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <style>{% include "app.css" %}</style>
+  <style>{% include "login.css" %}</style>
+  <style>{% include "device.css" %}</style>
+</head>
+<body class="login-page">
+  <!-- Ambient factory floor, same as the sign-in screen -->
+  <div class="login-ambient" aria-hidden="true">
+    <span class="orb orb-cobalt"></span>
+    <span class="orb orb-violet"></span>
+    <span class="orb orb-teal"></span>
+    <span class="login-grid"></span>
+  </div>
+
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="deviceTitle">
+      <!-- Gloss sweep across the top edge of the glass -->
+      <span class="login-sheen" aria-hidden="true"></span>
+
+      <header class="login-head">
+        <span class="login-mark" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 8 18 12 9 16 18 21 6" />
+          </svg>
+        </span>
+        <span class="login-status">
+          <span class="factory-status-dot" aria-hidden="true"></span>
+          Factory Online
+        </span>
+      </header>
+
+      <h1 class="login-title" id="deviceTitle">Approve device sign-in</h1>
+      <p class="login-sub">A terminal is running <code>factory login</code> and waiting for approval. Enter the code it shows to sign that device in as you.</p>
+
+      <form class="device-form" method="post" action="/auth/device/approve">
+        <input type="hidden" name="csrf_token" value="{{ csrf }}" />
+
+        <div>
+          <label class="login-label" for="deviceUserCode">User code</label>
+          <div class="login-field">
+            <svg class="login-field-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="6" y1="9" x2="10" y2="9"/><line x1="14" y1="9" x2="18" y2="9"/><line x1="6" y1="13" x2="10" y2="13"/><line x1="14" y1="13" x2="18" y2="13"/><line x1="9" y1="17" x2="15" y2="17"/></svg>
+            <input class="login-input device-code-input" id="deviceUserCode" name="user_code" value="{{ user_code }}" placeholder="WG9TA3HL" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required />
+          </div>
+        </div>
+
+        <div>
+          <label class="login-label" for="deviceTenant">Tenant</label>
+          <div class="login-field device-select-field">
+            <svg class="login-field-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/></svg>
+            <select class="login-input device-select" id="deviceTenant" name="tenant" {% if tenants.is_empty() %}disabled{% endif %}>
+              {% for t in tenants %}
+              <option value="{{ t.slug }}">{{ t.label }}</option>
+              {% endfor %}
+            </select>
+            <svg class="device-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </div>
+        </div>
+
+        {% if tenants.is_empty() %}
+        <p class="login-error" role="alert">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          No tenant memberships found for your account, so there is nothing to approve into.
+        </p>
+        {% endif %}
+
+        <button class="login-submit" type="submit" {% if tenants.is_empty() %}disabled{% endif %}>
+          <span class="login-submit-label">Approve sign-in</span>
+          <svg class="login-submit-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </button>
+      </form>
+
+      <footer class="login-foot">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Only approve a code you just requested in your own terminal.</span>
+      </footer>
+    </section>
+
+    <p class="login-tagline" aria-hidden="true">
+      <span></span><span></span><span></span>
+      dark software factory &middot; production line
+    </p>
+  </main>
+</body>
+</html>
