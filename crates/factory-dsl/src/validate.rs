@@ -20,6 +20,25 @@ pub const MAX_RETRY_RULES: usize = 8;
 pub const MAX_CATCH_RULES: usize = 8;
 pub const MAX_ARTIFACT_REFS: usize = 32;
 pub const MAX_ARGV_LEN: usize = 64;
+pub const MAX_BRANCH_NAME_LEN: usize = 256;
+
+/// Returns whether `s` is a valid git branch name accepted by both DSL
+/// validation and the runtime forge broker.
+#[must_use]
+pub fn is_valid_branch(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_BRANCH_NAME_LEN
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && !s.contains("//")
+        && !s.ends_with('/')
+        && !s.ends_with('.')
+        && s.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+}
 
 /// Validates a parsed [`WorkflowDef`] for schema version, bounds, safety, and graph soundness.
 ///
@@ -340,17 +359,12 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
                     "state `{name}`: git_publish change-request fields must be set together (base, title, body)"
                 ));
             }
-            if let Some(base) = change_request_base {
-                let invalid = base.is_empty()
-                    || base.len() > 256
-                    || base.starts_with('-')
-                    || base.contains("..")
-                    || base.chars().any(|c| c.is_control() || c.is_whitespace());
-                if invalid {
-                    issues.push(format!(
-                        "state `{name}`: git_publish change_request_base is not a valid branch name"
-                    ));
-                }
+            if let Some(base) = change_request_base
+                && !is_valid_branch(base)
+            {
+                issues.push(format!(
+                    "state `{name}`: git_publish change_request_base is not a valid branch name"
+                ));
             }
             if let Some(title) = change_request_title
                 && (title.is_empty() || title.chars().count() > 200)

@@ -18,4 +18,4 @@ pub use parser::{
     MAX_WORKFLOW_YAML_BYTES, parse_and_validate, parse_and_validate_reader, parse_reader, parse_str,
 };
 pub use serialize::to_yaml;
-pub use validate::validate;
+pub use validate::{is_valid_branch, validate};

@@ -386,3 +386,21 @@ states:
     let def = parse_and_validate(yaml).unwrap();
     assert!(!canonical_json(&def).unwrap().contains("-0.0"));
 }
+
+#[test]
+fn git_publish_branch_validation_rejects_invalid_git_refs() {
+    for bad in [
+        "a//b", "main/", "main.", "feat~1", "feat^2", "a:b", "a?b", "a*b", "a[b", r"a\b",
+    ] {
+        let yaml = format!(
+            "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      change_request_base: {bad:?}\n      change_request_title: t\n      change_request_body: b\n    end: true\n"
+        );
+        let err = parse_and_validate(&yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("not a valid branch name"),
+            "expected invalid branch for {bad:?}, got: {err}"
+        );
+    }
+    let ok = "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      change_request_base: release/v1.0\n      change_request_title: t\n      change_request_body: b\n    end: true\n";
+    assert!(parse_and_validate(ok).is_ok());
+}

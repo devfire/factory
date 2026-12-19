@@ -238,7 +238,7 @@ impl ChangeRequestInput {
         body: String,
     ) -> Result<Self, ForgeError> {
         for branch in [&head_branch, &base_branch] {
-            if !is_valid_branch(branch) {
+            if !factory_dsl::is_valid_branch(branch) {
                 return Err(ForgeError::InvalidBranch);
             }
         }
@@ -255,21 +255,6 @@ impl ChangeRequestInput {
             body,
         })
     }
-}
-
-fn is_valid_branch(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 256
-        && !s.starts_with('-')
-        && !s.contains("..")
-        && !s.contains("//")
-        && !s.ends_with('/')
-        && !s.ends_with('.')
-        && s.chars().all(|c| {
-            !c.is_control()
-                && !c.is_whitespace()
-                && !matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-        })
 }
 
 /// Persisted, forge-neutral result of a created/reused change request.
