@@ -1,9 +1,8 @@
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
+use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
-use factory_core::model::IdempotentOutcome;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -14,9 +13,8 @@ use crate::dto::{
     EventResponse, MAX_EVENTS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT, RunDetailResponse, RunListResponse,
     RunResponse, TaskResponse,
 };
-use crate::error::{ApiError, ProblemDetails, RequestId};
-use crate::handlers::{ApiJson, extract_idempotency_key};
-use factory_core::identity::AuthContext;
+use crate::error::{ApiError, ProblemDetails};
+use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListRunsQuery {
@@ -70,25 +68,18 @@ pub struct ListEventsQuery {
 pub async fn create_run(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
-    headers: HeaderMap,
+    IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateRunApiRequest>,
 ) -> Result<Response, ApiError> {
-    let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
     let llm_provider_ids = body.llm_provider_ids.clone();
-    let domain_req = body
-        .into_domain(state.config.allow_local_repos)
-        .map_err(|e| {
-            ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
-        })?;
+    let domain_req = body.into_domain(state.config.allow_local_repos)?;
 
     if !llm_provider_ids.is_empty() {
         use factory_core::model::RunWorkflowSource;
         if matches!(domain_req.workflow, RunWorkflowSource::Saved { .. }) {
             return Err(ApiError::unprocessable(
-                "llm_provider_ids is only valid on inline runs".to_owned(),
-            )
-            .with_request_id(Some(req_id)));
+                "llm_provider_ids is only valid on inline runs",
+            ));
         }
         // Same-tenant/enabled/≤1-per-kind validation before creation;
         // foreign or disabled ids 404, duplicate kinds 409. The PG store
@@ -96,8 +87,7 @@ pub async fn create_run(
         state
             .llm_provider_store
             .validate_run_llm_providers(&auth, &llm_provider_ids)
-            .await
-            .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
+            .await?;
     }
 
     let outcome = state
@@ -109,15 +99,9 @@ pub async fn create_run(
             &llm_provider_ids,
             state.clock.now(),
         )
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
 
-    let (status, run) = match outcome {
-        IdempotentOutcome::Created(run) => (StatusCode::CREATED, run),
-        IdempotentOutcome::Replayed(run) => (StatusCode::OK, run),
-    };
-
-    Ok((status, Json(RunResponse::from(run))).into_response())
+    Ok(idempotent_json::<_, RunResponse>(outcome))
 }
 
 /// List recent workflow runs.
@@ -141,22 +125,10 @@ pub async fn create_run(
 pub async fn list_runs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Query(query): Query<ListRunsQuery>,
 ) -> Result<Json<RunListResponse>, ApiError> {
-    let limit = query.limit.unwrap_or(DEFAULT_RUNS_LIST_LIMIT);
-    if limit == 0 || limit > MAX_RUNS_LIST_LIMIT {
-        return Err(
-            ApiError::unprocessable(format!("limit must be in 1..={MAX_RUNS_LIST_LIMIT}"))
-                .with_request_id(Some(req_id)),
-        );
-    }
-
-    let runs = state
-        .run_store
-        .list_runs(&auth, limit)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+    let limit = validate_limit(query.limit, DEFAULT_RUNS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT)?;
+    let runs = state.run_store.list_runs(&auth, limit).await?;
 
     Ok(Json(RunListResponse {
         runs: runs.into_iter().map(RunResponse::from).collect(),
@@ -186,25 +158,12 @@ pub async fn list_runs(
 pub async fn get_run_detail(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<RunDetailResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
-    let run = state
-        .run_store
-        .get_run(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
-    let tasks = state
-        .run_store
-        .list_tasks(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
-    let latest_approval = state
-        .run_store
-        .get_latest_approval(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+    let run = state.run_store.get_run(&auth, id).await?;
+    let tasks = state.run_store.list_tasks(&auth, id).await?;
+    let latest_approval = state.run_store.get_latest_approval(&auth, id).await?;
 
     Ok(Json(RunDetailResponse {
         run: run.into(),
@@ -239,36 +198,28 @@ pub async fn get_run_detail(
 pub async fn list_events(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
     Query(query): Query<ListEventsQuery>,
 ) -> Result<Json<EventListResponse>, ApiError> {
     let after_seq = query.after_seq.unwrap_or(0);
     if after_seq < 0 {
-        return Err(ApiError::unprocessable("after_seq must be >= 0").with_request_id(Some(req_id)));
+        return Err(ApiError::unprocessable("after_seq must be >= 0"));
     }
-    let limit = query.limit.unwrap_or(DEFAULT_EVENTS_LIST_LIMIT);
-    if limit == 0 || limit > MAX_EVENTS_LIST_LIMIT {
-        return Err(ApiError::unprocessable(format!(
-            "limit must be in 1..={MAX_EVENTS_LIST_LIMIT}"
-        ))
-        .with_request_id(Some(req_id)));
-    }
+    let limit = validate_limit(
+        query.limit,
+        DEFAULT_EVENTS_LIST_LIMIT,
+        MAX_EVENTS_LIST_LIMIT,
+    )?;
 
     let id = RunId::from_uuid(run_id);
     // Existence precheck so nonexistent runs return 404 instead of an empty page.
-    let _ = state
-        .run_store
-        .get_run(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
+    let _ = state.run_store.get_run(&auth, id).await?;
 
     // Request limit + 1 (port allows up to 501) so `has_more` is exact even at limit == 500.
     let mut rows = state
         .run_store
         .list_events(&auth, id, after_seq, limit.saturating_add(1))
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
 
     let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
     let has_more = rows.len() > limit_usize;

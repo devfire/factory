@@ -1,12 +1,13 @@
-use axum::extract::{Extension, MatchedPath, Request};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::body::Body;
+use axum::extract::{MatchedPath, Request};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use tower::BoxError;
 use tracing::info_span;
 use uuid::Uuid;
 
-use crate::error::{ApiError, RequestId};
+use crate::error::{ApiError, ProblemDetails, RequestId, serialize_problem_details};
 
 pub static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub static IDEMPOTENCY_KEY_HEADER: HeaderName = HeaderName::from_static("idempotency-key");
@@ -15,7 +16,8 @@ pub static IDEMPOTENCY_KEY_HEADER: HeaderName = HeaderName::from_static("idempot
 pub const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
 
 /// Propagates or generates `X-Request-Id`, stores [`RequestId`] in extensions,
-/// and echoes the header on the response.
+/// echoes the header on the response, and stamps `request_id` into any
+/// `ProblemDetails` response that did not already set one.
 pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
     let incoming = req
         .headers()
@@ -29,6 +31,11 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
     req.extensions_mut().insert(RequestId(id.clone()));
 
     let mut response = next.run(req).await;
+    if let Some(mut problem) = response.extensions_mut().remove::<ProblemDetails>() {
+        problem.request_id = Some(id.clone());
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        *response.body_mut() = Body::from(serialize_problem_details(&problem));
+    }
     if let Ok(header_val) = HeaderValue::from_str(&id) {
         response.headers_mut().insert(X_REQUEST_ID.clone(), header_val);
     }
@@ -56,43 +63,23 @@ pub fn make_http_span<B>(req: &axum::http::Request<B>) -> tracing::Span {
 }
 
 /// Translates `tower` load-shedding and timeout errors into RFC 9457 `ProblemDetails`.
-pub async fn handle_tower_error(
-    request_id: Option<Extension<RequestId>>,
-    err: BoxError,
-) -> Response {
-    let request_id = request_id.map(|Extension(RequestId(id))| id);
+pub async fn handle_tower_error(err: BoxError) -> ApiError {
     if err.is::<tower::timeout::error::Elapsed>() {
-        return ApiError {
-            status: StatusCode::GATEWAY_TIMEOUT,
-            error_type: "urn:factory:error:timeout",
-            title: "Gateway Timeout",
-            detail: "request exceeded server timeout".to_owned(),
-            request_id,
-            retry_after_secs: None,
-            www_authenticate_bearer: false,
-        }
-        .into_response();
+        return ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "urn:factory:error:timeout",
+            "Gateway Timeout",
+            "request exceeded server timeout",
+        );
     }
     if err.is::<tower::load_shed::error::Overloaded>() {
-        return ApiError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            error_type: "urn:factory:error:overloaded",
-            title: "Service Unavailable",
-            detail: "server concurrency limit reached; retry later".to_owned(),
-            request_id,
-            retry_after_secs: Some(1),
-            www_authenticate_bearer: false,
-        }
-        .into_response();
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "urn:factory:error:overloaded",
+            "Service Unavailable",
+            "server concurrency limit reached; retry later",
+        )
+        .with_retry_after(1);
     }
-    ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        error_type: "urn:factory:error:internal",
-        title: "Internal Server Error",
-        detail: "middleware error".to_owned(),
-        request_id,
-        retry_after_secs: None,
-        www_authenticate_bearer: false,
-    }
-    .into_response()
+    ApiError::internal("middleware error")
 }

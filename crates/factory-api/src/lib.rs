@@ -44,7 +44,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::{LoginAllowlist, require_bearer_auth};
-use crate::error::{ApiError, RequestId};
+use crate::error::ApiError;
 use crate::handlers::{
     approvals, artifacts, health, identity, llm_providers, runs, workflow_revisions, workflows,
 };
@@ -187,36 +187,30 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
     // Health probes stay outside the shared load-shed/concurrency/timeout pool:
     // an unauthenticated flood (or a slow /readyz DB ping) must not shed
     // authenticated API traffic or the liveness/readiness probes themselves.
-    // They still get tracing, sensitive-header redaction, and request IDs.
+    // Both routers share the outer tracing, sensitive-header redaction, and
+    // request-ID layers once after merging.
     let health_router = health_router
         .with_state(state)
         .layer(axum::Extension(health::OpenApiYaml(spec_yaml)))
-        .layer(axum::Extension(health::OpenApiJson(spec_json)))
+        .layer(axum::Extension(health::OpenApiJson(spec_json)));
+
+    let api_router = v1_protected.fallback(route_not_found).layer(
+        ServiceBuilder::new()
+            .layer(HandleErrorLayer::new(handle_tower_error))
+            .layer(LoadShedLayer::new())
+            .layer(ConcurrencyLimitLayer::new(max_concurrency))
+            .layer(TimeoutLayer::new(request_timeout))
+            .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
+    );
+
+    let router = api_router
+        .merge(health_router)
         .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
         .layer(SetSensitiveRequestHeadersLayer::new([
             header::AUTHORIZATION,
             header::COOKIE,
         ]))
         .layer(axum_mw::from_fn(request_id_middleware));
-
-    let api_router = v1_protected
-        .fallback(route_not_found)
-        .layer(
-            ServiceBuilder::new()
-                .layer(HandleErrorLayer::new(handle_tower_error))
-                .layer(LoadShedLayer::new())
-                .layer(ConcurrencyLimitLayer::new(max_concurrency))
-                .layer(TimeoutLayer::new(request_timeout))
-                .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
-        )
-        .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .layer(SetSensitiveRequestHeadersLayer::new([
-            header::AUTHORIZATION,
-            header::COOKIE,
-        ]))
-        .layer(axum_mw::from_fn(request_id_middleware));
-
-    let router = api_router.merge(health_router);
 
     (router, openapi)
 }
@@ -225,13 +219,11 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
 /// attempted nor the request, so render the same problem-details body as
 /// handler errors with both.
 async fn route_not_found(req: Request) -> Response {
-    let request_id = req.extensions().get::<RequestId>().map(|r| r.0.clone());
     ApiError::not_found(format!(
         "no Factory route matches {} {}; check the request path and any base-URL path prefix",
         req.method(),
         req.uri().path()
     ))
-    .with_request_id(request_id)
     .into_response()
 }
 

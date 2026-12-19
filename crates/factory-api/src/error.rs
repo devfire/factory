@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use tracing::error;
 use utoipa::ToSchema;
 
+use crate::dto::ValidationError;
+
 /// RFC 9457 Problem Details response body (`application/problem+json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ProblemDetails {
@@ -53,81 +55,102 @@ pub struct ApiError {
 
 impl ApiError {
     #[must_use]
-    pub fn bad_request(detail: impl Into<String>) -> Self {
+    pub fn new(
+        status: StatusCode,
+        error_type: &'static str,
+        title: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
-            error_type: "urn:factory:error:bad-request",
-            title: "Bad Request",
+            status,
+            error_type,
+            title,
             detail: detail.into(),
             request_id: None,
             retry_after_secs: None,
             www_authenticate_bearer: false,
         }
+    }
+
+    #[must_use]
+    pub fn bad_request(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "urn:factory:error:bad-request",
+            "Bad Request",
+            detail,
+        )
     }
 
     #[must_use]
     pub fn unauthorized(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            error_type: "urn:factory:error:unauthorized",
-            title: "Unauthorized",
-            detail: detail.into(),
-            request_id: None,
-            retry_after_secs: None,
-            www_authenticate_bearer: true,
-        }
+        let mut err = Self::new(
+            StatusCode::UNAUTHORIZED,
+            "urn:factory:error:unauthorized",
+            "Unauthorized",
+            detail,
+        );
+        err.www_authenticate_bearer = true;
+        err
     }
 
     #[must_use]
     pub fn forbidden(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            error_type: "urn:factory:error:forbidden",
-            title: "Forbidden",
-            detail: detail.into(),
-            request_id: None,
-            retry_after_secs: None,
-            www_authenticate_bearer: false,
-        }
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "urn:factory:error:forbidden",
+            "Forbidden",
+            detail,
+        )
     }
 
     #[must_use]
     pub fn not_found(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            error_type: "urn:factory:error:not-found",
-            title: "Not Found",
-            detail: detail.into(),
-            request_id: None,
-            retry_after_secs: None,
-            www_authenticate_bearer: false,
-        }
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "urn:factory:error:not-found",
+            "Not Found",
+            detail,
+        )
+    }
+
+    #[must_use]
+    pub fn conflict(
+        error_type: &'static str,
+        title: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::new(StatusCode::CONFLICT, error_type, title, detail)
     }
 
     #[must_use]
     pub fn unprocessable(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            error_type: "urn:factory:error:validation-failed",
-            title: "Unprocessable Entity",
-            detail: detail.into(),
-            request_id: None,
-            retry_after_secs: None,
-            www_authenticate_bearer: false,
-        }
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "urn:factory:error:validation-failed",
+            "Unprocessable Entity",
+            detail,
+        )
+    }
+
+    #[must_use]
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "urn:factory:error:internal",
+            "Internal Server Error",
+            detail,
+        )
     }
 
     #[must_use]
     pub fn service_unavailable(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            error_type: "urn:factory:error:service-unavailable",
-            title: "Service Unavailable",
-            detail: detail.into(),
-            request_id: None,
-            retry_after_secs: None,
-            www_authenticate_bearer: false,
-        }
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "urn:factory:error:service-unavailable",
+            "Service Unavailable",
+            detail,
+        )
     }
 
     #[must_use]
@@ -136,8 +159,12 @@ impl ApiError {
         self
     }
 
-    // Cohesive exhaustive StoreError-to-HTTP mapping; splitting the match would scatter one conversion.
-    #[allow(clippy::too_many_lines)]
+    #[must_use]
+    pub fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after_secs = Some(secs);
+        self
+    }
+
     #[must_use]
     pub fn from_store(err: StoreError, request_id: Option<String>) -> Self {
         let mut api_err = match err {
@@ -153,54 +180,38 @@ impl ApiError {
             StoreError::LlmProviderNotFound(id) => {
                 Self::not_found(format!("LLM provider connection {id} not found"))
             }
-            StoreError::LlmProviderConflict { reason } => Self {
-                status: StatusCode::CONFLICT,
-                error_type: "urn:factory:error:llm-provider-conflict",
-                title: "LLM Provider Conflict",
-                detail: reason,
-                request_id: None,
-                retry_after_secs: None,
-                www_authenticate_bearer: false,
-            },
+            StoreError::LlmProviderConflict { reason } => Self::conflict(
+                "urn:factory:error:llm-provider-conflict",
+                "LLM Provider Conflict",
+                reason,
+            ),
             StoreError::WorkflowRevisionNotFound {
                 workflow_id,
                 revision,
             } => Self::not_found(format!(
                 "workflow {workflow_id} revision {revision} not found"
             )),
-            StoreError::WorkflowNameConflict { name } => Self {
-                status: StatusCode::CONFLICT,
-                error_type: "urn:factory:error:workflow-name-conflict",
-                title: "Workflow Name Conflict",
-                detail: format!("an active workflow named `{name}` already exists"),
-                request_id: None,
-                retry_after_secs: None,
-                www_authenticate_bearer: false,
-            },
+            StoreError::WorkflowNameConflict { name } => Self::conflict(
+                "urn:factory:error:workflow-name-conflict",
+                "Workflow Name Conflict",
+                format!("an active workflow named `{name}` already exists"),
+            ),
             StoreError::WorkflowRevisionConflict {
                 workflow_id,
                 expected,
                 actual,
-            } => Self {
-                status: StatusCode::CONFLICT,
-                error_type: "urn:factory:error:workflow-revision-conflict",
-                title: "Workflow Revision Conflict",
-                detail: format!(
+            } => Self::conflict(
+                "urn:factory:error:workflow-revision-conflict",
+                "Workflow Revision Conflict",
+                format!(
                     "workflow {workflow_id} revision conflict: expected {expected}, actual {actual}"
                 ),
-                request_id: None,
-                retry_after_secs: None,
-                www_authenticate_bearer: false,
-            },
-            StoreError::WorkflowArchived(id) => Self {
-                status: StatusCode::CONFLICT,
-                error_type: "urn:factory:error:workflow-archived",
-                title: "Workflow Archived",
-                detail: format!("workflow {id} is archived and cannot be modified or executed"),
-                request_id: None,
-                retry_after_secs: None,
-                www_authenticate_bearer: false,
-            },
+            ),
+            StoreError::WorkflowArchived(id) => Self::conflict(
+                "urn:factory:error:workflow-archived",
+                "Workflow Archived",
+                format!("workflow {id} is archived and cannot be modified or executed"),
+            ),
             StoreError::Forbidden { reason } => Self::forbidden(reason),
             StoreError::WorkflowNameMismatch {
                 workflow_id,
@@ -209,51 +220,33 @@ impl ApiError {
             } => Self::unprocessable(format!(
                 "workflow {workflow_id} name is immutable: expected `{expected}`, got `{actual}`"
             )),
-            StoreError::IdempotencyConflict { .. } => Self {
-                status: StatusCode::CONFLICT,
-                error_type: "urn:factory:error:idempotency-conflict",
-                title: "Idempotency Conflict",
-                detail: "idempotency key reused with a different request payload".to_owned(),
-                request_id: None,
-                retry_after_secs: None,
-                www_authenticate_bearer: false,
-            },
-            StoreError::IdempotencyInProgress { .. } => Self {
-                status: StatusCode::CONFLICT,
-                error_type: "urn:factory:error:idempotency-in-progress",
-                title: "Idempotency In Progress",
-                detail: "a request with this idempotency key is currently in progress".to_owned(),
-                request_id: None,
-                retry_after_secs: Some(1),
-                www_authenticate_bearer: false,
-            },
-            StoreError::InvalidTransition { reason } => Self {
-                status: StatusCode::CONFLICT,
-                error_type: "urn:factory:error:invalid-transition",
-                title: "Invalid State Transition",
-                detail: reason,
-                request_id: None,
-                retry_after_secs: None,
-                www_authenticate_bearer: false,
-            },
-            StoreError::StaleLease { .. } => Self {
-                status: StatusCode::CONFLICT,
-                error_type: "urn:factory:error:stale-lease",
-                title: "Stale Lease",
-                detail: "concurrent modification conflict".to_owned(),
-                request_id: None,
-                retry_after_secs: None,
-                www_authenticate_bearer: false,
-            },
-            StoreError::BudgetExceeded { reason } => Self {
-                status: StatusCode::UNPROCESSABLE_ENTITY,
-                error_type: "urn:factory:error:budget-exceeded",
-                title: "Budget Exceeded",
-                detail: reason,
-                request_id: None,
-                retry_after_secs: None,
-                www_authenticate_bearer: false,
-            },
+            StoreError::IdempotencyConflict { .. } => Self::conflict(
+                "urn:factory:error:idempotency-conflict",
+                "Idempotency Conflict",
+                "idempotency key reused with a different request payload",
+            ),
+            StoreError::IdempotencyInProgress { .. } => Self::conflict(
+                "urn:factory:error:idempotency-in-progress",
+                "Idempotency In Progress",
+                "a request with this idempotency key is currently in progress",
+            )
+            .with_retry_after(1),
+            StoreError::InvalidTransition { reason } => Self::conflict(
+                "urn:factory:error:invalid-transition",
+                "Invalid State Transition",
+                reason,
+            ),
+            StoreError::StaleLease { .. } => Self::conflict(
+                "urn:factory:error:stale-lease",
+                "Stale Lease",
+                "concurrent modification conflict",
+            ),
+            StoreError::BudgetExceeded { reason } => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "urn:factory:error:budget-exceeded",
+                "Budget Exceeded",
+                reason,
+            ),
             StoreError::Domain(domain_err) => Self::unprocessable(domain_err.to_string()),
             StoreError::Decode {
                 entity,
@@ -267,15 +260,7 @@ impl ApiError {
                     request_id = request_id.as_deref().unwrap_or(""),
                     "storage row decode error"
                 );
-                Self {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    error_type: "urn:factory:error:internal",
-                    title: "Internal Server Error",
-                    detail: "an internal storage error occurred".to_owned(),
-                    request_id: None,
-                    retry_after_secs: None,
-                    www_authenticate_bearer: false,
-                }
+                Self::internal("an internal storage error occurred")
             }
             StoreError::Backend { message, source } => {
                 error!(
@@ -284,15 +269,7 @@ impl ApiError {
                     request_id = request_id.as_deref().unwrap_or(""),
                     "storage backend error"
                 );
-                Self {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    error_type: "urn:factory:error:internal",
-                    title: "Internal Server Error",
-                    detail: "an internal storage error occurred".to_owned(),
-                    request_id: None,
-                    retry_after_secs: None,
-                    www_authenticate_bearer: false,
-                }
+                Self::internal("an internal storage error occurred")
             }
             other => {
                 error!(
@@ -300,20 +277,30 @@ impl ApiError {
                     request_id = request_id.as_deref().unwrap_or(""),
                     "unhandled store error variant"
                 );
-                Self {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    error_type: "urn:factory:error:internal",
-                    title: "Internal Server Error",
-                    detail: "an internal error occurred".to_owned(),
-                    request_id: None,
-                    retry_after_secs: None,
-                    www_authenticate_bearer: false,
-                }
+                Self::internal("an internal error occurred")
             }
         };
         api_err.request_id = request_id;
         api_err
     }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        Self::from_store(err, None)
+    }
+}
+
+impl From<ValidationError> for ApiError {
+    fn from(err: ValidationError) -> Self {
+        Self::unprocessable(err.to_string())
+    }
+}
+
+pub(crate) fn serialize_problem_details(problem: &ProblemDetails) -> Vec<u8> {
+    serde_json::to_vec(problem).unwrap_or_else(|_| {
+        b"{\"type\":\"urn:factory:error:internal\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"error serialization failed\"}".to_vec()
+    })
 }
 
 impl IntoResponse for ApiError {
@@ -326,9 +313,7 @@ impl IntoResponse for ApiError {
             request_id: self.request_id,
         };
 
-        let body = serde_json::to_vec(&problem)
-            .unwrap_or_else(|_| b"{\"type\":\"urn:factory:error:internal\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"error serialization failed\"}".to_vec());
-
+        let body = serialize_problem_details(&problem);
         let mut response = (self.status, body).into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -345,6 +330,10 @@ impl IntoResponse for ApiError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+
+        if problem.request_id.is_none() {
+            response.extensions_mut().insert(problem);
         }
 
         response

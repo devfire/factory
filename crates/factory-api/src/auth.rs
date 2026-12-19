@@ -20,7 +20,7 @@ use factory_core::identity::{
 use factory_core::ids::Sha256Hex;
 
 use crate::ApiState;
-use crate::error::{ApiError, RequestId};
+use crate::error::ApiError;
 
 /// Fail-closed GitHub login allowlist, keyed on immutable numeric ids.
 ///
@@ -170,22 +170,16 @@ pub async fn require_bearer_auth(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let request_id = req.extensions().get::<RequestId>().map(|r| r.0.clone());
-    let unauthorized = |message: &str| {
-        ApiError::unauthorized(message)
-            .with_request_id(request_id.clone())
-            .into_response()
-    };
-
     let Some(token) = extract_bearer_token(req.headers()) else {
-        return unauthorized("expected `Authorization: Bearer <cli session token>`");
+        return ApiError::unauthorized("expected `Authorization: Bearer <cli session token>`")
+            .into_response();
     };
     match resolve_bearer_session(state.identity_store.as_ref(), &token, state.clock.now()).await {
         Some(context) => {
             req.extensions_mut().insert(context);
             next.run(req).await
         }
-        None => unauthorized("invalid or expired session token"),
+        None => ApiError::unauthorized("invalid or expired session token").into_response(),
     }
 }
 

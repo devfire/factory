@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{ArtifactListResponse, ArtifactSummaryResponse};
-use crate::error::{ApiError, ProblemDetails, RequestId};
+use crate::error::{ApiError, ProblemDetails};
 
 /// List artifact metadata for a workflow run without loading binary bodies.
 ///
@@ -33,21 +33,14 @@ use crate::error::{ApiError, ProblemDetails, RequestId};
 pub async fn list_artifacts(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<ArtifactListResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
-    let _ = state
-        .run_store
-        .get_run(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
-
+    let _ = state.run_store.get_run(&auth, id).await?;
     let summaries = state
         .artifact_store
         .list_artifact_summaries(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
 
     Ok(Json(ArtifactListResponse {
         artifacts: summaries
@@ -92,23 +85,17 @@ pub async fn list_artifacts(
 pub async fn download_artifact(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path((run_id, artifact_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
     let expected_run = RunId::from_uuid(run_id);
     let aid = ArtifactId::from_uuid(artifact_id);
-    let artifact = state
-        .artifact_store
-        .get_artifact(&auth, aid)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
+    let artifact = state.artifact_store.get_artifact(&auth, aid).await?;
 
     // Enforce URL/resource consistency: artifact must belong to the requested run.
     if artifact.run_id != expected_run {
         return Err(ApiError::not_found(format!(
             "artifact {aid} not found for run {expected_run}"
-        ))
-        .with_request_id(Some(req_id)));
+        )));
     }
 
     // Never reflect stored content_type: serve as octet-stream (OpenAPI) so

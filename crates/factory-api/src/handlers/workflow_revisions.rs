@@ -1,9 +1,8 @@
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
+use factory_core::identity::AuthContext;
 use factory_core::ids::WorkflowId;
-use factory_core::model::IdempotentOutcome;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -13,9 +12,8 @@ use crate::dto::{
     CreateWorkflowRevisionApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT, MAX_WORKFLOWS_LIST_LIMIT,
     WorkflowRevisionListResponse, WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
 };
-use crate::error::{ApiError, ProblemDetails, RequestId};
-use crate::handlers::{ApiJson, extract_idempotency_key};
-use factory_core::identity::AuthContext;
+use crate::error::{ApiError, ProblemDetails};
+use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListRevisionsQuery {
@@ -48,22 +46,18 @@ pub struct ListRevisionsQuery {
 pub async fn list_workflow_revisions(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
     Query(query): Query<ListRevisionsQuery>,
 ) -> Result<Json<WorkflowRevisionListResponse>, ApiError> {
-    let limit = query.limit.unwrap_or(DEFAULT_WORKFLOWS_LIST_LIMIT);
-    if !(1..=MAX_WORKFLOWS_LIST_LIMIT).contains(&limit) {
-        return Err(ApiError::unprocessable(format!(
-            "limit must be between 1 and {MAX_WORKFLOWS_LIST_LIMIT}"
-        ))
-        .with_request_id(Some(req_id)));
-    }
+    let limit = validate_limit(
+        query.limit,
+        DEFAULT_WORKFLOWS_LIST_LIMIT,
+        MAX_WORKFLOWS_LIST_LIMIT,
+    )?;
     let revisions = state
         .workflow_store
         .list_workflow_revisions(&auth, WorkflowId::from_uuid(workflow_id), limit)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
     Ok(Json(WorkflowRevisionListResponse {
         revisions: revisions
             .into_iter()
@@ -103,15 +97,11 @@ pub async fn list_workflow_revisions(
 pub async fn create_workflow_revision(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
-    headers: HeaderMap,
+    IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateWorkflowRevisionApiRequest>,
 ) -> Result<Response, ApiError> {
-    let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
-    let domain_req = body.into_domain().map_err(|e| {
-        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
-    })?;
+    let domain_req = body.into_domain()?;
     let outcome = state
         .workflow_store
         .create_workflow_revision_idempotent(
@@ -121,13 +111,8 @@ pub async fn create_workflow_revision(
             &domain_req,
             state.clock.now(),
         )
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
-    let (status, rev) = match outcome {
-        IdempotentOutcome::Created(r) => (StatusCode::CREATED, r),
-        IdempotentOutcome::Replayed(r) => (StatusCode::OK, r),
-    };
-    Ok((status, Json(WorkflowRevisionResponse::from(rev))).into_response())
+        .await?;
+    Ok(idempotent_json::<_, WorkflowRevisionResponse>(outcome))
 }
 
 /// Fetch a specific immutable workflow revision.
@@ -154,13 +139,11 @@ pub async fn create_workflow_revision(
 pub async fn get_workflow_revision(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path((workflow_id, revision)): Path<(Uuid, u32)>,
 ) -> Result<Json<WorkflowRevisionResponse>, ApiError> {
     let rev = state
         .workflow_store
         .get_workflow_revision(&auth, WorkflowId::from_uuid(workflow_id), revision)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
     Ok(Json(WorkflowRevisionResponse::from(rev)))
 }

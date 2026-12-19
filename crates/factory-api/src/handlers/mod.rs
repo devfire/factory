@@ -8,13 +8,18 @@ pub mod runs;
 pub mod workflow_revisions;
 pub mod workflows;
 
+use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, Request};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::http::StatusCode;
+use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
 use factory_core::ids::IdempotencyKey;
+use factory_core::model::IdempotentOutcome;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::{ApiError, RequestId};
+use crate::error::ApiError;
 use crate::middleware::IDEMPOTENCY_KEY_HEADER;
 
 /// Extracts a JSON body and maps rejections into RFC 9457 `ProblemDetails`.
@@ -28,56 +33,76 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let request_id = req.extensions().get::<RequestId>().map(|r| r.0.clone());
         match axum::Json::<T>::from_request(req, state).await {
             Ok(axum::Json(value)) => Ok(Self(value)),
-            Err(rejection) => {
-                let err = match rejection {
-                    JsonRejection::JsonDataError(e) => ApiError::unprocessable(e.body_text()),
-                    JsonRejection::JsonSyntaxError(e) => ApiError::bad_request(e.body_text()),
-                    JsonRejection::MissingJsonContentType(e) => {
+            Err(rejection) => Err(match rejection {
+                JsonRejection::JsonDataError(e) => ApiError::unprocessable(e.body_text()),
+                JsonRejection::JsonSyntaxError(e) => ApiError::bad_request(e.body_text()),
+                JsonRejection::MissingJsonContentType(e) => ApiError::bad_request(e.body_text()),
+                JsonRejection::BytesRejection(e) => {
+                    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                        ApiError::new(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "urn:factory:error:payload-too-large",
+                            "Payload Too Large",
+                            "request body exceeds maximum allowed size",
+                        )
+                    } else {
                         ApiError::bad_request(e.body_text())
                     }
-                    JsonRejection::BytesRejection(e) => {
-                        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                            ApiError {
-                                status: StatusCode::PAYLOAD_TOO_LARGE,
-                                error_type: "urn:factory:error:payload-too-large",
-                                title: "Payload Too Large",
-                                detail: "request body exceeds maximum allowed size".to_owned(),
-                                request_id: None,
-                                retry_after_secs: None,
-                                www_authenticate_bearer: false,
-                            }
-                        } else {
-                            ApiError::bad_request(e.body_text())
-                        }
-                    }
-                    other => ApiError::bad_request(other.body_text()),
-                };
-                Err(err.with_request_id(request_id))
-            }
+                }
+                other => ApiError::bad_request(other.body_text()),
+            }),
         }
     }
 }
 
 /// Extracts and validates the required `Idempotency-Key` header.
-pub(crate) fn extract_idempotency_key(
-    headers: &HeaderMap,
-    request_id: Option<String>,
-) -> Result<IdempotencyKey, ApiError> {
-    let Some(raw) = headers.get(&IDEMPOTENCY_KEY_HEADER) else {
-        return Err(
-            ApiError::bad_request("missing required `Idempotency-Key` header")
-                .with_request_id(request_id),
-        );
+pub struct IdempotencyKeyHeader(pub IdempotencyKey);
+
+impl<S> FromRequestParts<S> for IdempotencyKeyHeader
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let Some(raw) = parts.headers.get(&IDEMPOTENCY_KEY_HEADER) else {
+            return Err(ApiError::bad_request(
+                "missing required `Idempotency-Key` header",
+            ));
+        };
+        let Ok(key_str) = raw.to_str() else {
+            return Err(ApiError::bad_request(
+                "`Idempotency-Key` header must be valid ASCII",
+            ));
+        };
+        IdempotencyKey::parse(key_str.trim())
+            .map(Self)
+            .map_err(|e| ApiError::unprocessable(e.to_string()))
+    }
+}
+
+/// Validates an optional pagination `limit` query parameter against `1..=max`.
+pub(crate) fn validate_limit(limit: Option<u32>, default: u32, max: u32) -> Result<u32, ApiError> {
+    let limit = limit.unwrap_or(default);
+    if (1..=max).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(ApiError::unprocessable(format!(
+            "limit must be in 1..={max}"
+        )))
+    }
+}
+
+/// Renders an [`IdempotentOutcome`] as `201 Created` (new) or `200 OK` (replayed) JSON.
+pub(crate) fn idempotent_json<T, R>(outcome: IdempotentOutcome<T>) -> Response
+where
+    R: From<T> + Serialize,
+{
+    let (status, value) = match outcome {
+        IdempotentOutcome::Created(v) => (StatusCode::CREATED, v),
+        IdempotentOutcome::Replayed(v) => (StatusCode::OK, v),
     };
-    let Ok(key_str) = raw.to_str() else {
-        return Err(
-            ApiError::bad_request("`Idempotency-Key` header must be valid ASCII")
-                .with_request_id(request_id),
-        );
-    };
-    IdempotencyKey::parse(key_str.trim())
-        .map_err(|e| ApiError::unprocessable(e.to_string()).with_request_id(request_id))
+    (status, Json(R::from(value))).into_response()
 }

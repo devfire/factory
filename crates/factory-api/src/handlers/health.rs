@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::ApiState;
 use crate::dto::HealthResponse;
-use crate::error::{ApiError, ProblemDetails, RequestId};
+use crate::error::{ApiError, ProblemDetails};
 
 const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -29,24 +29,14 @@ pub async fn healthz() -> (StatusCode, Json<HealthResponse>) {
 
 /// Readiness probe (`GET /readyz`).
 #[utoipa::path(get, path = "/readyz", tag = "health", responses((status = 200, description = "Ready", body = HealthResponse), (status = 503, description = "Draining or storage not ready", body = ProblemDetails)))]
-pub async fn readyz(
-    State(state): State<ApiState>,
-    request_id: Option<Extension<RequestId>>,
-) -> Response {
-    let req_id = request_id.map(|Extension(RequestId(id))| id);
+pub async fn readyz(State(state): State<ApiState>) -> Response {
     if state.draining.load(Ordering::Acquire) {
-        return ApiError::service_unavailable("server is draining")
-            .with_request_id(req_id)
-            .into_response();
+        return ApiError::service_unavailable("server is draining").into_response();
     }
     match tokio::time::timeout(READINESS_PROBE_TIMEOUT, state.readiness.check_ready()).await {
         Ok(Ok(())) => (StatusCode::OK, Json(HealthResponse { status: "ready".to_owned() })).into_response(),
-        Ok(Err(_)) => ApiError::service_unavailable("storage dependency not ready")
-            .with_request_id(req_id)
-            .into_response(),
-        Err(_) => ApiError::service_unavailable("readiness check timed out")
-            .with_request_id(req_id)
-            .into_response(),
+        Ok(Err(_)) => ApiError::service_unavailable("storage dependency not ready").into_response(),
+        Err(_) => ApiError::service_unavailable("readiness check timed out").into_response(),
     }
 }
 

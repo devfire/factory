@@ -13,7 +13,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::error::{ApiError, ProblemDetails, RequestId};
+use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::ApiJson;
 use crate::handlers::llm_providers::LlmProviderResponse;
 
@@ -52,20 +52,16 @@ pub struct EnrollLlmProviderRequest {
 pub async fn enroll_llm_provider(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(kind): Path<String>,
     ApiJson(body): ApiJson<EnrollLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>, ApiError> {
-    auth.require_admin("enrolling LLM provider connections")
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
-    let kind = LlmProviderKind::parse(&kind).map_err(|_| {
-        ApiError::not_found(format!("unknown LLM provider kind `{kind}`"))
-            .with_request_id(Some(req_id.clone()))
-    })?;
-    let enrollment = state.llm_enrollments.get(kind.as_str()).ok_or_else(|| {
-        ApiError::not_found(format!("unknown LLM provider kind `{kind}`"))
-            .with_request_id(Some(req_id.clone()))
-    })?;
+    auth.require_admin("enrolling LLM provider connections")?;
+    let kind = LlmProviderKind::parse(&kind)
+        .map_err(|_| ApiError::not_found(format!("unknown LLM provider kind `{kind}`")))?;
+    let enrollment = state
+        .llm_enrollments
+        .get(kind.as_str())
+        .ok_or_else(|| ApiError::not_found(format!("unknown LLM provider kind `{kind}`")))?;
     // Interactive kinds enroll via /auth/llm/{kind}/connect, not here.
     if let Ok(callback) = url::Url::parse("https://factory.invalid/auth/llm/callback")
         && enrollment
@@ -74,8 +70,7 @@ pub async fn enroll_llm_provider(
     {
         return Err(ApiError::unprocessable(format!(
             "provider kind `{kind}` uses interactive login; use POST /auth/llm/{kind}/connect"
-        ))
-        .with_request_id(Some(req_id.clone())));
+        )));
     }
     let mut config = body.config;
     // Bedrock: Factory generates the confused-deputy external_id when
@@ -90,16 +85,15 @@ pub async fn enroll_llm_provider(
             serde_json::Value::String(format!("factory-{}", Uuid::new_v4().simple())),
         );
     }
-    enrollment.validate_config(&config).map_err(|e| {
-        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
-    })?;
+    enrollment
+        .validate_config(&config)
+        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let display_name = match body.display_name {
         Some(name) if !name.trim().is_empty() && name.len() <= 128 => name,
         Some(_) => {
             return Err(ApiError::unprocessable(
-                "display_name must be 1..=128 bytes".to_owned(),
-            )
-            .with_request_id(Some(req_id.clone())));
+                "display_name must be 1..=128 bytes",
+            ));
         }
         None => format!("{} connection", kind.as_str()),
     };
@@ -120,7 +114,6 @@ pub async fn enroll_llm_provider(
             },
             state.clock.now(),
         )
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
     Ok(Json(LlmProviderResponse::from(&conn)))
 }

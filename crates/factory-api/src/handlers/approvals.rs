@@ -1,15 +1,14 @@
 use axum::Json;
 use axum::extract::{Extension, Path, State};
-use axum::http::HeaderMap;
+use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
 use factory_core::model::ApprovalDecision;
 use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{ApprovalResponse, DecideApprovalApiRequest, PlanResponse};
-use crate::error::{ApiError, ProblemDetails, RequestId};
-use crate::handlers::{ApiJson, extract_idempotency_key};
-use factory_core::identity::AuthContext;
+use crate::error::{ApiError, ProblemDetails};
+use crate::handlers::{ApiJson, IdempotencyKeyHeader};
 
 /// Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for a run.
 ///
@@ -35,33 +34,21 @@ use factory_core::identity::AuthContext;
 pub async fn get_plan(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<PlanResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
-    let _ = state
-        .run_store
-        .get_run(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
+    let _ = state.run_store.get_run(&auth, id).await?;
 
-    let Some(approval) = state
-        .run_store
-        .get_latest_approval(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?
-    else {
-        return Err(
-            ApiError::not_found(format!("no approval request / plan found for run {id}"))
-                .with_request_id(Some(req_id)),
-        );
+    let Some(approval) = state.run_store.get_latest_approval(&auth, id).await? else {
+        return Err(ApiError::not_found(format!(
+            "no approval request / plan found for run {id}"
+        )));
     };
 
     let artifact = state
         .artifact_store
         .get_artifact(&auth, approval.binding.plan_artifact_id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
 
     Ok(Json(PlanResponse {
         approval: approval.into(),
@@ -110,29 +97,20 @@ pub async fn get_plan(
 pub async fn decide_approval(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(run_id): Path<Uuid>,
-    headers: HeaderMap,
+    IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<DecideApprovalApiRequest>,
 ) -> Result<Json<ApprovalResponse>, ApiError> {
-    let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
-    let decision = ApprovalDecision::try_from(body).map_err(|e| {
-        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
-    })?;
+    let decision = ApprovalDecision::try_from(body)?;
 
     let id = RunId::from_uuid(run_id);
     // Existence precheck so nonexistent runs return 404 while existing runs without a pending gate return 409.
-    let _ = state
-        .run_store
-        .get_run(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id.clone())))?;
+    let _ = state.run_store.get_run(&auth, id).await?;
 
     let approval = state
         .run_store
         .decide_approval_idempotent(&auth, &key, id, &decision, state.clock.now())
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
 
     Ok(Json(approval.into()))
 }

@@ -1,9 +1,9 @@
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+use axum::response::Response;
+use factory_core::identity::AuthContext;
 use factory_core::ids::WorkflowId;
-use factory_core::model::IdempotentOutcome;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -14,9 +14,8 @@ use crate::dto::{
     MAX_WORKFLOWS_LIST_LIMIT, UpdateWorkflowMetadataApiRequest, ValidateWorkflowApiRequest,
     ValidateWorkflowApiResponse, WorkflowDetailResponse, WorkflowListResponse, WorkflowResponse,
 };
-use crate::error::{ApiError, ProblemDetails, RequestId};
-use crate::handlers::{ApiJson, extract_idempotency_key};
-use factory_core::identity::AuthContext;
+use crate::error::{ApiError, ProblemDetails};
+use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListWorkflowsQuery {
@@ -47,20 +46,17 @@ pub struct ListWorkflowsQuery {
     )
 )]
 pub async fn validate_workflow(
-    Extension(req_id): Extension<RequestId>,
     ApiJson(payload): ApiJson<ValidateWorkflowApiRequest>,
 ) -> Result<Json<ValidateWorkflowApiResponse>, ApiError> {
     if payload.workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
         return Err(ApiError::bad_request(format!(
             "workflow_yaml exceeds max size of {MAX_WORKFLOW_YAML_BYTES} bytes"
-        ))
-        .with_request_id(Some(req_id.0.clone())));
+        )));
     }
-    let def = factory_dsl::parse_and_validate(&payload.workflow_yaml).map_err(|err| {
-        ApiError::unprocessable(err.to_string()).with_request_id(Some(req_id.0.clone()))
-    })?;
+    let def = factory_dsl::parse_and_validate(&payload.workflow_yaml)
+        .map_err(|err| ApiError::unprocessable(err.to_string()))?;
     let canonical_sha256 = factory_dsl::canonical_sha256(&def)
-        .map_err(|err| ApiError::unprocessable(err.to_string()).with_request_id(Some(req_id.0)))?;
+        .map_err(|err| ApiError::unprocessable(err.to_string()))?;
 
     Ok(Json(ValidateWorkflowApiResponse {
         valid: true,
@@ -100,24 +96,15 @@ pub async fn validate_workflow(
 pub async fn create_workflow(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
-    headers: HeaderMap,
+    IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateWorkflowApiRequest>,
 ) -> Result<Response, ApiError> {
-    let key = extract_idempotency_key(&headers, Some(req_id.clone()))?;
-    let domain_req = body.into_domain().map_err(|e| {
-        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
-    })?;
+    let domain_req = body.into_domain()?;
     let outcome = state
         .workflow_store
         .create_workflow_idempotent(&auth, &key, &domain_req, state.clock.now())
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
-    let (status, detail) = match outcome {
-        IdempotentOutcome::Created(d) => (StatusCode::CREATED, d),
-        IdempotentOutcome::Replayed(d) => (StatusCode::OK, d),
-    };
-    Ok((status, Json(WorkflowDetailResponse::from(detail))).into_response())
+        .await?;
+    Ok(idempotent_json::<_, WorkflowDetailResponse>(outcome))
 }
 
 /// List active (non-archived) saved workflows.
@@ -141,25 +128,20 @@ pub async fn create_workflow(
 pub async fn list_workflows(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Query(query): Query<ListWorkflowsQuery>,
 ) -> Result<Json<WorkflowListResponse>, ApiError> {
-    let limit = query.limit.unwrap_or(DEFAULT_WORKFLOWS_LIST_LIMIT);
-    if !(1..=MAX_WORKFLOWS_LIST_LIMIT).contains(&limit) {
-        return Err(ApiError::unprocessable(format!(
-            "limit must be between 1 and {MAX_WORKFLOWS_LIST_LIMIT}"
-        ))
-        .with_request_id(Some(req_id)));
-    }
+    let limit = validate_limit(
+        query.limit,
+        DEFAULT_WORKFLOWS_LIST_LIMIT,
+        MAX_WORKFLOWS_LIST_LIMIT,
+    )?;
     if query.name.as_deref().is_some_and(|n| n.contains('\0')) {
-        return Err(ApiError::unprocessable("name must not contain NUL bytes")
-            .with_request_id(Some(req_id)));
+        return Err(ApiError::unprocessable("name must not contain NUL bytes"));
     }
     let workflows = state
         .workflow_store
         .list_workflows(&auth, query.name.as_deref(), limit)
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
     Ok(Json(WorkflowListResponse {
         workflows: workflows.into_iter().map(WorkflowResponse::from).collect(),
     }))
@@ -186,14 +168,12 @@ pub async fn list_workflows(
 pub async fn get_workflow(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
 ) -> Result<Json<WorkflowDetailResponse>, ApiError> {
     let detail = state
         .workflow_store
         .get_workflow(&auth, WorkflowId::from_uuid(workflow_id))
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
     Ok(Json(WorkflowDetailResponse::from(detail)))
 }
 
@@ -222,13 +202,10 @@ pub async fn get_workflow(
 pub async fn update_workflow(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
     ApiJson(body): ApiJson<UpdateWorkflowMetadataApiRequest>,
 ) -> Result<Json<WorkflowResponse>, ApiError> {
-    let domain_req = body.into_domain().map_err(|e| {
-        ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
-    })?;
+    let domain_req = body.into_domain()?;
     let updated = state
         .workflow_store
         .update_workflow_metadata(
@@ -237,8 +214,7 @@ pub async fn update_workflow(
             &domain_req,
             state.clock.now(),
         )
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
     Ok(Json(WorkflowResponse::from(updated)))
 }
 
@@ -263,13 +239,11 @@ pub async fn update_workflow(
 pub async fn delete_workflow(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Extension(RequestId(req_id)): Extension<RequestId>,
     Path(workflow_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     state
         .workflow_store
         .archive_workflow(&auth, WorkflowId::from_uuid(workflow_id), state.clock.now())
-        .await
-        .map_err(|e| ApiError::from_store(e, Some(req_id)))?;
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
