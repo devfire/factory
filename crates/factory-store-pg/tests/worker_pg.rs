@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
-use factory_core::error::{HarnessError, StoreError};
+use factory_core::error::{HarnessError, HarnessErrorKind, StoreError};
 use factory_core::ids::{IdempotencyKey, WorkerId};
 use factory_core::model::{
     ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, HarnessCommand, HarnessRequest,
@@ -93,9 +93,8 @@ impl HarnessRunner for StubHarness {
             StubMode::Succeed => 0,
             StubMode::FailOnceTimeout(failed) => {
                 if !failed.swap(true, Ordering::SeqCst) {
-                    return Err(HarnessError::Timeout {
-                        cost_usd: Some(CostUsd::try_from_micros(40_000).unwrap()),
-                    });
+                    return Err(HarnessError::new(HarnessErrorKind::Timeout)
+                        .with_observed_cost(Some(CostUsd::try_from_micros(40_000).unwrap())));
                 }
                 0
             }

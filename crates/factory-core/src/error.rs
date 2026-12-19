@@ -120,83 +120,77 @@ impl From<ParseEnumError> for StoreError {
 
 /// Harness execution errors classified into retryable vs terminal.
 ///
-/// Every variant carries the proxy-observed spend (`cost_usd`), so a
+/// Carries the proxy-observed spend (`cost_usd`) alongside `kind`, so a
 /// failed attempt still debits the run no matter which path failed
 /// (retries must not be free). `None` means no proxy spend was observed
 /// (e.g. the failure predates any token grant).
 #[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum HarnessError {
-    #[error("harness launch failed: {message}")]
-    LaunchFailed {
-        message: String,
-        retryable: bool,
-        cost_usd: Option<CostUsd>,
-    },
-    #[error("harness execution timed out")]
-    Timeout {
-        /// Proxy-observed spend before the deadline, so failed attempts
-        /// still debit the run (retries must not be free).
-        cost_usd: Option<CostUsd>,
-    },
-    #[error("harness execution cancelled")]
-    Cancelled {
-        /// Proxy-observed spend before cancellation (see `Timeout`).
-        cost_usd: Option<CostUsd>,
-    },
-    #[error("workspace preparation failed: {message}")]
-    WorkspaceFailed {
-        message: String,
-        retryable: bool,
-        cost_usd: Option<CostUsd>,
-    },
-    #[error("output artifact collection failed: {source}")]
-    ArtifactCollection {
-        source: DomainError,
-        cost_usd: Option<CostUsd>,
-    },
-    #[error("harness output exceeded {max_bytes} bytes")]
-    OutputTooLarge {
-        max_bytes: usize,
-        cost_usd: Option<CostUsd>,
-    },
+#[error("{kind}")]
+pub struct HarnessError {
+    #[source]
+    pub kind: HarnessErrorKind,
+    pub cost_usd: Option<CostUsd>,
 }
 
-impl From<DomainError> for HarnessError {
-    fn from(source: DomainError) -> Self {
-        Self::ArtifactCollection {
-            source,
+/// Classification of harness execution failures.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum HarnessErrorKind {
+    #[error("harness launch failed: {message}")]
+    LaunchFailed { message: String, retryable: bool },
+    #[error("harness execution timed out")]
+    Timeout,
+    #[error("harness execution cancelled")]
+    Cancelled,
+    #[error("workspace preparation failed: {message}")]
+    WorkspaceFailed { message: String, retryable: bool },
+    #[error("output artifact collection failed: {source}")]
+    ArtifactCollection { source: DomainError },
+    #[error("harness output exceeded {max_bytes} bytes")]
+    OutputTooLarge { max_bytes: usize },
+}
+
+impl From<HarnessErrorKind> for HarnessError {
+    fn from(kind: HarnessErrorKind) -> Self {
+        Self {
+            kind,
             cost_usd: None,
         }
     }
 }
 
+impl From<DomainError> for HarnessError {
+    fn from(source: DomainError) -> Self {
+        Self::from(HarnessErrorKind::ArtifactCollection { source })
+    }
+}
+
 impl HarnessError {
     #[must_use]
+    pub const fn new(kind: HarnessErrorKind) -> Self {
+        Self {
+            kind,
+            cost_usd: None,
+        }
+    }
+
+    #[must_use]
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::LaunchFailed { retryable, .. } | Self::WorkspaceFailed { retryable, .. } => {
-                *retryable
-            }
-            Self::Timeout { .. } => true,
-            Self::Cancelled { .. }
-            | Self::ArtifactCollection { .. }
-            | Self::OutputTooLarge { .. } => false,
+        match &self.kind {
+            HarnessErrorKind::LaunchFailed { retryable, .. }
+            | HarnessErrorKind::WorkspaceFailed { retryable, .. } => *retryable,
+            HarnessErrorKind::Timeout => true,
+            HarnessErrorKind::Cancelled
+            | HarnessErrorKind::ArtifactCollection { .. }
+            | HarnessErrorKind::OutputTooLarge { .. } => false,
         }
     }
 
     /// Proxy-observed spend carried on every failure, so the worker can
     /// still debit the attempt/run (failed attempts are not free).
     #[must_use]
-    pub fn observed_cost_usd(&self) -> Option<CostUsd> {
-        match self {
-            Self::LaunchFailed { cost_usd, .. }
-            | Self::Timeout { cost_usd }
-            | Self::Cancelled { cost_usd }
-            | Self::WorkspaceFailed { cost_usd, .. }
-            | Self::ArtifactCollection { cost_usd, .. }
-            | Self::OutputTooLarge { cost_usd, .. } => *cost_usd,
-        }
+    pub const fn observed_cost_usd(&self) -> Option<CostUsd> {
+        self.cost_usd
     }
 
     /// Attaches proxy-observed spend to a failure that was built without
@@ -204,31 +198,8 @@ impl HarnessError {
     /// any value already present. The harness calls this once the grant
     /// is revoked and its final snapshot is known.
     #[must_use]
-    pub fn with_observed_cost(self, cost_usd: Option<CostUsd>) -> Self {
-        match self {
-            Self::LaunchFailed {
-                message, retryable, ..
-            } => Self::LaunchFailed {
-                message,
-                retryable,
-                cost_usd,
-            },
-            Self::Timeout { .. } => Self::Timeout { cost_usd },
-            Self::Cancelled { .. } => Self::Cancelled { cost_usd },
-            Self::WorkspaceFailed {
-                message, retryable, ..
-            } => Self::WorkspaceFailed {
-                message,
-                retryable,
-                cost_usd,
-            },
-            Self::ArtifactCollection { source, .. } => {
-                Self::ArtifactCollection { source, cost_usd }
-            }
-            Self::OutputTooLarge { max_bytes, .. } => Self::OutputTooLarge {
-                max_bytes,
-                cost_usd,
-            },
-        }
+    pub const fn with_observed_cost(mut self, cost_usd: Option<CostUsd>) -> Self {
+        self.cost_usd = cost_usd;
+        self
     }
 }

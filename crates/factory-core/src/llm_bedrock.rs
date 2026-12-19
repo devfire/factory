@@ -16,6 +16,7 @@
 
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret as _, SecretString};
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -39,6 +40,15 @@ pub struct BedrockConfig {
     pub external_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBedrockConfig {
+    role_arn: String,
+    region: String,
+    #[serde(default)]
+    external_id: Option<String>,
+}
+
 impl BedrockConfig {
     /// Parses + validates `config_json`. Unknown keys are rejected so a
     /// typo (`rol_arn`) fails at enrollment, not at task start.
@@ -46,44 +56,25 @@ impl BedrockConfig {
     /// # Errors
     /// [`LlmLoginError::InvalidResponse`] on any malformed field.
     pub fn parse(config: &Value) -> Result<Self, LlmLoginError> {
-        let object = config
-            .as_object()
-            .ok_or_else(|| invalid("bedrock config must be a JSON object"))?;
-        for key in object.keys() {
-            if !matches!(key.as_str(), "role_arn" | "region" | "external_id") {
-                return Err(invalid(format!("unknown bedrock config key `{key}`")));
-            }
-        }
-        let text = |key: &str| -> Result<Option<String>, LlmLoginError> {
-            match object.get(key) {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(s)) => Ok(Some(s.clone())),
-                Some(_) => Err(invalid(format!("bedrock config `{key}` must be a string"))),
-            }
-        };
-        let role_arn = text("role_arn")?
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| invalid("bedrock config `role_arn` is required"))?;
-        validate_role_arn(&role_arn)?;
-        let region = text("region")?
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| invalid("bedrock config `region` is required"))?;
-        validate_region(&region)?;
-        let external_id = text("external_id")?;
-        if let Some(id) = &external_id {
+        let raw: RawBedrockConfig =
+            serde_json::from_value(config.clone()).map_err(|e| invalid(e.to_string()))?;
+        validate_role_arn(&raw.role_arn)?;
+        validate_region(&raw.region)?;
+        if let Some(id) = &raw.external_id {
             // STS ExternalId bounds: 2..=1224 chars of [\w+=,.@-].
             let ok = (2..=1224).contains(&id.len())
                 && id.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'=' | b',' | b'.' | b'@' | b'-')
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'+' | b'=' | b',' | b'.' | b'@' | b'-')
                 });
             if !ok {
                 return Err(invalid("bedrock config `external_id` is malformed"));
             }
         }
         Ok(Self {
-            role_arn,
-            region,
-            external_id,
+            role_arn: raw.role_arn,
+            region: raw.region,
+            external_id: raw.external_id,
         })
     }
 

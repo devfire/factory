@@ -7,7 +7,7 @@ use super::CostUsd;
 // Serialized `max_*` field names are the persisted limits/API contract; renaming would break stored data.
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawRunLimits")]
+#[serde(try_from = "RunLimitsBuilder")]
 pub struct RunLimits {
     max_transitions: u32,
     max_agent_invocations: u32,
@@ -17,33 +17,26 @@ pub struct RunLimits {
     max_wall_clock_seconds: u64,
 }
 
-// Stored in PostgreSQL `limits_json`; intentionally omits `deny_unknown_fields`
-// for forward compatibility with stored rows across schema additions.
-// Mirrors the serialized `max_*` names of `RunLimits` for deserialization; see its allow.
-#[allow(clippy::struct_field_names)]
-#[derive(Deserialize)]
-struct RawRunLimits {
-    max_transitions: u32,
-    max_agent_invocations: u32,
-    max_repair_iterations: u32,
-    max_cost_usd: CostUsd,
-    max_active_seconds: u64,
-    max_wall_clock_seconds: u64,
-}
-
-impl TryFrom<RawRunLimits> for RunLimits {
+impl TryFrom<RunLimitsBuilder> for RunLimits {
     type Error = DomainError;
 
-    fn try_from(raw: RawRunLimits) -> Result<Self, Self::Error> {
-        Self::new(
-            raw.max_transitions,
-            raw.max_agent_invocations,
-            raw.max_repair_iterations,
-            raw.max_cost_usd,
-            raw.max_active_seconds,
-            raw.max_wall_clock_seconds,
-        )
+    fn try_from(builder: RunLimitsBuilder) -> Result<Self, Self::Error> {
+        builder.build()
     }
+}
+
+fn check_bound<T: PartialOrd + std::fmt::Display>(
+    name: &str,
+    val: T,
+    min: T,
+    max: T,
+) -> Result<(), DomainError> {
+    if val < min || val > max {
+        return Err(DomainError::InvalidRunLimits {
+            reason: format!("{name} must be in {min}..={max}"),
+        });
+    }
+    Ok(())
 }
 
 impl RunLimits {
@@ -69,30 +62,19 @@ impl RunLimits {
         max_active_seconds: u64,
         max_wall_clock_seconds: u64,
     ) -> Result<Self, DomainError> {
-        if max_transitions == 0 || max_transitions > Self::MAX_TRANSITIONS_CAP {
-            return Err(DomainError::InvalidRunLimits {
-                reason: format!(
-                    "max_transitions must be in 1..={}",
-                    Self::MAX_TRANSITIONS_CAP
-                ),
-            });
-        }
-        if max_agent_invocations == 0 || max_agent_invocations > Self::MAX_AGENT_INVOCATIONS_CAP {
-            return Err(DomainError::InvalidRunLimits {
-                reason: format!(
-                    "max_agent_invocations must be in 1..={}",
-                    Self::MAX_AGENT_INVOCATIONS_CAP
-                ),
-            });
-        }
-        if max_repair_iterations > Self::MAX_REPAIR_ITERATIONS_CAP {
-            return Err(DomainError::InvalidRunLimits {
-                reason: format!(
-                    "max_repair_iterations must be in 0..={}",
-                    Self::MAX_REPAIR_ITERATIONS_CAP
-                ),
-            });
-        }
+        check_bound("max_transitions", max_transitions, 1, Self::MAX_TRANSITIONS_CAP)?;
+        check_bound(
+            "max_agent_invocations",
+            max_agent_invocations,
+            1,
+            Self::MAX_AGENT_INVOCATIONS_CAP,
+        )?;
+        check_bound(
+            "max_repair_iterations",
+            max_repair_iterations,
+            0,
+            Self::MAX_REPAIR_ITERATIONS_CAP,
+        )?;
         if max_cost_usd.is_zero() || max_cost_usd > Self::MAX_COST_USD_CAP {
             return Err(DomainError::InvalidRunLimits {
                 reason: format!(
@@ -101,23 +83,18 @@ impl RunLimits {
                 ),
             });
         }
-        if max_active_seconds == 0 || max_active_seconds > Self::MAX_ACTIVE_SECONDS_CAP {
-            return Err(DomainError::InvalidRunLimits {
-                reason: format!(
-                    "max_active_seconds must be in 1..={}",
-                    Self::MAX_ACTIVE_SECONDS_CAP
-                ),
-            });
-        }
-        if max_wall_clock_seconds == 0 || max_wall_clock_seconds > Self::MAX_WALL_CLOCK_SECONDS_CAP
-        {
-            return Err(DomainError::InvalidRunLimits {
-                reason: format!(
-                    "max_wall_clock_seconds must be in 1..={}",
-                    Self::MAX_WALL_CLOCK_SECONDS_CAP
-                ),
-            });
-        }
+        check_bound(
+            "max_active_seconds",
+            max_active_seconds,
+            1,
+            Self::MAX_ACTIVE_SECONDS_CAP,
+        )?;
+        check_bound(
+            "max_wall_clock_seconds",
+            max_wall_clock_seconds,
+            1,
+            Self::MAX_WALL_CLOCK_SECONDS_CAP,
+        )?;
 
         Ok(Self {
             max_transitions,
@@ -179,8 +156,10 @@ impl Default for RunLimits {
 
 /// Builder for [`RunLimits`] initialized with default budgets; validated on [`Self::build`].
 // Setter/field names mirror the serialized `max_*` limits contract; see `RunLimits`.
+// Deserialized from PostgreSQL `limits_json`; intentionally omits `deny_unknown_fields`
+// for forward compatibility with stored rows across schema additions.
 #[allow(clippy::struct_field_names)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 #[must_use = "call .build() to validate and construct RunLimits"]
 pub struct RunLimitsBuilder {
     max_transitions: u32,

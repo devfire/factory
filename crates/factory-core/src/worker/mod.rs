@@ -367,7 +367,7 @@ async fn drain_join_set(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::HarnessError;
+    use crate::error::{HarnessError, HarnessErrorKind};
     use crate::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, Sha256Hex, StateName, TaskId};
     use crate::model::{
         AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessRequest, TaskAttempt,
@@ -472,7 +472,7 @@ mod tests {
                 .panic_task_ids
                 .lock()
                 .unwrap()
-                .contains(&transition.task_id);
+                .contains(&transition.fence.task_id);
             assert!(!should_panic, "simulated worker task panic");
             tokio::task::yield_now().await;
             self.completed_count.fetch_add(1, Ordering::SeqCst);
@@ -583,9 +583,8 @@ mod tests {
             cancel: CancellationToken,
         ) -> Result<TaskOutcome, HarnessError> {
             cancel.cancelled().await;
-            Err(HarnessError::Cancelled {
-                cost_usd: Some(CostUsd::from_usd_whole(1)),
-            })
+            Err(HarnessError::new(HarnessErrorKind::Cancelled)
+                .with_observed_cost(Some(CostUsd::from_usd_whole(1))))
         }
     }
 

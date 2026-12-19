@@ -3,8 +3,8 @@ use crate::dsl_exec;
 use crate::error::StoreError;
 use crate::model::{ClaimedTask, CostUsd, IdempotencyPolicy, RetryPolicy, TaskOutcome, TaskStatus};
 use crate::ports::{
-    CompleteTaskTransition, FailTaskTransition, NewArtifact, NewWorkspaceRevision, NextRunAction,
-    RunStore, ScheduleRetryTransition,
+    CompleteTaskTransition, FailTaskTransition, LeaseFence, NewArtifact, NewWorkspaceRevision,
+    NextRunAction, RunStore, ScheduleRetryTransition,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_dsl::{TaskAction, TaskState, WorkflowDef};
@@ -65,10 +65,7 @@ pub(super) async fn route_task_failure(
                 .store
                 .schedule_retry_fenced(
                     ScheduleRetryTransition {
-                        run_id: claimed.run.id,
-                        task_id: claimed.task.id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
+                        fence: claimed_fence(claimed),
                         next_run_at,
                         error_code: failure.error_code.to_owned(),
                         message: failure.message,
@@ -369,6 +366,15 @@ pub(super) async fn transition_to_catch(
     .await
 }
 
+pub(super) fn claimed_fence(claimed: &ClaimedTask) -> LeaseFence {
+    LeaseFence {
+        run_id: claimed.run.id,
+        task_id: claimed.task.id,
+        lease_owner: claimed.lease_owner.clone(),
+        lease_epoch: claimed.lease_epoch,
+    }
+}
+
 pub(super) async fn complete_claimed(
     store: &dyn RunStore,
     claimed: &ClaimedTask,
@@ -378,10 +384,7 @@ pub(super) async fn complete_claimed(
     store
         .complete_task_fenced(
             CompleteTaskTransition {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                lease_owner: claimed.lease_owner.clone(),
-                lease_epoch: claimed.lease_epoch,
+                fence: claimed_fence(claimed),
                 output_json: completion.output_json,
                 output_revision: completion.output_revision,
                 artifacts: completion.artifacts,
@@ -409,10 +412,7 @@ pub(super) async fn fail_claimed(
     store
         .fail_task_fenced(
             FailTaskTransition {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                lease_owner: claimed.lease_owner.clone(),
-                lease_epoch: claimed.lease_epoch,
+                fence: claimed_fence(claimed),
                 task_status,
                 error_code: error_code.to_owned(),
                 message,

@@ -10,7 +10,7 @@ use factory_core::model::{
     RunStatus, RunWorkflowSource, TaskStatus,
 };
 use factory_core::ports::{
-    ArtifactStore, CompleteTaskTransition, FailTaskTransition, NextRunAction, RunStore,
+    ArtifactStore, CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction, RunStore,
     ScheduleRetryTransition,
 };
 use factory_core::identity::{IdentityStore, TenantRole};
@@ -131,10 +131,12 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     let stale_err = store
         .complete_task_fenced(
             CompleteTaskTransition {
-                run_id: run.id,
-                task_id: claimed.task.id,
-                lease_owner: claimed.lease_owner.clone(),
-                lease_epoch: claimed.lease_epoch.next(),
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: claimed.task.id,
+                    lease_owner: claimed.lease_owner.clone(),
+                    lease_epoch: claimed.lease_epoch.next(),
+                },
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
@@ -155,10 +157,12 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     store
         .complete_task_fenced(
             CompleteTaskTransition {
-                run_id: run.id,
-                task_id: claimed.task.id,
-                lease_owner: claimed.lease_owner.clone(),
-                lease_epoch: claimed.lease_epoch,
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: claimed.task.id,
+                    lease_owner: claimed.lease_owner.clone(),
+                    lease_epoch: claimed.lease_epoch,
+                },
                 output_json: serde_json::json!({ "exit_code": 0 }),
                 output_revision: None,
                 artifacts: Vec::new(),
@@ -269,10 +273,12 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     let stale = store
         .complete_task_fenced(
             CompleteTaskTransition {
-                run_id: run.id,
-                task_id: c1.task.id,
-                lease_owner: w1,
-                lease_epoch: c1.lease_epoch,
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: c1.task.id,
+                    lease_owner: w1,
+                    lease_epoch: c1.lease_epoch,
+                },
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
@@ -311,10 +317,12 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     store
         .complete_task_fenced(
             CompleteTaskTransition {
-                run_id: run.id,
-                task_id: c2.task.id,
-                lease_owner: w2.clone(),
-                lease_epoch: c2.lease_epoch,
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: c2.task.id,
+                    lease_owner: w2.clone(),
+                    lease_epoch: c2.lease_epoch,
+                },
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
@@ -387,10 +395,12 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     store
         .complete_task_fenced(
             CompleteTaskTransition {
-                run_id: run2.id,
-                task_id: d.task.id,
-                lease_owner: w2.clone(),
-                lease_epoch: d.lease_epoch,
+                fence: LeaseFence {
+                    run_id: run2.id,
+                    task_id: d.task.id,
+                    lease_owner: w2.clone(),
+                    lease_epoch: d.lease_epoch,
+                },
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
@@ -662,10 +672,12 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
     store
         .schedule_retry_fenced(
             ScheduleRetryTransition {
-                run_id: run1.id,
-                task_id: c1.task.id,
-                lease_owner: w1.clone(),
-                lease_epoch: c1.lease_epoch,
+                fence: LeaseFence {
+                    run_id: run1.id,
+                    task_id: c1.task.id,
+                    lease_owner: w1.clone(),
+                    lease_epoch: c1.lease_epoch,
+                },
                 next_run_at: t0 + chrono::Duration::seconds(60),
                 error_code: "HarnessError".to_owned(),
                 message: "boom".to_owned(),
@@ -701,10 +713,12 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
     store
         .fail_task_fenced(
             FailTaskTransition {
-                run_id: run2.id,
-                task_id: c2.task.id,
-                lease_owner: w1.clone(),
-                lease_epoch: c2.lease_epoch,
+                fence: LeaseFence {
+                    run_id: run2.id,
+                    task_id: c2.task.id,
+                    lease_owner: w1.clone(),
+                    lease_epoch: c2.lease_epoch,
+                },
                 task_status: TaskStatus::OutcomeUnknown,
                 error_code: "WorkerShutdown".to_owned(),
                 message: "shut down mid-task".to_owned(),

@@ -8,7 +8,21 @@ use crate::proxy::{
     resolve_grant_scope,
 };
 use async_trait::async_trait;
-use factory_core::error::HarnessError;
+use factory_core::error::{HarnessError, HarnessErrorKind};
+
+fn launch_err(message: impl Into<String>, retryable: bool) -> HarnessError {
+    HarnessError::new(HarnessErrorKind::LaunchFailed {
+        message: message.into(),
+        retryable,
+    })
+}
+
+fn ws_err(message: impl Into<String>, retryable: bool) -> HarnessError {
+    HarnessError::new(HarnessErrorKind::WorkspaceFailed {
+        message: message.into(),
+        retryable,
+    })
+}
 use factory_core::forge::ForgeBroker as _;
 use factory_core::model::{
     CostUsd, HarnessCommand, HarnessRequest, MAX_ARTIFACT_BYTES,
@@ -125,11 +139,7 @@ impl BubblewrapRunner {
             .get_or_try_init(|| async {
                 CredentialProxy::new()
                 .map(Arc::new)
-                .map_err(|e| HarnessError::LaunchFailed {
-                    message: format!("failed to start LLM credential proxy: {e}"),
-                    retryable: true,
-                    cost_usd: None,
-                })
+                .map_err(|e| launch_err(format!("failed to start LLM credential proxy: {e}"), true))
             })
             .await
             .map(Arc::clone)
@@ -144,21 +154,15 @@ impl HarnessRunner for BubblewrapRunner {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<TaskOutcome, HarnessError> {
-        let scratch = tempdir().map_err(|e| HarnessError::WorkspaceFailed {
-            message: format!("failed to create scratch dir: {e}"),
-            retryable: true,
-            cost_usd: None,
-        })?;
+        let scratch = tempdir()
+            .map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))?;
         let workspace_dir = scratch.path().join("workspace");
         let out_dir = scratch.path().join("out");
         let in_dir = scratch.path().join("in");
 
         for (dir, label) in [(&out_dir, "/out"), (&in_dir, "/in")] {
-            std::fs::create_dir_all(dir).map_err(|e| HarnessError::WorkspaceFailed {
-                message: format!("failed to create {label} dir: {e}"),
-                retryable: true,
-                cost_usd: None,
-            })?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| ws_err(format!("failed to create {label} dir: {e}"), true))?;
         }
 
         // Brokered credentials (issue #11): host git authenticates with a
@@ -200,11 +204,7 @@ impl HarnessRunner for BubblewrapRunner {
             ),
             HarnessCommand::Command { argv } => {
                 if argv.is_empty() {
-                    return Err(HarnessError::LaunchFailed {
-                        message: "empty command argv".to_owned(),
-                        retryable: false,
-                        cost_usd: None,
-                    });
+                    return Err(launch_err("empty command argv", false));
                 }
                 argv.clone()
             }
@@ -228,11 +228,9 @@ impl HarnessRunner for BubblewrapRunner {
             },
         );
 
-        let mut child = cmd.spawn().map_err(|e| HarnessError::LaunchFailed {
-            message: format!("failed to spawn bwrap: {e}"),
-            retryable: true,
-            cost_usd: None,
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
         let stdout_task = spawn_bounded_reader(child.stdout.take());
         let stderr_task = spawn_bounded_reader(child.stderr.take());
 
@@ -243,23 +241,17 @@ impl HarnessRunner for BubblewrapRunner {
             () = cancel.cancelled() => {
                 kill_and_reap(&mut child).await;
                 let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                return Err(HarnessError::Cancelled {
-                    cost_usd: proxy_known_cost(snapshot.as_ref()),
-                });
+                return Err(HarnessError::new(HarnessErrorKind::Cancelled)
+                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
             }
             () = tokio::time::sleep_until(deadline) => {
                 kill_and_reap(&mut child).await;
                 let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                return Err(HarnessError::Timeout {
-                    cost_usd: proxy_known_cost(snapshot.as_ref()),
-                });
+                return Err(HarnessError::new(HarnessErrorKind::Timeout)
+                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
             }
             wait_res = child.wait() => {
-                wait_res.map_err(|e| HarnessError::LaunchFailed {
-                    message: format!("failed waiting for bwrap child: {e}"),
-                    retryable: true,
-                    cost_usd: None,
-                })?
+                wait_res.map_err(|e| launch_err(format!("failed waiting for bwrap child: {e}"), true))?
             }
         };
 
@@ -516,12 +508,8 @@ fn resolve_provider_configs(
     }
 
     let available: Vec<Provider> = merged.iter().map(|c| c.provider).collect();
-    let (scoped_providers, allowed) =
-        resolve_grant_scope(model, &available).map_err(|err| HarnessError::LaunchFailed {
-            message: format!("llm provider scope resolution failed: {err}"),
-            retryable: false,
-            cost_usd: None,
-        })?;
+    let (scoped_providers, allowed) = resolve_grant_scope(model, &available)
+        .map_err(|err| launch_err(format!("llm provider scope resolution failed: {err}"), false))?;
     let grant_configs = merged
         .into_iter()
         .filter(|c| scoped_providers.contains(&c.provider))
@@ -581,31 +569,18 @@ impl BubblewrapRunner {
                         ttl,
                         format!("{}/{}", req.run_id, req.task_id),
                     )
-                    .map_err(|e| HarnessError::LaunchFailed {
-                        message: format!("failed to mint LLM proxy token: {e}"),
-                        retryable: true,
-                        cost_usd: None,
-                    })?;
+                    .map_err(|e| launch_err(format!("failed to mint LLM proxy token: {e}"), true))?;
                 let socket_path = scratch_dir.join("proxy.sock");
-                guard.serve_task_socket(&socket_path).map_err(|e| {
-                    HarnessError::LaunchFailed {
-                        message: format!("failed to serve task proxy socket: {e}"),
-                        retryable: true,
-                        cost_usd: None,
-                    }
-                })?;
+                guard
+                    .serve_task_socket(&socket_path)
+                    .map_err(|e| launch_err(format!("failed to serve task proxy socket: {e}"), true))?;
                 proxy_socket_host_path = Some(socket_path);
                 if matches!(req.command, HarnessCommand::OmpYolo { .. })
                     && !grant_providers.is_empty()
                 {
                     let agent_dir = scratch_dir.join("omp_agent");
-                    std::fs::create_dir_all(&agent_dir).map_err(|e| {
-                        HarnessError::WorkspaceFailed {
-                            message: format!("failed to create omp agent dir: {e}"),
-                            retryable: true,
-                            cost_usd: None,
-                        }
-                    })?;
+                    std::fs::create_dir_all(&agent_dir)
+                        .map_err(|e| ws_err(format!("failed to create omp agent dir: {e}"), true))?;
                     let models_path = agent_dir.join("models.yml");
                     std::fs::write(
                         &models_path,
@@ -615,11 +590,7 @@ impl BubblewrapRunner {
                             &grant_providers,
                         ),
                     )
-                    .map_err(|e| HarnessError::WorkspaceFailed {
-                        message: format!("failed to write omp models.yml: {e}"),
-                        retryable: true,
-                        cost_usd: None,
-                    })?;
+                    .map_err(|e| ws_err(format!("failed to write omp models.yml: {e}"), true))?;
                     redaction_secrets = resolved
                         .grant_configs
                         .iter()
@@ -818,20 +789,9 @@ async fn collect_artifacts(
     });
     let mut artifacts = tokio::time::timeout(std::time::Duration::from_secs(30), collected)
         .await
-        .map_err(|_| HarnessError::LaunchFailed {
-            message: "artifact collection timed out".to_owned(),
-            retryable: true,
-            cost_usd: proxy_cost,
-        })?
-        .map_err(|e| HarnessError::LaunchFailed {
-            message: format!("artifact collection task failed: {e}"),
-            retryable: true,
-            cost_usd: proxy_cost,
-        })?
-        .map_err(|e| HarnessError::ArtifactCollection {
-            source: e,
-            cost_usd: proxy_cost,
-        })?;
+        .map_err(|_| launch_err("artifact collection timed out", true).with_observed_cost(proxy_cost))?
+        .map_err(|e| launch_err(format!("artifact collection task failed: {e}"), true).with_observed_cost(proxy_cost))?
+        .map_err(|e| HarnessError::from(e).with_observed_cost(proxy_cost))?;
     for (_, bytes) in &mut artifacts {
         let redacted = redact_secrets(&String::from_utf8_lossy(bytes), redaction_secrets);
         *bytes = redacted.into_bytes();
@@ -852,26 +812,23 @@ async fn maybe_create_change_request(
         return Ok(None);
     };
     let Some(broker) = forge else {
-        return Err(HarnessError::LaunchFailed {
-            message: "change request requested but no forge broker is configured".to_owned(),
-            retryable: false,
-            cost_usd: proxy_cost,
-        });
+        return Err(
+            launch_err("change request requested but no forge broker is configured", false)
+                .with_observed_cost(proxy_cost),
+        );
     };
     let target = broker
         .resolve_target(&req.repo_url)
-        .map_err(|e| HarnessError::LaunchFailed {
-            message: format!("cannot resolve forge for repo_url: {e}"),
-            retryable: false,
-            cost_usd: proxy_cost,
-        })?;
+        .map_err(|e| launch_err(format!("cannot resolve forge for repo_url: {e}"), false).with_observed_cost(proxy_cost))?;
     let created = broker
         .create_change_request(&target, input)
         .await
-        .map_err(|e| HarnessError::LaunchFailed {
-            message: format!("forge change-request creation failed: {e}"),
-            retryable: matches!(e, factory_core::forge::ForgeError::Api),
-            cost_usd: proxy_cost,
+        .map_err(|e| {
+            launch_err(
+                format!("forge change-request creation failed: {e}"),
+                matches!(e, factory_core::forge::ForgeError::Api),
+            )
+            .with_observed_cost(proxy_cost)
         })?;
     Ok(Some(created.url))
 }
@@ -884,15 +841,12 @@ fn spawn_bounded_reader<R: AsyncRead + Unpin + Send + 'static>(
             Some(r) => read_bounded_async(r, MAX_STREAM_BYTES)
                 .await
                 .map_err(|err| match err {
-                    BoundedReadError::Io(e) => HarnessError::LaunchFailed {
-                        message: format!("failed reading harness stream: {e}"),
-                        retryable: false,
-                        cost_usd: None,
-                    },
-                    BoundedReadError::TooLarge => HarnessError::OutputTooLarge {
+                    BoundedReadError::Io(e) => {
+                        launch_err(format!("failed reading harness stream: {e}"), false)
+                    }
+                    BoundedReadError::TooLarge => HarnessError::new(HarnessErrorKind::OutputTooLarge {
                         max_bytes: MAX_STREAM_BYTES,
-                        cost_usd: None,
-                    },
+                    }),
                 }),
             None => Ok(Vec::new()),
         }
@@ -905,11 +859,7 @@ async fn join_bounded_reader(
     proxy_cost: Option<CostUsd>,
 ) -> Result<Vec<u8>, HarnessError> {
     task.await
-        .map_err(|e| HarnessError::LaunchFailed {
-            message: format!("{stream_name} task failed: {e}"),
-            retryable: false,
-            cost_usd: proxy_cost,
-        })?
+        .map_err(|e| launch_err(format!("{stream_name} task failed: {e}"), false).with_observed_cost(proxy_cost))?
         .map_err(|e| e.with_observed_cost(proxy_cost))
 }
 

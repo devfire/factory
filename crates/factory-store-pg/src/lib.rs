@@ -1,7 +1,6 @@
 mod approvals;
 mod artifacts;
 mod db;
-mod failures;
 mod identity;
 mod identity_helpers;
 mod leases;

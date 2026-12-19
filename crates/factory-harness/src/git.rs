@@ -1,6 +1,13 @@
 use crate::forge::GitAuth;
 use crate::path::{read_bounded_async, read_bounded_file};
-use factory_core::error::HarnessError;
+use factory_core::error::{HarnessError, HarnessErrorKind};
+
+fn ws_err(message: impl Into<String>, retryable: bool) -> HarnessError {
+    HarnessError::new(HarnessErrorKind::WorkspaceFailed {
+        message: message.into(),
+        retryable,
+    })
+}
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -32,11 +39,7 @@ const GIT_ISOLATION: &[&str] = &[
 /// prompt's URL host (userinfo stripped, so `github.com@attacker` fails)
 /// exactly equals the brokered host; else fails closed.
 fn apply_askpass(cmd: &mut Command, auth: &GitAuth) -> Result<tempfile::TempDir, HarnessError> {
-    let fail = || HarnessError::WorkspaceFailed {
-        message: "failed to stage brokered git credentials".to_owned(),
-        retryable: true,
-        cost_usd: None,
-    };
+    let fail = || ws_err("failed to stage brokered git credentials", true);
     let dir = tempfile::tempdir().map_err(|_| fail())?;
     let script = dir.path().join("askpass.sh");
     std::fs::write(
@@ -157,21 +160,13 @@ fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
         .map_err(|_| unreadable_git_config())?;
     let config = String::from_utf8_lossy(&bytes);
     if git_config_has_credentialed_remote(&config) {
-        return Err(HarnessError::WorkspaceFailed {
-            message: ".git/config contains a credentialed remote URL".to_owned(),
-            retryable: false,
-            cost_usd: None,
-        });
+        return Err(ws_err(".git/config contains a credentialed remote URL", false));
     }
     Ok(())
 }
 
 fn unreadable_git_config() -> HarnessError {
-    HarnessError::WorkspaceFailed {
-        message: "cannot read .git/config to verify it is credential-free".to_owned(),
-        retryable: false,
-        cost_usd: None,
-    }
+    ws_err("cannot read .git/config to verify it is credential-free", false)
 }
 
 /// Clones `repo_url` into `dest`, checks out SHA or `refs/...`.
@@ -186,18 +181,10 @@ pub async fn checkout_revision(
     auth: Option<&GitAuth>,
 ) -> Result<(), HarnessError> {
     if url_embeds_credentials(repo_url) {
-        return Err(HarnessError::WorkspaceFailed {
-            message: "repo_url must not embed credentials".to_owned(),
-            retryable: false,
-            cost_usd: None,
-        });
+        return Err(ws_err("repo_url must not embed credentials", false));
     }
     if repo_url.starts_with('-') || commit_or_ref.starts_with('-') {
-        return Err(HarnessError::WorkspaceFailed {
-            message: "repo_url or commit_or_ref cannot start with '-'".to_owned(),
-            retryable: false,
-            cost_usd: None,
-        });
+        return Err(ws_err("repo_url or commit_or_ref cannot start with '-'", false));
     }
 
     let git_dir_arg = format!(
@@ -262,11 +249,7 @@ pub async fn publish_revision(
 ) -> Result<String, HarnessError> {
     if target_ref.starts_with('-') || repo_url.starts_with('-') || url_embeds_credentials(repo_url)
     {
-        return Err(HarnessError::WorkspaceFailed {
-            message: "target_ref/repo_url invalid or credentialed".to_owned(),
-            retryable: false,
-            cost_usd: None,
-        });
+        return Err(ws_err("target_ref/repo_url invalid or credentialed", false));
     }
 
     // Author identity for automated commits of agent-dirty files.
@@ -325,11 +308,7 @@ async fn run_git(
         Some(a) => Some(apply_askpass(&mut cmd, a)?),
         None => None,
     };
-    let spawn_err = |e: std::io::Error| HarnessError::WorkspaceFailed {
-        message: format!("failed to spawn git: {e}"),
-        retryable: true,
-        cost_usd: None,
-    };
+    let spawn_err = |e: std::io::Error| ws_err(format!("failed to spawn git: {e}"), true);
     let mut child = cmd.spawn().map_err(spawn_err)?;
     let stdout = child
         .stdout
@@ -339,11 +318,7 @@ async fn run_git(
         .stderr
         .take()
         .ok_or_else(|| spawn_err(std::io::Error::other("no stderr")))?;
-    let fail = |message: String, retryable: bool| HarnessError::WorkspaceFailed {
-        message,
-        retryable,
-        cost_usd: None,
-    };
+    let fail = |message: String, retryable: bool| ws_err(message, retryable);
     let collected = async {
         let (out, err) = tokio::try_join!(read_bounded(stdout), read_bounded(stderr))
             .map_err(|()| fail("git output exceeded limit".to_owned(), false))?;

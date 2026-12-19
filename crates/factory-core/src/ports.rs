@@ -2,21 +2,21 @@ use crate::error::{DomainError, HarnessError, StoreError};
 use crate::identity::AuthContext;
 use crate::ids::{
     ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RelativeArtifactPath,
-    RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
+    RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId, WorkflowId,
 };
 use crate::model::{
     ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary,
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, HarnessRequest,
-    IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent, RunStatus, TaskAttempt, TaskOutcome,
-    TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest,
+    CreateWorkflowRequest, CreateWorkflowRevisionRequest, HarnessRequest, IdempotentOutcome,
+    MAX_ARTIFACT_BYTES, RunEvent, RunStatus, TaskAttempt, TaskOutcome, TaskStatus,
+    UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
+    WorkflowRevisionSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-
-pub use crate::workflow_port::WorkflowStore;
 
 /// Clock port for deterministic testing (never call `Utc::now()` directly inside business logic).
 pub trait Clock: Send + Sync + 'static {
@@ -33,13 +33,19 @@ impl Clock for SystemClock {
     }
 }
 
-/// Parameters for atomically completing a task and scheduling the next state.
+/// Fenced lease identity carried by task state transitions.
 #[derive(Debug, Clone)]
-pub struct CompleteTaskTransition {
+pub struct LeaseFence {
     pub run_id: RunId,
     pub task_id: TaskId,
     pub lease_owner: WorkerId,
     pub lease_epoch: LeaseEpoch,
+}
+
+/// Parameters for atomically completing a task and scheduling the next state.
+#[derive(Debug, Clone)]
+pub struct CompleteTaskTransition {
+    pub fence: LeaseFence,
     pub output_json: serde_json::Value,
     pub output_revision: Option<NewWorkspaceRevision>,
     pub artifacts: Vec<NewArtifact>,
@@ -149,10 +155,7 @@ pub struct NewWorkspaceRevision {
 /// Parameters for atomically failing a fenced task.
 #[derive(Debug, Clone)]
 pub struct FailTaskTransition {
-    pub run_id: RunId,
-    pub task_id: TaskId,
-    pub lease_owner: WorkerId,
-    pub lease_epoch: LeaseEpoch,
+    pub fence: LeaseFence,
     pub task_status: TaskStatus,
     pub error_code: String,
     pub message: String,
@@ -171,10 +174,7 @@ pub struct FailTaskTransition {
 /// Parameters for atomically scheduling a fenced retry with persisted `next_run_at`.
 #[derive(Debug, Clone)]
 pub struct ScheduleRetryTransition {
-    pub run_id: RunId,
-    pub task_id: TaskId,
-    pub lease_owner: WorkerId,
-    pub lease_epoch: LeaseEpoch,
+    pub fence: LeaseFence,
     pub next_run_at: DateTime<Utc>,
     pub error_code: String,
     pub message: String,
@@ -439,4 +439,90 @@ pub trait HarnessRunner: Send + Sync + 'static {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<TaskOutcome, HarnessError>;
+}
+
+/// Persistence port for first-class, revisioned workflow definitions.
+///
+/// Separate from `RunStore` and `ArtifactStore` so callers and test doubles only
+/// depend on the persistence operations they use.
+#[async_trait]
+pub trait WorkflowStore: Send + Sync + 'static {
+    /// Creates a new workflow and its initial revision `1`, deduplicated by
+    /// `(create_workflow:{tenant_id}:{user_id}, idempotency_key)`.
+    async fn create_workflow_idempotent(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateWorkflowRequest,
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError>;
+
+    /// Publishes a new immutable revision of an existing active workflow,
+    /// deduplicated by `(create_workflow_revision:{tenant_id}:{user_id}:{workflow_id}, idempotency_key)`.
+    async fn create_workflow_revision_idempotent(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateWorkflowRevisionRequest,
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError>;
+
+    /// Updates mutable metadata (`description` only; `name` is immutable).
+    async fn update_workflow_metadata(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        req: &UpdateWorkflowMetadataRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Workflow, StoreError>;
+
+    /// Soft-deletes (archives) a workflow by setting `archived_at`.
+    /// Idempotent if already archived; preserves revisions and run lineage.
+    async fn archive_workflow(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Fetches a workflow and its latest revision (including archived workflows
+    /// so historical run links remain inspectable).
+    async fn get_workflow(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+    ) -> Result<WorkflowDetail, StoreError>;
+
+    /// Lists active (non-archived) workflows, optionally filtered by exact `name`.
+    async fn list_workflows(
+        &self,
+        auth: &AuthContext,
+        name: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Workflow>, StoreError>;
+
+    /// Lists revision summaries for a workflow in descending revision order.
+    async fn list_workflow_revisions(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRevisionSummary>, StoreError>;
+
+    /// Fetches a specific immutable revision of a workflow.
+    async fn get_workflow_revision(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        revision: u32,
+    ) -> Result<WorkflowRevision, StoreError>;
+
+    /// Lists runs associated with `workflow_id` in descending creation order.
+    async fn list_runs_for_workflow(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError>;
 }

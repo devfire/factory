@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
-use crate::error::HarnessError;
+use crate::error::{HarnessError, HarnessErrorKind};
 use crate::llm_crypto::SecretDecryptionRing;
 use crate::llm_enrollment::{CredentialSource, StoredSecretCredentialSource};
 use crate::llm_provider::{LlmProviderConnection, LlmProviderStore};
@@ -83,11 +83,10 @@ impl crate::llm_provider::CredentialSource for CompositeCredentialSource {
 }
 
 fn non_retryable(message: String) -> HarnessError {
-    HarnessError::LaunchFailed {
+    HarnessError::new(HarnessErrorKind::LaunchFailed {
         message,
         retryable: false,
-        cost_usd: None,
-    }
+    })
 }
 
 fn ceiling_remaining_micros(conn: &LlmProviderConnection) -> Option<i64> {

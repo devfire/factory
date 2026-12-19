@@ -6,7 +6,9 @@ use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
 use factory_core::model::{
     ApprovalBinding, CostUsd, IdempotencyPolicy, RunLimits, RunStatus, TaskStatus,
 };
-use factory_core::ports::{CompleteTaskTransition, NextRunAction};
+use factory_core::ports::{
+    CompleteTaskTransition, FailTaskTransition, NextRunAction, ScheduleRetryTransition,
+};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -71,9 +73,9 @@ impl PgStore {
 
         let task_row = lock_fenced_task_tx(
             &mut tx,
-            transition.task_id,
-            &transition.lease_owner,
-            transition.lease_epoch,
+            transition.fence.task_id,
+            &transition.fence.lease_owner,
+            transition.fence.lease_epoch,
         )
         .await?;
 
@@ -85,7 +87,7 @@ impl PgStore {
         let prev_input_rev = task_row.input_revision_id;
 
         for artifact in &transition.artifacts {
-            insert_artifact_tx(&mut tx, run_id, transition.task_id, artifact, now)
+            insert_artifact_tx(&mut tx, run_id, transition.fence.task_id, artifact, now)
                 .await?;
         }
 
@@ -103,7 +105,7 @@ impl PgStore {
             .bind(&new_rev.base_commit_sha)
             .bind(&new_rev.revision_ref)
             .bind(new_rev.parent_revision_id.map(|r| r.as_uuid()))
-            .bind(transition.task_id.as_uuid())
+            .bind(transition.fence.task_id.as_uuid())
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -122,7 +124,7 @@ impl PgStore {
         .bind(&transition.output_json)
         .bind(output_rev_id)
         .bind(now)
-        .bind(transition.task_id.as_uuid())
+        .bind(transition.fence.task_id.as_uuid())
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -130,7 +132,7 @@ impl PgStore {
         push_event_tx(
             &mut tx,
             run_id,
-            Some(transition.task_id),
+            Some(transition.fence.task_id),
             "StepCompleted",
             serde_json::json!({ "state_name": state_name }),
             now,
@@ -151,7 +153,7 @@ impl PgStore {
         );
 
         if let Some(reason) = check_post_step_budgets(&budgets, has_more_work) {
-            fail_run_budget_exceeded_tx(&mut tx, run_id, transition.task_id, &reason, now)
+            fail_run_budget_exceeded_tx(&mut tx, run_id, transition.fence.task_id, &reason, now)
                 .await?;
             tx.commit().await.map_err(map_sqlx_err)?;
             return Ok(());
@@ -182,7 +184,7 @@ impl PgStore {
                     fail_run_budget_exceeded_tx(
                         &mut tx,
                         run_id,
-                        transition.task_id,
+                        transition.fence.task_id,
                         &reason,
                         now,
                     )
@@ -232,7 +234,7 @@ impl PgStore {
                         reason: format!("FinishRun requires a terminal status, got {status:?}"),
                     });
                 }
-                finish_run_tx(&mut tx, metrics.run_id, transition.task_id, &status, now).await?;
+                finish_run_tx(&mut tx, metrics.run_id, transition.fence.task_id, &status, now).await?;
             }
         }
 
@@ -462,4 +464,146 @@ async fn finish_run_tx(
     .await?;
 
     Ok(())
+}
+
+impl PgStore {
+    pub(crate) async fn fail_task_fenced_impl(
+        &self,
+        failure: FailTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        // Update the fenced task row and derive `run_id` from it so the
+        // caller-supplied run id cannot redirect run metrics/events.
+        let owner_run_id: Uuid = sqlx::query_scalar(
+            "UPDATE workflow_tasks \
+             SET status = $1, lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 \
+             WHERE id = $3 AND status = 'running' AND lease_owner = $4 AND lease_epoch = $5 \
+             RETURNING run_id",
+        )
+        .bind(failure.task_status.as_db_str())
+        .bind(now)
+        .bind(failure.fence.task_id.as_uuid())
+        .bind(failure.fence.lease_owner.as_str())
+        .bind(failure.fence.lease_epoch.as_i64())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::StaleLease {
+            task_id: failure.fence.task_id,
+            expected: failure.fence.lease_epoch,
+        })?;
+        let run_id = RunId::from_uuid(owner_run_id);
+
+        // Debit spend and active time observed before the failure so a
+        // terminally failed attempt is not free.
+        if failure.cost_delta_usd > CostUsd::ZERO
+            || failure.active_seconds_delta > 0
+            || !failure.llm_debits.is_empty()
+        {
+            let metrics = RunMetricsDelta::try_new(
+                run_id,
+                failure.active_seconds_delta,
+                failure.cost_delta_usd,
+                false,
+                failure.llm_debits.clone(),
+            )?;
+            let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
+        }
+
+        // Only a genuine task failure fails the run. `OutcomeUnknown`
+        // (worker-shutdown reconciliation) leaves the run untouched, per
+        // the task_exec contract: shutdown is not a task failure.
+        if matches!(failure.task_status, TaskStatus::Failed) {
+            set_run_status_tx(
+                &mut tx,
+                run_id,
+                &RunStatus::Failed {
+                    error_code: failure.error_code.clone(),
+                    message: failure.message.clone(),
+                },
+                now,
+            )
+            .await?;
+        }
+
+        push_event_tx(
+            &mut tx,
+            run_id,
+            Some(failure.fence.task_id),
+            "TaskFailed",
+            serde_json::json!({
+                "task_status": failure.task_status.as_db_str(),
+                "error_code": failure.error_code,
+                "message": failure.message,
+            }),
+            now,
+        )
+        .await?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn schedule_retry_fenced_impl(
+        &self,
+        retry: ScheduleRetryTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        // Update the fenced task row and derive `run_id` from it so the
+        // caller-supplied run id cannot redirect run metrics/events.
+        let owner_run_id: Uuid = sqlx::query_scalar(
+            "UPDATE workflow_tasks SET status = 'retry_scheduled', lease_owner = NULL, \
+             lease_expires_at = NULL, next_run_at = $1, updated_at = $2 \
+             WHERE id = $3 AND status = 'running' AND lease_owner = $4 AND lease_epoch = $5 \
+             RETURNING run_id",
+        )
+        .bind(retry.next_run_at)
+        .bind(now)
+        .bind(retry.fence.task_id.as_uuid())
+        .bind(retry.fence.lease_owner.as_str())
+        .bind(retry.fence.lease_epoch.as_i64())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::StaleLease {
+            task_id: retry.fence.task_id,
+            expected: retry.fence.lease_epoch,
+        })?;
+        let run_id = RunId::from_uuid(owner_run_id);
+
+        push_event_tx(
+            &mut tx,
+            run_id,
+            Some(retry.fence.task_id),
+            "TaskRetryScheduled",
+            serde_json::json!({
+                "next_run_at": retry.next_run_at,
+                "error_code": retry.error_code,
+                "message": retry.message,
+            }),
+            now,
+        )
+        .await?;
+
+        // Debit spend and active time observed before the failure (e.g.
+        // proxy-tracked LLM cost on a timed-out attempt) so retries are
+        // not free.
+        if retry.cost_delta_usd > CostUsd::ZERO || retry.active_seconds_delta > 0 {
+            let metrics = RunMetricsDelta::try_new(
+                run_id,
+                retry.active_seconds_delta,
+                retry.cost_delta_usd,
+                false,
+                Vec::new(),
+            )?;
+            let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
 }

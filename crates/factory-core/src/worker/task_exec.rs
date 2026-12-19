@@ -1,10 +1,11 @@
 use super::WorkerDeps;
 use super::lease::LeaseHeartbeater;
 use super::outcome::{
-    OutcomeContext, TaskFailure, fail_claimed, handle_task_outcome, route_task_failure,
+    OutcomeContext, TaskFailure, claimed_fence, fail_claimed, handle_task_outcome,
+    route_task_failure,
 };
 use crate::dsl_exec;
-use crate::error::{HarnessError, StoreError};
+use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::ids::ExternalExecutionId;
 use crate::model::{
     AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand, IdempotencyPolicy,
@@ -257,7 +258,7 @@ async fn handle_harness_error(
     // and every run-level debit below: failed attempts are not free.
     let observed_cost = herr.observed_cost_usd();
     let shutdown_cancelled =
-        shutdown_cancelled && matches!(herr, HarnessError::Cancelled { .. });
+        shutdown_cancelled && matches!(herr.kind, HarnessErrorKind::Cancelled);
     deps.store
         .record_attempt_finished(
             attempt.id,
@@ -295,10 +296,7 @@ async fn handle_harness_error(
                 .store
                 .schedule_retry_fenced(
                     ScheduleRetryTransition {
-                        run_id,
-                        task_id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
+                        fence: claimed_fence(claimed),
                         next_run_at: finished_at,
                         error_code: "WorkerShutdown".to_owned(),
                         message: "worker shut down mid-task; requeued for reclaim".to_owned(),
