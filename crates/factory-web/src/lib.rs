@@ -38,21 +38,42 @@ static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
 const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Loopback-dev variant: `'self'` is one exact origin, but a local server is
-/// reached under several loopback aliases (`localhost`, `127.0.0.1`, any
-/// port) and previews/proxies may resolve relative actions against a
-/// different alias than the page's origin — the browser then blocks e.g. the
+/// reached under several loopback aliases (`localhost`, `127.0.0.1`, `[::1]`)
+/// and previews/proxies may resolve relative actions against a different
+/// alias than the page's origin — the browser then blocks e.g. the
 /// OpenRouter connect form (`form-action 'self'` vs an absolute
 /// `http://127.0.0.1:8888/...` destination). Explicitly allow every loopback
-/// alias for the `'self'` directives. Only served when the request's
+/// alias for `script-src`/`connect-src`, with the request's exact port
+/// spelled out (some engines ignore `:*` wildcard-port sources).
+/// `form-action` additionally allows `http:`/`https:` scheme sources:
+/// engines disagree on IP-literal host-source matching, and the form
+/// redirect chain ends at the provider's authorize URL — on a loopback dev
+/// instance the form targets are this app's own endpoints, so the wider
+/// form-action costs nothing there. Only served when the request's
 /// effective host is loopback (see `origin::request_host_is_loopback`), so
 /// public deployments keep the strict policy.
-const LOOPBACK_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; form-action 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; frame-ancestors 'none'; base-uri 'none'";
+fn loopback_csp(port: Option<&str>) -> String {
+    let suffix = port.map_or(String::new(), |p| format!(":{p}"));
+    let mut sources = String::from("'self'");
+    for scheme in ["http", "https"] {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            sources.push_str(&format!(" {scheme}://{host}{suffix}"));
+        }
+    }
+    format!(
+        "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; \
+         font-src https://fonts.gstatic.com; script-src {sources}; connect-src {sources}; \
+         form-action {sources} http: https:; frame-ancestors 'none'; base-uri 'none'"
+    )
+}
 
-fn csp_for_request(headers: &axum::http::HeaderMap) -> &'static str {
+fn csp_for_request(headers: &axum::http::HeaderMap) -> std::borrow::Cow<'static, str> {
     if origin::request_host_is_loopback(headers) {
-        LOOPBACK_UI_CSP
+        let port = origin::effective_authority(headers)
+            .and_then(|authority| origin::split_authority(&authority).1.map(str::to_owned));
+        std::borrow::Cow::Owned(loopback_csp(port.as_deref()))
     } else {
-        STRICT_UI_CSP
+        std::borrow::Cow::Borrowed(STRICT_UI_CSP)
     }
 }
 
@@ -341,7 +362,11 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let csp = csp_for_request(req.headers());
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
-    headers.insert(CSP_HEADER.clone(), HeaderValue::from_static(csp));
+    // `csp` interpolates only a numeric port into fixed literals, so it is
+    // always a valid header value; fall back to the strict policy if not.
+    let csp_value = HeaderValue::try_from(csp.as_ref())
+        .unwrap_or_else(|_| HeaderValue::from_static(STRICT_UI_CSP));
+    headers.insert(CSP_HEADER.clone(), csp_value);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         X_CONTENT_TYPE_OPTIONS.clone(),
@@ -608,10 +633,11 @@ mod tests {
     #[tokio::test]
     async fn loopback_hosts_get_loopback_csp_public_hosts_stay_strict() {
         let app = test_app();
+        let loopback_8888 = loopback_csp(Some("8888"));
         for (host, expected) in [
-            ("127.0.0.1:8888", LOOPBACK_UI_CSP),
-            ("localhost:8888", LOOPBACK_UI_CSP),
-            ("[::1]:8888", LOOPBACK_UI_CSP),
+            ("127.0.0.1:8888", loopback_8888.as_str()),
+            ("localhost:8888", loopback_8888.as_str()),
+            ("[::1]:8888", loopback_8888.as_str()),
             ("factory.example.com", STRICT_UI_CSP),
             ("factory.example.com:8443", STRICT_UI_CSP),
         ] {
@@ -633,9 +659,19 @@ mod tests {
             );
         }
         // The loopback policy must actually cover the reported failure: a
-        // form-action destination on a sibling loopback alias.
-        assert!(LOOPBACK_UI_CSP.contains("form-action 'self' http://127.0.0.1:*"));
-        assert!(LOOPBACK_UI_CSP.contains("http://localhost:*"));
+        // form-action destination on a sibling loopback alias, with the
+        // exact port (no `:*` wildcard some engines ignore) plus scheme
+        // sources for engines that mishandle IP-literal host sources.
+        assert!(
+            loopback_8888.contains("form-action 'self' http://127.0.0.1:8888 http://localhost:8888")
+        );
+        assert!(loopback_8888.contains("http: https:; frame-ancestors"));
+        assert!(!loopback_8888.contains(":*"));
+        // No explicit port in the authority: sources carry no port suffix.
+        assert!(loopback_csp(None).contains("form-action 'self' http://127.0.0.1 http://localhost"));
+        // script/connect stay host-exact: no bare scheme sources there.
+        assert!(!loopback_8888.contains("script-src 'self' http: https:"));
+        assert!(!loopback_8888.contains("connect-src 'self' http: https:"));
     }
 
     #[tokio::test]

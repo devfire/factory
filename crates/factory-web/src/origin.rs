@@ -88,7 +88,7 @@ fn forwarded_host_param(headers: &HeaderMap) -> Option<&str> {
 
 /// Splits `authority` into host (userinfo stripped, IPv6 brackets kept) and
 /// numeric port, when present.
-fn split_authority(authority: &str) -> (String, Option<&str>) {
+pub(crate) fn split_authority(authority: &str) -> (String, Option<&str>) {
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(v6) = authority.strip_prefix('[') {
         return match v6.split_once(']') {
@@ -112,7 +112,7 @@ fn is_numeric_port(port: &str) -> bool {
 /// Public authority the browser addressed: the edge proxy's forwarded host
 /// (with `X-Forwarded-Port` re-attached when the host carries no port), else
 /// the RFC 7239 `Forwarded` host, else the request `Host`.
-fn effective_authority(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn effective_authority(headers: &HeaderMap) -> Option<String> {
     if let Some(forwarded_host) = first_header_value(headers, "x-forwarded-host") {
         let (_, port) = split_authority(forwarded_host);
         return Some(match port {
