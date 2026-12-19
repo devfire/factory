@@ -24,24 +24,10 @@ pub enum ProviderKind {
     Gitlab,
 }
 
-impl ProviderKind {
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Github => "github",
-            Self::Gitlab => "gitlab",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "github" => Some(Self::Github),
-            "gitlab" => Some(Self::Gitlab),
-            _ => None,
-        }
-    }
-}
+db_enum!(ProviderKind, parse_opt {
+    Github => "github",
+    Gitlab => "gitlab",
+});
 
 /// Role inside an external group (e.g. a GitHub org), before tenant mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,26 +44,13 @@ pub enum TenantRole {
     Member,
 }
 
+db_enum!(TenantRole, parse_opt {
+    Owner => "owner",
+    Admin => "admin",
+    Member => "member",
+});
+
 impl TenantRole {
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Owner => "owner",
-            Self::Admin => "admin",
-            Self::Member => "member",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "owner" => Some(Self::Owner),
-            "admin" => Some(Self::Admin),
-            "member" => Some(Self::Member),
-            _ => None,
-        }
-    }
-
     /// Admin gate: `owner` and `admin` may administer the tenant; `member` may not.
     #[must_use]
     pub fn is_admin(&self) -> bool {
@@ -92,24 +65,10 @@ pub enum SessionKind {
     Cli,
 }
 
-impl SessionKind {
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Browser => "browser",
-            Self::Cli => "cli",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "browser" => Some(Self::Browser),
-            "cli" => Some(Self::Cli),
-            _ => None,
-        }
-    }
-}
+db_enum!(SessionKind, parse_opt {
+    Browser => "browser",
+    Cli => "cli",
+});
 
 /// Immutable external subject (e.g. numeric GitHub user id) + mutable login snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]

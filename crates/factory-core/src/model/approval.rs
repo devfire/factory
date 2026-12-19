@@ -1,4 +1,3 @@
-use crate::error::ParseEnumError;
 use crate::ids::{ApprovalId, ArtifactId, RunId, Sha256Hex, TaskId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,34 +20,12 @@ pub enum ApprovalStatus {
     TimedOut,
 }
 
-impl ApprovalStatus {
-    #[must_use]
-    pub const fn as_db_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Approved => "approved",
-            Self::Rejected => "rejected",
-            Self::TimedOut => "timed_out",
-        }
-    }
-}
-
-impl TryFrom<&str> for ApprovalStatus {
-    type Error = ParseEnumError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        match s {
-            "pending" => Ok(Self::Pending),
-            "approved" => Ok(Self::Approved),
-            "rejected" => Ok(Self::Rejected),
-            "timed_out" => Ok(Self::TimedOut),
-            other => Err(ParseEnumError {
-                kind: "approval_status",
-                value: other.to_owned(),
-            }),
-        }
-    }
-}
+db_enum!(ApprovalStatus, kind = "approval_status" {
+    Pending => "pending",
+    Approved => "approved",
+    Rejected => "rejected",
+    TimedOut => "timed_out",
+});
 
 /// Decision submitted by an approver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

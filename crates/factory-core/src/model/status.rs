@@ -1,4 +1,3 @@
-use crate::error::ParseEnumError;
 use crate::ids::ApprovalId;
 use serde::{Deserialize, Serialize};
 
@@ -52,44 +51,17 @@ pub enum TaskStatus {
     Cancelled,
 }
 
-impl TaskStatus {
-    #[must_use]
-    pub const fn as_db_str(self) -> &'static str {
-        match self {
-            Self::Blocked => "blocked",
-            Self::Ready => "ready",
-            Self::Running => "running",
-            Self::WaitingApproval => "waiting_approval",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::RetryScheduled => "retry_scheduled",
-            Self::OutcomeUnknown => "outcome_unknown",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
-impl TryFrom<&str> for TaskStatus {
-    type Error = ParseEnumError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        match s {
-            "blocked" => Ok(Self::Blocked),
-            "ready" => Ok(Self::Ready),
-            "running" => Ok(Self::Running),
-            "waiting_approval" => Ok(Self::WaitingApproval),
-            "succeeded" => Ok(Self::Succeeded),
-            "failed" => Ok(Self::Failed),
-            "retry_scheduled" => Ok(Self::RetryScheduled),
-            "outcome_unknown" => Ok(Self::OutcomeUnknown),
-            "cancelled" => Ok(Self::Cancelled),
-            other => Err(ParseEnumError {
-                kind: "task_status",
-                value: other.to_owned(),
-            }),
-        }
-    }
-}
+db_enum!(TaskStatus, kind = "task_status" {
+    Blocked => "blocked",
+    Ready => "ready",
+    Running => "running",
+    WaitingApproval => "waiting_approval",
+    Succeeded => "succeeded",
+    Failed => "failed",
+    RetryScheduled => "retry_scheduled",
+    OutcomeUnknown => "outcome_unknown",
+    Cancelled => "cancelled",
+});
 
 /// Whether a task can be safely re-executed if a worker crashes mid-attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,35 +72,17 @@ pub enum IdempotencyPolicy {
     RequiresReconciliation,
 }
 
-impl IdempotencyPolicy {
-    #[must_use]
-    pub const fn as_db_str(self) -> &'static str {
-        match self {
-            Self::SafeToRepeat => "safe_to_repeat",
-            Self::RequiresReconciliation => "requires_reconciliation",
-        }
-    }
+db_enum!(IdempotencyPolicy, kind = "idempotency_policy" {
+    SafeToRepeat => "safe_to_repeat",
+    RequiresReconciliation => "requires_reconciliation",
+});
 
+impl IdempotencyPolicy {
     #[must_use]
     pub const fn from_dsl(mode: factory_dsl::IdempotencyMode) -> Self {
         match mode {
             factory_dsl::IdempotencyMode::SafeToRepeat => Self::SafeToRepeat,
             factory_dsl::IdempotencyMode::RequiresReconciliation => Self::RequiresReconciliation,
-        }
-    }
-}
-
-impl TryFrom<&str> for IdempotencyPolicy {
-    type Error = ParseEnumError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        match s {
-            "safe_to_repeat" => Ok(Self::SafeToRepeat),
-            "requires_reconciliation" => Ok(Self::RequiresReconciliation),
-            other => Err(ParseEnumError {
-                kind: "idempotency_policy",
-                value: other.to_owned(),
-            }),
         }
     }
 }
@@ -163,36 +117,13 @@ pub enum AttemptStatus {
     Cancelled,
 }
 
-impl AttemptStatus {
-    #[must_use]
-    pub const fn as_db_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::LeaseExpired => "lease_expired",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
-impl TryFrom<&str> for AttemptStatus {
-    type Error = ParseEnumError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        match s {
-            "running" => Ok(Self::Running),
-            "completed" => Ok(Self::Completed),
-            "failed" => Ok(Self::Failed),
-            "lease_expired" => Ok(Self::LeaseExpired),
-            "cancelled" => Ok(Self::Cancelled),
-            other => Err(ParseEnumError {
-                kind: "attempt_status",
-                value: other.to_owned(),
-            }),
-        }
-    }
-}
+db_enum!(AttemptStatus, kind = "attempt_status" {
+    Running => "running",
+    Completed => "completed",
+    Failed => "failed",
+    LeaseExpired => "lease_expired",
+    Cancelled => "cancelled",
+});
 
 /// Classification of why a task attempt failed before or during execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,32 +133,11 @@ pub enum AttemptErrorKind {
     HarnessError,
 }
 
-impl AttemptErrorKind {
-    #[must_use]
-    pub const fn as_db_str(self) -> &'static str {
-        match self {
-            Self::BudgetExceeded => "BudgetExceeded",
-            Self::PrepareFailed => "PrepareFailed",
-            Self::HarnessError => "HarnessError",
-        }
-    }
-}
-
-impl TryFrom<&str> for AttemptErrorKind {
-    type Error = ParseEnumError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        match s {
-            "BudgetExceeded" => Ok(Self::BudgetExceeded),
-            "PrepareFailed" => Ok(Self::PrepareFailed),
-            "HarnessError" => Ok(Self::HarnessError),
-            other => Err(ParseEnumError {
-                kind: "attempt_error_kind",
-                value: other.to_owned(),
-            }),
-        }
-    }
-}
+db_enum!(AttemptErrorKind, kind = "attempt_error_kind" {
+    BudgetExceeded => "BudgetExceeded",
+    PrepareFailed => "PrepareFailed",
+    HarnessError => "HarnessError",
+});
 
 #[cfg(test)]
 mod tests {

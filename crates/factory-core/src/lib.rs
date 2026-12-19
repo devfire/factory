@@ -1,3 +1,58 @@
+/// Generates bidirectional DB/wire string conversions for a fieldless enum from
+/// a single `Variant => "str"` table, preventing serialization/parsing drift.
+macro_rules! db_enum {
+    (
+        $ty:ident, kind = $kind:literal {
+            $($variant:ident => $str:literal),+ $(,)?
+        }
+    ) => {
+        impl $ty {
+            #[must_use]
+            pub const fn as_db_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $str,)+
+                }
+            }
+        }
+
+        impl TryFrom<&str> for $ty {
+            type Error = $crate::error::ParseEnumError;
+
+            fn try_from(s: &str) -> Result<Self, Self::Error> {
+                match s {
+                    $($str => Ok(Self::$variant),)+
+                    other => Err($crate::error::ParseEnumError {
+                        kind: $kind,
+                        value: other.to_owned(),
+                    }),
+                }
+            }
+        }
+    };
+    (
+        $ty:ident, parse_opt {
+            $($variant:ident => $str:literal),+ $(,)?
+        }
+    ) => {
+        impl $ty {
+            #[must_use]
+            pub const fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $str,)+
+                }
+            }
+
+            #[must_use]
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw {
+                    $($str => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 pub mod dsl_exec;
 pub mod error;
 pub mod forge;

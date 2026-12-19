@@ -75,162 +75,101 @@ impl fmt::Display for LeaseEpoch {
     }
 }
 
-/// Validated workflow state name (`[a-zA-Z0-9_-]`, 1..=64 chars).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct StateName(String);
-
-impl StateName {
-    pub const MAX_LEN: usize = 64;
-
-    /// # Errors
-    ///
-    /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
-    /// or `DomainError::InvalidIdentifierChar` when `raw` is empty, longer than
-    /// 64 chars, or contains a character outside `[a-zA-Z0-9_-]`.
-    pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        validate_ident("StateName", raw, Self::MAX_LEN)?;
-        Ok(Self(raw.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for StateName {
-    type Error = DomainError;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl fmt::Display for StateName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Validated worker identifier (`[a-zA-Z0-9_.-]`, 1..=128 chars).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct WorkerId(String);
-
-impl WorkerId {
-    pub const MAX_LEN: usize = 128;
-
-    /// # Errors
-    ///
-    /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
-    /// or `DomainError::InvalidIdentifierChar` when `raw` is empty, longer than
-    /// 128 chars, or contains a character outside `[a-zA-Z0-9_.-]`.
-    pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        if raw.is_empty() {
-            return Err(DomainError::EmptyIdentifier { kind: "WorkerId" });
+macro_rules! validated_string_newtype {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            max_len: $max_len:expr,
+            allow_char: $pred:expr $(,)?
         }
-        if raw.len() > Self::MAX_LEN {
-            return Err(DomainError::IdentifierTooLong {
-                kind: "WorkerId",
-                max: Self::MAX_LEN,
-            });
-        }
-        for ch in raw.chars() {
-            if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.') {
-                return Err(DomainError::InvalidIdentifierChar {
-                    kind: "WorkerId",
-                    ch,
-                });
+    ) => {
+        validated_string_newtype! {
+            $(#[$meta])*
+            pub struct $name {
+                validate: |raw: &str| validate_ident(stringify!($name), raw, Self::MAX_LEN, $pred),
             }
         }
-        Ok(Self(raw.to_owned()))
-    }
 
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for WorkerId {
-    type Error = DomainError;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl fmt::Display for WorkerId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Validated client-supplied idempotency key (1..=128 printable ASCII chars).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct IdempotencyKey(String);
-
-impl IdempotencyKey {
-    pub const MAX_LEN: usize = 128;
-
-    /// # Errors
-    ///
-    /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
-    /// or `DomainError::InvalidIdentifierChar` when `raw` is empty, longer than
-    /// 128 chars, or contains a non-printable-ASCII character.
-    pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        if raw.is_empty() {
-            return Err(DomainError::EmptyIdentifier {
-                kind: "IdempotencyKey",
-            });
+        impl $name {
+            pub const MAX_LEN: usize = $max_len;
         }
-        if raw.len() > Self::MAX_LEN {
-            return Err(DomainError::IdentifierTooLong {
-                kind: "IdempotencyKey",
-                max: Self::MAX_LEN,
-            });
+    };
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            validate: $validate:expr $(,)?
         }
-        for ch in raw.chars() {
-            if !ch.is_ascii_graphic() {
-                return Err(DomainError::InvalidIdentifierChar {
-                    kind: "IdempotencyKey",
-                    ch,
-                });
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            /// # Errors
+            ///
+            /// Returns a [`DomainError`] if `raw` fails validation.
+            pub fn parse(raw: &str) -> Result<Self, DomainError> {
+                ($validate)(raw)?;
+                Ok(Self(raw.to_owned()))
+            }
+
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
             }
         }
-        Ok(Self(raw.to_owned()))
-    }
 
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+        impl TryFrom<String> for $name {
+            type Error = DomainError;
+
+            fn try_from(raw: String) -> Result<Self, Self::Error> {
+                Self::parse(&raw)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+validated_string_newtype! {
+    /// Validated workflow state name (`[a-zA-Z0-9_-]`, 1..=64 chars).
+    #[derive(PartialOrd, Ord)]
+    pub struct StateName {
+        max_len: 64,
+        allow_char: is_ident_char,
     }
 }
 
-impl TryFrom<String> for IdempotencyKey {
-    type Error = DomainError;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
+validated_string_newtype! {
+    /// Validated worker identifier (`[a-zA-Z0-9_.-]`, 1..=128 chars).
+    pub struct WorkerId {
+        max_len: 128,
+        allow_char: |ch| is_ident_char(ch) || ch == '.',
     }
 }
 
-impl fmt::Display for IdempotencyKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+validated_string_newtype! {
+    /// Validated client-supplied idempotency key (1..=128 printable ASCII chars).
+    pub struct IdempotencyKey {
+        max_len: 128,
+        allow_char: |ch| ch.is_ascii_graphic(),
     }
 }
 
-/// Deterministic external execution handle persisted before launching a harness.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct ExternalExecutionId(String);
+validated_string_newtype! {
+    /// Deterministic external execution handle persisted before launching a harness.
+    pub struct ExternalExecutionId {
+        max_len: 128,
+        allow_char: is_ident_char,
+    }
+}
 
 impl ExternalExecutionId {
-    pub const MAX_LEN: usize = 128;
-
     #[must_use]
     pub fn for_attempt(run_id: RunId, task_id: TaskId, attempt_number: u32) -> Self {
         Self(format!("factory-{run_id}-{task_id}-a{attempt_number}"))
@@ -246,77 +185,25 @@ impl ExternalExecutionId {
     pub fn fresh() -> Self {
         Self(format!("factory-exec-{}", Uuid::new_v4()))
     }
-
-    /// # Errors
-    ///
-    /// Returns `DomainError::EmptyIdentifier`, `DomainError::IdentifierTooLong`,
-    /// or `DomainError::InvalidIdentifierChar` when `raw` is empty, longer than
-    /// 128 chars, or contains a character outside `[a-zA-Z0-9_-]`.
-    pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        validate_ident("ExternalExecutionId", raw, Self::MAX_LEN)?;
-        Ok(Self(raw.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl TryFrom<String> for ExternalExecutionId {
-    type Error = DomainError;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
+validated_string_newtype! {
+    /// Lowercase 64-character hex SHA-256 digest.
+    pub struct Sha256Hex {
+        validate: |raw: &str| {
+            if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(DomainError::InvalidSha256);
+            }
+            Ok(())
+        },
     }
 }
-
-impl fmt::Display for ExternalExecutionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Lowercase 64-character hex SHA-256 digest.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct Sha256Hex(String);
 
 impl Sha256Hex {
     #[must_use]
     pub fn digest_bytes(bytes: &[u8]) -> Self {
         let hash = Sha256::digest(bytes);
         Self(hex::encode(hash))
-    }
-
-    /// # Errors
-    ///
-    /// Returns `DomainError::InvalidSha256` when `raw` is not exactly 64
-    /// lowercase hexadecimal characters.
-    pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(DomainError::InvalidSha256);
-        }
-        Ok(Self(raw.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for Sha256Hex {
-    type Error = DomainError;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
-impl fmt::Display for Sha256Hex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
     }
 }
 
@@ -388,7 +275,16 @@ impl TryFrom<String> for RelativeArtifactPath {
     }
 }
 
-fn validate_ident(kind: &'static str, raw: &str, max: usize) -> Result<(), DomainError> {
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn validate_ident(
+    kind: &'static str,
+    raw: &str,
+    max: usize,
+    allow_char: fn(char) -> bool,
+) -> Result<(), DomainError> {
     if raw.is_empty() {
         return Err(DomainError::EmptyIdentifier { kind });
     }
@@ -396,7 +292,7 @@ fn validate_ident(kind: &'static str, raw: &str, max: usize) -> Result<(), Domai
         return Err(DomainError::IdentifierTooLong { kind, max });
     }
     for ch in raw.chars() {
-        if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+        if !allow_char(ch) {
             return Err(DomainError::InvalidIdentifierChar { kind, ch });
         }
     }
