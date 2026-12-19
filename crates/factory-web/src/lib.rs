@@ -553,6 +553,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
         assert!(!unauth.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert!(!unauth.headers().contains_key(header::SET_COOKIE));
         // The 401 login page carries the security headers (they wrap auth).
         assert_eq!(unauth.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
         assert_eq!(

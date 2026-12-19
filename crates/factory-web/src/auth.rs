@@ -17,8 +17,6 @@ use sha2::{Digest, Sha256};
 
 /// Name of the `HttpOnly` cookie carrying the UI session.
 pub const SESSION_COOKIE: &str = "factory_session";
-/// Name of the pre-auth double-submit CSRF cookie (see `login_page`).
-pub const CSRF_COOKIE: &str = "factory_csrf";
 /// Name of the OAuth state cookie planted by `GET /auth/github`.
 pub const STATE_COOKIE: &str = "factory_oauth_state";
 /// Form field carrying the CSRF token on every state-changing UI POST.
@@ -174,38 +172,6 @@ pub(crate) fn append_cookie(res: &mut Response, value: &str) {
     if let Ok(cookie) = HeaderValue::try_from(value) {
         res.headers_mut().append(header::SET_COOKIE, cookie);
     }
-}
-
-fn csrf_cookie_value(token: &str, secure: bool) -> String {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!("{CSRF_COOKIE}={token}; Path=/ui; HttpOnly; SameSite=Strict{secure_attr}")
-}
-
-fn csrf_cookie_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    raw.split(';').find_map(|pair| {
-        let value = pair
-            .trim()
-            .strip_prefix(CSRF_COOKIE)?
-            .strip_prefix('=')?
-            .trim();
-        (!value.is_empty() && value.len() <= 128 && value.is_ascii()).then(|| value.to_owned())
-    })
-}
-
-/// Returns the pre-auth CSRF token for this browser, generating a fresh
-/// random one when the cookie is absent/invalid. The caller must plant it
-/// via `with_csrf_cookie` when `generated` is true.
-fn pre_auth_csrf_token(headers: &HeaderMap) -> (String, bool) {
-    csrf_cookie_token(headers)
-        .map_or_else(|| (uuid::Uuid::new_v4().to_string(), true), |t| (t, false))
-}
-
-fn with_csrf_cookie(mut res: Response, token: &str, secure: bool) -> Response {
-    if let Ok(cookie) = HeaderValue::try_from(csrf_cookie_value(token, secure)) {
-        res.headers_mut().insert(header::SET_COOKIE, cookie);
-    }
-    res
 }
 
 pub(crate) fn request_is_https(headers: &HeaderMap) -> bool {
@@ -407,13 +373,7 @@ pub async fn require_ui_auth(
                 .uri()
                 .path_and_query()
                 .map_or_else(|| "/ui".to_owned(), |pq| pq.as_str().to_owned());
-            let (csrf_token, generated) = pre_auth_csrf_token(req.headers());
-            let res = render_login(false, &destination, StatusCode::UNAUTHORIZED);
-            return if generated {
-                with_csrf_cookie(res, &csrf_token, request_is_https(req.headers()))
-            } else {
-                res
-            };
+            return render_login(false, &destination, StatusCode::UNAUTHORIZED);
         }
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     };
