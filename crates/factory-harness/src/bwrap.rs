@@ -522,15 +522,18 @@ impl HarnessRunner for BubblewrapRunner {
         cmd.arg("--ro-bind").arg(&in_dir).arg("/in");
         cmd.arg("--bind").arg(&out_dir).arg("/out");
 
+        // bwrap 0.11.1: `--size` applies to the *next* `--tmpfs` and takes
+        // a plain byte count (suffixes such as `256M` parse as zero and are
+        // rejected: "--size takes a non-zero number of bytes").
         cmd.args([
+            "--size",
+            "268435456", // 256 MiB
             "--tmpfs",
             "/tmp",
             "--size",
-            "256M",
+            "1073741824", // 1 GiB
             "--tmpfs",
             "/home/sandbox",
-            "--size",
-            "1G",
             "--proc",
             "/proc",
             "--dev",
