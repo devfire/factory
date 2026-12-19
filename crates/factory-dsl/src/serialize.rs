@@ -1,4 +1,7 @@
-use crate::ast::WorkflowDef;
+use crate::ast::{
+    DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_PLAN_ARTIFACT, DEFAULT_RETRY_BACKOFF_RATE,
+    DEFAULT_RETRY_INITIAL_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_SECS, WorkflowDef,
+};
 use crate::error::DslError;
 use crate::parser::MAX_WORKFLOW_YAML_BYTES;
 use serde_json::{Map, Value};
@@ -105,23 +108,25 @@ fn prune_task_action(obj: &mut Map<String, Value>) {
 }
 
 fn prune_retry_rule(obj: &mut Map<String, Value>) {
-    if obj.get("max_attempts").and_then(Value::as_u64) == Some(3) {
+    if obj.get("max_attempts").and_then(Value::as_u64) == Some(u64::from(DEFAULT_RETRY_MAX_ATTEMPTS))
+    {
         obj.remove("max_attempts");
     }
-    if obj.get("initial_interval_secs").and_then(Value::as_u64) == Some(5) {
+    if obj.get("initial_interval_secs").and_then(Value::as_u64) == Some(DEFAULT_RETRY_INITIAL_SECS)
+    {
         obj.remove("initial_interval_secs");
     }
-    if obj.get("max_interval_secs").and_then(Value::as_u64) == Some(60) {
+    if obj.get("max_interval_secs").and_then(Value::as_u64) == Some(DEFAULT_RETRY_MAX_SECS) {
         obj.remove("max_interval_secs");
     }
-    if obj.get("backoff_rate").and_then(Value::as_f64) == Some(2.0) {
+    if obj.get("backoff_rate").and_then(Value::as_f64) == Some(DEFAULT_RETRY_BACKOFF_RATE) {
         obj.remove("backoff_rate");
     }
 }
 
 fn prune_wait_state(obj: &mut Map<String, Value>) {
-    remove_if_str(obj, "plan_artifact", "plan.md");
-    if obj.get("timeout_secs").and_then(Value::as_u64) == Some(86_400) {
+    remove_if_str(obj, "plan_artifact", DEFAULT_PLAN_ARTIFACT);
+    if obj.get("timeout_secs").and_then(Value::as_u64) == Some(DEFAULT_APPROVAL_TIMEOUT_SECS) {
         obj.remove("timeout_secs");
     }
 }

@@ -216,17 +216,22 @@ pub struct RetryRule {
     pub backoff_rate: f64,
 }
 
+pub(crate) const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 3;
+pub(crate) const DEFAULT_RETRY_INITIAL_SECS: u64 = 5;
+pub(crate) const DEFAULT_RETRY_MAX_SECS: u64 = 60;
+pub(crate) const DEFAULT_RETRY_BACKOFF_RATE: f64 = 2.0;
+
 const fn default_retry_max_attempts() -> u32 {
-    3
+    DEFAULT_RETRY_MAX_ATTEMPTS
 }
 const fn default_retry_initial_secs() -> u64 {
-    5
+    DEFAULT_RETRY_INITIAL_SECS
 }
 const fn default_retry_max_secs() -> u64 {
-    60
+    DEFAULT_RETRY_MAX_SECS
 }
 const fn default_retry_backoff_rate() -> f64 {
-    2.0
+    DEFAULT_RETRY_BACKOFF_RATE
 }
 
 /// Catch rule routing matching task errors to a fallback state.
@@ -250,12 +255,15 @@ pub struct WaitForApprovalState {
     pub on_reject: String,
 }
 
+pub(crate) const DEFAULT_PLAN_ARTIFACT: &str = "plan.md";
+pub(crate) const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 86_400;
+
 fn default_plan_artifact() -> String {
-    "plan.md".to_owned()
+    DEFAULT_PLAN_ARTIFACT.to_owned()
 }
 
 const fn default_approval_timeout_secs() -> u64 {
-    86_400
+    DEFAULT_APPROVAL_TIMEOUT_SECS
 }
 
 /// Conditional branching state.

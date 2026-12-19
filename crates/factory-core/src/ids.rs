@@ -140,9 +140,26 @@ validated_string_newtype! {
     /// Validated workflow state name (`[a-zA-Z0-9_-]`, 1..=64 chars).
     #[derive(PartialOrd, Ord)]
     pub struct StateName {
-        max_len: 64,
-        allow_char: is_ident_char,
+        validate: |raw: &str| {
+            if factory_dsl::is_valid_state_name(raw) {
+                return Ok(());
+            }
+            validate_ident(
+                "StateName",
+                raw,
+                factory_dsl::validate::MAX_STATE_NAME_LEN,
+                is_ident_char,
+            )?;
+            Err(DomainError::InvalidIdentifierChar {
+                kind: "StateName",
+                ch: raw.chars().next().unwrap_or('\0'),
+            })
+        },
     }
+}
+
+impl StateName {
+    pub const MAX_LEN: usize = factory_dsl::validate::MAX_STATE_NAME_LEN;
 }
 
 validated_string_newtype! {
@@ -219,36 +236,16 @@ impl RelativeArtifactPath {
     /// a NUL byte, has no normal path segment, or contains an absolute, `.` or
     /// `..` component.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        // Mirror the DSL validator (validate.rs) exactly: length cap,
-        // backslash, duplicate '/', and interior '.' segments.
-        if raw.is_empty()
-            || raw.len() > 256
-            || raw.contains('\\')
-            || raw.contains('\0')
-            || raw.split('/').any(|seg| seg.is_empty() || seg == ".")
-        {
+        if !factory_dsl::is_valid_relative_artifact_path(raw) {
             return Err(DomainError::InvalidArtifactPath {
                 path: raw.to_owned(),
             });
         }
         let path = Path::new(raw);
-        let mut count = 0usize;
-        for comp in path.components() {
-            match comp {
-                Component::Normal(_) => {
-                    count = count.saturating_add(1);
-                }
-                Component::Prefix(_)
-                | Component::RootDir
-                | Component::CurDir
-                | Component::ParentDir => {
-                    return Err(DomainError::InvalidArtifactPath {
-                        path: raw.to_owned(),
-                    });
-                }
-            }
-        }
-        if count == 0 {
+        if !path
+            .components()
+            .all(|comp| matches!(comp, Component::Normal(_)))
+        {
             return Err(DomainError::InvalidArtifactPath {
                 path: raw.to_owned(),
             });

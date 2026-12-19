@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 pub const MAX_STATES: usize = 128;
 pub const MAX_NAME_LEN: usize = 128;
-/// Must match `factory_core::StateName::MAX_LEN` (runtime identifier cap).
+/// Maximum byte length of a workflow state name.
 pub const MAX_STATE_NAME_LEN: usize = 64;
 pub const MAX_INTERVAL_SECS: u64 = 86_400;
 pub const MAX_TIMEOUT_SECS: u64 = 604_800;
@@ -21,6 +21,7 @@ pub const MAX_CATCH_RULES: usize = 8;
 pub const MAX_ARTIFACT_REFS: usize = 32;
 pub const MAX_ARGV_LEN: usize = 64;
 pub const MAX_BRANCH_NAME_LEN: usize = 256;
+pub const MAX_ARTIFACT_PATH_LEN: usize = 256;
 
 /// Returns whether `s` is a valid git branch name accepted by both DSL
 /// validation and the runtime forge broker.
@@ -118,6 +119,17 @@ fn validate_name(label: &str, value: &str, issues: &mut Vec<String>) {
     }
 }
 
+/// Returns whether `name` is a valid workflow state name
+/// (`[a-zA-Z0-9_-]`, 1..=[`MAX_STATE_NAME_LEN`] bytes).
+#[must_use]
+pub fn is_valid_state_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_STATE_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn validate_state_name(name: &str, issues: &mut Vec<String>) {
     if name.is_empty() || name.len() > MAX_STATE_NAME_LEN {
         issues.push(format!(
@@ -125,10 +137,7 @@ fn validate_state_name(name: &str, issues: &mut Vec<String>) {
         ));
         return;
     }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !is_valid_state_name(name) {
         issues.push(format!(
             "state name `{name}` may only contain ASCII alphanumeric, `_`, or `-`"
         ));
@@ -252,7 +261,8 @@ fn validate_task_state(
 /// workflow must not silently bill whichever connection happens to be
 /// bound at dispatch, so validation rejects them (see
 /// [`validate_task_action`]).
-fn explicit_model_provider(model: &str) -> Option<&'static str> {
+#[must_use]
+pub fn explicit_model_provider(model: &str) -> Option<&'static str> {
     let (prefix, rest) = model.split_once('/')?;
     if rest.trim().is_empty() {
         return None;
@@ -401,19 +411,28 @@ fn validate_artifact_paths(
     }
 }
 
+/// Returns whether `path` is a valid relative artifact path (non-empty,
+/// `<= MAX_ARTIFACT_PATH_LEN` bytes, no leading `/`, `\`, NUL, empty segments,
+/// `.` or `..`).
+#[must_use]
+pub fn is_valid_relative_artifact_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_ARTIFACT_PATH_LEN
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
 fn validate_relative_artifact_path(
     state_name: &str,
     field: &str,
     path: &str,
     issues: &mut Vec<String>,
 ) {
-    let invalid = path.is_empty()
-        || path.len() > 256
-        || path.starts_with('/')
-        || path.contains('\\')
-        || path.contains('\0')
-        || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..");
-    if invalid {
+    if !is_valid_relative_artifact_path(path) {
         issues.push(format!(
             "state `{state_name}`: `{field}` contains invalid relative artifact path `{path}`"
         ));

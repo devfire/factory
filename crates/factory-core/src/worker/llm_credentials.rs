@@ -90,27 +90,6 @@ fn non_retryable(message: String) -> HarnessError {
     }
 }
 
-/// The provider kind explicitly named by a `<provider>/<model>` selector,
-/// mirroring the harness scope rules: an `openrouter/` prefix names
-/// `OpenRouter` (full remainder is the model id), `gemini` aliases `Google`.
-/// Bare ids and fuzzy vendor prefixes name no kind and are rejected by
-/// [`plan`] — there is no "any bound provider" scope.
-#[must_use]
-pub(super) fn selector_provider_kind(model: &str) -> Option<&'static str> {
-    let (prefix, rest) = model.split_once('/')?;
-    if rest.trim().is_empty() {
-        return None;
-    }
-    match prefix {
-        "anthropic" => Some("anthropic"),
-        "openai" => Some("openai"),
-        "openrouter" => Some("openrouter"),
-        "google" | "gemini" => Some("google"),
-        "bedrock" => Some("bedrock"),
-        _ => None,
-    }
-}
-
 fn ceiling_remaining_micros(conn: &LlmProviderConnection) -> Option<i64> {
     conn.spend_ceiling_micros_usd
         .map(|ceiling| ceiling - conn.spent_micros_usd)
@@ -146,7 +125,7 @@ fn plan<'a>(
         })
         .collect();
     let selector_kind = match model {
-        Some(model) => Some(selector_provider_kind(model).ok_or_else(|| {
+        Some(model) => Some(factory_dsl::explicit_model_provider(model).ok_or_else(|| {
             format!(
                 "model selector `{model}` must name an explicit provider as \
                  `<provider>/<model>` (anthropic, openai, openrouter, \
@@ -402,11 +381,20 @@ mod tests {
     #[test]
     fn selector_kinds_mirror_scope_rules() {
         assert_eq!(
-            selector_provider_kind("openrouter/anthropic/claude-sonnet-4"),
+            factory_dsl::explicit_model_provider("openrouter/anthropic/claude-sonnet-4"),
             Some("openrouter")
         );
-        assert_eq!(selector_provider_kind("gemini/gemini-2"), Some("google"));
-        assert_eq!(selector_provider_kind("deepseek/deepseek-v4"), None);
-        assert_eq!(selector_provider_kind("claude-sonnet-4"), None);
+        assert_eq!(
+            factory_dsl::explicit_model_provider("gemini/gemini-2"),
+            Some("google")
+        );
+        assert_eq!(
+            factory_dsl::explicit_model_provider("deepseek/deepseek-v4"),
+            None
+        );
+        assert_eq!(
+            factory_dsl::explicit_model_provider("claude-sonnet-4"),
+            None
+        );
     }
 }
