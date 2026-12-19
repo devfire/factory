@@ -24,6 +24,7 @@ factory-harness.workspace = true
 factory-store-pg.workspace = true
 factory-web.workspace = true
 secrecy.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

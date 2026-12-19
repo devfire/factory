@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -13,11 +12,13 @@ use factory_api::{
 use factory_core::error::StoreError;
 use factory_core::identity::{IdentityStore, TenantRole};
 use factory_core::ids::WorkerId;
+use factory_core::llm_crypto::SecretDecryptionRing;
+use factory_core::llm_provider::CredentialSource;
 use factory_core::ports::SystemClock;
 use factory_core::worker::{Worker, WorkerConfig};
-use factory_harness::{BubblewrapConfig, BubblewrapRunner};
+use factory_harness::{BubblewrapConfig, BubblewrapRunner, HttpForgeBroker, ProviderConfig};
 use factory_store_pg::PgStore;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::Executor;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
@@ -36,7 +37,10 @@ impl ReadinessCheck for PgStoreReadiness {
     }
 }
 
-async fn connect_pg_store(database_url: &str, auto_migrate: bool) -> Result<Arc<PgStore>> {
+async fn connect_pg_store(
+    database_url: &SecretString,
+    auto_migrate: bool,
+) -> Result<Arc<PgStore>> {
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(10))
@@ -51,7 +55,7 @@ async fn connect_pg_store(database_url: &str, auto_migrate: bool) -> Result<Arc<
                 Ok(())
             })
         })
-        .connect(database_url)
+        .connect(database_url.expose_secret())
         .await
         .context("failed to connect to PostgreSQL")?;
     let store = PgStore::new(pool);
@@ -66,7 +70,7 @@ async fn connect_pg_store(database_url: &str, auto_migrate: bool) -> Result<Arc<
 
 /// `factory tenant grant` — offline break-glass grant (DB-only, no HTTP).
 pub(crate) async fn run_tenant_grant(
-    database_url: &str,
+    database_url: &SecretString,
     tenant_ref: &str,
     github_user_id: &str,
     role: &str,
@@ -96,7 +100,7 @@ pub(crate) async fn run_tenant_grant(
     Ok(())
 }
 
-pub(crate) async fn run_migrate(database_url: &str) -> Result<()> {
+pub(crate) async fn run_migrate(database_url: &SecretString) -> Result<()> {
     connect_pg_store(database_url, true).await?;
     info!("migrations applied successfully");
     Ok(())
@@ -132,7 +136,7 @@ fn build_http_router(
     let github_client_secret = opts
         .github_client_secret
         .clone()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.expose_secret().trim().is_empty())
         .context("missing FACTORY_GITHUB_CLIENT_SECRET (refusing to start without GitHub OAuth)")?;
     if !opts.bind.ip().is_loopback() {
         warn!(bind = %opts.bind, "binding plaintext HTTP server to non-loopback; terminate TLS in front");
@@ -143,17 +147,11 @@ fn build_http_router(
             );
         }
     }
-    if opts.max_concurrency == 0 {
-        anyhow::bail!("--max-concurrency must be >= 1");
-    }
-    if opts.drain_timeout_secs == 0 {
-        anyhow::bail!("--drain-timeout-secs must be >= 1");
-    }
 
     let config = ApiConfig {
         allow_local_repos: opts.allow_local_repos,
-        max_concurrency: opts.max_concurrency,
-        drain_timeout: Duration::from_secs(opts.drain_timeout_secs),
+        max_concurrency: opts.max_concurrency.get(),
+        drain_timeout: Duration::from_secs(opts.drain_timeout_secs.get()),
         ..ApiConfig::default()
     };
     let secret_sealer = match (
@@ -192,7 +190,7 @@ fn build_http_router(
         secret_sealer,
         identity_provider: Arc::new(GithubProvider::new(
             github_client_id,
-            SecretString::from(github_client_secret),
+            github_client_secret,
         )),
         allowlist,
         workflow_store: store.clone(),
@@ -219,61 +217,41 @@ fn build_http_router(
     ))
 }
 
-fn build_worker(
-    opts: WorkerArgs,
-    store: Arc<PgStore>,
-    clock: Arc<SystemClock>,
-    // True only for `factory dev` bound to loopback: local single-operator
-    // mode trusts worker-env LLM keys by default (below), so the local
-    // flow is just `OPENROUTER_API_KEY=… factory dev`. Standalone
-    // `factory worker` never inherits this.
-    dev_loopback: bool,
-) -> Result<(Worker, WorkerId)> {
-    let wid_raw = opts
-        .worker_id
-        .unwrap_or_else(|| format!("worker-{}", Uuid::new_v4()));
-    let wid = WorkerId::parse(&wid_raw).context("invalid worker_id")?;
-    let max_concurrent_tasks =
-        NonZeroUsize::new(opts.concurrency).context("concurrency must be >= 1")?;
+struct LlmProviderSetup {
+    ring: Option<Arc<SecretDecryptionRing>>,
+    federated_source: Option<Arc<dyn CredentialSource>>,
+    proxy_providers: Vec<ProviderConfig>,
+}
 
+fn configure_llm_providers(opts: &WorkerArgs, dev_loopback: bool) -> Result<LlmProviderSetup> {
     // Fail fast on a malformed ring. An unset ring resolves no
     // stored-secret connections (fail closed per task, issue #52 Phase 2).
-    let llm_ring = opts
+    let ring = opts
         .secret_decryption_keys
-        .as_deref()
+        .as_ref()
         .map(|ring| {
-            factory_core::llm_crypto::SecretDecryptionRing::parse_ring(ring)
+            SecretDecryptionRing::parse_ring(ring.expose_secret())
                 .context("invalid FACTORY_SECRET_DECRYPTION_KEYS")
         })
-        .transpose()?;
-    let llm_ring = llm_ring.map(Arc::new);
+        .transpose()?
+        .map(Arc::new);
 
     // Bedrock federation (issue #52 Phase 3): the deployment AWS
     // identity allowed to AssumeRole tenant roles. Unset => federated
     // connections fail closed per task (no stored secret to decrypt).
-    let federated_source: Option<
-        Arc<dyn factory_core::llm_provider::CredentialSource>,
-    > = sts_caller_from_env()?.map(|(caller, region)| {
+    let federated_source = sts_caller_from_env()?.map(|(caller, region)| {
         info!(
             region = %region,
             "STS AssumeRole federation enabled for tenant Bedrock connections"
         );
         Arc::new(factory_harness::BedrockFederatedSource::new(caller, region))
-            as Arc<dyn factory_core::llm_provider::CredentialSource>
+            as Arc<dyn CredentialSource>
     });
 
-    let mut bwrap_cfg = BubblewrapConfig {
-        bwrap_bin: opts.bwrap_bin,
-        ..BubblewrapConfig::default()
-    };
-    // Deployment-global env LLM keys (issue #52 Phase 2): the operator's
-    // keys, usable by any tenant's run, so they load only behind the
-    // explicit single-trusted-tenant opt-in — mirroring the forge gate
-    // below. Tenant-bound connections always take priority per task;
-    // env globals only fill providers the tenant did not bind.
+    // Deployment-global env LLM keys (issue #52 Phase 2): only loaded
+    // behind the explicit single-trusted-tenant opt-in (or loopback `dev`).
     let llm_trusted_env = std::env::var("FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED").ok();
-    let global_trusted = resolve_global_llm_trusted(llm_trusted_env.as_deref(), dev_loopback);
-    bwrap_cfg.proxy_providers = if global_trusted {
+    let proxy_providers = if resolve_global_llm_trusted(llm_trusted_env.as_deref(), dev_loopback) {
         if dev_loopback && llm_trusted_env.is_none() {
             warn!(
                 "factory dev (loopback): trusting worker-environment LLM provider keys by \
@@ -286,7 +264,7 @@ fn build_worker(
                  enabled for all tenants — only safe for single-trusted-tenant deployments"
             );
         }
-        let env_configs = factory_harness::ProviderConfig::from_env();
+        let env_configs = ProviderConfig::from_env();
         if env_configs.is_empty() {
             warn!(
                 "FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true but no provider key found in the \
@@ -294,25 +272,17 @@ fn build_worker(
                  GEMINI_API_KEY); omp_yolo tasks will fail closed"
             );
         }
-        Some(env_configs)
+        env_configs
     } else {
         info!(
             "global LLM env providers disabled (fail-closed): set \
              FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true only for single-trusted-tenant deployments \
              (loopback `factory dev` trusts worker-env keys by default)"
         );
-        Some(Vec::new())
+        Vec::new()
     };
-    // Fail loud at startup, not per-task, when neither credential source
-    // can ever resolve: tenant-bound connections need the decryption
-    // ring (or Bedrock federation) below; env globals need the opt-in
-    // above plus a key in this process's environment.
-    let has_env_llm = bwrap_cfg
-        .proxy_providers
-        .as_ref()
-        .is_some_and(|configs| !configs.is_empty());
-    let has_tenant_llm = llm_ring.is_some() || federated_source.is_some();
-    if !has_env_llm && !has_tenant_llm {
+
+    if proxy_providers.is_empty() && ring.is_none() && federated_source.is_none() {
         warn!(
             "no LLM credential source configured for this worker: omp_yolo tasks will fail \
              with 'no LLM providers are bound for this task'. Either bind a tenant LLM \
@@ -322,27 +292,52 @@ fn build_worker(
              worker/dev process's environment (not only in the `factory run` client shell)"
         );
     }
-    // Brokered forge access (issue #11): worker-only env tokens; serve
-    // never constructs this. Phase-2 gate: one worker-wide token per
-    // host would let any tenant's run push/open PRs against any repo,
-    // so the global broker is constructed only when the deployment
-    // explicitly trusts it (single-trusted-tenant mode). Otherwise no
-    // broker exists and forge states fail closed; per-tenant forge
-    // credentials are a follow-up.
-    bwrap_cfg.forge = if global_forge_tokens_trusted() {
+
+    Ok(LlmProviderSetup {
+        ring,
+        federated_source,
+        proxy_providers,
+    })
+}
+
+fn configure_forge_broker() -> Result<Option<Arc<HttpForgeBroker>>> {
+    // Brokered forge access (issue #11): worker-only env tokens; only
+    // constructed when explicitly trusted (single-trusted-tenant mode).
+    if global_forge_tokens_trusted() {
         warn!(
             "FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED=true: worker-wide global forge tokens enabled — \
              any tenant's run can use them; only safe for single-trusted-tenant deployments"
         );
-        factory_harness::HttpForgeBroker::from_env()
-            .context("invalid forge configuration")?
-            .map(Arc::new)
+        HttpForgeBroker::from_env()
+            .context("invalid forge configuration")
+            .map(|opt| opt.map(Arc::new))
     } else {
         info!(
             "global forge broker disabled (fail-closed): set \
              FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED=true only for single-trusted-tenant deployments"
         );
-        None
+        Ok(None)
+    }
+}
+
+fn build_worker(
+    opts: WorkerArgs,
+    store: Arc<PgStore>,
+    clock: Arc<SystemClock>,
+    dev_loopback: bool,
+) -> Result<(Worker, WorkerId)> {
+    let wid_raw = opts
+        .worker_id
+        .clone()
+        .unwrap_or_else(|| format!("worker-{}", Uuid::new_v4()));
+    let wid = WorkerId::parse(&wid_raw).context("invalid worker_id")?;
+    let llm = configure_llm_providers(&opts, dev_loopback)?;
+
+    let mut bwrap_cfg = BubblewrapConfig {
+        bwrap_bin: opts.bwrap_bin,
+        proxy_providers: Some(llm.proxy_providers),
+        forge: configure_forge_broker()?,
+        ..BubblewrapConfig::default()
     };
     if let Some(omp) = opts.omp_bin {
         bwrap_cfg.omp_bin = omp;
@@ -354,23 +349,15 @@ fn build_worker(
         bwrap_cfg.egress_allowlist = factory_harness::parse_egress_allowlist(allowlist)
             .context("invalid FACTORY_EGRESS_ALLOWLIST")?;
     }
-    if opts.proxy_max_requests == 0 {
-        anyhow::bail!("--proxy-max-requests must be >= 1");
-    }
-    if opts.proxy_max_concurrent == 0 {
-        anyhow::bail!("--proxy-max-concurrent must be >= 1");
-    }
     bwrap_cfg.proxy_grant_limits = factory_harness::GrantLimits {
-        max_requests: opts.proxy_max_requests,
-        max_concurrent: opts.proxy_max_concurrent,
+        max_requests: opts.proxy_max_requests.get(),
+        max_concurrent: opts.proxy_max_concurrent.get(),
         ..factory_harness::GrantLimits::default()
     };
+
     let mut wcfg = WorkerConfig::default_for(wid.clone());
-    wcfg.max_concurrent_tasks = max_concurrent_tasks;
-    if opts.worker_drain_timeout_secs == 0 {
-        anyhow::bail!("--worker-drain-timeout-secs must be >= 1");
-    }
-    wcfg.drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs);
+    wcfg.max_concurrent_tasks = opts.concurrency;
+    wcfg.drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs.get());
 
     let mut worker = Worker::new(
         wcfg,
@@ -379,8 +366,8 @@ fn build_worker(
         Arc::new(BubblewrapRunner::new(bwrap_cfg)),
         clock,
     );
-    if llm_ring.is_some() || federated_source.is_some() {
-        worker = worker.with_llm_execution(store, llm_ring, federated_source);
+    if llm.ring.is_some() || llm.federated_source.is_some() {
+        worker = worker.with_llm_execution(store, llm.ring, llm.federated_source);
     }
     Ok((worker, wid))
 }
@@ -461,21 +448,31 @@ async fn warn_if_local_repos_multi_tenant(store: &PgStore, allow_local_repos: bo
     }
 }
 
-pub(crate) async fn run_serve(
-    database_url: &str,
+struct PreparedHttpServer {
+    store: Arc<PgStore>,
+    clock: Arc<SystemClock>,
+    draining: Arc<AtomicBool>,
+    drain_timeout: Duration,
+    cancel: CancellationToken,
+    router: axum::Router,
+    listener: TcpListener,
+}
+
+async fn prepare_http_server(
+    database_url: &SecretString,
     auto_migrate: bool,
-    opts: ServeArgs,
-) -> Result<()> {
+    opts: &ServeArgs,
+) -> Result<PreparedHttpServer> {
     let store = connect_pg_store(database_url, auto_migrate).await?;
     warn_if_local_repos_multi_tenant(&store, opts.allow_local_repos).await;
+    let clock = Arc::new(SystemClock);
     let draining = Arc::new(AtomicBool::new(false));
-    let drain_timeout = Duration::from_secs(opts.drain_timeout_secs);
+    let drain_timeout = Duration::from_secs(opts.drain_timeout_secs.get());
     let cancel = CancellationToken::new();
-
     let router = build_http_router(
-        &opts,
-        store,
-        Arc::new(SystemClock),
+        opts,
+        Arc::clone(&store),
+        Arc::clone(&clock),
         Arc::clone(&draining),
         cancel.clone(),
     )?;
@@ -483,57 +480,62 @@ pub(crate) async fn run_serve(
         .await
         .with_context(|| format!("failed to bind {}", opts.bind))?;
     spawn_shutdown_signal_listener(cancel.clone());
+    Ok(PreparedHttpServer {
+        store,
+        clock,
+        draining,
+        drain_timeout,
+        cancel,
+        router,
+        listener,
+    })
+}
 
+pub(crate) async fn run_serve(
+    database_url: &SecretString,
+    auto_migrate: bool,
+    opts: ServeArgs,
+) -> Result<()> {
+    let srv = prepare_http_server(database_url, auto_migrate, &opts).await?;
     info!(bind = %opts.bind, "starting factory control-plane HTTP API & Web UI server");
-    serve_with_graceful_shutdown(listener, router, draining, drain_timeout, cancel)
-        .await
-        .context("control-plane HTTP server exited with error")
+    serve_with_graceful_shutdown(
+        srv.listener,
+        srv.router,
+        srv.draining,
+        srv.drain_timeout,
+        srv.cancel,
+    )
+    .await
+    .context("control-plane HTTP server exited with error")
 }
 
 pub(crate) async fn run_dev(
-    database_url: &str,
+    database_url: &SecretString,
     auto_migrate: bool,
     serve_opts: ServeArgs,
     worker_opts: WorkerArgs,
 ) -> Result<()> {
-    let store = connect_pg_store(database_url, auto_migrate).await?;
-    warn_if_local_repos_multi_tenant(&store, serve_opts.allow_local_repos).await;
-    let clock = Arc::new(SystemClock);
-    let draining = Arc::new(AtomicBool::new(false));
-    let drain_timeout = Duration::from_secs(serve_opts.drain_timeout_secs);
-    let cancel = CancellationToken::new();
-
-    let router = build_http_router(
-        &serve_opts,
-        Arc::clone(&store),
-        Arc::clone(&clock),
-        Arc::clone(&draining),
-        cancel.clone(),
-    )?;
-    let worker_drain_timeout = Duration::from_secs(worker_opts.worker_drain_timeout_secs);
+    let srv = prepare_http_server(database_url, auto_migrate, &serve_opts).await?;
+    let worker_drain_timeout = Duration::from_secs(worker_opts.worker_drain_timeout_secs.get());
     let dev_loopback = serve_opts.bind.ip().is_loopback();
-    let (worker, wid) = build_worker(worker_opts, store, clock, dev_loopback)?;
-    let listener = TcpListener::bind(serve_opts.bind)
-        .await
-        .with_context(|| format!("failed to bind {}", serve_opts.bind))?;
-    spawn_shutdown_signal_listener(cancel.clone());
+    let (worker, wid) = build_worker(worker_opts, srv.store, srv.clock, dev_loopback)?;
 
     info!(bind = %serve_opts.bind, worker_id = %wid, "starting factory dev (API + Web UI + worker)");
 
-    let srv_cancel = cancel.clone();
+    let srv_cancel = srv.cancel.clone();
     let srv_fut = async move {
         let res = serve_with_graceful_shutdown(
-            listener,
-            router,
-            draining,
-            drain_timeout,
+            srv.listener,
+            srv.router,
+            srv.draining,
+            srv.drain_timeout,
             srv_cancel.clone(),
         )
         .await;
         srv_cancel.cancel();
         res.context("HTTP server exited with error")
     };
-    let wrk_cancel = cancel.clone();
+    let wrk_cancel = srv.cancel.clone();
     let wrk_fut = async move {
         let mut run_fut = Box::pin(worker.run_until_cancelled(wrk_cancel.clone()));
         let res = tokio::select! {
@@ -561,7 +563,7 @@ pub(crate) async fn run_dev(
 }
 
 pub(crate) async fn run_worker(
-    database_url: &str,
+    database_url: &SecretString,
     auto_migrate: bool,
     opts: WorkerArgs,
 ) -> Result<()> {

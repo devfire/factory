@@ -2,12 +2,13 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use factory_api::client::FactoryClient;
 use factory_api::dto::{CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest};
-use factory_core::ids::IdempotencyKey;
 use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, read_bounded_workflow_file};
+use crate::client_cmds::{
+    build_client, print_json, read_bounded_workflow_file, resolve_idempotency_key,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WorkflowCommand {
@@ -175,7 +176,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .list_workflows(name.as_deref(), limit)
                 .await
                 .context("failed to list workflows")?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_json(&resp)?;
         }
         WorkflowCommand::Get {
             target,
@@ -191,7 +192,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 if yaml {
                     print!("{}", resp.workflow_yaml);
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_json(&resp)?;
                 }
             } else {
                 let resp = client
@@ -201,7 +202,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 if yaml {
                     print!("{}", resp.revision.workflow_yaml);
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_json(&resp)?;
                 }
             }
         }
@@ -210,8 +211,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             description,
             idempotency_key,
         } => {
-            let key_raw = idempotency_key.unwrap_or_else(|| format!("wf-create-{}", Uuid::new_v4()));
-            let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
+            let key = resolve_idempotency_key(idempotency_key, "wf-create")?;
             let workflow_yaml = read_bounded_workflow_file(&file)?;
             let resp = client
                 .create_workflow(
@@ -224,7 +224,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 )
                 .await
                 .context("failed to create workflow")?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_json(&resp)?;
         }
         WorkflowCommand::Update {
             target,
@@ -233,8 +233,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             idempotency_key,
         } => {
             let id = resolve_workflow_id(&client, &target).await?;
-            let key_raw = idempotency_key.unwrap_or_else(|| format!("wf-rev-{}", Uuid::new_v4()));
-            let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
+            let key = resolve_idempotency_key(idempotency_key, "wf-rev")?;
             let workflow_yaml = read_bounded_workflow_file(&file)?;
             let resp = client
                 .create_workflow_revision(
@@ -248,7 +247,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 )
                 .await
                 .context("failed to publish workflow revision")?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_json(&resp)?;
         }
         WorkflowCommand::Delete { target } => {
             let id = resolve_workflow_id(&client, &target).await?;
@@ -264,7 +263,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .list_workflow_revisions(id, limit)
                 .await
                 .context("failed to list workflow revisions")?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_json(&resp)?;
         }
         WorkflowCommand::BindLlm { target, provider } => {
             let workflow_id = resolve_workflow_id(&client, &target).await?;
@@ -296,7 +295,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .list_workflow_llm_bindings(id)
                 .await
                 .context("failed to list workflow LLM bindings")?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_json(&resp)?;
         }
     }
     Ok(())

@@ -1,9 +1,33 @@
 //! Device-flow bootstrap, identity, and tenant-switch client methods.
 
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::client::{ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, read_bounded_bytes};
+
+#[derive(Deserialize)]
+struct AccessTokenResponse {
+    access_token: String,
+}
+
+#[derive(Deserialize)]
+struct DeviceTokenErrorResponse {
+    error: Option<String>,
+    interval: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct EmptyBody {}
+
+#[derive(Serialize)]
+struct DeviceTokenRequest<'a> {
+    device_code: &'a str,
+}
+
+#[derive(Serialize)]
+struct TenantSwitchRequest<'a> {
+    slug: &'a str,
+}
 
 /// Response of `POST /auth/device/code`.
 #[derive(Debug, Clone, Deserialize)]
@@ -35,13 +59,7 @@ impl FactoryClient {
     /// Returns [`ClientError::Api`]/[`ClientError::Transport`] and friends as
     /// for [`Self::create_run`].
     pub async fn device_code(&self) -> Result<DeviceCodeResponse, ClientError> {
-        self.request_json(
-            Method::POST,
-            "auth/device/code",
-            None,
-            Some(&serde_json::json!({})),
-        )
-        .await
+        self.post_json("auth/device/code", None, &EmptyBody {}).await
     }
 
     /// Polls `POST /auth/device/token` once. Non-success device errors are
@@ -54,46 +72,32 @@ impl FactoryClient {
         &self,
         device_code: &str,
     ) -> Result<DeviceTokenOutcome, ClientError> {
-        let url = self
-            .base_url
-            .join("auth/device/token")
-            .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        let url = self.join_url("auth/device/token")?;
         let resp = self
             .http
             .post(url)
             .timeout(self.policy.per_attempt_timeout)
-            .json(&serde_json::json!({ "device_code": device_code }))
+            .json(&DeviceTokenRequest { device_code })
             .send()
             .await?;
         let status = resp.status();
         let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         if status.is_success() {
-            let token = value
-                .get("access_token")
-                .and_then(serde_json::Value::as_str)
-                .ok_or(ClientError::InvalidUrl(
-                    "device token response missing access_token".to_owned(),
-                ))?;
+            let ok: AccessTokenResponse = serde_json::from_slice(&bytes)?;
             return Ok(DeviceTokenOutcome::Authorized {
-                access_token: token.to_owned(),
+                access_token: ok.access_token,
             });
         }
-        Ok(
-            match value.get("error").and_then(serde_json::Value::as_str) {
-                Some("authorization_pending") => DeviceTokenOutcome::Pending,
-                Some("slow_down") => DeviceTokenOutcome::SlowDown {
-                    interval_secs: value
-                        .get("interval")
-                        .and_then(serde_json::Value::as_i64)
-                        .unwrap_or(5)
-                        .max(1),
-                },
-                Some("expired_token") => DeviceTokenOutcome::Expired,
-                Some("consumed") => DeviceTokenOutcome::Consumed,
-                _ => DeviceTokenOutcome::InvalidGrant,
+        let err: DeviceTokenErrorResponse = serde_json::from_slice(&bytes)?;
+        Ok(match err.error.as_deref() {
+            Some("authorization_pending") => DeviceTokenOutcome::Pending,
+            Some("slow_down") => DeviceTokenOutcome::SlowDown {
+                interval_secs: err.interval.unwrap_or(5).max(1),
             },
-        )
+            Some("expired_token") => DeviceTokenOutcome::Expired,
+            Some("consumed") => DeviceTokenOutcome::Consumed,
+            _ => DeviceTokenOutcome::InvalidGrant,
+        })
     }
 
     /// Fetches `GET /v1/me` for the Bearer session.
@@ -102,8 +106,7 @@ impl FactoryClient {
     ///
     /// As for [`Self::create_run`].
     pub async fn me(&self) -> Result<crate::handlers::identity::MeResponse, ClientError> {
-        self.request_json(Method::GET, "v1/me", None, None::<&serde_json::Value>)
-            .await
+        self.get_json("v1/me").await
     }
 
     /// Revokes the Bearer session via `POST /auth/logout`.
@@ -112,13 +115,8 @@ impl FactoryClient {
     ///
     /// As for [`Self::create_run`].
     pub async fn logout(&self) -> Result<(), ClientError> {
-        self.request_empty(
-            Method::POST,
-            "auth/logout",
-            None,
-            None::<&serde_json::Value>,
-        )
-        .await
+        self.request_empty::<()>(Method::POST, "auth/logout", None, None)
+            .await
     }
 
     /// Rotates the Bearer session onto another tenant via
@@ -128,20 +126,9 @@ impl FactoryClient {
     ///
     /// As for [`Self::create_run`].
     pub async fn switch_tenant(&self, slug: &str) -> Result<String, ClientError> {
-        let value: serde_json::Value = self
-            .request_json(
-                Method::POST,
-                "auth/tenant/switch",
-                None,
-                Some(&serde_json::json!({ "slug": slug })),
-            )
+        let resp: AccessTokenResponse = self
+            .post_json("auth/tenant/switch", None, &TenantSwitchRequest { slug })
             .await?;
-        value
-            .get("access_token")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| {
-                ClientError::InvalidUrl("tenant switch response missing access_token".to_owned())
-            })
+        Ok(resp.access_token)
     }
 }

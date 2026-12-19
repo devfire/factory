@@ -207,8 +207,7 @@ impl FactoryClient {
         idempotency_key: &IdempotencyKey,
         req: &CreateRunApiRequest,
     ) -> Result<RunResponse, ClientError> {
-        self.request_json(Method::POST, "v1/runs", Some(idempotency_key), Some(req))
-            .await
+        self.post_json("v1/runs", Some(idempotency_key), req).await
     }
 
     /// Lists runs via `GET /v1/runs`.
@@ -221,12 +220,11 @@ impl FactoryClient {
     /// undecodable body, [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
     /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn list_runs(&self, limit: Option<u32>) -> Result<RunListResponse, ClientError> {
-        let path = match limit {
-            Some(l) => format!("v1/runs?limit={l}"),
-            None => "v1/runs".to_owned(),
-        };
-        self.request_json::<(), RunListResponse>(Method::GET, &path, None, None)
-            .await
+        let mut url = self.join_url("v1/runs")?;
+        if let Some(l) = limit {
+            url.query_pairs_mut().append_pair("limit", &l.to_string());
+        }
+        self.get_json_url(&url).await
     }
 
     /// Fetches run detail via `GET /v1/runs/{run_id}`.
@@ -240,9 +238,7 @@ impl FactoryClient {
     /// [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
     /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn get_run_detail(&self, run_id: Uuid) -> Result<RunDetailResponse, ClientError> {
-        let path = format!("v1/runs/{run_id}");
-        self.request_json::<(), RunDetailResponse>(Method::GET, &path, None, None)
-            .await
+        self.get_json(&format!("v1/runs/{run_id}")).await
     }
 
     /// Fetches the plan via `GET /v1/runs/{run_id}/plan`.
@@ -256,15 +252,8 @@ impl FactoryClient {
     /// [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
     /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn get_plan(&self, run_id: Uuid) -> Result<PlanResponse, ClientError> {
-        let path = format!("v1/runs/{run_id}/plan");
-        self.request_json_capped::<(), PlanResponse>(
-            Method::GET,
-            &path,
-            None,
-            None,
-            MAX_ARTIFACT_BYTES,
-        )
-        .await
+        self.get_json_capped(&format!("v1/runs/{run_id}/plan"), MAX_ARTIFACT_BYTES)
+            .await
     }
 
     /// Records an approval decision via `POST /v1/runs/{run_id}/approvals/decision`.
@@ -284,8 +273,7 @@ impl FactoryClient {
         req: &DecideApprovalApiRequest,
     ) -> Result<ApprovalResponse, ClientError> {
         let path = format!("v1/runs/{run_id}/approvals/decision");
-        self.request_json(Method::POST, &path, Some(idempotency_key), Some(req))
-            .await
+        self.post_json(&path, Some(idempotency_key), req).await
     }
 
     /// Lists run events via `GET /v1/runs/{run_id}/events`.
@@ -304,20 +292,17 @@ impl FactoryClient {
         after_seq: Option<i64>,
         limit: Option<u32>,
     ) -> Result<EventListResponse, ClientError> {
-        let mut params = Vec::new();
-        if let Some(seq) = after_seq {
-            params.push(format!("after_seq={seq}"));
+        let mut url = self.join_url(&format!("v1/runs/{run_id}/events"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(seq) = after_seq {
+                pairs.append_pair("after_seq", &seq.to_string());
+            }
+            if let Some(lim) = limit {
+                pairs.append_pair("limit", &lim.to_string());
+            }
         }
-        if let Some(lim) = limit {
-            params.push(format!("limit={lim}"));
-        }
-        let path = if params.is_empty() {
-            format!("v1/runs/{run_id}/events")
-        } else {
-            format!("v1/runs/{run_id}/events?{}", params.join("&"))
-        };
-        self.request_json::<(), EventListResponse>(Method::GET, &path, None, None)
-            .await
+        self.get_json_url(&url).await
     }
 
     /// Lists artifacts via `GET /v1/runs/{run_id}/artifacts`.
@@ -331,9 +316,7 @@ impl FactoryClient {
     /// [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
     /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn list_artifacts(&self, run_id: Uuid) -> Result<ArtifactListResponse, ClientError> {
-        let path = format!("v1/runs/{run_id}/artifacts");
-        self.request_json::<(), ArtifactListResponse>(Method::GET, &path, None, None)
-            .await
+        self.get_json(&format!("v1/runs/{run_id}/artifacts")).await
     }
 
     /// Downloads artifact bytes via `GET /v1/runs/{run_id}/artifacts/{artifact_id}`.
@@ -351,11 +334,7 @@ impl FactoryClient {
         run_id: Uuid,
         artifact_id: Uuid,
     ) -> Result<Vec<u8>, ClientError> {
-        let path = format!("v1/runs/{run_id}/artifacts/{artifact_id}");
-        let url = self
-            .base_url
-            .join(&path)
-            .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        let url = self.join_url(&format!("v1/runs/{run_id}/artifacts/{artifact_id}"))?;
         let resp = self
             .execute_with_retry(Method::GET, &url, None, None::<&()>)
             .await?;
@@ -377,14 +356,59 @@ impl FactoryClient {
         workflow_yaml: String,
     ) -> Result<ValidateWorkflowApiResponse, ClientError> {
         let req = ValidateWorkflowApiRequest { workflow_yaml };
-        self.request_json(Method::POST, "v1/workflows/validate", None, Some(&req))
-            .await
+        self.post_json("v1/workflows/validate", None, &req).await
     }
 
     pub(crate) fn join_url(&self, rel_path: &str) -> Result<Url, ClientError> {
         self.base_url
             .join(rel_path)
             .map_err(|e| ClientError::InvalidUrl(e.to_string()))
+    }
+
+    pub(crate) async fn get_json<Resp: DeserializeOwned>(
+        &self,
+        rel_path: &str,
+    ) -> Result<Resp, ClientError> {
+        self.get_json_capped(rel_path, MAX_JSON_RESPONSE_BYTES).await
+    }
+
+    pub(crate) async fn get_json_capped<Resp: DeserializeOwned>(
+        &self,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Resp, ClientError> {
+        let url = self.join_url(rel_path)?;
+        self.request_json_url_capped::<(), Resp>(Method::GET, &url, None, None, max_bytes)
+            .await
+    }
+
+    pub(crate) async fn get_json_url<Resp: DeserializeOwned>(
+        &self,
+        url: &Url,
+    ) -> Result<Resp, ClientError> {
+        self.request_json_url_capped::<(), Resp>(
+            Method::GET,
+            url,
+            None,
+            None,
+            MAX_JSON_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    pub(crate) async fn post_json<Req: Serialize + ?Sized, Resp: DeserializeOwned>(
+        &self,
+        rel_path: &str,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: &Req,
+    ) -> Result<Resp, ClientError> {
+        self.request_json(Method::POST, rel_path, idempotency_key, Some(body))
+            .await
+    }
+
+    pub(crate) async fn delete_empty(&self, rel_path: &str) -> Result<(), ClientError> {
+        self.request_empty::<()>(Method::DELETE, rel_path, None, None)
+            .await
     }
 
     pub(crate) async fn request_json<Req, Resp>(
@@ -398,32 +422,15 @@ impl FactoryClient {
         Req: Serialize + ?Sized,
         Resp: DeserializeOwned,
     {
-        self.request_json_capped(
+        let url = self.join_url(rel_path)?;
+        self.request_json_url_capped(
             method,
-            rel_path,
+            &url,
             idempotency_key,
             body,
             MAX_JSON_RESPONSE_BYTES,
         )
         .await
-    }
-
-    pub(crate) async fn request_json_url<Req, Resp>(
-        &self,
-        method: Method,
-        url: &Url,
-        idempotency_key: Option<&IdempotencyKey>,
-        body: Option<&Req>,
-    ) -> Result<Resp, ClientError>
-    where
-        Req: Serialize + ?Sized,
-        Resp: DeserializeOwned,
-    {
-        let resp = self
-            .execute_with_retry(method, url, idempotency_key, body)
-            .await?;
-        let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
-        Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub(crate) async fn request_empty<Req>(
@@ -443,10 +450,10 @@ impl FactoryClient {
         Ok(())
     }
 
-    async fn request_json_capped<Req, Resp>(
+    async fn request_json_url_capped<Req, Resp>(
         &self,
         method: Method,
-        rel_path: &str,
+        url: &Url,
         idempotency_key: Option<&IdempotencyKey>,
         body: Option<&Req>,
         max_bytes: usize,
@@ -455,12 +462,8 @@ impl FactoryClient {
         Req: Serialize + ?Sized,
         Resp: DeserializeOwned,
     {
-        let url = self
-            .base_url
-            .join(rel_path)
-            .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
         let resp = self
-            .execute_with_retry(method, &url, idempotency_key, body)
+            .execute_with_retry(method, url, idempotency_key, body)
             .await?;
         let bytes = read_bounded_bytes(resp, max_bytes).await?;
         Ok(serde_json::from_slice(&bytes)?)

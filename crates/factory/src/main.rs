@@ -5,7 +5,9 @@ mod workflow_cmds;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
+use secrecy::SecretString;
 use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -20,11 +22,11 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct DbArgs {
     /// PostgreSQL connection string (or `DATABASE_URL` env var).
     #[arg(long, env = "DATABASE_URL", hide = true, hide_env_values = true)]
-    pub database_url: String,
+    pub database_url: SecretString,
     /// Skip embedded migrations on startup (runtime roles without DDL
     /// privileges; run `migrate` separately).
     #[arg(long, env = "FACTORY_SKIP_MIGRATIONS", default_value_t = false)]
@@ -33,7 +35,7 @@ pub(crate) struct DbArgs {
 
 pub(crate) const DEFAULT_API_URL: &str = "http://127.0.0.1:8080";
 
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct ApiClientArgs {
     /// Control-plane HTTP API base URL. Overrides `FACTORY_API_URL`;
     /// resolved explicitly in `resolved_api_url` (not via clap `env=`,
@@ -67,7 +69,7 @@ fn resolve_api_url(flag: Option<&str>, env: Option<&str>) -> String {
     DEFAULT_API_URL.to_owned()
 }
 
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
     /// Socket address to bind (defaults to loopback; remote exposure requires a TLS terminator).
     #[arg(long, env = "FACTORY_BIND", default_value = "127.0.0.1:8080")]
@@ -82,7 +84,7 @@ pub(crate) struct ServeArgs {
         hide = true,
         hide_env_values = true
     )]
-    pub github_client_secret: Option<String>,
+    pub github_client_secret: Option<SecretString>,
     /// Comma-separated numeric GitHub user ids admitted to log in.
     #[arg(long, env = "FACTORY_ALLOWED_GITHUB_USER_IDS")]
     pub allowed_github_user_ids: Option<String>,
@@ -96,11 +98,11 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value_t = false)]
     pub allow_local_repos: bool,
     /// Maximum concurrent in-flight HTTP requests before load-shedding with 503.
-    #[arg(long, default_value_t = 128)]
-    pub max_concurrency: usize,
+    #[arg(long, default_value = "128")]
+    pub max_concurrency: NonZeroUsize,
     /// Graceful shutdown drain deadline in seconds before truncating remaining connections.
-    #[arg(long, default_value_t = 15)]
-    pub drain_timeout_secs: u64,
+    #[arg(long, default_value = "15")]
+    pub drain_timeout_secs: NonZeroU64,
     /// HPKE public key (base64 raw X25519) for sealing LLM provider secrets
     /// at rest (issue #52). Serve never holds the private key. Unset:
     /// `/auth/llm/*` routes refuse with 503.
@@ -111,51 +113,18 @@ pub(crate) struct ServeArgs {
     pub secret_encryption_key_id: Option<String>,
 }
 
-impl std::fmt::Debug for DbArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DbArgs")
-            .field("database_url", &"[REDACTED]")
-            .field("skip_migrations", &self.skip_migrations)
-            .finish()
-    }
-}
-impl std::fmt::Debug for ApiClientArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ApiClientArgs")
-            .field("api_url", &self.api_url)
-            .finish()
-    }
-}
-impl std::fmt::Debug for ServeArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServeArgs")
-            .field("bind", &self.bind)
-            .field("github_client_id", &self.github_client_id)
-            .field("github_client_secret", &"[REDACTED]")
-            .field("allowed_github_user_ids", &self.allowed_github_user_ids)
-            .field("allowed_github_org_ids", &self.allowed_github_org_ids)
-            .field("allow_any_github_user", &self.allow_any_github_user)
-            .field("secret_encryption_pubkey", &"[REDACTED]")
-            .field("secret_encryption_key_id", &self.secret_encryption_key_id)
-            .field("allow_local_repos", &self.allow_local_repos)
-            .field("max_concurrency", &self.max_concurrency)
-            .field("drain_timeout_secs", &self.drain_timeout_secs)
-            .finish()
-    }
-}
-
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub(crate) struct WorkerArgs {
     #[arg(long)]
     pub worker_id: Option<String>,
-    #[arg(long, default_value_t = 4)]
-    pub concurrency: usize,
+    #[arg(long, default_value = "4")]
+    pub concurrency: NonZeroUsize,
     /// Graceful-shutdown drain deadline in seconds: in-flight tasks get
     /// this long to finish before their execution is cancelled (and
     /// requeued, not failed). Named `--worker-drain-timeout-secs` so the
     /// `dev` subcommand can flatten both `ServeArgs` and `WorkerArgs`.
-    #[arg(long = "worker-drain-timeout-secs", default_value_t = 30)]
-    pub worker_drain_timeout_secs: u64,
+    #[arg(long = "worker-drain-timeout-secs", default_value = "30")]
+    pub worker_drain_timeout_secs: NonZeroU64,
     #[arg(long)]
     pub omp_bin: Option<PathBuf>,
     #[arg(long, default_value = "/usr/bin/bwrap")]
@@ -171,12 +140,12 @@ pub(crate) struct WorkerArgs {
     pub egress_allowlist: Option<String>,
     /// Hard per-task cap on LLM requests through the credential proxy
     /// (or `FACTORY_PROXY_MAX_REQUESTS`).
-    #[arg(long, env = "FACTORY_PROXY_MAX_REQUESTS", default_value_t = 512)]
-    pub proxy_max_requests: u64,
+    #[arg(long, env = "FACTORY_PROXY_MAX_REQUESTS", default_value = "512")]
+    pub proxy_max_requests: NonZeroU64,
     /// Hard per-task cap on concurrent in-flight LLM requests through the
     /// credential proxy (or `FACTORY_PROXY_MAX_CONCURRENT`).
-    #[arg(long, env = "FACTORY_PROXY_MAX_CONCURRENT", default_value_t = 8)]
-    pub proxy_max_concurrent: u32,
+    #[arg(long, env = "FACTORY_PROXY_MAX_CONCURRENT", default_value = "8")]
+    pub proxy_max_concurrent: NonZeroU32,
     /// HPKE private-key ring for decrypting LLM provider secrets
     /// (`key_id=base64,...`; issue #52). Workers only — never set on serve.
     #[arg(
@@ -185,24 +154,7 @@ pub(crate) struct WorkerArgs {
         hide = true,
         hide_env_values = true
     )]
-    pub secret_decryption_keys: Option<String>,
-}
-
-impl std::fmt::Debug for WorkerArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorkerArgs")
-            .field("worker_id", &self.worker_id)
-            .field("concurrency", &self.concurrency)
-            .field("worker_drain_timeout_secs", &self.worker_drain_timeout_secs)
-            .field("omp_bin", &self.omp_bin)
-            .field("bwrap_bin", &self.bwrap_bin)
-            .field("bridge_bin", &self.bridge_bin)
-            .field("egress_allowlist", &self.egress_allowlist)
-            .field("proxy_max_requests", &self.proxy_max_requests)
-            .field("proxy_max_concurrent", &self.proxy_max_concurrent)
-            .field("secret_decryption_keys", &"[REDACTED]")
-            .finish()
-    }
+    pub secret_decryption_keys: Option<SecretString>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -266,39 +218,8 @@ enum Commands {
     Run {
         #[command(flatten)]
         api: ApiClientArgs,
-        #[arg(long)]
-        repo: String,
-        /// Commit SHA, `refs/...` ref, or (for a local --repo) any git revision
-        /// such as HEAD, a branch/tag or short SHA — resolved to a full SHA before submitting.
-        #[arg(long)]
-        base_commit: String,
-        #[arg(long)]
-        prompt: String,
-        /// Saved workflow UUID or exact active name (mutually exclusive with --workflow-name/--workflow-file).
-        #[arg(long, conflicts_with_all = ["workflow_name", "workflow_file"])]
-        workflow: Option<String>,
-        /// Optional revision number for --workflow (defaults to latest revision).
-        #[arg(long, requires = "workflow")]
-        workflow_revision: Option<u32>,
-        /// Inline workflow name (requires --workflow-file; mutually exclusive with --workflow).
-        #[arg(long, requires = "workflow_file")]
-        workflow_name: Option<String>,
-        /// Path to a workflow DSL YAML file (requires --workflow-name; mutually exclusive with --workflow).
-        #[arg(long, requires = "workflow_name")]
-        workflow_file: Option<PathBuf>,
-        /// Verification command tokens (e.g. --verify cargo --verify test).
-        #[arg(long)]
-        verify: Vec<String>,
-        /// Client idempotency key. Generated once per CLI invocation if omitted;
-        /// resumable CI/automation MUST pass `--idempotency-key` explicitly to prevent duplicates across crashes.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        #[arg(long, default_value_t = 25.0)]
-        max_cost_usd: f64,
-        /// Tenant LLM provider connection UUID for an inline run
-        /// (repeatable, ≤1 per provider kind; issue #52).
-        #[arg(long = "llm-provider-id")]
-        llm_provider_ids: Vec<Uuid>,
+        #[command(flatten)]
+        args: client_cmds::RunCmdArgs,
     },
     /// Show run status, tasks, and pending approval metadata via the control-plane API.
     Status {
@@ -413,38 +334,7 @@ async fn main() -> Result<()> {
         Commands::Worker { db, worker } => {
             ops::run_worker(&db.database_url, !db.skip_migrations, worker).await
         }
-        Commands::Run {
-            api,
-            repo,
-            base_commit,
-            prompt,
-            workflow,
-            workflow_revision,
-            workflow_name,
-            workflow_file,
-            verify,
-            idempotency_key,
-            max_cost_usd,
-            llm_provider_ids,
-        } => {
-            client_cmds::cmd_run(
-                &api,
-                client_cmds::RunCmdArgs {
-                    repo,
-                    base_commit,
-                    prompt,
-                    workflow,
-                    workflow_revision,
-                    workflow_name,
-                    workflow_file,
-                    verify,
-                    idempotency_key,
-                    max_cost_usd,
-                    llm_provider_ids,
-                },
-            )
-            .await
-        }
+        Commands::Run { api, args } => client_cmds::cmd_run(&api, args).await,
         Commands::Status { api, run_id } => client_cmds::cmd_status(&api, run_id).await,
         Commands::Plan { api, run_id } => client_cmds::cmd_plan(&api, run_id).await,
         Commands::Approve {
@@ -452,13 +342,29 @@ async fn main() -> Result<()> {
             run_id,
             comment,
             idempotency_key,
-        } => client_cmds::cmd_approve(&api, run_id, comment, idempotency_key).await,
+        } => {
+            client_cmds::cmd_decide_approval(
+                &api,
+                run_id,
+                factory_api::dto::DecideApprovalApiRequest::Approve { comment },
+                idempotency_key,
+            )
+            .await
+        }
         Commands::Reject {
             api,
             run_id,
             feedback,
             idempotency_key,
-        } => client_cmds::cmd_reject(&api, run_id, feedback, idempotency_key).await,
+        } => {
+            client_cmds::cmd_decide_approval(
+                &api,
+                run_id,
+                factory_api::dto::DecideApprovalApiRequest::Reject { feedback },
+                idempotency_key,
+            )
+            .await
+        }
         Commands::Events {
             api,
             run_id,

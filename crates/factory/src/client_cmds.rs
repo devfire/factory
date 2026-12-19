@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
+use clap::Args;
 use factory_api::client::{DeviceTokenOutcome, FactoryClient};
 use factory_api::dto::{CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto};
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::CostUsd;
 use secrecy::SecretString;
+use serde::Serialize;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,18 +15,54 @@ use uuid::Uuid;
 use crate::ApiClientArgs;
 use crate::workflow_cmds::resolve_workflow_id;
 
+#[derive(Debug, Args)]
 pub(crate) struct RunCmdArgs {
+    #[arg(long)]
     pub repo: String,
+    /// Commit SHA, `refs/...` ref, or (for a local --repo) any git revision
+    /// such as HEAD, a branch/tag or short SHA — resolved to a full SHA before submitting.
+    #[arg(long)]
     pub base_commit: String,
+    #[arg(long)]
     pub prompt: String,
+    /// Saved workflow UUID or exact active name (mutually exclusive with --workflow-name/--workflow-file).
+    #[arg(long, conflicts_with_all = ["workflow_name", "workflow_file"])]
     pub workflow: Option<String>,
+    /// Optional revision number for --workflow (defaults to latest revision).
+    #[arg(long, requires = "workflow")]
     pub workflow_revision: Option<u32>,
+    /// Inline workflow name (requires --workflow-file; mutually exclusive with --workflow).
+    #[arg(long, requires = "workflow_file")]
     pub workflow_name: Option<String>,
+    /// Path to a workflow DSL YAML file (requires --workflow-name; mutually exclusive with --workflow).
+    #[arg(long, requires = "workflow_name")]
     pub workflow_file: Option<PathBuf>,
+    /// Verification command tokens (e.g. --verify cargo --verify test).
+    #[arg(long)]
     pub verify: Vec<String>,
+    /// Client idempotency key. Generated once per CLI invocation if omitted;
+    /// resumable CI/automation MUST pass `--idempotency-key` explicitly to prevent duplicates across crashes.
+    #[arg(long)]
     pub idempotency_key: Option<String>,
+    #[arg(long, default_value_t = 25.0)]
     pub max_cost_usd: f64,
+    /// Tenant LLM provider connection UUID for an inline run
+    /// (repeatable, ≤1 per provider kind; issue #52).
+    #[arg(long = "llm-provider-id")]
     pub llm_provider_ids: Vec<Uuid>,
+}
+
+pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+pub(crate) fn resolve_idempotency_key(
+    raw: Option<String>,
+    prefix: &str,
+) -> Result<IdempotencyKey> {
+    let key_raw = raw.unwrap_or_else(|| format!("{prefix}-{}", Uuid::new_v4()));
+    IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")
 }
 
 pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
@@ -111,8 +149,7 @@ pub(crate) async fn cmd_logout(api: &ApiClientArgs) -> Result<()> {
 pub(crate) async fn cmd_whoami(api: &ApiClientArgs) -> Result<()> {
     let client = build_client(api)?;
     let me = client.me().await.context("whoami failed")?;
-    println!("{}", serde_json::to_string_pretty(&me)?);
-    Ok(())
+    print_json(&me)
 }
 
 /// `factory tenant use <slug>` — rotate the stored session to a tenant.
@@ -129,10 +166,7 @@ pub(crate) async fn cmd_tenant_use(api: &ApiClientArgs, slug: &str) -> Result<()
 
 pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()> {
     let client = build_client(api)?;
-    let key_raw = args
-        .idempotency_key
-        .unwrap_or_else(|| format!("cli-{}", Uuid::new_v4()));
-    let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
+    let key = resolve_idempotency_key(args.idempotency_key, "cli")?;
 
     let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match (
         args.workflow,
@@ -176,8 +210,7 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         .create_run(&key, &req)
         .await
         .context("failed to create run via control-plane API")?;
-    println!("{}", serde_json::to_string_pretty(&run)?);
-    Ok(())
+    print_json(&run)
 }
 
 pub(crate) async fn cmd_status(api: &ApiClientArgs, run_id: Uuid) -> Result<()> {
@@ -186,8 +219,7 @@ pub(crate) async fn cmd_status(api: &ApiClientArgs, run_id: Uuid) -> Result<()> 
         .get_run_detail(run_id)
         .await
         .context("failed to fetch run status")?;
-    println!("{}", serde_json::to_string_pretty(&detail)?);
-    Ok(())
+    print_json(&detail)
 }
 
 pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid) -> Result<()> {
@@ -204,38 +236,23 @@ pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn cmd_approve(
+pub(crate) async fn cmd_decide_approval(
     api: &ApiClientArgs,
     run_id: Uuid,
-    comment: Option<String>,
+    decision: DecideApprovalApiRequest,
     idempotency_key: Option<String>,
 ) -> Result<()> {
     let client = build_client(api)?;
-    let key_raw = idempotency_key.unwrap_or_else(|| format!("approve-{}", Uuid::new_v4()));
-    let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
+    let verb = match &decision {
+        DecideApprovalApiRequest::Approve { .. } => "approve",
+        DecideApprovalApiRequest::Reject { .. } => "reject",
+    };
+    let key = resolve_idempotency_key(idempotency_key, verb)?;
     let approval = client
-        .decide_approval(run_id, &key, &DecideApprovalApiRequest::Approve { comment })
+        .decide_approval(run_id, &key, &decision)
         .await
-        .context("failed to approve run")?;
-    println!("{}", serde_json::to_string_pretty(&approval)?);
-    Ok(())
-}
-
-pub(crate) async fn cmd_reject(
-    api: &ApiClientArgs,
-    run_id: Uuid,
-    feedback: String,
-    idempotency_key: Option<String>,
-) -> Result<()> {
-    let client = build_client(api)?;
-    let key_raw = idempotency_key.unwrap_or_else(|| format!("reject-{}", Uuid::new_v4()));
-    let key = IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")?;
-    let approval = client
-        .decide_approval(run_id, &key, &DecideApprovalApiRequest::Reject { feedback })
-        .await
-        .context("failed to reject run")?;
-    println!("{}", serde_json::to_string_pretty(&approval)?);
-    Ok(())
+        .with_context(|| format!("failed to {verb} run"))?;
+    print_json(&approval)
 }
 
 pub(crate) async fn cmd_events(
@@ -249,8 +266,7 @@ pub(crate) async fn cmd_events(
         .list_events(run_id, Some(after_seq), Some(limit))
         .await
         .context("failed to fetch run events")?;
-    println!("{}", serde_json::to_string_pretty(&events)?);
-    Ok(())
+    print_json(&events)
 }
 
 pub(crate) fn cmd_validate(path: &Path) -> Result<()> {
@@ -260,17 +276,13 @@ pub(crate) fn cmd_validate(path: &Path) -> Result<()> {
         .with_context(|| format!("workflow `{}` failed validation", path.display()))?;
     let canonical_sha256 =
         factory_dsl::canonical_sha256(&def).context("failed to hash canonical workflow")?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "valid": true,
-            "name": def.name,
-            "start_at": def.start_at,
-            "state_count": def.states.len(),
-            "canonical_sha256": canonical_sha256,
-        }))?
-    );
-    Ok(())
+    print_json(&serde_json::json!({
+        "valid": true,
+        "name": def.name,
+        "start_at": def.start_at,
+        "state_count": def.states.len(),
+        "canonical_sha256": canonical_sha256,
+    }))
 }
 
 fn is_full_sha(value: &str) -> bool {

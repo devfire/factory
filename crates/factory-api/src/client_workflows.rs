@@ -20,7 +20,7 @@ impl FactoryClient {
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowApiRequest,
     ) -> Result<WorkflowDetailResponse, ClientError> {
-        self.request_json(Method::POST, "v1/workflows", Some(idempotency_key), Some(req))
+        self.post_json("v1/workflows", Some(idempotency_key), req)
             .await
     }
 
@@ -34,8 +34,7 @@ impl FactoryClient {
         name: Option<&str>,
         limit: Option<u32>,
     ) -> Result<WorkflowListResponse, ClientError> {
-        let mut url = self
-            .join_url("v1/workflows")?;
+        let mut url = self.join_url("v1/workflows")?;
         {
             let mut pairs = url.query_pairs_mut();
             if let Some(n) = name {
@@ -45,8 +44,7 @@ impl FactoryClient {
                 pairs.append_pair("limit", &l.to_string());
             }
         }
-        self.request_json_url::<(), WorkflowListResponse>(Method::GET, &url, None, None)
-            .await
+        self.get_json_url(&url).await
     }
 
     /// Fetches a workflow and its latest revision via `GET /v1/workflows/{workflow_id}`.
@@ -58,9 +56,7 @@ impl FactoryClient {
         &self,
         workflow_id: Uuid,
     ) -> Result<WorkflowDetailResponse, ClientError> {
-        let path = format!("v1/workflows/{workflow_id}");
-        self.request_json::<(), WorkflowDetailResponse>(Method::GET, &path, None, None)
-            .await
+        self.get_json(&format!("v1/workflows/{workflow_id}")).await
     }
 
     /// Updates mutable workflow metadata via `PATCH /v1/workflows/{workflow_id}`.
@@ -84,8 +80,7 @@ impl FactoryClient {
     ///
     /// Returns [`ClientError`] on HTTP (`404` when missing) or transport failure.
     pub async fn delete_workflow(&self, workflow_id: Uuid) -> Result<(), ClientError> {
-        let path = format!("v1/workflows/{workflow_id}");
-        self.request_empty::<()>(Method::DELETE, &path, None, None)
+        self.delete_empty(&format!("v1/workflows/{workflow_id}"))
             .await
     }
 
@@ -99,12 +94,11 @@ impl FactoryClient {
         workflow_id: Uuid,
         limit: Option<u32>,
     ) -> Result<WorkflowRevisionListResponse, ClientError> {
-        let path = match limit {
-            Some(l) => format!("v1/workflows/{workflow_id}/revisions?limit={l}"),
-            None => format!("v1/workflows/{workflow_id}/revisions"),
-        };
-        self.request_json::<(), WorkflowRevisionListResponse>(Method::GET, &path, None, None)
-            .await
+        let mut url = self.join_url(&format!("v1/workflows/{workflow_id}/revisions"))?;
+        if let Some(l) = limit {
+            url.query_pairs_mut().append_pair("limit", &l.to_string());
+        }
+        self.get_json_url(&url).await
     }
 
     /// Publishes a new revision via `POST /v1/workflows/{workflow_id}/revisions`.
@@ -119,8 +113,7 @@ impl FactoryClient {
         req: &CreateWorkflowRevisionApiRequest,
     ) -> Result<WorkflowRevisionResponse, ClientError> {
         let path = format!("v1/workflows/{workflow_id}/revisions");
-        self.request_json(Method::POST, &path, Some(idempotency_key), Some(req))
-            .await
+        self.post_json(&path, Some(idempotency_key), req).await
     }
 
     /// Fetches a specific revision via `GET /v1/workflows/{workflow_id}/revisions/{revision}`.
@@ -133,8 +126,7 @@ impl FactoryClient {
         workflow_id: Uuid,
         revision: u32,
     ) -> Result<WorkflowRevisionResponse, ClientError> {
-        let path = format!("v1/workflows/{workflow_id}/revisions/{revision}");
-        self.request_json::<(), WorkflowRevisionResponse>(Method::GET, &path, None, None)
+        self.get_json(&format!("v1/workflows/{workflow_id}/revisions/{revision}"))
             .await
     }
 }

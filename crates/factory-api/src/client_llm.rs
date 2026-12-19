@@ -17,13 +17,7 @@ impl FactoryClient {
     ///
     /// Returns [`ClientError`] on HTTP, URL, or decode failure.
     pub async fn list_llm_providers(&self) -> Result<LlmProviderListResponse, ClientError> {
-        self.request_json::<(), LlmProviderListResponse>(
-            Method::GET,
-            "v1/llm-providers",
-            None,
-            None,
-        )
-        .await
+        self.get_json("v1/llm-providers").await
     }
 
     /// Lists a workflow's LLM bindings in the caller's tenant.
@@ -35,8 +29,7 @@ impl FactoryClient {
         &self,
         workflow_id: Uuid,
     ) -> Result<WorkflowLlmBindingsResponse, ClientError> {
-        let path = format!("v1/workflows/{workflow_id}/llm-providers");
-        self.request_json::<(), WorkflowLlmBindingsResponse>(Method::GET, &path, None, None)
+        self.get_json(&format!("v1/workflows/{workflow_id}/llm-providers"))
             .await
     }
 
@@ -53,13 +46,8 @@ impl FactoryClient {
         llm_provider_id: Uuid,
     ) -> Result<LlmProviderBindingResponse, ClientError> {
         let path = format!("v1/workflows/{workflow_id}/llm-providers/{llm_provider_id}");
-        self.request_json::<(), LlmProviderBindingResponse>(
-            Method::POST,
-            &path,
-            None,
-            None,
-        )
-        .await
+        self.request_json::<(), _>(Method::POST, &path, None, None)
+            .await
     }
 
     /// Unbinds one LLM provider connection from a workflow (admin only,
@@ -73,8 +61,9 @@ impl FactoryClient {
         workflow_id: Uuid,
         llm_provider_id: Uuid,
     ) -> Result<(), ClientError> {
-        let path = format!("v1/workflows/{workflow_id}/llm-providers/{llm_provider_id}");
-        self.request_empty::<()>(Method::DELETE, &path, None, None)
-            .await
+        self.delete_empty(&format!(
+            "v1/workflows/{workflow_id}/llm-providers/{llm_provider_id}"
+        ))
+        .await
     }
 }
