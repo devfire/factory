@@ -82,12 +82,84 @@
           if (raf !== null) return;
           raf = requestAnimationFrame(() => { raf = null; paintWheel(wheel); });
         }, { passive: true });
-        // A drag-scroll inside the stage link must not navigate away.
-        wheel.addEventListener('pointerdown', () => { wheel.dataset.scrollAtDown = String(wheel.scrollTop); });
+        // Drag-to-spin (mouse/pen): a plain scroll container only drags on
+        // touch, so emulate the picker flick here. Touch keeps native
+        // scrolling. A drag (or a click on an off-center row) inside the
+        // stage link must not navigate away; clicking a row spins it to
+        // the center band instead.
+        let drag = null;
+        let downRow = null;
+        const settleOnRow = projected => {
+          const row = wheel.querySelector('.wheel-row');
+          // Layout height, not the transformed rect (rows are rotateX-painted).
+          const rowH = row?.offsetHeight || 26;
+          const max = wheel.scrollHeight - wheel.clientHeight;
+          const target = Math.max(0, Math.min(max, Math.round(projected / rowH) * rowH));
+          wheel.scrollTo({ top: target, behavior: 'smooth' });
+        };
+        const onDragMove = event => {
+          if (!drag || event.pointerId !== drag.id) return;
+          const dy = event.clientY - drag.startY;
+          if (!drag.moved && Math.abs(dy) > 4) drag.moved = true;
+          if (!drag.moved) return;
+          wheel.scrollTop = drag.startTop - dy;
+          const now = performance.now();
+          const dt = now - drag.lastT;
+          if (dt > 0) {
+            drag.vel = (wheel.scrollTop - drag.lastTop) / dt;
+            drag.lastTop = wheel.scrollTop;
+            drag.lastT = now;
+          }
+        };
+        const endDrag = (event, flick) => {
+          if (!drag || event.pointerId !== drag.id) return;
+          const { moved, vel } = drag;
+          drag = null;
+          wheel.classList.remove('is-dragging');
+          window.removeEventListener('pointermove', onDragMove);
+          window.removeEventListener('pointerup', onDragEnd);
+          window.removeEventListener('pointercancel', onDragEnd);
+          // Release momentum carries ~160 ms further, then snap settles
+          // it onto the nearest row (aligned tops are row multiples).
+          if (flick && moved) settleOnRow(wheel.scrollTop + Math.max(-104, Math.min(104, vel * 160)));
+        };
+        const onDragEnd = event => endDrag(event, event.type === 'pointerup');
+        wheel.addEventListener('pointerdown', event => {
+          wheel.dataset.scrollAtDown = String(wheel.scrollTop);
+          downRow = event.target.closest?.('.wheel-row') || null;
+          if (event.pointerType === 'touch' || (event.pointerType === 'mouse' && event.button !== 0)) return;
+          drag = {
+            id: event.pointerId,
+            startY: event.clientY,
+            startTop: wheel.scrollTop,
+            lastTop: wheel.scrollTop,
+            lastT: performance.now(),
+            vel: 0,
+            moved: false,
+          };
+          // Disable snap before the first move (mandatory snap would pull
+          // every in-flight scrollTop back to a row) and stop the enclosing
+          // link's native drag/selection from swallowing the gesture.
+          wheel.classList.add('is-dragging');
+          event.preventDefault();
+          try { wheel.setPointerCapture(event.pointerId); } catch { /* already released */ }
+          window.addEventListener('pointermove', onDragMove);
+          window.addEventListener('pointerup', onDragEnd);
+          window.addEventListener('pointercancel', onDragEnd);
+        });
+        wheel.addEventListener('dragstart', event => event.preventDefault());
         wheel.addEventListener('click', event => {
           if (Math.abs(wheel.scrollTop - Number(wheel.dataset.scrollAtDown || 0)) > 4) {
             event.preventDefault();
             event.stopPropagation();
+            return;
+          }
+          const row = downRow;
+          downRow = null;
+          if (row && !row.classList.contains('is-centered')) {
+            event.preventDefault();
+            event.stopPropagation();
+            settleOnRow(row.offsetTop + row.offsetHeight / 2 - wheel.clientHeight / 2);
           }
         }, { capture: true });
         window.addEventListener('resize', () => paintWheel(wheel));

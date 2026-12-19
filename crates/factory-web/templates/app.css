@@ -761,6 +761,12 @@ h1, h2, h3, .font-display {
   flex-shrink: 0;
   overflow-y: auto;
   scroll-snap-type: y mandatory;
+  /* Wheel/trackpad scrolling spins the wheel, not the page behind it. */
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
   scrollbar-width: none;
   border-radius: 12px;
   border: 1px solid rgba(201, 212, 234, 0.55);
@@ -773,6 +779,11 @@ h1, h2, h3, .font-display {
   padding: var(--wheel-row-h) 0;
 }
 .stage-wheel::-webkit-scrollbar { display: none; }
+.stage-wheel.is-dragging {
+  cursor: grabbing;
+  scroll-snap-type: none;
+}
+.stage-wheel.is-dragging .wheel-row { pointer-events: none; }
 .stage-wheel:focus-visible {
   outline: 2px solid rgba(91, 124, 255, 0.65);
   outline-offset: 2px;
@@ -1394,7 +1405,8 @@ tbody tr.is-selected {
 .btn, .detail-tab { text-decoration: none; white-space: nowrap; }
 .stage-node, .workflow-cell a { color: inherit; text-decoration: none; }
 .workflow-cell a:hover { color: var(--cobalt); }
-.pipeline-stage { overflow-x: auto; }
+.pipeline-stage { overflow-x: auto; scrollbar-width: none; }
+.pipeline-stage::-webkit-scrollbar { display: none; }
 .stage-foot, .detail-title-row, .detail-sub, .task-row { flex-wrap: wrap; }
 .stage-node .status-pill { white-space: normal; }
 .stage-node .stage-duration { font-size: 11px; }
