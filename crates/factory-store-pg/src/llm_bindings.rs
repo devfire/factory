@@ -17,14 +17,8 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{is_unique_violation, map_sqlx_err};
 use crate::llm_providers::{CONNECTION_COLUMNS, ConnectionRow, insert_audit_tx};
-
-/// True when a sqlx error is a Postgres unique-violation (23505).
-fn is_unique_violation(err: &StoreError) -> bool {
-    err.to_string().contains("23505")
-        || matches!(err, StoreError::Backend { message, .. } if message.contains("unique"))
-}
 
 async fn ensure_workflow_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -140,14 +134,8 @@ impl PgStore {
         .await;
         match inserted {
             Ok(_) => {}
-            Err(e) => {
-                let err = map_sqlx_err(e);
-                return Err(if is_unique_violation(&err) {
-                    kind_conflict(workflow_id, &kind)
-                } else {
-                    err
-                });
-            }
+            Err(e) if is_unique_violation(&e) => return Err(kind_conflict(workflow_id, &kind)),
+            Err(e) => return Err(map_sqlx_err(e)),
         }
         insert_audit_tx(
             &mut tx,

@@ -5,7 +5,7 @@ use factory_core::model::{Workflow, WorkflowLayout, WorkflowRevision, WorkflowRe
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::db::map_sqlx_err;
+use crate::db::{PG_UNIQUE_VIOLATION, map_sqlx_err};
 
 const ACTIVE_NAME_CONSTRAINT: &str = "workflows_name_active_tenant_key";
 
@@ -118,7 +118,7 @@ pub(crate) fn encode_layout(
 
 pub(crate) fn is_active_name_conflict(err: &sqlx::Error) -> bool {
     err.as_database_error().is_some_and(|db_err| {
-        db_err.code().as_deref() == Some("23505")
+        db_err.code().as_deref() == Some(PG_UNIQUE_VIOLATION)
             && db_err.constraint() == Some(ACTIVE_NAME_CONSTRAINT)
     })
 }
