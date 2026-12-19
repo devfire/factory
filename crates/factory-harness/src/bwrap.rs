@@ -15,7 +15,7 @@ use factory_core::model::{
     NetworkAccess, TaskOutcome, WorkspaceMode,
 };
 use factory_core::ports::HarnessRunner;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -138,8 +138,6 @@ impl BubblewrapRunner {
 
 #[async_trait]
 impl HarnessRunner for BubblewrapRunner {
-    // Cohesive sandbox setup/execution/teardown sequence; splitting it would scatter shared state across helpers.
-    #[allow(clippy::too_many_lines)]
     async fn execute(
         &self,
         req: HarnessRequest,
@@ -155,16 +153,13 @@ impl HarnessRunner for BubblewrapRunner {
         let out_dir = scratch.path().join("out");
         let in_dir = scratch.path().join("in");
 
-        std::fs::create_dir_all(&out_dir).map_err(|e| HarnessError::WorkspaceFailed {
-            message: format!("failed to create /out dir: {e}"),
-            retryable: true,
-            cost_usd: None,
-        })?;
-        std::fs::create_dir_all(&in_dir).map_err(|e| HarnessError::WorkspaceFailed {
-            message: format!("failed to create /in dir: {e}"),
-            retryable: true,
-            cost_usd: None,
-        })?;
+        for (dir, label) in [(&out_dir, "/out"), (&in_dir, "/in")] {
+            std::fs::create_dir_all(dir).map_err(|e| HarnessError::WorkspaceFailed {
+                message: format!("failed to create {label} dir: {e}"),
+                retryable: true,
+                cost_usd: None,
+            })?;
+        }
 
         // Brokered credentials (issue #11): host git authenticates with a
         // repo-scoped token via GIT_ASKPASS env; the sandbox never sees it.
@@ -215,443 +210,46 @@ impl HarnessRunner for BubblewrapRunner {
             }
         };
 
-        // Credential proxy + severed network: network-enabled states get a
-        // per-task grant served on a Unix socket bind-mounted into the
-        // sandbox (the sandbox itself is always `--unshare-net`; the only
-        // reachable endpoint is the bridged proxy port). `OmpYolo` states
-        // additionally get the ephemeral token in a read-only `models.yml`;
-        // `Command` states get an egress-only grant with no token material.
-        // The guard revokes the grant on every exit path of this function.
-        let mut token_guard: Option<TokenGuard> = None;
-        let mut redaction_secrets: Vec<String> = Vec::new();
-        let mut models_yml_path: Option<PathBuf> = None;
-        let mut proxy_socket_host_path: Option<PathBuf> = None;
-        // Provider -> tenant connection pin (issue #52 Phase 2), for
-        // per-connection spend attribution in the outcome.
-        let offer_providers: std::collections::HashMap<Provider, _> = req
-            .llm_credentials
-            .iter()
-            .filter_map(|offer| {
-                Provider::from_kind_str(offer.kind.as_str())
-                    .map(|provider| (provider, offer.connection_id))
-            })
-            .collect();
-        let mut scoped_providers: Vec<Provider> = Vec::new();
-        if self.config.llm_proxy_enabled
-            && matches!(req.network_access, NetworkAccess::Enabled)
-        {
-            let proxy = self.credential_proxy().await?;
-            let (grant_configs, allowed_model, max_cost) = match &req.command {
-                HarnessCommand::OmpYolo {
-                    model, max_cost_usd, ..
-                } => {
-                    // Tenant-bound credentials first (decrypted at task
-                    // start by the worker); trusted env-global configs
-                    // (explicit deployment opt-in, wired as
-                    // `proxy_providers`) fill providers the tenant did
-                    // not bind — never the reverse (issue #52 Phase 2).
-                    let mut merged: Vec<ProviderConfig> = Vec::new();
-                    for offer in &req.llm_credentials {
-                        // Federated Bedrock (Phase 3): region-scoped
-                        // runtime upstream + SigV4 credentials; the
-                        // api_key slot stays empty (no bearer key).
-                        if let Some(federated) = &offer.federated {
-                            let provider = Provider::Bedrock;
-                            if merged.iter().any(|c| c.provider == provider) {
-                                tracing::warn!(
-                                    provider = %provider,
-                                    "duplicate tenant credential for provider; keeping the first"
-                                );
-                                continue;
-                            }
-                            match url::Url::parse(&format!(
-                                "https://bedrock-runtime.{}.amazonaws.com",
-                                federated.region
-                            )) {
-                                Ok(upstream_base) => merged.push(ProviderConfig {
-                                    provider,
-                                    upstream_base,
-                                    api_key: secrecy::SecretString::from(String::new()),
-                                    bedrock: Some(crate::proxy::BedrockAuth {
-                                        access_key_id: federated.access_key_id.clone(),
-                                        secret_access_key: federated.secret_access_key.clone(),
-                                        session_token: federated.session_token.clone(),
-                                        region: federated.region.clone(),
-                                    }),
-                                }),
-                                Err(err) => {
-                                    tracing::warn!(
-                                        provider = %provider,
-                                        error = %err,
-                                        "skipping tenant credential with invalid bedrock upstream"
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-                        match Provider::from_kind_str(offer.kind.as_str()) {
-                            Some(provider) if !merged.iter().any(|c| c.provider == provider) => {
-                                match url::Url::parse(provider.default_upstream()) {
-                                    Ok(upstream_base) => merged.push(ProviderConfig {
-                                        provider,
-                                        upstream_base,
-                                        api_key: offer.secret.clone(),
-                                        bedrock: None,
-                                    }),
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            provider = %provider,
-                                            error = %err,
-                                            "skipping tenant credential with invalid default upstream"
-                                        );
-                                    }
-                                }
-                            }
-                            Some(provider) => {
-                                tracing::warn!(
-                                    provider = %provider,
-                                    "duplicate tenant credential for provider; keeping the first"
-                                );
-                            }
-                            None => {
-                                tracing::warn!(
-                                    kind = offer.kind.as_str(),
-                                    "tenant credential kind has no proxy provider (Phase 3)"
-                                );
-                            }
-                        }
-                    }
-                    let env_configs = self
-                        .config
-                        .proxy_providers
-                        .clone()
-                        .unwrap_or_else(ProviderConfig::from_env);
-                    for config in env_configs {
-                        if !merged.iter().any(|c| c.provider == config.provider) {
-                            merged.push(config);
-                        }
-                    }
-                    let available: Vec<Provider> =
-                        merged.iter().map(|c| c.provider).collect();
-                    let (scoped, allowed) =
-                        resolve_grant_scope(model, &available).map_err(|err| {
-                            HarnessError::LaunchFailed {
-                                message: format!(
-                                    "llm provider scope resolution failed: {err}"
-                                ),
-                                retryable: false,
-                                cost_usd: None,
-                            }
-                        })?;
-                    let scoped_configs: Vec<ProviderConfig> = merged
-                        .into_iter()
-                        .filter(|c| scoped.contains(&c.provider))
-                        .collect();
-                    scoped_providers = scoped;
-                    (scoped_configs, Some(allowed), *max_cost_usd)
-                }
-                HarnessCommand::Command { .. } => (Vec::new(), None, CostUsd::ZERO),
-            };
-            let grant_providers: Vec<Provider> =
-                grant_configs.iter().map(|c| c.provider).collect();
-            if grant_providers.is_empty() && self.config.egress_allowlist.is_empty() {
-                tracing::warn!(
-                    "network-enabled task has no proxy providers or egress allowlist; sandbox will have no outbound network"
-                );
-            } else {
-                if matches!(req.command, HarnessCommand::OmpYolo { .. })
-                    && grant_providers.is_empty()
-                {
-                    tracing::warn!(
-                        "no LLM provider keys in worker environment; sandboxed omp runs without credentials"
-                    );
-                }
-                let ttl = deadline.saturating_duration_since(Instant::now());
-                let mut guard = proxy
-                    .mint(
-                        grant_configs.clone(),
-                        allowed_model,
-                        max_cost,
-                        self.config.egress_allowlist.clone(),
-                        self.config.proxy_grant_limits,
-                        ttl,
-                        format!("{}/{}", req.run_id, req.task_id),
-                    )
-                    .map_err(|e| HarnessError::LaunchFailed {
-                        message: format!("failed to mint LLM proxy token: {e}"),
-                        retryable: true,
-                        cost_usd: None,
-                    })?;
-                let socket_path = scratch.path().join("proxy.sock");
-                guard.serve_task_socket(&socket_path).map_err(|e| {
-                    HarnessError::LaunchFailed {
-                        message: format!("failed to serve task proxy socket: {e}"),
-                        retryable: true,
-                        cost_usd: None,
-                    }
-                })?;
-                proxy_socket_host_path = Some(socket_path);
-                if matches!(req.command, HarnessCommand::OmpYolo { .. })
-                    && !grant_providers.is_empty()
-                {
-                    let agent_dir = scratch.path().join("omp_agent");
-                    std::fs::create_dir_all(&agent_dir).map_err(|e| {
-                        HarnessError::WorkspaceFailed {
-                            message: format!("failed to create omp agent dir: {e}"),
-                            retryable: true,
-                            cost_usd: None,
-                        }
-                    })?;
-                    let models_path = agent_dir.join("models.yml");
-                    std::fs::write(
-                        &models_path,
-                        render_models_yml(
-                            &format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}"),
-                            guard.token(),
-                            &grant_providers,
-                        ),
-                    )
-                    .map_err(|e| HarnessError::WorkspaceFailed {
-                        message: format!("failed to write omp models.yml: {e}"),
-                        retryable: true,
-                        cost_usd: None,
-                    })?;
-                    // Per-task redaction set (issue #52 Phase 2): only
-                    // this grant's materialized secrets, dropped with
-                    // the task — never a worker-global list.
-                    redaction_secrets = grant_configs
-                        .iter()
-                        .flat_map(ProviderConfig::secret_values)
-                        .collect();
-                    redaction_secrets.push(guard.token().to_owned());
-                    models_yml_path = Some(models_path);
-                }
-                token_guard = Some(guard);
-            }
-        }
-        // Defence in depth: also scrub real provider keys from captured
-        // output — both explicitly configured proxy credentials (for any
-        // command kind, not only proxied OmpYolo) and worker-environment
-        // keys loaded once at runner construction.
-        if let Some(providers) = &self.config.proxy_providers {
-            for provider in providers {
-                for value in provider.secret_values() {
-                    if !value.is_empty() && !redaction_secrets.contains(&value) {
-                        redaction_secrets.push(value);
-                    }
-                }
-            }
-        }
-        for value in &self.env_secret_values {
-            if !redaction_secrets.contains(value) {
-                redaction_secrets.push(value.clone());
-            }
-        }
-        // Forge tokens (issue #11): same redaction discipline as proxy
-        // secrets — host-side only, scrubbed from all captured output.
-        if let Some(broker) = &self.config.forge {
-            for value in broker.token_values() {
-                if !value.is_empty() && !redaction_secrets.contains(&value) {
-                    redaction_secrets.push(value);
-                }
-            }
-        }
-
-        let mut cmd = Command::new(&self.config.bwrap_bin);
-        // The host-side bwrap process itself must never inherit the real
-        // provider keys (visible via /proc/<pid>/environ to same-user
-        // processes); the sandbox additionally runs under `--clearenv`.
-        cmd.env_clear();
-        cmd.args([
-            "--clearenv",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-        ]);
-        // Bind only the /etc entries the sandbox needs (never the whole
-        // /etc, which may carry host policy files); each is read-only.
-        for etc_entry in ["ssl", "resolv.conf", "nsswitch.conf", "hosts"] {
-            let src = format!("/etc/{etc_entry}");
-            if PathBuf::from(&src).exists() {
-                cmd.arg("--ro-bind").arg(&src).arg(&src);
-            }
-        }
-        if PathBuf::from("/lib64").exists() {
-            cmd.args(["--ro-bind", "/lib64", "/lib64"]);
-        }
-        // /etc/resolv.conf is commonly a symlink into /run (systemd-resolved
-        // stub); bind its target too or DNS resolution fails in the sandbox.
-        if let Ok(target) = std::fs::canonicalize("/etc/resolv.conf")
-            && target.as_os_str() != std::ffi::OsStr::new("/etc/resolv.conf")
-            && let Some(target_str) = target.to_str()
-        {
-            cmd.args(["--ro-bind", target_str, target_str]);
-        }
-        if matches!(req.command, HarnessCommand::OmpYolo { .. }) {
-            cmd.arg("--ro-bind")
-                .arg(&self.config.omp_bin)
-                .arg(OMP_SANDBOX_PATH);
-        }
-
-        // Verify (Command) steps run the principal-supplied verify command,
-        // which commonly needs the host Rust toolchain (cargo/rustc are
-        // rustup shims under ~/.cargo with toolchains in ~/.rustup).
-        let is_command = matches!(req.command, HarnessCommand::Command { .. });
+        let mut session = self
+            .setup_proxy_session(&req, scratch.path(), deadline)
+            .await?;
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
-        let toolchain_binds = toolchain_binds(host_home.as_ref(), is_command);
-        let path_env = if toolchain_binds
-            .iter()
-            .any(|(_, _, dst)| *dst == "/home/sandbox/.cargo/bin")
-        {
-            "/home/sandbox/.cargo/bin:/opt/factory/bin:/usr/bin:/bin"
-        } else {
-            "/opt/factory/bin:/usr/bin:/bin"
-        };
-
-        let ws_bind_flag = match req.workspace_mode {
-            WorkspaceMode::ReadOnly => "--ro-bind",
-            WorkspaceMode::WritableWorktree => "--bind",
-        };
-        cmd.arg(ws_bind_flag).arg(&workspace_dir).arg("/workspace");
-        cmd.arg("--ro-bind").arg(&in_dir).arg("/in");
-        cmd.arg("--bind").arg(&out_dir).arg("/out");
-
-        // bwrap 0.11.1: `--size` applies to the *next* `--tmpfs` and takes
-        // a plain byte count (suffixes such as `256M` parse as zero and are
-        // rejected: "--size takes a non-zero number of bytes").
-        cmd.args([
-            "--size",
-            "268435456", // 256 MiB
-            "--tmpfs",
-            "/tmp",
-            "--size",
-            "1073741824", // 1 GiB
-            "--tmpfs",
-            "/home/sandbox",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--unshare-user-try",
-            "--unshare-cgroup-try",
-            "--cap-drop",
-            "ALL",
-            "--die-with-parent",
-            "--new-session",
-            "--chdir",
-            "/workspace",
-            "--setenv",
-            "HOME",
-            "/home/sandbox",
-            "--setenv",
-            "PATH",
-            path_env,
-        ]);
-        // The sandbox-local .cargo root (on the /home/sandbox tmpfs) must exist
-        // before the read-only cargo subdir binds are layered over it.
-        if toolchain_binds
-            .iter()
-            .any(|(_, _, dst)| dst.starts_with("/home/sandbox/.cargo/"))
-        {
-            cmd.arg("--dir").arg("/home/sandbox/.cargo");
-        }
-        for (flag, src, dst) in &toolchain_binds {
-            cmd.arg(flag).arg(src).arg(dst);
-        }
-
-        // The sandbox network namespace is always severed: no direct egress
-        // to arbitrary hosts, cloud metadata, or host loopback services.
-        cmd.arg("--unshare-net");
-        let proxied = matches!(req.network_access, NetworkAccess::Enabled)
-            && proxy_socket_host_path.is_some();
-        if proxied && let Some(socket_path) = &proxy_socket_host_path {
-            cmd.arg("--dir").arg("/home/sandbox/.factory");
-            cmd.arg("--bind")
-                .arg(socket_path)
-                .arg(PROXY_SOCKET_SANDBOX_PATH);
-            cmd.arg("--ro-bind")
-                .arg(&self.config.bridge_bin)
-                .arg(BRIDGE_SANDBOX_PATH);
-            if let Some(models_path) = &models_yml_path {
-                cmd.arg("--dir").arg("/home/sandbox/.omp");
-                cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
-                cmd.arg("--ro-bind")
-                    .arg(models_path)
-                    .arg("/home/sandbox/.omp/agent/models.yml");
-            }
-            // `models.yml` base URLs and `HTTP(S)_PROXY` both point at the
-            // in-sandbox bridge port; `NO_PROXY` (both cases) must bypass it
-            // for loopback so provider calls reach the bridge directly
-            // instead of being wrapped in a proxy self-CONNECT to it.
-            // Non-loopback egress still goes through `HTTP(S)_PROXY`.
-            let proxy_env = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
-            for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-                cmd.arg("--setenv").arg(var).arg(&proxy_env);
-            }
-            for var in ["NO_PROXY", "no_proxy"] {
-                cmd.arg("--setenv").arg(var).arg("127.0.0.1,localhost");
-            }
-        }
-
-        cmd.arg("--");
-        if proxied {
-            cmd.arg(BRIDGE_SANDBOX_PATH);
-            cmd.arg("--socket").arg(PROXY_SOCKET_SANDBOX_PATH);
-            cmd.arg("--port").arg(SANDBOX_PROXY_PORT.to_string());
-            cmd.arg("--");
-        }
-        cmd.args(&inner_argv);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut cmd = build_bwrap_command(
+            &self.config,
+            &req,
+            &inner_argv,
+            SandboxPaths {
+                workspace_dir: &workspace_dir,
+                in_dir: &in_dir,
+                out_dir: &out_dir,
+                proxy_socket_host_path: session.proxy_socket_host_path.as_deref(),
+                models_yml_path: session.models_yml_path.as_deref(),
+                host_home: host_home.as_deref(),
+            },
+        );
 
         let mut child = cmd.spawn().map_err(|e| HarnessError::LaunchFailed {
             message: format!("failed to spawn bwrap: {e}"),
             retryable: true,
             cost_usd: None,
         })?;
-
-        let stdout_handle = child.stdout.take();
-        let stderr_handle = child.stderr.take();
-        let stdout_task = tokio::spawn(async move {
-            match stdout_handle {
-                Some(r) => read_bounded_stream(r, MAX_STREAM_BYTES).await,
-                None => Ok(Vec::new()),
-            }
-        });
-        let stderr_task = tokio::spawn(async move {
-            match stderr_handle {
-                Some(r) => read_bounded_stream(r, MAX_STREAM_BYTES).await,
-                None => Ok(Vec::new()),
-            }
-        });
+        let stdout_task = spawn_bounded_reader(child.stdout.take());
+        let stderr_task = spawn_bounded_reader(child.stderr.take());
 
         // Proxy-observed spend is carried on every failure path too, so a
         // timed-out/cancelled attempt still debits the run. The snapshot is
-        // taken *after* revoking the grant (see `revoke_and_snapshot`):
-        // in-flight response pumps flush their final usage only when the
-        // revocation tears their streams down, so snapshotting first
-        // would race them and lose the spend.
+        // taken *after* revoking the grant (see `revoke_and_snapshot`).
         let status = tokio::select! {
             () = cancel.cancelled() => {
                 kill_and_reap(&mut child).await;
-                let snapshot = revoke_and_snapshot(token_guard).await;
+                let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
                 return Err(HarnessError::Cancelled {
                     cost_usd: proxy_known_cost(snapshot.as_ref()),
                 });
             }
             () = tokio::time::sleep_until(deadline) => {
                 kill_and_reap(&mut child).await;
-                let snapshot = revoke_and_snapshot(token_guard).await;
+                let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
                 return Err(HarnessError::Timeout {
                     cost_usd: proxy_known_cost(snapshot.as_ref()),
                 });
@@ -665,45 +263,22 @@ impl HarnessRunner for BubblewrapRunner {
             }
         };
 
-        // The child is gone and no new proxy requests can arrive: revoke
-        // the grant and snapshot its final usage (draining in-flight
-        // pumps) before reading captured output, so every error path
-        // below can carry the proxy-observed spend.
-        let usage_snapshot = revoke_and_snapshot(token_guard).await;
+        let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
         let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
 
-        let stdout_bytes = stdout_task
-            .await
-            .map_err(|e| HarnessError::LaunchFailed {
-                message: format!("stdout task failed: {e}"),
-                retryable: false,
-                cost_usd: proxy_cost,
-            })?
-            .map_err(|e| e.with_observed_cost(proxy_cost))?;
-        let stderr_bytes = stderr_task
-            .await
-            .map_err(|e| HarnessError::LaunchFailed {
-                message: format!("stderr task failed: {e}"),
-                retryable: false,
-                cost_usd: proxy_cost,
-            })?
-            .map_err(|e| e.with_observed_cost(proxy_cost))?;
+        let stdout_bytes = join_bounded_reader(stdout_task, "stdout", proxy_cost).await?;
+        let stderr_bytes = join_bounded_reader(stderr_task, "stderr", proxy_cost).await?;
 
         let stdout = redact_secrets(
             &String::from_utf8_lossy(&stdout_bytes),
-            &redaction_secrets,
+            &session.redaction_secrets,
         );
         let stderr = redact_secrets(
             &String::from_utf8_lossy(&stderr_bytes),
-            &redaction_secrets,
+            &session.redaction_secrets,
         );
         let exit_code = status.code().unwrap_or(1);
 
-        // `cost_usd` source of truth is the credential proxy, not omp's
-        // stdout: a compromised agent can spoof the latter, so it may only
-        // raise the recorded cost above the proxy's known floor, never
-        // lower it (see `reconcile_task_cost`). `omp --max-cost` remains a
-        // cooperative soft stop; it is not the accounting source.
         let (omp_cost, mut structured_output) = match req.command {
             HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
             HarnessCommand::Command { .. } => (None, None),
@@ -725,57 +300,20 @@ impl HarnessRunner for BubblewrapRunner {
             None => omp_cost,
         };
         if let Some(value) = &mut structured_output {
-            redact_json_value(value, &redaction_secrets);
+            redact_json_value(value, &session.redaction_secrets);
         }
 
-        // Artifact reads are synchronous file I/O: run them on a blocking
-        // thread bounded by a timeout so a stuck read cannot stall a Tokio
-        // worker thread (the read itself no longer blocks on FIFOs, see
-        // `read_bounded_artifact`).
-        let mut collected_artifacts = Vec::new();
-        if exit_code == 0 {
-            let out_dir = out_dir.clone();
-            let rel_paths = req.expected_output_artifacts.clone();
-            let collected = tokio::task::spawn_blocking(move || {
-                rel_paths
-                    .iter()
-                    .map(|rel| {
-                        Ok::<_, factory_core::error::DomainError>((
-                            rel.clone(),
-                            read_bounded_artifact(&out_dir, rel, MAX_ARTIFACT_BYTES)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            });
-            collected_artifacts = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                collected,
+        let collected_artifacts = if exit_code == 0 {
+            collect_artifacts(
+                &out_dir,
+                &req.expected_output_artifacts,
+                &session.redaction_secrets,
+                proxy_cost,
             )
-            .await
-            .map_err(|_| HarnessError::LaunchFailed {
-                message: "artifact collection timed out".to_owned(),
-                retryable: true,
-                cost_usd: proxy_cost,
-            })?
-            .map_err(|e| HarnessError::LaunchFailed {
-                message: format!("artifact collection task failed: {e}"),
-                retryable: true,
-                cost_usd: proxy_cost,
-            })?
-            .map_err(|e| HarnessError::ArtifactCollection {
-                source: e,
-                cost_usd: proxy_cost,
-            })?;
-            // Collected artifacts are task output too: scrub secrets before
-            // they are returned to the caller.
-            for (_, bytes) in &mut collected_artifacts {
-                let redacted = redact_secrets(
-                    &String::from_utf8_lossy(bytes),
-                    &redaction_secrets,
-                );
-                *bytes = redacted.into_bytes();
-            }
-        }
+            .await?
+        } else {
+            Vec::new()
+        };
 
         let (output_revision_ref, output_commit_sha) = if exit_code == 0
             && matches!(req.workspace_mode, WorkspaceMode::WritableWorktree)
@@ -798,47 +336,24 @@ impl HarnessRunner for BubblewrapRunner {
             (None, None)
         };
 
-        // Host-side change request (issue #11): runs only after the
-        // sandbox has exited and the head branch is published; the agent
-        // never sees the token or the API call. Re-runs reuse the open
-        // PR/MR for the head branch (broker-side idempotency).
-        // Only a successful task may create a change request: opening a
-        // PR/MR for a failed run would publish work that never passed.
-        let change_request_url = if exit_code == 0 && let Some(input) = &req.change_request {
-            let Some(broker) = &self.config.forge else {
-                return Err(HarnessError::LaunchFailed {
-                    message: "change request requested but no forge broker is configured"
-                        .to_owned(),
-                    retryable: false,
-                    cost_usd: proxy_cost,
-                });
-            };
-            let target = broker
-                .resolve_target(&req.repo_url)
-                .map_err(|e| HarnessError::LaunchFailed {
-                    message: format!("cannot resolve forge for repo_url: {e}"),
-                    retryable: false,
-                    cost_usd: proxy_cost,
-                })?;
-            let created = broker
-                .create_change_request(&target, input)
-                .await
-                .map_err(|e| HarnessError::LaunchFailed {
-                    message: format!("forge change-request creation failed: {e}"),
-                    // Only transport-level failures are retryable;
-                    // validation/auth/parse errors are terminal.
-                    retryable: matches!(e, factory_core::forge::ForgeError::Api),
-                    cost_usd: proxy_cost,
-                })?;
-            Some(created.url)
-        } else {
-            None
-        };
+        let change_request_url = maybe_create_change_request(
+            self.config.forge.as_deref(),
+            &req,
+            exit_code,
+            proxy_cost,
+        )
+        .await?;
 
-        // Per-connection spend attribution (issue #52 Phase 2): the
-        // proxy's known cost per provider, mapped through this task's
-        // tenant offers. Env-global providers have no connection and
-        // are never attributed.
+        // Per-connection spend attribution (issue #52 Phase 2): env-global
+        // providers have no connection and are never attributed.
+        let offer_providers: std::collections::HashMap<Provider, _> = req
+            .llm_credentials
+            .iter()
+            .filter_map(|offer| {
+                Provider::from_kind_str(offer.kind.as_str())
+                    .map(|provider| (provider, offer.connection_id))
+            })
+            .collect();
         let (llm_provider_costs, llm_provider_id) = match &usage_snapshot {
             Some(usage) => {
                 let costs: Vec<(_, CostUsd)> = Provider::ALL
@@ -852,7 +367,7 @@ impl HarnessRunner for BubblewrapRunner {
                         }
                     })
                     .collect();
-                let pinned = match scoped_providers.as_slice() {
+                let pinned = match session.scoped_providers.as_slice() {
                     [only] => offer_providers.get(only).copied(),
                     _ => None,
                 };
@@ -860,6 +375,7 @@ impl HarnessRunner for BubblewrapRunner {
             }
             None => (Vec::new(), None),
         };
+
         Ok(TaskOutcome {
             exit_code,
             stdout,
@@ -876,6 +392,515 @@ impl HarnessRunner for BubblewrapRunner {
     }
 }
 
+struct ProxySession {
+    token_guard: Option<TokenGuard>,
+    redaction_secrets: Vec<String>,
+    models_yml_path: Option<PathBuf>,
+    proxy_socket_host_path: Option<PathBuf>,
+    scoped_providers: Vec<Provider>,
+}
+
+struct ResolvedProviderConfigs {
+    grant_configs: Vec<ProviderConfig>,
+    allowed_model: Option<String>,
+    max_cost: CostUsd,
+    scoped_providers: Vec<Provider>,
+}
+
+struct SandboxPaths<'a> {
+    workspace_dir: &'a Path,
+    in_dir: &'a Path,
+    out_dir: &'a Path,
+    proxy_socket_host_path: Option<&'a Path>,
+    models_yml_path: Option<&'a Path>,
+    host_home: Option<&'a Path>,
+}
+
+fn push_unique_secrets(target: &mut Vec<String>, values: impl IntoIterator<Item = String>) {
+    for value in values {
+        if !value.is_empty() && !target.contains(&value) {
+            target.push(value);
+        }
+    }
+}
+
+fn resolve_provider_configs(
+    req: &HarnessRequest,
+    proxy_providers: Option<&[ProviderConfig]>,
+) -> Result<ResolvedProviderConfigs, HarnessError> {
+    let HarnessCommand::OmpYolo {
+        model,
+        max_cost_usd,
+        ..
+    } = &req.command
+    else {
+        return Ok(ResolvedProviderConfigs {
+            grant_configs: Vec::new(),
+            allowed_model: None,
+            max_cost: CostUsd::ZERO,
+            scoped_providers: Vec::new(),
+        });
+    };
+
+    // Tenant-bound credentials first (decrypted at task start by the worker);
+    // trusted env-global configs fill providers the tenant did not bind —
+    // never the reverse (issue #52 Phase 2).
+    let mut merged: Vec<ProviderConfig> = Vec::new();
+    for offer in &req.llm_credentials {
+        if let Some(federated) = &offer.federated {
+            let provider = Provider::Bedrock;
+            if merged.iter().any(|c| c.provider == provider) {
+                tracing::warn!(
+                    provider = %provider,
+                    "duplicate tenant credential for provider; keeping the first"
+                );
+                continue;
+            }
+            match url::Url::parse(&format!(
+                "https://bedrock-runtime.{}.amazonaws.com",
+                federated.region
+            )) {
+                Ok(upstream_base) => merged.push(ProviderConfig {
+                    provider,
+                    upstream_base,
+                    api_key: secrecy::SecretString::from(String::new()),
+                    bedrock: Some(crate::proxy::BedrockAuth {
+                        access_key_id: federated.access_key_id.clone(),
+                        secret_access_key: federated.secret_access_key.clone(),
+                        session_token: federated.session_token.clone(),
+                        region: federated.region.clone(),
+                    }),
+                }),
+                Err(err) => tracing::warn!(
+                    provider = %provider,
+                    error = %err,
+                    "skipping tenant credential with invalid bedrock upstream"
+                ),
+            }
+            continue;
+        }
+        match Provider::from_kind_str(offer.kind.as_str()) {
+            Some(provider) if !merged.iter().any(|c| c.provider == provider) => {
+                match url::Url::parse(provider.default_upstream()) {
+                    Ok(upstream_base) => merged.push(ProviderConfig {
+                        provider,
+                        upstream_base,
+                        api_key: offer.secret.clone(),
+                        bedrock: None,
+                    }),
+                    Err(err) => tracing::warn!(
+                        provider = %provider,
+                        error = %err,
+                        "skipping tenant credential with invalid default upstream"
+                    ),
+                }
+            }
+            Some(provider) => tracing::warn!(
+                provider = %provider,
+                "duplicate tenant credential for provider; keeping the first"
+            ),
+            None => tracing::warn!(
+                kind = offer.kind.as_str(),
+                "tenant credential kind has no proxy provider (Phase 3)"
+            ),
+        }
+    }
+
+    let env_configs = proxy_providers
+        .map(<[ProviderConfig]>::to_vec)
+        .unwrap_or_else(ProviderConfig::from_env);
+    for config in env_configs {
+        if !merged.iter().any(|c| c.provider == config.provider) {
+            merged.push(config);
+        }
+    }
+
+    let available: Vec<Provider> = merged.iter().map(|c| c.provider).collect();
+    let (scoped_providers, allowed) =
+        resolve_grant_scope(model, &available).map_err(|err| HarnessError::LaunchFailed {
+            message: format!("llm provider scope resolution failed: {err}"),
+            retryable: false,
+            cost_usd: None,
+        })?;
+    let grant_configs = merged
+        .into_iter()
+        .filter(|c| scoped_providers.contains(&c.provider))
+        .collect();
+
+    Ok(ResolvedProviderConfigs {
+        grant_configs,
+        allowed_model: Some(allowed),
+        max_cost: *max_cost_usd,
+        scoped_providers,
+    })
+}
+
+impl BubblewrapRunner {
+    async fn setup_proxy_session(
+        &self,
+        req: &HarnessRequest,
+        scratch_dir: &Path,
+        deadline: Instant,
+    ) -> Result<ProxySession, HarnessError> {
+        let mut token_guard: Option<TokenGuard> = None;
+        let mut redaction_secrets: Vec<String> = Vec::new();
+        let mut models_yml_path: Option<PathBuf> = None;
+        let mut proxy_socket_host_path: Option<PathBuf> = None;
+        let mut scoped_providers: Vec<Provider> = Vec::new();
+
+        if self.config.llm_proxy_enabled
+            && matches!(req.network_access, NetworkAccess::Enabled)
+        {
+            let proxy = self.credential_proxy().await?;
+            let resolved =
+                resolve_provider_configs(req, self.config.proxy_providers.as_deref())?;
+            scoped_providers = resolved.scoped_providers;
+            let grant_providers: Vec<Provider> =
+                resolved.grant_configs.iter().map(|c| c.provider).collect();
+
+            if grant_providers.is_empty() && self.config.egress_allowlist.is_empty() {
+                tracing::warn!(
+                    "network-enabled task has no proxy providers or egress allowlist; sandbox will have no outbound network"
+                );
+            } else {
+                if matches!(req.command, HarnessCommand::OmpYolo { .. })
+                    && grant_providers.is_empty()
+                {
+                    tracing::warn!(
+                        "no LLM provider keys in worker environment; sandboxed omp runs without credentials"
+                    );
+                }
+                let ttl = deadline.saturating_duration_since(Instant::now());
+                let mut guard = proxy
+                    .mint(
+                        resolved.grant_configs.clone(),
+                        resolved.allowed_model,
+                        resolved.max_cost,
+                        self.config.egress_allowlist.clone(),
+                        self.config.proxy_grant_limits,
+                        ttl,
+                        format!("{}/{}", req.run_id, req.task_id),
+                    )
+                    .map_err(|e| HarnessError::LaunchFailed {
+                        message: format!("failed to mint LLM proxy token: {e}"),
+                        retryable: true,
+                        cost_usd: None,
+                    })?;
+                let socket_path = scratch_dir.join("proxy.sock");
+                guard.serve_task_socket(&socket_path).map_err(|e| {
+                    HarnessError::LaunchFailed {
+                        message: format!("failed to serve task proxy socket: {e}"),
+                        retryable: true,
+                        cost_usd: None,
+                    }
+                })?;
+                proxy_socket_host_path = Some(socket_path);
+                if matches!(req.command, HarnessCommand::OmpYolo { .. })
+                    && !grant_providers.is_empty()
+                {
+                    let agent_dir = scratch_dir.join("omp_agent");
+                    std::fs::create_dir_all(&agent_dir).map_err(|e| {
+                        HarnessError::WorkspaceFailed {
+                            message: format!("failed to create omp agent dir: {e}"),
+                            retryable: true,
+                            cost_usd: None,
+                        }
+                    })?;
+                    let models_path = agent_dir.join("models.yml");
+                    std::fs::write(
+                        &models_path,
+                        render_models_yml(
+                            &format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}"),
+                            guard.token(),
+                            &grant_providers,
+                        ),
+                    )
+                    .map_err(|e| HarnessError::WorkspaceFailed {
+                        message: format!("failed to write omp models.yml: {e}"),
+                        retryable: true,
+                        cost_usd: None,
+                    })?;
+                    redaction_secrets = resolved
+                        .grant_configs
+                        .iter()
+                        .flat_map(ProviderConfig::secret_values)
+                        .collect();
+                    redaction_secrets.push(guard.token().to_owned());
+                    models_yml_path = Some(models_path);
+                }
+                token_guard = Some(guard);
+            }
+        }
+
+        // Defence in depth: also scrub configured/env provider keys and forge tokens.
+        if let Some(providers) = &self.config.proxy_providers {
+            for provider in providers {
+                push_unique_secrets(&mut redaction_secrets, provider.secret_values());
+            }
+        }
+        push_unique_secrets(&mut redaction_secrets, self.env_secret_values.iter().cloned());
+        if let Some(broker) = &self.config.forge {
+            push_unique_secrets(&mut redaction_secrets, broker.token_values());
+        }
+
+        Ok(ProxySession {
+            token_guard,
+            redaction_secrets,
+            models_yml_path,
+            proxy_socket_host_path,
+            scoped_providers,
+        })
+    }
+}
+
+fn build_bwrap_command(
+    config: &BubblewrapConfig,
+    req: &HarnessRequest,
+    inner_argv: &[String],
+    paths: SandboxPaths<'_>,
+) -> Command {
+    let mut cmd = Command::new(&config.bwrap_bin);
+    // The host-side bwrap process itself must never inherit real provider keys.
+    cmd.env_clear();
+    cmd.args([
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+    ]);
+    for etc_entry in ["ssl", "resolv.conf", "nsswitch.conf", "hosts"] {
+        let src = format!("/etc/{etc_entry}");
+        if Path::new(&src).exists() {
+            cmd.arg("--ro-bind").arg(&src).arg(&src);
+        }
+    }
+    if Path::new("/lib64").exists() {
+        cmd.args(["--ro-bind", "/lib64", "/lib64"]);
+    }
+    // /etc/resolv.conf is commonly a symlink into /run (systemd-resolved stub).
+    if let Ok(target) = std::fs::canonicalize("/etc/resolv.conf")
+        && target.as_os_str() != std::ffi::OsStr::new("/etc/resolv.conf")
+        && let Some(target_str) = target.to_str()
+    {
+        cmd.args(["--ro-bind", target_str, target_str]);
+    }
+    if matches!(req.command, HarnessCommand::OmpYolo { .. }) {
+        cmd.arg("--ro-bind").arg(&config.omp_bin).arg(OMP_SANDBOX_PATH);
+    }
+
+    let is_command = matches!(req.command, HarnessCommand::Command { .. });
+    let toolchain_binds = toolchain_binds(paths.host_home, is_command);
+    let path_env = if toolchain_binds
+        .iter()
+        .any(|(_, _, dst)| *dst == "/home/sandbox/.cargo/bin")
+    {
+        "/home/sandbox/.cargo/bin:/opt/factory/bin:/usr/bin:/bin"
+    } else {
+        "/opt/factory/bin:/usr/bin:/bin"
+    };
+
+    let ws_bind_flag = match req.workspace_mode {
+        WorkspaceMode::ReadOnly => "--ro-bind",
+        WorkspaceMode::WritableWorktree => "--bind",
+    };
+    cmd.arg(ws_bind_flag).arg(paths.workspace_dir).arg("/workspace");
+    cmd.arg("--ro-bind").arg(paths.in_dir).arg("/in");
+    cmd.arg("--bind").arg(paths.out_dir).arg("/out");
+
+    // bwrap 0.11.1: `--size` takes a plain byte count before the next `--tmpfs`.
+    cmd.args([
+        "--size",
+        "268435456", // 256 MiB
+        "--tmpfs",
+        "/tmp",
+        "--size",
+        "1073741824", // 1 GiB
+        "--tmpfs",
+        "/home/sandbox",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-user-try",
+        "--unshare-cgroup-try",
+        "--cap-drop",
+        "ALL",
+        "--die-with-parent",
+        "--new-session",
+        "--chdir",
+        "/workspace",
+        "--setenv",
+        "HOME",
+        "/home/sandbox",
+        "--setenv",
+        "PATH",
+        path_env,
+    ]);
+    if toolchain_binds
+        .iter()
+        .any(|(_, _, dst)| dst.starts_with("/home/sandbox/.cargo/"))
+    {
+        cmd.arg("--dir").arg("/home/sandbox/.cargo");
+    }
+    for (flag, src, dst) in &toolchain_binds {
+        cmd.arg(flag).arg(src).arg(dst);
+    }
+
+    // The sandbox network namespace is always severed.
+    cmd.arg("--unshare-net");
+    let proxied = matches!(req.network_access, NetworkAccess::Enabled)
+        && paths.proxy_socket_host_path.is_some();
+    if proxied && let Some(socket_path) = paths.proxy_socket_host_path {
+        cmd.arg("--dir").arg("/home/sandbox/.factory");
+        cmd.arg("--bind")
+            .arg(socket_path)
+            .arg(PROXY_SOCKET_SANDBOX_PATH);
+        cmd.arg("--ro-bind")
+            .arg(&config.bridge_bin)
+            .arg(BRIDGE_SANDBOX_PATH);
+        if let Some(models_path) = paths.models_yml_path {
+            cmd.arg("--dir").arg("/home/sandbox/.omp");
+            cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
+            cmd.arg("--ro-bind")
+                .arg(models_path)
+                .arg("/home/sandbox/.omp/agent/models.yml");
+        }
+        let proxy_env = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
+        for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            cmd.arg("--setenv").arg(var).arg(&proxy_env);
+        }
+        for var in ["NO_PROXY", "no_proxy"] {
+            cmd.arg("--setenv").arg(var).arg("127.0.0.1,localhost");
+        }
+    }
+
+    cmd.arg("--");
+    if proxied {
+        cmd.arg(BRIDGE_SANDBOX_PATH);
+        cmd.arg("--socket").arg(PROXY_SOCKET_SANDBOX_PATH);
+        cmd.arg("--port").arg(SANDBOX_PROXY_PORT.to_string());
+        cmd.arg("--");
+    }
+    cmd.args(inner_argv);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+async fn collect_artifacts(
+    out_dir: &Path,
+    expected_output_artifacts: &[factory_core::ids::RelativeArtifactPath],
+    redaction_secrets: &[String],
+    proxy_cost: Option<CostUsd>,
+) -> Result<Vec<(factory_core::ids::RelativeArtifactPath, Vec<u8>)>, HarnessError> {
+    let out_dir = out_dir.to_path_buf();
+    let rel_paths = expected_output_artifacts.to_vec();
+    let collected = tokio::task::spawn_blocking(move || {
+        rel_paths
+            .iter()
+            .map(|rel| {
+                Ok::<_, factory_core::error::DomainError>((
+                    rel.clone(),
+                    read_bounded_artifact(&out_dir, rel, MAX_ARTIFACT_BYTES)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    });
+    let mut artifacts = tokio::time::timeout(std::time::Duration::from_secs(30), collected)
+        .await
+        .map_err(|_| HarnessError::LaunchFailed {
+            message: "artifact collection timed out".to_owned(),
+            retryable: true,
+            cost_usd: proxy_cost,
+        })?
+        .map_err(|e| HarnessError::LaunchFailed {
+            message: format!("artifact collection task failed: {e}"),
+            retryable: true,
+            cost_usd: proxy_cost,
+        })?
+        .map_err(|e| HarnessError::ArtifactCollection {
+            source: e,
+            cost_usd: proxy_cost,
+        })?;
+    for (_, bytes) in &mut artifacts {
+        let redacted = redact_secrets(&String::from_utf8_lossy(bytes), redaction_secrets);
+        *bytes = redacted.into_bytes();
+    }
+    Ok(artifacts)
+}
+
+async fn maybe_create_change_request(
+    forge: Option<&HttpForgeBroker>,
+    req: &HarnessRequest,
+    exit_code: i32,
+    proxy_cost: Option<CostUsd>,
+) -> Result<Option<String>, HarnessError> {
+    if exit_code != 0 {
+        return Ok(None);
+    }
+    let Some(input) = &req.change_request else {
+        return Ok(None);
+    };
+    let Some(broker) = forge else {
+        return Err(HarnessError::LaunchFailed {
+            message: "change request requested but no forge broker is configured".to_owned(),
+            retryable: false,
+            cost_usd: proxy_cost,
+        });
+    };
+    let target = broker
+        .resolve_target(&req.repo_url)
+        .map_err(|e| HarnessError::LaunchFailed {
+            message: format!("cannot resolve forge for repo_url: {e}"),
+            retryable: false,
+            cost_usd: proxy_cost,
+        })?;
+    let created = broker
+        .create_change_request(&target, input)
+        .await
+        .map_err(|e| HarnessError::LaunchFailed {
+            message: format!("forge change-request creation failed: {e}"),
+            retryable: matches!(e, factory_core::forge::ForgeError::Api),
+            cost_usd: proxy_cost,
+        })?;
+    Ok(Some(created.url))
+}
+
+fn spawn_bounded_reader<R: AsyncRead + Unpin + Send + 'static>(
+    handle: Option<R>,
+) -> tokio::task::JoinHandle<Result<Vec<u8>, HarnessError>> {
+    tokio::spawn(async move {
+        match handle {
+            Some(r) => read_bounded_stream(r, MAX_STREAM_BYTES).await,
+            None => Ok(Vec::new()),
+        }
+    })
+}
+
+async fn join_bounded_reader(
+    task: tokio::task::JoinHandle<Result<Vec<u8>, HarnessError>>,
+    stream_name: &str,
+    proxy_cost: Option<CostUsd>,
+) -> Result<Vec<u8>, HarnessError> {
+    task.await
+        .map_err(|e| HarnessError::LaunchFailed {
+            message: format!("{stream_name} task failed: {e}"),
+            retryable: false,
+            cost_usd: proxy_cost,
+        })?
+        .map_err(|e| e.with_observed_cost(proxy_cost))
+}
+
 /// Read-only toolchain binds exposed to `Command` sandboxes, as
 /// `((flag, host_path, sandbox_path))` triples.
 ///
@@ -887,7 +912,7 @@ impl HarnessRunner for BubblewrapRunner {
 /// global-cache/lock state without touching the host. `~/.rustup`
 /// (toolchains only, no secrets) is bound whole, read-only.
 fn toolchain_binds(
-    host_home: Option<&PathBuf>,
+    host_home: Option<&Path>,
     is_command: bool,
 ) -> Vec<(&'static str, PathBuf, &'static str)> {
     let Some(home) = host_home.filter(|_| is_command) else {
@@ -961,9 +986,10 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use super::toolchain_binds;
+    use super::{BubblewrapConfig, SandboxPaths, build_bwrap_command, toolchain_binds};
+    use factory_core::model::{HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn toolchain_binds_are_read_only_and_exclude_cargo_secrets() {
@@ -976,7 +1002,7 @@ mod tests {
         fs::write(root.join(".cargo/credentials.toml"), "secret").unwrap();
         fs::write(root.join(".cargo/config.toml"), "secret").unwrap();
 
-        let binds = toolchain_binds(Some(&PathBuf::from(root)), true);
+        let binds = toolchain_binds(Some(root), true);
 
         assert!(binds.iter().all(|(flag, _, _)| *flag == "--ro-bind"));
         assert!(
@@ -999,8 +1025,61 @@ mod tests {
         assert!(dsts.contains(&"/home/sandbox/.rustup"));
 
         assert_eq!(
-            toolchain_binds(Some(&PathBuf::from(root)), false),
+            toolchain_binds(Some(root), false),
             [] as [(&str, PathBuf, &str); 0]
         );
+    }
+
+    #[test]
+    fn build_bwrap_command_severs_network_and_wraps_proxied_command() {
+        let req = HarnessRequest {
+            run_id: factory_core::ids::RunId::new(),
+            task_id: factory_core::ids::TaskId::new(),
+            external_id: factory_core::ids::ExternalExecutionId::parse("test-exec").unwrap(),
+            repo_url: "https://example.com/repo.git".to_owned(),
+            input_commit_or_ref: "main".to_owned(),
+            workspace_mode: WorkspaceMode::ReadOnly,
+            network_access: NetworkAccess::Enabled,
+            command: HarnessCommand::Command {
+                argv: vec!["cargo".to_owned(), "test".to_owned()],
+            },
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: None,
+            change_request: None,
+            llm_credentials: Vec::new(),
+        };
+        let cmd = build_bwrap_command(
+            &BubblewrapConfig::default(),
+            &req,
+            &["cargo".to_owned(), "test".to_owned()],
+            SandboxPaths {
+                workspace_dir: Path::new("/tmp/ws"),
+                in_dir: Path::new("/tmp/in"),
+                out_dir: Path::new("/tmp/out"),
+                proxy_socket_host_path: Some(Path::new("/tmp/proxy.sock")),
+                models_yml_path: None,
+                host_home: None,
+            },
+        );
+        let args: Vec<&str> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--clearenv"));
+        assert!(args.contains(&"--unshare-net"));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/tmp/ws", "/workspace"]));
+        assert!(args.windows(3).any(|w| w == ["--bind", "/tmp/proxy.sock", "/home/sandbox/.factory/proxy.sock"]));
+        let tail: Vec<&str> = args
+            .iter()
+            .rev()
+            .take(2)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert_eq!(tail, ["cargo", "test"]);
     }
 }
