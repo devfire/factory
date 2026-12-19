@@ -37,6 +37,25 @@ static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-t
 static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
 const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
+/// Loopback-dev variant: `'self'` is one exact origin, but a local server is
+/// reached under several loopback aliases (`localhost`, `127.0.0.1`, any
+/// port) and previews/proxies may resolve relative actions against a
+/// different alias than the page's origin — the browser then blocks e.g. the
+/// OpenRouter connect form (`form-action 'self'` vs an absolute
+/// `http://127.0.0.1:8888/...` destination). Explicitly allow every loopback
+/// alias for the `'self'` directives. Only served when the request's
+/// effective host is loopback (see `origin::request_host_is_loopback`), so
+/// public deployments keep the strict policy.
+const LOOPBACK_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; form-action 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; frame-ancestors 'none'; base-uri 'none'";
+
+fn csp_for_request(headers: &axum::http::HeaderMap) -> &'static str {
+    if origin::request_host_is_loopback(headers) {
+        LOOPBACK_UI_CSP
+    } else {
+        STRICT_UI_CSP
+    }
+}
+
 /// Shared state for embedded Web UI and SSE handlers.
 #[derive(Clone)]
 pub struct WebState {
@@ -319,9 +338,10 @@ async fn prometheus_metrics(State(handle): State<PrometheusHandle>) -> Response 
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let csp = csp_for_request(req.headers());
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
-    headers.insert(CSP_HEADER.clone(), HeaderValue::from_static(STRICT_UI_CSP));
+    headers.insert(CSP_HEADER.clone(), HeaderValue::from_static(csp));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         X_CONTENT_TYPE_OPTIONS.clone(),
@@ -583,6 +603,39 @@ mod tests {
             ok.headers().get(&X_CONTENT_TYPE_OPTIONS).unwrap(),
             "nosniff"
         );
+    }
+
+    #[tokio::test]
+    async fn loopback_hosts_get_loopback_csp_public_hosts_stay_strict() {
+        let app = test_app();
+        for (host, expected) in [
+            ("127.0.0.1:8888", LOOPBACK_UI_CSP),
+            ("localhost:8888", LOOPBACK_UI_CSP),
+            ("[::1]:8888", LOOPBACK_UI_CSP),
+            ("factory.example.com", STRICT_UI_CSP),
+            ("factory.example.com:8443", STRICT_UI_CSP),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/ui")
+                        .header(header::HOST, host)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.headers().get(&CSP_HEADER).unwrap(),
+                expected,
+                "host {host}"
+            );
+        }
+        // The loopback policy must actually cover the reported failure: a
+        // form-action destination on a sibling loopback alias.
+        assert!(LOOPBACK_UI_CSP.contains("form-action 'self' http://127.0.0.1:*"));
+        assert!(LOOPBACK_UI_CSP.contains("http://localhost:*"));
     }
 
     #[tokio::test]

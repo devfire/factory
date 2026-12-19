@@ -1,6 +1,8 @@
 //! Same-origin enforcement for state-changing requests: forwarded-header
 //! aware authority comparison plus the `reject_cross_origin_post` middleware.
 
+use std::net::IpAddr;
+
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -129,6 +131,28 @@ fn effective_authority(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .filter(|host| !host.is_empty())
         .map(str::to_owned)
+}
+
+/// True when the effective authority (see [`effective_authority`]) names a
+/// loopback host: `localhost` (or a `*.localhost` subdomain, which browsers
+/// resolve to loopback), or a loopback IP literal (`127.0.0.0/8`, `::1`).
+/// Used to widen the CSP `'self'` sources on local dev deployments, where
+/// the same server is reachable under several loopback aliases that are
+/// distinct origins to a browser (`localhost:8888` vs `127.0.0.1:8888`).
+#[must_use]
+pub fn request_host_is_loopback(headers: &HeaderMap) -> bool {
+    let Some(authority) = effective_authority(headers) else {
+        return false;
+    };
+    let (host, _port) = split_authority(&authority);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Lowercases `authority`, strips userinfo/trailing dot, and drops `port`
@@ -289,5 +313,41 @@ mod tests {
             ("forwarded", "host=other.example.com"),
             ("origin", "https://factory.example.com"),
         ])));
+    }
+
+    #[test]
+    fn loopback_detection_covers_aliases_and_rejects_lookalikes() {
+        for host in [
+            "localhost:8888",
+            "LOCALHOST",
+            "app.localhost:8888",
+            "127.0.0.1:8888",
+            "127.0.0.2:8888",
+            "[::1]:8888",
+            "localhost.:8888",
+        ] {
+            assert!(
+                request_host_is_loopback(&headers_with(&[("host", host)])),
+                "{host} is loopback"
+            );
+        }
+        // Forwarded host wins over Host, as in same_origin.
+        assert!(request_host_is_loopback(&headers_with(&[
+            ("host", "factory.example.com"),
+            ("x-forwarded-host", "localhost:8888"),
+        ])));
+        for host in [
+            "factory.example.com",
+            "evil-localhost.com",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "192.168.1.10:8888",
+        ] {
+            assert!(
+                !request_host_is_loopback(&headers_with(&[("host", host)])),
+                "{host} is not loopback"
+            );
+        }
+        assert!(!request_host_is_loopback(&HeaderMap::new()));
     }
 }
