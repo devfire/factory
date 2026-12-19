@@ -30,6 +30,22 @@
             </span>
           </div>
           <div class="stage-name">{{ stage.name }}</div>
+          <div class="stage-wheel-wrap"><div class="stage-wheel" data-wheel data-stage="{{ stage.name }}" role="log" aria-label="Live events for {{ stage.name }}" tabindex="0">
+            {% if stage.events.is_empty() %}
+              <div class="wheel-row wheel-empty" aria-hidden="true"><span class="wheel-label">No events yet</span></div>
+            {% else %}
+              {% if stage.events_total > stage.events.len() %}
+              <div class="wheel-row wheel-earlier" data-seq="0"><span class="wheel-label">+{{ stage.events_total - stage.events.len() }} earlier</span><span class="wheel-time"></span></div>
+              {% endif %}
+              {% for event in stage.events %}
+              <div class="wheel-row tone-{{ event.tone }}{% if loop.last %} is-latest{% endif %}" data-seq="{{ event.seq }}" title="#{{ event.seq }}">
+                <span class="wheel-dot" aria-hidden="true"></span>
+                <span class="wheel-label">{{ event.label }}</span>{% if !event.detail.is_empty() %}<span class="wheel-detail"> · {{ event.detail }}</span>{% endif %}
+                <span class="wheel-time">{{ event.time }}</span>
+              </div>
+              {% endfor %}
+            {% endif %}
+          </div></div>
           <div class="stage-foot">
             <span class="status-pill status-{{ stage.status.class }}"><span class="status-dot"></span>{{ stage.status.label }}</span>
             {% if stage.visits > 1 %}<span class="stage-duration">×{{ stage.visits }} visits</span>{% endif %}

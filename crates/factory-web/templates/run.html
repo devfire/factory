@@ -75,7 +75,6 @@
         {% endfor %}
       </section>
       <section id="events" class="event-list">
-        <a class="run-id-link" href="/ui/runs/{{ line.id }}/events">Live SSE Stream ↗</a>
         {% for event in events %}
           <div class="event-row" data-seq="{{ event.seq }}">
             <span class="event-time">#{{ event.seq }}</span>

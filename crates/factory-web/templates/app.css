@@ -751,6 +751,108 @@ h1, h2, h3, .font-display {
   color: var(--ink-muted);
 }
 
+/* Live event wheel inside each stage pill box: iPhone-picker style column
+   where the centered row is the selected/latest event and rows curve away
+   (rotateX via dashboard.js) and fade at the edges. Fixed height keeps
+   every card the same height whether or not its stage has events. */
+.stage-wheel {
+  position: relative;
+  height: calc(var(--wheel-row-h) * 3);
+  flex-shrink: 0;
+  overflow-y: auto;
+  scroll-snap-type: y mandatory;
+  scrollbar-width: none;
+  border-radius: 12px;
+  border: 1px solid rgba(201, 212, 234, 0.55);
+  background: linear-gradient(180deg, rgba(232, 238, 255, 0.35), rgba(248, 250, 255, 0.15));
+  box-shadow: var(--well-shadow);
+  perspective: 520px;
+  -webkit-mask-image: linear-gradient(180deg, transparent, black 24%, black 76%, transparent);
+  mask-image: linear-gradient(180deg, transparent, black 24%, black 76%, transparent);
+  /* Top/bottom padding lets the first and last rows reach the center band. */
+  padding: var(--wheel-row-h) 0;
+}
+.stage-wheel::-webkit-scrollbar { display: none; }
+.stage-wheel:focus-visible {
+  outline: 2px solid rgba(91, 124, 255, 0.65);
+  outline-offset: 2px;
+}
+.stage-wheel-wrap {
+  --wheel-row-h: 26px;
+  position: relative;
+  flex-shrink: 0;
+}
+/* Picker selection band behind the centered row. Lives on the
+   non-scrolling wrapper so it stays centered while rows move. */
+.stage-wheel-wrap::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  top: 50%;
+  height: var(--wheel-row-h);
+  transform: translateY(-50%);
+  border-radius: 8px;
+  border-top: 1px solid rgba(91, 124, 255, 0.35);
+  border-bottom: 1px solid rgba(91, 124, 255, 0.35);
+  background: rgba(91, 124, 255, 0.09);
+  pointer-events: none;
+}
+.wheel-row {
+  position: relative;
+  height: var(--wheel-row-h);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  scroll-snap-align: center;
+  font-size: 11px;
+  color: var(--ink-muted);
+  opacity: 0.55;
+  transform-origin: center center;
+  will-change: transform, opacity;
+}
+.wheel-row.is-centered { opacity: 1; color: var(--ink-primary); }
+.wheel-row.is-latest .wheel-label { font-weight: 600; }
+.wheel-row.is-centered .wheel-label { font-weight: 600; }
+.wheel-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--cobalt);
+}
+.wheel-row.tone-ok .wheel-dot { background: var(--teal-ink); }
+.wheel-row.tone-warn .wheel-dot { background: var(--amber); }
+.wheel-row.tone-bad .wheel-dot { background: var(--rose); }
+/* The event word never ellipsizes; the appended detail gives way first. */
+.wheel-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.wheel-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.7;
+}
+.wheel-time {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--ink-faint);
+}
+.wheel-earlier .wheel-label,
+.wheel-empty .wheel-label {
+  color: var(--ink-faint);
+  font-size: 11px;
+}
+.wheel-empty { justify-content: center; }
+/* No center band when there is nothing to center. */
+.stage-wheel-wrap:has(.wheel-empty)::before { display: none; }
+
 /* Status Pills */
 .status-pill {
   display: inline-flex;
@@ -1272,6 +1374,7 @@ tbody tr.is-selected {
   .stage-node { display: grid; grid-template-columns: auto 1fr; align-items: center; padding: 12px; }
   .stage-node .stage-duration { grid-column: 2; }
   .stage-node .stage-foot { grid-column: 2; margin: 0; }
+  .stage-node .stage-wheel { grid-column: 1 / -1; }
   .stage-node.connected::after { top: 100%; left: 47px; transform: rotate(90deg); transform-origin: left; }
 }
 
@@ -1338,4 +1441,5 @@ body:has(dialog[open]) { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .detail-screen[open] { animation: none; }
   .stage-node:hover { transform: none; }
+  .wheel-row { transition: none; }
 }

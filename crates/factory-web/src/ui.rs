@@ -5,7 +5,10 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RunId};
-use factory_core::model::{ApprovalDecision, ApprovalStatus, CostUsd, RunStatus, WorkflowRun};
+use factory_core::model::{
+    ApprovalDecision, ApprovalStatus, CostUsd, RunEvent, RunStatus, WorkflowRun,
+};
+use factory_core::ports::MAX_EVENTS_PAGE_QUERY;
 use factory_dsl::{
     IdempotencyMode, NetworkPolicy, StateDef, TaskAction, WorkflowDef, WorkspaceAccess,
 };
@@ -33,6 +36,11 @@ pub(crate) const MAX_UI_RUNS: u32 = 50;
 /// workflow definition the factory has loaded via a run.
 const MAX_UI_WORKFLOW_RUNS: u32 = 500;
 const MAX_UI_EVENTS: u32 = 100;
+/// Upper bound on events scanned to fill the pipeline live strips.
+/// `list_events` only pages forward from a cursor, so reaching the tail
+/// of a long run costs one query per `MAX_EVENTS_PAGE_QUERY` events;
+/// past this bound the strips show the newest events within the window.
+const MAX_UI_EVENT_SCAN: u32 = 5_000;
 const MAX_COMMENT_BYTES: usize = 4096;
 
 /// HTML that has passed through `ammonia::clean` at render time.
@@ -432,6 +440,31 @@ pub async fn index(
     })
 }
 
+/// Loads a run's events oldest-first by paging `list_events` to the tail
+/// (bounded by `MAX_UI_EVENT_SCAN`), for the pipeline live strips.
+async fn load_run_events(
+    state: &WebState,
+    auth: &AuthContext,
+    run_id: RunId,
+) -> Result<Vec<RunEvent>, ApiError> {
+    let mut events = Vec::new();
+    let mut after_seq = 0;
+    while u32::try_from(events.len()).unwrap_or(u32::MAX) < MAX_UI_EVENT_SCAN {
+        let page = state
+            .api
+            .run_store
+            .list_events(auth, run_id, after_seq, MAX_EVENTS_PAGE_QUERY)
+            .await
+            .map_err(|e| ApiError::from_store(e, None))?;
+        if page.is_empty() {
+            break;
+        }
+        after_seq = page.last().map_or(after_seq, |event| event.seq);
+        events.extend(page);
+    }
+    Ok(events)
+}
+
 async fn load_pipeline(
     state: &WebState,
     auth: &AuthContext,
@@ -443,7 +476,8 @@ async fn load_pipeline(
         .list_tasks(auth, run.id)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
-    Ok(Pipeline::new(run, &tasks))
+    let events = load_run_events(state, auth, run.id).await?;
+    Ok(Pipeline::new(run, &tasks, &events))
 }
 
 pub(crate) async fn pipeline(
@@ -490,12 +524,7 @@ pub async fn run_detail(
         .get_latest_approval(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
-    let events = state
-        .api
-        .run_store
-        .list_events(&auth, id, 0, MAX_UI_EVENTS)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
+    let events = load_run_events(&state, &auth, id).await?;
 
     let (plan_html, approval_status, approval_plan_sha256) = match approval {
         Some(ref req) => {
@@ -519,9 +548,12 @@ pub async fn run_detail(
         None => (None, None, String::new()),
     };
 
+    let events_window_start = events
+        .len()
+        .saturating_sub(usize::try_from(MAX_UI_EVENTS).unwrap_or(usize::MAX));
     render_html(&RunTemplate {
         csrf_token: csrf.0,
-        line: Pipeline::new(&run, &tasks),
+        line: Pipeline::new(&run, &tasks, &events),
         cost_usd: run.cost_usd.to_string(),
         created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
         transitions_count: run.transitions_count,
@@ -539,8 +571,11 @@ pub async fn run_detail(
                 lease_owner: t.lease_owner.map_or_else(String::new, |w| w.to_string()),
             })
             .collect(),
+        // The detail list is the recent window; the full log stays on the
+        // per-run SSE stream (`/ui/runs/{id}/events`).
         events: events
             .into_iter()
+            .skip(events_window_start)
             .map(|e| EventRow {
                 seq: e.seq,
                 event_type: e.event_type,

@@ -35,6 +35,73 @@
     root.querySelector('.detail-body').scrollTop = 0;
   }
 
+  // ---------- Stage event wheels ----------
+  // iPhone-picker style: the row nearest the center band is emphasized and
+  // off-center rows curve away (rotateX) and fade. Purely presentational:
+  // the wheel is a native scroll container with snap-to-row.
+  function paintWheel(wheel) {
+    const center = wheel.getBoundingClientRect().top + wheel.clientHeight / 2;
+    for (const row of wheel.querySelectorAll('.wheel-row')) {
+      const rect = row.getBoundingClientRect();
+      if (!rect.height) continue;
+      const dist = ((rect.top + rect.height / 2) - center) / rect.height;
+      const clamped = Math.max(-3, Math.min(3, dist));
+      row.style.transform = `rotateX(${(-clamped * 16).toFixed(1)}deg) scale(${(1 - Math.min(Math.abs(clamped) * 0.05, 0.15)).toFixed(3)})`;
+      row.style.opacity = String(1 - Math.min(Math.abs(clamped) * 0.38, 0.8));
+      row.classList.toggle('is-centered', Math.abs(dist) < 0.5);
+    }
+  }
+
+  function centerRow(wheel, row) {
+    if (!row) return;
+    const wheelRect = wheel.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    if (!wheelRect.height || !rect.height) return;
+    wheel.scrollTop += (rect.top - wheelRect.top) - (wheelRect.height - rect.height) / 2;
+  }
+
+  function captureWheels(root) {
+    const saved = new Map();
+    for (const wheel of root.querySelectorAll('[data-wheel]')) {
+      saved.set(wheel.dataset.stage, {
+        scrollTop: wheel.scrollTop,
+        atBottom: wheel.scrollHeight - wheel.clientHeight - wheel.scrollTop <= 2,
+      });
+    }
+    return saved;
+  }
+
+  // Position every wheel (latest event centered, or the scroll position the
+  // user had before a live swap replaced the DOM) and hook its paint loop.
+  function enhanceWheels(root, saved = null) {
+    for (const wheel of root.querySelectorAll('[data-wheel]')) {
+      if (!wheel.dataset.wheelReady) {
+        wheel.dataset.wheelReady = '1';
+        let raf = null;
+        wheel.addEventListener('scroll', () => {
+          if (raf !== null) return;
+          raf = requestAnimationFrame(() => { raf = null; paintWheel(wheel); });
+        }, { passive: true });
+        // A drag-scroll inside the stage link must not navigate away.
+        wheel.addEventListener('pointerdown', () => { wheel.dataset.scrollAtDown = String(wheel.scrollTop); });
+        wheel.addEventListener('click', event => {
+          if (Math.abs(wheel.scrollTop - Number(wheel.dataset.scrollAtDown || 0)) > 4) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }, { capture: true });
+        window.addEventListener('resize', () => paintWheel(wheel));
+      }
+      const prior = saved?.get(wheel.dataset.stage);
+      if (prior && !prior.atBottom) {
+        wheel.scrollTop = prior.scrollTop;
+      } else {
+        centerRow(wheel, wheel.querySelector('.wheel-row.is-latest'));
+      }
+      paintWheel(wheel);
+    }
+  }
+
   // ---------- Live updates over SSE ----------
   // Index page: `/ui/events` pushes run-list snapshots; the page re-renders
   // the table/KPIs from them. Both pages: `/ui/runs/{id}/events` pushes a
@@ -124,6 +191,8 @@
 
     // Preserve in-progress approval comment, active tab, and scroll across
     // the swap; the refetched page knows nothing of them.
+    const savedWheels = captureWheels(workflow);
+    if (target) for (const [stage, state] of captureWheels(target)) savedWheels.set(stage, state);
     const comment = target?.querySelector('#approval input[name="comment"]')?.value ?? '';
     const activeTab = target?.querySelector('.detail-tab.active')?.hash;
     const body = target?.querySelector('.detail-body');
@@ -141,6 +210,8 @@
       if (isStandalone) window.scrollTo(0, winY);
     }
 
+    if (inPipeline || isStandalone) enhanceWheels(workflow, savedWheels);
+    if (target) enhanceWheels(target, savedWheels);
     const pill = newLine.querySelector('.pipeline-header .status-pill');
     if (pill && TERMINAL_PILLS.some(cls => pill.classList.contains(cls))) stopWatching();
     // The swap reset the indicator to its SSR state; reflect the stream.
@@ -156,6 +227,7 @@
     };
     update();
     window.addEventListener('hashchange', update);
+    enhanceWheels(document);
     watchRun(details.dataset.runId);
     return;
   }
@@ -291,6 +363,7 @@
     }
   });
   watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
+  enhanceWheels(document);
 
   drawer.addEventListener('close', () => {
     drawerRunId = null;
@@ -318,11 +391,13 @@
       for (const candidate of runRows()) {
         candidate.classList.toggle('is-selected', candidate.dataset.runId === line.dataset.line);
       }
+      enhanceWheels(workflow);
       if (inspect) {
         drawerRunId = line.dataset.line;
         drawer.replaceChildren(...page.getElementById('details').children);
         showSection(drawer, link.hash);
         drawer.showModal();
+        enhanceWheels(drawer);
       } else {
         workflow.scrollIntoView({ block: 'nearest' });
       }
