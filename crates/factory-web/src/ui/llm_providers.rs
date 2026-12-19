@@ -12,15 +12,14 @@ use axum::extract::{Extension, Form, Path, State};
 use axum::response::{Redirect, Response};
 use chrono::{DateTime, Utc};
 use factory_api::error::ApiError;
-use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::llm_provider::{LlmProviderConnection, LlmProviderPatch};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{csrf_error, render_html};
+use super::{fmt_ts, render_html, require_csrf, store_err};
 use crate::WebState;
-use crate::auth::{CsrfToken, csrf_matches};
+use crate::auth::CsrfToken;
 
 struct ProviderRow {
     id: String,
@@ -63,18 +62,14 @@ pub struct EnabledProviderForm {
     enabled: String,
 }
 
-fn store_err(e: StoreError) -> ApiError {
-    ApiError::from_store(e, None)
-}
-
-fn fmt_ts(ts: DateTime<Utc>) -> String {
-    ts.format("%b %d, %Y · %H:%M UTC").to_string()
-}
-
 fn fmt_micros(micros: i64) -> String {
     let sign = if micros < 0 { "-" } else { "" };
     let abs = micros.unsigned_abs();
-    format!("{sign}${}.{:02}", abs / 1_000_000, (abs % 1_000_000) / 10_000)
+    format!(
+        "{sign}${}.{:02}",
+        abs / 1_000_000,
+        (abs % 1_000_000) / 10_000
+    )
 }
 
 fn kind_label(kind: &str) -> String {
@@ -85,7 +80,11 @@ fn kind_label(kind: &str) -> String {
     }
 }
 
-fn provider_row(conn: &LlmProviderConnection, now: DateTime<Utc>, interactive: bool) -> ProviderRow {
+fn provider_row(
+    conn: &LlmProviderConnection,
+    now: DateTime<Utc>,
+    interactive: bool,
+) -> ProviderRow {
     let status = if !conn.enabled {
         "Disabled"
     } else if !conn.is_usable_at(now) {
@@ -189,9 +188,7 @@ pub async fn disconnect_llm_provider(
     Path(id): Path<Uuid>,
     Form(form): Form<DisconnectProviderForm>,
 ) -> Result<Redirect, ApiError> {
-    if !csrf_matches(&csrf, Some(&form.csrf_token)) {
-        return Err(csrf_error());
-    }
+    require_csrf(&csrf, Some(&form.csrf_token))?;
     auth.require_admin("disconnecting LLM provider connections")
         .map_err(store_err)?;
     let deleted = state
@@ -222,9 +219,7 @@ pub async fn set_llm_provider_enabled(
     Path(id): Path<Uuid>,
     Form(form): Form<EnabledProviderForm>,
 ) -> Result<Redirect, ApiError> {
-    if !csrf_matches(&csrf, Some(&form.csrf_token)) {
-        return Err(csrf_error());
-    }
+    require_csrf(&csrf, Some(&form.csrf_token))?;
     auth.require_admin("updating LLM provider connections")
         .map_err(store_err)?;
     let enabled = match form.enabled.as_str() {

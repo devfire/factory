@@ -10,26 +10,24 @@ use std::sync::Arc;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Redirect, Response};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use factory_api::auth::hash_session_token;
-use factory_core::identity::AuthContext;
-use factory_core::llm_crypto::canonical_aad;
 use chrono::{DateTime, Utc};
+use factory_api::auth::hash_session_token;
 use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
 use factory_core::llm_crypto::SecretEncryption;
+use factory_core::llm_crypto::canonical_aad;
 use factory_core::llm_provider::{
     ConsumedLlmAuthRequest, LlmProviderStore, MintedCredential, NewLlmAuthRequest,
     NewLlmProviderConnection, ReloginSecret,
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
 use crate::auth::{
-    AUTH_REQUEST_TTL_SECS, AuthState, STATE_COOKIE, append_cookie, authenticate_request,
-    clear_state_cookie_value, cookie_named, csrf_token_for, mint_session_id, request_is_https,
-    safe_next, state_cookie_value, tokens_match,
+    AUTH_REQUEST_TTL_SECS, AuthState, OAuthPkce, append_cookie, authenticate_request,
+    clear_state_cookie_value, csrf_token_for, request_is_https, safe_next, state_cookie_value,
+    tokens_match, verify_state_cookie,
 };
 use crate::origin::effective_authority;
 
@@ -113,10 +111,9 @@ async fn start_login(
         .chars()
         .take(64)
         .collect::<String>();
-    let state = mint_session_id();
-    let verifier = mint_session_id();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let Some(authorize_url) = enrollment.authorize_url(&callback, &state, &challenge, &key_label)
+    let pkce = OAuthPkce::generate();
+    let Some(authorize_url) =
+        enrollment.authorize_url(&callback, &pkce.state, &pkce.challenge, &key_label)
     else {
         return text(
             StatusCode::BAD_REQUEST,
@@ -138,8 +135,8 @@ async fn start_login(
         );
     };
     let request = NewLlmAuthRequest {
-        state_sha256: hash_session_token(&state),
-        code_verifier: verifier,
+        state_sha256: pkce.state_sha256,
+        code_verifier: pkce.verifier,
         provider_kind: enrollment.kind(),
         tenant_id: context.tenant_id,
         user_id: context.user_id,
@@ -168,7 +165,7 @@ async fn start_login(
         }
         res
     };
-    append_cookie(&mut res, &state_cookie_value(&state, secure));
+    append_cookie(&mut res, &state_cookie_value(&pkce.state, secure));
     res
 }
 
@@ -283,15 +280,10 @@ pub async fn callback(
             "LLM provider storage unavailable.",
         );
     };
-    let (Some(code), Some(query_state)) = (query.code, query.state) else {
-        return fail(StatusCode::BAD_REQUEST, "Missing code or state.");
+    let (code, query_state) = match verify_state_cookie(&headers, query.code, query.state) {
+        Ok(pair) => pair,
+        Err(reason) => return fail(StatusCode::BAD_REQUEST, reason),
     };
-    let Some(cookie_state) = cookie_named(&headers, STATE_COOKIE) else {
-        return fail(StatusCode::BAD_REQUEST, "Missing state cookie.");
-    };
-    if !tokens_match(&cookie_state, &query_state) {
-        return fail(StatusCode::BAD_REQUEST, "State mismatch.");
-    }
     let now = auth.clock.now();
     let consumed = match store
         .consume_llm_auth_request(&hash_session_token(&query_state), now)
@@ -374,21 +366,23 @@ async fn persist_minted(
         message: format!("seal failed: {e}"),
         source: None,
     };
-    if let Some(connection_id) = consumed.relogin_provider_id {
-        let aad = canonical_aad(
-            consumed.tenant_id,
-            connection_id,
-            consumed.provider_kind.as_str(),
-            sealer.key_id(),
-        );
-        let ciphertext = minted.into_sealed(sealer, &aad).map_err(seal_err)?;
+    let connection_id = consumed.relogin_provider_id.unwrap_or_else(Uuid::new_v4);
+    let aad = canonical_aad(
+        consumed.tenant_id,
+        connection_id,
+        consumed.provider_kind.as_str(),
+        sealer.key_id(),
+    );
+    let ciphertext = minted.into_sealed(sealer, &aad).map_err(seal_err)?;
+    let key_id = Some(sealer.key_id().to_owned());
+    if consumed.relogin_provider_id.is_some() {
         store
             .update_connection_secret(
                 context,
                 connection_id,
                 &ReloginSecret {
                     secret_encrypted: Some(ciphertext),
-                    key_id: Some(sealer.key_id().to_owned()),
+                    key_id,
                     provider_expires_at,
                     account_label,
                 },
@@ -397,14 +391,6 @@ async fn persist_minted(
             .await?;
         return Ok(());
     }
-    let connection_id = Uuid::new_v4();
-    let aad = canonical_aad(
-        consumed.tenant_id,
-        connection_id,
-        consumed.provider_kind.as_str(),
-        sealer.key_id(),
-    );
-    let ciphertext = minted.into_sealed(sealer, &aad).map_err(seal_err)?;
     store
         .insert_connection(
             context,
@@ -416,7 +402,7 @@ async fn persist_minted(
                 account_label,
                 config_json: serde_json::json!({}),
                 secret_encrypted: Some(ciphertext),
-                key_id: Some(sealer.key_id().to_owned()),
+                key_id,
                 provider_expires_at,
             },
             now,

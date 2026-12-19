@@ -6,17 +6,16 @@ use askama::Template;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use factory_core::identity::{DevicePoll, NewAuthRequest, NewDeviceCode, NewSession, SessionKind};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::auth::{
-    AUTH_REQUEST_TTL_SECS, AuthState, DEVICE_CODE_INTERVAL_SECS, DEVICE_CODE_TTL_SECS,
-    SESSION_MAX_AGE_SECS, STATE_COOKIE, append_cookie, authenticate_any, authenticate_request,
-    clear_state_cookie_value, cookie_named, cookie_session_id, csrf_token_for, mint_session_id,
-    render_login, request_is_https, safe_next, session_cookie_value, state_cookie_value,
-    tokens_match,
+    AUTH_REQUEST_TTL_SECS, AuthState, DEVICE_CODE_INTERVAL_SECS, DEVICE_CODE_TTL_SECS, OAuthPkce,
+    SESSION_MAX_AGE_SECS, append_cookie, authenticate_any, authenticate_request,
+    clear_state_cookie_value, cookie_session_id, csrf_token_for, mint_session_id, render_login,
+    request_is_https, safe_next, session_cookie_value, state_cookie_value, tokens_match,
+    verify_state_cookie,
 };
 use factory_api::auth::{extract_bearer_token, hash_session_token};
 
@@ -47,12 +46,10 @@ pub async fn github_authorize(
         )
             .into_response();
     };
-    let state = mint_session_id();
-    let verifier = mint_session_id();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let pkce = OAuthPkce::generate();
     let request = NewAuthRequest {
-        state_sha256: hash_session_token(&state),
-        code_verifier: verifier,
+        state_sha256: pkce.state_sha256,
+        code_verifier: pkce.verifier,
         next,
         expires_at,
         created_at: now,
@@ -65,11 +62,13 @@ pub async fn github_authorize(
         )
             .into_response();
     }
-    let url = auth.identity_provider.authorize_url(&state, &challenge);
+    let url = auth
+        .identity_provider
+        .authorize_url(&pkce.state, &pkce.challenge);
     let mut res = Redirect::to(url.as_str()).into_response();
     append_cookie(
         &mut res,
-        &state_cookie_value(&state, request_is_https(&headers)),
+        &state_cookie_value(&pkce.state, request_is_https(&headers)),
     );
     res
 }
@@ -98,20 +97,13 @@ pub async fn github_callback(
         append_cookie(&mut res, &clear_state_cookie_value(secure));
         res
     };
-    let (Some(code), Some(query_state)) = (query.code, query.state) else {
-        tracing::warn!("github callback missing code/state (provider error redirect?)");
-        return login_error(StatusCode::BAD_REQUEST);
+    let (code, query_state) = match verify_state_cookie(&headers, query.code, query.state) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            tracing::warn!(reason, "github callback state check failed");
+            return login_error(StatusCode::BAD_REQUEST);
+        }
     };
-    let Some(cookie_state) = cookie_named(&headers, STATE_COOKIE) else {
-        // Host-only cookie: absent when the flow started on a different host
-        // alias than the registered callback (e.g. `localhost` vs `127.0.0.1`).
-        tracing::warn!("github callback without state cookie (host alias mismatch?)");
-        return login_error(StatusCode::BAD_REQUEST);
-    };
-    if !tokens_match(&cookie_state, &query_state) {
-        tracing::warn!("github callback state mismatch");
-        return login_error(StatusCode::BAD_REQUEST);
-    }
     let now = auth.clock.now();
     // Consume first (DELETE ... RETURNING in the store): single-use, so a
     // callback cannot be replayed even if authentication later fails.
@@ -426,7 +418,11 @@ pub async fn device_approve(
     };
     let now = auth.clock.now();
     let user_code = form.user_code.trim().to_ascii_uppercase();
-    match auth.identity_store.authorize_device_code(&user_code, context.user_id, tenant.tenant_id, now).await {
+    match auth
+        .identity_store
+        .authorize_device_code(&user_code, context.user_id, tenant.tenant_id, now)
+        .await
+    {
         Ok(true) => match DeviceApprovedTemplate.render() {
             Ok(html) => Html(html).into_response(),
             Err(err) => {
@@ -434,7 +430,11 @@ pub async fn device_approve(
                 (StatusCode::INTERNAL_SERVER_ERROR, "approval failed").into_response()
             }
         },
-        Ok(false) => (StatusCode::BAD_REQUEST, "code unknown, expired, or already used").into_response(),
+        Ok(false) => (
+            StatusCode::BAD_REQUEST,
+            "code unknown, expired, or already used",
+        )
+            .into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "approval failed").into_response(),
     }
 }

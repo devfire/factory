@@ -104,30 +104,98 @@ fn initial_cursor(headers: &HeaderMap, query: &SseEventsQuery) -> Result<i64, Ap
     Ok(cursor)
 }
 
-/// Sends one event, or stops the stream on cancellation/disconnect.
-/// Returns `false` when the spawned loop should break.
-async fn send_or_stop(
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-    cancel: &CancellationToken,
-    event: Event,
-) -> bool {
-    tokio::select! {
-        () = cancel.cancelled() => false,
-        res = tx.send(Ok(event)) => res.is_ok(),
-    }
+struct SseLoop {
+    tx: mpsc::Sender<Result<Event, Infallible>>,
+    cancel: CancellationToken,
+    identity_store: Arc<dyn IdentityStore>,
+    run_store: Arc<dyn RunStore>,
+    clock: Arc<dyn Clock>,
+    auth: AuthContext,
+    session_token_sha256: Option<Sha256Hex>,
+    run_id: Option<RunId>,
+    backoff: Duration,
+    last_revalidated: tokio::time::Instant,
 }
 
-/// Sleeps between polls, waking early on cancellation/disconnect.
-/// Returns `false` when the spawned loop should break.
-async fn sleep_or_stop(
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-    cancel: &CancellationToken,
-    duration: Duration,
-) -> bool {
-    tokio::select! {
-        () = cancel.cancelled() => false,
-        () = tx.closed() => false,
-        () = tokio::time::sleep(duration) => true,
+impl SseLoop {
+    fn new(
+        state: &WebState,
+        auth: AuthContext,
+        headers: &HeaderMap,
+        run_id: Option<RunId>,
+    ) -> (Self, ReceiverStream<Result<Event, Infallible>>) {
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
+        let session_token_sha256 =
+            crate::auth::cookie_session_id(headers).map(|raw| hash_session_token(&raw));
+        let sse = Self {
+            tx,
+            cancel: state.cancel.clone(),
+            identity_store: state.api.identity_store.clone(),
+            run_store: state.api.run_store.clone(),
+            clock: state.api.clock.clone(),
+            auth,
+            session_token_sha256,
+            run_id,
+            backoff: SSE_POLL_INTERVAL,
+            last_revalidated: tokio::time::Instant::now(),
+        };
+        (sse, ReceiverStream::new(rx))
+    }
+
+    async fn send(&self, event: Event) -> bool {
+        tokio::select! {
+            () = self.cancel.cancelled() => false,
+            res = self.tx.send(Ok(event)) => res.is_ok(),
+        }
+    }
+
+    async fn sleep(&self, duration: Duration) -> bool {
+        tokio::select! {
+            () = self.cancel.cancelled() => false,
+            () = self.tx.closed() => false,
+            () = tokio::time::sleep(duration) => true,
+        }
+    }
+
+    async fn sleep_poll(&self) -> bool {
+        self.sleep(SSE_POLL_INTERVAL).await
+    }
+
+    fn reset_backoff(&mut self) {
+        self.backoff = SSE_POLL_INTERVAL;
+    }
+
+    /// Tells the client to back off, sleeps, and doubles the backoff up to
+    /// `SSE_ERROR_BACKOFF_MAX`. Returns `false` when the stream should stop.
+    async fn backoff_and_sleep(&mut self) -> bool {
+        if !self.send(Event::default().retry(self.backoff)).await {
+            return false;
+        }
+        if !self.sleep(self.backoff).await {
+            return false;
+        }
+        self.backoff = self.backoff.saturating_mul(2).min(SSE_ERROR_BACKOFF_MAX);
+        true
+    }
+
+    async fn revalidate(&mut self) -> bool {
+        if self.last_revalidated.elapsed() < SSE_REVALIDATE_INTERVAL {
+            return true;
+        }
+        self.last_revalidated = tokio::time::Instant::now();
+        stream_still_authorized(
+            &*self.identity_store,
+            self.session_token_sha256.as_ref(),
+            &self.auth,
+            &*self.clock,
+            &*self.run_store,
+            self.run_id,
+        )
+        .await
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.cancel.is_cancelled() || self.tx.is_closed()
     }
 }
 
@@ -158,52 +226,25 @@ pub async fn stream_run_events(
         .get_run(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
-    let session_token_sha256 =
-        crate::auth::cookie_session_id(&headers).map(|raw| hash_session_token(&raw));
-
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
-    let run_store = state.api.run_store.clone();
-    let identity_store = state.api.identity_store.clone();
-    let clock = state.api.clock.clone();
-    let cancel = state.cancel.clone();
+    let (mut sse, stream) = SseLoop::new(&state, auth, &headers, Some(id));
 
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = ActiveSseGuard::enter();
-        let mut backoff = SSE_POLL_INTERVAL;
-        let mut last_revalidated = tokio::time::Instant::now();
         loop {
-            if last_revalidated.elapsed() >= SSE_REVALIDATE_INTERVAL {
-                last_revalidated = tokio::time::Instant::now();
-                let still_authorized = stream_still_authorized(
-                    &*identity_store,
-                    session_token_sha256.as_ref(),
-                    &auth,
-                    &*clock,
-                    &*run_store,
-                    Some(id),
-                )
-                .await;
-                if !still_authorized {
-                    break;
-                }
+            if !sse.revalidate().await {
+                break;
             }
-            let events = if let Ok(events) = run_store
-                .list_events(&auth, id, cursor, SSE_BATCH_LIMIT)
+            let events = if let Ok(events) = sse
+                .run_store
+                .list_events(&sse.auth, id, cursor, SSE_BATCH_LIMIT)
                 .await
             {
-                backoff = SSE_POLL_INTERVAL;
+                sse.reset_backoff();
                 events
+            } else if !sse.backoff_and_sleep().await {
+                break;
             } else {
-                // Keep the stream open and tell the client to back off;
-                // tearing it down would cause an immediate reconnect storm.
-                if !send_or_stop(&tx, &cancel, Event::default().retry(backoff)).await {
-                    break;
-                }
-                if !sleep_or_stop(&tx, &cancel, backoff).await {
-                    break;
-                }
-                backoff = backoff.saturating_mul(2).min(SSE_ERROR_BACKOFF_MAX);
                 continue;
             };
             let had_events = !events.is_empty();
@@ -218,7 +259,7 @@ pub async fn stream_run_events(
                 else {
                     continue;
                 };
-                if !send_or_stop(&tx, &cancel, sse_ev).await {
+                if !sse.send(sse_ev).await {
                     return;
                 }
             }
@@ -238,12 +279,12 @@ pub async fn stream_run_events(
                 else {
                     break;
                 };
-                if !send_or_stop(&tx, &cancel, change_ev).await {
+                if !sse.send(change_ev).await {
                     return;
                 }
             }
             if !had_events {
-                if let Ok(run) = run_store.get_run(&auth, id).await
+                if let Ok(run) = sse.run_store.get_run(&sse.auth, id).await
                     && run.status.is_terminal()
                 {
                     // Terminal + drained: tell the client to close instead
@@ -257,20 +298,20 @@ pub async fn stream_run_events(
                             "run_id": id.as_uuid(),
                         }))
                     {
-                        send_or_stop(&tx, &cancel, done_ev).await;
+                        sse.send(done_ev).await;
                     }
                     break;
                 }
-                if !sleep_or_stop(&tx, &cancel, SSE_POLL_INTERVAL).await {
+                if !sse.sleep_poll().await {
                     break;
                 }
-            } else if cancel.is_cancelled() || tx.is_closed() {
+            } else if sse.is_stopped() {
                 break;
             }
         }
     });
 
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 /// Streams the tenant's run list over SSE for the index page: an immediate
@@ -288,50 +329,25 @@ pub async fn stream_runs(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let permit = try_acquire_sse_permit(&state.sse_slots)?;
-    let session_token_sha256 =
-        crate::auth::cookie_session_id(&headers).map(|raw| hash_session_token(&raw));
-
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
-    let run_store = state.api.run_store.clone();
-    let identity_store = state.api.identity_store.clone();
-    let clock = state.api.clock.clone();
-    let cancel = state.cancel.clone();
+    let (mut sse, stream) = SseLoop::new(&state, auth, &headers, None);
 
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = ActiveSseGuard::enter();
-        let mut backoff = SSE_POLL_INTERVAL;
-        let mut last_revalidated = tokio::time::Instant::now();
         let mut last_signature: Option<String> = None;
         loop {
-            if last_revalidated.elapsed() >= SSE_REVALIDATE_INTERVAL {
-                last_revalidated = tokio::time::Instant::now();
-                let still_authorized = stream_still_authorized(
-                    &*identity_store,
-                    session_token_sha256.as_ref(),
-                    &auth,
-                    &*clock,
-                    &*run_store,
-                    None,
-                )
-                .await;
-                if !still_authorized {
-                    break;
-                }
+            if !sse.revalidate().await {
+                break;
             }
-            let snapshot = match run_store.list_runs(&auth, MAX_UI_RUNS).await {
+            let snapshot = match sse.run_store.list_runs(&sse.auth, MAX_UI_RUNS).await {
                 Ok(runs) => {
-                    backoff = SSE_POLL_INTERVAL;
+                    sse.reset_backoff();
                     match runs_snapshot(&runs) {
                         Ok(snapshot) => snapshot,
                         Err(_) => {
                             // Serialization of plain strings/numbers cannot
                             // fail; treat as a transient store error anyway.
-                            if !send_or_stop(&tx, &cancel, Event::default().retry(backoff)).await
-                            {
-                                break;
-                            }
-                            if !sleep_or_stop(&tx, &cancel, backoff).await {
+                            if !sse.backoff_and_sleep().await {
                                 break;
                             }
                             continue;
@@ -341,30 +357,26 @@ pub async fn stream_runs(
                 Err(_) => {
                     // Keep the stream open and tell the client to back off;
                     // tearing it down would cause an immediate reconnect storm.
-                    if !send_or_stop(&tx, &cancel, Event::default().retry(backoff)).await {
+                    if !sse.backoff_and_sleep().await {
                         break;
                     }
-                    if !sleep_or_stop(&tx, &cancel, backoff).await {
-                        break;
-                    }
-                    backoff = backoff.saturating_mul(2).min(SSE_ERROR_BACKOFF_MAX);
                     continue;
                 }
             };
             if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
                 let sse_ev = Event::default().event("runs").data(snapshot.json);
                 last_signature = Some(snapshot.signature);
-                if !send_or_stop(&tx, &cancel, sse_ev).await {
+                if !sse.send(sse_ev).await {
                     break;
                 }
             }
-            if !sleep_or_stop(&tx, &cancel, SSE_POLL_INTERVAL).await {
+            if !sse.sleep_poll().await {
                 break;
             }
         }
     });
 
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[cfg(test)]

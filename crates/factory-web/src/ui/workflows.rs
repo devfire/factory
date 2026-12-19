@@ -4,7 +4,6 @@ use askama::Template;
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Redirect, Response};
-use chrono::{DateTime, Utc};
 use factory_api::dto::{
     CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, MAX_WORKFLOW_YAML_BYTES,
     MAX_WORKFLOWS_LIST_LIMIT, WorkflowDetailResponse, WorkflowLayoutDto, WorkflowRevisionResponse,
@@ -21,11 +20,11 @@ use uuid::Uuid;
 
 use super::workflow::{Stage, preview_stages};
 use super::{
-    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, RunRow, WorkflowStateRow, csrf_error, internal_error,
-    render_html, state_rows,
+    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, RunRow, WorkflowStateRow, fmt_ts, internal_error,
+    render_html, require_csrf, state_rows, store_err,
 };
 use crate::WebState;
-use crate::auth::{CsrfToken, csrf_matches};
+use crate::auth::CsrfToken;
 
 const STARTER_YAML: &str =
     "version: \"1\"\nname: my-workflow\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
@@ -142,22 +141,6 @@ pub struct ArchiveWorkflowForm {
     csrf_token: String,
 }
 
-fn store_err(e: StoreError) -> ApiError {
-    ApiError::from_store(e, None)
-}
-fn fmt_ts(ts: DateTime<Utc>) -> String {
-    ts.format("%b %d, %Y · %H:%M UTC").to_string()
-}
-fn check_csrf(csrf: &CsrfToken, headers: &HeaderMap) -> Result<(), ApiError> {
-    if csrf_matches(
-        csrf,
-        headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
-    ) {
-        Ok(())
-    } else {
-        Err(csrf_error())
-    }
-}
 fn idem_key(headers: &HeaderMap) -> Result<IdempotencyKey, ApiError> {
     match headers.get("idempotency-key") {
         Some(raw) => raw
@@ -464,7 +447,10 @@ pub async fn workflow_validate(
     headers: HeaderMap,
     Json(req): Json<UiValidateRequest>,
 ) -> Result<Response, ApiError> {
-    check_csrf(&csrf, &headers)?;
+    require_csrf(
+        &csrf,
+        headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
+    )?;
     let invalid = |msg: String| Ok(Json(json!({ "valid": false, "error": msg })).into_response());
     let (def, out_yaml) = match (req.yaml, req.def) {
         (Some(yaml), None) if yaml.len() > MAX_WORKFLOW_YAML_BYTES => {
@@ -513,7 +499,10 @@ pub async fn create_workflow(
     headers: HeaderMap,
     Json(body): Json<CreateWorkflowApiRequest>,
 ) -> Result<Response, ApiError> {
-    check_csrf(&csrf, &headers)?;
+    require_csrf(
+        &csrf,
+        headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
+    )?;
     let domain = body
         .into_domain()
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
@@ -543,7 +532,10 @@ pub async fn create_workflow_revision(
     headers: HeaderMap,
     Json(body): Json<CreateWorkflowRevisionApiRequest>,
 ) -> Result<Response, ApiError> {
-    check_csrf(&csrf, &headers)?;
+    require_csrf(
+        &csrf,
+        headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
+    )?;
     let domain = body
         .into_domain()
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
@@ -570,9 +562,7 @@ pub async fn delete_workflow(
     Path(id): Path<Uuid>,
     Form(form): Form<ArchiveWorkflowForm>,
 ) -> Result<Redirect, ApiError> {
-    if !csrf_matches(&csrf, Some(&form.csrf_token)) {
-        return Err(csrf_error());
-    }
+    require_csrf(&csrf, Some(&form.csrf_token))?;
     state
         .api
         .workflow_store

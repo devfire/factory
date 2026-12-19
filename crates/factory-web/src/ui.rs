@@ -2,7 +2,9 @@ use askama::Template;
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use chrono::{DateTime, Utc};
 use factory_api::error::ApiError;
+use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RunId};
 use factory_core::model::{
@@ -22,9 +24,7 @@ use crate::auth::{CsrfToken, csrf_matches};
 mod llm_providers;
 mod workflow;
 mod workflows;
-pub use llm_providers::{
-    disconnect_llm_provider, list_llm_providers, set_llm_provider_enabled,
-};
+pub use llm_providers::{disconnect_llm_provider, list_llm_providers, set_llm_provider_enabled};
 use workflow::{Pipeline, Status};
 pub use workflows::{
     SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_detail,
@@ -76,17 +76,23 @@ struct RunRow {
     created: String,
 }
 
-impl From<WorkflowRun> for RunRow {
-    fn from(run: WorkflowRun) -> Self {
+impl From<&WorkflowRun> for RunRow {
+    fn from(run: &WorkflowRun) -> Self {
         let id = run.id.to_string();
         Self {
             display_id: id.chars().take(13).collect(),
             id,
-            workflow_name: run.workflow_name,
+            workflow_name: run.workflow_name.clone(),
             status: Status::run(&run.status),
             cost_usd: run.cost_usd.to_string(),
-            created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
+            created: fmt_ts(run.created_at),
         }
+    }
+}
+
+impl From<WorkflowRun> for RunRow {
+    fn from(run: WorkflowRun) -> Self {
+        Self::from(&run)
     }
 }
 
@@ -185,6 +191,20 @@ pub(crate) struct RunSnapshotRow {
     pub(crate) created: String,
 }
 
+impl From<RunRow> for RunSnapshotRow {
+    fn from(row: RunRow) -> Self {
+        Self {
+            id: row.id,
+            display_id: row.display_id,
+            workflow_name: row.workflow_name,
+            status_class: row.status.class,
+            status_label: row.status.label,
+            cost_usd: row.cost_usd,
+            created: row.created,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct RunsSnapshotJson<'a> {
     runs: Vec<RunSnapshotRow>,
@@ -209,29 +229,20 @@ pub(crate) fn runs_snapshot(runs: &[WorkflowRun]) -> Result<RunsSnapshot, serde_
     let rows = runs
         .iter()
         .map(|run| {
-            let status = Status::run(&run.status);
-            signature.push_str(&run.id.to_string());
+            let row = RunRow::from(run);
+            signature.push_str(&row.id);
             signature.push('|');
-            signature.push_str(status.class);
+            signature.push_str(row.status.class);
             signature.push('|');
-            signature.push_str(&run.workflow_name);
+            signature.push_str(&row.workflow_name);
             signature.push('|');
-            signature.push_str(&run.cost_usd.to_string());
+            signature.push_str(&row.cost_usd);
             signature.push('|');
             signature.push_str(&run.transitions_count.to_string());
             signature.push('|');
             signature.push_str(&run.updated_at.to_rfc3339());
             signature.push(';');
-            let id = run.id.to_string();
-            RunSnapshotRow {
-                display_id: id.chars().take(13).collect(),
-                id,
-                workflow_name: run.workflow_name.clone(),
-                status_class: status.class,
-                status_label: status.label,
-                cost_usd: run.cost_usd.to_string(),
-                created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
-            }
+            RunSnapshotRow::from(row)
         })
         .collect();
     let json = serde_json::to_string(&RunsSnapshotJson {
@@ -269,6 +280,22 @@ pub struct UiDecisionForm {
     pub comment: String,
     #[serde(default)]
     pub csrf_token: String,
+}
+
+pub(super) fn store_err(e: StoreError) -> ApiError {
+    ApiError::from_store(e, None)
+}
+
+pub(super) fn fmt_ts(ts: DateTime<Utc>) -> String {
+    ts.format("%b %d, %Y · %H:%M UTC").to_string()
+}
+
+pub(super) fn require_csrf(csrf: &CsrfToken, token: Option<&str>) -> Result<(), ApiError> {
+    if csrf_matches(csrf, token) {
+        Ok(())
+    } else {
+        Err(csrf_error())
+    }
 }
 
 fn csrf_error() -> ApiError {
@@ -555,7 +582,7 @@ pub async fn run_detail(
         csrf_token: csrf.0,
         line: Pipeline::new(&run, &tasks, &events),
         cost_usd: run.cost_usd.to_string(),
-        created: run.created_at.format("%b %d, %Y · %H:%M UTC").to_string(),
+        created: fmt_ts(run.created_at),
         transitions_count: run.transitions_count,
         repo_url: run.repo_url,
         base_commit_sha: run.base_commit_sha,
@@ -599,9 +626,7 @@ pub async fn decide_approval(
     Path(run_id): Path<Uuid>,
     Form(form): Form<UiDecisionForm>,
 ) -> Result<Redirect, ApiError> {
-    if !csrf_matches(&csrf, Some(&form.csrf_token)) {
-        return Err(csrf_error());
-    }
+    require_csrf(&csrf, Some(&form.csrf_token))?;
     let comment = form.comment.trim();
     if comment.len() > MAX_COMMENT_BYTES {
         return Err(ApiError::unprocessable("comment exceeds 4096 bytes"));
@@ -681,7 +706,11 @@ mod tests {
     #[test]
     fn summary_stats_counts_running_success_and_spend() {
         let runs = vec![
-            test_run(Uuid::from_u128(1), RunStatus::Running, CostUsd::from_usd_whole(1)),
+            test_run(
+                Uuid::from_u128(1),
+                RunStatus::Running,
+                CostUsd::from_usd_whole(1),
+            ),
             test_run(
                 Uuid::from_u128(2),
                 RunStatus::Succeeded,
@@ -714,7 +743,9 @@ mod tests {
         status_changed.status = RunStatus::Succeeded;
         assert_ne!(
             base.signature,
-            runs_snapshot(&[status_changed, b.clone()]).unwrap().signature
+            runs_snapshot(&[status_changed, b.clone()])
+                .unwrap()
+                .signature
         );
 
         let mut cost_changed = a;

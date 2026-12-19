@@ -5,10 +5,12 @@ use axum::extract::{Form, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use factory_api::auth::{LoginAllowlist, extract_bearer_token, hash_session_token};
 use factory_core::identity::{
     AuthContext, IdentityProvider, IdentityStore, ResolvedSession, SessionKind,
 };
+use factory_core::ids::Sha256Hex;
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
 use factory_core::ports::Clock;
@@ -184,21 +186,47 @@ pub(crate) fn request_is_https(headers: &HeaderMap) -> bool {
         .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
 }
 
-pub(crate) fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in raw.split(';') {
-        let Some(session_id) = pair
-            .trim()
-            .strip_prefix(SESSION_COOKIE)
-            .and_then(|rest| rest.strip_prefix('='))
-        else {
-            continue;
-        };
-        let session_id = session_id.trim();
-        return (!session_id.is_empty() && session_id.len() <= 128 && session_id.is_ascii())
-            .then(|| session_id.to_owned());
+pub(crate) struct OAuthPkce {
+    pub(crate) state: String,
+    pub(crate) state_sha256: Sha256Hex,
+    pub(crate) verifier: String,
+    pub(crate) challenge: String,
+}
+
+impl OAuthPkce {
+    pub(crate) fn generate() -> Self {
+        let state = mint_session_id();
+        let verifier = mint_session_id();
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state_sha256 = hash_session_token(&state);
+        Self {
+            state,
+            state_sha256,
+            verifier,
+            challenge,
+        }
     }
-    None
+}
+
+pub(crate) fn verify_state_cookie(
+    headers: &HeaderMap,
+    code: Option<String>,
+    state: Option<String>,
+) -> Result<(String, String), &'static str> {
+    let (Some(code), Some(query_state)) = (code, state) else {
+        return Err("Missing code or state.");
+    };
+    let Some(cookie_state) = cookie_named(headers, STATE_COOKIE) else {
+        return Err("Missing state cookie.");
+    };
+    if !tokens_match(&cookie_state, &query_state) {
+        return Err("State mismatch.");
+    }
+    Ok((code, query_state))
+}
+
+pub(crate) fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
+    cookie_named(headers, SESSION_COOKIE)
 }
 
 /// Resolves the browser session cookie to an [`AuthContext`] plus the CSRF

@@ -1,84 +1,30 @@
 pub mod auth;
 pub mod llm_auth;
+mod middleware;
 pub mod oauth;
 pub mod origin;
 pub mod sse;
 pub mod ui;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::error_handling::HandleErrorLayer;
-use axum::extract::{MatchedPath, Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use factory_api::{
-    ApiState,
-    handlers::health,
-    middleware::{MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware},
-};
+use factory_api::{ApiState, handlers::health};
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tower::ServiceBuilder;
-use tower::limit::ConcurrencyLimitLayer;
-use tower::load_shed::LoadShedLayer;
-use tower::timeout::TimeoutLayer;
-use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
-use tower_http::trace::TraceLayer;
 
-static CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
-static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
-static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
-const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
-
-/// Loopback-dev variant: `'self'` is one exact origin, but a local server is
-/// reached under several loopback aliases (`localhost`, `127.0.0.1`)
-/// and previews/proxies may resolve relative actions against a different
-/// alias than the page's origin — the browser then blocks e.g. the
-/// OpenRouter connect form (`form-action 'self'` vs an absolute
-/// `http://127.0.0.1:8888/...` destination). Explicitly allow every loopback
-/// alias for `script-src`/`connect-src`, with the request's exact port
-/// spelled out (some engines ignore `:*` wildcard-port sources).
-/// `form-action` additionally allows `http:`/`https:` scheme sources:
-/// engines disagree on IP-literal host-source matching, and the form
-/// redirect chain ends at the provider's authorize URL — on a loopback dev
-/// instance the form targets are this app's own endpoints, so the wider
-/// form-action costs nothing there. Only served when the request's
-/// effective host is loopback (see `origin::request_host_is_loopback`), so
-/// public deployments keep the strict policy.
-fn loopback_csp(port: Option<&str>) -> String {
-    let suffix = port.map_or(String::new(), |p| format!(":{p}"));
-    // No `[::1]` source: the CSP host-source grammar has no IPv6-literal
-    // syntax, so engines reject it as an invalid source (console noise).
-    // `[::1]` pages are covered by `'self'` for same-origin subresources.
-    let mut sources = String::from("'self'");
-    for scheme in ["http", "https"] {
-        for host in ["127.0.0.1", "localhost"] {
-            sources.push_str(&format!(" {scheme}://{host}{suffix}"));
-        }
-    }
-    format!(
-        "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; \
-         font-src https://fonts.gstatic.com; script-src {sources}; connect-src {sources}; \
-         form-action {sources} http: https:; frame-ancestors 'none'; base-uri 'none'"
-    )
-}
-
-fn csp_for_request(headers: &axum::http::HeaderMap) -> std::borrow::Cow<'static, str> {
-    if origin::request_host_is_loopback(headers) {
-        let port = origin::effective_authority(headers)
-            .and_then(|authority| origin::split_authority(&authority).1.map(str::to_owned));
-        std::borrow::Cow::Owned(loopback_csp(port.as_deref()))
-    } else {
-        std::borrow::Cow::Borrowed(STRICT_UI_CSP)
-    }
-}
+use crate::middleware::{
+    LoginRateLimiter, js_asset, login_rate_limit, red_metrics_middleware,
+    security_headers_middleware, with_capacity_limits, with_observability_and_security,
+    with_observability_layers, with_post_guards,
+};
 
 /// Shared state for embedded Web UI and SSE handlers.
 #[derive(Clone)]
@@ -100,9 +46,6 @@ pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
 
 /// Mounts the embedded Web UI, SSE event stream, `/health/live`, `/health/ready`,
 /// optional `/metrics`, and low-cardinality RED metrics middleware onto `api_router`.
-// Route assembly reads top-down (layer ordering is load-bearing); splitting
-// it across helpers would scatter that ordering without simplifying any part.
-#[allow(clippy::too_many_lines)]
 pub fn mount_web_and_metrics(
     api_router: Router,
     api_state: ApiState,
@@ -127,67 +70,47 @@ pub fn mount_web_and_metrics(
     // auth wraps the capacity pool, so unauthenticated floods never reach it.
     // Login submit alone is rate-limited (5 attempts/minute, 4 concurrent,
     // 5s) so credential spraying stays cheap to reject.
-    let login_submit = Router::new()
-        .route("/auth/github", get(oauth::github_authorize))
-        .route("/auth/device/code", post(oauth::device_code))
-        .with_state(auth_state.clone())
-        .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
-        .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
-        .route_layer(
-            ServiceBuilder::new()
-                .layer(HandleErrorLayer::new(handle_tower_error))
-                .layer(LoadShedLayer::new())
-                .layer(ConcurrencyLimitLayer::new(4))
-                .layer(TimeoutLayer::new(Duration::from_secs(5))),
+    let login_submit = with_observability_and_security(
+        with_capacity_limits(
+            with_post_guards(
+                Router::new()
+                    .route("/auth/github", get(oauth::github_authorize))
+                    .route("/auth/device/code", post(oauth::device_code))
+                    .with_state(auth_state.clone()),
+            ),
+            4,
+            Some(Duration::from_secs(5)),
         )
-        .route_layer(middleware::from_fn_with_state(
+        .route_layer(axum_mw::from_fn_with_state(
             LoginRateLimiter::new(),
             login_rate_limit,
-        ))
-        .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([
-            header::AUTHORIZATION,
-            header::COOKIE,
-        ]))
-        .route_layer(middleware::from_fn(request_id_middleware))
-        .route_layer(middleware::from_fn(security_headers_middleware));
+        )),
+    );
 
-    let login_routes = Router::new()
-        .route("/ui/login", get(auth::login_page))
-        .route("/ui/logout", post(auth::logout))
-        .route("/auth/github/callback", get(oauth::github_callback))
-        .route("/auth/device", get(oauth::device_page))
-        .route("/auth/device/approve", post(oauth::device_approve))
-        .route("/auth/device/token", post(oauth::device_token))
-        .route("/auth/logout", post(oauth::bearer_logout))
-        .route("/auth/tenant/switch", post(oauth::tenant_switch))
-        .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
-        .route(
-            "/auth/llm/connections/{id}/relogin",
-            post(llm_auth::relogin),
-        )
-        .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
-        .route(
-            "/ui/login.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../templates/login.js"),
-                )
-            }),
-        )
-        .with_state(auth_state.clone())
-        .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
-        .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
-        .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([
-            header::AUTHORIZATION,
-            header::COOKIE,
-        ]))
-        .route_layer(middleware::from_fn(request_id_middleware))
-        .route_layer(middleware::from_fn(security_headers_middleware))
-        .merge(login_submit)
-        .layer(middleware::from_fn(origin::canonical_loopback_redirect));
+    let login_routes = with_observability_and_security(with_post_guards(
+        Router::new()
+            .route("/ui/login", get(auth::login_page))
+            .route("/ui/logout", post(auth::logout))
+            .route("/auth/github/callback", get(oauth::github_callback))
+            .route("/auth/device", get(oauth::device_page))
+            .route("/auth/device/approve", post(oauth::device_approve))
+            .route("/auth/device/token", post(oauth::device_token))
+            .route("/auth/logout", post(oauth::bearer_logout))
+            .route("/auth/tenant/switch", post(oauth::tenant_switch))
+            .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
+            .route(
+                "/auth/llm/connections/{id}/relogin",
+                post(llm_auth::relogin),
+            )
+            .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
+            .route(
+                "/ui/login.js",
+                js_asset(include_str!("../templates/login.js")),
+            )
+            .with_state(auth_state.clone()),
+    ))
+    .merge(login_submit)
+    .layer(axum_mw::from_fn(origin::canonical_loopback_redirect));
 
     let web_state = WebState {
         api: api_state.clone(),
@@ -197,92 +120,71 @@ pub fn mount_web_and_metrics(
 
     // SSE is exempt from the per-request timeout (streams run until the run
     // closes) but still shares bounded concurrency/load-shedding, and auth.
-    let sse_routes = Router::new()
-        .route("/ui/events", get(sse::stream_runs))
-        .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
-        .with_state(web_state.clone())
-        .route_layer(
-            ServiceBuilder::new()
-                .layer(HandleErrorLayer::new(handle_tower_error))
-                .layer(LoadShedLayer::new())
-                .layer(ConcurrencyLimitLayer::new(max_concurrency)),
-        );
+    let sse_routes = with_capacity_limits(
+        Router::new()
+            .route("/ui/events", get(sse::stream_runs))
+            .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
+            .with_state(web_state.clone()),
+        max_concurrency,
+        None,
+    );
 
-    let ui_routes = Router::new()
-        .route("/ui", get(ui::index))
-        .route("/ui/csrf", get(auth::csrf_endpoint))
-        .route(
-            "/ui/workflows",
-            get(ui::workflows).post(ui::create_workflow),
-        )
-        .route("/ui/workflows/new", get(ui::workflow_new))
-        .route("/ui/workflows/validate", post(ui::workflow_validate))
-        .route(
-            "/ui/workflows/snapshots/{sha256}",
-            get(ui::workflow_snapshot),
-        )
-        .route("/ui/workflows/{workflow_id}", get(ui::workflow_detail))
-        .route("/ui/workflows/{workflow_id}/edit", get(ui::workflow_edit))
-        .route(
-            "/ui/workflows/{workflow_id}/revisions",
-            post(ui::create_workflow_revision),
-        )
-        .route(
-            "/ui/workflows/{workflow_id}/delete",
-            post(ui::delete_workflow),
-        )
-        .route("/ui/llm-providers", get(ui::list_llm_providers))
-        .route(
-            "/ui/llm-providers/{id}/disconnect",
-            post(ui::disconnect_llm_provider),
-        )
-        .route(
-            "/ui/llm-providers/{id}/enabled",
-            post(ui::set_llm_provider_enabled),
-        )
-        .route(
-            "/ui/workflow-editor.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../templates/workflow-editor.js"),
+    let ui_routes = with_observability_layers(with_capacity_limits(
+        with_post_guards(
+            Router::new()
+                .route("/ui", get(ui::index))
+                .route("/ui/csrf", get(auth::csrf_endpoint))
+                .route(
+                    "/ui/workflows",
+                    get(ui::workflows).post(ui::create_workflow),
                 )
-            }),
-        )
-        .route(
-            "/ui/dashboard.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../templates/dashboard.js"),
+                .route("/ui/workflows/new", get(ui::workflow_new))
+                .route("/ui/workflows/validate", post(ui::workflow_validate))
+                .route(
+                    "/ui/workflows/snapshots/{sha256}",
+                    get(ui::workflow_snapshot),
                 )
-            }),
-        )
-        .route("/ui/runs/{run_id}/pipeline", get(ui::pipeline))
-        .route("/ui/runs/{run_id}", get(ui::run_detail))
-        .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
-        .with_state(web_state)
-        .route_layer(middleware::from_fn(auth::reject_cross_origin_post))
-        .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
-        .route_layer(
-            ServiceBuilder::new()
-                .layer(HandleErrorLayer::new(handle_tower_error))
-                .layer(LoadShedLayer::new())
-                .layer(ConcurrencyLimitLayer::new(max_concurrency))
-                .layer(TimeoutLayer::new(request_timeout)),
-        )
-        .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([
-            header::AUTHORIZATION,
-            header::COOKIE,
-        ]))
-        .route_layer(middleware::from_fn(request_id_middleware))
-        .merge(sse_routes)
-        .route_layer(middleware::from_fn_with_state(
-            auth_state,
-            auth::require_ui_auth,
-        ))
-        .route_layer(middleware::from_fn(security_headers_middleware));
+                .route("/ui/workflows/{workflow_id}", get(ui::workflow_detail))
+                .route("/ui/workflows/{workflow_id}/edit", get(ui::workflow_edit))
+                .route(
+                    "/ui/workflows/{workflow_id}/revisions",
+                    post(ui::create_workflow_revision),
+                )
+                .route(
+                    "/ui/workflows/{workflow_id}/delete",
+                    post(ui::delete_workflow),
+                )
+                .route("/ui/llm-providers", get(ui::list_llm_providers))
+                .route(
+                    "/ui/llm-providers/{id}/disconnect",
+                    post(ui::disconnect_llm_provider),
+                )
+                .route(
+                    "/ui/llm-providers/{id}/enabled",
+                    post(ui::set_llm_provider_enabled),
+                )
+                .route(
+                    "/ui/workflow-editor.js",
+                    js_asset(include_str!("../templates/workflow-editor.js")),
+                )
+                .route(
+                    "/ui/dashboard.js",
+                    js_asset(include_str!("../templates/dashboard.js")),
+                )
+                .route("/ui/runs/{run_id}/pipeline", get(ui::pipeline))
+                .route("/ui/runs/{run_id}", get(ui::run_detail))
+                .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
+                .with_state(web_state),
+        ),
+        max_concurrency,
+        Some(request_timeout),
+    ))
+    .merge(sse_routes)
+    .route_layer(axum_mw::from_fn_with_state(
+        auth_state,
+        auth::require_ui_auth,
+    ))
+    .route_layer(axum_mw::from_fn(security_headers_middleware));
 
     let mut misc_routes = Router::new()
         .route("/", get(|| async { Redirect::to("/ui") }))
@@ -291,67 +193,13 @@ pub fn mount_web_and_metrics(
     if let Some(handle) = metrics_handle {
         misc_routes = misc_routes.route("/metrics", get(prometheus_metrics).with_state(handle));
     }
-    let misc_routes = misc_routes
-        .route_layer(middleware::from_fn(security_headers_middleware))
-        .route_layer(TraceLayer::new_for_http().make_span_with(make_http_span))
-        .route_layer(SetSensitiveRequestHeadersLayer::new([
-            header::AUTHORIZATION,
-            header::COOKIE,
-        ]))
-        .route_layer(middleware::from_fn(request_id_middleware));
+    let misc_routes = with_observability_and_security(misc_routes);
 
     api_router
         .merge(misc_routes)
         .merge(ui_routes)
         .merge(login_routes)
-        .route_layer(middleware::from_fn(red_metrics_middleware))
-}
-
-/// Fixed-window, **per-pod** login throttle: at most 5 submits per peer key per
-/// minute, keyed by the peer address (`unknown` when the connection has no peer
-/// info, e.g. in-process tests). State is in-memory per process/router (not
-/// shared across replicas behind a load balancer) and bounded by window expiry.
-#[derive(Clone, Default)]
-struct LoginRateLimiter {
-    attempts: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
-}
-
-impl LoginRateLimiter {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn allowed(&self, key: &str) -> bool {
-        let now = Instant::now();
-        let mut attempts = self
-            .attempts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Evict expired windows so the map stays bounded by active peers
-        // rather than every IP ever seen.
-        attempts.retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(60));
-        let entry = attempts.entry(key.to_owned()).or_insert((now, 0));
-        entry.1 = entry.1.saturating_add(1);
-        entry.1 <= 5
-    }
-}
-
-async fn login_rate_limit(
-    State(limiter): State<LoginRateLimiter>,
-    req: Request,
-    next: Next,
-) -> Response {
-    // Key by IP only: `SocketAddr::to_string()` includes the ephemeral
-    // source port, which would give every connection its own bucket.
-    let key = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map_or_else(|| "unknown".to_owned(), |info| info.0.ip().to_string());
-    if limiter.allowed(&key) {
-        next.run(req).await
-    } else {
-        (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests").into_response()
-    }
+        .route_layer(axum_mw::from_fn(red_metrics_middleware))
 }
 
 async fn prometheus_metrics(State(handle): State<PrometheusHandle>) -> Response {
@@ -363,52 +211,15 @@ async fn prometheus_metrics(State(handle): State<PrometheusHandle>) -> Response 
     res
 }
 
-async fn security_headers_middleware(req: Request, next: Next) -> Response {
-    let csp = csp_for_request(req.headers());
-    let mut res = next.run(req).await;
-    let headers = res.headers_mut();
-    // `csp` interpolates only a numeric port into fixed literals, so it is
-    // always a valid header value; fall back to the strict policy if not.
-    let csp_value = HeaderValue::try_from(csp.as_ref())
-        .unwrap_or_else(|_| HeaderValue::from_static(STRICT_UI_CSP));
-    headers.insert(CSP_HEADER.clone(), csp_value);
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        X_CONTENT_TYPE_OPTIONS.clone(),
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        REFERRER_POLICY.clone(),
-        HeaderValue::from_static("no-referrer"),
-    );
-    res
-}
-
-/// Records low-cardinality RED metrics (`method`, `route` template, `status_class`).
-async fn red_metrics_middleware(req: Request, next: Next) -> Response {
-    let method = req.method().as_str().to_owned();
-    let route = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
-    let start = Instant::now();
-    let res = next.run(req).await;
-    let status_class = match res.status().as_u16() {
-        200..=299 => "2xx",
-        300..=399 => "3xx",
-        400..=499 => "4xx",
-        500..=599 => "5xx",
-        _ => "other",
-    };
-    metrics::counter!("factory_http_requests_total", "method" => method.clone(), "route" => route.clone(), "status_class" => status_class).increment(1);
-    metrics::histogram!("factory_http_request_duration_seconds", "method" => method, "route" => route).record(start.elapsed().as_secs_f64());
-    res
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
     use super::*;
+    use crate::middleware::{CSP_HEADER, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, loopback_csp};
     use async_trait::async_trait;
+    use axum::extract::Request;
     use chrono::{DateTime, TimeZone, Utc};
     use factory_api::auth::{LoginAllowlist, hash_session_token};
     use factory_core::identity::{
@@ -519,15 +330,15 @@ mod tests {
             .route("/ui/login", get(auth::login_page))
             .route("/ui/logout", post(auth::logout))
             .with_state(auth_state.clone())
-            .route_layer(middleware::from_fn(security_headers_middleware));
+            .route_layer(axum_mw::from_fn(security_headers_middleware));
         Router::new()
             .route("/ui", get(|| async { "ok" }))
             .route("/ui/dashboard.js", get(|| async { "//js" }))
-            .route_layer(middleware::from_fn_with_state(
+            .route_layer(axum_mw::from_fn_with_state(
                 auth_state,
                 auth::require_ui_auth,
             ))
-            .route_layer(middleware::from_fn(security_headers_middleware))
+            .route_layer(axum_mw::from_fn(security_headers_middleware))
             .merge(login_routes)
     }
 
@@ -669,12 +480,15 @@ mod tests {
         // exact port (no `:*` wildcard some engines ignore) plus scheme
         // sources for engines that mishandle IP-literal host sources.
         assert!(
-            loopback_8888.contains("form-action 'self' http://127.0.0.1:8888 http://localhost:8888")
+            loopback_8888
+                .contains("form-action 'self' http://127.0.0.1:8888 http://localhost:8888")
         );
         assert!(loopback_8888.contains("http: https:; frame-ancestors"));
         assert!(!loopback_8888.contains(":*"));
         // No explicit port in the authority: sources carry no port suffix.
-        assert!(loopback_csp(None).contains("form-action 'self' http://127.0.0.1 http://localhost"));
+        assert!(
+            loopback_csp(None).contains("form-action 'self' http://127.0.0.1 http://localhost")
+        );
         // script/connect stay host-exact: no bare scheme sources there.
         assert!(!loopback_8888.contains("script-src 'self' http: https:"));
         assert!(!loopback_8888.contains("connect-src 'self' http: https:"));
@@ -839,7 +653,7 @@ mod tests {
         let app = Router::new()
             .route("/ui/csrf", get(auth::csrf_endpoint))
             .route("/ui/workflows/validate", post(ui::workflow_validate))
-            .route_layer(middleware::from_fn_with_state(
+            .route_layer(axum_mw::from_fn_with_state(
                 auth_state,
                 auth::require_ui_auth,
             ));
@@ -913,7 +727,7 @@ mod tests {
         // `ConnectInfo` ("unknown") shared one bucket across all users.
         let app = Router::new()
             .route("/ui/login", post(|| async { "ok" }))
-            .route_layer(middleware::from_fn_with_state(
+            .route_layer(axum_mw::from_fn_with_state(
                 LoginRateLimiter::new(),
                 login_rate_limit,
             ));
