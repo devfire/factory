@@ -25,6 +25,36 @@ fn redaction_longest_first_and_json_keys() {
 }
 
 #[test]
+fn bedrock_routes_and_scope() {
+    use crate::proxy::pricing::pricing_for;
+    // OpenAI-compatible Bedrock surface only (Phase 3): native
+    // InvokeModel routes are not exposed to the sandbox.
+    assert!(Provider::Bedrock.route_allowed(
+        &axum::http::Method::POST,
+        "openai/v1/chat/completions",
+        None
+    ));
+    assert!(!Provider::Bedrock.route_allowed(
+        &axum::http::Method::POST,
+        "model/amazon.nova-pro-v1:0/invoke",
+        None
+    ));
+    assert_eq!(Provider::from_kind_str("bedrock"), Some(Provider::Bedrock));
+    let (providers, model) =
+        resolve_grant_scope(Some("bedrock/amazon.nova-pro-v1:0"), &[Provider::Bedrock])
+            .expect("bedrock scoped");
+    assert_eq!(providers, vec![Provider::Bedrock]);
+    assert_eq!(model.as_deref(), Some("amazon.nova-pro-v1:0"));
+    assert!(matches!(
+        resolve_grant_scope(Some("bedrock/amazon.nova-pro-v1:0"), &[Provider::OpenAi]),
+        Err(GrantScopeError::UnboundProvider { provider: Provider::Bedrock, .. })
+    ));
+    // Bedrock model ids price from the table.
+    assert!(pricing_for("amazon.nova-pro-v1:0").is_some());
+    assert!(pricing_for("anthropic.claude-sonnet-4-5").is_some());
+}
+
+#[test]
 fn grant_scope_pins_prefixed_provider_and_model() {
     let available = vec![Provider::Anthropic, Provider::OpenRouter];
     let (providers, model) = resolve_grant_scope(

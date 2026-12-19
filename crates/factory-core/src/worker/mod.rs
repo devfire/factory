@@ -103,9 +103,12 @@ impl Worker {
     pub fn with_llm_execution(
         mut self,
         store: Arc<dyn crate::llm_provider::LlmProviderStore>,
-        ring: Arc<crate::llm_crypto::SecretDecryptionRing>,
+        ring: Option<Arc<crate::llm_crypto::SecretDecryptionRing>>,
+        federated: Option<Arc<dyn crate::llm_provider::CredentialSource>>,
     ) -> Self {
-        self.deps.llm = Some(Arc::new(llm_credentials::LlmExecutionDeps::new(store, ring)));
+        self.deps.llm = Some(Arc::new(llm_credentials::LlmExecutionDeps::new(
+            store, ring, federated,
+        )));
         self
     }
 

@@ -17,14 +17,60 @@ pub enum Provider {
     OpenAi,
     OpenRouter,
     Google,
+    Bedrock,
+}
+
+/// Short-lived federated AWS credentials for one Bedrock grant
+/// (issue #52 Phase 3): materialized per task via `sts:AssumeRole`,
+/// SigV4-signing every upstream request. Never persisted worker-side.
+#[derive(Clone)]
+pub struct BedrockAuth {
+    pub access_key_id: String,
+    pub secret_access_key: SecretString,
+    pub session_token: Option<SecretString>,
+    pub region: String,
+}
+
+impl std::fmt::Debug for BedrockAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BedrockAuth")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &REDACTED)
+            .field("session_token", &REDACTED)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
+impl BedrockAuth {
+    /// Every secret-bearing value, for per-task output redaction.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut values = vec![self.secret_access_key.expose_secret().to_owned()];
+        if let Some(token) = &self.session_token {
+            values.push(token.expose_secret().to_owned());
+        }
+        values
+    }
+
+    /// Core caller credentials for `SigV4` signing.
+    #[must_use]
+    pub fn caller_credentials(&self) -> factory_core::llm_bedrock::AwsCallerCredentials {
+        factory_core::llm_bedrock::AwsCallerCredentials {
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: self.secret_access_key.clone(),
+            session_token: self.session_token.clone(),
+        }
+    }
 }
 
 impl Provider {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Anthropic,
         Self::OpenAi,
         Self::OpenRouter,
         Self::Google,
+        Self::Bedrock,
     ];
 
     /// Path segment identifying this provider in proxy URLs (`/<segment>/...`).
@@ -35,6 +81,7 @@ impl Provider {
             Self::OpenAi => "openai",
             Self::OpenRouter => "openrouter",
             Self::Google => "google",
+            Self::Bedrock => "bedrock",
         }
     }
 
@@ -50,6 +97,7 @@ impl Provider {
             Self::OpenAi => 1,
             Self::OpenRouter => 2,
             Self::Google => 3,
+            Self::Bedrock => 4,
         }
     }
 
@@ -63,6 +111,7 @@ impl Provider {
             "openai" => Some(Self::OpenAi),
             "openrouter" => Some(Self::OpenRouter),
             "google" | "gemini" => Some(Self::Google),
+            "bedrock" => Some(Self::Bedrock),
             _ => None,
         }
     }
@@ -75,6 +124,9 @@ impl Provider {
             Self::OpenAi => "OPENAI_API_KEY",
             Self::OpenRouter => "OPENROUTER_API_KEY",
             Self::Google => "GEMINI_API_KEY",
+            // No env-global key: Bedrock tenant connections are
+            // federated per task (Phase 3); `from_env` skips Bedrock.
+            Self::Bedrock => "",
         }
     }
 
@@ -86,6 +138,11 @@ impl Provider {
             Self::OpenAi => "https://api.openai.com",
             Self::OpenRouter => "https://openrouter.ai",
             Self::Google => "https://generativelanguage.googleapis.com",
+            // Region-specific in practice (`bedrock-runtime.<region>…`);
+            // tenant configs carry their region's URL. This default is
+            // only the placeholder for env-global construction, which
+            // Bedrock never takes.
+            Self::Bedrock => "https://bedrock-runtime.us-east-1.amazonaws.com",
         }
     }
 
@@ -97,6 +154,10 @@ impl Provider {
             Self::OpenAi => "/v1",
             Self::OpenRouter => "/api/v1",
             Self::Google => "/v1beta",
+            // Bedrock Runtime's OpenAI-compatible surface lives under
+            // `/openai/v1`; omp speaks OpenAI dialect to the proxy and
+            // the proxy SigV4-signs it through verbatim.
+            Self::Bedrock => "/openai/v1",
         }
     }
 
@@ -136,6 +197,10 @@ impl Provider {
                             || Self::is_openrouter_models_route(rest)))
             }
             Self::Google => Self::google_route(method, rest, query),
+            Self::Bedrock => {
+                (post && rest == "openai/v1/chat/completions")
+                    || Self::is_models_route(rest, "openai/v1/models", get)
+            }
         }
     }
 
@@ -243,6 +308,7 @@ impl Provider {
                 | "x-api-key"
                 | "x-goog-api-key"
                 | "api-key"
+                | "x-amz-security-token"
                 | "cookie"
         )
     }
@@ -268,6 +334,10 @@ impl Provider {
                     headers.insert(HeaderName::from_static("x-goog-api-key"), v);
                 }
             }
+            // Bedrock authenticates by SigV4, computed per request in
+            // the proxy server (depends on method/URL/body/time) — no
+            // static header injection here.
+            Self::Bedrock => {}
         }
     }
 }
@@ -278,6 +348,22 @@ pub struct ProviderConfig {
     pub provider: Provider,
     pub upstream_base: Url,
     pub api_key: SecretString,
+    /// Federated Bedrock credentials (Phase 3); `None` for every
+    /// bearer-key provider.
+    pub bedrock: Option<BedrockAuth>,
+}
+
+impl ProviderConfig {
+    /// All secret-bearing values (api key + federated components), for
+    /// per-task output redaction.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut values = vec![self.api_key.expose_secret().to_owned()];
+        if let Some(bedrock) = &self.bedrock {
+            values.extend(bedrock.secret_values());
+        }
+        values
+    }
 }
 
 impl std::fmt::Debug for ProviderConfig {
@@ -286,6 +372,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("provider", &self.provider)
             .field("upstream_base", &self.upstream_base.as_str())
             .field("api_key", &REDACTED)
+            .field("bedrock", &self.bedrock)
             .finish()
     }
 }
@@ -296,6 +383,8 @@ impl ProviderConfig {
     pub fn from_env() -> Vec<Self> {
         Provider::ALL
             .iter()
+            // Bedrock has no env-global key (federated per tenant, Phase 3).
+            .filter(|&&provider| provider != Provider::Bedrock)
             .filter_map(|&provider| {
                 let key = std::env::var(provider.env_var()).ok()?;
                 if key.trim().is_empty() {
@@ -306,6 +395,7 @@ impl ProviderConfig {
                     provider,
                     upstream_base,
                     api_key: SecretString::from(key),
+                    bedrock: None,
                 })
             })
             .collect()

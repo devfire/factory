@@ -175,9 +175,13 @@ fn build_http_router(
         );
     }
     let llm_enrollments = Arc::new(
-        factory_core::llm_provider::LlmEnrollmentRegistry::new().register(Arc::new(
-            factory_api::llm_openrouter::OpenRouterEnrollment::new(),
-        )),
+        factory_core::llm_provider::LlmEnrollmentRegistry::new()
+            .register(Arc::new(
+                factory_api::llm_openrouter::OpenRouterEnrollment::new(),
+            ))
+            .register(Arc::new(
+                factory_core::llm_bedrock::BedrockEnrollment,
+            )),
     );
     let state = ApiState {
         run_store: store.clone(),
@@ -238,6 +242,20 @@ fn build_worker(
         })
         .transpose()?;
     let llm_ring = llm_ring.map(Arc::new);
+
+    // Bedrock federation (issue #52 Phase 3): the deployment AWS
+    // identity allowed to AssumeRole tenant roles. Unset => federated
+    // connections fail closed per task (no stored secret to decrypt).
+    let federated_source: Option<
+        Arc<dyn factory_core::llm_provider::CredentialSource>,
+    > = sts_caller_from_env()?.map(|(caller, region)| {
+        info!(
+            region = %region,
+            "STS AssumeRole federation enabled for tenant Bedrock connections"
+        );
+        Arc::new(factory_harness::BedrockFederatedSource::new(caller, region))
+            as Arc<dyn factory_core::llm_provider::CredentialSource>
+    });
 
     let mut bwrap_cfg = BubblewrapConfig {
         bwrap_bin: opts.bwrap_bin,
@@ -318,10 +336,39 @@ fn build_worker(
         Arc::new(BubblewrapRunner::new(bwrap_cfg)),
         clock,
     );
-    if let Some(ring) = llm_ring {
-        worker = worker.with_llm_execution(store, ring);
+    if llm_ring.is_some() || federated_source.is_some() {
+        worker = worker.with_llm_execution(store, llm_ring, federated_source);
     }
     Ok((worker, wid))
+}
+
+/// Deployment AWS caller credentials for Bedrock STS federation
+/// (`FACTORY_AWS_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY` [/ `_SESSION_TOKEN`],
+/// region `FACTORY_AWS_REGION`, default `us-east-1`). Partial
+/// configuration is a hard error, never a silent half-identity.
+fn sts_caller_from_env() -> anyhow::Result<
+    Option<(factory_core::llm_bedrock::AwsCallerCredentials, String)>,
+> {
+    let id = std::env::var("FACTORY_AWS_ACCESS_KEY_ID").ok();
+    let secret = std::env::var("FACTORY_AWS_SECRET_ACCESS_KEY").ok();
+    let token = std::env::var("FACTORY_AWS_SESSION_TOKEN").ok();
+    match (id, secret) {
+        (Some(id), Some(secret)) if !id.trim().is_empty() && !secret.trim().is_empty() => {
+            let region = std::env::var("FACTORY_AWS_REGION")
+                .ok()
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| "us-east-1".to_owned());
+            Ok(Some((
+                factory_core::llm_bedrock::AwsCallerCredentials::new(id, secret, token),
+                region,
+            )))
+        }
+        (None, None) if token.is_none() => Ok(None),
+        _ => anyhow::bail!(
+            "FACTORY_AWS_ACCESS_KEY_ID and FACTORY_AWS_SECRET_ACCESS_KEY must be set together \
+             (FACTORY_AWS_SESSION_TOKEN alone is not a caller identity)"
+        ),
+    }
 }
 
 /// Whether deployment-global env LLM provider keys are explicitly trusted.

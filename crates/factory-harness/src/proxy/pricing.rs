@@ -69,6 +69,26 @@ const PRICING_TABLE: &[(&str, ModelPricing)] = &[
         price(1_250_000, 10_000_000, 125_000, 1_250_000),
     ),
     ("gemini-2.0-flash", price(100_000, 400_000, 25_000, 100_000)),
+    // Bedrock (same list prices as direct Anthropic for Claude;
+    // Nova: pro $0.80/$3.20, lite $0.06/$0.24, micro $0.035/$0.14).
+    (
+        "anthropic.claude-sonnet-4-5",
+        price(3_000_000, 15_000_000, 300_000, 3_750_000),
+    ),
+    (
+        "anthropic.claude-opus-4-5",
+        price(5_000_000, 25_000_000, 500_000, 6_250_000),
+    ),
+    (
+        "anthropic.claude-haiku-4-5",
+        price(1_000_000, 5_000_000, 100_000, 1_250_000),
+    ),
+    ("amazon.nova-pro-v1:0", price(800_000, 3_200_000, 800_000, 800_000)),
+    ("amazon.nova-lite-v1:0", price(60_000, 240_000, 60_000, 60_000)),
+    (
+        "amazon.nova-micro-v1:0",
+        price(35_000, 140_000, 35_000, 35_000),
+    ),
 ];
 
 /// Strips a trailing dated-snapshot suffix (`-20250929`, `-2025-09-29`)
@@ -130,7 +150,9 @@ pub(crate) fn price_usage_micros(
     };
     let (uncached_input, billable_output) = match provider {
         Provider::Anthropic => (usage.input_tokens, usage.output_tokens),
-        Provider::OpenAi | Provider::OpenRouter => (
+        Provider::OpenAi | Provider::OpenRouter | Provider::Bedrock => (
+            // Bedrock's OpenAI-compatible usage mirrors OpenAI's
+            // (prompt tokens include the cached subset).
             usage.input_tokens.saturating_sub(usage.cache_read_tokens),
             usage.output_tokens,
         ),

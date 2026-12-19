@@ -15,7 +15,6 @@ use factory_core::model::{
     NetworkAccess, TaskOutcome, WorkspaceMode,
 };
 use factory_core::ports::HarnessRunner;
-use secrecy::ExposeSecret as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -252,6 +251,43 @@ impl HarnessRunner for BubblewrapRunner {
                     // not bind — never the reverse (issue #52 Phase 2).
                     let mut merged: Vec<ProviderConfig> = Vec::new();
                     for offer in &req.llm_credentials {
+                        // Federated Bedrock (Phase 3): region-scoped
+                        // runtime upstream + SigV4 credentials; the
+                        // api_key slot stays empty (no bearer key).
+                        if let Some(federated) = &offer.federated {
+                            let provider = Provider::Bedrock;
+                            if merged.iter().any(|c| c.provider == provider) {
+                                tracing::warn!(
+                                    provider = %provider,
+                                    "duplicate tenant credential for provider; keeping the first"
+                                );
+                                continue;
+                            }
+                            match url::Url::parse(&format!(
+                                "https://bedrock-runtime.{}.amazonaws.com",
+                                federated.region
+                            )) {
+                                Ok(upstream_base) => merged.push(ProviderConfig {
+                                    provider,
+                                    upstream_base,
+                                    api_key: secrecy::SecretString::from(String::new()),
+                                    bedrock: Some(crate::proxy::BedrockAuth {
+                                        access_key_id: federated.access_key_id.clone(),
+                                        secret_access_key: federated.secret_access_key.clone(),
+                                        session_token: federated.session_token.clone(),
+                                        region: federated.region.clone(),
+                                    }),
+                                }),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        provider = %provider,
+                                        error = %err,
+                                        "skipping tenant credential with invalid bedrock upstream"
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         match Provider::from_kind_str(offer.kind.as_str()) {
                             Some(provider) if !merged.iter().any(|c| c.provider == provider) => {
                                 match url::Url::parse(provider.default_upstream()) {
@@ -259,6 +295,7 @@ impl HarnessRunner for BubblewrapRunner {
                                         provider,
                                         upstream_base,
                                         api_key: offer.secret.clone(),
+                                        bedrock: None,
                                     }),
                                     Err(err) => {
                                         tracing::warn!(
@@ -383,7 +420,7 @@ impl HarnessRunner for BubblewrapRunner {
                     // the task — never a worker-global list.
                     redaction_secrets = grant_configs
                         .iter()
-                        .map(|c| c.api_key.expose_secret().to_owned())
+                        .flat_map(ProviderConfig::secret_values)
                         .collect();
                     redaction_secrets.push(guard.token().to_owned());
                     models_yml_path = Some(models_path);
@@ -397,9 +434,10 @@ impl HarnessRunner for BubblewrapRunner {
         // keys loaded once at runner construction.
         if let Some(providers) = &self.config.proxy_providers {
             for provider in providers {
-                let value = provider.api_key.expose_secret().to_owned();
-                if !value.is_empty() && !redaction_secrets.contains(&value) {
-                    redaction_secrets.push(value);
+                for value in provider.secret_values() {
+                    if !value.is_empty() && !redaction_secrets.contains(&value) {
+                        redaction_secrets.push(value);
+                    }
                 }
             }
         }

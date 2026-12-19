@@ -176,7 +176,11 @@ pub fn api_state_with_readiness(
         workflow_store: store.clone(),
         llm_provider_store: store,
         llm_enrollments: std::sync::Arc::new(
-            factory_core::llm_provider::LlmEnrollmentRegistry::new(),
+            factory_core::llm_provider::LlmEnrollmentRegistry::new()
+                .register(Arc::new(
+                    factory_api::llm_openrouter::OpenRouterEnrollment::new(),
+                ))
+                .register(Arc::new(factory_core::llm_bedrock::BedrockEnrollment)),
         ),
         secret_sealer: None,
         clock: Arc::new(FixedClock),

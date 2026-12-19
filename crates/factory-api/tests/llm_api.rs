@@ -273,4 +273,90 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
         .as_str()
         .unwrap()
         .contains("factory-test"));
+
+    // Bedrock federation enrollment (Phase 3): secret-less row,
+    // Factory-generated external_id, config validated; member 403.
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/v1/llm-providers/bedrock/enroll",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "display_name": "Bedrock prod",
+            "config": {
+                "role_arn": "arn:aws:iam::123456789012:role/factory-bedrock",
+                "region": "eu-west-1"
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["has_secret"], false);
+    assert_eq!(body["config_json"]["region"], "eu-west-1");
+    assert!(
+        body["config_json"]["external_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("factory-"),
+        "external_id generated: {body}"
+    );
+    let bedrock_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/v1/llm-providers/bedrock/enroll",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "config": {"role_arn": "not-an-arn", "region": "eu-west-1"}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/v1/llm-providers/openrouter/enroll",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({"config": {}})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "interactive kind via /auth only");
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/v1/llm-providers/bedrock/enroll",
+        carol_token,
+        Some(serde_json::json!({
+            "config": {
+                "role_arn": "arn:aws:iam::123456789012:role/factory-bedrock",
+                "region": "eu-west-1"
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "member enroll is 403");
+
+    // Patching bedrock config revalidates.
+    let (status, body) = request(
+        &app,
+        "PATCH",
+        &format!("/v1/llm-providers/{bedrock_id}"),
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "config_json": {
+                "role_arn": "arn:aws:iam::123456789012:role/factory-bedrock",
+                "region": "us-east-1",
+                "external_id": "factory-fixed"
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["config_json"]["region"], "us-east-1");
 }

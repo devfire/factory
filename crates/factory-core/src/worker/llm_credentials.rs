@@ -29,11 +29,55 @@ pub(crate) struct LlmExecutionDeps {
 impl LlmExecutionDeps {
     pub(super) fn new(
         store: Arc<dyn LlmProviderStore>,
-        ring: Arc<SecretDecryptionRing>,
+        stored_ring: Option<Arc<SecretDecryptionRing>>,
+        federated: Option<Arc<dyn crate::llm_provider::CredentialSource>>,
     ) -> Self {
         Self {
             store,
-            source: Arc::new(StoredSecretCredentialSource::new(ring)),
+            source: Arc::new(CompositeCredentialSource {
+                stored: stored_ring.map(|ring| {
+                    Arc::new(StoredSecretCredentialSource::new(ring))
+                        as Arc<dyn crate::llm_provider::CredentialSource>
+                }),
+                federated,
+            }),
+        }
+    }
+}
+
+/// Dispatches resolve by connection shape: ciphertext rows decrypt via
+/// the worker ring (stored-secret kinds); rows without ciphertext are
+/// federation connections materialized per task (Phase 3). A missing
+/// leg fails closed for that shape.
+struct CompositeCredentialSource {
+    stored: Option<Arc<dyn crate::llm_provider::CredentialSource>>,
+    federated: Option<Arc<dyn crate::llm_provider::CredentialSource>>,
+}
+
+#[async_trait::async_trait]
+impl crate::llm_provider::CredentialSource for CompositeCredentialSource {
+    async fn resolve(
+        &self,
+        conn: &LlmProviderConnection,
+    ) -> Result<
+        crate::llm_provider::ResolvedCredential,
+        crate::llm_provider::CredentialResolveError,
+    > {
+        use crate::llm_provider::CredentialResolveError;
+        let source = if conn.secret_encrypted.is_some() {
+            self.stored.as_ref()
+        } else {
+            self.federated.as_ref()
+        };
+        match source {
+            Some(source) => source.resolve(conn).await,
+            None => Err(CredentialResolveError::Failed {
+                reason: format!(
+                    "no credential source configured for connection {} kind {}",
+                    conn.id,
+                    conn.kind.as_str()
+                ),
+            }),
         }
     }
 }
@@ -58,6 +102,7 @@ pub(super) fn selector_provider_kind(model: &str) -> Option<&'static str> {
         "openai" => Some("openai"),
         "openrouter" => Some("openrouter"),
         "google" | "gemini" => Some("google"),
+        "bedrock" => Some("bedrock"),
         _ => None,
     }
 }
@@ -135,6 +180,7 @@ pub(super) async fn resolve_task_credentials(
             connection_id: conn.id,
             kind: conn.kind.clone(),
             secret: resolved.secret,
+            federated: resolved.federated,
         });
     }
     Ok((offers, clamp))

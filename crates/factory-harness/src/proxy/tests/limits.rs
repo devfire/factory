@@ -191,6 +191,7 @@ async fn request_count_cap_refuses_over_limit() {
         provider: Provider::OpenAi,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
     };
     let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
@@ -247,6 +248,7 @@ async fn concurrency_cap_refuses_parallel_overflow() {
         provider: Provider::OpenAi,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
     };
     let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
@@ -402,6 +404,7 @@ fn lifecycle_proxy(upstream_uri: &str) -> (CredentialProxy, ProviderConfig) {
         provider: Provider::OpenAi,
         upstream_base: Url::parse(upstream_uri).expect("upstream uri"),
         api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
     };
     (
         CredentialProxy::new().expect("proxy created"),

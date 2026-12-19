@@ -55,6 +55,7 @@ async fn omp_completes_through_credential_proxy() {
         provider: Provider::Anthropic,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
     };
     let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy

@@ -18,6 +18,7 @@ fn start_proxy(upstream: &MockServer) -> (CredentialProxy, TokenGuard, TaskSocke
         provider: Provider::OpenAi,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
     };
     let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy

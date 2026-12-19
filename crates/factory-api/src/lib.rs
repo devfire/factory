@@ -143,6 +143,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(identity::me))
         .routes(routes!(identity::revoke_user_sessions))
         .routes(routes!(identity::list_membership_audit))
+        .routes(routes!(handlers::llm_enroll::enroll_llm_provider))
         .routes(routes!(llm_providers::list_llm_providers))
         .routes(routes!(llm_providers::get_llm_provider))
         .routes(routes!(

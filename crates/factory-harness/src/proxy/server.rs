@@ -287,6 +287,42 @@ pub(crate) async fn process_request(
         upstream_headers.append(name.clone(), value.clone());
     }
     provider.inject_auth(&mut upstream_headers, &config.api_key);
+    // Bedrock (Phase 3): SigV4-sign with this grant's federated
+    // credentials — the signature covers method, URL (incl. query),
+    // headers, and body hash, so it can only be computed per request.
+    if provider == Provider::Bedrock {
+        let Some(bedrock) = &config.bedrock else {
+            return error_response(StatusCode::BAD_GATEWAY, "provider not configured");
+        };
+        let header_pairs: Vec<(String, String)> = upstream_headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+        let signed = factory_core::llm_bedrock::sigv4_sign_headers(
+            parts.method.as_str(),
+            &url,
+            &header_pairs,
+            &body_bytes,
+            &bedrock.caller_credentials(),
+            &bedrock.region,
+            "bedrock",
+            now,
+        );
+        for (name, value) in signed {
+            if let (Ok(header_name), Ok(header_value)) = (
+                axum::http::HeaderName::from_bytes(name.as_bytes()),
+                axum::http::HeaderValue::from_str(&value),
+            ) {
+                upstream_headers.insert(header_name, header_value);
+            }
+        }
+    }
 
     let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method");

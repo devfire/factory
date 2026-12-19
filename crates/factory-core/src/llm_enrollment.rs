@@ -55,6 +55,11 @@ impl LlmProviderKind {
     pub fn openrouter() -> Self {
         Self(Self::OPENROUTER.to_owned())
     }
+
+    #[must_use]
+    pub fn bedrock() -> Self {
+        Self(Self::BEDROCK.to_owned())
+    }
 }
 
 impl std::fmt::Display for LlmProviderKind {
@@ -204,6 +209,10 @@ impl LlmEnrollmentRegistry {
 pub struct ResolvedCredential {
     pub secret: SecretString,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Federated material (Bedrock-class, Phase 3): short-lived
+    /// `AssumeRole` credentials SigV4-signing the upstream request.
+    /// `secret` is empty for federated resolutions.
+    pub federated: Option<crate::llm_bedrock::FederatedCredential>,
 }
 
 impl std::fmt::Debug for ResolvedCredential {
@@ -211,6 +220,7 @@ impl std::fmt::Debug for ResolvedCredential {
         f.debug_struct("ResolvedCredential")
             .field("secret", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
+            .field("federated", &"[REDACTED]")
             .finish()
     }
 }
@@ -280,6 +290,7 @@ impl CredentialSource for StoredSecretCredentialSource {
         Ok(ResolvedCredential {
             secret: SecretString::from(secret),
             expires_at: conn.provider_expires_at,
+            federated: None,
         })
     }
 }

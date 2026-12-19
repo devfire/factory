@@ -21,6 +21,7 @@ async fn priced_tokens_become_authoritative_known_cost() {
         provider: Provider::Anthropic,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
     };
     let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
@@ -71,6 +72,7 @@ async fn unpriced_model_marks_cost_non_authoritative() {
         provider: Provider::OpenAi,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
     };
     let proxy = CredentialProxy::new().expect("proxy created");
     let mut guard = proxy
@@ -165,7 +167,7 @@ fn reconcile_never_lets_omp_undercut_proxy() {
         in_flight: 0,
         reported_cost_usd: CostUsd::ZERO,
         known_cost_usd: CostUsd::try_from_micros(known_micros).expect("cost"),
-        known_cost_by_provider: [CostUsd::ZERO; 4],
+        known_cost_by_provider: [CostUsd::ZERO; 5],
         tokens: TokenUsage::default(),
         cost_authoritative: authoritative,
     };

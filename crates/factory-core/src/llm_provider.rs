@@ -97,6 +97,9 @@ pub struct NewLlmProviderConnection {
 pub struct LlmProviderPatch {
     pub display_name: Option<String>,
     pub enabled: Option<bool>,
+    /// Non-secret provider config replacement (federation kinds;
+    /// validated against the kind's enrollment before patching).
+    pub config_json: Option<Value>,
     pub local_expires_at: Option<Option<DateTime<Utc>>>,
     pub spend_ceiling_micros_usd: Option<Option<i64>>,
 }

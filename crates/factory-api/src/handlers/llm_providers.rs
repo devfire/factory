@@ -9,7 +9,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use factory_core::identity::AuthContext;
-use factory_core::llm_provider::{LlmProviderBinding, LlmProviderConnection, LlmProviderPatch};
+use factory_core::llm_provider::{
+    LlmProviderBinding, LlmProviderConnection, LlmProviderPatch,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -27,6 +29,9 @@ pub struct LlmProviderResponse {
     pub display_name: String,
     pub key_label: Option<String>,
     pub account_label: Option<String>,
+    /// Non-secret provider config (federation `role_arn`/`region`/`external_id`);
+    /// never carries secret material by construction.
+    pub config_json: serde_json::Value,
     pub has_secret: bool,
     pub provider_expires_at: Option<DateTime<Utc>>,
     pub local_expires_at: Option<DateTime<Utc>>,
@@ -49,6 +54,7 @@ impl From<&LlmProviderConnection> for LlmProviderResponse {
             display_name: conn.display_name.clone(),
             key_label: conn.key_label.clone(),
             account_label: conn.account_label.clone(),
+            config_json: conn.config_json.clone(),
             has_secret: conn.has_secret(),
             provider_expires_at: conn.provider_expires_at,
             local_expires_at: conn.local_expires_at,
@@ -83,6 +89,10 @@ pub struct PatchLlmProviderRequest {
     /// Present-with-null clears the spend ceiling.
     #[serde(default)]
     pub spend_ceiling_micros_usd: Option<Option<i64>>,
+    /// Non-secret federation config replacement (validated against the
+    /// connection kind's enrollment).
+    #[serde(default)]
+    pub config_json: Option<serde_json::Value>,
 }
 
 impl PatchLlmProviderRequest {
@@ -104,6 +114,7 @@ impl PatchLlmProviderRequest {
         Ok(LlmProviderPatch {
             display_name: self.display_name,
             enabled: self.enabled,
+            config_json: self.config_json,
             local_expires_at: self.local_expires_at,
             spend_ceiling_micros_usd: self.spend_ceiling_micros_usd,
         })
@@ -243,6 +254,32 @@ pub async fn patch_llm_provider(
     let patch = body
         .into_domain()
         .map_err(|e| e.with_request_id(Some(req_id.clone())))?;
+    // Federation config patches validate against the connection kind's
+    // enrollment before anything is persisted.
+    if let Some(config) = &patch.config_json {
+        let existing = state
+            .llm_provider_store
+            .get_connection(&auth, id)
+            .await
+            .map_err(|e| store_err(e, req_id.clone()))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!("LLM provider connection {id} not found"))
+                    .with_request_id(Some(req_id.clone()))
+            })?;
+        let enrollment = state.llm_enrollments.get(existing.kind.as_str());
+        match enrollment {
+            Some(enrollment) => enrollment.validate_config(config).map_err(|e| {
+                ApiError::unprocessable(e.to_string()).with_request_id(Some(req_id.clone()))
+            })?,
+            None => {
+                return Err(ApiError::unprocessable(format!(
+                    "config updates are not supported for provider kind `{}`",
+                    existing.kind.as_str()
+                ))
+                .with_request_id(Some(req_id.clone())));
+            }
+        }
+    }
     let conn = state
         .llm_provider_store
         .patch_connection(&auth, id, &patch, state.clock.now())

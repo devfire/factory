@@ -257,6 +257,10 @@ impl LlmProviderStore for PgStore {
             Some(value) => value,
             None => current.spend_ceiling_micros_usd,
         };
+        let config_json = patch
+            .config_json
+            .clone()
+            .unwrap_or_else(|| current.config_json.clone());
         let action = if patch.enabled.is_some_and(|e| e != current.enabled) {
             if enabled {
                 audit::ENABLED
@@ -268,7 +272,8 @@ impl LlmProviderStore for PgStore {
         };
         let row = sqlx::query_as::<_, ConnectionRow>(&format!(
             "UPDATE llm_providers SET display_name = $3, enabled = $4, \
-                 local_expires_at = $5, spend_ceiling_micros_usd = $6, updated_at = $7 \
+                 local_expires_at = $5, spend_ceiling_micros_usd = $6, config_json = $7, \
+                 updated_at = $8 \
                  WHERE tenant_id = $1 AND id = $2 RETURNING {CONNECTION_COLUMNS}"
         ))
         .bind(auth.tenant_id)
@@ -277,6 +282,7 @@ impl LlmProviderStore for PgStore {
         .bind(enabled)
         .bind(local_expires_at)
         .bind(ceiling)
+        .bind(&config_json)
         .bind(now)
         .fetch_one(&mut *tx)
         .await

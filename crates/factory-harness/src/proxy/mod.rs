@@ -55,7 +55,7 @@ mod tests;
 
 pub use egress::{EgressHost, parse_egress_allowlist};
 pub use grant::TokenGuard;
-pub use provider::{Provider, ProviderConfig};
+pub use provider::{BedrockAuth, Provider, ProviderConfig};
 pub use support::{
     GrantScopeError, reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
     resolve_grant_scope,

@@ -59,6 +59,9 @@ pub struct LlmCredentialOffer {
     pub connection_id: uuid::Uuid,
     pub kind: LlmProviderKind,
     pub secret: SecretString,
+    /// Federated (Bedrock) material when resolved via `sts:AssumeRole`
+    /// (Phase 3); `secret` is empty then.
+    pub federated: Option<crate::llm_bedrock::FederatedCredential>,
 }
 
 impl std::fmt::Debug for LlmCredentialOffer {
@@ -67,6 +70,7 @@ impl std::fmt::Debug for LlmCredentialOffer {
             .field("connection_id", &self.connection_id)
             .field("kind", &self.kind)
             .field("secret", &"[REDACTED]")
+            .field("federated", &"[REDACTED]")
             .finish()
     }
 }

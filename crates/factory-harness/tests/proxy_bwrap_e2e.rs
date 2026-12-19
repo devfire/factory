@@ -123,6 +123,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             provider: Provider::Anthropic,
             upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
             api_key: SecretString::from(REAL_KEY),
+            bedrock: None,
         }]),
         ..BubblewrapConfig::default()
     };

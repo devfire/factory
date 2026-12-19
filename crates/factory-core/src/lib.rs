@@ -5,6 +5,7 @@ pub mod identity;
 pub mod identity_memory;
 pub mod identity_seed;
 pub mod ids;
+pub mod llm_bedrock;
 pub mod llm_crypto;
 pub mod llm_enrollment;
 pub mod llm_provider;

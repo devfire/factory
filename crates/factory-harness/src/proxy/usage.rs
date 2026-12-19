@@ -45,7 +45,7 @@ pub(crate) struct GrantUsage {
     pub(crate) known_cost_micros: AtomicU64,
     /// Known cost split per provider, parallel to [`Provider::ALL`]
     /// (issue #52 Phase 2: debited per tenant connection at finalization).
-    pub(crate) known_cost_micros_by_provider: [AtomicU64; 4],
+    pub(crate) known_cost_micros_by_provider: [AtomicU64; 5],
     /// A response carried token usage that could be neither provider-priced
     /// nor table-priced (unpriced model): known cost is then partial.
     pub(crate) cost_unknown: AtomicBool,
@@ -111,7 +111,7 @@ pub struct GrantUsageSnapshot {
     pub known_cost_usd: CostUsd,
     /// `known_cost_usd` split per provider, parallel to
     /// [`Provider::ALL`]; entries sum to `known_cost_usd`.
-    pub known_cost_by_provider: [CostUsd; 4],
+    pub known_cost_by_provider: [CostUsd; 5],
     /// Summed token usage across completed responses.
     pub tokens: TokenUsage,
     /// True when `known_cost_usd` covers every usage-bearing response (no
@@ -164,7 +164,7 @@ impl GrantUsage {
                 .map(|(_provider, counter)| micros(counter.load(Ordering::SeqCst)))
                 .collect::<Vec<_>>()
                 .try_into()
-                .unwrap_or([CostUsd::ZERO; 4]),
+                .unwrap_or([CostUsd::ZERO; 5]),
             tokens: TokenUsage {
                 input_tokens: self.input_tokens.load(Ordering::SeqCst),
                 output_tokens: self.output_tokens.load(Ordering::SeqCst),

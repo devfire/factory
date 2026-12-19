@@ -144,6 +144,7 @@ async fn revoked_and_expired_tokens_are_rejected() {
                 provider: Provider::OpenAi,
                 upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
                 api_key: SecretString::from(REAL_KEY),
+                bedrock: None,
             }],
             None,
             CostUsd::ZERO,
