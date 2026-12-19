@@ -7,7 +7,8 @@ use crate::model::{
 };
 use crate::ports::{ArtifactStore, NewArtifact, NextRunAction, RunStore};
 use factory_dsl::{
-    NetworkPolicy, RetryRule, StateDef, TaskAction, TaskState, WorkflowDef, WorkspaceAccess,
+    NetworkPolicy, RetryRule, StateDef, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
+    WorkspaceAccess,
 };
 use std::time::Duration;
 
@@ -92,14 +93,22 @@ pub fn approval_decision_target(
 
 /// Builds a [`HarnessRequest`] for a DSL [`TaskState`].
 ///
+struct PreparedHarnessAction {
+    workspace_mode: WorkspaceMode,
+    network_access: NetworkAccess,
+    command: HarnessCommand,
+    input_files: Vec<(RelativeArtifactPath, Vec<u8>)>,
+    expected_output_artifacts: Vec<RelativeArtifactPath>,
+    publish_revision_ref: Option<String>,
+    change_request: Option<crate::forge::ChangeRequestInput>,
+}
+
 /// # Errors
 ///
 /// Returns `StoreError::BudgetExceeded` when the run's remaining cost budget is
 /// zero, `StoreError` when loading/verifying a referenced input or approval-plan
 /// artifact fails, and propagates `DomainError` when an expected output artifact
 /// path fails `RelativeArtifactPath` validation.
-// Cohesive request construction: branching over task-action variants and inputs; splitting would scatter one assembly sequence.
-#[allow(clippy::too_many_lines)]
 pub async fn build_task_harness_request(
     step_timeout: Duration,
     store: &dyn RunStore,
@@ -112,8 +121,11 @@ pub async fn build_task_harness_request(
         || claimed.run.base_commit_sha.clone(),
         |r| r.revision_ref.clone(),
     );
+    let publish_ref = |enabled: bool| {
+        enabled.then(|| format!("refs/factory/runs/{}/{}", claimed.run.id, claimed.task.id))
+    };
 
-    match &task_state.action {
+    let prepared = match &task_state.action {
         TaskAction::OmpYolo {
             prompt,
             model,
@@ -147,27 +159,11 @@ pub async fn build_task_harness_request(
             }
             load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
 
-            let rendered_prompt = render_prompt_template(prompt, claimed);
-            let expected_output_artifacts = parse_artifact_paths(outputs)?;
-            let publish_revision_ref = if *publish_revision {
-                Some(format!(
-                    "refs/factory/runs/{}/{}",
-                    claimed.run.id, claimed.task.id
-                ))
-            } else {
-                None
-            };
-
-            Ok(HarnessRequest {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                external_id: external_id.clone(),
-                repo_url: claimed.run.repo_url.clone(),
-                input_commit_or_ref,
+            PreparedHarnessAction {
                 workspace_mode: map_workspace(*workspace),
                 network_access: map_network(*network),
                 command: HarnessCommand::OmpYolo {
-                    prompt: rendered_prompt,
+                    prompt: render_prompt_template(prompt, claimed),
                     model: model.clone(),
                     llm_provider_ref: llm_provider_ref.clone(),
                     max_cost_usd: remaining_budget,
@@ -175,11 +171,10 @@ pub async fn build_task_harness_request(
                     output_schema: output_schema.clone(),
                 },
                 input_files,
-                expected_output_artifacts,
-                publish_revision_ref,
+                expected_output_artifacts: parse_artifact_paths(outputs)?,
+                publish_revision_ref: publish_ref(*publish_revision),
                 change_request: None,
-                llm_credentials: Vec::new(),
-            })
+            }
         }
         TaskAction::Command {
             argv,
@@ -202,32 +197,17 @@ pub async fn build_task_harness_request(
                     "--all-targets".to_owned(),
                 ]
             };
-            let expected_output_artifacts = parse_artifact_paths(outputs)?;
-            let publish_revision_ref = if *publish_revision {
-                Some(format!(
-                    "refs/factory/runs/{}/{}",
-                    claimed.run.id, claimed.task.id
-                ))
-            } else {
-                None
-            };
-            Ok(HarnessRequest {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                external_id: external_id.clone(),
-                repo_url: claimed.run.repo_url.clone(),
-                input_commit_or_ref,
+            PreparedHarnessAction {
                 workspace_mode: map_workspace(*workspace),
                 network_access: map_network(*network),
                 command: HarnessCommand::Command {
                     argv: resolved_argv,
                 },
                 input_files,
-                expected_output_artifacts,
-                publish_revision_ref,
+                expected_output_artifacts: parse_artifact_paths(outputs)?,
+                publish_revision_ref: publish_ref(*publish_revision),
                 change_request: None,
-                llm_credentials: Vec::new(),
-            })
+            }
         }
         TaskAction::GitPublish {
             network,
@@ -236,7 +216,6 @@ pub async fn build_task_harness_request(
             change_request_body,
             ..
         } => {
-            let publish_branch = format!("refs/heads/factory/{}", claimed.run.id);
             let change_request = match (
                 change_request_base,
                 change_request_title,
@@ -250,27 +229,20 @@ pub async fn build_task_harness_request(
                         body.clone(),
                     )
                     .map_err(|e| {
-                        StoreError::Domain(crate::error::DomainError::InvalidWorkflow {
+                        StoreError::Domain(DomainError::InvalidWorkflow {
                             reason: e.to_string(),
                         })
                     })?,
                 ),
                 (None, None, None) => None,
                 _ => {
-                    return Err(StoreError::Domain(
-                        crate::error::DomainError::InvalidWorkflow {
-                            reason: "git_publish change-request fields must be set together"
-                                .to_owned(),
-                        },
-                    ));
+                    return Err(StoreError::Domain(DomainError::InvalidWorkflow {
+                        reason: "git_publish change-request fields must be set together"
+                            .to_owned(),
+                    }));
                 }
             };
-            Ok(HarnessRequest {
-                run_id: claimed.run.id,
-                task_id: claimed.task.id,
-                external_id: external_id.clone(),
-                repo_url: claimed.run.repo_url.clone(),
-                input_commit_or_ref,
+            PreparedHarnessAction {
                 workspace_mode: WorkspaceMode::WritableWorktree,
                 network_access: map_network(*network),
                 command: HarnessCommand::Command {
@@ -278,12 +250,27 @@ pub async fn build_task_harness_request(
                 },
                 input_files: Vec::new(),
                 expected_output_artifacts: Vec::new(),
-                publish_revision_ref: Some(publish_branch),
+                publish_revision_ref: Some(format!("refs/heads/factory/{}", claimed.run.id)),
                 change_request,
-                llm_credentials: Vec::new(),
-            })
+            }
         }
-    }
+    };
+
+    Ok(HarnessRequest {
+        run_id: claimed.run.id,
+        task_id: claimed.task.id,
+        external_id: external_id.clone(),
+        repo_url: claimed.run.repo_url.clone(),
+        input_commit_or_ref,
+        workspace_mode: prepared.workspace_mode,
+        network_access: prepared.network_access,
+        command: prepared.command,
+        input_files: prepared.input_files,
+        expected_output_artifacts: prepared.expected_output_artifacts,
+        publish_revision_ref: prepared.publish_revision_ref,
+        change_request: prepared.change_request,
+        llm_credentials: Vec::new(),
+    })
 }
 
 /// Transition target parameters passed into [`resolve_next_action`].
@@ -332,26 +319,14 @@ pub async fn resolve_next_action(
 
     match target_state {
         StateDef::WaitForApproval(wait) => {
-            let (plan_artifact_id, plan_sha256) = find_artifact_ref_by_path(
+            build_wait_for_approval_action(
                 artifacts,
-                claimed.tenant_id,
-                claimed.run.id,
-                &wait.plan_artifact,
+                claimed,
+                StateName::parse(target_name)?,
+                wait,
                 input.pending_artifacts,
             )
-            .await?;
-            let binding = ApprovalBinding {
-                plan_artifact_id,
-                plan_sha256,
-                base_commit_sha: claimed.run.base_commit_sha.clone(),
-                workflow_sha256: claimed.run.workflow_sha256.clone(),
-            };
-            Ok(NextRunAction::WaitForApproval {
-                state_name: StateName::parse(target_name)?,
-                binding,
-                prompt: wait.prompt.clone(),
-                timeout: Duration::from_secs(wait.timeout_secs),
-            })
+            .await
         }
         StateDef::Task(_)
         | StateDef::Choice(_)
@@ -364,6 +339,41 @@ pub async fn resolve_next_action(
             use_output_revision: input.use_output_revision,
         }),
     }
+}
+
+/// Resolves a `wait_for_approval` state's plan artifact and constructs [`NextRunAction::WaitForApproval`].
+///
+/// # Errors
+///
+/// Propagates artifact-store errors and returns `StoreError::InvalidTransition`
+/// or `StoreError::Domain` when the plan artifact path is invalid or missing.
+pub async fn build_wait_for_approval_action(
+    artifacts: &dyn ArtifactStore,
+    claimed: &ClaimedTask,
+    state_name: StateName,
+    wait: &WaitForApprovalState,
+    pending_artifacts: &[NewArtifact],
+) -> Result<NextRunAction, StoreError> {
+    let (plan_artifact_id, plan_sha256) = find_artifact_ref_by_path(
+        artifacts,
+        claimed.tenant_id,
+        claimed.run.id,
+        &wait.plan_artifact,
+        pending_artifacts,
+    )
+    .await?;
+    let binding = ApprovalBinding {
+        plan_artifact_id,
+        plan_sha256,
+        base_commit_sha: claimed.run.base_commit_sha.clone(),
+        workflow_sha256: claimed.run.workflow_sha256.clone(),
+    };
+    Ok(NextRunAction::WaitForApproval {
+        state_name,
+        binding,
+        prompt: wait.prompt.clone(),
+        timeout: Duration::from_secs(wait.timeout_secs),
+    })
 }
 
 /// Finds the first matching [`RetryRule`] for `error_code` and converts it into a [`RetryPolicy`].

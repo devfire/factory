@@ -1,7 +1,7 @@
 use super::WorkerDeps;
 use super::lease::LeaseHeartbeater;
 use super::outcome::{
-    CatchTransition, OutcomeContext, fail_claimed, handle_task_outcome, transition_to_catch,
+    OutcomeContext, TaskFailure, fail_claimed, handle_task_outcome, route_task_failure,
 };
 use crate::dsl_exec;
 use crate::error::{HarnessError, StoreError};
@@ -234,7 +234,6 @@ pub(super) async fn execute_dsl_task_state(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn handle_harness_error(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
@@ -325,71 +324,27 @@ async fn handle_harness_error(
         }
     }
 
-    let retry_policy = dsl_exec::matching_retry_policy(&ctx.task_state.retry, "HarnessError")
-        .unwrap_or_else(|| deps.config.retry_policy.clone());
-
-    if herr.is_retryable()
-        && claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
-        && attempt.attempt_number < retry_policy.max_attempts
-    {
-        let delay_ms =
-            i64::try_from(retry_policy.next_delay(attempt.attempt_number).as_millis())
-                .unwrap_or(60_000);
-        let next_run_at = finished_at.checked_add_signed(ChronoDuration::milliseconds(delay_ms));
-        if next_run_at.is_some_and(|t| t < claimed.run.wall_clock_deadline_at) {
-            let next_run_at = next_run_at.unwrap_or(finished_at);
-            return deps
-                .store
-                .schedule_retry_fenced(
-                    ScheduleRetryTransition {
-                        run_id,
-                        task_id,
-                        lease_owner: claimed.lease_owner.clone(),
-                        lease_epoch: claimed.lease_epoch,
-                        next_run_at,
-                        error_code: "HarnessError".to_owned(),
-                        message: herr.to_string(),
-                        cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
-                        active_seconds_delta: ctx.active_delta,
-                    },
-                    finished_at,
-                )
-                .await;
-        }
-    }
-
-    if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
-        && let Some(catch_target) = dsl_exec::matching_catch_target(ctx.task_state, "HarnessError")
-    {
-        return transition_to_catch(
-            deps,
-            claimed,
-            ctx.workflow,
-            CatchTransition {
-                target: catch_target,
-                error_code: "HarnessError",
-                message: herr.to_string(),
-                cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
-                active_seconds_delta: ctx.active_delta,
-            },
-            finished_at,
-        )
-        .await;
-    }
-
-    let task_status = match claimed.task.idempotency_policy {
+    let retry_policy = herr.is_retryable().then(|| {
+        dsl_exec::matching_retry_policy(&ctx.task_state.retry, "HarnessError")
+            .unwrap_or_else(|| deps.config.retry_policy.clone())
+    });
+    let safe_to_repeat = claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat;
+    let terminal_status = match claimed.task.idempotency_policy {
         IdempotencyPolicy::SafeToRepeat => TaskStatus::Failed,
         IdempotencyPolicy::RequiresReconciliation => TaskStatus::OutcomeUnknown,
     };
-    fail_claimed(
-        deps.store.as_ref(),
+    route_task_failure(
+        deps,
         claimed,
-        task_status,
-        "HarnessError",
-        herr.to_string(),
-        observed_cost.unwrap_or(CostUsd::ZERO),
-        ctx.active_delta,
-        finished_at,
+        &ctx,
+        TaskFailure {
+            error_code: "HarnessError",
+            message: herr.to_string(),
+            cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
+            retry_policy,
+            allow_catch: safe_to_repeat,
+            terminal_status,
+        },
     )
     .await
 }

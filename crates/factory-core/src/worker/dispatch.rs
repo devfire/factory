@@ -3,11 +3,9 @@ use super::outcome::{TaskCompletion, complete_claimed, fail_claimed, fail_claime
 use super::task_exec;
 use crate::dsl_exec;
 use crate::error::StoreError;
-use crate::ids::RelativeArtifactPath;
-use crate::model::{ApprovalBinding, ClaimedTask, CostUsd, RunStatus, TaskStatus};
+use crate::model::{ClaimedTask, CostUsd, RunStatus, TaskStatus};
 use crate::ports::NextRunAction;
 use factory_dsl::{ChoiceState, PassState, StateDef, WaitForApprovalState, WorkflowDef};
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Validates transition budgets and workflow definitions, then dispatches a claimed task by state type.
@@ -274,13 +272,16 @@ async fn execute_wait_for_approval_state(
     claimed: &ClaimedTask,
     wait: &WaitForApprovalState,
 ) -> Result<(), StoreError> {
-    let auth = crate::identity::AuthContext::system_for_tenant(claimed.tenant_id);
-    let summaries = match deps
-        .artifacts
-        .list_artifact_summaries(&auth, claimed.run.id)
-        .await
+    let next = match dsl_exec::build_wait_for_approval_action(
+        deps.artifacts.as_ref(),
+        claimed,
+        claimed.task.state_name.clone(),
+        wait,
+        &[],
+    )
+    .await
     {
-        Ok(summaries) => summaries,
+        Ok(next) => next,
         Err(err) => {
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
@@ -292,48 +293,6 @@ async fn execute_wait_for_approval_state(
             )
             .await;
         }
-    };
-    let rel = match RelativeArtifactPath::parse(&wait.plan_artifact) {
-        Ok(rel) => rel,
-        Err(err) => {
-            return fail_claimed_on_permanent(
-                deps.store.as_ref(),
-                claimed,
-                CostUsd::ZERO,
-                0,
-                deps.clock.now(),
-                err.into(),
-            )
-            .await;
-        }
-    };
-    let Some(summary) = summaries.iter().rev().find(|s| s.logical_path == rel) else {
-        return fail_claimed(
-            deps.store.as_ref(),
-            claimed,
-            TaskStatus::Failed,
-            "MissingArtifact",
-            format!(
-                "wait_for_approval artifact `{}` not found",
-                wait.plan_artifact
-            ),
-            CostUsd::ZERO,
-            0,
-            deps.clock.now(),
-        )
-        .await;
-    };
-    let binding = ApprovalBinding {
-        plan_artifact_id: summary.id,
-        plan_sha256: summary.sha256.clone(),
-        base_commit_sha: claimed.run.base_commit_sha.clone(),
-        workflow_sha256: claimed.run.workflow_sha256.clone(),
-    };
-    let next = NextRunAction::WaitForApproval {
-        state_name: claimed.task.state_name.clone(),
-        binding,
-        prompt: wait.prompt.clone(),
-        timeout: Duration::from_secs(wait.timeout_secs),
     };
     complete_claimed(
         deps.store.as_ref(),

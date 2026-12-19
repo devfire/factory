@@ -1,7 +1,7 @@
 use super::WorkerDeps;
 use crate::dsl_exec;
 use crate::error::StoreError;
-use crate::model::{ClaimedTask, CostUsd, IdempotencyPolicy, TaskOutcome, TaskStatus};
+use crate::model::{ClaimedTask, CostUsd, IdempotencyPolicy, RetryPolicy, TaskOutcome, TaskStatus};
 use crate::ports::{
     CompleteTaskTransition, FailTaskTransition, NewArtifact, NewWorkspaceRevision, NextRunAction,
     RunStore, ScheduleRetryTransition,
@@ -29,6 +29,86 @@ pub(super) struct TaskCompletion {
     /// Per-connection known spend debited in the completion transaction
     /// (issue #52 Phase 2); empty for caught-error completions.
     pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
+}
+
+/// Parameters for routing a task failure through retry → catch → fail.
+pub(super) struct TaskFailure<'a> {
+    pub(super) error_code: &'a str,
+    pub(super) message: String,
+    pub(super) cost_delta_usd: CostUsd,
+    pub(super) retry_policy: Option<RetryPolicy>,
+    pub(super) allow_catch: bool,
+    pub(super) terminal_status: TaskStatus,
+}
+
+/// Routes a task failure through the 3-stage pipeline:
+/// 1. Retry if `SafeToRepeat`, a `retry_policy` is present, attempts remain, and
+///    `next_run_at` fits before `wall_clock_deadline_at`.
+/// 2. Catch if `allow_catch` and a matching DSL `Catch` rule exists.
+/// 3. Fail with `terminal_status`.
+pub(super) async fn route_task_failure(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    ctx: &OutcomeContext<'_>,
+    failure: TaskFailure<'_>,
+) -> Result<(), StoreError> {
+    if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
+        && let Some(policy) = failure.retry_policy
+        && ctx.attempt_number < policy.max_attempts
+    {
+        let delay_ms =
+            i64::try_from(policy.next_delay(ctx.attempt_number).as_millis()).unwrap_or(60_000);
+        if let Some(next_run_at) = ctx.now.checked_add_signed(ChronoDuration::milliseconds(delay_ms))
+            && next_run_at < claimed.run.wall_clock_deadline_at
+        {
+            return deps
+                .store
+                .schedule_retry_fenced(
+                    ScheduleRetryTransition {
+                        run_id: claimed.run.id,
+                        task_id: claimed.task.id,
+                        lease_owner: claimed.lease_owner.clone(),
+                        lease_epoch: claimed.lease_epoch,
+                        next_run_at,
+                        error_code: failure.error_code.to_owned(),
+                        message: failure.message,
+                        cost_delta_usd: failure.cost_delta_usd,
+                        active_seconds_delta: ctx.active_delta,
+                    },
+                    ctx.now,
+                )
+                .await;
+        }
+    }
+    if failure.allow_catch
+        && let Some(catch_target) = dsl_exec::matching_catch_target(ctx.task_state, failure.error_code)
+    {
+        return transition_to_catch(
+            deps,
+            claimed,
+            ctx.workflow,
+            CatchTransition {
+                target: catch_target,
+                error_code: failure.error_code,
+                message: failure.message,
+                cost_delta_usd: failure.cost_delta_usd,
+                active_seconds_delta: ctx.active_delta,
+            },
+            ctx.now,
+        )
+        .await;
+    }
+    fail_claimed(
+        deps.store.as_ref(),
+        claimed,
+        failure.terminal_status,
+        failure.error_code,
+        failure.message,
+        failure.cost_delta_usd,
+        ctx.active_delta,
+        ctx.now,
+    )
+    .await
 }
 
 /// Parameters for routing a caught task error to a DSL `Catch` target state.
@@ -124,58 +204,18 @@ pub(super) async fn handle_task_outcome(
         // Honor DSL retry rules before catch/fail, mirroring the harness
         // error path: only SafeToRepeat tasks, within the attempt budget,
         // and only if the retry time stays within the wall-clock deadline.
-        if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
-            && let Some(policy) = dsl_exec::matching_retry_policy(&ctx.task_state.retry, error_code)
-            && ctx.attempt_number < policy.max_attempts
-        {
-            let delay_ms = i64::try_from(policy.next_delay(ctx.attempt_number).as_millis()).unwrap_or(60_000);
-            if let Some(next_run_at) = ctx.now.checked_add_signed(ChronoDuration::milliseconds(delay_ms))
-                && next_run_at < claimed.run.wall_clock_deadline_at
-            {
-                return deps
-                    .store
-                    .schedule_retry_fenced(
-                        ScheduleRetryTransition {
-                            run_id: claimed.run.id,
-                            task_id: claimed.task.id,
-                            lease_owner: claimed.lease_owner.clone(),
-                            lease_epoch: claimed.lease_epoch,
-                            next_run_at,
-                            error_code: error_code.to_owned(),
-                            message: message.clone(),
-                            cost_delta_usd: cost_delta,
-                            active_seconds_delta: ctx.active_delta,
-                        },
-                        ctx.now,
-                    )
-                    .await;
-            }
-        }
-        if let Some(catch_target) = dsl_exec::matching_catch_target(ctx.task_state, error_code) {
-            return transition_to_catch(
-                deps,
-                claimed,
-                ctx.workflow,
-                CatchTransition {
-                    target: catch_target,
-                    error_code,
-                    message,
-                    cost_delta_usd: cost_delta,
-                    active_seconds_delta: ctx.active_delta,
-                },
-                ctx.now,
-            )
-            .await;
-        }
-        return fail_claimed(
-            deps.store.as_ref(),
+        return route_task_failure(
+            deps,
             claimed,
-            TaskStatus::Failed,
-            error_code,
-            message,
-            cost_delta,
-            ctx.active_delta,
-            ctx.now,
+            &ctx,
+            TaskFailure {
+                error_code,
+                message,
+                cost_delta_usd: cost_delta,
+                retry_policy: dsl_exec::matching_retry_policy(&ctx.task_state.retry, error_code),
+                allow_catch: true,
+                terminal_status: TaskStatus::Failed,
+            },
         )
         .await;
     }
