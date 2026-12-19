@@ -6,7 +6,7 @@ use reqwest::Method;
 use uuid::Uuid;
 
 use crate::client::{ClientError, FactoryClient};
-use crate::handlers::llm_providers::{
+use crate::dto::{
     LlmProviderBindingResponse, LlmProviderListResponse, WorkflowLlmBindingsResponse,
 };
 

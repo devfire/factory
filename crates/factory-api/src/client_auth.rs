@@ -105,7 +105,7 @@ impl FactoryClient {
     /// # Errors
     ///
     /// As for [`Self::create_run`].
-    pub async fn me(&self) -> Result<crate::handlers::identity::MeResponse, ClientError> {
+    pub async fn me(&self) -> Result<crate::dto::MeResponse, ClientError> {
         self.get_json("v1/me").await
     }
 

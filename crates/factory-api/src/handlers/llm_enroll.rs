@@ -8,24 +8,12 @@ use axum::Json;
 use axum::extract::{Extension, Path, State};
 use factory_core::identity::AuthContext;
 use factory_core::llm_provider::{LlmProviderKind, NewLlmProviderConnection};
-use serde::Deserialize;
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::ApiState;
+use crate::dto::{EnrollLlmProviderRequest, LlmProviderResponse};
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::ApiJson;
-use crate::handlers::llm_providers::LlmProviderResponse;
-
-/// Federation enrollment request: non-secret provider config only.
-/// Secret material is never accepted here (relogin/login flows own it).
-#[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EnrollLlmProviderRequest {
-    #[serde(default)]
-    pub display_name: Option<String>,
-    pub config: serde_json::Value,
-}
 
 /// Enroll a federation connection (admin only): validates the kind's
 /// non-secret config and persists a secret-less connection row. `Bedrock`

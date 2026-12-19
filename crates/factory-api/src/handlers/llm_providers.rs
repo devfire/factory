@@ -7,158 +7,17 @@ use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use factory_core::identity::AuthContext;
-use factory_core::llm_provider::{
-    LlmProviderBinding, LlmProviderConnection, LlmProviderPatch,
-};
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::ApiState;
+use crate::dto::{
+    DisconnectLlmProviderResponse, LlmProviderBindingResponse, LlmProviderListResponse,
+    LlmProviderResponse, PatchLlmProviderRequest, ReplaceWorkflowLlmBindingsRequest,
+    WorkflowLlmBindingsResponse,
+};
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::ApiJson;
-
-/// Metadata view of one connection. Deliberately has no secret fields.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct LlmProviderResponse {
-    pub id: Uuid,
-    /// Stable pin for workflow revisions (`llm_provider_ref`): `<kind>-<12 hex of id>`.
-    /// Authorization never comes from the ref; tenant scope comes from auth + composite FKs.
-    pub provider_ref: String,
-    pub tenant_id: Uuid,
-    pub kind: String,
-    pub display_name: String,
-    pub key_label: Option<String>,
-    pub account_label: Option<String>,
-    /// Non-secret provider config; never carries secret material by construction.
-    pub config_json: serde_json::Value,
-    pub has_secret: bool,
-    pub provider_expires_at: Option<DateTime<Utc>>,
-    pub local_expires_at: Option<DateTime<Utc>>,
-    pub spend_ceiling_micros_usd: Option<i64>,
-    pub spent_micros_usd: i64,
-    pub last_validated_at: Option<DateTime<Utc>>,
-    pub enabled: bool,
-    pub connected_by_user_id: Option<Uuid>,
-    pub created_by_user_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-impl From<&LlmProviderConnection> for LlmProviderResponse {
-    fn from(conn: &LlmProviderConnection) -> Self {
-        Self {
-            id: conn.id,
-            provider_ref: conn.provider_ref(),
-            tenant_id: conn.tenant_id,
-            kind: conn.kind.as_str().to_owned(),
-            display_name: conn.display_name.clone(),
-            key_label: conn.key_label.clone(),
-            account_label: conn.account_label.clone(),
-            config_json: conn.config_json.clone(),
-            has_secret: conn.has_secret(),
-            provider_expires_at: conn.provider_expires_at,
-            local_expires_at: conn.local_expires_at,
-            spend_ceiling_micros_usd: conn.spend_ceiling_micros_usd,
-            spent_micros_usd: conn.spent_micros_usd,
-            last_validated_at: conn.last_validated_at,
-            enabled: conn.enabled,
-            connected_by_user_id: conn.connected_by_user_id,
-            created_by_user_id: conn.created_by_user_id,
-            created_at: conn.created_at,
-            updated_at: conn.updated_at,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct LlmProviderListResponse {
-    pub llm_providers: Vec<LlmProviderResponse>,
-}
-
-/// Local-policy patch fields only; secret material rotates via relogin.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PatchLlmProviderRequest {
-    #[serde(default)]
-    pub display_name: Option<String>,
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    /// Present-with-null clears the policy expiry.
-    #[serde(default)]
-    pub local_expires_at: Option<Option<DateTime<Utc>>>,
-    /// Present-with-null clears the spend ceiling.
-    #[serde(default)]
-    pub spend_ceiling_micros_usd: Option<Option<i64>>,
-    /// Non-secret federation config replacement (validated per kind enrollment).
-    #[serde(default)]
-    pub config_json: Option<serde_json::Value>,
-}
-
-impl PatchLlmProviderRequest {
-    fn into_domain(self) -> Result<LlmProviderPatch, ApiError> {
-        if let Some(name) = &self.display_name
-            && (name.trim().is_empty() || name.len() > 128)
-        {
-            return Err(ApiError::unprocessable(
-                "display_name must be 1..=128 bytes".to_owned(),
-            ));
-        }
-        if let Some(Some(ceiling)) = self.spend_ceiling_micros_usd
-            && ceiling < 0
-        {
-            return Err(ApiError::unprocessable(
-                "spend_ceiling_micros_usd must be >= 0".to_owned(),
-            ));
-        }
-        Ok(LlmProviderPatch {
-            display_name: self.display_name,
-            enabled: self.enabled,
-            config_json: self.config_json,
-            local_expires_at: self.local_expires_at,
-            spend_ceiling_micros_usd: self.spend_ceiling_micros_usd,
-        })
-    }
-}
-
-/// Disconnect acknowledgement. Deleting Factory's copy does NOT revoke a
-/// standard minted provider key (revocation needs a Provisioning Key);
-/// the admin must revoke `key_label` at the provider.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct DisconnectLlmProviderResponse {
-    pub disconnected: bool,
-    pub key_label: Option<String>,
-    pub revoke_instruction: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct LlmProviderBindingResponse {
-    pub llm_provider_id: Uuid,
-    pub kind: String,
-}
-
-impl From<&LlmProviderBinding> for LlmProviderBindingResponse {
-    fn from(b: &LlmProviderBinding) -> Self {
-        Self {
-            llm_provider_id: b.llm_provider_id,
-            kind: b.kind.as_str().to_owned(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct WorkflowLlmBindingsResponse {
-    pub workflow_id: Uuid,
-    pub bindings: Vec<LlmProviderBindingResponse>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ReplaceWorkflowLlmBindingsRequest {
-    pub llm_provider_ids: Vec<Uuid>,
-}
 
 /// List the caller's tenant LLM provider connections (metadata only).
 ///

@@ -1,6 +1,15 @@
+mod identity;
+mod llm;
 mod requests;
 mod responses;
 mod workflows;
+
+pub use identity::{MeResponse, MembershipAuditEventResponse, RevokeSessionsResponse};
+pub use llm::{
+    DisconnectLlmProviderResponse, EnrollLlmProviderRequest, LlmProviderBindingResponse,
+    LlmProviderListResponse, LlmProviderResponse, PatchLlmProviderRequest,
+    ReplaceWorkflowLlmBindingsRequest, WorkflowLlmBindingsResponse,
+};
 
 pub use requests::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT,
