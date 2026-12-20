@@ -2,7 +2,10 @@ mod dispatch;
 mod lease;
 mod llm_credentials;
 mod outcome;
+mod output;
 mod task_exec;
+
+pub use output::{MAX_INLINE_STDOUT_BYTES, MAX_INLINE_STRUCTURED_OUTPUT_BYTES};
 
 use crate::error::StoreError;
 use crate::ids::WorkerId;

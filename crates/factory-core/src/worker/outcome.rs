@@ -1,4 +1,5 @@
 use super::WorkerDeps;
+use super::output::prepare_task_output;
 use crate::dsl_exec;
 use crate::error::StoreError;
 use crate::model::{ClaimedTask, CostUsd, IdempotencyPolicy, RetryPolicy, TaskOutcome, TaskStatus};
@@ -222,28 +223,6 @@ pub(super) async fn handle_task_outcome(
     }
 
     metrics::counter!("factory_worker_tasks_total", "outcome" => "succeeded").increment(1);
-    let pending_artifacts = {
-        let mut staged = Vec::with_capacity(outcome.collected_artifacts.len());
-        for (rel_path, body) in outcome.collected_artifacts {
-            let content_type = infer_content_type(&rel_path.as_str());
-            match NewArtifact::new(rel_path, content_type, body) {
-                Ok(artifact) => staged.push(artifact),
-                Err(err) => {
-                    return fail_claimed_on_permanent(
-                        deps.store.as_ref(),
-                        claimed,
-                        cost_delta,
-                        ctx.active_delta,
-                        ctx.now,
-                        err.into(),
-                    )
-                    .await;
-                }
-            }
-        }
-        staged
-    };
-
     let output_revision = outcome
         .output_revision_ref
         .clone()
@@ -257,16 +236,29 @@ pub(super) async fn handle_task_outcome(
             parent_revision_id: claimed.task.input_revision_id,
         });
     let use_output_revision = output_revision.is_some();
+    let llm_debits = outcome.llm_provider_costs.clone();
 
-    let output_json = serde_json::json!({
-        "exit_code": outcome.exit_code,
-        "cost_usd": outcome.cost_usd,
-        "structured_output": outcome.structured_output,
-        "stdout": outcome.stdout,
-        "output_revision_ref": outcome.output_revision_ref,
-        "output_commit_sha": outcome.output_commit_sha,
-        "change_request_url": outcome.change_request_url,
-    });
+    let prepared = match prepare_task_output(
+        &claimed.task.state_name,
+        claimed.task.id,
+        &ctx.task_state.action,
+        outcome,
+    ) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            return fail_claimed_on_permanent(
+                deps.store.as_ref(),
+                claimed,
+                cost_delta,
+                ctx.active_delta,
+                ctx.now,
+                err.into(),
+            )
+            .await;
+        }
+    };
+    let output_json = prepared.output_json;
+    let pending_artifacts = prepared.artifacts;
 
     let next = match dsl_exec::resolve_next_action(
         ctx.workflow,
@@ -306,7 +298,7 @@ pub(super) async fn handle_task_outcome(
             cost_delta_usd: cost_delta,
             active_seconds_delta: ctx.active_delta,
             next,
-            llm_debits: outcome.llm_provider_costs,
+            llm_debits,
         },
         ctx.now,
     )
@@ -427,17 +419,6 @@ pub(super) async fn fail_claimed(
             now,
         )
         .await
-}
-
-fn infer_content_type(path: &str) -> &'static str {
-    let extension = std::path::Path::new(path).extension();
-    if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
-        "text/markdown"
-    } else if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
-        "application/json"
-    } else {
-        "application/octet-stream"
-    }
 }
 
 #[cfg(test)]
