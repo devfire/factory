@@ -3,8 +3,8 @@ mod transition;
 
 pub use request::build_task_harness_request;
 pub use transition::{
-    NextTransitionInput, build_wait_for_approval_action, matching_catch_target,
-    matching_retry_policy, resolve_next_action,
+    NextTransitionInput, build_wait_for_approval_action, matching_catch_rule,
+    matching_catch_target, matching_retry_policy, resolve_next_action,
 };
 
 use crate::error::{DomainError, StoreError};

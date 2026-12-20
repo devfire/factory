@@ -213,6 +213,27 @@ states:
 "#;
     let err = parse_and_validate(bad_artifact).unwrap_err();
     assert!(err.to_string().contains("invalid relative artifact path"));
+
+    let bad_catch_artifact = r#"
+version: "1"
+name: bad-catch-artifact
+start_at: Verify
+states:
+  Verify:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+    catch:
+      - error_equals: ["VerificationFailed"]
+        failure_artifact: "../escape.json"
+        next: Done
+    end: true
+  Done:
+    type: succeed
+"#;
+    let err = parse_and_validate(bad_catch_artifact).unwrap_err();
+    assert!(err.to_string().contains("catch[0].failure_artifact"));
 }
 
 #[test]

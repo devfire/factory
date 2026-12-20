@@ -1,4 +1,7 @@
 use super::WorkerDeps;
+use super::failure_report::{
+    EffectiveCommand, FailureEvidence, build_catch_output_payload, build_failure_artifact,
+};
 use super::output::prepare_task_output;
 use crate::dsl_exec;
 use crate::error::StoreError;
@@ -17,6 +20,7 @@ pub(super) struct OutcomeContext<'a> {
     pub(super) attempt_number: u32,
     pub(super) active_delta: u64,
     pub(super) now: DateTime<Utc>,
+    pub(super) effective_command: Option<EffectiveCommand>,
 }
 
 /// Payload required to commit a fenced task completion transition.
@@ -40,6 +44,7 @@ pub(super) struct TaskFailure<'a> {
     pub(super) retry_policy: Option<RetryPolicy>,
     pub(super) allow_catch: bool,
     pub(super) terminal_status: TaskStatus,
+    pub(super) evidence: Option<FailureEvidence<'a>>,
 }
 
 /// Routes a task failure through the 3-stage pipeline:
@@ -81,21 +86,20 @@ pub(super) async fn route_task_failure(
         }
     }
     if failure.allow_catch
-        && let Some(catch_target) =
-            dsl_exec::matching_catch_target(ctx.task_state, failure.error_code)
+        && let Some(catch_rule) = dsl_exec::matching_catch_rule(ctx.task_state, failure.error_code)
     {
         return transition_to_catch(
             deps,
             claimed,
-            ctx.workflow,
+            ctx,
             CatchTransition {
-                target: catch_target,
+                target: catch_rule.next.as_str(),
+                failure_artifact: catch_rule.failure_artifact.as_deref(),
                 error_code: failure.error_code,
                 message: failure.message,
                 cost_delta_usd: failure.cost_delta_usd,
-                active_seconds_delta: ctx.active_delta,
+                evidence: failure.evidence,
             },
-            ctx.now,
         )
         .await;
     }
@@ -115,10 +119,11 @@ pub(super) async fn route_task_failure(
 /// Parameters for routing a caught task error to a DSL `Catch` target state.
 pub(super) struct CatchTransition<'a> {
     pub(super) target: &'a str,
+    pub(super) failure_artifact: Option<&'a str>,
     pub(super) error_code: &'a str,
     pub(super) message: String,
     pub(super) cost_delta_usd: CostUsd,
-    pub(super) active_seconds_delta: u64,
+    pub(super) evidence: Option<FailureEvidence<'a>>,
 }
 
 /// Returns `true` for deterministic transition/domain failures that retrying
@@ -191,18 +196,25 @@ pub(super) async fn handle_task_outcome(
 
     if outcome.exit_code != 0 {
         // Exit codes 3/4 are harness/LLM contract codes; only OmpYolo
-        // actions produce them. Command/GitPublish exits are plain
-        // non-zero failures regardless of the numeric code.
+        // actions produce them. Command exits emit VerificationFailed
+        // (while legacy NonZeroExitCode catch/retry rules still match).
         let error_code = match (&ctx.task_state.action, outcome.exit_code) {
             (TaskAction::OmpYolo { .. }, 3) => "CostBudgetExceeded",
             (TaskAction::OmpYolo { .. }, 4) => "OutputSchemaViolation",
-            _ => "NonZeroExitCode",
+            (TaskAction::Command { .. }, _) => "VerificationFailed",
+            (TaskAction::OmpYolo { .. } | TaskAction::GitPublish { .. }, _) => "NonZeroExitCode",
         };
         metrics::counter!("factory_worker_tasks_total", "outcome" => error_code).increment(1);
         let message = format!(
             "step `{}` exited with code {}: {}",
             claimed.task.state_name, outcome.exit_code, outcome.stderr
         );
+        let evidence = FailureEvidence {
+            exit_code: Some(outcome.exit_code),
+            stdout: &outcome.stdout,
+            stderr: &outcome.stderr,
+            command: ctx.effective_command.as_ref(),
+        };
         // Honor DSL retry rules before catch/fail, mirroring the harness
         // error path: only SafeToRepeat tasks, within the attempt budget,
         // and only if the retry time stays within the wall-clock deadline.
@@ -217,6 +229,7 @@ pub(super) async fn handle_task_outcome(
                 retry_policy: dsl_exec::matching_retry_policy(&ctx.task_state.retry, error_code),
                 allow_catch: true,
                 terminal_status: TaskStatus::Failed,
+                evidence: Some(evidence),
             },
         )
         .await;
@@ -309,17 +322,41 @@ pub(super) async fn handle_task_outcome(
 pub(super) async fn transition_to_catch(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
-    workflow: &WorkflowDef,
+    ctx: &OutcomeContext<'_>,
     catch: CatchTransition<'_>,
-    now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    let payload = serde_json::json!({
-        "error_code": catch.error_code,
-        "message": catch.message,
-        "caught_from": claimed.task.state_name.as_str(),
-    });
+    let mut artifacts = Vec::new();
+    if let Some(path) = catch.failure_artifact {
+        match build_failure_artifact(
+            path,
+            claimed,
+            ctx.attempt_number,
+            catch.error_code,
+            &catch.message,
+            catch.evidence.as_ref(),
+        ) {
+            Ok(artifact) => artifacts.push(artifact),
+            Err(err) => {
+                return fail_claimed_on_permanent(
+                    deps.store.as_ref(),
+                    claimed,
+                    catch.cost_delta_usd,
+                    ctx.active_delta,
+                    ctx.now,
+                    err.into(),
+                )
+                .await;
+            }
+        }
+    }
+    let payload = build_catch_output_payload(
+        claimed.task.state_name.as_str(),
+        catch.error_code,
+        &catch.message,
+        &artifacts,
+    );
     let next = match dsl_exec::resolve_next_action(
-        workflow,
+        ctx.workflow,
         deps.artifacts.as_ref(),
         claimed,
         dsl_exec::NextTransitionInput {
@@ -327,7 +364,7 @@ pub(super) async fn transition_to_catch(
             end: false,
             output_json: payload.clone(),
             use_output_revision: false,
-            pending_artifacts: &[],
+            pending_artifacts: &artifacts,
         },
     )
     .await
@@ -338,8 +375,8 @@ pub(super) async fn transition_to_catch(
                 deps.store.as_ref(),
                 claimed,
                 catch.cost_delta_usd,
-                catch.active_seconds_delta,
-                now,
+                ctx.active_delta,
+                ctx.now,
                 err,
             )
             .await;
@@ -351,13 +388,13 @@ pub(super) async fn transition_to_catch(
         TaskCompletion {
             output_json: payload,
             output_revision: None,
-            artifacts: Vec::new(),
+            artifacts,
             cost_delta_usd: catch.cost_delta_usd,
-            active_seconds_delta: catch.active_seconds_delta,
+            active_seconds_delta: ctx.active_delta,
             next,
             llm_debits: Vec::new(),
         },
-        now,
+        ctx.now,
     )
     .await
 }

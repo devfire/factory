@@ -164,7 +164,52 @@ states:
       workspace: writable_worktree
       network: disabled
     idempotency: safe_to_repeat
+    catch:
+      - error_equals:
+          - VerificationFailed
+        failure_artifact: verify-failure.json
+        next: VerifyDecide
     next: Publish
+
+  VerifyDecide:
+    type: choice
+    choices:
+      - condition:
+          numeric_less_than:
+            variable: $.visit_index
+            value: 3
+        next: ImplementFix
+    default: VerificationExhausted
+
+  ImplementFix:
+    type: task
+    action:
+      kind: omp_yolo
+      model: openrouter/meta/muse-ember-1.1
+      prompt: |
+        Verification failed on the current implementation in /workspace.
+        Inspect the structured failure report at /in/verify-failure.json
+        (including the effective command argv, env, exit code, and stdout/stderr
+        excerpts) alongside the approved plan at /in/plan.md. Fix the root cause
+        in /workspace and commit your changes cleanly when finished.
+
+        Original request:
+        {{run.prompt}}
+      workspace: writable_worktree
+      network: enabled
+      inputs:
+        - plan.md
+        - verify-failure.json
+      publish_revision: true
+    idempotency: safe_to_repeat
+    retry:
+      - error_equals:
+          - HarnessError
+        max_attempts: 3
+        initial_interval_secs: 5
+        max_interval_secs: 60
+        backoff_rate: 2.0
+    next: Verify
 
   Publish:
     type: task
@@ -179,3 +224,8 @@ states:
     type: fail
     error_code: ReviewLoopsExhausted
     cause: "reviewer requested changes again after the maximum review rounds"
+
+  VerificationExhausted:
+    type: fail
+    error_code: VerificationLoopsExhausted
+    cause: "verification still failed after the maximum fix rounds"

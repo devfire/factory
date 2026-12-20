@@ -1,4 +1,5 @@
 use super::WorkerDeps;
+use super::failure_report::{EffectiveCommand, FailureEvidence};
 use super::lease::LeaseHeartbeater;
 use super::outcome::{
     OutcomeContext, TaskFailure, claimed_fence, fail_claimed, handle_task_outcome,
@@ -163,6 +164,8 @@ pub(super) async fn execute_dsl_task_state(
         exec_cancel.clone(),
     );
 
+    let effective_command = EffectiveCommand::from_harness_command(&req.command);
+
     let outcome_res = match credential_error {
         Some(herr) => Err(herr),
         None => deps.harness.execute(req, deadline, exec_cancel).await,
@@ -210,6 +213,7 @@ pub(super) async fn execute_dsl_task_state(
                     attempt_number: attempt.attempt_number,
                     active_delta,
                     now: finished_at,
+                    effective_command,
                 },
                 outcome,
             )
@@ -225,6 +229,7 @@ pub(super) async fn execute_dsl_task_state(
                     attempt_number: attempt.attempt_number,
                     active_delta,
                     now: finished_at,
+                    effective_command,
                 },
                 &attempt,
                 herr,
@@ -330,6 +335,12 @@ async fn handle_harness_error(
         IdempotencyPolicy::SafeToRepeat => TaskStatus::Failed,
         IdempotencyPolicy::RequiresReconciliation => TaskStatus::OutcomeUnknown,
     };
+    let evidence = ctx.effective_command.as_ref().map(|cmd| FailureEvidence {
+        exit_code: None,
+        stdout: "",
+        stderr: "",
+        command: Some(cmd),
+    });
     route_task_failure(
         deps,
         claimed,
@@ -341,6 +352,7 @@ async fn handle_harness_error(
             retry_policy,
             allow_catch: safe_to_repeat,
             terminal_status,
+            evidence,
         },
     )
     .await

@@ -1,5 +1,6 @@
 ---
 source: crates/factory-dsl/tests/yaml_serialize.rs
+assertion_line: 60
 expression: rendered
 ---
 name: python-plan-review-loop
@@ -50,6 +51,30 @@ states:
         Commit your changes cleanly when finished.
       publish_revision: true
       require_approval_binding: true
+      workspace: writable_worktree
+    idempotency: safe_to_repeat
+    next: Verify
+    retry:
+    - error_equals:
+      - HarnessError
+    type: task
+  ImplementFix:
+    action:
+      inputs:
+      - plan.md
+      - verify-failure.json
+      kind: omp_yolo
+      model: openrouter/meta/muse-ember-1.1
+      prompt: |
+        Verification failed on the current implementation in /workspace.
+        Inspect the structured failure report at /in/verify-failure.json
+        (including the effective command argv, env, exit code, and stdout/stderr
+        excerpts) alongside the approved plan at /in/plan.md. Fix the root cause
+        in /workspace and commit your changes cleanly when finished.
+
+        Original request:
+        {{run.prompt}}
+      publish_revision: true
       workspace: writable_worktree
     idempotency: safe_to_repeat
     next: Verify
@@ -129,6 +154,10 @@ states:
     - error_equals:
       - HarnessError
     type: task
+  VerificationExhausted:
+    cause: verification still failed after the maximum fix rounds
+    error_code: VerificationLoopsExhausted
+    type: fail
   Verify:
     action:
       argv:
@@ -143,7 +172,21 @@ states:
         PYTHONPATH: src
       kind: command
       workspace: writable_worktree
+    catch:
+    - error_equals:
+      - VerificationFailed
+      failure_artifact: verify-failure.json
+      next: VerifyDecide
     idempotency: safe_to_repeat
     next: Publish
     type: task
+  VerifyDecide:
+    choices:
+    - condition:
+        numeric_less_than:
+          value: 3.0
+          variable: $.visit_index
+      next: ImplementFix
+    default: VerificationExhausted
+    type: choice
 version: "1"

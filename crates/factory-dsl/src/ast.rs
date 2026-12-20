@@ -246,6 +246,12 @@ const fn default_retry_backoff_rate() -> f64 {
 pub struct CatchRule {
     pub error_equals: Vec<String>,
     pub next: String,
+    /// Optional relative artifact path (e.g. `verify-failure.json`) where a
+    /// structured failure report is persisted when this catch rule fires, so
+    /// downstream repair states can consume it via `inputs`. Skipped when
+    /// `None` so existing workflow hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_artifact: Option<String>,
 }
 
 /// Human-in-the-loop approval gate bound to a plan artifact.

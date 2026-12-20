@@ -4,7 +4,8 @@ use crate::ids::{ArtifactId, RelativeArtifactPath, Sha256Hex, StateName};
 use crate::model::{ApprovalBinding, ClaimedTask, IdempotencyPolicy, RetryPolicy, RunStatus};
 use crate::ports::{ArtifactStore, NewArtifact, NextRunAction};
 use factory_dsl::{
-    ChoiceCondition, ChoiceState, RetryRule, StateDef, TaskState, WaitForApprovalState, WorkflowDef,
+    CatchRule, ChoiceCondition, ChoiceState, RetryRule, StateDef, TaskState, WaitForApprovalState,
+    WorkflowDef,
 };
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -132,14 +133,20 @@ pub async fn build_wait_for_approval_action(
     })
 }
 
+fn error_equals_matches(patterns: &[String], error_code: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        pattern == "States.ALL"
+            || pattern == error_code
+            || (error_code == "VerificationFailed" && pattern == "NonZeroExitCode")
+    })
+}
+
 /// Finds the first matching [`RetryRule`] for `error_code` and converts it into a [`RetryPolicy`].
 #[must_use]
 pub fn matching_retry_policy(rules: &[RetryRule], error_code: &str) -> Option<RetryPolicy> {
-    let rule = rules.iter().find(|r| {
-        r.error_equals
-            .iter()
-            .any(|pattern| pattern == "States.ALL" || pattern == error_code)
-    })?;
+    let rule = rules
+        .iter()
+        .find(|r| error_equals_matches(&r.error_equals, error_code))?;
     Some(RetryPolicy {
         max_attempts: rule.max_attempts,
         initial_interval: Duration::from_secs(rule.initial_interval_secs),
@@ -148,18 +155,19 @@ pub fn matching_retry_policy(rules: &[RetryRule], error_code: &str) -> Option<Re
     })
 }
 
-/// Finds the first matching `Catch` target state for `error_code`.
+/// Finds the first matching [`CatchRule`] for `error_code`.
 #[must_use]
-pub fn matching_catch_target<'a>(task_state: &'a TaskState, error_code: &str) -> Option<&'a str> {
+pub fn matching_catch_rule<'a>(task_state: &'a TaskState, error_code: &str) -> Option<&'a CatchRule> {
     task_state
         .catch
         .iter()
-        .find(|rule| {
-            rule.error_equals
-                .iter()
-                .any(|pattern| pattern == "States.ALL" || pattern == error_code)
-        })
-        .map(|rule| rule.next.as_str())
+        .find(|rule| error_equals_matches(&rule.error_equals, error_code))
+}
+
+/// Finds the first matching `Catch` target state for `error_code`.
+#[must_use]
+pub fn matching_catch_target<'a>(task_state: &'a TaskState, error_code: &str) -> Option<&'a str> {
+    matching_catch_rule(task_state, error_code).map(|rule| rule.next.as_str())
 }
 
 /// Builds a compact, bounded `input_json` for the target state, excluding raw
@@ -422,14 +430,8 @@ mod tests {
         assert!(use_output_revision);
         assert!(input_json.get("stdout").is_none());
         assert!(input_json.get("structured_output").is_none());
-        assert_eq!(
-            input_json.get("output_commit_sha").and_then(serde_json::Value::as_str),
-            Some("e88ac8b179f40b7ab2a85849cbe690ce0dfdd259")
-        );
-        assert_eq!(
-            input_json.get("output_revision_ref").and_then(serde_json::Value::as_str),
-            Some("refs/factory/runs/run-1/task-1")
-        );
+        assert_eq!(input_json["output_commit_sha"], "e88ac8b179f40b7ab2a85849cbe690ce0dfdd259");
+        assert_eq!(input_json["output_revision_ref"], "refs/factory/runs/run-1/task-1");
         assert!(serde_json::to_vec(&input_json).unwrap().len() < 1024);
 
         // 2. Review -> Decide (Choice) keeps structured verdict + artifact ref, drops stdout.

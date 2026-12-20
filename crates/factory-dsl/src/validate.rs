@@ -265,6 +265,14 @@ fn validate_task_state(name: &str, task: &TaskState, def: &WorkflowDef, issues: 
             issues,
         );
         validate_target_exists(name, "catch.next", &rule.next, def, issues);
+        if let Some(ref path) = rule.failure_artifact {
+            validate_relative_artifact_path(
+                name,
+                &format!("catch[{idx}].failure_artifact"),
+                path,
+                issues,
+            );
+        }
     }
 }
 

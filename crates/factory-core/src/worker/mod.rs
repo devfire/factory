@@ -1,10 +1,14 @@
 mod dispatch;
+mod failure_report;
 mod lease;
 mod llm_credentials;
 mod outcome;
 mod output;
 mod task_exec;
+#[cfg(test)]
+mod verify_fix_loop_tests;
 
+pub use failure_report::MAX_FAILURE_EXCERPT_BYTES;
 pub use output::{MAX_INLINE_STDOUT_BYTES, MAX_INLINE_STRUCTURED_OUTPUT_BYTES};
 
 use crate::error::StoreError;
