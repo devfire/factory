@@ -33,12 +33,16 @@ pub fn build_omp_yolo_argv(
 }
 
 /// Best-effort extraction of `cost_usd` and structured JSON payload from `omp --mode=json` stdout.
+///
+/// For `agent_end` envelopes, only a confirmed successful `yield` tool result is returned;
+/// envelopes without one yield `None` so full agent transcripts are never duplicated into
+/// `structured_output`.
 #[must_use]
 pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_json::Value>) {
     // Try parsing the full stdout as a single JSON object first.
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
         let cost = extract_cost(&val);
-        return (cost, Some(normalize_structured_output(val)));
+        return (cost, normalize_structured_output(val));
     }
 
     // Fallback: scan JSONL lines from the end for the final summary/result object.
@@ -61,14 +65,14 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
             }
         }
     }
-    (cost, last_obj.map(normalize_structured_output))
+    (cost, last_obj.and_then(normalize_structured_output))
 }
 
-fn normalize_structured_output(value: serde_json::Value) -> serde_json::Value {
+fn normalize_structured_output(value: serde_json::Value) -> Option<serde_json::Value> {
     if value.get("type").and_then(serde_json::Value::as_str) != Some("agent_end") {
-        return value;
+        return Some(value);
     }
-    let result = value
+    value
         .get("messages")
         .and_then(serde_json::Value::as_array)
         .and_then(|messages| messages.last())
@@ -82,8 +86,7 @@ fn normalize_structured_output(value: serde_json::Value) -> serde_json::Value {
             details.get("status").and_then(serde_json::Value::as_str) == Some("success")
         })
         .and_then(|details| details.get("data"))
-        .cloned();
-    result.unwrap_or(value)
+        .cloned()
 }
 
 fn extract_cost(val: &serde_json::Value) -> Option<CostUsd> {
@@ -164,8 +167,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_omp_json_preserves_non_yield_envelope() {
-        let envelope = serde_json::json!({
+    fn parse_omp_json_omits_agent_end_without_confirmed_yield() {
+        let non_yield = serde_json::json!({
             "type": "agent_end",
             "messages": [{
                 "role": "toolResult",
@@ -173,7 +176,41 @@ mod tests {
                 "details": {"status": "success", "data": {"verdict": "approved"}}
             }]
         });
-        let (_, obj) = parse_omp_json_stdout(&envelope.to_string());
-        assert_eq!(obj, Some(envelope));
+        assert_eq!(parse_omp_json_stdout(&non_yield.to_string()).1, None);
+
+        let errored_yield = serde_json::json!({
+            "type": "agent_end",
+            "messages": [{
+                "role": "toolResult",
+                "toolName": "yield",
+                "isError": true,
+                "details": {"status": "success", "data": {"verdict": "approved"}}
+            }]
+        });
+        assert_eq!(parse_omp_json_stdout(&errored_yield.to_string()).1, None);
+
+        // Malformed / non-JSON stdout returns (None, None).
+        assert_eq!(parse_omp_json_stdout("not json\n{broken"), (None, None));
+    }
+
+    #[test]
+    fn parse_omp_jsonl_drops_large_agent_end_transcript_but_keeps_cost() {
+        let payload = "x".repeat(4_096);
+        let messages: Vec<_> = (0..50)
+            .map(|i| {
+                serde_json::json!({
+                    "role": if i % 2 == 0 { "assistant" } else { "toolResult" },
+                    "content": [{"type": "text", "text": payload}]
+                })
+            })
+            .collect();
+        let envelope = serde_json::json!({
+            "type": "agent_end",
+            "messages": messages,
+        });
+        let out = format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.15}}}}\n{envelope}\n");
+        let (cost, obj) = parse_omp_json_stdout(&out);
+        assert_eq!(cost, Some(CostUsd::try_from_micros(150_000).unwrap()));
+        assert_eq!(obj, None);
     }
 }
