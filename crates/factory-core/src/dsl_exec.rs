@@ -91,8 +91,6 @@ pub fn approval_decision_target(
     ))
 }
 
-/// Builds a [`HarnessRequest`] for a DSL [`TaskState`].
-///
 struct PreparedHarnessAction {
     workspace_mode: WorkspaceMode,
     network_access: NetworkAccess,
@@ -103,6 +101,8 @@ struct PreparedHarnessAction {
     change_request: Option<crate::forge::ChangeRequestInput>,
 }
 
+/// Builds a [`HarnessRequest`] for a DSL [`TaskState`].
+///
 /// # Errors
 ///
 /// Returns `StoreError::BudgetExceeded` when the run's remaining cost budget is
