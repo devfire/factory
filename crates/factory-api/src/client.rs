@@ -369,7 +369,8 @@ impl FactoryClient {
         &self,
         rel_path: &str,
     ) -> Result<Resp, ClientError> {
-        self.get_json_capped(rel_path, MAX_JSON_RESPONSE_BYTES).await
+        self.get_json_capped(rel_path, MAX_JSON_RESPONSE_BYTES)
+            .await
     }
 
     pub(crate) async fn get_json_capped<Resp: DeserializeOwned>(
@@ -423,14 +424,8 @@ impl FactoryClient {
         Resp: DeserializeOwned,
     {
         let url = self.join_url(rel_path)?;
-        self.request_json_url_capped(
-            method,
-            &url,
-            idempotency_key,
-            body,
-            MAX_JSON_RESPONSE_BYTES,
-        )
-        .await
+        self.request_json_url_capped(method, &url, idempotency_key, body, MAX_JSON_RESPONSE_BYTES)
+            .await
     }
 
     pub(crate) async fn request_empty<Req>(

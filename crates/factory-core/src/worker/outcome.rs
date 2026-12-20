@@ -58,7 +58,9 @@ pub(super) async fn route_task_failure(
     {
         let delay_ms =
             i64::try_from(policy.next_delay(ctx.attempt_number).as_millis()).unwrap_or(60_000);
-        if let Some(next_run_at) = ctx.now.checked_add_signed(ChronoDuration::milliseconds(delay_ms))
+        if let Some(next_run_at) = ctx
+            .now
+            .checked_add_signed(ChronoDuration::milliseconds(delay_ms))
             && next_run_at < claimed.run.wall_clock_deadline_at
         {
             return deps
@@ -78,7 +80,8 @@ pub(super) async fn route_task_failure(
         }
     }
     if failure.allow_catch
-        && let Some(catch_target) = dsl_exec::matching_catch_target(ctx.task_state, failure.error_code)
+        && let Some(catch_target) =
+            dsl_exec::matching_catch_target(ctx.task_state, failure.error_code)
     {
         return transition_to_catch(
             deps,
@@ -181,8 +184,9 @@ pub(super) async fn handle_task_outcome(
     outcome: TaskOutcome,
 ) -> Result<(), StoreError> {
     let cost_delta = outcome.cost_usd.unwrap_or(CostUsd::ZERO);
-    metrics::histogram!("factory_worker_task_active_seconds")
-        .record(f64::from(u32::try_from(ctx.active_delta).unwrap_or(u32::MAX)));
+    metrics::histogram!("factory_worker_task_active_seconds").record(f64::from(
+        u32::try_from(ctx.active_delta).unwrap_or(u32::MAX),
+    ));
 
     if outcome.exit_code != 0 {
         // Exit codes 3/4 are harness/LLM contract codes; only OmpYolo
@@ -240,19 +244,18 @@ pub(super) async fn handle_task_outcome(
         staged
     };
 
-    let output_revision =
-        outcome
-            .output_revision_ref
-            .clone()
-            .map(|rev_ref| NewWorkspaceRevision {
-                repo_url: claimed.run.repo_url.clone(),
-                base_commit_sha: outcome
-                    .output_commit_sha
-                    .clone()
-                    .unwrap_or_else(|| claimed.run.base_commit_sha.clone()),
-                revision_ref: rev_ref,
-                parent_revision_id: claimed.task.input_revision_id,
-            });
+    let output_revision = outcome
+        .output_revision_ref
+        .clone()
+        .map(|rev_ref| NewWorkspaceRevision {
+            repo_url: claimed.run.repo_url.clone(),
+            base_commit_sha: outcome
+                .output_commit_sha
+                .clone()
+                .unwrap_or_else(|| claimed.run.base_commit_sha.clone()),
+            revision_ref: rev_ref,
+            parent_revision_id: claimed.task.input_revision_id,
+        });
     let use_output_revision = output_revision.is_some();
 
     let output_json = serde_json::json!({
@@ -444,9 +447,11 @@ mod tests {
 
     #[test]
     fn permanent_errors_cover_transition_and_domain_failures_only() {
-        assert!(is_permanent_transition_error(&StoreError::InvalidTransition {
-            reason: "unknown next state".to_owned(),
-        }));
+        assert!(is_permanent_transition_error(
+            &StoreError::InvalidTransition {
+                reason: "unknown next state".to_owned(),
+            }
+        ));
         assert!(is_permanent_transition_error(&StoreError::Domain(
             DomainError::ArtifactTooLarge {
                 path: "plan.md".to_owned(),

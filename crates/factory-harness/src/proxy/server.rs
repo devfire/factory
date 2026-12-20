@@ -63,10 +63,12 @@ fn decoded_query_key(raw: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let decoded = match (bytes.get(i), bytes.get(i + 1), bytes.get(i + 2)) {
-            (Some(b'%'), Some(&hi), Some(&lo)) => match ((hi as char).to_digit(16), (lo as char).to_digit(16)) {
-                (Some(hi), Some(lo)) => u8::try_from(hi * 16 + lo).ok(),
-                _ => None,
-            },
+            (Some(b'%'), Some(&hi), Some(&lo)) => {
+                match ((hi as char).to_digit(16), (lo as char).to_digit(16)) {
+                    (Some(hi), Some(lo)) => u8::try_from(hi * 16 + lo).ok(),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         if let Some(byte) = decoded {
@@ -304,13 +306,17 @@ pub(crate) async fn process_request(
     let request_model = provider.request_model(&rest, body_json.as_ref());
     if let Some(allowed) = &grant.allowed_model {
         let rejection = if provider == Provider::Google {
-            (request_model.as_deref().is_some_and(|model| model != allowed))
-                .then_some(StatusCode::FORBIDDEN)
+            (request_model
+                .as_deref()
+                .is_some_and(|model| model != allowed))
+            .then_some(StatusCode::FORBIDDEN)
         } else if parts.method == Method::POST {
             allowlist_rejection(body_json.as_ref(), allowed)
         } else {
-            (request_model.as_deref().is_some_and(|model| model != allowed))
-                .then_some(StatusCode::FORBIDDEN)
+            (request_model
+                .as_deref()
+                .is_some_and(|model| model != allowed))
+            .then_some(StatusCode::FORBIDDEN)
         };
         if let Some(status) = rejection {
             tracing::warn!(

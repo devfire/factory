@@ -59,10 +59,8 @@ impl crate::llm_provider::CredentialSource for CompositeCredentialSource {
     async fn resolve(
         &self,
         conn: &LlmProviderConnection,
-    ) -> Result<
-        crate::llm_provider::ResolvedCredential,
-        crate::llm_provider::CredentialResolveError,
-    > {
+    ) -> Result<crate::llm_provider::ResolvedCredential, crate::llm_provider::CredentialResolveError>
+    {
         use crate::llm_provider::CredentialResolveError;
         let source = if conn.secret_encrypted.is_some() {
             self.stored.as_ref()
@@ -147,26 +145,23 @@ fn plan<'a>(
         match usable.iter().find(|conn| conn.provider_ref() == pin) {
             Some(conn) => vec![*conn],
             None => {
-                return Err(
-                    if rows.iter().any(|conn| conn.provider_ref() == pin) {
-                        format!(
-                            "pinned llm_provider_ref `{pin}` is bound but disabled, \
+                return Err(if rows.iter().any(|conn| conn.provider_ref() == pin) {
+                    format!(
+                        "pinned llm_provider_ref `{pin}` is bound but disabled, \
                              expired, or spend-exhausted"
-                        )
-                    } else if let Some(other) =
-                        rows.iter().find(|conn| conn.kind.as_str() == pin_kind)
-                    {
-                        format!(
-                            "workflow pins llm_provider_ref `{pin}` but is bound to `{}` \
+                    )
+                } else if let Some(other) = rows.iter().find(|conn| conn.kind.as_str() == pin_kind)
+                {
+                    format!(
+                        "workflow pins llm_provider_ref `{pin}` but is bound to `{}` \
                              (kind `{pin_kind}`); refusing to bill the rebound connection — \
                              publish a new workflow revision pinning the intended \
                              connection to switch providers",
-                            other.provider_ref()
-                        )
-                    } else {
-                        format!("pinned llm_provider_ref `{pin}` is not bound to this workflow")
-                    },
-                );
+                        other.provider_ref()
+                    )
+                } else {
+                    format!("pinned llm_provider_ref `{pin}` is not bound to this workflow")
+                });
             }
         }
     } else if saved_workflow
@@ -233,16 +228,12 @@ pub(super) async fn resolve_task_credentials(
     .map_err(non_retryable)?;
     let mut offers = Vec::with_capacity(usable.len());
     for conn in usable {
-        let resolved = deps
-            .source
-            .resolve(conn)
-            .await
-            .map_err(|err| {
-                non_retryable(format!(
-                    "llm credential for connection {} could not be resolved: {err}",
-                    conn.id
-                ))
-            })?;
+        let resolved = deps.source.resolve(conn).await.map_err(|err| {
+            non_retryable(format!(
+                "llm credential for connection {} could not be resolved: {err}",
+                conn.id
+            ))
+        })?;
         offers.push(LlmCredentialOffer {
             connection_id: conn.id,
             kind: conn.kind.clone(),
@@ -354,11 +345,23 @@ mod tests {
     #[test]
     fn plan_saved_explicit_selector_requires_pin_but_inline_does_not() {
         let rows = vec![conn_with_id(1, "bedrock")];
-        let err = plan(&rows, Some("bedrock/amazon.nova-pro-v1:0"), None, true, now())
-            .unwrap_err();
+        let err = plan(
+            &rows,
+            Some("bedrock/amazon.nova-pro-v1:0"),
+            None,
+            true,
+            now(),
+        )
+        .unwrap_err();
         assert!(err.contains("must pin"), "{err}");
-        let (scoped, _) = plan(&rows, Some("bedrock/amazon.nova-pro-v1:0"), None, false, now())
-            .unwrap();
+        let (scoped, _) = plan(
+            &rows,
+            Some("bedrock/amazon.nova-pro-v1:0"),
+            None,
+            false,
+            now(),
+        )
+        .unwrap();
         assert_eq!(scoped.len(), 1);
     }
 
@@ -367,14 +370,19 @@ mod tests {
         let rows = vec![conn_with_id(1, "openrouter")];
         for model in ["meta/muse-ember-1.1", "claude-sonnet-4-5", "openrouter/"] {
             let err = plan(&rows, Some(model), None, false, now()).unwrap_err();
-            assert!(err.contains("must name an explicit provider"), "{model}: {err}");
+            assert!(
+                err.contains("must name an explicit provider"),
+                "{model}: {err}"
+            );
         }
         // Inline explicit selectors scope strictly to the named kind.
         let rows = vec![conn_with_id(1, "openrouter"), conn_with_id(2, "anthropic")];
-        let (scoped, _) = plan(&rows, Some("openrouter/vendor/model"), None, false, now())
-            .unwrap();
+        let (scoped, _) = plan(&rows, Some("openrouter/vendor/model"), None, false, now()).unwrap();
         assert_eq!(scoped.len(), 1);
-        assert_eq!(scoped.first().map(|conn| conn.kind.as_str()), Some("openrouter"));
+        assert_eq!(
+            scoped.first().map(|conn| conn.kind.as_str()),
+            Some("openrouter")
+        );
     }
 
     #[test]

@@ -102,7 +102,10 @@ async fn identity_and_tower_errors_stamp_request_id() {
                 Request::builder()
                     .method(method)
                     .uri(uri)
-                    .header(header::AUTHORIZATION, format!("Bearer {}", common::ALICE_TOKEN))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", common::ALICE_TOKEN),
+                    )
                     .header("x-request-id", req_id)
                     .body(Body::empty())
                     .unwrap(),

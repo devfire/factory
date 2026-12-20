@@ -2,6 +2,7 @@
 
 use chrono::{TimeZone, Utc};
 use factory_core::error::StoreError;
+use factory_core::identity::{IdentityStore, TenantRole};
 use factory_core::ids::{
     ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
 };
@@ -13,7 +14,6 @@ use factory_core::ports::{
     ArtifactStore, CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction, RunStore,
     ScheduleRetryTransition,
 };
-use factory_core::identity::{IdentityStore, TenantRole};
 use factory_store_pg::PgStore;
 
 /// Seeded legacy-tenant auth: inserts the user row the actor FKs require.
@@ -190,10 +190,30 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     assert!(matches!(waiting.status, RunStatus::WaitingApproval { .. }));
 
     // SoD (phase 3): once another member exists, the creator cannot self-approve.
-    let bob_id = store.grant_tenant_access("legacy", "github", "999001", TenantRole::Member, now).await.unwrap();
-    let bob = factory_core::identity::AuthContext { user_id: bob_id, role: TenantRole::Member, login: "bob".to_owned(), ..auth.clone() };
-    let self_err = store.decide_approval_idempotent(&auth, &IdempotencyKey::parse("approve-self").unwrap(), run.id, &ApprovalDecision::Approve { comment: None }, now).await.unwrap_err();
-    assert!(matches!(self_err, StoreError::Forbidden { .. }), "{self_err:?}");
+    let bob_id = store
+        .grant_tenant_access("legacy", "github", "999001", TenantRole::Member, now)
+        .await
+        .unwrap();
+    let bob = factory_core::identity::AuthContext {
+        user_id: bob_id,
+        role: TenantRole::Member,
+        login: "bob".to_owned(),
+        ..auth.clone()
+    };
+    let self_err = store
+        .decide_approval_idempotent(
+            &auth,
+            &IdempotencyKey::parse("approve-self").unwrap(),
+            run.id,
+            &ApprovalDecision::Approve { comment: None },
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(self_err, StoreError::Forbidden { .. }),
+        "{self_err:?}"
+    );
 
     // Approve idempotently -> schedules Implement task.
     let approve_key = IdempotencyKey::parse("approve-pg-1").unwrap();

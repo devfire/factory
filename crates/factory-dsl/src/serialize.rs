@@ -108,7 +108,8 @@ fn prune_task_action(obj: &mut Map<String, Value>) {
 }
 
 fn prune_retry_rule(obj: &mut Map<String, Value>) {
-    if obj.get("max_attempts").and_then(Value::as_u64) == Some(u64::from(DEFAULT_RETRY_MAX_ATTEMPTS))
+    if obj.get("max_attempts").and_then(Value::as_u64)
+        == Some(u64::from(DEFAULT_RETRY_MAX_ATTEMPTS))
     {
         obj.remove("max_attempts");
     }
@@ -144,7 +145,11 @@ fn remove_if_false(obj: &mut Map<String, Value>, key: &str) {
 }
 
 fn remove_if_empty_array(obj: &mut Map<String, Value>, key: &str) {
-    if obj.get(key).and_then(Value::as_array).is_some_and(Vec::is_empty) {
+    if obj
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
         obj.remove(key);
     }
 }

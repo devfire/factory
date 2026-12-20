@@ -25,14 +25,14 @@ fn ws_err(message: impl Into<String>, retryable: bool) -> HarnessError {
 }
 use factory_core::forge::ForgeBroker as _;
 use factory_core::model::{
-    CostUsd, HarnessCommand, HarnessRequest, MAX_ARTIFACT_BYTES,
-    NetworkAccess, TaskOutcome, WorkspaceMode,
+    CostUsd, HarnessCommand, HarnessRequest, MAX_ARTIFACT_BYTES, NetworkAccess, TaskOutcome,
+    WorkspaceMode,
 };
 use factory_core::ports::HarnessRunner;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tempfile::tempdir;
 use tokio::io::AsyncRead;
 use tokio::process::Command;
@@ -137,9 +137,9 @@ impl BubblewrapRunner {
     async fn credential_proxy(&self) -> Result<Arc<CredentialProxy>, HarnessError> {
         self.proxy
             .get_or_try_init(|| async {
-                CredentialProxy::new()
-                .map(Arc::new)
-                .map_err(|e| launch_err(format!("failed to start LLM credential proxy: {e}"), true))
+                CredentialProxy::new().map(Arc::new).map_err(|e| {
+                    launch_err(format!("failed to start LLM credential proxy: {e}"), true)
+                })
             })
             .await
             .map(Arc::clone)
@@ -154,8 +154,8 @@ impl HarnessRunner for BubblewrapRunner {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<TaskOutcome, HarnessError> {
-        let scratch = tempdir()
-            .map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))?;
+        let scratch =
+            tempdir().map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))?;
         let workspace_dir = scratch.path().join("workspace");
         let out_dir = scratch.path().join("out");
         let in_dir = scratch.path().join("in");
@@ -307,34 +307,29 @@ impl HarnessRunner for BubblewrapRunner {
             Vec::new()
         };
 
-        let (output_revision_ref, output_commit_sha) = if exit_code == 0
-            && matches!(req.workspace_mode, WorkspaceMode::WritableWorktree)
-        {
-            if let Some(target_ref) = &req.publish_revision_ref {
-                let sha = git::publish_revision(
-                    &workspace_dir,
-                    &req.repo_url,
-                    target_ref,
-                    &format!("factory: run {} task {}", req.run_id, req.task_id),
-                    git_auth.as_ref(),
-                )
-                .await
-                .map_err(|e| e.with_observed_cost(proxy_cost))?;
-                (Some(target_ref.clone()), Some(sha))
+        let (output_revision_ref, output_commit_sha) =
+            if exit_code == 0 && matches!(req.workspace_mode, WorkspaceMode::WritableWorktree) {
+                if let Some(target_ref) = &req.publish_revision_ref {
+                    let sha = git::publish_revision(
+                        &workspace_dir,
+                        &req.repo_url,
+                        target_ref,
+                        &format!("factory: run {} task {}", req.run_id, req.task_id),
+                        git_auth.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| e.with_observed_cost(proxy_cost))?;
+                    (Some(target_ref.clone()), Some(sha))
+                } else {
+                    (None, None)
+                }
             } else {
                 (None, None)
-            }
-        } else {
-            (None, None)
-        };
+            };
 
-        let change_request_url = maybe_create_change_request(
-            self.config.forge.as_deref(),
-            &req,
-            exit_code,
-            proxy_cost,
-        )
-        .await?;
+        let change_request_url =
+            maybe_create_change_request(self.config.forge.as_deref(), &req, exit_code, proxy_cost)
+                .await?;
 
         // Per-connection spend attribution (issue #52 Phase 2): env-global
         // providers have no connection and are never attributed.
@@ -508,8 +503,12 @@ fn resolve_provider_configs(
     }
 
     let available: Vec<Provider> = merged.iter().map(|c| c.provider).collect();
-    let (scoped_providers, allowed) = resolve_grant_scope(model, &available)
-        .map_err(|err| launch_err(format!("llm provider scope resolution failed: {err}"), false))?;
+    let (scoped_providers, allowed) = resolve_grant_scope(model, &available).map_err(|err| {
+        launch_err(
+            format!("llm provider scope resolution failed: {err}"),
+            false,
+        )
+    })?;
     let grant_configs = merged
         .into_iter()
         .filter(|c| scoped_providers.contains(&c.provider))
@@ -536,12 +535,9 @@ impl BubblewrapRunner {
         let mut proxy_socket_host_path: Option<PathBuf> = None;
         let mut scoped_providers: Vec<Provider> = Vec::new();
 
-        if self.config.llm_proxy_enabled
-            && matches!(req.network_access, NetworkAccess::Enabled)
-        {
+        if self.config.llm_proxy_enabled && matches!(req.network_access, NetworkAccess::Enabled) {
             let proxy = self.credential_proxy().await?;
-            let resolved =
-                resolve_provider_configs(req, self.config.proxy_providers.as_deref())?;
+            let resolved = resolve_provider_configs(req, self.config.proxy_providers.as_deref())?;
             scoped_providers = resolved.scoped_providers;
             let grant_providers: Vec<Provider> =
                 resolved.grant_configs.iter().map(|c| c.provider).collect();
@@ -569,18 +565,21 @@ impl BubblewrapRunner {
                         ttl,
                         format!("{}/{}", req.run_id, req.task_id),
                     )
-                    .map_err(|e| launch_err(format!("failed to mint LLM proxy token: {e}"), true))?;
+                    .map_err(|e| {
+                        launch_err(format!("failed to mint LLM proxy token: {e}"), true)
+                    })?;
                 let socket_path = scratch_dir.join("proxy.sock");
-                guard
-                    .serve_task_socket(&socket_path)
-                    .map_err(|e| launch_err(format!("failed to serve task proxy socket: {e}"), true))?;
+                guard.serve_task_socket(&socket_path).map_err(|e| {
+                    launch_err(format!("failed to serve task proxy socket: {e}"), true)
+                })?;
                 proxy_socket_host_path = Some(socket_path);
                 if matches!(req.command, HarnessCommand::OmpYolo { .. })
                     && !grant_providers.is_empty()
                 {
                     let agent_dir = scratch_dir.join("omp_agent");
-                    std::fs::create_dir_all(&agent_dir)
-                        .map_err(|e| ws_err(format!("failed to create omp agent dir: {e}"), true))?;
+                    std::fs::create_dir_all(&agent_dir).map_err(|e| {
+                        ws_err(format!("failed to create omp agent dir: {e}"), true)
+                    })?;
                     let models_path = agent_dir.join("models.yml");
                     std::fs::write(
                         &models_path,
@@ -609,7 +608,10 @@ impl BubblewrapRunner {
                 push_unique_secrets(&mut redaction_secrets, provider.secret_values());
             }
         }
-        push_unique_secrets(&mut redaction_secrets, self.env_secret_values.iter().cloned());
+        push_unique_secrets(
+            &mut redaction_secrets,
+            self.env_secret_values.iter().cloned(),
+        );
         if let Some(broker) = &self.config.forge {
             push_unique_secrets(&mut redaction_secrets, broker.token_values());
         }
@@ -662,7 +664,9 @@ fn build_bwrap_command(
         cmd.args(["--ro-bind", target_str, target_str]);
     }
     if matches!(req.command, HarnessCommand::OmpYolo { .. }) {
-        cmd.arg("--ro-bind").arg(&config.omp_bin).arg(OMP_SANDBOX_PATH);
+        cmd.arg("--ro-bind")
+            .arg(&config.omp_bin)
+            .arg(OMP_SANDBOX_PATH);
     }
 
     let is_command = matches!(req.command, HarnessCommand::Command { .. });
@@ -680,7 +684,9 @@ fn build_bwrap_command(
         WorkspaceMode::ReadOnly => "--ro-bind",
         WorkspaceMode::WritableWorktree => "--bind",
     };
-    cmd.arg(ws_bind_flag).arg(paths.workspace_dir).arg("/workspace");
+    cmd.arg(ws_bind_flag)
+        .arg(paths.workspace_dir)
+        .arg("/workspace");
     cmd.arg("--ro-bind").arg(paths.in_dir).arg("/in");
     cmd.arg("--bind").arg(paths.out_dir).arg("/out");
 
@@ -789,8 +795,13 @@ async fn collect_artifacts(
     });
     let mut artifacts = tokio::time::timeout(std::time::Duration::from_secs(30), collected)
         .await
-        .map_err(|_| launch_err("artifact collection timed out", true).with_observed_cost(proxy_cost))?
-        .map_err(|e| launch_err(format!("artifact collection task failed: {e}"), true).with_observed_cost(proxy_cost))?
+        .map_err(|_| {
+            launch_err("artifact collection timed out", true).with_observed_cost(proxy_cost)
+        })?
+        .map_err(|e| {
+            launch_err(format!("artifact collection task failed: {e}"), true)
+                .with_observed_cost(proxy_cost)
+        })?
         .map_err(|e| HarnessError::from(e).with_observed_cost(proxy_cost))?;
     for (_, bytes) in &mut artifacts {
         let redacted = redact_secrets(&String::from_utf8_lossy(bytes), redaction_secrets);
@@ -812,14 +823,16 @@ async fn maybe_create_change_request(
         return Ok(None);
     };
     let Some(broker) = forge else {
-        return Err(
-            launch_err("change request requested but no forge broker is configured", false)
-                .with_observed_cost(proxy_cost),
-        );
+        return Err(launch_err(
+            "change request requested but no forge broker is configured",
+            false,
+        )
+        .with_observed_cost(proxy_cost));
     };
-    let target = broker
-        .resolve_target(&req.repo_url)
-        .map_err(|e| launch_err(format!("cannot resolve forge for repo_url: {e}"), false).with_observed_cost(proxy_cost))?;
+    let target = broker.resolve_target(&req.repo_url).map_err(|e| {
+        launch_err(format!("cannot resolve forge for repo_url: {e}"), false)
+            .with_observed_cost(proxy_cost)
+    })?;
     let created = broker
         .create_change_request(&target, input)
         .await
@@ -844,9 +857,11 @@ fn spawn_bounded_reader<R: AsyncRead + Unpin + Send + 'static>(
                     BoundedReadError::Io(e) => {
                         launch_err(format!("failed reading harness stream: {e}"), false)
                     }
-                    BoundedReadError::TooLarge => HarnessError::new(HarnessErrorKind::OutputTooLarge {
-                        max_bytes: MAX_STREAM_BYTES,
-                    }),
+                    BoundedReadError::TooLarge => {
+                        HarnessError::new(HarnessErrorKind::OutputTooLarge {
+                            max_bytes: MAX_STREAM_BYTES,
+                        })
+                    }
                 }),
             None => Ok(Vec::new()),
         }
@@ -859,7 +874,10 @@ async fn join_bounded_reader(
     proxy_cost: Option<CostUsd>,
 ) -> Result<Vec<u8>, HarnessError> {
     task.await
-        .map_err(|e| launch_err(format!("{stream_name} task failed: {e}"), false).with_observed_cost(proxy_cost))?
+        .map_err(|e| {
+            launch_err(format!("{stream_name} task failed: {e}"), false)
+                .with_observed_cost(proxy_cost)
+        })?
         .map_err(|e| e.with_observed_cost(proxy_cost))
 }
 
@@ -925,8 +943,6 @@ async fn kill_and_reap(child: &mut tokio::process::Child) {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::{BubblewrapConfig, SandboxPaths, build_bwrap_command, toolchain_binds};
@@ -938,7 +954,12 @@ mod tests {
     fn toolchain_binds_are_read_only_and_exclude_cargo_secrets() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
-        for dir in [".cargo/bin", ".cargo/registry", ".cargo/git", ".rustup/toolchains"] {
+        for dir in [
+            ".cargo/bin",
+            ".cargo/registry",
+            ".cargo/git",
+            ".rustup/toolchains",
+        ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         // Host secrets that must never be bound into the sandbox.
@@ -948,17 +969,12 @@ mod tests {
         let binds = toolchain_binds(Some(root), true);
 
         assert!(binds.iter().all(|(flag, _, _)| *flag == "--ro-bind"));
+        assert!(binds.iter().all(|(_, src, _)| {
+            src.file_name()
+                .is_none_or(|n| n != "credentials.toml" && n != "config.toml")
+        }));
         assert!(
-            binds
-                .iter()
-                .all(|(_, src, _)| src.file_name().is_none_or(|n| {
-                    n != "credentials.toml" && n != "config.toml"
-                }))
-        );
-        assert!(
-            binds
-                .iter()
-                .all(|(_, src, _)| *src != root.join(".cargo")),
+            binds.iter().all(|(_, src, _)| *src != root.join(".cargo")),
             "whole ~/.cargo must not be bound"
         );
         let dsts: Vec<&str> = binds.iter().map(|(_, _, dst)| *dst).collect();
@@ -1012,8 +1028,16 @@ mod tests {
             .collect();
         assert!(args.contains(&"--clearenv"));
         assert!(args.contains(&"--unshare-net"));
-        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/tmp/ws", "/workspace"]));
-        assert!(args.windows(3).any(|w| w == ["--bind", "/tmp/proxy.sock", "/home/sandbox/.factory/proxy.sock"]));
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/tmp/ws", "/workspace"])
+        );
+        assert!(args.windows(3).any(|w| w
+            == [
+                "--bind",
+                "/tmp/proxy.sock",
+                "/home/sandbox/.factory/proxy.sock"
+            ]));
         let tail: Vec<&str> = args
             .iter()
             .rev()

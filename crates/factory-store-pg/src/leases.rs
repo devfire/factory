@@ -83,13 +83,12 @@ impl PgStore {
         let run = run_row.into_domain()?;
 
         let input_revision = if let Some(rev_id) = task.input_revision_id {
-            let rev_row = sqlx::query_as::<_, RevisionRow>(
-                "SELECT * FROM workspace_revisions WHERE id = $1",
-            )
-            .bind(rev_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+            let rev_row =
+                sqlx::query_as::<_, RevisionRow>("SELECT * FROM workspace_revisions WHERE id = $1")
+                    .bind(rev_id.as_uuid())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
             rev_row.map(RevisionRow::into_domain).transpose()?
         } else {
             None

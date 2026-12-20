@@ -7,8 +7,8 @@ use std::path::Path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use factory_api::{ApiDoc, build_router_and_openapi};
 use factory_api::error::ProblemDetails;
+use factory_api::{ApiDoc, build_router_and_openapi};
 use tower::ServiceExt;
 use utoipa::OpenApi;
 
@@ -28,7 +28,10 @@ async fn openapi_yaml_snapshot_matches_generated_spec() {
         .as_ref()
         .map(|c| c.schemas.keys().map(String::as_str).collect())
         .unwrap_or_default();
-    let missing_schemas: Vec<&str> = router_schemas.difference(&apidoc_schemas).copied().collect();
+    let missing_schemas: Vec<&str> = router_schemas
+        .difference(&apidoc_schemas)
+        .copied()
+        .collect();
     assert!(
         missing_schemas.is_empty(),
         "handler schemas missing from ApiDoc::openapi(): {missing_schemas:?}"

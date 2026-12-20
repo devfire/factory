@@ -6,9 +6,9 @@ pub mod omp;
 pub mod path;
 pub mod proxy;
 
+pub use bedrock::BedrockFederatedSource;
 pub use bwrap::{BubblewrapConfig, BubblewrapRunner};
 pub use forge::{GitAuth, HttpForgeBroker};
-pub use bedrock::BedrockFederatedSource;
 pub use proxy::{
     BedrockAuth, CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, Provider,
     ProviderConfig, ProxyError, TokenGuard, TokenUsage, parse_egress_allowlist,

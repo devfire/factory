@@ -215,8 +215,7 @@ impl LlmEnrollmentRegistry {
     /// listings and tests.
     #[must_use]
     pub fn enrollments(&self) -> Vec<Arc<dyn LlmProviderEnrollment>> {
-        let mut all: Vec<Arc<dyn LlmProviderEnrollment>> =
-            self.by_kind.values().cloned().collect();
+        let mut all: Vec<Arc<dyn LlmProviderEnrollment>> = self.by_kind.values().cloned().collect();
         all.sort_by(|a, b| a.kind().as_str().cmp(b.kind().as_str()));
         all
     }
@@ -294,16 +293,15 @@ impl CredentialSource for StoredSecretCredentialSource {
                 ),
             });
         };
-        let aad = crate::llm_crypto::canonical_aad(
-            conn.tenant_id,
-            conn.id,
-            conn.kind.as_str(),
-            key_id,
-        );
+        let aad =
+            crate::llm_crypto::canonical_aad(conn.tenant_id, conn.id, conn.kind.as_str(), key_id);
         let opened = self.ring.open(key_id, ciphertext, &aad)?;
         let secret = String::from_utf8(opened.expose_secret().to_vec()).map_err(|_| {
             CredentialResolveError::Failed {
-                reason: format!("decrypted credential for connection {} is not UTF-8", conn.id),
+                reason: format!(
+                    "decrypted credential for connection {} is not UTF-8",
+                    conn.id
+                ),
             }
         })?;
         Ok(ResolvedCredential {
@@ -343,7 +341,11 @@ mod tests {
             self.interactive
         }
 
-        async fn exchange(&self, _code: &str, _verifier: &str) -> Result<MintedCredential, LlmLoginError> {
+        async fn exchange(
+            &self,
+            _code: &str,
+            _verifier: &str,
+        ) -> Result<MintedCredential, LlmLoginError> {
             Err(LlmLoginError::ExchangeFailed {
                 reason: "fake".to_owned(),
             })

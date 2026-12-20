@@ -27,7 +27,10 @@ pub(crate) const PREFIXED_CONNECTION_COLUMNS: &str = "c.id, c.tenant_id, c.kind,
     c.local_expires_at, c.spend_ceiling_micros_usd, c.spent_micros_usd, c.last_validated_at, \
     c.enabled, c.connected_by_user_id, c.created_by_user_id, c.created_at, c.updated_at";
 
-pub(crate) fn parse_llm_kind(entity: &'static str, kind: &str) -> Result<LlmProviderKind, StoreError> {
+pub(crate) fn parse_llm_kind(
+    entity: &'static str,
+    kind: &str,
+) -> Result<LlmProviderKind, StoreError> {
     LlmProviderKind::parse(kind).map_err(|e| StoreError::Decode {
         entity,
         message: e.to_string(),

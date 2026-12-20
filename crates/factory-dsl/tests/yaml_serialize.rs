@@ -14,9 +14,18 @@ fn walking_skeleton_round_trips_with_identical_hash_and_compact_yaml() {
     let original_hash = canonical_sha256(&original).unwrap();
 
     let rendered = to_yaml(&original).unwrap();
-    assert!(!rendered.contains(": null"), "unexpected null in:\n{rendered}");
-    assert!(!rendered.contains(": []"), "unexpected empty list in:\n{rendered}");
-    assert!(!rendered.contains("end: false"), "unexpected end: false in:\n{rendered}");
+    assert!(
+        !rendered.contains(": null"),
+        "unexpected null in:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains(": []"),
+        "unexpected empty list in:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("end: false"),
+        "unexpected end: false in:\n{rendered}"
+    );
 
     let reparsed = parse_and_validate(&rendered).unwrap();
     assert_eq!(reparsed, original);
@@ -31,9 +40,18 @@ fn plan_review_loop_round_trips_with_identical_hash_and_compact_yaml() {
     let original_hash = canonical_sha256(&original).unwrap();
 
     let rendered = to_yaml(&original).unwrap();
-    assert!(!rendered.contains(": null"), "unexpected null in:\n{rendered}");
-    assert!(!rendered.contains(": []"), "unexpected empty list in:\n{rendered}");
-    assert!(!rendered.contains("end: false"), "unexpected end: false in:\n{rendered}");
+    assert!(
+        !rendered.contains(": null"),
+        "unexpected null in:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains(": []"),
+        "unexpected empty list in:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("end: false"),
+        "unexpected end: false in:\n{rendered}"
+    );
 
     let reparsed = parse_and_validate(&rendered).unwrap();
     assert_eq!(reparsed, original);
@@ -96,7 +114,10 @@ states:
     let StateDef::Pass(PassState { result, .. }) = reparsed.states.get("Inject").unwrap() else {
         panic!("expected pass state");
     };
-    assert_eq!(result.as_ref(), Some(&json!({ "next": null, "end": false })));
+    assert_eq!(
+        result.as_ref(),
+        Some(&json!({ "next": null, "end": false }))
+    );
 }
 
 #[test]

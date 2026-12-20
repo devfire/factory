@@ -160,13 +160,19 @@ fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
         .map_err(|_| unreadable_git_config())?;
     let config = String::from_utf8_lossy(&bytes);
     if git_config_has_credentialed_remote(&config) {
-        return Err(ws_err(".git/config contains a credentialed remote URL", false));
+        return Err(ws_err(
+            ".git/config contains a credentialed remote URL",
+            false,
+        ));
     }
     Ok(())
 }
 
 fn unreadable_git_config() -> HarnessError {
-    ws_err("cannot read .git/config to verify it is credential-free", false)
+    ws_err(
+        "cannot read .git/config to verify it is credential-free",
+        false,
+    )
 }
 
 /// Clones `repo_url` into `dest`, checks out SHA or `refs/...`.
@@ -184,7 +190,10 @@ pub async fn checkout_revision(
         return Err(ws_err("repo_url must not embed credentials", false));
     }
     if repo_url.starts_with('-') || commit_or_ref.starts_with('-') {
-        return Err(ws_err("repo_url or commit_or_ref cannot start with '-'", false));
+        return Err(ws_err(
+            "repo_url or commit_or_ref cannot start with '-'",
+            false,
+        ));
     }
 
     let git_dir_arg = format!(

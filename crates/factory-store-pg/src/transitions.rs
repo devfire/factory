@@ -87,8 +87,7 @@ impl PgStore {
         let prev_input_rev = task_row.input_revision_id;
 
         for artifact in &transition.artifacts {
-            insert_artifact_tx(&mut tx, run_id, transition.fence.task_id, artifact, now)
-                .await?;
+            insert_artifact_tx(&mut tx, run_id, transition.fence.task_id, artifact, now).await?;
         }
 
         let output_rev_id = if let Some(new_rev) = transition.output_revision {
@@ -234,14 +233,20 @@ impl PgStore {
                         reason: format!("FinishRun requires a terminal status, got {status:?}"),
                     });
                 }
-                finish_run_tx(&mut tx, metrics.run_id, transition.fence.task_id, &status, now).await?;
+                finish_run_tx(
+                    &mut tx,
+                    metrics.run_id,
+                    transition.fence.task_id,
+                    &status,
+                    now,
+                )
+                .await?;
             }
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
-
 }
 
 pub(crate) async fn apply_run_metrics_tx(

@@ -21,7 +21,10 @@ fn redaction_longest_first_and_json_keys() {
     redact_json_value(&mut value, &secrets);
     let obj = value.as_object().unwrap();
     assert!(obj.keys().all(|k| !k.contains(REAL_KEY)));
-    assert!(obj.values().all(|v| !v.as_str().unwrap_or("").contains(REAL_KEY)));
+    assert!(
+        obj.values()
+            .all(|v| !v.as_str().unwrap_or("").contains(REAL_KEY))
+    );
 }
 
 #[test]
@@ -47,7 +50,10 @@ fn bedrock_routes_and_scope() {
     assert_eq!(model, "amazon.nova-pro-v1:0");
     assert!(matches!(
         resolve_grant_scope("bedrock/amazon.nova-pro-v1:0", &[Provider::OpenAi]),
-        Err(GrantScopeError::UnboundProvider { provider: Provider::Bedrock, .. })
+        Err(GrantScopeError::UnboundProvider {
+            provider: Provider::Bedrock,
+            ..
+        })
     ));
     // Bedrock model ids price from the table.
     assert!(pricing_for("amazon.nova-pro-v1:0").is_some());
@@ -57,17 +63,19 @@ fn bedrock_routes_and_scope() {
 #[test]
 fn grant_scope_pins_prefixed_provider_and_model() {
     let available = vec![Provider::Anthropic, Provider::OpenRouter];
-    let (providers, model) = resolve_grant_scope(
-        "openrouter/anthropic/claude-sonnet-4.5",
-        &available,
-    )
-    .expect("scoped");
+    let (providers, model) =
+        resolve_grant_scope("openrouter/anthropic/claude-sonnet-4.5", &available).expect("scoped");
     assert_eq!(providers, vec![Provider::OpenRouter]);
     assert_eq!(model, "anthropic/claude-sonnet-4.5");
 
     // No fuzzy scope: bare ids and vendor prefixes without an explicit
     // provider are rejected, never "any bound provider".
-    for selector in ["deepseek/deepseek-v4", "claude-sonnet-4-5", "anthropic/", ""] {
+    for selector in [
+        "deepseek/deepseek-v4",
+        "claude-sonnet-4-5",
+        "anthropic/",
+        "",
+    ] {
         assert_eq!(
             resolve_grant_scope(selector, &available),
             Err(GrantScopeError::MissingProvider {

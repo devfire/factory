@@ -95,12 +95,11 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
     let mock_uri = mock.uri();
     std::mem::forget(mock);
     let (public_key, private_key) = factory_core::llm_crypto::generate_keypair();
-    let sealer = factory_core::llm_crypto::SecretEncryption::from_base64("v1", &public_key).unwrap();
-    let enrollments = Arc::new(
-        LlmEnrollmentRegistry::new().register(Arc::new(OpenRouterEnrollment::with_keys_url(
-            format!("{mock_uri}/api/v1/auth/keys"),
-        ))),
-    );
+    let sealer =
+        factory_core::llm_crypto::SecretEncryption::from_base64("v1", &public_key).unwrap();
+    let enrollments = Arc::new(LlmEnrollmentRegistry::new().register(Arc::new(
+        OpenRouterEnrollment::with_keys_url(format!("{mock_uri}/api/v1/auth/keys")),
+    )));
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
@@ -163,7 +162,11 @@ async fn post_form(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 fn state_cookie(headers: &axum::http::HeaderMap) -> String {
@@ -189,12 +192,12 @@ async fn callback(
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/auth/llm/openrouter/callback?code=abc&state={state}"))
+                .uri(format!(
+                    "/auth/llm/openrouter/callback?code=abc&state={state}"
+                ))
                 .header(
                     header::COOKIE,
-                    format!(
-                        "factory_session={ADMIN_BROWSER}; factory_oauth_state={state}"
-                    ),
+                    format!("factory_session={ADMIN_BROWSER}; factory_oauth_state={state}"),
                 )
                 .body(Body::empty())
                 .unwrap(),
@@ -206,7 +209,11 @@ async fn callback(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
@@ -233,7 +240,10 @@ async fn llm_connect_callback_flow_and_negotiation(pool: PgPool) {
     let (status, headers, body) = callback(&router, &state).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
     assert!(!body.contains(SENTINEL));
-    assert_eq!(headers.get(header::LOCATION).unwrap().to_str().unwrap(), "/ui");
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap().to_str().unwrap(),
+        "/ui"
+    );
 
     // Replay fails (auth row consumed atomically).
     let (status, _, _) = callback(&router, &state).await;
@@ -261,12 +271,14 @@ async fn llm_callback_after_demotion_persists_nothing(pool: PgPool) {
     assert_eq!(status, StatusCode::SEE_OTHER);
     let state = state_cookie(&headers);
 
-    sqlx::query("UPDATE tenant_memberships SET role = 'member' WHERE tenant_id = $1 AND user_id = $2")
-        .bind(alice.tenant_id)
-        .bind(alice.user_id)
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE tenant_memberships SET role = 'member' WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(alice.tenant_id)
+    .bind(alice.user_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
 
     let (status, _, _body) = callback(&router, &state).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

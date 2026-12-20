@@ -24,7 +24,12 @@ pub struct OpenApiJson(pub Arc<String>);
 /// Dependency-free liveness probe (`GET /healthz`).
 #[utoipa::path(get, path = "/healthz", tag = "health", responses((status = 200, description = "Liveness ok", body = HealthResponse)))]
 pub async fn healthz() -> (StatusCode, Json<HealthResponse>) {
-    (StatusCode::OK, Json(HealthResponse { status: "ok".to_owned() }))
+    (
+        StatusCode::OK,
+        Json(HealthResponse {
+            status: "ok".to_owned(),
+        }),
+    )
 }
 
 /// Readiness probe (`GET /readyz`).
@@ -34,7 +39,13 @@ pub async fn readyz(State(state): State<ApiState>) -> Response {
         return ApiError::service_unavailable("server is draining").into_response();
     }
     match tokio::time::timeout(READINESS_PROBE_TIMEOUT, state.readiness.check_ready()).await {
-        Ok(Ok(())) => (StatusCode::OK, Json(HealthResponse { status: "ready".to_owned() })).into_response(),
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(HealthResponse {
+                status: "ready".to_owned(),
+            }),
+        )
+            .into_response(),
         Ok(Err(_)) => ApiError::service_unavailable("storage dependency not ready").into_response(),
         Err(_) => ApiError::service_unavailable("readiness check timed out").into_response(),
     }
@@ -44,7 +55,10 @@ pub async fn readyz(State(state): State<ApiState>) -> Response {
 #[utoipa::path(get, path = "/openapi.yaml", tag = "health", responses((status = 200, description = "OpenAPI YAML specification")))]
 pub async fn openapi_yaml(Extension(yaml): Extension<OpenApiYaml>) -> Response {
     let mut response = (StatusCode::OK, (*yaml.0).clone()).into_response();
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/yaml; charset=utf-8"));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/yaml; charset=utf-8"),
+    );
     response
 }
 
@@ -52,6 +66,9 @@ pub async fn openapi_yaml(Extension(yaml): Extension<OpenApiYaml>) -> Response {
 #[utoipa::path(get, path = "/openapi.json", tag = "health", responses((status = 200, description = "OpenAPI JSON specification")))]
 pub async fn openapi_json(Extension(json): Extension<OpenApiJson>) -> Response {
     let mut response = (StatusCode::OK, (*json.0).clone()).into_response();
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
     response
 }

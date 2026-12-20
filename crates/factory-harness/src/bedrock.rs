@@ -57,15 +57,28 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(xml[start..end].to_owned())
 }
 
-fn parse_assume_role_xml(xml: &str, region: &str, conn_id: &str) -> Result<FederatedCredential, CredentialResolveError> {
-    let missing = |tag: &str| failed(format!("sts AssumeRole response for connection {conn_id} missing <{tag}>"));
+fn parse_assume_role_xml(
+    xml: &str,
+    region: &str,
+    conn_id: &str,
+) -> Result<FederatedCredential, CredentialResolveError> {
+    let missing = |tag: &str| {
+        failed(format!(
+            "sts AssumeRole response for connection {conn_id} missing <{tag}>"
+        ))
+    };
     let access_key_id = xml_tag(xml, "AccessKeyId").ok_or_else(|| missing("AccessKeyId"))?;
-    let secret_access_key = xml_tag(xml, "SecretAccessKey").ok_or_else(|| missing("SecretAccessKey"))?;
+    let secret_access_key =
+        xml_tag(xml, "SecretAccessKey").ok_or_else(|| missing("SecretAccessKey"))?;
     let session_token = xml_tag(xml, "SessionToken").ok_or_else(|| missing("SessionToken"))?;
     let expiration_raw = xml_tag(xml, "Expiration").ok_or_else(|| missing("Expiration"))?;
     let expires_at = DateTime::parse_from_rfc3339(&expiration_raw)
         .map(|ts| ts.with_timezone(&Utc))
-        .map_err(|_| failed(format!("sts AssumeRole response for connection {conn_id} has invalid Expiration")))?;
+        .map_err(|_| {
+            failed(format!(
+                "sts AssumeRole response for connection {conn_id} has invalid Expiration"
+            ))
+        })?;
     Ok(FederatedCredential {
         access_key_id,
         secret_access_key: SecretString::from(secret_access_key),
@@ -130,14 +143,27 @@ impl CredentialSource for BedrockFederatedSource {
                 conn.id
             )));
         }
-        let config = BedrockConfig::parse(&conn.config_json)
-            .map_err(|e| failed(format!("connection {} bedrock config invalid: {e}", conn.id)))?;
-        let url = Url::parse(&self.sts_url())
-            .map_err(|_| failed(format!("sts endpoint for connection {} is invalid", conn.id)))?;
+        let config = BedrockConfig::parse(&conn.config_json).map_err(|e| {
+            failed(format!(
+                "connection {} bedrock config invalid: {e}",
+                conn.id
+            ))
+        })?;
+        let url = Url::parse(&self.sts_url()).map_err(|_| {
+            failed(format!(
+                "sts endpoint for connection {} is invalid",
+                conn.id
+            ))
+        })?;
         // Session name: factory-<connection short id> (STS pattern [\w+=,.@-]{2,64}).
         let session_name = format!(
             "factory-{}",
-            conn.id.simple().to_string().chars().take(16).collect::<String>()
+            conn.id
+                .simple()
+                .to_string()
+                .chars()
+                .take(16)
+                .collect::<String>()
         );
         let mut form = format!(
             "Action=AssumeRole&Version=2011-06-15&RoleArn={}&RoleSessionName={}&DurationSeconds={ASSUME_ROLE_DURATION_SECS}",
@@ -178,7 +204,11 @@ impl CredentialSource for BedrockFederatedSource {
             failed(format!(
                 "sts AssumeRole request for connection {} failed: {}",
                 conn.id,
-                if err.is_timeout() { "timeout" } else { "transport error" }
+                if err.is_timeout() {
+                    "timeout"
+                } else {
+                    "transport error"
+                }
             ))
         })?;
         let status = response.status();

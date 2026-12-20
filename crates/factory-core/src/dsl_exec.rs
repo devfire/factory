@@ -237,8 +237,7 @@ pub async fn build_task_harness_request(
                 (None, None, None) => None,
                 _ => {
                     return Err(StoreError::Domain(DomainError::InvalidWorkflow {
-                        reason: "git_publish change-request fields must be set together"
-                            .to_owned(),
+                        reason: "git_publish change-request fields must be set together".to_owned(),
                     }));
                 }
             };

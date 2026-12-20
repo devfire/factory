@@ -219,8 +219,7 @@ pub async fn canonical_loopback_redirect(req: Request, next: Next) -> Response {
     if matches!(req.method(), &Method::GET | &Method::HEAD)
         && CANONICALIZED_PATHS.contains(&req.uri().path())
         && let Some(path_and_query) = req.uri().path_and_query().map(|pq| pq.as_str())
-        && let Some(location) =
-            canonical_loopback_location(req.headers(), path_and_query)
+        && let Some(location) = canonical_loopback_location(req.headers(), path_and_query)
         && let Ok(location) = HeaderValue::from_str(&location)
     {
         return (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response();
@@ -285,19 +284,13 @@ mod tests {
             Some("http://127.0.0.1:8888/auth/device?user_code=ABCD2345")
         );
         assert_eq!(
-            canonical_loopback_location(
-                &headers_with(&[("host", "app.localhost")]),
-                "/ui/login"
-            )
-            .as_deref(),
+            canonical_loopback_location(&headers_with(&[("host", "app.localhost")]), "/ui/login")
+                .as_deref(),
             Some("http://127.0.0.1/ui/login")
         );
         // Already-canonical, public, and proxied-public hosts are untouched.
         assert_eq!(
-            canonical_loopback_location(
-                &headers_with(&[("host", "127.0.0.1:8888")]),
-                "/ui/login"
-            ),
+            canonical_loopback_location(&headers_with(&[("host", "127.0.0.1:8888")]), "/ui/login"),
             None
         );
         assert_eq!(

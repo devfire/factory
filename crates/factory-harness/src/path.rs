@@ -77,13 +77,10 @@ pub fn read_bounded_artifact(
     rel: &RelativeArtifactPath,
     max_bytes: usize,
 ) -> Result<Vec<u8>, DomainError> {
-    let invalid = || DomainError::InvalidArtifactPath {
-        path: rel.as_str(),
-    };
+    let invalid = || DomainError::InvalidArtifactPath { path: rel.as_str() };
     let canonical_base = std::fs::canonicalize(base_dir).map_err(|_| invalid())?;
     let joined = canonical_base.join(rel.as_path());
-    let canonical_target =
-        std::fs::canonicalize(&joined).map_err(|_| invalid())?;
+    let canonical_target = std::fs::canonicalize(&joined).map_err(|_| invalid())?;
     if !canonical_target.starts_with(&canonical_base) {
         return Err(invalid());
     }
@@ -109,13 +106,11 @@ pub fn write_input_file(
 ) -> Result<PathBuf, DomainError> {
     let target = base_dir.join(rel.as_path());
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| DomainError::InvalidArtifactPath {
-            path: rel.as_str(),
-        })?;
+        std::fs::create_dir_all(parent)
+            .map_err(|_| DomainError::InvalidArtifactPath { path: rel.as_str() })?;
     }
-    std::fs::write(&target, body).map_err(|_| DomainError::InvalidArtifactPath {
-        path: rel.as_str(),
-    })?;
+    std::fs::write(&target, body)
+        .map_err(|_| DomainError::InvalidArtifactPath { path: rel.as_str() })?;
     Ok(target)
 }
 
@@ -150,7 +145,12 @@ mod tests {
         let ok = dir.path().join("ok.md");
         std::fs::write(&ok, vec![b'b'; 10]).unwrap();
         let rel_ok = RelativeArtifactPath::parse("ok.md").unwrap();
-        assert_eq!(read_bounded_artifact(dir.path(), &rel_ok, 10).unwrap().len(), 10);
+        assert_eq!(
+            read_bounded_artifact(dir.path(), &rel_ok, 10)
+                .unwrap()
+                .len(),
+            10
+        );
     }
 
     #[test]

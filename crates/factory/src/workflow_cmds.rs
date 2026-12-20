@@ -137,12 +137,14 @@ async fn resolve_llm_provider_id(client: &FactoryClient, provider: &str) -> Resu
     if let Ok(id) = Uuid::parse_str(provider) {
         return match resp.llm_providers.iter().find(|p| p.id == id) {
             Some(_) => Ok(id),
-            None => bail!(
-                "no LLM provider connection {id} in this tenant; available: {described}"
-            ),
+            None => bail!("no LLM provider connection {id} in this tenant; available: {described}"),
         };
     }
-    if let Some(conn) = resp.llm_providers.iter().find(|p| p.provider_ref == provider) {
+    if let Some(conn) = resp
+        .llm_providers
+        .iter()
+        .find(|p| p.provider_ref == provider)
+    {
         return Ok(conn.id);
     }
     let by_kind: Vec<_> = resp

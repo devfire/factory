@@ -5,9 +5,7 @@
 //! run with `cargo test -p factory-harness --test proxy_bwrap_e2e -- --ignored`.
 
 use factory_core::ids::{ExternalExecutionId, RunId, TaskId};
-use factory_core::model::{
-    CostUsd, HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode,
-};
+use factory_core::model::{CostUsd, HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode};
 use factory_core::ports::HarnessRunner;
 use factory_harness::proxy::{EgressHost, Provider, ProviderConfig};
 use factory_harness::{BubblewrapConfig, BubblewrapRunner};
@@ -197,7 +195,10 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
     );
     // `models.yml` base URLs point at that same port, so loopback must
     // bypass the proxy env (both cases) or clients self-CONNECT to it.
-    for needle in ["NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost"] {
+    for needle in [
+        "NO_PROXY=127.0.0.1,localhost",
+        "no_proxy=127.0.0.1,localhost",
+    ] {
         assert!(
             outcome.stdout.contains(needle),
             "expected {needle}: {}",
@@ -241,7 +242,15 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
     // direct connection bypassing the proxy is impossible (severed netns).
     for argv in [
         vec!["curl", "-sS", "-m", "8", "https://example.com"],
-        vec!["curl", "-sS", "-m", "8", "--noproxy", "*", "https://1.1.1.1"],
+        vec![
+            "curl",
+            "-sS",
+            "-m",
+            "8",
+            "--noproxy",
+            "*",
+            "https://1.1.1.1",
+        ],
     ] {
         let outcome = runner
             .execute(

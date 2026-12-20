@@ -157,7 +157,9 @@ impl ForgeConfig {
 fn is_valid_project_segment(s: &str) -> bool {
     // Url::parse normalizes paths, so `...git` arrives here as `..`
     // after the `.git` strip; `.`/`..` must never be a project segment.
-    !s.is_empty() && s != "." && s != ".."
+    !s.is_empty()
+        && s != "."
+        && s != ".."
         && !s.starts_with('-')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))

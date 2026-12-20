@@ -100,9 +100,18 @@ fn validate_text(state_name: &str, field: &str, value: &str, issues: &mut Vec<St
     }
 }
 
-fn validate_error_equals(state_name: &str, field: &str, patterns: &[String], issues: &mut Vec<String>) {
+fn validate_error_equals(
+    state_name: &str,
+    field: &str,
+    patterns: &[String],
+    issues: &mut Vec<String>,
+) {
     for pattern in patterns {
-        if pattern.trim().is_empty() || pattern.len() > MAX_ERROR_PATTERN_LEN || pattern.contains('\0') || pattern.chars().any(char::is_control) {
+        if pattern.trim().is_empty()
+            || pattern.len() > MAX_ERROR_PATTERN_LEN
+            || pattern.contains('\0')
+            || pattern.chars().any(char::is_control)
+        {
             issues.push(format!(
                 "state `{state_name}`: `{field}` entries must be non-empty, <= {MAX_ERROR_PATTERN_LEN} bytes, and control/NUL-free"
             ));
@@ -195,12 +204,7 @@ fn validate_target_exists(
     }
 }
 
-fn validate_task_state(
-    name: &str,
-    task: &TaskState,
-    def: &WorkflowDef,
-    issues: &mut Vec<String>,
-) {
+fn validate_task_state(name: &str, task: &TaskState, def: &WorkflowDef, issues: &mut Vec<String>) {
     validate_transition(name, task.next.as_deref(), task.end, def, issues);
     validate_task_action(name, &task.action, issues);
 
@@ -216,7 +220,12 @@ fn validate_task_state(
                 "state `{name}`: retry[{idx}].error_equals must not be empty"
             ));
         }
-        validate_error_equals(name, &format!("retry[{idx}].error_equals"), &rule.error_equals, issues);
+        validate_error_equals(
+            name,
+            &format!("retry[{idx}].error_equals"),
+            &rule.error_equals,
+            issues,
+        );
         if rule.max_attempts == 0 || rule.max_attempts > 20 {
             issues.push(format!(
                 "state `{name}`: retry[{idx}].max_attempts must be in 1..=20"
@@ -249,7 +258,12 @@ fn validate_task_state(
                 "state `{name}`: catch[{idx}].error_equals must not be empty"
             ));
         }
-        validate_error_equals(name, &format!("catch[{idx}].error_equals"), &rule.error_equals, issues);
+        validate_error_equals(
+            name,
+            &format!("catch[{idx}].error_equals"),
+            &rule.error_equals,
+            issues,
+        );
         validate_target_exists(name, "catch.next", &rule.next, def, issues);
     }
 }
@@ -527,17 +541,15 @@ fn validate_condition(
 
 fn validate_json_path(state_name: &str, variable: &str, issues: &mut Vec<String>) {
     let valid = variable == "$"
-        || variable
-            .strip_prefix("$.")
-            .is_some_and(|rest| {
-                !rest.is_empty()
-                    && rest.split('.').all(|seg| {
-                        !seg.is_empty()
-                            && seg
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                    })
-            });
+        || variable.strip_prefix("$.").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.split('.').all(|seg| {
+                    !seg.is_empty()
+                        && seg
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
+        });
     if !valid {
         issues.push(format!(
             "state `{state_name}`: invalid variable path `{variable}` (expected `$` or `$.field.subfield`)"
@@ -573,7 +585,10 @@ fn validate_graph_reachability(def: &WorkflowDef, issues: &mut Vec<String>) {
 
     for state_name in def.states.keys() {
         if !visited.contains(state_name.as_str()) {
-            issues.push(format!("state `{state_name}` is unreachable from `{}`", def.start_at));
+            issues.push(format!(
+                "state `{state_name}` is unreachable from `{}`",
+                def.start_at
+            ));
         }
     }
 
@@ -587,7 +602,8 @@ fn validate_graph_reachability(def: &WorkflowDef, issues: &mut Vec<String>) {
     // Trap-cycle check: every reachable non-terminal state must be able
     // to reach a terminal state (reverse BFS from reachable terminals).
     let can_reach_terminal: BTreeSet<&str> = {
-        let mut reverse: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+        let mut reverse: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
         for name in &visited {
             if let Some(state) = def.states.get(*name) {
                 for next in outgoing_targets(state) {
@@ -616,7 +632,9 @@ fn validate_graph_reachability(def: &WorkflowDef, issues: &mut Vec<String>) {
         good
     };
     for state_name in &visited {
-        let Some(state) = def.states.get(*state_name) else { continue };
+        let Some(state) = def.states.get(*state_name) else {
+            continue;
+        };
         if !state.is_terminal() && !can_reach_terminal.contains(*state_name) {
             issues.push(format!(
                 "state `{state_name}` is trapped in a cycle with no path to a terminal state"

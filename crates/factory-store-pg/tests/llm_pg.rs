@@ -8,9 +8,7 @@ use factory_core::llm_crypto::{SecretDecryptionRing, SecretEncryption, canonical
 use factory_core::llm_provider::{
     LlmProviderKind, LlmProviderStore, NewLlmAuthRequest, NewLlmProviderConnection, ReloginSecret,
 };
-use factory_core::model::{
-    CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource,
-};
+use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{RunStore, WorkflowStore};
 use factory_store_pg::PgStore;
 use secrecy::ExposeSecret as _;
@@ -66,7 +64,9 @@ async fn seed_workflow(store: &PgStore, auth: &AuthContext, key: &str) -> Uuid {
             &CreateWorkflowRequest {
                 name: format!("wf-{key}"),
                 description: String::new(),
-                workflow_yaml: "version: \"1\"\nname: x\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n".to_owned(),
+                workflow_yaml:
+                    "version: \"1\"\nname: x\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n"
+                        .to_owned(),
                 workflow_sha256: Sha256Hex::digest_bytes(b"wf"),
                 layout: None,
             },
@@ -97,7 +97,10 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
     assert!(store.get_connection(&bob, conn_id).await.unwrap().is_none());
     let wf = seed_workflow(&store, &alice, "llm-wf-1").await;
     assert!(matches!(
-        store.bind_workflow_llm_provider(&bob, wf, conn_id, now()).await.unwrap_err(),
+        store
+            .bind_workflow_llm_provider(&bob, wf, conn_id, now())
+            .await
+            .unwrap_err(),
         StoreError::WorkflowNotFound(_) | StoreError::LlmProviderNotFound(_)
     ));
 
@@ -108,7 +111,10 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
         .unwrap();
     assert_eq!(binding.kind.as_str(), "openrouter");
     let second = Uuid::new_v4();
-    store.insert_connection(&alice, &new_conn(second), now()).await.unwrap();
+    store
+        .insert_connection(&alice, &new_conn(second), now())
+        .await
+        .unwrap();
     assert!(matches!(
         store
             .bind_workflow_llm_provider(&alice, wf, second, now())
@@ -194,7 +200,10 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0].id, conn_id, "run snapshot must win over live binding");
+    assert_eq!(
+        loaded[0].id, conn_id,
+        "run snapshot must win over live binding"
+    );
     // Restore the original binding for the cascade assertions below.
     store
         .unbind_workflow_llm_provider(&alice, wf, second, now())
@@ -207,22 +216,41 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
 
     // Foreign ids 404 at validation; duplicate kinds conflict.
     assert!(matches!(
-        store.validate_run_llm_providers(&bob, &[conn_id]).await.unwrap_err(),
+        store
+            .validate_run_llm_providers(&bob, &[conn_id])
+            .await
+            .unwrap_err(),
         StoreError::LlmProviderNotFound(_)
     ));
     assert!(matches!(
-        store.validate_run_llm_providers(&alice, &[conn_id, second]).await.unwrap_err(),
+        store
+            .validate_run_llm_providers(&alice, &[conn_id, second])
+            .await
+            .unwrap_err(),
         StoreError::LlmProviderConflict { .. }
     ));
 
     // Disconnect cascades bindings + run attachments (fail-closed free).
-    assert!(store.delete_connection(&alice, conn_id, now()).await.unwrap());
-    assert!(store.list_workflow_bindings(&alice, wf).await.unwrap().is_empty());
-    assert!(store
-        .list_run_llm_providers(&alice, run.id.as_uuid())
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .delete_connection(&alice, conn_id, now())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .list_workflow_bindings(&alice, wf)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_run_llm_providers(&alice, run.id.as_uuid())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -282,7 +310,10 @@ async fn pg_llm_schema_tightenings(pool: PgPool) {
     .bind(now() + Duration::minutes(10))
     .execute(&pool)
     .await;
-    assert!(initial.is_ok(), "initial-connect NULL relogin form must succeed");
+    assert!(
+        initial.is_ok(),
+        "initial-connect NULL relogin form must succeed"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -307,30 +338,38 @@ async fn pg_llm_consume_reverifies_admin_and_relogin_preserves_spent(pool: PgPoo
         .unwrap();
     // Demoted to member before callback: consume fails closed AND burns
     // the row (replay also fails).
-    sqlx::query("UPDATE tenant_memberships SET role = 'member' WHERE tenant_id = $1 AND user_id = $2")
-        .bind(alice.tenant_id)
-        .bind(alice.user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(store
-        .consume_llm_auth_request(&state, now())
-        .await
-        .unwrap()
-        .is_none());
-    assert!(store
-        .consume_llm_auth_request(&state, now())
-        .await
-        .unwrap()
-        .is_none());
+    sqlx::query(
+        "UPDATE tenant_memberships SET role = 'member' WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(alice.tenant_id)
+    .bind(alice.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        store
+            .consume_llm_auth_request(&state, now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .consume_llm_auth_request(&state, now())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Relogin preserves spent + created_by, moves connected_by.
-    sqlx::query("UPDATE tenant_memberships SET role = 'owner' WHERE tenant_id = $1 AND user_id = $2")
-        .bind(alice.tenant_id)
-        .bind(alice.user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE tenant_memberships SET role = 'owner' WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(alice.tenant_id)
+    .bind(alice.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
     let bob = seed_owner(&store, "222", "bob").await;
     sqlx::query(
         "INSERT INTO tenant_memberships (tenant_id, user_id, role, synced_at) VALUES ($1,$2,'admin',$3)",
@@ -349,7 +388,10 @@ async fn pg_llm_consume_reverifies_admin_and_relogin_preserves_spent(pool: PgPoo
         login: "bob".to_owned(),
     };
     let conn_id = Uuid::new_v4();
-    store.insert_connection(&alice, &new_conn(conn_id), now()).await.unwrap();
+    store
+        .insert_connection(&alice, &new_conn(conn_id), now())
+        .await
+        .unwrap();
     sqlx::query("UPDATE llm_providers SET spent_micros_usd = 500 WHERE id = $1")
         .bind(conn_id)
         .execute(&pool)
@@ -369,7 +411,10 @@ async fn pg_llm_consume_reverifies_admin_and_relogin_preserves_spent(pool: PgPoo
         )
         .await
         .unwrap();
-    assert_eq!(relogged.spent_micros_usd, 500, "relogin must not reset spent");
+    assert_eq!(
+        relogged.spent_micros_usd, 500,
+        "relogin must not reset spent"
+    );
     assert_eq!(relogged.created_by_user_id, Some(alice.user_id));
     assert_eq!(relogged.connected_by_user_id, Some(bob.user_id));
     assert_eq!(relogged.key_id.as_deref(), Some("v2"));
@@ -391,7 +436,10 @@ async fn pg_llm_ciphertext_swap_fails_aad(pool: PgPool) {
     let mut alice_new = new_conn(alice_conn);
     alice_new.secret_encrypted = Some(sealed.clone());
     let sealed_for_bob = sealed.clone();
-    store.insert_connection(&alice, &alice_new, now()).await.unwrap();
+    store
+        .insert_connection(&alice, &alice_new, now())
+        .await
+        .unwrap();
 
     // Copy alice's ciphertext onto bob's row (DB tamper / SQL bug): the
     // worker-side open under bob's AAD must fail.
@@ -399,9 +447,15 @@ async fn pg_llm_ciphertext_swap_fails_aad(pool: PgPool) {
     let mut bob_new = new_conn(bob_conn);
     bob_new.secret_encrypted = Some(sealed_for_bob);
     bob_new.key_id = Some("v1".to_owned());
-    store.insert_connection(&bob, &bob_new, now()).await.unwrap();
+    store
+        .insert_connection(&bob, &bob_new, now())
+        .await
+        .unwrap();
     let bob_aad = canonical_aad(bob.tenant_id, bob_conn, "openrouter", "v1");
-    assert!(ring.open("v1", &bob_new.secret_encrypted.unwrap(), &bob_aad).is_err());
+    assert!(
+        ring.open("v1", &bob_new.secret_encrypted.unwrap(), &bob_aad)
+            .is_err()
+    );
 
     // Alice's own row opens fine.
     let opened = ring.open("v1", &sealed, &aad).unwrap();

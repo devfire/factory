@@ -406,10 +406,7 @@ fn lifecycle_proxy(upstream_uri: &str) -> (CredentialProxy, ProviderConfig) {
         api_key: SecretString::from(REAL_KEY),
         bedrock: None,
     };
-    (
-        CredentialProxy::new().expect("proxy created"),
-        config,
-    )
+    (CredentialProxy::new().expect("proxy created"), config)
 }
 
 #[tokio::test]

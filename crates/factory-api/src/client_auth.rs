@@ -59,7 +59,8 @@ impl FactoryClient {
     /// Returns [`ClientError::Api`]/[`ClientError::Transport`] and friends as
     /// for [`Self::create_run`].
     pub async fn device_code(&self) -> Result<DeviceCodeResponse, ClientError> {
-        self.post_json("auth/device/code", None, &EmptyBody {}).await
+        self.post_json("auth/device/code", None, &EmptyBody {})
+            .await
     }
 
     /// Polls `POST /auth/device/token` once. Non-success device errors are

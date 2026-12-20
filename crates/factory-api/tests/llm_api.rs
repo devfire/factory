@@ -7,9 +7,7 @@ use axum::http::{Request, StatusCode, header};
 use factory_api::build_router;
 use factory_core::identity::{IdentityStore, NewSession, SessionKind};
 use factory_core::ids::{IdempotencyKey, Sha256Hex};
-use factory_core::llm_provider::{
-    LlmProviderKind, LlmProviderStore, NewLlmProviderConnection,
-};
+use factory_core::llm_provider::{LlmProviderKind, LlmProviderStore, NewLlmProviderConnection};
 use factory_core::model::CreateWorkflowRequest;
 use factory_core::ports::WorkflowStore;
 use sqlx::PgPool;
@@ -82,19 +80,41 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     let now = common::fixed_now();
 
     let conn_id = Uuid::new_v4();
-    store.insert_connection(&alice, &conn(conn_id), now).await.unwrap();
+    store
+        .insert_connection(&alice, &conn(conn_id), now)
+        .await
+        .unwrap();
 
     // List: metadata only — ciphertext marker never appears on the wire.
-    let (status, body) = request(&app, "GET", "/v1/llm-providers", common::ALICE_TOKEN, None, None).await;
+    let (status, body) = request(
+        &app,
+        "GET",
+        "/v1/llm-providers",
+        common::ALICE_TOKEN,
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let text = body.to_string();
     assert!(text.contains("factory-test"), "key_label visible: {text}");
-    assert!(!text.contains("ciphertext-bytes"), "secret material leaked: {text}");
-    assert!(!text.contains("secret_encrypted"), "ciphertext field leaked: {text}");
+    assert!(
+        !text.contains("ciphertext-bytes"),
+        "secret material leaked: {text}"
+    );
+    assert!(
+        !text.contains("secret_encrypted"),
+        "ciphertext field leaked: {text}"
+    );
     assert_eq!(body["llm_providers"][0]["has_secret"], true);
     let expected_ref = format!(
         "openrouter-{}",
-        conn_id.simple().to_string().chars().take(12).collect::<String>()
+        conn_id
+            .simple()
+            .to_string()
+            .chars()
+            .take(12)
+            .collect::<String>()
     );
     assert_eq!(body["llm_providers"][0]["provider_ref"], expected_ref);
 
@@ -109,7 +129,15 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, body) = request(&app, "GET", "/v1/llm-providers", common::BOB_TOKEN, None, None).await;
+    let (status, body) = request(
+        &app,
+        "GET",
+        "/v1/llm-providers",
+        common::BOB_TOKEN,
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["llm_providers"].as_array().unwrap().len(), 0);
 
@@ -196,7 +224,11 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "foreign workflow bindings 404: {body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "foreign workflow bindings 404: {body}"
+    );
 
     // Inline run with ids attaches; saved run with ids rejected; foreign
     // connection id 404s before creation.
@@ -218,10 +250,7 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let run_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
-    let attached = store
-        .list_run_llm_providers(&alice, run_id)
-        .await
-        .unwrap();
+    let attached = store.list_run_llm_providers(&alice, run_id).await.unwrap();
     assert_eq!(attached.len(), 1);
     assert_eq!(attached[0].id, conn_id);
 
@@ -243,7 +272,10 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
     let bob_conn = Uuid::new_v4();
-    store.insert_connection(&bob, &conn(bob_conn), now).await.unwrap();
+    store
+        .insert_connection(&bob, &conn(bob_conn), now)
+        .await
+        .unwrap();
     let (status, body) = request(
         &app,
         "POST",
@@ -260,7 +292,11 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
         Some("llm-foreign-1"),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "foreign connection id 404: {body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "foreign connection id 404: {body}"
+    );
 
     // Disconnect surfaces the provider-side revoke instruction + key_label.
     let (status, body) = request(
@@ -274,10 +310,12 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["key_label"], "factory-test");
-    assert!(body["revoke_instruction"]
-        .as_str()
-        .unwrap()
-        .contains("factory-test"));
+    assert!(
+        body["revoke_instruction"]
+            .as_str()
+            .unwrap()
+            .contains("factory-test")
+    );
 
     // Bedrock federation enrollment (Phase 3): secret-less row,
     // Factory-generated external_id, config validated; member 403.
@@ -329,7 +367,11 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "interactive kind via /auth only");
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "interactive kind via /auth only"
+    );
     let (status, _) = request(
         &app,
         "POST",

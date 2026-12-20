@@ -87,9 +87,7 @@ fn main() {
         for incoming in listener.incoming() {
             match incoming {
                 Ok(client) => {
-                    if accept_counter.fetch_add(1, Ordering::SeqCst)
-                        >= MAX_FORWARDED_CONNECTIONS
-                    {
+                    if accept_counter.fetch_add(1, Ordering::SeqCst) >= MAX_FORWARDED_CONNECTIONS {
                         accept_counter.fetch_sub(1, Ordering::SeqCst);
                         drop(client);
                         continue;
@@ -149,8 +147,10 @@ fn main() {
                 // Group already gone; the reap above/below collects it.
                 continue;
             }
-            if matches!(signal, Signal::SIGTERM | Signal::SIGINT | Signal::SIGHUP | Signal::SIGQUIT)
-            {
+            if matches!(
+                signal,
+                Signal::SIGTERM | Signal::SIGINT | Signal::SIGHUP | Signal::SIGQUIT
+            ) {
                 forwarded_terminating = Some(signal);
             }
         }
@@ -218,7 +218,9 @@ fn reap_children(child_pid: Pid, child_status: &mut Option<WaitStatus>) -> bool 
 /// the death is never reported as success.
 fn die_by_signal(signals: Signals, signal: Signal) -> ! {
     drop(signals);
-    drop(signal_hook::low_level::emulate_default_handler(signal as i32));
+    drop(signal_hook::low_level::emulate_default_handler(
+        signal as i32,
+    ));
     // A self-kill with SIG_DFL does not re-terminate a Linux PID 1 (the
     // kernel ignores unhandled signals for init), so the emulation above
     // is what actually delivers the disposition in that case.
@@ -247,7 +249,11 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, u16, Vec<String>), String> {
         match arg.as_str() {
             "--socket" => {
                 i += 1;
-                socket = Some(args.get(i).map(PathBuf::from).ok_or("missing --socket value")?);
+                socket = Some(
+                    args.get(i)
+                        .map(PathBuf::from)
+                        .ok_or("missing --socket value")?,
+                );
             }
             "--port" => {
                 i += 1;
@@ -280,8 +286,7 @@ fn forward(client: TcpStream, socket_path: &Path) {
             return;
         }
     };
-    let (Ok(client_reader), Ok(upstream_reader)) =
-        (client.try_clone(), upstream.try_clone())
+    let (Ok(client_reader), Ok(upstream_reader)) = (client.try_clone(), upstream.try_clone())
     else {
         return;
     };

@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::ids::{IdempotencyKey, LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId};
+use factory_core::ids::{
+    IdempotencyKey, LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId,
+};
 use factory_core::model::{IdempotencyPolicy, IdempotentOutcome, RunStatus, TaskStatus};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -357,15 +359,8 @@ where
     F: AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, StoreError>,
 {
     let mut tx = pool.begin().await.map_err(map_sqlx_err)?;
-    if let IdempotencyClaim::Replay(cached) = claim_idempotency_tx::<T>(
-        &mut tx,
-        scope,
-        idempotency_key,
-        fingerprint,
-        now,
-        label,
-    )
-    .await?
+    if let IdempotencyClaim::Replay(cached) =
+        claim_idempotency_tx::<T>(&mut tx, scope, idempotency_key, fingerprint, now, label).await?
     {
         tx.rollback().await.map_err(map_sqlx_err)?;
         return Ok(IdempotentOutcome::Replayed(cached));

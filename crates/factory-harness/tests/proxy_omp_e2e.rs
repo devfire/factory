@@ -4,10 +4,10 @@
 //! the host); run with
 //! `cargo test -p factory-harness --test proxy_omp_e2e -- --ignored`.
 
+use factory_core::model::CostUsd;
 use factory_harness::proxy::{
     CredentialProxy, GrantLimits, Provider, ProviderConfig, render_models_yml,
 };
-use factory_core::model::CostUsd;
 use secrecy::SecretString;
 use std::time::Duration;
 use url::Url;
@@ -144,7 +144,10 @@ async fn omp_completes_through_credential_proxy() {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(stdout.contains("PROXY_OK"), "unexpected omp stdout: {stdout}");
+    assert!(
+        stdout.contains("PROXY_OK"),
+        "unexpected omp stdout: {stdout}"
+    );
     assert!(!stdout.contains(REAL_KEY));
     let kill_result = bridge.kill();
     drop(kill_result);

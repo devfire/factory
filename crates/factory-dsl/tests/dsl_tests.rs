@@ -49,7 +49,10 @@ states:
   Done:
     type: succeed
 "#;
-    assert!(matches!(parse_str(unknown_field), Err(DslError::YamlParse(_))));
+    assert!(matches!(
+        parse_str(unknown_field),
+        Err(DslError::YamlParse(_))
+    ));
 
     let unreachable_and_no_terminal = r#"
 version: "1"
@@ -89,7 +92,8 @@ states:
         "missing model must abort parsing: {err}"
     );
 
-    let empty_model = missing_model.replace("prompt: \"plan\"", "model: \"  \"\n      prompt: \"plan\"");
+    let empty_model =
+        missing_model.replace("prompt: \"plan\"", "model: \"  \"\n      prompt: \"plan\"");
     let err = parse_and_validate(&empty_model).unwrap_err();
     assert!(
         err.to_string().contains("omp_yolo.model") && err.to_string().contains("must be non-empty"),
@@ -118,7 +122,13 @@ states:
     };
     // Fuzzy vendor prefixes, bare ids, and empty remainders name no
     // provider: they would bill whichever connection is bound at dispatch.
-    for model in ["meta/muse-ember-1.1", "deepseek/deepseek-v4.1-flash-1214", "claude-sonnet-4-5", "anthropic/", "openrouter/"] {
+    for model in [
+        "meta/muse-ember-1.1",
+        "deepseek/deepseek-v4.1-flash-1214",
+        "claude-sonnet-4-5",
+        "anthropic/",
+        "openrouter/",
+    ] {
         let err = parse_and_validate(&with_model(model)).unwrap_err();
         assert!(
             err.to_string().contains("must name an explicit provider"),
@@ -164,13 +174,23 @@ states:
         )
     };
     // Matching kind pins cleanly.
-    assert!(parse_and_validate(&pinned("bedrock/amazon.nova-pro-v1:0", "bedrock-0123456789ab")).is_ok());
+    assert!(
+        parse_and_validate(&pinned(
+            "bedrock/amazon.nova-pro-v1:0",
+            "bedrock-0123456789ab"
+        ))
+        .is_ok()
+    );
     // Pinning a different kind than the model's provider is rejected.
-    let err = parse_and_validate(&pinned("bedrock/amazon.nova-pro-v1:0", "openrouter-0123456789ab"))
-        .unwrap_err();
+    let err = parse_and_validate(&pinned(
+        "bedrock/amazon.nova-pro-v1:0",
+        "openrouter-0123456789ab",
+    ))
+    .unwrap_err();
     assert!(err.to_string().contains("does not match"), "{err}");
     // Malformed refs are rejected.
-    let err = parse_and_validate(&pinned("bedrock/amazon.nova-pro-v1:0", "bedrock-XYZ")).unwrap_err();
+    let err =
+        parse_and_validate(&pinned("bedrock/amazon.nova-pro-v1:0", "bedrock-XYZ")).unwrap_err();
     assert!(err.to_string().contains("must look like"), "{err}");
 }
 
@@ -242,11 +262,21 @@ states:
         "Done"
     );
     assert_eq!(
-        eval_choice("Route", choice, &json!({ "exit_code": 1, "visit_index": 2 })).unwrap(),
+        eval_choice(
+            "Route",
+            choice,
+            &json!({ "exit_code": 1, "visit_index": 2 })
+        )
+        .unwrap(),
         "RetryPass"
     );
     assert_eq!(
-        eval_choice("Route", choice, &json!({ "exit_code": 1, "visit_index": 5 })).unwrap(),
+        eval_choice(
+            "Route",
+            choice,
+            &json!({ "exit_code": 1, "visit_index": 5 })
+        )
+        .unwrap(),
         "Failed"
     );
 }

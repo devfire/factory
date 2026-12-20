@@ -49,12 +49,7 @@ const ALICE_BROWSER: &str = "providers-alice-browser-token-123";
 const BOB_BROWSER: &str = "providers-bob-browser-token-1234";
 const DISPLAY_NAME: &str = "Alice Router";
 
-async fn seed_browser(
-    store: &PgStore,
-    subject: &str,
-    login: &str,
-    raw: &str,
-) -> AuthContext {
+async fn seed_browser(store: &PgStore, subject: &str, login: &str, raw: &str) -> AuthContext {
     let now = FixedClock.now();
     let outcome = store
         .sync_login(
@@ -168,9 +163,8 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         .await
         .unwrap();
 
-    let enrollments = Arc::new(
-        LlmEnrollmentRegistry::new().register(Arc::new(OpenRouterEnrollment::new())),
-    );
+    let enrollments =
+        Arc::new(LlmEnrollmentRegistry::new().register(Arc::new(OpenRouterEnrollment::new())));
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
@@ -200,7 +194,10 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
     let (status, body) = get_page(&router, ALICE_BROWSER).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains(DISPLAY_NAME), "page lists the connection");
-    assert!(body.contains("/auth/llm/openrouter/connect"), "connect form");
+    assert!(
+        body.contains("/auth/llm/openrouter/connect"),
+        "connect form"
+    );
     assert!(
         body.contains(&format!("/auth/llm/connections/{conn_id}/relogin")),
         "relogin form"
@@ -213,7 +210,10 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
     // Bob (different tenant) sees the empty page, never alice's row.
     let (status, body) = get_page(&router, BOB_BROWSER).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains(DISPLAY_NAME), "cross-tenant row must not leak");
+    assert!(
+        !body.contains(DISPLAY_NAME),
+        "cross-tenant row must not leak"
+    );
     assert!(body.contains("No LLM provider connections yet"));
 
     // Bad CSRF on disconnect is refused and deletes nothing.

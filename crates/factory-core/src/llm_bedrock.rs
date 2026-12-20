@@ -92,15 +92,25 @@ fn validate_role_arn(arn: &str) -> Result<(), LlmLoginError> {
     // empty region segment between "iam" and the account id.
     let mut parts = arn.split(':');
     let shaped = parts.next() == Some("arn")
-        && parts.next().is_some_and(|p| matches!(p, "aws" | "aws-cn" | "aws-us-gov"))
-        && parts.next() == Some("iam")
-        && parts.next() == Some("")
-        && parts.next().is_some_and(|a| a.len() == 12 && a.bytes().all(|b| b.is_ascii_digit()))
         && parts
             .next()
-            .is_some_and(|r| r.strip_prefix("role").is_some_and(|t| t.starts_with('/') && t.len() > 1))
+            .is_some_and(|p| matches!(p, "aws" | "aws-cn" | "aws-us-gov"))
+        && parts.next() == Some("iam")
+        && parts.next() == Some("")
+        && parts
+            .next()
+            .is_some_and(|a| a.len() == 12 && a.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_some_and(|r| {
+            r.strip_prefix("role")
+                .is_some_and(|t| t.starts_with('/') && t.len() > 1)
+        })
         && parts.next().is_none();
-    if arn.len() > 256 || arn.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) || !shaped {
+    if arn.len() > 256
+        || arn
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || !shaped
+    {
         return Err(invalid("bedrock config `role_arn` is not an IAM role ARN"));
     }
     Ok(())
@@ -108,7 +118,10 @@ fn validate_role_arn(arn: &str) -> Result<(), LlmLoginError> {
 
 fn validate_region(region: &str) -> Result<(), LlmLoginError> {
     let ok = (3..=32).contains(&region.len())
-        && region.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && region
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase())
         && region
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
@@ -148,7 +161,10 @@ impl std::fmt::Debug for AwsCallerCredentials {
         f.debug_struct("AwsCallerCredentials")
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"[REDACTED]")
-            .field("session_token", &self.session_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -340,12 +356,16 @@ pub fn sigv4_sign_headers(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
-    let signing_key = sigv4_key(creds.secret_access_key.expose_secret(), &date, region, service);
+    let signing_key = sigv4_key(
+        creds.secret_access_key.expose_secret(),
+        &date,
+        region,
+        service,
+    );
     let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={}",
-        creds.access_key_id,
-        signature
+        creds.access_key_id, signature
     );
     let mut out = vec![
         ("x-amz-date".to_owned(), amz_date),
@@ -355,7 +375,10 @@ pub fn sigv4_sign_headers(
         out.push(("x-amz-content-sha256".to_owned(), payload_hash));
     }
     if let Some(token) = &creds.session_token {
-        out.push(("x-amz-security-token".to_owned(), token.expose_secret().to_owned()));
+        out.push((
+            "x-amz-security-token".to_owned(),
+            token.expose_secret().to_owned(),
+        ));
     }
     out
 }
@@ -395,21 +418,32 @@ mod tests {
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
             None,
         );
-        let url = Url::parse("https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08").unwrap();
+        let url =
+            Url::parse("https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08").unwrap();
         let now = Utc.with_ymd_and_hms(2015, 8, 30, 12, 36, 0).unwrap();
         let headers = sigv4_sign_headers(
             "GET",
             &url,
-            &[("content-type".to_owned(), "application/x-www-form-urlencoded; charset=utf-8".to_owned())],
+            &[(
+                "content-type".to_owned(),
+                "application/x-www-form-urlencoded; charset=utf-8".to_owned(),
+            )],
             b"",
             &creds,
             "us-east-1",
             "iam",
             now,
         );
-        let auth = headers.iter().find(|(n, _)| n == "authorization").unwrap().1.clone();
+        let auth = headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .unwrap()
+            .1
+            .clone();
         assert!(
-            auth.ends_with("Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"),
+            auth.ends_with(
+                "Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+            ),
             "unexpected Authorization: {auth}"
         );
     }

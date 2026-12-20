@@ -65,19 +65,16 @@ pub fn eval_condition(
             }
             Ok(false)
         }
-        ChoiceCondition::Not(inner) => {
-            Ok(!eval_condition(state_name, inner, context, depth + 1)?)
-        }
+        ChoiceCondition::Not(inner) => Ok(!eval_condition(state_name, inner, context, depth + 1)?),
         ChoiceCondition::StringEquals { variable, value } => {
             Ok(resolve_path(context, variable).and_then(Value::as_str) == Some(value.as_str()))
         }
-        ChoiceCondition::NumericEquals { variable, value } => Ok(resolve_path(context, variable)
-            .is_some_and(|v| numeric_equals(v, *value))),
-        ChoiceCondition::NumericLessThan { variable, value } => {
-            Ok(resolve_path(context, variable)
-                .and_then(Value::as_f64)
-                .is_some_and(|n| n < *value))
+        ChoiceCondition::NumericEquals { variable, value } => {
+            Ok(resolve_path(context, variable).is_some_and(|v| numeric_equals(v, *value)))
         }
+        ChoiceCondition::NumericLessThan { variable, value } => Ok(resolve_path(context, variable)
+            .and_then(Value::as_f64)
+            .is_some_and(|n| n < *value)),
         ChoiceCondition::NumericGreaterThan { variable, value } => {
             Ok(resolve_path(context, variable)
                 .and_then(Value::as_f64)
@@ -110,7 +107,9 @@ fn numeric_equals(actual: &Value, expected: f64) -> bool {
             && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&expected)
             && n == expected_i128;
     }
-    let Some(n) = actual.as_f64() else { return false };
+    let Some(n) = actual.as_f64() else {
+        return false;
+    };
     if !n.is_finite() || !expected.is_finite() {
         return false;
     }

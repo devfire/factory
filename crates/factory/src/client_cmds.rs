@@ -57,10 +57,7 @@ pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn resolve_idempotency_key(
-    raw: Option<String>,
-    prefix: &str,
-) -> Result<IdempotencyKey> {
+pub(crate) fn resolve_idempotency_key(raw: Option<String>, prefix: &str) -> Result<IdempotencyKey> {
     let key_raw = raw.unwrap_or_else(|| format!("{prefix}-{}", Uuid::new_v4()));
     IdempotencyKey::parse(&key_raw).context("invalid idempotency_key")
 }

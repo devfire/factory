@@ -195,7 +195,8 @@ mod tests {
     use super::*;
     use factory_dsl::parse_and_validate;
 
-    const MINIMAL: &str = "version: \"1\"\nname: demo\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    const MINIMAL: &str =
+        "version: \"1\"\nname: demo\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
 
     #[test]
     fn layout_validation_accepts_valid_and_rejects_bad_inputs() {
@@ -204,30 +205,54 @@ mod tests {
         nodes.insert("Done".to_owned(), NodePosition { x: 10.0, y: -20.5 });
         let valid = WorkflowLayout {
             nodes,
-            viewport: Some(Viewport { x: 0.0, y: 0.0, zoom: 1.0 }),
+            viewport: Some(Viewport {
+                x: 0.0,
+                y: 0.0,
+                zoom: 1.0,
+            }),
         };
         assert!(valid.validate(&def).is_ok());
 
         let mut unknown = valid.clone();
-        unknown.nodes.insert("Ghost".to_owned(), NodePosition { x: 0.0, y: 0.0 });
+        unknown
+            .nodes
+            .insert("Ghost".to_owned(), NodePosition { x: 0.0, y: 0.0 });
         assert!(unknown.validate(&def).is_err());
 
         let mut nan_node = WorkflowLayout::default();
-        nan_node.nodes.insert("Done".to_owned(), NodePosition { x: f64::NAN, y: 0.0 });
+        nan_node.nodes.insert(
+            "Done".to_owned(),
+            NodePosition {
+                x: f64::NAN,
+                y: 0.0,
+            },
+        );
         assert!(nan_node.validate(&def).is_err());
 
         let mut oob_coord = WorkflowLayout::default();
-        oob_coord.nodes.insert("Done".to_owned(), NodePosition { x: 100_000.1, y: 0.0 });
+        oob_coord.nodes.insert(
+            "Done".to_owned(),
+            NodePosition {
+                x: 100_000.1,
+                y: 0.0,
+            },
+        );
         assert!(oob_coord.validate(&def).is_err());
 
         let bad_zoom = WorkflowLayout {
             nodes: BTreeMap::new(),
-            viewport: Some(Viewport { x: 0.0, y: 0.0, zoom: 4.5 }),
+            viewport: Some(Viewport {
+                x: 0.0,
+                y: 0.0,
+                zoom: 4.5,
+            }),
         };
         assert!(bad_zoom.validate(&def).is_err());
 
         assert!(validate_workflow_description(&"a".repeat(MAX_WORKFLOW_DESCRIPTION_BYTES)).is_ok());
-        assert!(validate_workflow_description(&"a".repeat(MAX_WORKFLOW_DESCRIPTION_BYTES + 1)).is_err());
+        assert!(
+            validate_workflow_description(&"a".repeat(MAX_WORKFLOW_DESCRIPTION_BYTES + 1)).is_err()
+        );
         assert!(validate_workflow_description("bad\0desc").is_err());
     }
 }

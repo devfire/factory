@@ -141,8 +141,7 @@ impl TokenGuard {
                         // Per-task connection cap: excess connections
                         // (idle or otherwise) are dropped at accept, so
                         // one task cannot pin unbounded worker FDs/tasks.
-                        let Ok(permit) =
-                            Arc::clone(&usage.connection_slots).try_acquire_owned()
+                        let Ok(permit) = Arc::clone(&usage.connection_slots).try_acquire_owned()
                         else {
                             tracing::warn!(
                                 "task proxy socket connection cap reached; dropping connection"
@@ -157,11 +156,13 @@ impl TokenGuard {
                             handle_task_connection(conn_state, digest, stream, cancel).await;
                         });
                     }
-                    Err(err) if matches!(
-                        err.raw_os_error(),
-                        // EMFILE (24), ECONNABORTED (103), EAGAIN (11) on Linux.
-                        Some(24 | 103 | 11)
-                    ) => {
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            // EMFILE (24), ECONNABORTED (103), EAGAIN (11) on Linux.
+                            Some(24 | 103 | 11)
+                        ) =>
+                    {
                         // Transient: retry instead of killing the socket.
                         tracing::warn!(error = %err, "task proxy socket accept transient error; retrying");
                     }
@@ -464,4 +465,3 @@ impl Drop for InFlightGuard {
         self.usage.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
-

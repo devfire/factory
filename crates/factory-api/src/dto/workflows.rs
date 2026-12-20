@@ -157,7 +157,8 @@ impl CreateWorkflowApiRequest {
     pub fn into_domain(self) -> Result<CreateWorkflowRequest, ValidationError> {
         validate_workflow_description(&self.description)
             .map_err(|e| ValidationError::Invalid(e.to_string()))?;
-        let (name, workflow_sha256, layout) = parse_yaml_and_layout(&self.workflow_yaml, self.layout)?;
+        let (name, workflow_sha256, layout) =
+            parse_yaml_and_layout(&self.workflow_yaml, self.layout)?;
         Ok(CreateWorkflowRequest {
             name,
             description: self.description,
@@ -192,7 +193,8 @@ impl CreateWorkflowRevisionApiRequest {
                 "expected_revision must be >= 1".to_owned(),
             ));
         }
-        let (name, workflow_sha256, layout) = parse_yaml_and_layout(&self.workflow_yaml, self.layout)?;
+        let (name, workflow_sha256, layout) =
+            parse_yaml_and_layout(&self.workflow_yaml, self.layout)?;
         Ok(CreateWorkflowRevisionRequest {
             name,
             workflow_yaml: self.workflow_yaml,

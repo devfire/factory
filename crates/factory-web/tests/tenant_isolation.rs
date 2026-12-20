@@ -190,11 +190,7 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
     // bob's first snapshot never mentions alice's run, alice's does, and
     // an unauthenticated request is a bare 401 (not the login page).
     use tokio_stream::StreamExt;
-    async fn first_snapshot(
-        router: &axum::Router,
-        uri: &str,
-        raw: &str,
-    ) -> String {
+    async fn first_snapshot(router: &axum::Router, uri: &str, raw: &str) -> String {
         let resp = router
             .clone()
             .oneshot(

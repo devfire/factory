@@ -6,11 +6,11 @@ use crate::ids::{
 };
 use crate::model::{
     ApprovalBinding, ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary,
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest,
-    CreateWorkflowRequest, CreateWorkflowRevisionRequest, HarnessRequest, IdempotentOutcome,
-    MAX_ARTIFACT_BYTES, RunEvent, RunStatus, TaskAttempt, TaskOutcome, TaskStatus,
-    UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
-    WorkflowRevisionSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, CreateWorkflowRequest,
+    CreateWorkflowRevisionRequest, HarnessRequest, IdempotentOutcome, MAX_ARTIFACT_BYTES, RunEvent,
+    RunStatus, TaskAttempt, TaskOutcome, TaskStatus, UpdateWorkflowMetadataRequest, Workflow,
+    WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, WorkflowTask,
+    WorkspaceRevision,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

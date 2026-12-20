@@ -37,7 +37,9 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
         *response.body_mut() = Body::from(serialize_problem_details(&problem));
     }
     if let Ok(header_val) = HeaderValue::from_str(&id) {
-        response.headers_mut().insert(X_REQUEST_ID.clone(), header_val);
+        response
+            .headers_mut()
+            .insert(X_REQUEST_ID.clone(), header_val);
     }
     response
 }

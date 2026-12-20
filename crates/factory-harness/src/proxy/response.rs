@@ -433,8 +433,14 @@ const PRICING_TABLE: &[(&str, ModelPricing)] = &[
         "anthropic.claude-haiku-4-5",
         price(1_000_000, 5_000_000, 100_000, 1_250_000),
     ),
-    ("amazon.nova-pro-v1:0", price(800_000, 3_200_000, 800_000, 800_000)),
-    ("amazon.nova-lite-v1:0", price(60_000, 240_000, 60_000, 60_000)),
+    (
+        "amazon.nova-pro-v1:0",
+        price(800_000, 3_200_000, 800_000, 800_000),
+    ),
+    (
+        "amazon.nova-lite-v1:0",
+        price(60_000, 240_000, 60_000, 60_000),
+    ),
     (
         "amazon.nova-micro-v1:0",
         price(35_000, 140_000, 35_000, 35_000),

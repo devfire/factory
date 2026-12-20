@@ -225,7 +225,9 @@ pub fn membership_audit_diff<S1: BuildHasher, S2: BuildHasher>(
     for (tenant_id, role) in after {
         match before.get(tenant_id) {
             None => out.push((*tenant_id, "membership_granted", Some(*role))),
-            Some(old) if old != role => out.push((*tenant_id, "membership_role_changed", Some(*role))),
+            Some(old) if old != role => {
+                out.push((*tenant_id, "membership_role_changed", Some(*role)))
+            }
             Some(_) => {}
         }
     }

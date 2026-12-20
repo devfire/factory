@@ -1,6 +1,6 @@
 use factory_dsl::{
-    ChoiceCondition, canonical_sha256, eval_condition, parse_and_validate, parse_and_validate_reader,
-    parse_str,
+    ChoiceCondition, canonical_sha256, eval_condition, parse_and_validate,
+    parse_and_validate_reader, parse_str,
 };
 use proptest::prelude::*;
 use serde_json::json;

@@ -62,7 +62,12 @@ impl RunLimits {
         max_active_seconds: u64,
         max_wall_clock_seconds: u64,
     ) -> Result<Self, DomainError> {
-        check_bound("max_transitions", max_transitions, 1, Self::MAX_TRANSITIONS_CAP)?;
+        check_bound(
+            "max_transitions",
+            max_transitions,
+            1,
+            Self::MAX_TRANSITIONS_CAP,
+        )?;
         check_bound(
             "max_agent_invocations",
             max_agent_invocations,

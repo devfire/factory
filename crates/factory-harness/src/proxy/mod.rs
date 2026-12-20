@@ -185,7 +185,9 @@ impl CredentialProxy {
             egress_hosts,
             limits,
             usage: Arc::clone(&usage),
-            expires_at: Instant::now().checked_add(ttl).unwrap_or_else(std::time::Instant::now),
+            expires_at: Instant::now()
+                .checked_add(ttl)
+                .unwrap_or_else(std::time::Instant::now),
             task_label,
         };
         tracing::debug!(

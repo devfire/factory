@@ -89,7 +89,9 @@ pub fn llm_provider_ref_kind(pin: &str) -> Option<&str> {
     let shape_ok = !kind.is_empty()
         && kind.bytes().all(|b| b.is_ascii_lowercase())
         && suffix.len() == 12
-        && suffix.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
     shape_ok.then_some(kind)
 }
 

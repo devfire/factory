@@ -114,9 +114,13 @@ impl IdentityStore for PgStore {
             .map(TenantMembershipInfo::try_from)
             .collect::<Result<_, _>>()?;
 
-        let after: HashMap<Uuid, TenantRole> = memberships.iter().map(|m| (m.tenant_id, m.role)).collect();
-        for (tenant_id, event, role) in factory_core::identity::membership_audit_diff(&before, &after) {
-            insert_membership_audit(&mut tx, tenant_id, Some(user_id), user_id, event, role, now).await?;
+        let after: HashMap<Uuid, TenantRole> =
+            memberships.iter().map(|m| (m.tenant_id, m.role)).collect();
+        for (tenant_id, event, role) in
+            factory_core::identity::membership_audit_diff(&before, &after)
+        {
+            insert_membership_audit(&mut tx, tenant_id, Some(user_id), user_id, event, role, now)
+                .await?;
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
@@ -460,30 +464,86 @@ impl IdentityStore for PgStore {
         Ok(user_id)
     }
 
-    async fn revoke_user_sessions(&self, actor: &AuthContext, target_user_id: Uuid, now: DateTime<Utc>) -> Result<u64, StoreError> {
+    async fn revoke_user_sessions(
+        &self,
+        actor: &AuthContext,
+        target_user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
         if actor.user_id == target_user_id {
-            return Err(StoreError::Forbidden { reason: "cannot revoke own sessions (use logout)".to_owned() });
+            return Err(StoreError::Forbidden {
+                reason: "cannot revoke own sessions (use logout)".to_owned(),
+            });
         }
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Re-check admin against current membership, not the session snapshot.
-        let actor_role: Option<String> = sqlx::query_scalar("SELECT role FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2").bind(actor.tenant_id).bind(actor.user_id).fetch_optional(&mut *tx).await.map_err(map_sqlx_err)?;
-        if !actor_role.as_deref().and_then(TenantRole::parse).is_some_and(|r| r.is_admin()) {
-            return Err(StoreError::Forbidden { reason: "revoking sessions requires tenant admin role".to_owned() });
+        let actor_role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(actor.tenant_id)
+        .bind(actor.user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if !actor_role
+            .as_deref()
+            .and_then(TenantRole::parse)
+            .is_some_and(|r| r.is_admin())
+        {
+            return Err(StoreError::Forbidden {
+                reason: "revoking sessions requires tenant admin role".to_owned(),
+            });
         }
         let res = sqlx::query("UPDATE sessions SET revoked_at = $3 WHERE user_id = $1 AND tenant_id = $2 AND revoked_at IS NULL AND expires_at > $3").bind(target_user_id).bind(actor.tenant_id).bind(now).execute(&mut *tx).await.map_err(map_sqlx_err)?;
         let count = res.rows_affected();
         if count > 0 {
-            insert_membership_audit(&mut tx, actor.tenant_id, Some(actor.user_id), target_user_id, "sessions_revoked", None, now).await?;
+            insert_membership_audit(
+                &mut tx,
+                actor.tenant_id,
+                Some(actor.user_id),
+                target_user_id,
+                "sessions_revoked",
+                None,
+                now,
+            )
+            .await?;
         }
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(count)
     }
 
-    async fn list_membership_audit(&self, actor: &AuthContext, limit: u32) -> Result<Vec<MembershipAuditEvent>, StoreError> {
-        type AuditRow = (i64, Uuid, Option<Uuid>, Uuid, String, Option<String>, DateTime<Utc>);
+    async fn list_membership_audit(
+        &self,
+        actor: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<MembershipAuditEvent>, StoreError> {
+        type AuditRow = (
+            i64,
+            Uuid,
+            Option<Uuid>,
+            Uuid,
+            String,
+            Option<String>,
+            DateTime<Utc>,
+        );
         actor.require_admin("listing membership audit")?;
         let rows = sqlx::query_as::<_, AuditRow>("SELECT id, tenant_id, actor_user_id, target_user_id, event_type, role, created_at FROM tenant_membership_audit_events WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2").bind(actor.tenant_id).bind(i64::from(limit.clamp(1, 200))).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
-        Ok(rows.into_iter().map(|(id, tenant_id, actor_user_id, target_user_id, event_type, role, created_at)| MembershipAuditEvent { id, tenant_id, actor_user_id, target_user_id, event_type, role: role.as_deref().and_then(TenantRole::parse), created_at }).collect())
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, tenant_id, actor_user_id, target_user_id, event_type, role, created_at)| {
+                    MembershipAuditEvent {
+                        id,
+                        tenant_id,
+                        actor_user_id,
+                        target_user_id,
+                        event_type,
+                        role: role.as_deref().and_then(TenantRole::parse),
+                        created_at,
+                    }
+                },
+            )
+            .collect())
     }
 
     async fn purge_identity_transients(
@@ -493,7 +553,14 @@ impl IdentityStore for PgStore {
     ) -> Result<u64, StoreError> {
         let sessions =
             purge_expired_rows(&self.pool, "sessions", "token_sha256", now, limit).await?;
-        purge_expired_rows(&self.pool, "oauth_auth_requests", "state_sha256", now, limit).await?;
+        purge_expired_rows(
+            &self.pool,
+            "oauth_auth_requests",
+            "state_sha256",
+            now,
+            limit,
+        )
+        .await?;
         purge_expired_rows(
             &self.pool,
             "oauth_device_codes",

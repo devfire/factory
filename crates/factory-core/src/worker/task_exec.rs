@@ -257,8 +257,7 @@ async fn handle_harness_error(
     // Carry proxy-observed spend (Timeout/Cancelled) into the attempt row
     // and every run-level debit below: failed attempts are not free.
     let observed_cost = herr.observed_cost_usd();
-    let shutdown_cancelled =
-        shutdown_cancelled && matches!(herr.kind, HarnessErrorKind::Cancelled);
+    let shutdown_cancelled = shutdown_cancelled && matches!(herr.kind, HarnessErrorKind::Cancelled);
     deps.store
         .record_attempt_finished(
             attempt.id,

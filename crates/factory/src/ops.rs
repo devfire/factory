@@ -37,10 +37,7 @@ impl ReadinessCheck for PgStoreReadiness {
     }
 }
 
-async fn connect_pg_store(
-    database_url: &SecretString,
-    auto_migrate: bool,
-) -> Result<Arc<PgStore>> {
+async fn connect_pg_store(database_url: &SecretString, auto_migrate: bool) -> Result<Arc<PgStore>> {
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(10))
@@ -177,9 +174,7 @@ fn build_http_router(
             .register(Arc::new(
                 factory_api::llm_openrouter::OpenRouterEnrollment::new(),
             ))
-            .register(Arc::new(
-                factory_core::llm_bedrock::BedrockEnrollment,
-            )),
+            .register(Arc::new(factory_core::llm_bedrock::BedrockEnrollment)),
     );
     let state = ApiState {
         run_store: store.clone(),
@@ -188,10 +183,7 @@ fn build_http_router(
         llm_provider_store: store.clone(),
         llm_enrollments,
         secret_sealer,
-        identity_provider: Arc::new(GithubProvider::new(
-            github_client_id,
-            github_client_secret,
-        )),
+        identity_provider: Arc::new(GithubProvider::new(github_client_id, github_client_secret)),
         allowlist,
         workflow_store: store.clone(),
         clock,
@@ -376,9 +368,8 @@ fn build_worker(
 /// (`FACTORY_AWS_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY` [/ `_SESSION_TOKEN`],
 /// region `FACTORY_AWS_REGION`, default `us-east-1`). Partial
 /// configuration is a hard error, never a silent half-identity.
-fn sts_caller_from_env() -> anyhow::Result<
-    Option<(factory_core::llm_bedrock::AwsCallerCredentials, String)>,
-> {
+fn sts_caller_from_env()
+-> anyhow::Result<Option<(factory_core::llm_bedrock::AwsCallerCredentials, String)>> {
     let id = std::env::var("FACTORY_AWS_ACCESS_KEY_ID").ok();
     let secret = std::env::var("FACTORY_AWS_SECRET_ACCESS_KEY").ok();
     let token = std::env::var("FACTORY_AWS_SESSION_TOKEN").ok();
