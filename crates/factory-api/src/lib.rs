@@ -2,6 +2,7 @@ pub mod auth;
 pub mod client;
 pub mod client_auth;
 mod client_llm;
+mod client_logs;
 mod client_workflows;
 pub mod dto;
 pub mod error;
@@ -46,7 +47,8 @@ use utoipa_axum::routes;
 use crate::auth::{LoginAllowlist, require_bearer_auth};
 use crate::error::ApiError;
 use crate::handlers::{
-    approvals, artifacts, health, identity, llm_providers, runs, workflow_revisions, workflows,
+    approvals, artifacts, health, identity, llm_providers, runs, task_logs, workflow_revisions,
+    workflows,
 };
 use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
@@ -127,6 +129,8 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(approvals::decide_approval))
         .routes(routes!(artifacts::list_artifacts))
         .routes(routes!(artifacts::download_artifact))
+        .routes(routes!(task_logs::list_task_logs))
+        .routes(routes!(task_logs::download_task_log))
         .routes(routes!(workflows::validate_workflow))
         .routes(routes!(
             workflows::create_workflow,

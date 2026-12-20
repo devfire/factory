@@ -3,6 +3,7 @@
     <div class="artifact-meta"><strong>{{ logical_path }}</strong><span>{{ content_type }}</span><span>{{ size_bytes }} bytes</span><span class="font-mono">SHA-256 {{ sha256 }}</span></div>
     <a class="btn btn-ghost" href="/ui/runs/{{ run_id }}/artifacts/{{ artifact_id }}?download=1" download>Download raw</a>
   </header>
+  {% if truncated %}<p class="detail-sub">Showing bounded preview of {{ size_label }}. Download raw to inspect the complete file.</p>{% endif %}
   {% if let Some(content) = markdown %}<div class="markdown-body">{{ content.as_str()|safe }}</div>
   {% else if let Some(content) = text %}<pre class="json-block">{{ content }}</pre>
   {% else %}<p class="empty-state">This binary artifact has no text preview. Download the raw bytes to examine it.</p>{% endif %}

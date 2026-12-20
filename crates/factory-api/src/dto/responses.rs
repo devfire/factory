@@ -120,6 +120,8 @@ pub struct RunListResponse {
     pub runs: Vec<RunResponse>,
 }
 
+use crate::dto::task_logs::{TaskDiagnosticsResponse, build_task_diagnostics};
+
 /// Wire representation of a `WorkflowTask`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TaskResponse {
@@ -137,10 +139,17 @@ pub struct TaskResponse {
     pub next_run_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub diagnostics: TaskDiagnosticsResponse,
 }
 
-impl From<WorkflowTask> for TaskResponse {
-    fn from(task: WorkflowTask) -> Self {
+impl TaskResponse {
+    /// Builds a wire task response with bounded previews and discoverable log metadata.
+    #[must_use]
+    pub fn from_task_and_artifacts(
+        task: WorkflowTask,
+        task_artifacts: &[&ArtifactSummary],
+    ) -> Self {
+        let diagnostics = build_task_diagnostics(&task, task_artifacts);
         Self {
             id: task.id.as_uuid(),
             run_id: task.run_id.as_uuid(),
@@ -156,7 +165,14 @@ impl From<WorkflowTask> for TaskResponse {
             next_run_at: task.next_run_at,
             created_at: task.created_at,
             updated_at: task.updated_at,
+            diagnostics,
         }
+    }
+}
+
+impl From<WorkflowTask> for TaskResponse {
+    fn from(task: WorkflowTask) -> Self {
+        Self::from_task_and_artifacts(task, &[])
     }
 }
 

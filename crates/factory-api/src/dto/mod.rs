@@ -2,6 +2,7 @@ mod identity;
 mod llm;
 mod requests;
 mod responses;
+mod task_logs;
 mod workflows;
 
 pub use identity::{MeResponse, MembershipAuditEventResponse, RevokeSessionsResponse};
@@ -23,6 +24,12 @@ pub use responses::{
     EventListResponse, EventResponse, HealthResponse, PlanResponse, RunDetailResponse,
     RunLimitsResponse, RunListResponse, RunResponse, RunStatusResponse, TaskResponse,
     ValidateWorkflowApiResponse,
+};
+pub use task_logs::{
+    DEFAULT_TASK_LOG_LIMIT_BYTES, JsonPreviewResponse, MAX_API_JSON_PREVIEW_BYTES,
+    MAX_TASK_LOG_LIMIT_BYTES, TaskDiagnosticsResponse, TaskLogKind, TaskLogListResponse,
+    TaskLogMetadataResponse, build_json_preview, build_task_diagnostics, build_task_log_metadata,
+    json_compact_byte_len,
 };
 pub use workflows::{
     CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT,

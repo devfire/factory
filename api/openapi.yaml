@@ -773,6 +773,177 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
       security:
       - bearer: []
+  "/v1/runs/{run_id}/tasks/{task_id}/logs":
+    get:
+      tags:
+      - artifacts
+      summary: List downloadable log metadata for a task without loading raw payloads.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `404` if the run or task is not found in the caller's tenant,
+        or with the store-mapped status if storage lookups fail.
+      operationId: list_task_logs
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: task_id
+        in: path
+        description: Workflow task UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Task log metadata list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskLogListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Run or task not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/runs/{run_id}/tasks/{task_id}/logs/{log_id}":
+    get:
+      tags:
+      - artifacts
+      summary: >-
+        Download a raw task log (`input`, `output`, or artifact UUID), optionally
+        paginated by byte offset and limit.
+      description: |-
+        # Errors
+
+        Returns [`ApiError`] with `422` if `limit` is outside `1..=1048576`, `404` if the run,
+        task, or log does not exist in the caller's tenant, or the store-mapped status on storage failure.
+      operationId: download_task_log
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: task_id
+        in: path
+        description: Workflow task UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: log_id
+        in: path
+        description: Log identifier (`input`, `output`, or task artifact UUID)
+        required: true
+        schema:
+          type: string
+      - name: offset
+        in: query
+        description: >-
+          Byte offset to start reading from (default `0`). When omitted alongside
+          `limit`, the complete log is returned.
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int64
+          minimum: 0
+      - name: limit
+        in: query
+        description: >-
+          Maximum bytes to return in this page (`1..=1048576`, defaults to `65536` when
+          `offset` is set).
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int64
+          minimum: 0
+      responses:
+        "200":
+          description: Raw task log bytes (full or paginated slice)
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: Attachment disposition with sanitized filename
+            ETag:
+              schema:
+                type: string
+              description: SHA-256 digest of the complete log payload
+            X-Content-Type-Options:
+              schema:
+                type: string
+              description: Always `nosniff`
+            X-Has-More:
+              schema:
+                type: boolean
+              description: Whether additional bytes follow this page
+            X-Next-Offset:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Byte offset to pass for the next page
+            X-Offset:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Starting byte offset of this response
+            X-Total-Bytes:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Complete byte length of the log
+          content:
+            application/octet-stream:
+              schema:
+                type: array
+                items:
+                  type: integer
+                  format: int32
+                  minimum: 0
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Run, task, or log not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid offset or limit query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   "/v1/tenants/{tenant_id}/membership-audit":
     get:
       tags:
@@ -1866,6 +2037,27 @@ components:
       properties:
         status:
           type: string
+    JsonPreviewResponse:
+      type: object
+      description: >-
+        Bounded preview of a JSON payload so list/detail endpoints stay small
+        regardless of raw size.
+      required:
+      - preview
+      - total_bytes
+      - truncated
+      properties:
+        preview:
+          type: string
+          description: UTF-8 preview prefix (at most `MAX_API_JSON_PREVIEW_BYTES` on API responses).
+        total_bytes:
+          type: integer
+          format: int64
+          description: Complete serialized byte length of the underlying JSON value.
+          minimum: 0
+        truncated:
+          type: boolean
+          description: "`true` when `preview` was truncated to stay within the byte budget."
     LlmProviderBindingResponse:
       type: object
       description: One workflow LLM provider binding on the wire.
@@ -2380,6 +2572,99 @@ components:
             enum:
             - timed_out
       description: Wire representation of `RunStatus`.
+    TaskDiagnosticsResponse:
+      type: object
+      description: Compact diagnostic summary attached to each task in `GET /v1/runs/{run_id}`.
+      required:
+      - input_preview
+      - logs
+      properties:
+        change_request_url:
+          type:
+          - string
+          - "null"
+        cost_micros_usd:
+          type:
+          - integer
+          - "null"
+          format: int64
+        exit_code:
+          type:
+          - integer
+          - "null"
+          format: int32
+        input_preview:
+          $ref: "#/components/schemas/JsonPreviewResponse"
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskLogMetadataResponse"
+        output_commit_sha:
+          type:
+          - string
+          - "null"
+        output_preview:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/JsonPreviewResponse"
+    TaskLogKind:
+      type: string
+      description: Source kind of a downloadable task log entry.
+      enum:
+      - input_json
+      - output_json
+      - artifact
+    TaskLogListResponse:
+      type: object
+      description: Response body for `GET /v1/runs/{run_id}/tasks/{task_id}/logs`.
+      required:
+      - run_id
+      - task_id
+      - logs
+      properties:
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskLogMetadataResponse"
+        run_id:
+          type: string
+          format: uuid
+        task_id:
+          type: string
+          format: uuid
+    TaskLogMetadataResponse:
+      type: object
+      description: Metadata for a downloadable log or payload associated with a task.
+      required:
+      - id
+      - kind
+      - logical_path
+      - content_type
+      - size_bytes
+      - download_path
+      properties:
+        content_type:
+          type: string
+        download_path:
+          type: string
+          description: >-
+            API path for downloading this log (`GET
+            /v1/runs/{run_id}/tasks/{task_id}/logs/{id}`).
+        id:
+          type: string
+          description: Stable log identifier within the task (`input`, `output`, or artifact UUID).
+        kind:
+          $ref: "#/components/schemas/TaskLogKind"
+        logical_path:
+          type: string
+        sha256:
+          type:
+          - string
+          - "null"
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
     TaskResponse:
       type: object
       description: Wire representation of a `WorkflowTask`.
@@ -2393,10 +2678,13 @@ components:
       - lease_epoch
       - created_at
       - updated_at
+      - diagnostics
       properties:
         created_at:
           type: string
           format: date-time
+        diagnostics:
+          $ref: "#/components/schemas/TaskDiagnosticsResponse"
         id:
           type: string
           format: uuid

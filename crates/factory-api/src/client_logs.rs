@@ -1,0 +1,56 @@
+//! Typed client helpers for task log discovery and download
+//! (`/v1/runs/{run_id}/tasks/{task_id}/logs[/{log_id}]`).
+
+use factory_core::model::MAX_ARTIFACT_BYTES;
+use reqwest::Method;
+use uuid::Uuid;
+
+use crate::client::{ClientError, FactoryClient, read_bounded_bytes};
+use crate::dto::TaskLogListResponse;
+
+impl FactoryClient {
+    /// Lists downloadable log metadata for a task via `GET /v1/runs/{run_id}/tasks/{task_id}/logs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP (`404` when missing), URL, or decode failure.
+    pub async fn list_task_logs(
+        &self,
+        run_id: Uuid,
+        task_id: Uuid,
+    ) -> Result<TaskLogListResponse, ClientError> {
+        self.get_json(&format!("v1/runs/{run_id}/tasks/{task_id}/logs"))
+            .await
+    }
+
+    /// Downloads raw task log bytes via `GET /v1/runs/{run_id}/tasks/{task_id}/logs/{log_id}`,
+    /// optionally bounded by `offset` and `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP (`404` when missing, `422` on invalid pagination),
+    /// transport, or size-limit failure.
+    pub async fn download_task_log(
+        &self,
+        run_id: Uuid,
+        task_id: Uuid,
+        log_id: &str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let mut url = self.join_url(&format!("v1/runs/{run_id}/tasks/{task_id}/logs/{log_id}"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(off) = offset {
+                pairs.append_pair("offset", &off.to_string());
+            }
+            if let Some(lim) = limit {
+                pairs.append_pair("limit", &lim.to_string());
+            }
+        }
+        let resp = self
+            .execute_with_retry(Method::GET, &url, None, None::<&()>)
+            .await?;
+        read_bounded_bytes(resp, MAX_ARTIFACT_BYTES).await
+    }
+}

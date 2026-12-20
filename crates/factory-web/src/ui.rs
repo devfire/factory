@@ -26,9 +26,15 @@ use crate::WebState;
 use crate::auth::{CsrfToken, csrf_matches};
 
 mod llm_providers;
+mod task_logs;
 mod workflow;
 mod workflows;
 pub use llm_providers::{disconnect_llm_provider, list_llm_providers, set_llm_provider_enabled};
+pub use task_logs::download_task_log;
+use task_logs::{
+    MAX_UI_EVENT_PREVIEW_BYTES, MAX_UI_TASK_EVENTS, MAX_UI_TASK_JSON_PREVIEW_BYTES, PreviewBlock,
+    build_artifact_preview,
+};
 use workflow::{Pipeline, Status};
 pub use workflows::{
     SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_detail,
@@ -106,8 +112,8 @@ struct TaskRow {
     visit_index: u32,
     status: Status,
     lease_owner: String,
-    input_json: String,
-    output_json: Option<String>,
+    input_json: PreviewBlock,
+    output_json: Option<PreviewBlock>,
     decision: Option<String>,
     events: Vec<EventRow>,
     artifacts: Vec<ArtifactRow>,
@@ -124,7 +130,7 @@ struct EventRow {
     event_type: String,
     created_at: String,
     message: String,
-    payload_json: String,
+    payload_json: PreviewBlock,
     is_error: bool,
 }
 
@@ -134,10 +140,6 @@ struct ArtifactRow {
     content_type: String,
     sha256: String,
     size_bytes: u64,
-}
-
-fn pretty_json(value: &serde_json::Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
 fn condition_variables<'a>(condition: &'a ChoiceCondition, variables: &mut Vec<&'a str>) {
@@ -230,7 +232,7 @@ impl TaskRow {
                 | StateDef::Succeed(_)
                 | StateDef::Fail(_) => None,
             });
-        let task_events = events
+        let mut task_events: Vec<&RunEvent> = events
             .iter()
             .filter(|event| {
                 event.task_id.as_ref() == Some(&task.id)
@@ -240,8 +242,12 @@ impl TaskRow {
                         .and_then(serde_json::Value::as_str)
                         == Some(state_name.as_str())
             })
-            .map(EventRow::from)
             .collect();
+        if task_events.len() > MAX_UI_TASK_EVENTS {
+            let start = task_events.len() - MAX_UI_TASK_EVENTS;
+            task_events.drain(..start);
+        }
+        let task_events = task_events.into_iter().map(EventRow::from).collect();
         let task_artifacts = artifacts
             .iter()
             .filter(|artifact| artifact.task_id == task.id)
@@ -253,8 +259,11 @@ impl TaskRow {
             visit_index: task.visit_index,
             status: Status::task(task.status),
             lease_owner: task.lease_owner.map_or_else(String::new, |w| w.to_string()),
-            input_json: pretty_json(&task.input_json),
-            output_json: task.output_json.as_ref().map(pretty_json),
+            input_json: PreviewBlock::from_json(&task.input_json, MAX_UI_TASK_JSON_PREVIEW_BYTES),
+            output_json: task
+                .output_json
+                .as_ref()
+                .map(|v| PreviewBlock::from_json(v, MAX_UI_TASK_JSON_PREVIEW_BYTES)),
             decision,
             events: task_events,
             artifacts: task_artifacts,
@@ -274,7 +283,7 @@ impl From<&RunEvent> for EventRow {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            payload_json: pretty_json(&event.payload_json),
+            payload_json: PreviewBlock::from_json(&event.payload_json, MAX_UI_EVENT_PREVIEW_BYTES),
             is_error: matches!(
                 event.event_type.as_str(),
                 "TaskFailed" | "TaskRetryScheduled" | "TaskLeaseExpired" | "TaskOutcomeUnknown"
@@ -310,6 +319,8 @@ struct ArtifactTemplate {
     content_type: String,
     sha256: String,
     size_bytes: usize,
+    size_label: String,
+    truncated: bool,
     markdown: Option<SanitizedHtml>,
     text: Option<String>,
 }
@@ -867,29 +878,27 @@ pub(crate) async fn artifact_detail(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; sandbox"),
         );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
         return Ok(response);
     }
 
-    let is_json = artifact.content_type == "application/json"
-        || artifact.logical_path.as_str().ends_with(".json");
+    let logical_path = artifact.logical_path.as_str();
     let size_bytes = artifact.body.len();
-    let (markdown, text) = match String::from_utf8(artifact.body) {
-        Ok(body) if is_json => match serde_json::from_str(&body) {
-            Ok(value) => (None, Some(pretty_json(&value))),
-            Err(_) => (None, Some(body)),
-        },
-        Ok(body) => (Some(SanitizedHtml::from_markdown(&body)), None),
-        Err(_) => (None, None),
-    };
+    let preview = build_artifact_preview(&logical_path, &artifact.content_type, &artifact.body);
     render_html(&ArtifactTemplate {
         run_id: run_id.to_string(),
         artifact_id: artifact_id.to_string(),
-        logical_path: artifact.logical_path.as_str().to_owned(),
+        logical_path,
         content_type: artifact.content_type,
         sha256: artifact.sha256.as_str().to_owned(),
         size_bytes,
-        markdown,
-        text,
+        size_label: preview.size_label,
+        truncated: preview.truncated,
+        markdown: preview.markdown,
+        text: preview.text,
     })
 }
 

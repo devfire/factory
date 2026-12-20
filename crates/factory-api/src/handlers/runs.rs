@@ -164,10 +164,25 @@ pub async fn get_run_detail(
     let run = state.run_store.get_run(&auth, id).await?;
     let tasks = state.run_store.list_tasks(&auth, id).await?;
     let latest_approval = state.run_store.get_latest_approval(&auth, id).await?;
+    let artifacts = state
+        .artifact_store
+        .list_artifact_summaries(&auth, id)
+        .await?;
+
+    let tasks = tasks
+        .into_iter()
+        .map(|task| {
+            let task_artifacts: Vec<_> = artifacts
+                .iter()
+                .filter(|artifact| artifact.task_id == task.id)
+                .collect();
+            TaskResponse::from_task_and_artifacts(task, &task_artifacts)
+        })
+        .collect();
 
     Ok(Json(RunDetailResponse {
         run: run.into(),
-        tasks: tasks.into_iter().map(TaskResponse::from).collect(),
+        tasks,
         latest_approval: latest_approval.map(Into::into),
     }))
 }

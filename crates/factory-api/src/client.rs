@@ -464,7 +464,7 @@ impl FactoryClient {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    async fn execute_with_retry<Req>(
+    pub(crate) async fn execute_with_retry<Req>(
         &self,
         method: Method,
         url: &Url,

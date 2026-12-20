@@ -78,13 +78,19 @@
           <article class="step-visit">
             <header class="step-visit-header"><div><h3>Visit {{ task.visit_index }}</h3><span class="font-mono">{{ task.id }}</span></div><span class="status-pill status-{{ task.status.class }}"><span class="status-dot"></span>{{ task.status.label }}</span></header>
             {% if !task.lease_owner.is_empty() %}<p class="detail-sub">Lease owner: {{ task.lease_owner }}</p>{% endif %}
-            <details class="step-section" open><summary>Output <span>LLM / task result</span></summary>
+            <details class="step-section"><summary>Output <span>{% if let Some(output) = task.output_json %}LLM / task result · {{ output.total_size_label }}{% if output.truncated %} · preview truncated{% endif %}{% else %}LLM / task result{% endif %}</span></summary>
               {% if let Some(decision) = task.decision %}<p class="decision-summary"><strong>Decision:</strong> {{ decision }}</p>{% endif %}
-              {% if let Some(output) = task.output_json %}<div class="llm-output" data-llm-output><pre class="json-block">{{ output }}</pre></div>{% else %}<p class="step-muted">No output recorded.</p>{% endif %}
+              {% if let Some(output) = task.output_json %}
+                <p class="detail-sub"><a class="btn btn-ghost" href="/ui/runs/{{ line.id }}/tasks/{{ task.id }}/logs/output" download>Download full output ({{ output.total_size_label }})</a>{% if output.truncated %} <span>Showing bounded preview.</span>{% endif %}</p>
+                {% if output.truncated %}<pre class="json-block">{{ output.preview }}</pre>{% else %}<div class="llm-output" data-llm-output><pre class="json-block">{{ output.preview }}</pre></div>{% endif %}
+              {% else %}<p class="step-muted">No output recorded.</p>{% endif %}
             </details>
-            <details class="step-section"><summary>Input</summary><pre class="json-block">{{ task.input_json }}</pre></details>
+            <details class="step-section"><summary>Input <span>{{ task.input_json.total_size_label }}{% if task.input_json.truncated %} · preview truncated{% endif %}</span></summary>
+              <p class="detail-sub"><a class="btn btn-ghost" href="/ui/runs/{{ line.id }}/tasks/{{ task.id }}/logs/input" download>Download full input ({{ task.input_json.total_size_label }})</a>{% if task.input_json.truncated %} <span>Showing bounded preview.</span>{% endif %}</p>
+              <pre class="json-block">{{ task.input_json.preview }}</pre>
+            </details>
             <details class="step-section" {% if !task.events.is_empty() %}open{% endif %}><summary>Events · {{ task.events.len() }}</summary>
-              {% for event in task.events %}<div class="step-event{% if event.is_error %} is-error{% endif %}"><strong>#{{ event.seq }} · {{ event.event_type }}</strong><span class="detail-sub">{{ event.created_at }}</span>{% if !event.message.is_empty() %}<p class="error-message">{{ event.message }}</p>{% endif %}<pre>{{ event.payload_json }}</pre></div>{% else %}<p class="step-muted">No events recorded.</p>{% endfor %}
+              {% for event in task.events %}<div class="step-event{% if event.is_error %} is-error{% endif %}"><strong>#{{ event.seq }} · {{ event.event_type }}</strong><span class="detail-sub">{{ event.created_at }}</span>{% if !event.message.is_empty() %}<p class="error-message">{{ event.message }}</p>{% endif %}<pre>{{ event.payload_json.preview }}</pre>{% if event.payload_json.truncated %}<p class="detail-sub">Preview truncated ({{ event.payload_json.total_size_label }} total).</p>{% endif %}</div>{% else %}<p class="step-muted">No events recorded.</p>{% endfor %}
             </details>
             <details class="step-section" {% if !task.artifacts.is_empty() %}open{% endif %}><summary>Artifacts · {{ task.artifacts.len() }}</summary>
               <div class="artifact-list">{% for artifact in task.artifacts %}<a class="artifact-card" data-artifact data-title="{{ artifact.logical_path }}" href="/ui/runs/{{ line.id }}/artifacts/{{ artifact.id }}"><strong>{{ artifact.logical_path }}</strong><span>{{ artifact.content_type }} · {{ artifact.size_bytes }} bytes</span><span class="font-mono">{{ artifact.sha256 }}</span></a>{% else %}<p class="step-muted">No artifacts generated.</p>{% endfor %}</div>

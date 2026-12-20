@@ -176,6 +176,10 @@ pub fn mount_web_and_metrics(
                     "/ui/runs/{run_id}/artifacts/{artifact_id}",
                     get(ui::artifact_detail),
                 )
+                .route(
+                    "/ui/runs/{run_id}/tasks/{task_id}/logs/{log_id}",
+                    get(ui::download_task_log),
+                )
                 .route("/ui/runs/{run_id}", get(ui::run_detail))
                 .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
                 .with_state(web_state),
