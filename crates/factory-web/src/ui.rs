@@ -1,18 +1,22 @@
+use std::collections::BTreeMap;
+
 use askama::Template;
-use axum::extract::{Extension, Form, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Form, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use chrono::{DateTime, Utc};
 use factory_api::error::ApiError;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{IdempotencyKey, RunId};
+use factory_core::ids::{ArtifactId, IdempotencyKey, RunId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalStatus, CostUsd, RunEvent, RunStatus, WorkflowRun,
+    ApprovalDecision, ApprovalStatus, ArtifactSummary, CostUsd, RunEvent, RunStatus, WorkflowRun,
+    WorkflowTask,
 };
 use factory_core::ports::MAX_EVENTS_PAGE_QUERY;
 use factory_dsl::{
-    IdempotencyMode, NetworkPolicy, StateDef, TaskAction, WorkflowDef, WorkspaceAccess,
+    ChoiceCondition, ChoiceState, IdempotencyMode, NetworkPolicy, StateDef, TaskAction,
+    WorkflowDef, WorkspaceAccess,
 };
 use pulldown_cmark::{Options, Parser, html};
 use serde::{Deserialize, Serialize};
@@ -97,15 +101,217 @@ impl From<WorkflowRun> for RunRow {
 }
 
 struct TaskRow {
+    id: String,
     state_name: String,
     visit_index: u32,
     status: Status,
     lease_owner: String,
+    input_json: String,
+    output_json: Option<String>,
+    decision: Option<String>,
+    events: Vec<EventRow>,
+    artifacts: Vec<ArtifactRow>,
 }
+
+struct StepRow {
+    name: String,
+    status: Status,
+    tasks: Vec<TaskRow>,
+}
+
 struct EventRow {
     seq: i64,
     event_type: String,
     created_at: String,
+    message: String,
+    payload_json: String,
+    is_error: bool,
+}
+
+struct ArtifactRow {
+    id: String,
+    logical_path: String,
+    content_type: String,
+    sha256: String,
+    size_bytes: u64,
+}
+
+fn pretty_json(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn condition_variables<'a>(condition: &'a ChoiceCondition, variables: &mut Vec<&'a str>) {
+    match condition {
+        ChoiceCondition::And(children) | ChoiceCondition::Or(children) => {
+            for child in children {
+                condition_variables(child, variables);
+            }
+        }
+        ChoiceCondition::Not(inner) => condition_variables(inner, variables),
+        ChoiceCondition::StringEquals { variable, .. }
+        | ChoiceCondition::NumericEquals { variable, .. }
+        | ChoiceCondition::NumericLessThan { variable, .. }
+        | ChoiceCondition::NumericGreaterThan { variable, .. }
+        | ChoiceCondition::BooleanEquals { variable, .. }
+        | ChoiceCondition::IsPresent { variable, .. } => variables.push(variable),
+    }
+}
+
+fn decision_summary(
+    state: &str,
+    visit: u32,
+    input: &serde_json::Value,
+    choice: &ChoiceState,
+) -> String {
+    let mut context = input.clone();
+    if let Some(object) = context.as_object_mut() {
+        object.insert("visit_index".to_owned(), serde_json::json!(visit));
+    }
+    let evaluations = choice
+        .choices
+        .iter()
+        .map(|rule| factory_dsl::eval_condition(state, &rule.condition, &context, 1))
+        .collect::<Result<Vec<_>, _>>();
+    let selection = match evaluations {
+        Ok(values) => match values.iter().position(|matched| *matched) {
+            Some(index) => choice.choices.get(index).map_or_else(
+                || "Matched choice has no target".to_owned(),
+                |rule| format!("Choice {} matched → {}", index + 1, rule.next),
+            ),
+            None => choice.default.as_ref().map_or_else(
+                || "No condition matched and no default is configured".to_owned(),
+                |target| format!("No condition matched; default → {target}"),
+            ),
+        },
+        Err(error) => return format!("Choice evaluation failed: {error}"),
+    };
+    let mut variables = Vec::new();
+    for rule in &choice.choices {
+        condition_variables(&rule.condition, &mut variables);
+    }
+    variables.sort_unstable();
+    variables.dedup();
+    let values = variables
+        .into_iter()
+        .map(|variable| {
+            let actual = factory_dsl::resolve_path(&context, variable)
+                .map_or_else(|| "missing".to_owned(), |value| value.to_string());
+            format!("{variable} = {actual}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if values.is_empty() {
+        selection
+    } else {
+        format!("{selection}. Inputs: {values}")
+    }
+}
+
+impl TaskRow {
+    fn new(
+        task: WorkflowTask,
+        events: &[RunEvent],
+        artifacts: &[ArtifactSummary],
+        definition: Option<&WorkflowDef>,
+    ) -> Self {
+        let state_name = task.state_name.to_string();
+        let decision = definition
+            .and_then(|def| def.states.get(task.state_name.as_str()))
+            .and_then(|state| match state {
+                StateDef::Choice(choice) => Some(decision_summary(
+                    task.state_name.as_str(),
+                    task.visit_index,
+                    &task.input_json,
+                    choice,
+                )),
+                StateDef::Task(_)
+                | StateDef::WaitForApproval(_)
+                | StateDef::Pass(_)
+                | StateDef::Succeed(_)
+                | StateDef::Fail(_) => None,
+            });
+        let task_events = events
+            .iter()
+            .filter(|event| {
+                event.task_id.as_ref() == Some(&task.id)
+                    || event
+                        .payload_json
+                        .get("state_name")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(state_name.as_str())
+            })
+            .map(EventRow::from)
+            .collect();
+        let task_artifacts = artifacts
+            .iter()
+            .filter(|artifact| artifact.task_id == task.id)
+            .map(ArtifactRow::from)
+            .collect();
+        Self {
+            id: task.id.to_string(),
+            state_name,
+            visit_index: task.visit_index,
+            status: Status::task(task.status),
+            lease_owner: task.lease_owner.map_or_else(String::new, |w| w.to_string()),
+            input_json: pretty_json(&task.input_json),
+            output_json: task.output_json.as_ref().map(pretty_json),
+            decision,
+            events: task_events,
+            artifacts: task_artifacts,
+        }
+    }
+}
+
+impl From<&RunEvent> for EventRow {
+    fn from(event: &RunEvent) -> Self {
+        Self {
+            seq: event.seq,
+            event_type: event.event_type.clone(),
+            created_at: event.created_at.to_rfc3339(),
+            message: event
+                .payload_json
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            payload_json: pretty_json(&event.payload_json),
+            is_error: matches!(
+                event.event_type.as_str(),
+                "TaskFailed" | "TaskRetryScheduled" | "TaskLeaseExpired" | "TaskOutcomeUnknown"
+            ),
+        }
+    }
+}
+
+impl From<&ArtifactSummary> for ArtifactRow {
+    fn from(artifact: &ArtifactSummary) -> Self {
+        Self {
+            id: artifact.id.to_string(),
+            logical_path: artifact.logical_path.as_str().to_owned(),
+            content_type: artifact.content_type.clone(),
+            sha256: artifact.sha256.as_str().to_owned(),
+            size_bytes: artifact.size_bytes,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArtifactQuery {
+    download: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "artifact.html")]
+struct ArtifactTemplate {
+    run_id: String,
+    artifact_id: String,
+    logical_path: String,
+    content_type: String,
+    sha256: String,
+    size_bytes: usize,
+    markdown: Option<SanitizedHtml>,
+    text: Option<String>,
 }
 
 #[derive(Template)]
@@ -268,7 +474,7 @@ struct RunTemplate {
     plan_html: Option<SanitizedHtml>,
     approval_status: Option<ApprovalStatus>,
     approval_plan_sha256: String,
-    tasks: Vec<TaskRow>,
+    steps: Vec<StepRow>,
     events: Vec<EventRow>,
 }
 
@@ -552,6 +758,12 @@ pub async fn run_detail(
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
     let events = load_run_events(&state, &auth, id).await?;
+    let artifacts = state
+        .api
+        .artifact_store
+        .list_artifact_summaries(&auth, id)
+        .await
+        .map_err(|e| ApiError::from_store(e, None))?;
 
     let (plan_html, approval_status, approval_plan_sha256) = match approval {
         Some(ref req) => {
@@ -575,12 +787,37 @@ pub async fn run_detail(
         None => (None, None, String::new()),
     };
 
+    let pipeline = Pipeline::new(&run, &tasks, &events);
+    let definition = factory_dsl::parse_and_validate(&run.workflow_yaml).ok();
+    let mut grouped: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
+    for task in tasks {
+        let row = TaskRow::new(task, &events, &artifacts, definition.as_ref());
+        grouped.entry(row.state_name.clone()).or_default().push(row);
+    }
+    let mut steps: Vec<StepRow> = pipeline
+        .stages
+        .iter()
+        .map(|stage| StepRow {
+            name: stage.name.clone(),
+            status: stage.status.clone(),
+            tasks: grouped.remove(&stage.name).unwrap_or_default(),
+        })
+        .collect();
+    steps.extend(grouped.into_iter().filter_map(|(name, tasks)| {
+        let status = tasks.first()?.status.clone();
+        Some(StepRow {
+            name,
+            status,
+            tasks,
+        })
+    }));
+
     let events_window_start = events
         .len()
         .saturating_sub(usize::try_from(MAX_UI_EVENTS).unwrap_or(usize::MAX));
     render_html(&RunTemplate {
         csrf_token: csrf.0,
-        line: Pipeline::new(&run, &tasks, &events),
+        line: pipeline,
         cost_usd: run.cost_usd.to_string(),
         created: fmt_ts(run.created_at),
         transitions_count: run.transitions_count,
@@ -589,26 +826,70 @@ pub async fn run_detail(
         plan_html,
         approval_status,
         approval_plan_sha256,
-        tasks: tasks
-            .into_iter()
-            .map(|t| TaskRow {
-                state_name: t.state_name.to_string(),
-                visit_index: t.visit_index,
-                status: Status::task(t.status),
-                lease_owner: t.lease_owner.map_or_else(String::new, |w| w.to_string()),
-            })
-            .collect(),
+        steps,
         // The detail list is the recent window; the full log stays on the
         // per-run SSE stream (`/ui/runs/{id}/events`).
         events: events
             .into_iter()
             .skip(events_window_start)
-            .map(|e| EventRow {
-                seq: e.seq,
-                event_type: e.event_type,
-                created_at: e.created_at.to_rfc3339(),
-            })
+            .map(|event| EventRow::from(&event))
             .collect(),
+    })
+}
+
+/// Shows a sanitized artifact preview, or its raw bytes with `?download=1`.
+pub(crate) async fn artifact_detail(
+    State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((run_id, artifact_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<ArtifactQuery>,
+) -> Result<Response, ApiError> {
+    let expected_run = RunId::from_uuid(run_id);
+    let aid = ArtifactId::from_uuid(artifact_id);
+    let artifact = state.api.artifact_store.get_artifact(&auth, aid).await?;
+    if artifact.run_id != expected_run {
+        return Err(ApiError::not_found(format!(
+            "artifact {aid} not found for run {expected_run}"
+        )));
+    }
+    if query.download.is_some() {
+        let mut response = (StatusCode::OK, artifact.body).into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        return Ok(response);
+    }
+
+    let is_json = artifact.content_type == "application/json"
+        || artifact.logical_path.as_str().ends_with(".json");
+    let size_bytes = artifact.body.len();
+    let (markdown, text) = match String::from_utf8(artifact.body) {
+        Ok(body) if is_json => match serde_json::from_str(&body) {
+            Ok(value) => (None, Some(pretty_json(&value))),
+            Err(_) => (None, Some(body)),
+        },
+        Ok(body) => (Some(SanitizedHtml::from_markdown(&body)), None),
+        Err(_) => (None, None),
+    };
+    render_html(&ArtifactTemplate {
+        run_id: run_id.to_string(),
+        artifact_id: artifact_id.to_string(),
+        logical_path: artifact.logical_path.as_str().to_owned(),
+        content_type: artifact.content_type,
+        sha256: artifact.sha256.as_str().to_owned(),
+        size_bytes,
+        markdown,
+        text,
     })
 }
 
@@ -772,5 +1053,66 @@ mod tests {
         assert_eq!(value["runs"][0]["status_class"], "running");
         assert_eq!(value["runs"][0]["status_label"], "Running");
         assert_eq!(value["runs"][0]["workflow_name"], "wf");
+    }
+
+    #[test]
+    fn decision_summary_explains_matched_rules_and_default_fallthrough() {
+        let choice: ChoiceState = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "condition": {
+                    "string_equals": {
+                        "variable": "$.structured_output.verdict",
+                        "value": "approved"
+                    }
+                },
+                "next": "ApprovePlan"
+            }, {
+                "condition": {
+                    "and": [
+                        {
+                            "string_equals": {
+                                "variable": "$.structured_output.verdict",
+                                "value": "changes_requested"
+                            }
+                        },
+                        {
+                            "numeric_less_than": {
+                                "variable": "$.visit_index",
+                                "value": 3
+                            }
+                        }
+                    ]
+                },
+                "next": "PlanRevise"
+            }],
+            "default": "Escalate"
+        }))
+        .unwrap();
+        let matched = decision_summary(
+            "Decide",
+            1,
+            &serde_json::json!({"structured_output": {"verdict": "approved"}}),
+            &choice,
+        );
+        assert!(matched.starts_with("Choice 1 matched → ApprovePlan"));
+        assert!(matched.contains("$.structured_output.verdict = \"approved\""));
+
+        let revise = decision_summary(
+            "Decide",
+            1,
+            &serde_json::json!({"structured_output": {"verdict": "changes_requested"}}),
+            &choice,
+        );
+        assert!(revise.starts_with("Choice 2 matched → PlanRevise"));
+
+        let default = decision_summary(
+            "Decide",
+            1,
+            &serde_json::json!({"structured_output": {}}),
+            &choice,
+        );
+        assert!(default.starts_with("No condition matched; default → Escalate"));
+        assert!(default.contains("$.structured_output.verdict = missing"));
+        assert!(default.contains("$.visit_index = 1"));
     }
 }

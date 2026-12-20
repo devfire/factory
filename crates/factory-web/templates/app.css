@@ -1464,3 +1464,63 @@ body:has(dialog[open]) { overflow: hidden; }
   .stage-node:hover { transform: none; }
   .wheel-row { transition: none; }
 }
+
+/* Step inspector and artifact reader */
+.step-heading, .step-visit-header, .artifact-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.step-heading { margin-bottom: 14px; }
+.step-heading h2, .step-visit h3 { margin: 2px 0; }
+.step-eyebrow { color: var(--cobalt); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.step-panel, .step-visit { display: grid; gap: 12px; }
+.step-visit { padding: 16px; border: 1px solid var(--glass-border); border-radius: var(--r-lg); background: var(--glass-bg-raised); box-shadow: var(--shadow-md); }
+.step-visit-header > div { display: grid; gap: 3px; min-width: 0; }
+.step-visit-header .font-mono { color: var(--ink-faint); font-size: 10px; overflow-wrap: anywhere; }
+.step-section { border: 1px solid var(--border); border-radius: var(--r-md); background: rgba(255,255,255,.55); overflow: hidden; }
+.step-section summary { padding: 10px 12px; cursor: pointer; color: var(--ink-secondary); font-weight: 600; }
+.step-section summary span { margin-left: 6px; color: var(--ink-faint); font-size: 11px; font-weight: 400; }
+.step-section > pre, .step-section > p, .step-section > .artifact-list, .step-event { margin: 0 12px 12px; }
+.json-block, .step-event pre { max-height: 420px; overflow: auto; padding: 12px; border-radius: var(--r-sm); background: #111a2e; color: #e8eeff; font: 11.5px/1.6 'JetBrains Mono', monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.step-muted { color: var(--ink-muted); }
+.step-event { display: grid; gap: 5px; padding: 10px; border-radius: var(--r-sm); background: var(--bg-subtle); }
+.step-event.is-error { border: 1px solid var(--rose-border); background: var(--rose-bg); }
+.error-message { padding: 10px 12px; border-radius: var(--r-sm); background: var(--rose-bg); color: var(--rose-ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.artifact-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+.artifact-card { display: grid; gap: 4px; padding: 12px; border: 1px solid var(--blue-border); border-radius: var(--r-md); background: var(--blue-bg); color: var(--blue-ink); text-decoration: none; }
+.artifact-card:hover { border-color: var(--cobalt); box-shadow: var(--shadow-sm); }
+.artifact-card span { color: var(--ink-muted); font-size: 11px; overflow-wrap: anywhere; }
+.artifact-screen { width: min(920px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; border: 1px solid var(--glass-border); border-radius: var(--r-lg); background: var(--bg-surface); color: var(--ink-primary); box-shadow: var(--shadow-drawer); }
+.artifact-screen::backdrop { background: rgba(3,7,22,.45); backdrop-filter: blur(5px); }
+.artifact-screen[open] { display: flex; flex-direction: column; }
+.artifact-header { flex-shrink: 0; padding: 16px 20px; border-bottom: 1px solid var(--border); }
+.artifact-header h2 { font-size: 16px; overflow-wrap: anywhere; }
+.artifact-body { padding: 20px; overflow: auto; }
+.artifact-document { display: grid; gap: 16px; }
+.artifact-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; color: var(--ink-muted); font-size: 11px; }
+.markdown-body { color: var(--ink-secondary); font-size: 14px; line-height: 1.75; overflow-wrap: anywhere; }
+.markdown-body h1, .markdown-body h2, .markdown-body h3 { margin: 1.2em 0 .45em; color: var(--ink-primary); line-height: 1.25; }
+.markdown-body h1:first-child, .markdown-body h2:first-child { margin-top: 0; }
+.markdown-body p, .markdown-body ul, .markdown-body ol, .markdown-body pre, .markdown-body table { margin: .8em 0; }
+.markdown-body ul, .markdown-body ol { padding-left: 24px; }
+.markdown-body a { color: var(--blue-ink); }
+.markdown-body code { padding: 2px 5px; border-radius: 4px; background: var(--bg-active); font-family: 'JetBrains Mono', monospace; font-size: .9em; }
+.markdown-body pre { max-height: 60vh; overflow: auto; padding: 16px; border-radius: var(--r-md); background: #111a2e; color: #e8eeff; }
+.markdown-body pre code { padding: 0; background: none; color: inherit; }
+.markdown-body blockquote { margin: 1em 0; padding-left: 14px; border-left: 3px solid var(--lilac); color: var(--ink-muted); }
+.markdown-body table { width: 100%; border-collapse: collapse; }
+.markdown-body th, .markdown-body td { padding: 8px; border: 1px solid var(--border); text-align: left; }
+.markdown-body img { max-width: 100%; height: auto; }
+.llm-output { margin: 0 12px 12px; }
+.llm-transcript { display: grid; gap: 10px; }
+.llm-message { padding: 12px 14px; border: 1px solid var(--border); border-left: 3px solid var(--rail); border-radius: var(--r-md); background: var(--bg-subtle); }
+.llm-message.llm-assistant { border-left-color: var(--cobalt); } .llm-message.llm-user { border-left-color: var(--violet-soft); } .llm-message.llm-tool { border-left-color: var(--teal-ink); }
+.llm-message-header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; color: var(--ink-secondary); }
+.llm-message-header span { color: var(--ink-faint); font-size: 10.5px; }
+.llm-text { margin-top: 8px; color: var(--ink-secondary); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.llm-thinking, .llm-tool, .llm-raw { margin-top: 8px; } .llm-thinking summary, .llm-tool summary, .llm-raw summary { cursor: pointer; color: var(--ink-muted); font-size: 12px; font-weight: 600; }
+.llm-thinking .llm-text { color: var(--ink-muted); font-size: 12px; } .llm-tool .json-block, .llm-raw .json-block { margin-top: 8px; }
+.llm-raw { padding-top: 8px; border-top: 1px solid var(--border); }
+.llm-fact, .llm-json-group { display: grid; gap: 8px; }
+.llm-fact { grid-template-columns: minmax(110px, .25fr) 1fr; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-subtle); }
+.llm-json-group { grid-column: 1 / -1; }
+.llm-fact strong { color: var(--ink-secondary); text-transform: capitalize; }
+.llm-fact span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.decision-summary { margin: 0 12px 12px; padding: 12px 14px; border-left: 3px solid var(--cobalt); border-radius: var(--r-sm); background: var(--blue-bg); color: var(--blue-ink); white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -69,5 +69,12 @@
       {% block main %}{% endblock %}
     </main>
   </div>
+  <dialog id="artifactDialog" class="artifact-screen" aria-labelledby="artifactTitle">
+    <header class="artifact-header">
+      <h2 id="artifactTitle">Artifact</h2>
+      <button class="close-btn" type="button" data-close-artifact aria-label="Close artifact">×</button>
+    </header>
+    <div id="artifactBody" class="artifact-body"></div>
+  </dialog>
 </body>
 </html>

@@ -38,7 +38,7 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
     // Try parsing the full stdout as a single JSON object first.
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
         let cost = extract_cost(&val);
-        return (cost, Some(val));
+        return (cost, Some(normalize_structured_output(val)));
     }
 
     // Fallback: scan JSONL lines from the end for the final summary/result object.
@@ -61,13 +61,38 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
             }
         }
     }
-    (cost, last_obj)
+    (cost, last_obj.map(normalize_structured_output))
+}
+
+fn normalize_structured_output(value: serde_json::Value) -> serde_json::Value {
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("agent_end") {
+        return value;
+    }
+    let result = value
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|messages| messages.last())
+        .filter(|message| {
+            message.get("role").and_then(serde_json::Value::as_str) == Some("toolResult")
+                && message.get("toolName").and_then(serde_json::Value::as_str) == Some("yield")
+                && message.get("isError").and_then(serde_json::Value::as_bool) != Some(true)
+        })
+        .and_then(|message| message.get("details"))
+        .filter(|details| {
+            details.get("status").and_then(serde_json::Value::as_str) == Some("success")
+        })
+        .and_then(|details| details.get("data"))
+        .cloned();
+    result.unwrap_or(value)
 }
 
 fn extract_cost(val: &serde_json::Value) -> Option<CostUsd> {
     val.get("cost_usd")
         .and_then(serde_json::Value::as_f64)
-        .or_else(|| val.get("total_cost_usd").and_then(serde_json::Value::as_f64))
+        .or_else(|| {
+            val.get("total_cost_usd")
+                .and_then(serde_json::Value::as_f64)
+        })
         .or_else(|| {
             val.get("usage")
                 .and_then(|u| u.get("cost_usd"))
@@ -102,5 +127,53 @@ mod tests {
         let (cost, obj) = parse_omp_json_stdout(out);
         assert_eq!(cost, Some(CostUsd::try_from_micros(420_000).unwrap()));
         assert!(obj.is_some());
+    }
+
+    #[test]
+    fn parse_omp_jsonl_extracts_confirmed_yield_result() {
+        for verdict in ["approved", "changes_requested"] {
+            let envelope = serde_json::json!({
+                "type": "agent_end",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "toolCall",
+                            "name": "yield",
+                            "arguments": {"data": {"verdict": "unconfirmed"}}
+                        }]
+                    },
+                    {
+                        "role": "toolResult",
+                        "toolName": "yield",
+                        "isError": false,
+                        "details": {
+                            "status": "success",
+                            "data": {"verdict": verdict, "summary": "ok"}
+                        }
+                    }
+                ]
+            });
+            let out = format!("{{\"event\":\"start\"}}\n{envelope}\n");
+            let (_, obj) = parse_omp_json_stdout(&out);
+            assert_eq!(
+                obj,
+                Some(serde_json::json!({"verdict": verdict, "summary": "ok"}))
+            );
+        }
+    }
+
+    #[test]
+    fn parse_omp_json_preserves_non_yield_envelope() {
+        let envelope = serde_json::json!({
+            "type": "agent_end",
+            "messages": [{
+                "role": "toolResult",
+                "toolName": "read",
+                "details": {"status": "success", "data": {"verdict": "approved"}}
+            }]
+        });
+        let (_, obj) = parse_omp_json_stdout(&envelope.to_string());
+        assert_eq!(obj, Some(envelope));
     }
 }

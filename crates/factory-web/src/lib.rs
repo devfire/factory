@@ -172,6 +172,10 @@ pub fn mount_web_and_metrics(
                     js_asset(include_str!("../templates/dashboard.js")),
                 )
                 .route("/ui/runs/{run_id}/pipeline", get(ui::pipeline))
+                .route(
+                    "/ui/runs/{run_id}/artifacts/{artifact_id}",
+                    get(ui::artifact_detail),
+                )
                 .route("/ui/runs/{run_id}", get(ui::run_detail))
                 .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
                 .with_state(web_state),

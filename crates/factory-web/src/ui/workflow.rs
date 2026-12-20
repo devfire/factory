@@ -3,6 +3,7 @@ use factory_core::model::{RunEvent, RunStatus, TaskStatus, WorkflowRun, Workflow
 use factory_dsl::{StateDef, TaskAction, WorkflowDef, validate::outgoing_targets};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[derive(Clone)]
 pub(super) struct Status {
     pub class: &'static str,
     pub label: &'static str,
@@ -245,7 +246,6 @@ fn stages<'a>(
                 StateDef::Task(task) => task.next.is_some(),
                 StateDef::Choice(_) | StateDef::Succeed(_) | StateDef::Fail(_) => false,
                 StateDef::Pass(_) | StateDef::WaitForApproval(_) => true,
-
             };
             if index == 0 && connected && primary {
                 continue;

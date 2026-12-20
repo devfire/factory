@@ -259,6 +259,7 @@ pub(super) async fn handle_task_outcome(
         "exit_code": outcome.exit_code,
         "cost_usd": outcome.cost_usd,
         "structured_output": outcome.structured_output,
+        "stdout": outcome.stdout,
         "output_revision_ref": outcome.output_revision_ref,
         "output_commit_sha": outcome.output_commit_sha,
         "change_request_url": outcome.change_request_url,

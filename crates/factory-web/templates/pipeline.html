@@ -16,7 +16,7 @@
       <div class="pipeline-track">
         {% for stage in line.stages %}
         <a class="stage-node is-{{ stage.status.class }}{% if stage.connected %} connected{% endif %}"
-           href="/ui/runs/{{ line.id }}#{% if stage.icon == "approval" %}approval{% else %}stage-{{ stage.name }}{% endif %}" data-inspect>
+           href="/ui/runs/{{ line.id }}#stage-{{ stage.name }}" data-inspect>
           <div class="stage-top">
             <span class="stage-index">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span>
             <span class="stage-icon" aria-hidden="true">

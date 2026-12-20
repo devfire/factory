@@ -2,7 +2,47 @@
   'use strict';
 
   const workflow = document.getElementById('workflow');
-  const drawer = document.querySelector('dialog');
+  const drawer = document.querySelector('dialog.detail-screen');
+  const artifactDialog = document.getElementById('artifactDialog');
+  const artifactTitle = document.getElementById('artifactTitle');
+  const artifactBody = document.getElementById('artifactBody');
+
+  async function openArtifact(link) {
+    artifactTitle.textContent = link.dataset.title || 'Artifact';
+    const loading = document.createElement('p');
+    loading.className = 'empty-state';
+    loading.textContent = 'Loading artifact…';
+    artifactBody.replaceChildren(loading);
+    if (!artifactDialog.open) artifactDialog.showModal();
+    try {
+      const response = await fetch(link.href);
+      if (!response.ok) throw new Error(response.statusText);
+      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const content = page.getElementById('artifactContent');
+      if (!content) throw new Error('Artifact preview was empty');
+      artifactTitle.textContent = content.dataset.title || artifactTitle.textContent;
+      artifactBody.replaceChildren(content);
+    } catch (error) {
+      const message = document.createElement('p');
+      message.className = 'error-message';
+      message.textContent = `Could not load artifact: ${error.message}`;
+      artifactBody.replaceChildren(message);
+    }
+  }
+
+  document.addEventListener('click', event => {
+    const link = event.target.closest?.('a[data-artifact]');
+    if (link && !event.button && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      event.preventDefault();
+      openArtifact(link);
+    } else if (event.target.closest?.('[data-close-artifact]')) {
+      event.preventDefault();
+      artifactDialog.close();
+    }
+  });
+  artifactDialog.addEventListener('click', event => {
+    if (event.target === artifactDialog) artifactDialog.close();
+  });
 
   // Highlight the nav entry for the page actually being shown.
   const navPage = location.pathname.startsWith('/ui/workflows') ? '/ui/workflows' : '/ui';
@@ -13,25 +53,115 @@
   const filters = document.querySelectorAll('[data-filter]');
   const runRows = () => document.querySelectorAll('tr[data-run-id]');
 
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function appendJson(parent, key, value) {
+    const row = element('div', 'llm-fact');
+    if (key) row.append(element('strong', '', key.replaceAll('_', ' ')));
+    const group = value && typeof value === 'object' ? element('div', 'llm-json-group') : row;
+    if (group !== row) for (const [k, v] of Object.entries(value)) appendJson(group, k, v);
+    row.append(group === row ? element('span', '', String(value)) : group);
+    parent.append(row);
+  }
+
+  function outputMessages(parsed) {
+    if (Array.isArray(parsed?.structured_output?.messages)) return parsed.structured_output.messages;
+    if (typeof parsed?.stdout !== 'string') return [];
+    for (const candidate of [parsed.stdout, ...parsed.stdout.split('\n').reverse()]) {
+      try {
+        const value = JSON.parse(candidate);
+        if (Array.isArray(value?.messages)) return value.messages;
+      } catch { continue; }
+    }
+    return [];
+  }
+
+  function renderLlmOutput(output) {
+    const raw = output.textContent;
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { return; }
+    const messages = outputMessages(parsed);
+    const transcript = element('div', 'llm-transcript');
+    if (!Array.isArray(messages) || !messages.length) {
+      appendJson(transcript, '', parsed);
+    } else for (const message of messages) {
+      const role = String(message?.role || 'message');
+      const tone = role === 'assistant' ? 'assistant' : role === 'user' ? 'user' : role === 'toolResult' ? 'tool' : 'other';
+      const article = element('article', `llm-message llm-${tone}`);
+      const header = element('header', 'llm-message-header');
+      const label = role === 'toolResult' ? 'Tool result' : role.charAt(0).toUpperCase() + role.slice(1);
+      header.append(element('strong', '', label));
+      const meta = [message?.model, message?.provider, message?.stopReason, message?.usage?.totalTokens ? `${message.usage.totalTokens} tokens` : ''].filter(Boolean).join(' · ');
+      if (meta) header.append(element('span', '', meta));
+      article.append(header);
+      const contents = Array.isArray(message?.content) ? message.content : [];
+      for (const item of contents) {
+        const type = String(item?.type || 'data');
+        if (type === 'text' || type === 'thinking') {
+          const text = String(item?.text || '');
+          if (type === 'thinking' && !text) continue;
+          const block = element(type === 'thinking' ? 'details' : 'div', type === 'thinking' ? 'llm-thinking' : 'llm-text');
+          if (type === 'thinking') block.append(element('summary', '', 'Thinking'));
+          block.append(element('div', 'llm-text', text));
+          article.append(block);
+        } else {
+          const details = element('details', 'llm-tool');
+          const label = type === 'toolCall' ? `Tool call · ${item?.name || 'unknown'}` : type;
+          details.append(element('summary', '', label));
+          const value = type === 'toolCall' ? item?.arguments ?? item : item;
+          details.append(element('pre', 'json-block', JSON.stringify(value, null, 2) || ''));
+          article.append(details);
+        }
+      }
+      transcript.append(article);
+    }
+    const rawToggle = element('details', 'llm-raw');
+    rawToggle.append(element('summary', '', 'Raw output JSON'));
+    rawToggle.append(element('pre', 'json-block', raw));
+    output.replaceChildren(transcript, rawToggle);
+    output.dataset.rendered = '1';
+  }
+
   function showSection(root, hash) {
-    const stage = hash.startsWith('#stage-') ? hash.slice(7) : '';
+    root.dataset.section = hash;
+    let stage = '';
+    if (hash.startsWith('#stage-')) {
+      try { stage = decodeURIComponent(hash.slice(7)); } catch { stage = hash.slice(7); }
+    }
     const tabs = root.querySelectorAll('.detail-tab');
-    const active = stage ? '#tasks' : Array.from(tabs).find(tab => tab.hash === hash)?.hash ||
+    const active = Array.from(tabs).find(tab => tab.hash === hash)?.hash ||
       (root.querySelector('#approval form') ? '#approval' : '#plan');
     for (const tab of tabs) {
-      const current = tab.hash === active;
+      const current = !stage && tab.hash === active;
       tab.classList.toggle('active', current);
       tab.setAttribute('aria-current', String(current));
-      root.querySelector(tab.hash).hidden = !current;
+      const panel = root.querySelector(tab.hash);
+      if (panel) panel.hidden = true;
     }
-    const summary = root.querySelector('#stageSummary');
-    summary.hidden = !stage;
+    if (!stage) {
+      const panel = root.querySelector(active);
+      if (panel) panel.hidden = false;
+    }
     let count = 0;
-    for (const row of root.querySelectorAll('[data-task]')) {
-      row.hidden = Boolean(stage && row.dataset.task !== stage);
-      if (!row.hidden) count++;
+    for (const panel of root.querySelectorAll('.step-panel[data-step]')) {
+      const current = Boolean(stage && panel.dataset.step === stage);
+      panel.hidden = !current;
+      if (current) count += panel.querySelectorAll('.step-visit').length;
     }
-    summary.textContent = `${stage} · ${count} recorded ${count === 1 ? 'visit' : 'visits'}`;
+    const step = root.querySelector('#step');
+    if (step) step.hidden = !stage;
+    const empty = root.querySelector('#stepEmpty');
+    if (empty) empty.hidden = !stage || count > 0;
+    const title = root.querySelector('#stepTitle');
+    if (title) title.textContent = stage ? `${stage} · ${count} recorded ${count === 1 ? 'visit' : 'visits'}` : '';
+    for (const output of root.querySelectorAll('.step-panel:not([hidden]) [data-llm-output]:not([data-rendered])')) {
+      renderLlmOutput(output);
+    }
     root.querySelector('.detail-body').scrollTop = 0;
   }
 
@@ -266,7 +396,7 @@
     const savedWheels = captureWheels(workflow);
     if (target) for (const [stage, state] of captureWheels(target)) savedWheels.set(stage, state);
     const comment = target?.querySelector('#approval input[name="comment"]')?.value ?? '';
-    const activeTab = target?.querySelector('.detail-tab.active')?.hash;
+    const activeTab = target?.dataset.section || target?.querySelector('.detail-tab.active')?.hash;
     const body = target?.querySelector('.detail-body');
     const scrollTop = body?.scrollTop ?? 0;
     const winY = window.scrollY;
@@ -438,6 +568,8 @@
   enhanceWheels(document);
 
   drawer.addEventListener('close', () => {
+    if (drawer.open) return;
+    if (artifactDialog.open) artifactDialog.close();
     drawerRunId = null;
     drawer.replaceChildren();
     watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
@@ -485,7 +617,7 @@
     if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
     const link = event.target.closest('a');
     if (drawer.open) {
-      if (link?.matches('.detail-tabs .detail-tab')) {
+      if (link?.matches('.detail-tabs .detail-tab, [data-step-link], [data-step-back]')) {
         event.preventDefault();
         showSection(drawer, link.hash);
       } else if (link?.matches('.close-btn') || (event.target === drawer && event.clientX < drawer.getBoundingClientRect().left)) {

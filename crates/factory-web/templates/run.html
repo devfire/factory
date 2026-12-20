@@ -25,7 +25,7 @@
     <nav class="detail-tabs" aria-label="Run sections">
       <a class="detail-tab" href="#plan">Plan</a>
       <a class="detail-tab" href="#approval">Approval</a>
-      <a class="detail-tab" href="#tasks">Tasks</a>
+      <a class="detail-tab" href="#tasks">Steps</a>
       <a class="detail-tab" href="#events">Events</a>
     </nav>
     <div class="detail-body">
@@ -62,16 +62,36 @@
         {% endif %}
       </section>
       <section id="tasks" class="task-list">
-        <p class="plan-box" hidden id="stageSummary"></p>
-        {% for task in tasks %}
-        <div class="task-row" data-task="{{ task.state_name }}">
-          <div><strong>{{ task.state_name }}</strong> · Visit {{ task.visit_index }}
-            {% if !task.lease_owner.is_empty() %}<div class="detail-sub">Lease owner: {{ task.lease_owner }}</div>{% endif %}
-          </div>
-          <span class="status-pill status-{{ task.status.class }}"><span class="status-dot"></span>{{ task.status.label }}</span>
+        {% for step in steps %}
+        <a class="task-row" data-step-link href="#stage-{{ step.name }}">
+          <div><strong>{{ step.name }}</strong><div class="detail-sub">{{ step.tasks.len() }} recorded visits</div></div>
+          <span class="status-pill status-{{ step.status.class }}"><span class="status-dot"></span>{{ step.status.label }}</span>
+        </a>
+        {% else %}<p class="empty-state">No workflow steps recorded.</p>{% endfor %}
+      </section>
+      <section id="step" hidden>
+        <div class="step-heading"><div><span class="step-eyebrow">Step inspector</span><h2 id="stepTitle"></h2></div><a class="btn btn-ghost" data-step-back href="#tasks">All steps</a></div>
+        <p id="stepEmpty" class="empty-state" hidden>No execution was recorded for this step.</p>
+        {% for step in steps %}
+        <div class="step-panel" data-step="{{ step.name }}" hidden>
+          {% for task in step.tasks %}
+          <article class="step-visit">
+            <header class="step-visit-header"><div><h3>Visit {{ task.visit_index }}</h3><span class="font-mono">{{ task.id }}</span></div><span class="status-pill status-{{ task.status.class }}"><span class="status-dot"></span>{{ task.status.label }}</span></header>
+            {% if !task.lease_owner.is_empty() %}<p class="detail-sub">Lease owner: {{ task.lease_owner }}</p>{% endif %}
+            <details class="step-section" open><summary>Output <span>LLM / task result</span></summary>
+              {% if let Some(decision) = task.decision %}<p class="decision-summary"><strong>Decision:</strong> {{ decision }}</p>{% endif %}
+              {% if let Some(output) = task.output_json %}<div class="llm-output" data-llm-output><pre class="json-block">{{ output }}</pre></div>{% else %}<p class="step-muted">No output recorded.</p>{% endif %}
+            </details>
+            <details class="step-section"><summary>Input</summary><pre class="json-block">{{ task.input_json }}</pre></details>
+            <details class="step-section" {% if !task.events.is_empty() %}open{% endif %}><summary>Events · {{ task.events.len() }}</summary>
+              {% for event in task.events %}<div class="step-event{% if event.is_error %} is-error{% endif %}"><strong>#{{ event.seq }} · {{ event.event_type }}</strong><span class="detail-sub">{{ event.created_at }}</span>{% if !event.message.is_empty() %}<p class="error-message">{{ event.message }}</p>{% endif %}<pre>{{ event.payload_json }}</pre></div>{% else %}<p class="step-muted">No events recorded.</p>{% endfor %}
+            </details>
+            <details class="step-section" {% if !task.artifacts.is_empty() %}open{% endif %}><summary>Artifacts · {{ task.artifacts.len() }}</summary>
+              <div class="artifact-list">{% for artifact in task.artifacts %}<a class="artifact-card" data-artifact data-title="{{ artifact.logical_path }}" href="/ui/runs/{{ line.id }}/artifacts/{{ artifact.id }}"><strong>{{ artifact.logical_path }}</strong><span>{{ artifact.content_type }} · {{ artifact.size_bytes }} bytes</span><span class="font-mono">{{ artifact.sha256 }}</span></a>{% else %}<p class="step-muted">No artifacts generated.</p>{% endfor %}</div>
+            </details>
+          </article>
+          {% endfor %}
         </div>
-        {% else %}
-          <p class="empty-state">No tasks recorded yet.</p>
         {% endfor %}
       </section>
       <section id="events" class="event-list">
