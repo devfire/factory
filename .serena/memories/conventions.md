@@ -1,10 +1,11 @@
 # Conventions
 
-- Defensive Rust enforced, not commented: workspace lints warn on indexing_slicing, wildcard_enum_match_arm, unneeded_field_pattern, unwrap_used, expect_used, let_underscore_must_use, fn_params_excessive_bools, cast_possible_truncation, fallible_impl_from. clippy.toml relaxes indexing/unwrap/expect in tests only. unsafe forbidden workspace-wide.
-- Errors: thiserror, #[non_exhaustive] enums (factory-core/src/error.rs); anyhow only at CLI composition root (factory-cli).
-- Untrusted input: #[serde(deny_unknown_fields)] on all DSL AST + API DTOs; byte-capped reads (MAX+1) in factory-dsl; RequestBodyLimitLayer on API; sqlx bound queries only, never format!-SQL.
-- Invariants in types: domain newtypes (factory-core/src/ids.rs, model.rs), ports as traits in factory-core/src/ports.rs; adapters (PG, bwrap) implement ports — no domain logic in adapters. FakeRunStore kept contract-faithful to PgRunStore via shared contract tests.
-- Harness safety: tokio::process::Command arg arrays, never sh -c; `--` separators; bwrap --clearenv, ro-bind vs bind explicit, --die-with-parent + --new-session, omp at /opt/factory/bin/omp (never /usr/local/bin — /usr is ro-bind).
-- Files kept <500 LOC; split cohesive modules (e.g. worker/{dispatch,lease,outcome,task_exec}) instead of growing one file.
-- Auth: reviewer/principal derived from API key, never from request body; constant-time subtle compare; secrets via secrecy.
-- Git: conventional feat/fix/refactor/chore commits per phase.
+- Defensive Rust is compiler-enforced: workspace lints warn on `indexing_slicing`, `wildcard_enum_match_arm`, `unneeded_field_pattern`, `unwrap_used`, `expect_used`, `let_underscore_must_use`, `fn_params_excessive_bools`, `cast_possible_truncation`, and `fallible_impl_from`. `clippy.toml` relaxes indexing/unwrap/expect in tests only; unsafe code is forbidden workspace-wide.
+- Errors: `thiserror` and `#[non_exhaustive]` public domain error enums in libraries; `anyhow` only at the `factory` CLI composition root.
+- Untrusted input: the DSL AST and server request DTOs use `#[serde(deny_unknown_fields)]` (not every response/client DTO); DSL reads are byte-capped with MAX+1; API body limits are explicit; SQLx uses bound queries, never `format!`-built SQL.
+- Invariants in types: domain newtypes and consumer-owned ports live in `factory-core`, colocated with their domains (`ports.rs`, `identity.rs`, `llm_provider.rs`, `llm_enrollment.rs`, `forge.rs`); PG/bwrap/HTTP adapters implement those ports without absorbing domain policy. `test_support.rs` provides `FixedClock`, claimed-task builders, and `StubArtifacts`; cover PostgreSQL behavior with direct `#[sqlx::test]` integration suites.
+- Auth/tenancy: derive user, tenant, role, submitter, and reviewer from the resolved session/`AuthContext`, never request payloads. Cross-tenant lookups return `NotFound`. Cookies authenticate UI routes only; `/v1` uses Bearer CLI sessions only; shared `/auth` endpoints accept either session kind; UI mutations retain CSRF/Origin protections.
+- Persistence: applied migrations are immutable—add a new numbered file under `crates/factory-store-pg/migrations/`. Tenant-scoped store ports are the query choke point, backed by composite FKs; worker-internal system transitions remain lease-fenced. Metrics stay low-cardinality and must not gain tenant labels.
+- Harness safety: use `tokio::process::Command` argument arrays, never `sh -c`; use `--` separators; keep bwrap environment/binds/network explicit. Real LLM and forge credentials remain host-side. See `mem:harness_security`.
+- Keep modules cohesive and split growing responsibilities rather than creating god files.
+- Git: conventional `feat`/`fix`/`refactor`/`chore` commits.

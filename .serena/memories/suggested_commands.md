@@ -1,12 +1,33 @@
 # Suggested commands (Linux)
 
 ## Infra / run
-- `docker compose up -d postgres` — PG16 (healthcheck pg_isready); volume factory_pgdata.
-- `cargo run -p factory-cli -- migrate` — requires DATABASE_URL.
-- `cargo run -p factory-cli -- dev` — all-in-one serve+web+worker; env: DATABASE_URL, FACTORY_API_KEYS (principal:token,... fail-closed), FACTORY_BIND (default 127.0.0.1:8080), FACTORY_API_URL/FACTORY_API_KEY for client cmds.
-- `cargo run -p factory-cli -- serve` / `worker [--concurrency 4] [--bwrap-bin /usr/bin/bwrap]` — multi-instance roles.
-- Client: `factory run --repo <url> --base-commit <sha> --prompt <p> [--workflow-file <yaml>] [--idempotency-key <k>]`, `status|plan|approve|reject|events <run_id>`, `validate <file.yaml>` (prints canonical SHA-256). Resumable CI must pass --idempotency-key explicitly.
+- `docker compose up -d postgres` — PostgreSQL 16 with healthcheck and `factory_pgdata` volume.
+- `export DATABASE_URL="postgres://factory:factory_dev_password@127.0.0.1:5432/factory"`
+- `cargo run -p factory -- migrate` — apply embedded migrations; requires `DATABASE_URL`.
+- `factory dev`/`serve` require `FACTORY_GITHUB_CLIENT_ID`, `FACTORY_GITHUB_CLIENT_SECRET`, and a fail-closed allowlist: `FACTORY_ALLOWED_GITHUB_USER_IDS`, `FACTORY_ALLOWED_GITHUB_ORG_IDS`, or explicit `FACTORY_ALLOW_ANY_GITHUB_USER=true`. Local OAuth callback: `http://127.0.0.1:8080/auth/github/callback`.
+- `cargo run -p factory -- dev --bind 127.0.0.1:8080` — API + Web UI + worker. Add `--allow-local-repos` only for a trusted local deployment.
+- `cargo run -p factory -- serve` and `cargo run -p factory -- worker --concurrency 4 --bwrap-bin /usr/bin/bwrap` — separate active-active roles. Workers need task/LLM/forge credentials; `serve` must not hold forge tokens.
+- `cargo run -p factory -- secret-keygen --key-id v1` — print HPKE env lines for LLM provider secret sealing; keep the private key worker-only.
+
+## Client
+- `export FACTORY_API_URL="http://127.0.0.1:8080"`
+- `cargo run -p factory -- login`, `whoami`, `tenant use <slug>`, `logout` — device-flow session and tenant management. Login stores the CLI session at `~/.config/factory/credentials` mode `0600`; `FACTORY_CREDENTIALS_FILE` overrides the path. `FACTORY_API_KEY`/`FACTORY_API_KEYS` are not used.
+- Saved run: `cargo run -p factory -- run --repo <url> --base-commit <sha> --prompt <p> --workflow <id-or-name> [--workflow-revision N]`.
+- Inline run: `cargo run -p factory -- run --repo <url> --base-commit <sha> --prompt <p> --workflow-name <name> --workflow-file <yaml>`. The inline pair is required together and conflicts with `--workflow`; inline runs accept repeatable `--llm-provider-id`. Local repos also require server `--allow-local-repos`.
+- `cargo run -p factory -- status|plan|events <run_id>`; `approve <run_id> --comment <text>` / `reject <run_id> --feedback <text>`. Resumable automation must pass `--idempotency-key` explicitly where supported.
+- `cargo run -p factory -- workflow list|get|create|update|delete|archive|revisions|bind-llm|unbind-llm|llm-bindings ...` — manage saved immutable revisions and tenant LLM bindings (`delete` has visible alias `archive`).
+- `cargo run -p factory -- validate <file.yaml>` — print the canonical SHA-256 locally.
 
 ## Dev
-- `cargo clippy --workspace --all-targets`, `cargo nextest run --workspace --all-features`, `cargo test --workspace --doc` — full gate in `mem:task_completion`.
-- PG tests use #[sqlx::test] against real Postgres (DATABASE_URL); DSL: cargo test -p factory-dsl (insta snapshots in crates/factory-dsl/tests/snapshots; never accept .snap.new blindly).
+- Canonical CI lint: `cargo clippy --workspace --all-targets -- -D warnings`.
+- Canonical no-DB CI tests:
+```bash
+cargo test -p factory-dsl -p factory-core -p factory-harness
+cargo test -p factory-web --lib
+cargo test -p factory --bin factory
+cargo test -p factory-api --test contract -- --skip openapi_problem
+cargo test --workspace --doc
+```
+- OpenAPI snapshot: `cargo test -p factory-api --test contract openapi_yaml_snapshot_matches_generated_spec`; regenerate intentionally with `UPDATE_OPENAPI=1 cargo test -p factory-api --test contract`.
+- Full tests: `cargo test --workspace` with real PostgreSQL at `DATABASE_URL`.
+- Several API/web integration suites and all PG suites need Postgres. DSL snapshot changes use insta; review `.snap.new` diffs rather than accepting blindly. Real omp/bwrap E2Es are ignored by default and need explicit `-- --ignored`. See `mem:task_completion` for scoped suites.

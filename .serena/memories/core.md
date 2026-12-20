@@ -1,24 +1,29 @@
-# Dark Software Factory — core map
+# Factory — core map
 
-Single Rust binary `factory` (PostgreSQL + Git); no Redis/Kafka/Temporal/S3 in v1. Central invariant: no workflow belongs to a process — tasks claimed atomically in PG, inputs/outputs are immutable Git revisions + content-addressed artifacts, every replica replaceable.
+Factory is a durable PostgreSQL-backed workflow orchestrator for sandboxed `omp` coding agents. One `factory` binary exposes server, worker, and CLI roles. PostgreSQL is the only infrastructure dependency; no Redis/Kafka/Temporal/S3. Workers are replaceable: PG atomic claims + lease fencing coordinate active-active execution, and append-only `run_events` feed API/SSE replay.
 
-## Crates (workspace root Cargo.toml, 7 members)
-- `crates/factory-core` — domain newtypes/ids, model, ports (RunStore/ArtifactStore/HarnessRunner/Clock), worker loop (worker/{dispatch,lease,outcome,task_exec}), dsl_exec, thiserror errors. FakeRunStore for tests.
-- `crates/factory-dsl` — Step Functions-inspired YAML parser/validator, canonical SHA-256 hashing, Choice evaluator. Fuzz crate excluded: crates/factory-dsl/fuzz.
-- `crates/factory-store-pg` — sqlx PG adapter, embedded migrations (0001_init, 0002_phase2_indexes), tables: workflow_runs/tasks, task_attempts, task_dependencies, approval_requests, workspace_revisions, artifacts (BYTEA ≤10MiB), run_events (append-only), idempotency_keys PK(scope,key).
-- `crates/factory-harness` — bwrap sandbox runner, omp YOLO invocation, Git worktree/revision manager, bounded logs, process-group cleanup.
-- `crates/factory-api` — Axum REST control plane (dto/handlers/openapi), api/openapi.yaml.
-- `crates/factory-web` — embedded Askama UI, SSE replay via run_events, sanitized Markdown.
-- `crates/factory-cli` — single `factory` binary composition root (src/main.rs, client_cmds.rs, ops.rs).
+## Workspace (7 members)
+- `crates/factory-dsl` — bounded YAML AST/parser, static validation, Choice evaluation, canonical JSON/SHA-256; shared validators/default constants used by core.
+- `crates/factory-core` — domain models/strong IDs, run/artifact/workflow ports, identity, LLM enrollment/provider/HPKE/Bedrock and forge domain modules, DSL execution, worker loop (`worker/{dispatch,lease,outcome,task_exec}`), and test support (`FixedClock`, claimed-task builders, `StubArtifacts`).
+- `crates/factory-store-pg` — sqlx PostgreSQL adapter and embedded migrations `0001`–`0012`: exact micro-USD costs, per-run event sequences, runs/tasks/attempts/artifacts/events, saved workflows/immutable revisions, browser/CLI identity and device sessions, tenant scoping/roles, membership audit, HPKE-encrypted LLM connections/bindings/spend ledgers, and lease-fenced transitions/maintenance. Artifacts are PostgreSQL `BYTEA`, capped at 10 MiB.
+- `crates/factory-harness` — Bubblewrap sandboxes, Git worktrees, `omp` invocation, bounded output, host-side LLM credential proxy/`factory-netbridge`, GitHub/GitLab forge broker, and Bedrock federation.
+- `crates/factory-api` — Axum `/v1` REST API, generated OpenAPI 3.1 (`api/openapi.yaml`), CLI-session Bearer auth, typed HTTP client, GitHub/OpenRouter enrollment, and body/concurrency/timeout/load-shedding middleware.
+- `crates/factory-web` — embedded Askama UI (`/ui`) for runs/workflows/approvals/LLM providers, browser/device/LLM OAuth, PG-backed sessions/CSRF/origin security, SSE replay, sanitized Markdown, and Prometheus metrics.
+- `crates/factory` — `factory` binary composition root and CLI (`src/main.rs`, `ops.rs`, `client_cmds.rs`, `workflow_cmds.rs`).
 
-## Five invariants
-1. At-least-once + fencing: FOR UPDATE SKIP LOCKED, monotonic lease_epoch; intent persisted before harness launch; crash → Recovering / OutcomeUnknown (non-idempotent).
-2. Immutable revisions: base_commit_sha/input_revision → disposable worktree; push refs/factory/runs/<run_id>/<task_id>; artifacts via ArtifactStore trait (PG BYTEA now, S3 later).
-3. Crypto-bound approvals: bind (plan_artifact_id, plan_sha256, base_commit_sha, workflow_sha256); input change invalidates.
-4. Independent verification via YAML primitives (immutable revisions, ro/rw inputs), not hardcoded agent roles.
-5. Finite budgets, atomic PG enforcement: max_transitions/agent_invocations/repair_iterations/cost_usd/active_seconds (paused at approval)/wall_clock_seconds.
+## Load-bearing invariants
+1. At-least-once execution + fencing: `FOR UPDATE SKIP LOCKED`, monotonic lease epochs, intent persisted before harness launch; stale workers cannot overwrite fenced transitions. Crash recovery can yield `Recovering`/`OutcomeUnknown` for non-idempotent tasks.
+2. Immutable inputs/outputs: base commit/input revision → disposable worktree; canonical workflow hash snapshot per run; artifacts content-addressed through `ArtifactStore`.
+3. Revisioned workflows: saved workflows have immutable `r1`, `r2`, … revisions; runs reference either a saved `(workflow_id, revision)` or an inline snapshot. Active names are unique per tenant; archiving frees the name.
+4. Tenant isolation: authenticated `AuthContext { user_id, tenant_id, role }` is the data-plane boundary; store queries and composite tenant FKs enforce scope; cross-tenant IDs return `NotFound`. See `mem:identity`.
+5. Crypto-bound approvals: decisions bind plan artifact/hash, base commit, and workflow hash; reviewer identity comes from the authenticated session, with creator separation-of-duties enforced in the PG store.
+6. Finite budgets: transition/agent/repair/cost/time limits are enforced atomically in PG; approval waiting is excluded from active time.
+7. Fail-closed sandbox credentials: real LLM/forge secrets stay host-side; sandboxes receive only scoped ephemeral grants and allowlisted egress. See `mem:harness_security`.
 
-## Roles
-- `factory dev` = serve+web+worker in-process; `factory serve` behind LB + N `factory worker` = active-active multi-instance.
+## Runtime roles
+- `factory dev`: API + Web UI + worker in one process with shared cancellation/drain.
+- `factory serve` + N `factory worker`: active-active production roles; `serve` holds OAuth config, workers hold task credentials/private LLM keys.
+- API surface: OpenAPI covers `/v1/runs` (detail/events/plan/approvals/artifacts), revisioned `/v1/workflows` plus validation/LLM bindings, `/v1/me`, tenant membership audit/session revocation, and `/v1/llm-providers`. Health/spec routes are `/healthz`, `/readyz`, `/openapi.json`, and `/openapi.yaml`.
+- Web surface: `/health/live`, `/health/ready`, `/ui` pages, `/ui/events` and `/ui/runs/{run_id}/events` SSE, and GitHub/device/tenant/LLM routes under `/auth`. `/metrics` is mounted only for loopback binds; metrics use low-cardinality route templates and no tenant labels.
 
-Detail: `mem:tech_stack`, `mem:conventions`, `mem:suggested_commands`, `mem:task_completion`. Plan: implementation_plan.md (Phases 0-5 done per git log, Phase 6 deferred: Parallel branches, S3, K8s).
+Read next: `mem:identity` for auth/tenancy/LLM connections, `mem:harness_security` for sandbox/proxy/forge boundaries, `mem:conventions` for Rust and persistence rules, `mem:tech_stack` for dependencies, `mem:suggested_commands` for operation, and `mem:task_completion` for verification.
