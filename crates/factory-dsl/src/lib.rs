@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod choice;
+pub mod env;
 pub mod error;
 pub mod hash;
 pub mod parser;
@@ -12,6 +13,9 @@ pub use ast::{
     WaitForApprovalState, WorkflowDef, WorkspaceAccess,
 };
 pub use choice::{eval_choice, eval_condition, resolve_path};
+pub use env::{
+    MAX_ENV_KEY_LEN, MAX_ENV_VALUE_LEN, MAX_ENV_VARS, is_valid_env_name, is_valid_env_value,
+};
 pub use error::DslError;
 pub use hash::{canonical_json, canonical_sha256};
 pub use parser::{

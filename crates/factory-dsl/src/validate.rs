@@ -348,6 +348,7 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
         }
         TaskAction::Command {
             argv,
+            env,
             inputs,
             outputs,
             ..
@@ -364,6 +365,7 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
                     ));
                 }
             }
+            crate::env::validate_command_env(name, env, issues);
             validate_artifact_paths(name, "inputs", inputs, issues);
             validate_artifact_paths(name, "outputs", outputs, issues);
         }

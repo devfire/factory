@@ -3,6 +3,7 @@ use crate::ids::{ExternalExecutionId, RelativeArtifactPath, RunId, TaskId};
 use crate::llm_enrollment::LlmProviderKind;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{CostUsd, NetworkAccess, WorkspaceMode};
@@ -24,8 +25,12 @@ pub enum HarnessCommand {
         max_time: Duration,
         output_schema: Option<String>,
     },
-    /// Run a direct command array (e.g., `["cargo", "test", "--all-targets"]`).
-    Command { argv: Vec<String> },
+    /// Run a direct command array (e.g., `["cargo", "test", "--all-targets"]`)
+    /// with optional deterministic environment variables.
+    Command {
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
 }
 
 /// Input specification passed to `HarnessRunner::execute`.

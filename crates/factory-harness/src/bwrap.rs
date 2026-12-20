@@ -202,10 +202,12 @@ impl HarnessRunner for BubblewrapRunner {
                 *max_time,
                 output_schema.as_deref(),
             ),
-            HarnessCommand::Command { argv } => {
+            HarnessCommand::Command { argv, env } => {
                 if argv.is_empty() {
                     return Err(launch_err("empty command argv", false));
                 }
+                crate::bwrap_env::validate_runtime_env(env)
+                    .map_err(|msg| launch_err(msg, false))?;
                 argv.clone()
             }
         };
@@ -394,13 +396,13 @@ struct ResolvedProviderConfigs {
     scoped_providers: Vec<Provider>,
 }
 
-struct SandboxPaths<'a> {
-    workspace_dir: &'a Path,
-    in_dir: &'a Path,
-    out_dir: &'a Path,
-    proxy_socket_host_path: Option<&'a Path>,
-    models_yml_path: Option<&'a Path>,
-    host_home: Option<&'a Path>,
+pub(crate) struct SandboxPaths<'a> {
+    pub(crate) workspace_dir: &'a Path,
+    pub(crate) in_dir: &'a Path,
+    pub(crate) out_dir: &'a Path,
+    pub(crate) proxy_socket_host_path: Option<&'a Path>,
+    pub(crate) models_yml_path: Option<&'a Path>,
+    pub(crate) host_home: Option<&'a Path>,
 }
 
 fn push_unique_secrets(target: &mut Vec<String>, values: impl IntoIterator<Item = String>) {
@@ -626,7 +628,7 @@ impl BubblewrapRunner {
     }
 }
 
-fn build_bwrap_command(
+pub(crate) fn build_bwrap_command(
     config: &BubblewrapConfig,
     req: &HarnessRequest,
     inner_argv: &[String],
@@ -689,6 +691,12 @@ fn build_bwrap_command(
         .arg("/workspace");
     cmd.arg("--ro-bind").arg(paths.in_dir).arg("/in");
     cmd.arg("--bind").arg(paths.out_dir).arg("/out");
+
+    // Apply workflow command env after `--clearenv` and before Factory-controlled
+    // variables (`HOME`, `PATH`, proxy env) so Factory precedence is guaranteed.
+    if let HarnessCommand::Command { env, .. } = &req.command {
+        crate::bwrap_env::apply_command_env(&mut cmd, env);
+    }
 
     // bwrap 0.11.1: `--size` takes a plain byte count before the next `--tmpfs`.
     cmd.args([
@@ -1001,6 +1009,7 @@ mod tests {
             network_access: NetworkAccess::Enabled,
             command: HarnessCommand::Command {
                 argv: vec!["cargo".to_owned(), "test".to_owned()],
+                env: std::collections::BTreeMap::new(),
             },
             input_files: Vec::new(),
             expected_output_artifacts: Vec::new(),

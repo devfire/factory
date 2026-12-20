@@ -164,6 +164,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                 repo.path(),
                 HarnessCommand::Command {
                     argv: vec!["env".to_owned()],
+                    env: std::collections::BTreeMap::new(),
                 },
                 NetworkAccess::Enabled,
             ),
@@ -224,6 +225,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                         "http://127.0.0.1:43117".to_owned(),
                         format!("http://127.0.0.1:{upstream_port}/egress-check"),
                     ],
+                    env: std::collections::BTreeMap::new(),
                 },
                 NetworkAccess::Enabled,
             ),
@@ -258,6 +260,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                     repo.path(),
                     HarnessCommand::Command {
                         argv: argv.iter().map(ToString::to_string).collect(),
+                        env: std::collections::BTreeMap::new(),
                     },
                     NetworkAccess::Enabled,
                 ),

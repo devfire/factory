@@ -90,3 +90,47 @@ pub fn approval_decision_target(
         IdempotencyPolicy::from_dsl(target_state.effective_idempotency()),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::ExternalExecutionId;
+    use crate::model::HarnessCommand;
+    use crate::test_support::{StubArtifactStore, StubRunStore, test_claimed_task};
+    use chrono::Utc;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    struct DummyStore;
+    impl StubRunStore for DummyStore {}
+    impl StubArtifactStore for DummyStore {}
+
+    #[tokio::test]
+    async fn command_env_propagates_to_harness_request() {
+        let yaml = "version: \"1\"\nname: cmd\nstart_at: Verify\nstates:\n  Verify:\n    type: task\n    action:\n      kind: command\n      env:\n        PYTHONPATH: src\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
+        let (def, _) = parse_workflow(yaml).unwrap();
+        let StateDef::Task(task_state) = def.states.get("Verify").unwrap() else {
+            panic!("expected task state");
+        };
+        let claimed = test_claimed_task(Utc::now());
+        let ext_id = ExternalExecutionId::parse("exec-1").unwrap();
+        let req = build_task_harness_request(
+            Duration::from_secs(60),
+            &DummyStore,
+            &DummyStore,
+            &claimed,
+            task_state,
+            &ext_id,
+        )
+        .await
+        .unwrap();
+        let HarnessCommand::Command { argv, env } = req.command else {
+            panic!("expected command");
+        };
+        assert_eq!(argv, vec!["python3", "-m", "unittest"]);
+        assert_eq!(
+            env,
+            BTreeMap::from([("PYTHONPATH".to_owned(), "src".to_owned())])
+        );
+    }
+}

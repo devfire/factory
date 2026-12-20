@@ -137,6 +137,10 @@ pub enum TaskAction {
     Command {
         #[serde(default)]
         argv: Vec<String>,
+        /// Deterministic environment variables applied inside the sandbox after `--clearenv`.
+        /// Skipped when empty so existing workflow hashes remain unchanged.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
         #[serde(default)]
         workspace: WorkspaceAccess,
         #[serde(default)]

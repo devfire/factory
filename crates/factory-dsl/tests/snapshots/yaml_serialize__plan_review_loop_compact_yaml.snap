@@ -138,6 +138,9 @@ states:
       - discover
       - -s
       - tests
+      - -v
+      env:
+        PYTHONPATH: src
       kind: command
       workspace: writable_worktree
     idempotency: safe_to_repeat

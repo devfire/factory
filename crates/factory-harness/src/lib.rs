@@ -1,5 +1,6 @@
 pub mod bedrock;
 pub mod bwrap;
+mod bwrap_env;
 pub mod forge;
 pub mod git;
 pub mod omp;

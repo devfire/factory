@@ -7,6 +7,7 @@ use crate::model::{
 };
 use crate::ports::{ArtifactStore, RunStore};
 use factory_dsl::{NetworkPolicy, TaskAction, TaskState, WorkspaceAccess};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 struct PreparedHarnessAction {
@@ -96,6 +97,7 @@ pub async fn build_task_harness_request(
         }
         TaskAction::Command {
             argv,
+            env,
             workspace,
             network,
             inputs,
@@ -109,17 +111,14 @@ pub async fn build_task_harness_request(
             } else if !claimed.run.verify_command.is_empty() {
                 claimed.run.verify_command.clone()
             } else {
-                vec![
-                    "cargo".to_owned(),
-                    "test".to_owned(),
-                    "--all-targets".to_owned(),
-                ]
+                vec!["cargo".into(), "test".into(), "--all-targets".into()]
             };
             PreparedHarnessAction {
                 workspace_mode: map_workspace(*workspace),
                 network_access: map_network(*network),
                 command: HarnessCommand::Command {
                     argv: resolved_argv,
+                    env: env.clone(),
                 },
                 input_files,
                 expected_output_artifacts: parse_artifact_paths(outputs)?,
@@ -163,7 +162,8 @@ pub async fn build_task_harness_request(
                 workspace_mode: WorkspaceMode::WritableWorktree,
                 network_access: map_network(*network),
                 command: HarnessCommand::Command {
-                    argv: vec!["git".to_owned(), "status".to_owned(), "--short".to_owned()],
+                    argv: ["git", "status", "--short"].map(str::to_owned).to_vec(),
+                    env: BTreeMap::new(),
                 },
                 input_files: Vec::new(),
                 expected_output_artifacts: Vec::new(),

@@ -151,6 +151,8 @@ states:
     type: task
     action:
       kind: command
+      env:
+        PYTHONPATH: src
       argv:
         - python3
         - "-m"
@@ -158,6 +160,7 @@ states:
         - discover
         - "-s"
         - tests
+        - "-v"
       workspace: writable_worktree
       network: disabled
     idempotency: safe_to_repeat

@@ -434,3 +434,38 @@ fn git_publish_branch_validation_rejects_invalid_git_refs() {
     let ok = "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      change_request_base: release/v1.0\n      change_request_title: t\n      change_request_body: b\n    end: true\n";
     assert!(parse_and_validate(ok).is_ok());
 }
+
+#[test]
+fn command_env_round_trip_hash_and_validation() {
+    let no_env = "version: \"1\"\nname: cmd\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n    end: true\n";
+    let def_no_env = parse_and_validate(no_env).unwrap();
+    assert!(!canonical_json(&def_no_env).unwrap().contains("\"env\""));
+
+    let yaml_a = "version: \"1\"\nname: cmd\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        Z_VAR: two\n        PYTHONPATH: src\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
+    let yaml_b = "version: \"1\"\nname: cmd\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        PYTHONPATH: src\n        Z_VAR: two\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
+    let def_a = parse_and_validate(yaml_a).unwrap();
+    let def_b = parse_and_validate(yaml_b).unwrap();
+    assert_eq!(
+        canonical_sha256(&def_a).unwrap(),
+        canonical_sha256(&def_b).unwrap()
+    );
+    let reparsed = parse_and_validate(&factory_dsl::to_yaml(&def_a).unwrap()).unwrap();
+    assert_eq!(reparsed, def_a);
+
+    for (k, v) in [
+        ("", "ok"),
+        ("BAD=KEY", "ok"),
+        ("1BAD", "ok"),
+        ("BAD KEY", "ok"),
+        ("A\0B", "ok"),
+        ("GOOD", "bad\0val"),
+    ] {
+        let yaml = format!(
+            "version: \"1\"\nname: cmd\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        {k:?}: {v:?}\n      argv: [\"true\"]\n    end: true\n"
+        );
+        assert!(
+            parse_and_validate(&yaml).is_err(),
+            "expected rejection for env ({k:?}, {v:?})"
+        );
+    }
+}
