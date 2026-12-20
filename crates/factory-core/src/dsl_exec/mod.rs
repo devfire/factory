@@ -1,0 +1,92 @@
+mod request;
+mod transition;
+
+pub use request::build_task_harness_request;
+pub use transition::{
+    NextTransitionInput, build_wait_for_approval_action, matching_catch_target,
+    matching_retry_policy, resolve_next_action,
+};
+
+use crate::error::{DomainError, StoreError};
+use crate::ids::{Sha256Hex, StateName};
+use crate::model::IdempotencyPolicy;
+use factory_dsl::{StateDef, WorkflowDef};
+
+/// Parses and validates a workflow YAML string, returning its AST and canonical SHA-256 digest.
+///
+/// # Errors
+///
+/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when `yaml` fails DSL
+/// parsing/validation or canonical hashing, and propagates `DomainError` from
+/// `Sha256Hex::parse` if the canonical digest is not valid lowercase hex.
+pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), StoreError> {
+    let def = factory_dsl::parse_and_validate(yaml).map_err(|err| {
+        StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: err.to_string(),
+        })
+    })?;
+    let hex = factory_dsl::canonical_sha256(&def).map_err(|err| {
+        StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: err.to_string(),
+        })
+    })?;
+    let sha = Sha256Hex::parse(&hex)?;
+    Ok((def, sha))
+}
+
+/// Returns the initial state name and idempotency policy for a validated workflow.
+///
+/// # Errors
+///
+/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when `workflow.start_at`
+/// is absent from `workflow.states`, and propagates `DomainError` from
+/// `StateName::parse` if the start state name is not a valid identifier.
+pub fn initial_state_for(
+    workflow: &WorkflowDef,
+) -> Result<(StateName, IdempotencyPolicy), StoreError> {
+    let start_state = workflow.states.get(&workflow.start_at).ok_or_else(|| {
+        StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: format!("start_at `{}` missing from states", workflow.start_at),
+        })
+    })?;
+    let name = StateName::parse(&workflow.start_at)?;
+    let policy = IdempotencyPolicy::from_dsl(start_state.effective_idempotency());
+    Ok((name, policy))
+}
+
+/// Resolves the next state name and idempotency policy when an approval gate is decided.
+///
+/// # Errors
+///
+/// Returns `StoreError::InvalidTransition` when `gate_state_name` is not a
+/// `wait_for_approval` state, `StoreError::Domain(DomainError::InvalidWorkflow)`
+/// when the approve/reject target is missing from the workflow, and propagates
+/// `DomainError` from `StateName::parse` for an invalid target name.
+pub fn approval_decision_target(
+    workflow: &WorkflowDef,
+    gate_state_name: &str,
+    approved: bool,
+) -> Result<(StateName, IdempotencyPolicy), StoreError> {
+    let Some(StateDef::WaitForApproval(wait)) = workflow.states.get(gate_state_name) else {
+        return Err(StoreError::InvalidTransition {
+            reason: format!(
+                "state `{gate_state_name}` is not a wait_for_approval state in workflow `{}`",
+                workflow.name
+            ),
+        });
+    };
+    let target_name = if approved {
+        wait.on_approve.as_str()
+    } else {
+        wait.on_reject.as_str()
+    };
+    let target_state = workflow.states.get(target_name).ok_or_else(|| {
+        StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: format!("approval target state `{target_name}` missing from workflow"),
+        })
+    })?;
+    Ok((
+        StateName::parse(target_name)?,
+        IdempotencyPolicy::from_dsl(target_state.effective_idempotency()),
+    ))
+}

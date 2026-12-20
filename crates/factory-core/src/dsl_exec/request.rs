@@ -1,95 +1,13 @@
 use crate::error::{DomainError, StoreError};
 use crate::identity::AuthContext;
-use crate::ids::{ArtifactId, ExternalExecutionId, RelativeArtifactPath, Sha256Hex, StateName};
+use crate::ids::{ExternalExecutionId, RelativeArtifactPath};
 use crate::model::{
     ApprovalBinding, ApprovalStatus, Artifact, ClaimedTask, HarnessCommand, HarnessRequest,
-    IdempotencyPolicy, NetworkAccess, RetryPolicy, RunStatus, WorkspaceMode,
+    NetworkAccess, WorkspaceMode,
 };
-use crate::ports::{ArtifactStore, NewArtifact, NextRunAction, RunStore};
-use factory_dsl::{
-    NetworkPolicy, RetryRule, StateDef, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
-    WorkspaceAccess,
-};
+use crate::ports::{ArtifactStore, RunStore};
+use factory_dsl::{NetworkPolicy, TaskAction, TaskState, WorkspaceAccess};
 use std::time::Duration;
-
-/// Parses and validates a workflow YAML string, returning its AST and canonical SHA-256 digest.
-///
-/// # Errors
-///
-/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when `yaml` fails DSL
-/// parsing/validation or canonical hashing, and propagates `DomainError` from
-/// `Sha256Hex::parse` if the canonical digest is not valid lowercase hex.
-pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), StoreError> {
-    let def = factory_dsl::parse_and_validate(yaml).map_err(|err| {
-        StoreError::Domain(DomainError::InvalidWorkflow {
-            reason: err.to_string(),
-        })
-    })?;
-    let hex = factory_dsl::canonical_sha256(&def).map_err(|err| {
-        StoreError::Domain(DomainError::InvalidWorkflow {
-            reason: err.to_string(),
-        })
-    })?;
-    let sha = Sha256Hex::parse(&hex)?;
-    Ok((def, sha))
-}
-
-/// Returns the initial state name and idempotency policy for a validated workflow.
-///
-/// # Errors
-///
-/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when `workflow.start_at`
-/// is absent from `workflow.states`, and propagates `DomainError` from
-/// `StateName::parse` if the start state name is not a valid identifier.
-pub fn initial_state_for(
-    workflow: &WorkflowDef,
-) -> Result<(StateName, IdempotencyPolicy), StoreError> {
-    let start_state = workflow.states.get(&workflow.start_at).ok_or_else(|| {
-        StoreError::Domain(DomainError::InvalidWorkflow {
-            reason: format!("start_at `{}` missing from states", workflow.start_at),
-        })
-    })?;
-    let name = StateName::parse(&workflow.start_at)?;
-    let policy = IdempotencyPolicy::from_dsl(start_state.effective_idempotency());
-    Ok((name, policy))
-}
-
-/// Resolves the next state name and idempotency policy when an approval gate is decided.
-///
-/// # Errors
-///
-/// Returns `StoreError::InvalidTransition` when `gate_state_name` is not a
-/// `wait_for_approval` state, `StoreError::Domain(DomainError::InvalidWorkflow)`
-/// when the approve/reject target is missing from the workflow, and propagates
-/// `DomainError` from `StateName::parse` for an invalid target name.
-pub fn approval_decision_target(
-    workflow: &WorkflowDef,
-    gate_state_name: &str,
-    approved: bool,
-) -> Result<(StateName, IdempotencyPolicy), StoreError> {
-    let Some(StateDef::WaitForApproval(wait)) = workflow.states.get(gate_state_name) else {
-        return Err(StoreError::InvalidTransition {
-            reason: format!(
-                "state `{gate_state_name}` is not a wait_for_approval state in workflow `{}`",
-                workflow.name
-            ),
-        });
-    };
-    let target_name = if approved {
-        wait.on_approve.as_str()
-    } else {
-        wait.on_reject.as_str()
-    };
-    let target_state = workflow.states.get(target_name).ok_or_else(|| {
-        StoreError::Domain(DomainError::InvalidWorkflow {
-            reason: format!("approval target state `{target_name}` missing from workflow"),
-        })
-    })?;
-    Ok((
-        StateName::parse(target_name)?,
-        IdempotencyPolicy::from_dsl(target_state.effective_idempotency()),
-    ))
-}
 
 struct PreparedHarnessAction {
     workspace_mode: WorkspaceMode,
@@ -272,139 +190,6 @@ pub async fn build_task_harness_request(
     })
 }
 
-/// Transition target parameters passed into [`resolve_next_action`].
-pub struct NextTransitionInput<'a> {
-    pub next_target: Option<&'a str>,
-    pub end: bool,
-    pub output_json: serde_json::Value,
-    pub use_output_revision: bool,
-    pub pending_artifacts: &'a [NewArtifact],
-}
-
-/// Resolves the [`NextRunAction`] for a state transition (`next` target or `end: true`).
-///
-/// # Errors
-///
-/// Returns `StoreError::InvalidTransition` when neither `next` nor `end` is set or
-/// the next state is unknown, propagates artifact-store errors while resolving a
-/// `wait_for_approval` plan artifact, and propagates `DomainError` from
-/// `StateName::parse` for an invalid target name.
-pub async fn resolve_next_action(
-    workflow: &WorkflowDef,
-    artifacts: &dyn ArtifactStore,
-    claimed: &ClaimedTask,
-    input: NextTransitionInput<'_>,
-) -> Result<NextRunAction, StoreError> {
-    if input.end {
-        return Ok(NextRunAction::FinishRun {
-            status: RunStatus::Succeeded,
-        });
-    }
-    let Some(target_name) = input.next_target else {
-        return Err(StoreError::InvalidTransition {
-            reason: format!(
-                "state `{}` has neither `next` nor `end`",
-                claimed.task.state_name
-            ),
-        });
-    };
-    let target_state =
-        workflow
-            .states
-            .get(target_name)
-            .ok_or_else(|| StoreError::InvalidTransition {
-                reason: format!("unknown next state `{target_name}`"),
-            })?;
-
-    match target_state {
-        StateDef::WaitForApproval(wait) => {
-            build_wait_for_approval_action(
-                artifacts,
-                claimed,
-                StateName::parse(target_name)?,
-                wait,
-                input.pending_artifacts,
-            )
-            .await
-        }
-        StateDef::Task(_)
-        | StateDef::Choice(_)
-        | StateDef::Pass(_)
-        | StateDef::Succeed(_)
-        | StateDef::Fail(_) => Ok(NextRunAction::ScheduleTask {
-            state_name: StateName::parse(target_name)?,
-            idempotency_policy: IdempotencyPolicy::from_dsl(target_state.effective_idempotency()),
-            input_json: input.output_json,
-            use_output_revision: input.use_output_revision,
-        }),
-    }
-}
-
-/// Resolves a `wait_for_approval` state's plan artifact and constructs [`NextRunAction::WaitForApproval`].
-///
-/// # Errors
-///
-/// Propagates artifact-store errors and returns `StoreError::InvalidTransition`
-/// or `StoreError::Domain` when the plan artifact path is invalid or missing.
-pub async fn build_wait_for_approval_action(
-    artifacts: &dyn ArtifactStore,
-    claimed: &ClaimedTask,
-    state_name: StateName,
-    wait: &WaitForApprovalState,
-    pending_artifacts: &[NewArtifact],
-) -> Result<NextRunAction, StoreError> {
-    let (plan_artifact_id, plan_sha256) = find_artifact_ref_by_path(
-        artifacts,
-        claimed.tenant_id,
-        claimed.run.id,
-        &wait.plan_artifact,
-        pending_artifacts,
-    )
-    .await?;
-    let binding = ApprovalBinding {
-        plan_artifact_id,
-        plan_sha256,
-        base_commit_sha: claimed.run.base_commit_sha.clone(),
-        workflow_sha256: claimed.run.workflow_sha256.clone(),
-    };
-    Ok(NextRunAction::WaitForApproval {
-        state_name,
-        binding,
-        prompt: wait.prompt.clone(),
-        timeout: Duration::from_secs(wait.timeout_secs),
-    })
-}
-
-/// Finds the first matching [`RetryRule`] for `error_code` and converts it into a [`RetryPolicy`].
-#[must_use]
-pub fn matching_retry_policy(rules: &[RetryRule], error_code: &str) -> Option<RetryPolicy> {
-    let rule = rules.iter().find(|r| {
-        r.error_equals
-            .iter()
-            .any(|pattern| pattern == "States.ALL" || pattern == error_code)
-    })?;
-    Some(RetryPolicy {
-        max_attempts: rule.max_attempts,
-        initial_interval: Duration::from_secs(rule.initial_interval_secs),
-        max_interval: Duration::from_secs(rule.max_interval_secs),
-        backoff_multiplier: rule.backoff_rate,
-    })
-}
-
-/// Finds the first matching `Catch` target state for `error_code`.
-#[must_use]
-pub fn matching_catch_target<'a>(task_state: &'a TaskState, error_code: &str) -> Option<&'a str> {
-    task_state
-        .catch
-        .iter()
-        .find(|rule| {
-            rule.error_equals
-                .iter()
-                .any(|pattern| pattern == "States.ALL" || pattern == error_code)
-        })
-        .map(|rule| rule.next.as_str())
-}
-
 async fn verify_approval_binding(
     store: &dyn RunStore,
     artifacts: &dyn ArtifactStore,
@@ -512,33 +297,6 @@ async fn load_extra_inputs(
     Ok(())
 }
 
-async fn find_artifact_ref_by_path(
-    artifacts: &dyn ArtifactStore,
-    tenant_id: uuid::Uuid,
-    run_id: crate::ids::RunId,
-    path_str: &str,
-    pending_artifacts: &[NewArtifact],
-) -> Result<(ArtifactId, Sha256Hex), StoreError> {
-    let rel = RelativeArtifactPath::parse(path_str)?;
-    if let Some(found) = pending_artifacts
-        .iter()
-        .rev()
-        .find(|a| a.logical_path() == &rel)
-    {
-        return Ok((found.id(), found.sha256().clone()));
-    }
-    let auth = AuthContext::system_for_tenant(tenant_id);
-    let summaries = artifacts.list_artifact_summaries(&auth, run_id).await?;
-    let summary = summaries
-        .iter()
-        .rev()
-        .find(|s| s.logical_path == rel)
-        .ok_or_else(|| StoreError::InvalidTransition {
-            reason: format!("wait_for_approval artifact `{path_str}` was not produced"),
-        })?;
-    Ok((summary.id, summary.sha256.clone()))
-}
-
 fn parse_artifact_paths(paths: &[String]) -> Result<Vec<RelativeArtifactPath>, StoreError> {
     paths
         .iter()
@@ -602,7 +360,7 @@ const fn map_network(policy: NetworkPolicy) -> NetworkAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{ApprovalId, ArtifactId, RelativeArtifactPath, RunId};
+    use crate::ids::{ApprovalId, ArtifactId, RelativeArtifactPath, RunId, Sha256Hex, StateName};
     use crate::model::ApprovalRequest;
     use crate::test_support::{StubArtifactStore, StubRunStore, test_claimed_task};
     use async_trait::async_trait;
