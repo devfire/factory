@@ -55,6 +55,7 @@ macro_rules! db_enum {
 
 pub mod dsl_exec;
 pub mod error;
+pub mod events;
 pub mod forge;
 pub mod identity;
 pub mod identity_memory;

@@ -10,6 +10,7 @@ use factory_api::{
     ApiConfig, ApiState, ReadinessCheck, build_router, serve_with_graceful_shutdown,
 };
 use factory_core::error::StoreError;
+use factory_core::events::EventBus;
 use factory_core::identity::{IdentityStore, TenantRole};
 use factory_core::ids::WorkerId;
 use factory_core::llm_crypto::SecretDecryptionRing;
@@ -17,7 +18,7 @@ use factory_core::llm_provider::CredentialSource;
 use factory_core::ports::SystemClock;
 use factory_core::worker::{Worker, WorkerConfig};
 use factory_harness::{BubblewrapConfig, BubblewrapRunner, HttpForgeBroker, ProviderConfig};
-use factory_store_pg::PgStore;
+use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::Executor;
 use sqlx::postgres::PgPoolOptions;
@@ -106,6 +107,7 @@ pub(crate) async fn run_migrate(database_url: &SecretString) -> Result<()> {
 fn build_http_router(
     opts: &ServeArgs,
     store: Arc<PgStore>,
+    event_bus: Arc<dyn EventBus>,
     clock: Arc<SystemClock>,
     draining: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -204,6 +206,7 @@ fn build_http_router(
     Ok(factory_web::mount_web_and_metrics(
         build_router(state.clone()),
         state,
+        event_bus,
         metrics_handle,
         cancel,
     ))
@@ -460,9 +463,13 @@ async fn prepare_http_server(
     let draining = Arc::new(AtomicBool::new(false));
     let drain_timeout = Duration::from_secs(opts.drain_timeout_secs.get());
     let cancel = CancellationToken::new();
+    let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
+        .await
+        .context("failed to start PostgreSQL event listener")?;
     let router = build_http_router(
         opts,
         Arc::clone(&store),
+        event_bus,
         Arc::clone(&clock),
         Arc::clone(&draining),
         cancel.clone(),

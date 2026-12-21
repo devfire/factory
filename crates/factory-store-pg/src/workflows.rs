@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, WorkflowId};
 use factory_core::model::{
@@ -11,7 +12,7 @@ use factory_core::model::{
 use factory_core::ports::WorkflowStore;
 
 use crate::PgStore;
-use crate::db::{fingerprint_json, map_sqlx_err, run_idempotent_tx};
+use crate::db::{fingerprint_json, map_sqlx_err, notify_change_tx, run_idempotent_tx};
 use crate::mapping::RunRow;
 use crate::workflow_rows::{
     RevisionRow, RevisionSummaryRow, WorkflowRow, encode_layout, ensure_workflow_exists,
@@ -106,6 +107,15 @@ impl WorkflowStore for PgStore {
                 created_at: now,
             },
         };
+
+        notify_change_tx(
+            tx,
+            &ChangeEvent::Workflow {
+                tenant_id: auth.tenant_id,
+                workflow_id,
+            },
+        )
+        .await?;
 
         Ok(detail)
             },
@@ -216,6 +226,15 @@ impl WorkflowStore for PgStore {
             created_at: now,
         };
 
+        notify_change_tx(
+            tx,
+            &ChangeEvent::Workflow {
+                tenant_id: auth.tenant_id,
+                workflow_id,
+            },
+        )
+        .await?;
+
         Ok(rev)
             },
         )
@@ -257,6 +276,14 @@ impl WorkflowStore for PgStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        notify_change_tx(
+            &mut tx,
+            &ChangeEvent::Workflow {
+                tenant_id: auth.tenant_id,
+                workflow_id,
+            },
+        )
+        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         row.into_domain()
     }
@@ -268,6 +295,7 @@ impl WorkflowStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         auth.require_admin("archiving workflows")?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let res = sqlx::query(
             "UPDATE workflows SET archived_at = COALESCE(archived_at, $1), updated_at = $1 \
              WHERE id = $2 AND tenant_id = $3",
@@ -275,12 +303,21 @@ impl WorkflowStore for PgStore {
         .bind(now)
         .bind(workflow_id.as_uuid())
         .bind(auth.tenant_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
             return Err(StoreError::WorkflowNotFound(workflow_id));
         }
+        notify_change_tx(
+            &mut tx,
+            &ChangeEvent::Workflow {
+                tenant_id: auth.tenant_id,
+                workflow_id,
+            },
+        )
+        .await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 

@@ -1,0 +1,335 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use chrono::{DateTime, TimeZone, Utc};
+use factory_api::auth::{LoginAllowlist, hash_session_token};
+use factory_api::github::GithubProvider;
+use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router};
+use factory_core::error::StoreError;
+use factory_core::identity::{
+    AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
+};
+use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkerId};
+use factory_core::model::{
+    CostUsd, CreateRunRequest, CreateWorkflowRequest, RunLimits, RunStatus, RunWorkflowSource,
+};
+use factory_core::ports::{
+    Clock, CompleteTaskTransition, LeaseFence, NextRunAction, RunStore, WorkflowStore,
+};
+use factory_store_pg::{PgEventBus, PgStore};
+use secrecy::SecretString;
+use sqlx::PgPool;
+use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+struct FixedClock;
+impl Clock for FixedClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 21, 12, 0, 0).unwrap()
+    }
+}
+
+struct ReadyNow;
+#[async_trait]
+impl ReadinessCheck for ReadyNow {
+    async fn check_ready(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+const ALICE_BROWSER: &str = "alice-sse-ev-token-1234567890";
+const BOB_BROWSER: &str = "bob-sse-ev-token-1234567890";
+
+async fn seed_browser(store: &PgStore, subject: &str, login: &str, raw: &str) -> AuthContext {
+    let now = FixedClock.now();
+    let outcome = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: subject.to_owned(),
+                login: login.to_owned(),
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .create_session(&NewSession {
+            token_sha256: hash_session_token(raw),
+            user_id: outcome.user_id,
+            tenant_id: outcome.personal_tenant_id,
+            kind: SessionKind::Browser,
+            expires_at: now + chrono::Duration::days(30),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    AuthContext {
+        user_id: outcome.user_id,
+        tenant_id: outcome.personal_tenant_id,
+        tenant_slug: format!("github-user-{subject}"),
+        role: TenantRole::Owner,
+        login: login.to_owned(),
+    }
+}
+
+async fn open_sse(
+    router: &axum::Router,
+    uri: &str,
+    raw_token: &str,
+) -> impl tokio_stream::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin + use<> {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::COOKIE, format!("factory_session={raw_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "SSE {uri} must open");
+    resp.into_body().into_data_stream()
+}
+
+async fn read_until(
+    stream: &mut (impl tokio_stream::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+    buf: &mut String,
+    needle: &str,
+    timeout: Duration,
+) {
+    let res = tokio::time::timeout(timeout, async {
+        while !buf.contains(needle) {
+            match stream.next().await {
+                Some(Ok(chunk)) => buf.push_str(&String::from_utf8_lossy(&chunk)),
+                other => panic!(
+                    "stream ended before seeing {needle:?}; got {other:?}; buffer={buf:?}"
+                ),
+            }
+        }
+    })
+    .await;
+    assert!(
+        res.is_ok(),
+        "timed out waiting for {needle:?}; buffer={buf:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let _bob = seed_browser(&store, "222", "bob", BOB_BROWSER).await;
+
+    let cancel = CancellationToken::new();
+    let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
+        .await
+        .unwrap();
+    let state = ApiState {
+        run_store: store.clone(),
+        artifact_store: store.clone(),
+        identity_store: store.clone(),
+        identity_provider: Arc::new(GithubProvider::new(
+            "test-client-id".to_owned(),
+            SecretString::from("test-client-secret"),
+        )),
+        allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+        workflow_store: store.clone(),
+        llm_provider_store: store.clone(),
+        llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
+        secret_sealer: None,
+        clock: Arc::new(FixedClock),
+        readiness: Arc::new(ReadyNow),
+        config: ApiConfig::default(),
+        draining: Arc::new(AtomicBool::new(false)),
+    };
+    let router = factory_web::mount_web_and_metrics(
+        build_router(state.clone()),
+        state,
+        event_bus,
+        None,
+        cancel.clone(),
+    );
+
+    // Open live streams before any mutations exist.
+    let mut alice_runs = open_sse(&router, "/ui/events", ALICE_BROWSER).await;
+    let mut alice_runs_buf = String::new();
+    read_until(
+        &mut alice_runs,
+        &mut alice_runs_buf,
+        "\"total\":0",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut bob_runs = open_sse(&router, "/ui/events", BOB_BROWSER).await;
+    let mut bob_runs_buf = String::new();
+    read_until(
+        &mut bob_runs,
+        &mut bob_runs_buf,
+        "\"total\":0",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut alice_wfs = open_sse(&router, "/ui/workflows/events", ALICE_BROWSER).await;
+    let mut alice_wfs_buf = String::new();
+    read_until(
+        &mut alice_wfs,
+        &mut alice_wfs_buf,
+        "\"total\":0",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // 1. Creating a saved workflow pushes immediately to alice's workflows stream.
+    let yaml =
+        "version: \"1\"\nname: live-wf\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    let def = factory_dsl::parse_and_validate(yaml).unwrap();
+    let sha = Sha256Hex::parse(&factory_dsl::canonical_sha256(&def).unwrap()).unwrap();
+    store
+        .create_workflow_idempotent(
+            &alice,
+            &IdempotencyKey::parse("sse-wf-1").unwrap(),
+            &CreateWorkflowRequest {
+                name: "live-wf".to_owned(),
+                description: "event driven".to_owned(),
+                workflow_yaml: yaml.to_owned(),
+                workflow_sha256: sha,
+                layout: None,
+            },
+            FixedClock.now(),
+        )
+        .await
+        .unwrap();
+    read_until(
+        &mut alice_wfs,
+        &mut alice_wfs_buf,
+        "live-wf",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // 2. Creating an inline run pushes immediately to alice's runs stream AND
+    // updates alice's workflows stream (inline snapshot count 0 -> 1).
+    let run = store
+        .create_run_idempotent(
+            &alice,
+            &IdempotencyKey::parse("sse-run-1").unwrap(),
+            &CreateRunRequest {
+                workflow: RunWorkflowSource::Inline {
+                    workflow_name: "walking-skeleton".to_owned(),
+                    workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
+                        .to_owned(),
+                },
+                repo_url: "https://github.com/org/repo.git".to_owned(),
+                base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                prompt: "live push test".to_owned(),
+                verify_command: vec![],
+                limits: RunLimits::default(),
+            },
+            FixedClock.now(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id_str = run.id.as_uuid().to_string();
+
+    read_until(
+        &mut alice_runs,
+        &mut alice_runs_buf,
+        &run_id_str,
+        Duration::from_secs(5),
+    )
+    .await;
+    read_until(
+        &mut alice_wfs,
+        &mut alice_wfs_buf,
+        "\"snapshots_total\":1",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Bob's stream must stay completely silent for alice's mutations.
+    let bob_extra = tokio::time::timeout(Duration::from_millis(150), bob_runs.next()).await;
+    assert!(
+        bob_extra.is_err(),
+        "bob's stream must not wake on alice's mutations"
+    );
+
+    // 3. Per-run event stream receives initial events, then immediately pushes
+    // worker task completion and terminal `done` event when the run finishes.
+    let mut run_stream = open_sse(
+        &router,
+        &format!("/ui/runs/{}/events", run.id.as_uuid()),
+        ALICE_BROWSER,
+    )
+    .await;
+    let mut run_buf = String::new();
+    read_until(
+        &mut run_stream,
+        &mut run_buf,
+        "event: change",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let worker_id = WorkerId::parse("sse-test-worker").unwrap();
+    let claimed = store
+        .claim_next_task(&worker_id, Duration::from_secs(60), FixedClock.now())
+        .await
+        .unwrap()
+        .expect("initial task must be claimable");
+    assert_eq!(claimed.task.run_id, run.id);
+    store
+        .complete_task_fenced(
+            CompleteTaskTransition {
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: claimed.task.id,
+                    lease_owner: worker_id,
+                    lease_epoch: claimed.task.lease_epoch,
+                },
+                output_json: serde_json::json!({ "ok": true }),
+                output_revision: None,
+                artifacts: vec![],
+                cost_delta_usd: CostUsd::ZERO,
+                active_seconds_delta: 1,
+                next: NextRunAction::FinishRun {
+                    status: RunStatus::Succeeded,
+                },
+                llm_debits: vec![],
+            },
+            FixedClock.now(),
+        )
+        .await
+        .unwrap();
+
+    read_until(
+        &mut run_stream,
+        &mut run_buf,
+        "event: done",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // 4. Graceful shutdown closes all remaining open SSE streams promptly.
+    cancel.cancel();
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        while alice_runs.next().await.is_some() {}
+        while alice_wfs.next().await.is_some() {}
+        while bob_runs.next().await.is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "cancel must close open SSE streams promptly");
+}

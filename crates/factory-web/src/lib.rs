@@ -16,6 +16,7 @@ use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use factory_api::{ApiState, handlers::health};
+use factory_core::events::EventBus;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +31,7 @@ use crate::middleware::{
 #[derive(Clone)]
 pub struct WebState {
     pub api: ApiState,
+    pub event_bus: Arc<dyn EventBus>,
     pub cancel: CancellationToken,
     pub sse_slots: Arc<Semaphore>,
 }
@@ -50,6 +52,7 @@ pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
 pub fn mount_web_and_metrics(
     api_router: Router,
     api_state: ApiState,
+    event_bus: Arc<dyn EventBus>,
     metrics_handle: Option<PrometheusHandle>,
     cancel: CancellationToken,
 ) -> Router {
@@ -115,6 +118,7 @@ pub fn mount_web_and_metrics(
 
     let web_state = WebState {
         api: api_state.clone(),
+        event_bus,
         cancel,
         sse_slots: Arc::new(Semaphore::new(sse::MAX_SSE_CONNECTIONS)),
     };

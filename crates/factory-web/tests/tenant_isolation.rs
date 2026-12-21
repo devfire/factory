@@ -17,7 +17,7 @@ use factory_core::identity::{
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{Clock, RunStore, WorkflowStore};
-use factory_store_pg::PgStore;
+use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::SecretString;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -105,11 +105,16 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         config: ApiConfig::default(),
         draining: Arc::new(AtomicBool::new(false)),
     };
+    let cancel = CancellationToken::new();
+    let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
+        .await
+        .unwrap();
     let router = factory_web::mount_web_and_metrics(
         build_router(state.clone()),
         state,
+        event_bus,
         None,
-        CancellationToken::new(),
+        cancel,
     );
 
     let run = store

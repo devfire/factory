@@ -121,6 +121,7 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
     let router = factory_web::mount_web_and_metrics(
         build_router(state.clone()),
         state,
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
         None,
         CancellationToken::new(),
     );

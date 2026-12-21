@@ -942,6 +942,7 @@ dependencies = [
  "chrono",
  "factory-core",
  "factory-dsl",
+ "metrics",
  "secrecy",
  "serde",
  "serde_json",

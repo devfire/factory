@@ -9,6 +9,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::auth::hash_session_token;
 use factory_api::dto::MAX_WORKFLOWS_LIST_LIMIT;
 use factory_api::error::ApiError;
+use factory_core::events::{ChangeEvent, ChangeSubscription, TryRecvEvent};
 use factory_core::identity::{AuthContext, IdentityStore};
 use factory_core::ids::{RunId, Sha256Hex};
 use factory_core::ports::{Clock, RunStore, WorkflowStore};
@@ -24,13 +25,13 @@ use crate::ui::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, runs_snapshot, workflows_snap
 
 const SSE_CHANNEL_CAPACITY: usize = 32;
 const SSE_BATCH_LIMIT: u32 = 100;
-const SSE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SSE_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 const SSE_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// How often a live stream re-validates its session and tenant binding;
 /// failure (revoked/expired session, tenant change, lookup error)
 /// terminates the stream. Bounds staleness at 60 s after revocation.
 const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
-/// Global cap on concurrent SSE streams; each idle stream polls the store.
+/// Global cap on concurrent SSE streams.
 pub(crate) const MAX_SSE_CONNECTIONS: usize = 128;
 
 #[derive(Debug, Deserialize)]
@@ -105,8 +106,15 @@ fn initial_cursor(headers: &HeaderMap, query: &SseEventsQuery) -> Result<i64, Ap
     Ok(cursor)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    Changed,
+    Stopped,
+}
+
 struct SseLoop {
     tx: mpsc::Sender<Result<Event, Infallible>>,
+    sub: ChangeSubscription,
     cancel: CancellationToken,
     identity_store: Arc<dyn IdentityStore>,
     run_store: Arc<dyn RunStore>,
@@ -120,6 +128,9 @@ struct SseLoop {
 }
 
 impl SseLoop {
+    /// Creates a new stream loop and subscribes to `state.event_bus`
+    /// immediately — before any initial store read — so changes committed
+    /// during the initial read are never missed.
     fn new(
         state: &WebState,
         auth: AuthContext,
@@ -127,10 +138,12 @@ impl SseLoop {
         run_id: Option<RunId>,
     ) -> (Self, ReceiverStream<Result<Event, Infallible>>) {
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
+        let sub = state.event_bus.subscribe();
         let session_token_sha256 =
             crate::auth::cookie_session_id(headers).map(|raw| hash_session_token(&raw));
         let sse = Self {
             tx,
+            sub,
             cancel: state.cancel.clone(),
             identity_store: state.api.identity_store.clone(),
             run_store: state.api.run_store.clone(),
@@ -139,7 +152,7 @@ impl SseLoop {
             auth,
             session_token_sha256,
             run_id,
-            backoff: SSE_POLL_INTERVAL,
+            backoff: SSE_ERROR_BACKOFF_INITIAL,
             last_revalidated: tokio::time::Instant::now(),
         };
         (sse, ReceiverStream::new(rx))
@@ -160,12 +173,8 @@ impl SseLoop {
         }
     }
 
-    async fn sleep_poll(&self) -> bool {
-        self.sleep(SSE_POLL_INTERVAL).await
-    }
-
     fn reset_backoff(&mut self) {
-        self.backoff = SSE_POLL_INTERVAL;
+        self.backoff = SSE_ERROR_BACKOFF_INITIAL;
     }
 
     /// Tells the client to back off, sleeps, and doubles the backoff up to
@@ -181,10 +190,7 @@ impl SseLoop {
         true
     }
 
-    async fn revalidate(&mut self) -> bool {
-        if self.last_revalidated.elapsed() < SSE_REVALIDATE_INTERVAL {
-            return true;
-        }
+    async fn revalidate_now(&mut self) -> bool {
         self.last_revalidated = tokio::time::Instant::now();
         stream_still_authorized(
             &*self.identity_store,
@@ -195,6 +201,62 @@ impl SseLoop {
             self.run_id,
         )
         .await
+    }
+
+    async fn revalidate_if_due(&mut self) -> bool {
+        if self.last_revalidated.elapsed() < SSE_REVALIDATE_INTERVAL {
+            return true;
+        }
+        self.revalidate_now().await
+    }
+
+    /// Parks the stream with zero store queries until a matching [`ChangeEvent`]
+    /// arrives, while periodically re-validating the session and exiting
+    /// promptly on disconnect, shutdown, or event-bus closure.
+    async fn wait_for_change(&mut self, mut matches: impl FnMut(&ChangeEvent) -> bool) -> WaitOutcome {
+        enum Wake {
+            Stopped,
+            Revalidate,
+            Event(ChangeEvent),
+        }
+
+        loop {
+            let next_revalidate = self.last_revalidated + SSE_REVALIDATE_INTERVAL;
+
+            let wake = tokio::select! {
+                () = self.cancel.cancelled() => Wake::Stopped,
+                () = self.tx.closed() => Wake::Stopped,
+                () = tokio::time::sleep_until(next_revalidate) => Wake::Revalidate,
+                maybe_ev = self.sub.recv() => match maybe_ev {
+                    Some(ev) => Wake::Event(ev),
+                    None => Wake::Stopped,
+                },
+            };
+
+            match wake {
+                Wake::Stopped => return WaitOutcome::Stopped,
+                Wake::Revalidate => {
+                    if !self.revalidate_now().await {
+                        return WaitOutcome::Stopped;
+                    }
+                }
+                Wake::Event(ev) => {
+                    if !matches(&ev) {
+                        continue;
+                    }
+                    // Coalesce any already-buffered notifications so a multi-event
+                    // burst triggers a single store read instead of N.
+                    loop {
+                        match self.sub.try_recv() {
+                            TryRecvEvent::Event(_) => {}
+                            TryRecvEvent::Empty => break,
+                            TryRecvEvent::Closed => return WaitOutcome::Stopped,
+                        }
+                    }
+                    return WaitOutcome::Changed;
+                }
+            }
+        }
     }
 
     fn is_stopped(&self) -> bool {
@@ -218,7 +280,7 @@ pub async fn stream_run_events(
     headers: HeaderMap,
     Query(query): Query<SseEventsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let mut cursor = initial_cursor(&headers, &query)?;
+    let cursor = initial_cursor(&headers, &query)?;
 
     let permit = try_acquire_sse_permit(&state.sse_slots)?;
 
@@ -229,98 +291,118 @@ pub async fn stream_run_events(
         .get_run(&auth, id)
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
-    let (mut sse, stream) = SseLoop::new(&state, auth, &headers, Some(id));
+    let (sse, stream) = SseLoop::new(&state, auth, &headers, Some(id));
 
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = ActiveSseGuard::enter();
-        loop {
-            if !sse.revalidate().await {
-                break;
-            }
-            let events = if let Ok(events) = sse
-                .run_store
-                .list_events(&sse.auth, id, cursor, SSE_BATCH_LIMIT)
-                .await
-            {
-                sse.reset_backoff();
-                events
-            } else if !sse.backoff_and_sleep().await {
-                break;
-            } else {
-                continue;
-            };
-            let had_events = !events.is_empty();
-            let mut last_event: Option<(i64, String)> = None;
-            for ev in events {
-                cursor = ev.seq;
-                last_event = Some((ev.seq, ev.event_type.clone()));
-                let Ok(sse_ev) = Event::default()
-                    .id(ev.seq.to_string())
-                    .event(ev.event_type)
-                    .json_data(ev.payload_json)
-                else {
-                    continue;
-                };
-                if !sse.send(sse_ev).await {
-                    return;
-                }
-            }
-            // Normalized wake-up for UI clients: named domain events cannot
-            // be wildcard-listened to from `EventSource`, so one `change`
-            // per batch tells the page to refetch the run fragment. Raw
-            // domain events above stay for existing stream consumers.
-            if let Some((seq, event_type)) = last_event {
-                let Ok(change_ev) = Event::default()
-                    .id(seq.to_string())
-                    .event("change")
-                    .json_data(serde_json::json!({
-                        "seq": seq,
-                        "event_type": event_type,
-                        "run_id": id.as_uuid(),
-                    }))
-                else {
-                    break;
-                };
-                if !sse.send(change_ev).await {
-                    return;
-                }
-            }
-            if !had_events {
-                if let Ok(run) = sse.run_store.get_run(&sse.auth, id).await
-                    && run.status.is_terminal()
-                {
-                    // Terminal + drained: tell the client to close instead
-                    // of auto-reconnecting into an immediately-closing
-                    // stream.
-                    if let Ok(done_ev) = Event::default()
-                        .id(cursor.to_string())
-                        .event("done")
-                        .json_data(serde_json::json!({
-                            "seq": cursor,
-                            "run_id": id.as_uuid(),
-                        }))
-                    {
-                        sse.send(done_ev).await;
-                    }
-                    break;
-                }
-                if !sse.sleep_poll().await {
-                    break;
-                }
-            } else if sse.is_stopped() {
-                break;
-            }
-        }
+        drive_run_events_stream(sse, id, cursor).await;
     });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
+    let my_tenant = sse.auth.tenant_id;
+    loop {
+        if !sse.revalidate_if_due().await {
+            break;
+        }
+        let events = if let Ok(events) = sse
+            .run_store
+            .list_events(&sse.auth, id, cursor, SSE_BATCH_LIMIT)
+            .await
+        {
+            sse.reset_backoff();
+            events
+        } else if !sse.backoff_and_sleep().await {
+            break;
+        } else {
+            continue;
+        };
+        let full_batch = events.len() >= usize::try_from(SSE_BATCH_LIMIT).unwrap_or(usize::MAX);
+        let mut last_event: Option<(i64, String)> = None;
+        for ev in events {
+            cursor = ev.seq;
+            last_event = Some((ev.seq, ev.event_type.clone()));
+            let Ok(sse_ev) = Event::default()
+                .id(ev.seq.to_string())
+                .event(ev.event_type)
+                .json_data(ev.payload_json)
+            else {
+                continue;
+            };
+            if !sse.send(sse_ev).await {
+                return;
+            }
+        }
+        // Normalized wake-up for UI clients: named domain events cannot
+        // be wildcard-listened to from `EventSource`, so one `change`
+        // per batch tells the page to refetch the run fragment. Raw
+        // domain events above stay for existing stream consumers.
+        if let Some((seq, event_type)) = last_event {
+            let Ok(change_ev) = Event::default()
+                .id(seq.to_string())
+                .event("change")
+                .json_data(serde_json::json!({
+                    "seq": seq,
+                    "event_type": event_type,
+                    "run_id": id.as_uuid(),
+                }))
+            else {
+                break;
+            };
+            if !sse.send(change_ev).await {
+                return;
+            }
+        }
+        if full_batch {
+            if sse.is_stopped() {
+                break;
+            }
+            continue;
+        }
+        if let Ok(run) = sse.run_store.get_run(&sse.auth, id).await
+            && run.status.is_terminal()
+        {
+            // Terminal + drained: tell the client to close instead
+            // of auto-reconnecting into an immediately-closing
+            // stream.
+            if let Ok(done_ev) = Event::default()
+                .id(cursor.to_string())
+                .event("done")
+                .json_data(serde_json::json!({
+                    "seq": cursor,
+                    "run_id": id.as_uuid(),
+                }))
+            {
+                sse.send(done_ev).await;
+            }
+            break;
+        }
+        let current_cursor = cursor;
+        match sse
+            .wait_for_change(|ev| match ev {
+                ChangeEvent::Run {
+                    tenant_id,
+                    run_id,
+                    seq,
+                } => *tenant_id == my_tenant && *run_id == id && *seq > current_cursor,
+                ChangeEvent::Resync => true,
+                ChangeEvent::Workflow { .. } => false,
+            })
+            .await
+        {
+            WaitOutcome::Changed => {}
+            WaitOutcome::Stopped => break,
+        }
+    }
+}
+
 /// Streams the tenant's run list over SSE for the index page: an immediate
-/// snapshot, then a fresh `runs` event only when the rendered list or its
-/// aggregates change. Runs until disconnect, shutdown, or session loss
-/// (re-validated every `SSE_REVALIDATE_INTERVAL`).
+/// snapshot, then a fresh `runs` event only when a domain change event
+/// updates the rendered list or its aggregates. Runs until disconnect,
+/// shutdown, or session loss (re-validated every `SSE_REVALIDATE_INTERVAL`).
 ///
 /// # Errors
 ///
@@ -337,9 +419,10 @@ pub async fn stream_runs(
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = ActiveSseGuard::enter();
+        let my_tenant = sse.auth.tenant_id;
         let mut last_signature: Option<String> = None;
         loop {
-            if !sse.revalidate().await {
+            if !sse.revalidate_if_due().await {
                 break;
             }
             let Ok(runs) = sse.run_store.list_runs(&sse.auth, MAX_UI_RUNS).await else {
@@ -366,8 +449,16 @@ pub async fn stream_runs(
                     break;
                 }
             }
-            if !sse.sleep_poll().await {
-                break;
+            match sse
+                .wait_for_change(|ev| match ev {
+                    ChangeEvent::Run { tenant_id, .. } => *tenant_id == my_tenant,
+                    ChangeEvent::Resync => true,
+                    ChangeEvent::Workflow { .. } => false,
+                })
+                .await
+            {
+                WaitOutcome::Changed => {}
+                WaitOutcome::Stopped => break,
             }
         }
     });
@@ -377,9 +468,9 @@ pub async fn stream_runs(
 
 /// Streams the tenant's saved-workflow list over SSE for the workflows
 /// page: an immediate snapshot, then a fresh `workflows` event only when
-/// the rendered list (or its snapshot count) changes. Runs until
-/// disconnect, shutdown, or session loss (re-validated every
-/// `SSE_REVALIDATE_INTERVAL`).
+/// a domain change event updates the rendered list (or its inline snapshot
+/// count). Runs until disconnect, shutdown, or session loss (re-validated
+/// every `SSE_REVALIDATE_INTERVAL`).
 ///
 /// # Errors
 ///
@@ -396,9 +487,10 @@ pub async fn stream_workflows(
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = ActiveSseGuard::enter();
+        let my_tenant = sse.auth.tenant_id;
         let mut last_signature: Option<String> = None;
         loop {
-            if !sse.revalidate().await {
+            if !sse.revalidate_if_due().await {
                 break;
             }
             let Ok(saved) = sse
@@ -417,22 +509,22 @@ pub async fn stream_workflows(
             // Snapshots are derived from the run list (any inline run adds
             // one); count distinct shas over the same window the SSR
             // page scans, without loading every run's YAML.
-            let snapshots_total = if let Ok(runs) = sse
+            let Ok(runs) = sse
                 .run_store
                 .list_runs(&sse.auth, MAX_UI_WORKFLOW_RUNS)
                 .await
-            {
-                runs.iter()
-                    .filter(|r| r.workflow_id.is_none())
-                    .map(|r| r.workflow_sha256.as_str())
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-            } else {
+            else {
                 if !sse.backoff_and_sleep().await {
                     break;
                 }
                 continue;
             };
+            let snapshots_total = runs
+                .iter()
+                .filter(|r| r.workflow_id.is_none())
+                .map(|r| r.workflow_sha256.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
             let Ok(snapshot) = workflows_snapshot(&saved, snapshots_total) else {
                 // Serialization of plain strings/numbers cannot
                 // fail; treat as a transient store error anyway.
@@ -448,8 +540,19 @@ pub async fn stream_workflows(
                     break;
                 }
             }
-            if !sse.sleep_poll().await {
-                break;
+            match sse
+                .wait_for_change(|ev| match ev {
+                    ChangeEvent::Workflow { tenant_id, .. } => *tenant_id == my_tenant,
+                    // A newly created run (seq == 1) may add an inline workflow snapshot.
+                    ChangeEvent::Run { tenant_id, seq, .. } => {
+                        *tenant_id == my_tenant && *seq == 1
+                    }
+                    ChangeEvent::Resync => true,
+                })
+                .await
+            {
+                WaitOutcome::Changed => {}
+                WaitOutcome::Stopped => break,
             }
         }
     });

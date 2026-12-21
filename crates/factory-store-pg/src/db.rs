@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::events::ChangeEvent;
 use factory_core::ids::{
     IdempotencyKey, LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId,
 };
@@ -9,6 +10,7 @@ use serde::de::DeserializeOwned;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::events::PG_EVENTS_CHANNEL;
 use crate::mapping::{IdempotencyKeyRow, TaskStateInputRow, encode_run_status};
 
 pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
@@ -94,6 +96,27 @@ pub(crate) fn fingerprint_json<T: Serialize>(value: &T) -> Result<Sha256Hex, Sto
     Ok(Sha256Hex::digest_bytes(&bytes))
 }
 
+/// Emits a transactional `pg_notify` on [`PG_EVENTS_CHANNEL`].
+///
+/// PostgreSQL queues the notification in the active transaction and delivers
+/// it to listeners only if the transaction commits.
+pub(crate) async fn notify_change_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    event: &ChangeEvent,
+) -> Result<(), StoreError> {
+    let payload = serde_json::to_string(event).map_err(|e| StoreError::Backend {
+        message: format!("change event serialization failed: {e}"),
+        source: Some(Box::new(e)),
+    })?;
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(PG_EVENTS_CHANNEL)
+        .bind(payload)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
 pub(crate) async fn push_event_tx(
     tx: &mut Transaction<'_, Postgres>,
     run_id: RunId,
@@ -112,9 +135,9 @@ pub(crate) async fn push_event_tx(
     // Callers must acquire this lock last (canonical order: approvals ->
     // tasks -> runs); transactions that already updated workflow_runs
     // hold the lock and re-enter it for free.
-    let seq: i64 = sqlx::query_scalar(
+    let (seq, tenant_id): (i64, Uuid) = sqlx::query_as(
         "UPDATE workflow_runs SET next_event_seq = next_event_seq + 1 \
-         WHERE id = $1 RETURNING next_event_seq - 1",
+         WHERE id = $1 RETURNING next_event_seq - 1, tenant_id",
     )
     .bind(run_id.as_uuid())
     .fetch_optional(&mut **tx)
@@ -135,6 +158,16 @@ pub(crate) async fn push_event_tx(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
+
+    notify_change_tx(
+        tx,
+        &ChangeEvent::Run {
+            tenant_id,
+            run_id,
+            seq,
+        },
+    )
+    .await?;
     Ok(())
 }
 
