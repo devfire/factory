@@ -1430,12 +1430,13 @@ paths:
     post:
       tags:
       - llm-providers
-      summary: Bind one connection to a workflow (admin only; ≤1 per kind).
+      summary: |-
+        Bind one connection to a workflow (admin only; supersedes any existing
+        binding of the same kind on this workflow).
       description: |-
         # Errors
         Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `404` for absent ids, `409` when the kind is already bound,
-        or the store-mapped status on storage failure.
+        callers, `404` for absent ids, or the store-mapped status on storage failure.
       operationId: bind_workflow_llm_provider
       parameters:
       - name: workflow_id
@@ -1454,7 +1455,7 @@ paths:
           format: uuid
       responses:
         "201":
-          description: Binding created
+          description: Binding created or updated
           content:
             application/json:
               schema:
@@ -1473,12 +1474,6 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Workflow or connection not found in caller's tenant
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
-        "409":
-          description: Kind already bound on this workflow
           content:
             application/json:
               schema:
