@@ -15,8 +15,8 @@ use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
 use factory_core::ids::IdempotencyKey;
-use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{Clock, RunStore};
+use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
+use factory_core::ports::{Clock, RunStore, WorkflowStore};
 use factory_store_pg::PgStore;
 use secrecy::SecretString;
 use sqlx::PgPool;
@@ -214,6 +214,64 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         resp.status(),
         StatusCode::UNAUTHORIZED,
         "unauthenticated list stream must 401"
+    );
+
+    // The workflows stream (`/ui/workflows/events`) is tenant-scoped the
+    // same way: creating a saved workflow for alice pushes it to alice's
+    // open workflows page immediately and never to bob.
+    let yaml =
+        "version: \"1\"\nname: alice-wf\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    let def = factory_dsl::parse_and_validate(yaml).unwrap();
+    let sha =
+        factory_core::ids::Sha256Hex::parse(&factory_dsl::canonical_sha256(&def).unwrap()).unwrap();
+    store
+        .create_workflow_idempotent(
+            &alice,
+            &IdempotencyKey::parse("ui-wf-xt-1").unwrap(),
+            &CreateWorkflowRequest {
+                name: "alice-wf".to_owned(),
+                description: "alice work".to_owned(),
+                workflow_yaml: yaml.to_owned(),
+                workflow_sha256: sha,
+                layout: None,
+            },
+            FixedClock.now(),
+        )
+        .await
+        .unwrap();
+    let bob_snapshot = first_snapshot(&router, "/ui/workflows/events", BOB_BROWSER).await;
+    assert!(
+        !bob_snapshot.contains("alice-wf"),
+        "bob workflows stream must not mention alice's workflow"
+    );
+    let alice_snapshot = first_snapshot(&router, "/ui/workflows/events", ALICE_BROWSER).await;
+    assert!(
+        alice_snapshot.contains("alice-wf"),
+        "alice workflows stream must mention her workflow"
+    );
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/workflows/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated workflows stream must 401"
+    );
+    let resp = get("/ui/workflows".to_owned(), ALICE_BROWSER)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).contains("savedWorkflowsBody"),
+        "workflows page must mount the live table the SSE snapshot renders into"
     );
 }
 

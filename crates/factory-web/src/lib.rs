@@ -124,6 +124,7 @@ pub fn mount_web_and_metrics(
     let sse_routes = with_capacity_limits(
         Router::new()
             .route("/ui/events", get(sse::stream_runs))
+            .route("/ui/workflows/events", get(sse::stream_workflows))
             .route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
             .with_state(web_state.clone()),
         max_concurrency,

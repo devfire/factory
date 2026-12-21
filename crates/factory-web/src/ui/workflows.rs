@@ -12,7 +12,9 @@ use factory_api::error::ApiError;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
-use factory_core::model::{IdempotentOutcome, WorkflowDetail, WorkflowRevision, WorkflowRun};
+use factory_core::model::{
+    IdempotentOutcome, Workflow, WorkflowDetail, WorkflowRevision, WorkflowRun,
+};
 use factory_dsl::WorkflowDef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,6 +63,77 @@ struct SavedRow {
     latest_revision: u32,
     created_by: String,
     updated: String,
+}
+
+/// One saved workflow as sent in the `/ui/workflows/events` SSE snapshot.
+/// Field values mirror [`SavedRow`] exactly (same date format) so the
+/// client renders rows identically to the SSR table.
+#[derive(Serialize)]
+pub(crate) struct WorkflowSnapshotRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) latest_revision: u32,
+    pub(crate) created_by: String,
+    pub(crate) updated: String,
+}
+
+#[derive(Serialize)]
+struct WorkflowsSnapshotJson {
+    saved: Vec<WorkflowSnapshotRow>,
+    total: usize,
+    snapshots_total: usize,
+}
+
+/// JSON snapshot of the saved-workflow list plus a change signature for
+/// SSE dedupe: the signature covers everything the client renders
+/// (identity, order, name, description, revision, creator) plus
+/// `updated_at`, so creating, revising, or archiving a workflow — or
+/// publishing an inline run that adds a snapshot — produces a new emit.
+pub(crate) struct WorkflowsSnapshot {
+    pub(crate) signature: String,
+    pub(crate) json: String,
+}
+
+/// Builds a [`WorkflowsSnapshot`] for `saved` plus the unregistered
+/// snapshot count shown in the KPI strip.
+pub(crate) fn workflows_snapshot(
+    saved: &[Workflow],
+    snapshots_total: usize,
+) -> Result<WorkflowsSnapshot, serde_json::Error> {
+    let mut signature = String::new();
+    let rows = saved
+        .iter()
+        .map(|w| {
+            signature.push_str(&w.id.to_string());
+            signature.push('|');
+            signature.push_str(&w.name);
+            signature.push('|');
+            signature.push_str(&w.description);
+            signature.push('|');
+            signature.push_str(&w.latest_revision.to_string());
+            signature.push('|');
+            signature.push_str(&w.created_by);
+            signature.push('|');
+            signature.push_str(&w.updated_at.to_rfc3339());
+            signature.push(';');
+            WorkflowSnapshotRow {
+                id: w.id.to_string(),
+                name: w.name.clone(),
+                description: w.description.clone(),
+                latest_revision: w.latest_revision,
+                created_by: w.created_by.clone(),
+                updated: fmt_ts(w.updated_at),
+            }
+        })
+        .collect();
+    signature.push_str(&snapshots_total.to_string());
+    let json = serde_json::to_string(&WorkflowsSnapshotJson {
+        total: saved.len(),
+        snapshots_total,
+        saved: rows,
+    })?;
+    Ok(WorkflowsSnapshot { signature, json })
 }
 struct SnapshotRow {
     name: String,
@@ -570,4 +643,57 @@ pub async fn delete_workflow(
         .await
         .map_err(store_err)?;
     Ok(Redirect::to("/ui/workflows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn sample_workflow(name: &str, latest_revision: u32) -> Workflow {
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 21, 12, 0, 0)
+            .unwrap();
+        Workflow {
+            id: WorkflowId::from_uuid(Uuid::new_v4()),
+            name: name.to_owned(),
+            description: "demo".to_owned(),
+            latest_revision,
+            archived_at: None,
+            created_by: "alice".to_owned(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn snapshot_signature_stable_for_same_list() {
+        let saved = vec![sample_workflow("alpha", 1)];
+        let a = workflows_snapshot(&saved, 0).unwrap();
+        let b = workflows_snapshot(&saved, 0).unwrap();
+        assert_eq!(a.signature, b.signature);
+        assert!(a.json.contains("\"name\":\"alpha\""));
+        assert!(a.json.contains("\"total\":1"));
+    }
+
+    #[test]
+    fn snapshot_signature_changes_on_create_revise_and_snapshot_count() {
+        let empty = workflows_snapshot(&[], 0).unwrap();
+        let created = workflows_snapshot(&[sample_workflow("alpha", 1)], 0).unwrap();
+        assert_ne!(empty.signature, created.signature);
+        let revised =
+            workflows_snapshot(&[sample_workflow_rev(&sample_workflow("beta", 2), 3)], 0).unwrap();
+        let before =
+            workflows_snapshot(&[sample_workflow_rev(&sample_workflow("beta", 2), 2)], 0).unwrap();
+        assert_ne!(before.signature, revised.signature);
+        let with_snapshots = workflows_snapshot(&[sample_workflow("alpha", 1)], 2).unwrap();
+        assert_ne!(created.signature, with_snapshots.signature);
+    }
+
+    fn sample_workflow_rev(w: &Workflow, latest_revision: u32) -> Workflow {
+        Workflow {
+            latest_revision,
+            ..w.clone()
+        }
+    }
 }

@@ -36,6 +36,7 @@ use task_logs::{
     build_artifact_preview,
 };
 use workflow::{Pipeline, Status};
+pub(crate) use workflows::workflows_snapshot;
 pub use workflows::{
     SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_detail,
     workflow_edit, workflow_new, workflow_snapshot, workflow_validate, workflows,
@@ -44,7 +45,7 @@ pub use workflows::{
 pub(crate) const MAX_UI_RUNS: u32 = 50;
 /// `PgStore::list_runs` caps at 500; scanning that window finds every distinct
 /// workflow definition the factory has loaded via a run.
-const MAX_UI_WORKFLOW_RUNS: u32 = 500;
+pub(crate) const MAX_UI_WORKFLOW_RUNS: u32 = 500;
 const MAX_UI_EVENTS: u32 = 100;
 /// Upper bound on events scanned to fill the pipeline live strips.
 /// `list_events` only pages forward from a cursor, so reaching the tail

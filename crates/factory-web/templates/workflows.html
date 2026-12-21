@@ -10,6 +10,7 @@
           </span>
         </div>
         <div class="topbar-actions">
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
           <a class="btn btn-primary" href="/ui/workflows/new">+ New Workflow</a>
           <a class="btn btn-ghost" href="/ui/workflows">Refresh</a>
         </div>
@@ -18,11 +19,11 @@
       <section class="kpi-grid" aria-label="Summary metrics">
         <div class="kpi-card">
           <span class="kpi-label">Saved Workflows</span>
-          <span class="kpi-value">{{ saved.len() }}</span>
+          <span class="kpi-value" id="kpiSaved">{{ saved.len() }}</span>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Unregistered Snapshots</span>
-          <span class="kpi-value">{{ snapshots.len() }}</span>
+          <span class="kpi-value" id="kpiSnapshots">{{ snapshots.len() }}</span>
         </div>
       </section>
 
@@ -31,7 +32,7 @@
         <div class="table-wrap">
           <table>
             <thead><tr><th>Workflow</th><th>Revision</th><th>Description</th><th>Created By</th><th>Updated</th></tr></thead>
-            <tbody>
+            <tbody id="savedWorkflowsBody">
               {% for w in saved %}
               <tr>
                 <td class="workflow-cell"><a href="/ui/workflows/{{ w.id }}">{{ w.name }}</a></td>

@@ -421,6 +421,71 @@
     if (!onIndex) updateLiveIndicator(runSource ? 'live' : 'off');
   }
 
+  // ---------- Workflows index live updates ----------
+  // `/ui/workflows/events` pushes saved-workflow snapshots; rebuild the
+  // table/KPIs from text nodes only (snapshot strings are data, never
+  // markup), exactly like the runs list below. This page has no drawer,
+  // so subscribe here, before the standalone-page early return.
+  function renderWorkflows(snapshot) {
+    const tbody = document.getElementById('savedWorkflowsBody');
+    if (!tbody) return;
+    const setText = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value;
+    };
+    setText('kpiSaved', String(snapshot.total));
+    setText('kpiSnapshots', String(snapshot.snapshots_total));
+
+    const rows = snapshot.saved.map(w => {
+      const tr = document.createElement('tr');
+      const nameCell = document.createElement('td');
+      nameCell.className = 'workflow-cell';
+      const link = document.createElement('a');
+      link.href = `/ui/workflows/${w.id}`;
+      link.textContent = w.name;
+      nameCell.append(link);
+      const revCell = document.createElement('td');
+      revCell.className = 'font-mono';
+      revCell.textContent = `r${w.latest_revision}`;
+      const descCell = document.createElement('td');
+      descCell.textContent = w.description || '—';
+      const byCell = document.createElement('td');
+      byCell.textContent = w.created_by;
+      const updatedCell = document.createElement('td');
+      updatedCell.className = 'created-cell';
+      updatedCell.textContent = w.updated;
+      tr.append(nameCell, revCell, descCell, byCell, updatedCell);
+      return tr;
+    });
+    if (!rows.length) {
+      const tr = document.createElement('tr');
+      const emptyCell = document.createElement('td');
+      emptyCell.colSpan = 5;
+      emptyCell.className = 'empty-state';
+      emptyCell.append(document.createTextNode('No saved workflows yet. '));
+      const link = document.createElement('a');
+      link.href = '/ui/workflows/new';
+      link.textContent = 'Create one';
+      emptyCell.append(link, document.createTextNode('.'));
+      tr.append(emptyCell);
+      rows.push(tr);
+    }
+    tbody.replaceChildren(...rows);
+  }
+
+  if (document.getElementById('savedWorkflowsBody')) {
+    const workflowsSource = new EventSource('/ui/workflows/events');
+    workflowsSource.onopen = () => updateLiveIndicator('live');
+    workflowsSource.onerror = () => updateLiveIndicator('down');
+    workflowsSource.addEventListener('workflows', event => {
+      try {
+        renderWorkflows(JSON.parse(event.data));
+      } catch {
+        // Malformed snapshot: keep the SSR table; the next push resyncs.
+      }
+    });
+  }
+
   if (!drawer) {
     const details = document.getElementById('details');
     if (!details) return;

@@ -7,10 +7,11 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::auth::hash_session_token;
+use factory_api::dto::MAX_WORKFLOWS_LIST_LIMIT;
 use factory_api::error::ApiError;
 use factory_core::identity::{AuthContext, IdentityStore};
 use factory_core::ids::{RunId, Sha256Hex};
-use factory_core::ports::{Clock, RunStore};
+use factory_core::ports::{Clock, RunStore, WorkflowStore};
 use serde::Deserialize;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{Semaphore, mpsc};
@@ -19,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::WebState;
-use crate::ui::{MAX_UI_RUNS, runs_snapshot};
+use crate::ui::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, runs_snapshot, workflows_snapshot};
 
 const SSE_CHANNEL_CAPACITY: usize = 32;
 const SSE_BATCH_LIMIT: u32 = 100;
@@ -109,6 +110,7 @@ struct SseLoop {
     cancel: CancellationToken,
     identity_store: Arc<dyn IdentityStore>,
     run_store: Arc<dyn RunStore>,
+    workflow_store: Arc<dyn WorkflowStore>,
     clock: Arc<dyn Clock>,
     auth: AuthContext,
     session_token_sha256: Option<Sha256Hex>,
@@ -132,6 +134,7 @@ impl SseLoop {
             cancel: state.cancel.clone(),
             identity_store: state.api.identity_store.clone(),
             run_store: state.api.run_store.clone(),
+            workflow_store: state.api.workflow_store.clone(),
             clock: state.api.clock.clone(),
             auth,
             session_token_sha256,
@@ -358,6 +361,88 @@ pub async fn stream_runs(
             };
             if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
                 let sse_ev = Event::default().event("runs").data(snapshot.json);
+                last_signature = Some(snapshot.signature);
+                if !sse.send(sse_ev).await {
+                    break;
+                }
+            }
+            if !sse.sleep_poll().await {
+                break;
+            }
+        }
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// Streams the tenant's saved-workflow list over SSE for the workflows
+/// page: an immediate snapshot, then a fresh `workflows` event only when
+/// the rendered list (or its snapshot count) changes. Runs until
+/// disconnect, shutdown, or session loss (re-validated every
+/// `SSE_REVALIDATE_INTERVAL`).
+///
+/// # Errors
+///
+/// Returns a service-unavailable status when the global SSE connection cap
+/// is reached.
+pub async fn stream_workflows(
+    State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let permit = try_acquire_sse_permit(&state.sse_slots)?;
+    let (mut sse, stream) = SseLoop::new(&state, auth, &headers, None);
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _guard = ActiveSseGuard::enter();
+        let mut last_signature: Option<String> = None;
+        loop {
+            if !sse.revalidate().await {
+                break;
+            }
+            let Ok(saved) = sse
+                .workflow_store
+                .list_workflows(&sse.auth, None, MAX_WORKFLOWS_LIST_LIMIT)
+                .await
+            else {
+                // Keep the stream open and tell the client to back off;
+                // tearing it down would cause an immediate reconnect storm.
+                if !sse.backoff_and_sleep().await {
+                    break;
+                }
+                continue;
+            };
+            sse.reset_backoff();
+            // Snapshots are derived from the run list (any inline run adds
+            // one); count distinct shas over the same window the SSR
+            // page scans, without loading every run's YAML.
+            let snapshots_total = if let Ok(runs) = sse
+                .run_store
+                .list_runs(&sse.auth, MAX_UI_WORKFLOW_RUNS)
+                .await
+            {
+                runs.iter()
+                    .filter(|r| r.workflow_id.is_none())
+                    .map(|r| r.workflow_sha256.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            } else {
+                if !sse.backoff_and_sleep().await {
+                    break;
+                }
+                continue;
+            };
+            let Ok(snapshot) = workflows_snapshot(&saved, snapshots_total) else {
+                // Serialization of plain strings/numbers cannot
+                // fail; treat as a transient store error anyway.
+                if !sse.backoff_and_sleep().await {
+                    break;
+                }
+                continue;
+            };
+            if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
+                let sse_ev = Event::default().event("workflows").data(snapshot.json);
                 last_signature = Some(snapshot.signature);
                 if !sse.send(sse_ev).await {
                     break;
