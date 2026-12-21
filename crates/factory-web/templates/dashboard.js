@@ -403,6 +403,7 @@
 
     if (inPipeline || isStandalone) workflow.replaceChildren(newLine);
     if (target) {
+      if (inDrawer) newDetails.querySelector('#liveStatus')?.remove();
       target.replaceChildren(...newDetails.children);
       const input = target.querySelector('#approval input[name="comment"]');
       if (input && comment) input.value = comment;
@@ -598,7 +599,9 @@
       enhanceWheels(workflow);
       if (inspect) {
         drawerRunId = line.dataset.line;
-        drawer.replaceChildren(...page.getElementById('details').children);
+        const details = page.getElementById('details');
+        details.querySelector('#liveStatus')?.remove();
+        drawer.replaceChildren(...details.children);
         showSection(drawer, link.hash);
         drawer.showModal();
         enhanceWheels(drawer);
