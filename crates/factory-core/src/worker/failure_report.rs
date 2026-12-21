@@ -25,7 +25,7 @@ impl EffectiveCommand {
                 argv: argv.clone(),
                 env: env.clone(),
             }),
-            HarnessCommand::OmpYolo { .. } => None,
+            HarnessCommand::OmpYolo { .. } | HarnessCommand::GitPublish => None,
         }
     }
 }

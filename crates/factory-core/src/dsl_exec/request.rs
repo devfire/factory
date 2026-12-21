@@ -7,7 +7,6 @@ use crate::model::{
 };
 use crate::ports::{ArtifactStore, RunStore};
 use factory_dsl::{NetworkPolicy, TaskAction, TaskState, WorkspaceAccess};
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 struct PreparedHarnessAction {
@@ -161,10 +160,7 @@ pub async fn build_task_harness_request(
             PreparedHarnessAction {
                 workspace_mode: WorkspaceMode::WritableWorktree,
                 network_access: map_network(*network),
-                command: HarnessCommand::Command {
-                    argv: ["git", "status", "--short"].map(str::to_owned).to_vec(),
-                    env: BTreeMap::new(),
-                },
+                command: HarnessCommand::GitPublish,
                 input_files: Vec::new(),
                 expected_output_artifacts: Vec::new(),
                 publish_revision_ref: Some(format!("refs/heads/factory/{}", claimed.run.id)),

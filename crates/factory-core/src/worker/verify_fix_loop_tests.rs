@@ -389,7 +389,7 @@ impl HarnessRunner for VerifyFixHarness {
                     llm_provider_id: None,
                 })
             }
-            HarnessCommand::Command { .. } => Ok(TaskOutcome {
+            HarnessCommand::Command { .. } | HarnessCommand::GitPublish => Ok(TaskOutcome {
                 exit_code: 0,
                 stdout: String::new(),
                 stderr: String::new(),

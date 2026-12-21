@@ -1,4 +1,4 @@
-use crate::forge::HttpForgeBroker;
+use crate::forge::{GitAuth, HttpForgeBroker};
 use crate::git;
 use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
 use crate::path::{BoundedReadError, read_bounded_artifact, read_bounded_async, write_input_file};
@@ -187,6 +187,11 @@ impl HarnessRunner for BubblewrapRunner {
         }
 
         let inner_argv = match &req.command {
+            HarnessCommand::GitPublish => {
+                return self
+                    .execute_git_publish(&req, &workspace_dir, git_auth.as_ref(), deadline, cancel)
+                    .await;
+            }
             HarnessCommand::OmpYolo {
                 prompt,
                 model,
@@ -275,7 +280,7 @@ impl HarnessRunner for BubblewrapRunner {
 
         let (omp_cost, mut structured_output) = match req.command {
             HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
-            HarnessCommand::Command { .. } => (None, None),
+            HarnessCommand::Command { .. } | HarnessCommand::GitPublish => (None, None),
         };
         let cost_usd = match &usage_snapshot {
             Some(usage) => {
@@ -525,6 +530,58 @@ fn resolve_provider_configs(
 }
 
 impl BubblewrapRunner {
+    async fn execute_git_publish(
+        &self,
+        req: &HarnessRequest,
+        workspace_dir: &Path,
+        git_auth: Option<&GitAuth>,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<TaskOutcome, HarnessError> {
+        let Some(target_ref) = &req.publish_revision_ref else {
+            return Err(launch_err(
+                "git_publish requires publish_revision_ref",
+                false,
+            ));
+        };
+        let commit_msg = format!("factory: run {} task {}", req.run_id, req.task_id);
+        let publish_fut = async {
+            let sha = git::publish_revision(
+                workspace_dir,
+                &req.repo_url,
+                target_ref,
+                &commit_msg,
+                git_auth,
+            )
+            .await?;
+            let change_request_url =
+                maybe_create_change_request(self.config.forge.as_deref(), req, 0, None).await?;
+            Ok::<_, HarnessError>((sha, change_request_url))
+        };
+        let (sha, change_request_url) = tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(HarnessError::new(HarnessErrorKind::Cancelled));
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(HarnessError::new(HarnessErrorKind::Timeout));
+            }
+            res = publish_fut => res?,
+        };
+        Ok(TaskOutcome {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            cost_usd: None,
+            structured_output: None,
+            collected_artifacts: Vec::new(),
+            output_revision_ref: Some(target_ref.clone()),
+            output_commit_sha: Some(sha),
+            change_request_url,
+            llm_provider_costs: Vec::new(),
+            llm_provider_id: None,
+        })
+    }
+
     async fn setup_proxy_session(
         &self,
         req: &HarnessRequest,
@@ -1057,5 +1114,71 @@ mod tests {
             .rev()
             .collect();
         assert_eq!(tail, ["cargo", "test"]);
+    }
+
+    #[tokio::test]
+    async fn git_publish_runs_host_side_without_spawning_bwrap() {
+        use factory_core::ports::HarnessRunner as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let sh_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&src)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        sh_git(&["init", "-q", "-b", "main", "."]);
+        sh_git(&["config", "user.email", "a@b"]);
+        sh_git(&["config", "user.name", "t"]);
+        fs::write(src.join("f.txt"), "hello\n").unwrap();
+        sh_git(&["add", "."]);
+        sh_git(&["commit", "-qm", "init"]);
+        let head_sha = sh_git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        let runner = super::BubblewrapRunner::new(BubblewrapConfig {
+            bwrap_bin: PathBuf::from("/nonexistent/bwrap"),
+            ..BubblewrapConfig::default()
+        });
+        let run_id = factory_core::ids::RunId::new();
+        let target_ref = format!("refs/heads/factory/{run_id}");
+        let req = HarnessRequest {
+            run_id,
+            task_id: factory_core::ids::TaskId::new(),
+            external_id: factory_core::ids::ExternalExecutionId::parse("publish-test").unwrap(),
+            repo_url: src.to_string_lossy().into_owned(),
+            input_commit_or_ref: head_sha.clone(),
+            workspace_mode: WorkspaceMode::WritableWorktree,
+            network_access: NetworkAccess::Enabled,
+            command: HarnessCommand::GitPublish,
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: Some(target_ref.clone()),
+            change_request: None,
+            llm_credentials: Vec::new(),
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = runner
+            .execute(req, deadline, tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(
+            outcome.output_revision_ref.as_deref(),
+            Some(target_ref.as_str())
+        );
+        assert_eq!(
+            outcome.output_commit_sha.as_deref(),
+            Some(head_sha.as_str())
+        );
+        assert_eq!(sh_git(&["rev-parse", &target_ref]).trim(), head_sha);
     }
 }

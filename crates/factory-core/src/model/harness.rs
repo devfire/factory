@@ -31,6 +31,10 @@ pub enum HarnessCommand {
         argv: Vec<String>,
         env: BTreeMap<String, String>,
     },
+    /// Host-only git publish step (checkout + push `publish_revision_ref` +
+    /// optional forge change request). Runs entirely on the host using the
+    /// isolated git dir and brokered credentials without spawning a sandbox.
+    GitPublish,
 }
 
 /// Input specification passed to `HarnessRunner::execute`.
