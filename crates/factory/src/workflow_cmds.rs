@@ -273,10 +273,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             let resp = client
                 .bind_workflow_llm_provider(workflow_id, provider_id)
                 .await
-                .context(
-                    "failed to bind LLM provider to workflow (tenant admin required; \
-                     one connection per provider kind — unbind the current one first)",
-                )?;
+                .context("failed to bind LLM provider to workflow (tenant admin required)")?;
             println!(
                 "bound {} connection {provider_id} to workflow {workflow_id}",
                 resp.kind

@@ -215,6 +215,48 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Binding a second connection of the same kind supersedes the previous one.
+    let conn_id_2 = Uuid::new_v4();
+    store
+        .insert_connection(&alice, &conn(conn_id_2), now)
+        .await
+        .unwrap();
+    let (status, body) = request(
+        &app,
+        "POST",
+        &format!("/v1/workflows/{wf}/llm-providers/{conn_id_2}"),
+        common::ALICE_TOKEN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["llm_provider_id"], conn_id_2.to_string());
+    let (status, body) = request(
+        &app,
+        "GET",
+        &format!("/v1/workflows/{wf}/llm-providers"),
+        common::ALICE_TOKEN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bindings = body["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["llm_provider_id"], conn_id_2.to_string());
+    // Re-bind original conn_id so subsequent assertions remain unchanged.
+    let (status, body) = request(
+        &app,
+        "POST",
+        &format!("/v1/workflows/{wf}/llm-providers/{conn_id}"),
+        common::ALICE_TOKEN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = request(
         &app,
         "GET",

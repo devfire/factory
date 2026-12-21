@@ -264,13 +264,14 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         workflow_id: Uuid,
     ) -> Result<Vec<LlmProviderBinding>, StoreError>;
 
-    /// Binds one connection. At most one binding per kind per workflow is
-    /// enforced by the database (`UNIQUE` in `0012`).
+    /// Binds one connection, superseding any existing binding of the same
+    /// kind on this workflow (idempotent when re-binding the same connection).
+    /// At most one binding per kind per workflow is enforced by the database
+    /// (`UNIQUE` in `0012`).
     ///
     /// # Errors
     /// [`StoreError::WorkflowNotFound`] / [`StoreError::LlmProviderNotFound`]
-    /// for absent or cross-tenant ids;
-    /// [`StoreError::LlmProviderConflict`] when the kind is already bound.
+    /// for absent or cross-tenant ids.
     async fn bind_workflow_llm_provider(
         &self,
         auth: &AuthContext,

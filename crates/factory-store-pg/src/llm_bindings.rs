@@ -17,7 +17,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{is_unique_violation, map_sqlx_err};
+use crate::db::map_sqlx_err;
 use crate::llm_providers::{
     ConnectionRow, PREFIXED_CONNECTION_COLUMNS, insert_audit_tx, parse_llm_kind,
 };
@@ -118,33 +118,91 @@ impl PgStore {
         ensure_workflow_exists(&mut *tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id))
             .await?;
         let kind = connection_kind_tx(&mut tx, auth.tenant_id, llm_provider_id).await?;
-        let inserted = sqlx::query(
-            "INSERT INTO workflow_llm_providers \
-             (tenant_id, workflow_id, llm_provider_id, kind, created_by_user_id, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT llm_provider_id FROM workflow_llm_providers \
+             WHERE tenant_id = $1 AND workflow_id = $2 AND kind = $3 \
+             FOR UPDATE",
         )
         .bind(auth.tenant_id)
         .bind(workflow_id)
-        .bind(llm_provider_id)
         .bind(&kind)
-        .bind(auth.user_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await;
-        match inserted {
-            Ok(_) => {}
-            Err(e) if is_unique_violation(&e) => return Err(kind_conflict(workflow_id, &kind)),
-            Err(e) => return Err(map_sqlx_err(e)),
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        match existing {
+            Some(prev_id) if prev_id == llm_provider_id => {
+                // Already bound to this exact connection: idempotent no-op.
+                tx.commit().await.map_err(map_sqlx_err)?;
+                return into_binding(&BindingRow {
+                    llm_provider_id,
+                    kind,
+                });
+            }
+            Some(prev_id) => {
+                sqlx::query(
+                    "UPDATE workflow_llm_providers \
+                     SET llm_provider_id = $4, created_by_user_id = $5, created_at = $6 \
+                     WHERE tenant_id = $1 AND workflow_id = $2 AND kind = $3",
+                )
+                .bind(auth.tenant_id)
+                .bind(workflow_id)
+                .bind(&kind)
+                .bind(llm_provider_id)
+                .bind(auth.user_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                insert_audit_tx(
+                    &mut tx,
+                    auth.tenant_id,
+                    auth.user_id,
+                    Some(prev_id),
+                    audit::UNBOUND,
+                    now,
+                )
+                .await?;
+                insert_audit_tx(
+                    &mut tx,
+                    auth.tenant_id,
+                    auth.user_id,
+                    Some(llm_provider_id),
+                    audit::BOUND,
+                    now,
+                )
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO workflow_llm_providers \
+                     (tenant_id, workflow_id, llm_provider_id, kind, created_by_user_id, created_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (tenant_id, workflow_id, kind) DO UPDATE \
+                     SET llm_provider_id = EXCLUDED.llm_provider_id, \
+                         created_by_user_id = EXCLUDED.created_by_user_id, \
+                         created_at = EXCLUDED.created_at",
+                )
+                .bind(auth.tenant_id)
+                .bind(workflow_id)
+                .bind(llm_provider_id)
+                .bind(&kind)
+                .bind(auth.user_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                insert_audit_tx(
+                    &mut tx,
+                    auth.tenant_id,
+                    auth.user_id,
+                    Some(llm_provider_id),
+                    audit::BOUND,
+                    now,
+                )
+                .await?;
+            }
         }
-        insert_audit_tx(
-            &mut tx,
-            auth.tenant_id,
-            auth.user_id,
-            Some(llm_provider_id),
-            audit::BOUND,
-            now,
-        )
-        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         into_binding(&BindingRow {
             llm_provider_id,

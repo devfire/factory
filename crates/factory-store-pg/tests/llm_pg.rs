@@ -104,36 +104,78 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
         StoreError::WorkflowNotFound(_) | StoreError::LlmProviderNotFound(_)
     ));
 
-    // Bind + duplicate-kind rejection (trait + DB agree).
+    // Bind, idempotent re-bind, and same-kind supersede (DB UNIQUE still enforces <= 1/kind).
     let binding = store
         .bind_workflow_llm_provider(&alice, wf, conn_id, now())
         .await
         .unwrap();
     assert_eq!(binding.kind.as_str(), "openrouter");
+    let audit_before_rebind: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM llm_provider_audit_events WHERE tenant_id = $1 AND action = 'bound'",
+    )
+    .bind(alice.tenant_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let rebind = store
+        .bind_workflow_llm_provider(&alice, wf, conn_id, now())
+        .await
+        .unwrap();
+    assert_eq!(rebind.llm_provider_id, conn_id);
+    let audit_after_rebind: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM llm_provider_audit_events WHERE tenant_id = $1 AND action = 'bound'",
+    )
+    .bind(alice.tenant_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit_after_rebind, audit_before_rebind,
+        "re-binding the same connection is an idempotent no-op"
+    );
+
     let second = Uuid::new_v4();
     store
         .insert_connection(&alice, &new_conn(second), now())
         .await
         .unwrap();
-    assert!(matches!(
-        store
-            .bind_workflow_llm_provider(&alice, wf, second, now())
-            .await
-            .unwrap_err(),
-        StoreError::LlmProviderConflict { .. }
-    ));
-    // Direct SQL: second same-kind binding is rejected by the UNIQUE.
+    let replaced = store
+        .bind_workflow_llm_provider(&alice, wf, second, now())
+        .await
+        .unwrap();
+    assert_eq!(replaced.llm_provider_id, second);
+    let bindings = store.list_workflow_bindings(&alice, wf).await.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].llm_provider_id, second);
+    let unbound_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM llm_provider_audit_events \
+         WHERE tenant_id = $1 AND llm_provider_id = $2 AND action = 'unbound'",
+    )
+    .bind(alice.tenant_id)
+    .bind(conn_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unbound_count, 1, "superseding must audit-log unbound for old id");
+
+    // Direct SQL: second same-kind binding is still rejected by the UNIQUE.
     let dup = sqlx::query(
         "INSERT INTO workflow_llm_providers (tenant_id, workflow_id, llm_provider_id, kind, created_at) \
          VALUES ($1,$2,$3,'openrouter',$4)",
     )
     .bind(alice.tenant_id)
     .bind(wf)
-    .bind(second)
+    .bind(conn_id)
     .bind(now())
     .execute(&pool)
     .await;
     assert!(dup.is_err(), "DB must reject second same-kind binding");
+
+    // Switch back to conn_id so the saved-run snapshot assertions below start from conn_id.
+    store
+        .bind_workflow_llm_provider(&alice, wf, conn_id, now())
+        .await
+        .unwrap();
 
     // Inline run attachment inside run creation.
     let run = store
@@ -188,10 +230,6 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
         .unwrap()
         .into_inner();
     store
-        .unbind_workflow_llm_provider(&alice, wf, conn_id, now())
-        .await
-        .unwrap();
-    store
         .bind_workflow_llm_provider(&alice, wf, second, now())
         .await
         .unwrap();
@@ -205,10 +243,6 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
         "run snapshot must win over live binding"
     );
     // Restore the original binding for the cascade assertions below.
-    store
-        .unbind_workflow_llm_provider(&alice, wf, second, now())
-        .await
-        .unwrap();
     store
         .bind_workflow_llm_provider(&alice, wf, conn_id, now())
         .await

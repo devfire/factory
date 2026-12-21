@@ -247,12 +247,12 @@ pub async fn replace_workflow_llm_bindings(
     }))
 }
 
-/// Bind one connection to a workflow (admin only; ≤1 per kind).
+/// Bind one connection to a workflow (admin only; supersedes any existing
+/// binding of the same kind on this workflow).
 ///
 /// # Errors
 /// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `404` for absent ids, `409` when the kind is already bound,
-/// or the store-mapped status on storage failure.
+/// callers, `404` for absent ids, or the store-mapped status on storage failure.
 #[utoipa::path(
     post, path = "/v1/workflows/{workflow_id}/llm-providers/{llm_provider_id}", tag = "llm-providers",
     security(("bearer" = [])),
@@ -261,11 +261,10 @@ pub async fn replace_workflow_llm_bindings(
         ("llm_provider_id" = Uuid, Path, description = "LLM provider connection UUID"),
     ),
     responses(
-        (status = 201, description = "Binding created", body = LlmProviderBindingResponse),
+        (status = 201, description = "Binding created or updated", body = LlmProviderBindingResponse),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Workflow or connection not found in caller's tenant", body = ProblemDetails),
-        (status = 409, description = "Kind already bound on this workflow", body = ProblemDetails),
     )
 )]
 pub async fn bind_workflow_llm_provider(

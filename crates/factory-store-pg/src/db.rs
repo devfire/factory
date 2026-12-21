@@ -35,12 +35,6 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
 /// Postgres SQLSTATE for `unique_violation`.
 pub(crate) const PG_UNIQUE_VIOLATION: &str = "23505";
 
-/// True when `err` is a Postgres unique-violation (`SQLSTATE 23505`).
-pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {
-    err.as_database_error()
-        .is_some_and(|db_err| db_err.code().as_deref() == Some(PG_UNIQUE_VIOLATION))
-}
-
 /// SQLSTATEs where retrying the transaction can succeed (deadlock / serialization failure).
 pub(crate) fn is_retryable_sqlstate(code: &str) -> bool {
     matches!(code, "40P01" | "40001")
@@ -375,59 +369,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn is_unique_violation_matches_structured_sqlstate_only() {
-        use std::borrow::Cow;
-        use std::fmt;
-
-        #[derive(Debug)]
-        struct FakeDbErr {
-            code: Option<&'static str>,
-            msg: &'static str,
-        }
-        impl fmt::Display for FakeDbErr {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.msg)
-            }
-        }
-        impl std::error::Error for FakeDbErr {}
-        impl sqlx::error::DatabaseError for FakeDbErr {
-            fn message(&self) -> &str {
-                self.msg
-            }
-            fn code(&self) -> Option<Cow<'_, str>> {
-                self.code.map(Cow::Borrowed)
-            }
-            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-                self
-            }
-            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
-                self
-            }
-            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
-                self
-            }
-            fn kind(&self) -> sqlx::error::ErrorKind {
-                sqlx::error::ErrorKind::Other
-            }
-        }
-
-        let unique = sqlx::Error::Database(Box::new(FakeDbErr {
-            code: Some(PG_UNIQUE_VIOLATION),
-            msg: "duplicate key value",
-        }));
-        assert!(is_unique_violation(&unique));
-
-        let other_code_with_23505_in_msg = sqlx::Error::Database(Box::new(FakeDbErr {
-            code: Some("23503"),
-            msg: "unique constraint 23505 mentioned in text",
-        }));
-        assert!(!is_unique_violation(&other_code_with_23505_in_msg));
-
-        let non_db = sqlx::Error::Protocol("unique 23505".into());
-        assert!(!is_unique_violation(&non_db));
-    }
 
     #[test]
     fn only_deadlock_and_serialization_sqlstates_are_retryable() {

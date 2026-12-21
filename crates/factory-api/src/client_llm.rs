@@ -34,12 +34,12 @@ impl FactoryClient {
     }
 
     /// Binds one LLM provider connection to a workflow (admin only;
-    /// at most one connection per provider kind per workflow).
+    /// supersedes any existing binding of the same provider kind).
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError`] on HTTP (`403` non-admin, `404` absent,
-    /// `409` kind already bound) or decode failure.
+    /// Returns [`ClientError`] on HTTP (`403` non-admin, `404` absent)
+    /// or decode failure.
     pub async fn bind_workflow_llm_provider(
         &self,
         workflow_id: Uuid,
