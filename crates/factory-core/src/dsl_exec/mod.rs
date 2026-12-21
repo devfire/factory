@@ -125,10 +125,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(req.max_output_bytes.get(), 1_048_576);
-        let HarnessCommand::Command { argv, env } = req.command else {
+        let HarnessCommand::Command {
+            argv,
+            env,
+            max_output_bytes,
+        } = req.command
+        else {
             panic!("expected command");
         };
+        assert_eq!(max_output_bytes.get(), 1_048_576);
         assert_eq!(argv, vec!["python3", "-m", "unittest"]);
         assert_eq!(
             env,

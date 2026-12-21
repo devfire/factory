@@ -158,11 +158,6 @@ impl HarnessRunner for BubblewrapRunner {
         let out_dir = scratch.path().join("out");
         let in_dir = scratch.path().join("in");
 
-        for (dir, label) in [(&out_dir, "/out"), (&in_dir, "/in")] {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| ws_err(format!("failed to create {label} dir: {e}"), true))?;
-        }
-
         // Brokered credentials (issue #11): host git authenticates with a
         // repo-scoped token via GIT_ASKPASS env; the sandbox never sees it.
         // Forge tokens join the redaction set (same discipline as proxy
@@ -172,47 +167,15 @@ impl HarnessRunner for BubblewrapRunner {
             .forge
             .as_ref()
             .and_then(|b| b.git_auth_for(&req.repo_url));
-        git::checkout_revision(
-            &req.repo_url,
-            &req.input_commit_or_ref,
-            &workspace_dir,
-            git_auth.as_ref(),
-        )
-        .await?;
+        prepare_sandbox_dirs_and_checkout(&req, &workspace_dir, &in_dir, &out_dir, git_auth.as_ref())
+            .await?;
 
-        for (rel_path, body) in &req.input_files {
-            write_input_file(&in_dir, rel_path, body)?;
-        }
-
-        let inner_argv = match &req.command {
-            HarnessCommand::GitPublish => {
-                return self
-                    .execute_git_publish(&req, &workspace_dir, git_auth.as_ref(), deadline, cancel)
-                    .await;
-            }
-            HarnessCommand::OmpYolo {
-                prompt,
-                model,
-                max_cost_usd,
-                max_time,
-                output_schema,
-                ..
-            } => build_omp_yolo_argv(
-                OMP_SANDBOX_PATH,
-                prompt,
-                model,
-                *max_cost_usd,
-                *max_time,
-                output_schema.as_deref(),
-            ),
-            HarnessCommand::Command { argv, env } => {
-                if argv.is_empty() {
-                    return Err(launch_err("empty command argv", false));
-                }
-                crate::bwrap_env::validate_runtime_env(env)
-                    .map_err(|msg| launch_err(msg, false))?;
-                argv.clone()
-            }
+        let (inner_argv, max_output_bytes) = if matches!(req.command, HarnessCommand::GitPublish) {
+            return self
+                .execute_git_publish(&req, &workspace_dir, git_auth.as_ref(), deadline, cancel)
+                .await;
+        } else {
+            resolve_sandbox_command(&req.command)?
         };
 
         let mut session = self
@@ -233,82 +196,26 @@ impl HarnessRunner for BubblewrapRunner {
             },
         );
 
-        // Defense in depth: the worker already validated the effective limit
-        // against the factory maximum; re-check here so a request built
-        // elsewhere cannot exceed the artifact ceiling either.
-        if req.max_output_bytes.get() > MAX_ARTIFACT_BYTES {
-            return Err(launch_err(
-                format!(
-                    "max_output_bytes {} exceeds factory maximum {MAX_ARTIFACT_BYTES}",
-                    req.max_output_bytes.get()
-                ),
-                false,
-            ));
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
-        let stdout_task = spawn_bounded_reader(child.stdout.take(), req.max_output_bytes.get());
-        let stderr_task = spawn_bounded_reader(child.stderr.take(), req.max_output_bytes.get());
-
-        // Proxy-observed spend is carried on every failure path too, so a
-        // timed-out/cancelled attempt still debits the run. The snapshot is
-        // taken *after* revoking the grant (see `revoke_and_snapshot`).
-        let status = tokio::select! {
-            () = cancel.cancelled() => {
-                kill_and_reap(&mut child).await;
-                let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                return Err(HarnessError::new(HarnessErrorKind::Cancelled)
-                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                kill_and_reap(&mut child).await;
-                let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                return Err(HarnessError::new(HarnessErrorKind::Timeout)
-                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
-            }
-            wait_res = child.wait() => {
-                wait_res.map_err(|e| launch_err(format!("failed waiting for bwrap child: {e}"), true))?
-            }
-        };
-
-        let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-        let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
-
-        let stdout_bytes = join_bounded_reader(stdout_task, "stdout", proxy_cost).await?;
-        let stderr_bytes = join_bounded_reader(stderr_task, "stderr", proxy_cost).await?;
-
-        let stdout = redact_secrets(
-            &String::from_utf8_lossy(&stdout_bytes),
-            &session.redaction_secrets,
-        );
-        let stderr = redact_secrets(
-            &String::from_utf8_lossy(&stderr_bytes),
-            &session.redaction_secrets,
-        );
-        let exit_code = status.code().unwrap_or(1);
+        let CapturedOutput {
+            exit_code,
+            stdout,
+            stderr,
+            usage_snapshot,
+            proxy_cost,
+        } = run_bwrap_and_capture(
+            &mut cmd,
+            max_output_bytes,
+            &mut session,
+            deadline,
+            cancel,
+        )
+        .await?;
 
         let (omp_cost, mut structured_output) = match req.command {
             HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
             HarnessCommand::Command { .. } | HarnessCommand::GitPublish => (None, None),
         };
-        let cost_usd = match &usage_snapshot {
-            Some(usage) => {
-                tracing::info!(
-                    run_id = %req.run_id,
-                    task_id = %req.task_id,
-                    proxy_requests = usage.requests,
-                    proxy_input_tokens = usage.tokens.input_tokens,
-                    proxy_output_tokens = usage.tokens.output_tokens,
-                    proxy_known_cost_micros = usage.known_cost_usd.as_micros(),
-                    proxy_cost_authoritative = usage.cost_authoritative,
-                    "credential proxy grant usage at task end"
-                );
-                reconcile_task_cost(usage, omp_cost)
-            }
-            None => omp_cost,
-        };
+        let cost_usd = reconcile_and_log_cost(&req, usage_snapshot.as_ref(), omp_cost);
         if let Some(value) = &mut structured_output {
             redact_json_value(value, &session.redaction_secrets);
         }
@@ -325,63 +232,20 @@ impl HarnessRunner for BubblewrapRunner {
             Vec::new()
         };
 
-        let (output_revision_ref, output_commit_sha) =
-            if exit_code == 0 && matches!(req.workspace_mode, WorkspaceMode::WritableWorktree) {
-                if let Some(target_ref) = &req.publish_revision_ref {
-                    let sha = git::publish_revision(
-                        &workspace_dir,
-                        &req.repo_url,
-                        target_ref,
-                        &format!("factory: run {} task {}", req.run_id, req.task_id),
-                        git_auth.as_ref(),
-                    )
-                    .await
-                    .map_err(|e| e.with_observed_cost(proxy_cost))?;
-                    (Some(target_ref.clone()), Some(sha))
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            };
+        let (output_revision_ref, output_commit_sha) = maybe_publish_worktree(
+            &workspace_dir,
+            &req,
+            exit_code,
+            git_auth.as_ref(),
+            proxy_cost,
+        )
+        .await?;
 
         let change_request_url =
             maybe_create_change_request(self.config.forge.as_deref(), &req, exit_code, proxy_cost)
                 .await?;
 
-        // Per-connection spend attribution (issue #52 Phase 2): env-global
-        // providers have no connection and are never attributed.
-        let offer_providers: std::collections::HashMap<Provider, _> = req
-            .llm_credentials
-            .iter()
-            .filter_map(|offer| {
-                Provider::from_kind_str(offer.kind.as_str())
-                    .map(|provider| (provider, offer.connection_id))
-            })
-            .collect();
-        let (llm_provider_costs, llm_provider_id) = match &usage_snapshot {
-            Some(usage) => {
-                let costs: Vec<(_, CostUsd)> = Provider::ALL
-                    .iter()
-                    .zip(usage.known_cost_by_provider)
-                    .filter_map(|(provider, cost)| {
-                        if cost.is_zero() {
-                            None
-                        } else {
-                            offer_providers.get(provider).map(|id| (*id, cost))
-                        }
-                    })
-                    .collect();
-                let pinned = match session.scoped_providers.as_slice() {
-                    [only] => offer_providers.get(only).copied(),
-                    _ => None,
-                };
-                (costs, pinned)
-            }
-            None => (Vec::new(), None),
-        };
-
-        Ok(TaskOutcome {
+        let mut outcome = TaskOutcome {
             exit_code,
             stdout,
             stderr,
@@ -391,9 +255,16 @@ impl HarnessRunner for BubblewrapRunner {
             output_revision_ref,
             output_commit_sha,
             change_request_url,
-            llm_provider_costs,
-            llm_provider_id,
-        })
+            llm_provider_costs: Vec::new(),
+            llm_provider_id: None,
+        };
+        attribute_provider_costs(
+            &req,
+            usage_snapshot.as_ref(),
+            &session.scoped_providers,
+            &mut outcome,
+        );
+        Ok(outcome)
     }
 }
 
@@ -412,6 +283,7 @@ struct ResolvedProviderConfigs {
     scoped_providers: Vec<Provider>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct SandboxPaths<'a> {
     pub(crate) workspace_dir: &'a Path,
     pub(crate) in_dir: &'a Path,
@@ -512,8 +384,7 @@ fn resolve_provider_configs(
     }
 
     let env_configs = proxy_providers
-        .map(<[ProviderConfig]>::to_vec)
-        .unwrap_or_else(ProviderConfig::from_env);
+        .map_or_else(ProviderConfig::from_env, <[ProviderConfig]>::to_vec);
     for config in env_configs {
         if !merged.iter().any(|c| c.provider == config.provider) {
             merged.push(config);
@@ -703,36 +574,7 @@ pub(crate) fn build_bwrap_command(
     paths: SandboxPaths<'_>,
 ) -> Command {
     let mut cmd = Command::new(&config.bwrap_bin);
-    // The host-side bwrap process itself must never inherit real provider keys.
-    cmd.env_clear();
-    cmd.args([
-        "--clearenv",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--ro-bind",
-        "/lib",
-        "/lib",
-        "--ro-bind",
-        "/bin",
-        "/bin",
-    ]);
-    for etc_entry in ["ssl", "resolv.conf", "nsswitch.conf", "hosts"] {
-        let src = format!("/etc/{etc_entry}");
-        if Path::new(&src).exists() {
-            cmd.arg("--ro-bind").arg(&src).arg(&src);
-        }
-    }
-    if Path::new("/lib64").exists() {
-        cmd.args(["--ro-bind", "/lib64", "/lib64"]);
-    }
-    // /etc/resolv.conf is commonly a symlink into /run (systemd-resolved stub).
-    if let Ok(target) = std::fs::canonicalize("/etc/resolv.conf")
-        && target.as_os_str() != std::ffi::OsStr::new("/etc/resolv.conf")
-        && let Some(target_str) = target.to_str()
-    {
-        cmd.args(["--ro-bind", target_str, target_str]);
-    }
+    apply_base_bwrap_mounts(&mut cmd);
     if matches!(req.command, HarnessCommand::OmpYolo { .. }) {
         cmd.arg("--ro-bind")
             .arg(&config.omp_bin)
@@ -813,27 +655,7 @@ pub(crate) fn build_bwrap_command(
     let proxied = matches!(req.network_access, NetworkAccess::Enabled)
         && paths.proxy_socket_host_path.is_some();
     if proxied && let Some(socket_path) = paths.proxy_socket_host_path {
-        cmd.arg("--dir").arg("/home/sandbox/.factory");
-        cmd.arg("--bind")
-            .arg(socket_path)
-            .arg(PROXY_SOCKET_SANDBOX_PATH);
-        cmd.arg("--ro-bind")
-            .arg(&config.bridge_bin)
-            .arg(BRIDGE_SANDBOX_PATH);
-        if let Some(models_path) = paths.models_yml_path {
-            cmd.arg("--dir").arg("/home/sandbox/.omp");
-            cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
-            cmd.arg("--ro-bind")
-                .arg(models_path)
-                .arg("/home/sandbox/.omp/agent/models.yml");
-        }
-        let proxy_env = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
-        for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-            cmd.arg("--setenv").arg(var).arg(&proxy_env);
-        }
-        for var in ["NO_PROXY", "no_proxy"] {
-            cmd.arg("--setenv").arg(var).arg("127.0.0.1,localhost");
-        }
+        apply_proxy_bwrap_args(&mut cmd, config, socket_path, paths.models_yml_path);
     }
 
     cmd.arg("--");
@@ -848,6 +670,291 @@ pub(crate) fn build_bwrap_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
+}
+
+async fn prepare_sandbox_dirs_and_checkout(
+    req: &HarnessRequest,
+    workspace_dir: &Path,
+    in_dir: &Path,
+    out_dir: &Path,
+    git_auth: Option<&GitAuth>,
+) -> Result<(), HarnessError> {
+    for (dir, label) in [(out_dir, "/out"), (in_dir, "/in")] {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| ws_err(format!("failed to create {label} dir: {e}"), true))?;
+    }
+    git::checkout_revision(
+        &req.repo_url,
+        &req.input_commit_or_ref,
+        workspace_dir,
+        git_auth,
+    )
+    .await?;
+    for (rel_path, body) in &req.input_files {
+        write_input_file(in_dir, rel_path, body)?;
+    }
+    Ok(())
+}
+
+fn apply_base_bwrap_mounts(cmd: &mut Command) {
+    // The host-side bwrap process itself must never inherit real provider keys.
+    cmd.env_clear();
+    cmd.args([
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+    ]);
+    for etc_entry in ["ssl", "resolv.conf", "nsswitch.conf", "hosts"] {
+        let src = format!("/etc/{etc_entry}");
+        if Path::new(&src).exists() {
+            cmd.arg("--ro-bind").arg(&src).arg(&src);
+        }
+    }
+    if Path::new("/lib64").exists() {
+        cmd.args(["--ro-bind", "/lib64", "/lib64"]);
+    }
+    // /etc/resolv.conf is commonly a symlink into /run (systemd-resolved stub).
+    if let Ok(target) = std::fs::canonicalize("/etc/resolv.conf")
+        && target.as_os_str() != std::ffi::OsStr::new("/etc/resolv.conf")
+        && let Some(target_str) = target.to_str()
+    {
+        cmd.args(["--ro-bind", target_str, target_str]);
+    }
+}
+
+struct CapturedOutput {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+    usage_snapshot: Option<crate::proxy::GrantUsageSnapshot>,
+    proxy_cost: Option<CostUsd>,
+}
+
+async fn run_bwrap_and_capture(
+    cmd: &mut Command,
+    max_output_bytes: factory_core::model::OutputByteLimit,
+    session: &mut ProxySession,
+    deadline: Instant,
+    cancel: CancellationToken,
+) -> Result<CapturedOutput, HarnessError> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
+    let stdout_task = spawn_bounded_reader(child.stdout.take(), max_output_bytes.get());
+    let stderr_task = spawn_bounded_reader(child.stderr.take(), max_output_bytes.get());
+
+    // Proxy-observed spend is carried on every failure path too, so a
+    // timed-out/cancelled attempt still debits the run. The snapshot is
+    // taken *after* revoking the grant (see `revoke_and_snapshot`).
+    let status = tokio::select! {
+        () = cancel.cancelled() => {
+            kill_and_reap(&mut child).await;
+            let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+            return Err(HarnessError::new(HarnessErrorKind::Cancelled)
+                .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            kill_and_reap(&mut child).await;
+            let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+            return Err(HarnessError::new(HarnessErrorKind::Timeout)
+                .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+        }
+        wait_res = child.wait() => {
+            wait_res.map_err(|e| launch_err(format!("failed waiting for bwrap child: {e}"), true))?
+        }
+    };
+
+    let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+    let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
+
+    let stdout_bytes = join_bounded_reader(stdout_task, "stdout", proxy_cost).await?;
+    let stderr_bytes = join_bounded_reader(stderr_task, "stderr", proxy_cost).await?;
+
+    let stdout = redact_secrets(
+        &String::from_utf8_lossy(&stdout_bytes),
+        &session.redaction_secrets,
+    );
+    let stderr = redact_secrets(
+        &String::from_utf8_lossy(&stderr_bytes),
+        &session.redaction_secrets,
+    );
+    // UTF-8 lossy replacement (1 -> 3 bytes) or redacting a short secret to
+    // `[REDACTED]` can expand a stream that sat near the ceiling past
+    // `MAX_ARTIFACT_BYTES`; fail cleanly with `OutputTooLarge` here rather
+    // than tripping artifact persistence later.
+    if stdout.len() > MAX_ARTIFACT_BYTES || stderr.len() > MAX_ARTIFACT_BYTES {
+        return Err(HarnessError::new(HarnessErrorKind::OutputTooLarge {
+            max_bytes: MAX_ARTIFACT_BYTES,
+        })
+        .with_observed_cost(proxy_cost));
+    }
+    Ok(CapturedOutput {
+        exit_code: status.code().unwrap_or(1),
+        stdout,
+        stderr,
+        usage_snapshot,
+        proxy_cost,
+    })
+}
+
+fn apply_proxy_bwrap_args(
+    cmd: &mut Command,
+    config: &BubblewrapConfig,
+    socket_path: &Path,
+    models_yml_path: Option<&Path>,
+) {
+    cmd.arg("--dir").arg("/home/sandbox/.factory");
+    cmd.arg("--bind")
+        .arg(socket_path)
+        .arg(PROXY_SOCKET_SANDBOX_PATH);
+    cmd.arg("--ro-bind")
+        .arg(&config.bridge_bin)
+        .arg(BRIDGE_SANDBOX_PATH);
+    if let Some(models_path) = models_yml_path {
+        cmd.arg("--dir").arg("/home/sandbox/.omp");
+        cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
+        cmd.arg("--ro-bind")
+            .arg(models_path)
+            .arg("/home/sandbox/.omp/agent/models.yml");
+    }
+    let proxy_env = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
+    for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        cmd.arg("--setenv").arg(var).arg(&proxy_env);
+    }
+    for var in ["NO_PROXY", "no_proxy"] {
+        cmd.arg("--setenv").arg(var).arg("127.0.0.1,localhost");
+    }
+}
+
+fn resolve_sandbox_command(
+    command: &HarnessCommand,
+) -> Result<(Vec<String>, factory_core::model::OutputByteLimit), HarnessError> {
+    match command {
+        HarnessCommand::OmpYolo {
+            prompt,
+            model,
+            max_cost_usd,
+            max_time,
+            output_schema,
+            max_output_bytes,
+            ..
+        } => Ok((
+            build_omp_yolo_argv(
+                OMP_SANDBOX_PATH,
+                prompt,
+                model,
+                *max_cost_usd,
+                *max_time,
+                output_schema.as_deref(),
+            ),
+            *max_output_bytes,
+        )),
+        HarnessCommand::Command {
+            argv,
+            env,
+            max_output_bytes,
+        } => {
+            if argv.is_empty() {
+                return Err(launch_err("empty command argv", false));
+            }
+            crate::bwrap_env::validate_runtime_env(env).map_err(|msg| launch_err(msg, false))?;
+            Ok((argv.clone(), *max_output_bytes))
+        }
+        HarnessCommand::GitPublish => {
+            unreachable!("GitPublish is handled before resolve_sandbox_command")
+        }
+    }
+}
+
+fn reconcile_and_log_cost(
+    req: &HarnessRequest,
+    usage_snapshot: Option<&crate::proxy::GrantUsageSnapshot>,
+    omp_cost: Option<CostUsd>,
+) -> Option<CostUsd> {
+    match usage_snapshot {
+        Some(usage) => {
+            tracing::info!(
+                run_id = %req.run_id,
+                task_id = %req.task_id,
+                proxy_requests = usage.requests,
+                proxy_input_tokens = usage.tokens.input_tokens,
+                proxy_output_tokens = usage.tokens.output_tokens,
+                proxy_known_cost_micros = usage.known_cost_usd.as_micros(),
+                proxy_cost_authoritative = usage.cost_authoritative,
+                "credential proxy grant usage at task end"
+            );
+            reconcile_task_cost(usage, omp_cost)
+        }
+        None => omp_cost,
+    }
+}
+
+async fn maybe_publish_worktree(
+    workspace_dir: &Path,
+    req: &HarnessRequest,
+    exit_code: i32,
+    git_auth: Option<&GitAuth>,
+    proxy_cost: Option<CostUsd>,
+) -> Result<(Option<String>, Option<String>), HarnessError> {
+    if exit_code != 0 || !matches!(req.workspace_mode, WorkspaceMode::WritableWorktree) {
+        return Ok((None, None));
+    }
+    let Some(target_ref) = &req.publish_revision_ref else {
+        return Ok((None, None));
+    };
+    let sha = git::publish_revision(
+        workspace_dir,
+        &req.repo_url,
+        target_ref,
+        &format!("factory: run {} task {}", req.run_id, req.task_id),
+        git_auth,
+    )
+    .await
+    .map_err(|e| e.with_observed_cost(proxy_cost))?;
+    Ok((Some(target_ref.clone()), Some(sha)))
+}
+
+/// Per-connection spend attribution (issue #52 Phase 2): env-global
+/// providers have no connection and are never attributed.
+fn attribute_provider_costs(
+    req: &HarnessRequest,
+    usage_snapshot: Option<&crate::proxy::GrantUsageSnapshot>,
+    scoped_providers: &[Provider],
+    outcome: &mut TaskOutcome,
+) {
+    let Some(usage) = usage_snapshot else {
+        return;
+    };
+    let offer_providers: std::collections::HashMap<Provider, _> = req
+        .llm_credentials
+        .iter()
+        .filter_map(|offer| {
+            Provider::from_kind_str(offer.kind.as_str())
+                .map(|provider| (provider, offer.connection_id))
+        })
+        .collect();
+    outcome.llm_provider_costs = Provider::ALL
+        .iter()
+        .zip(usage.known_cost_by_provider)
+        .filter_map(|(provider, cost)| {
+            if cost.is_zero() {
+                None
+            } else {
+                offer_providers.get(provider).map(|id| (*id, cost))
+            }
+        })
+        .collect();
+    outcome.llm_provider_id = match scoped_providers {
+        [only] => offer_providers.get(only).copied(),
+        _ => None,
+    };
 }
 
 async fn collect_artifacts(
@@ -1075,8 +1182,9 @@ mod tests {
             command: HarnessCommand::Command {
                 argv: vec!["cargo".to_owned(), "test".to_owned()],
                 env: std::collections::BTreeMap::new(),
+                max_output_bytes: factory_core::model::OutputByteLimit::try_new(4 * 1024 * 1024)
+                    .unwrap(),
             },
-            max_output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             input_files: Vec::new(),
             expected_output_artifacts: Vec::new(),
             publish_revision_ref: None,
@@ -1168,7 +1276,6 @@ mod tests {
             workspace_mode: WorkspaceMode::WritableWorktree,
             network_access: NetworkAccess::Enabled,
             command: HarnessCommand::GitPublish,
-            max_output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             input_files: Vec::new(),
             expected_output_artifacts: Vec::new(),
             publish_revision_ref: Some(target_ref.clone()),
@@ -1190,5 +1297,23 @@ mod tests {
             Some(head_sha.as_str())
         );
         assert_eq!(sh_git(&["rev-parse", &target_ref]).trim(), head_sha);
+    }
+
+    #[tokio::test]
+    async fn spawn_bounded_reader_enforces_custom_limit() {
+        let ok = super::spawn_bounded_reader(Some(std::io::Cursor::new(b"hello".to_vec())), 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok, b"hello");
+
+        let err = super::spawn_bounded_reader(Some(std::io::Cursor::new(b"hello!".to_vec())), 5)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            factory_core::error::HarnessErrorKind::OutputTooLarge { max_bytes: 5 }
+        ));
     }
 }

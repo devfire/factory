@@ -218,7 +218,10 @@ const CANONICALIZED_PATHS: [&str; 3] = ["/auth/device", "/auth/github", "/ui/log
 pub async fn canonical_loopback_redirect(req: Request, next: Next) -> Response {
     if matches!(req.method(), &Method::GET | &Method::HEAD)
         && CANONICALIZED_PATHS.contains(&req.uri().path())
-        && let Some(path_and_query) = req.uri().path_and_query().map(|pq| pq.as_str())
+        && let Some(path_and_query) = req
+            .uri()
+            .path_and_query()
+            .map(axum::http::uri::PathAndQuery::as_str)
         && let Some(location) = canonical_loopback_location(req.headers(), path_and_query)
         && let Ok(location) = HeaderValue::from_str(&location)
     {

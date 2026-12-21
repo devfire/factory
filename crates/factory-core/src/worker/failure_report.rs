@@ -21,7 +21,7 @@ pub(super) struct EffectiveCommand {
 impl EffectiveCommand {
     pub(super) fn from_harness_command(cmd: &HarnessCommand) -> Option<Self> {
         match cmd {
-            HarnessCommand::Command { argv, env } => Some(Self {
+            HarnessCommand::Command { argv, env, .. } => Some(Self {
                 argv: argv.clone(),
                 env: env.clone(),
             }),

@@ -310,7 +310,10 @@ fn percent_encode(input: &str) -> String {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let hex_digit = |n: u8| char::from(if n < 10 { b'0' + n } else { b'A' + (n - 10) });
+            out.push('%');
+            out.push(hex_digit(b >> 4));
+            out.push(hex_digit(b & 0x0f));
         }
     }
     out

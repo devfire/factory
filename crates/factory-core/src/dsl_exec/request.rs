@@ -3,22 +3,18 @@ use crate::identity::AuthContext;
 use crate::ids::{ExternalExecutionId, RelativeArtifactPath};
 use crate::model::{
     ApprovalBinding, ApprovalStatus, Artifact, ClaimedTask, HarnessCommand, HarnessRequest,
-    NetworkAccess, WorkspaceMode,
+    NetworkAccess, OutputByteLimit, WorkspaceMode,
 };
 use crate::ports::{ArtifactStore, RunStore};
 use factory_dsl::{
     FACTORY_MAX_OUTPUT_BYTES, NetworkPolicy, TaskAction, TaskState, WorkspaceAccess,
 };
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 struct PreparedHarnessAction {
     workspace_mode: WorkspaceMode,
     network_access: NetworkAccess,
     command: HarnessCommand,
-    /// Effective harness output cap for this step (step override or workflow
-    /// default, factory-max checked). `git_publish` ignores it.
-    max_output_bytes: NonZeroUsize,
     input_files: Vec<(RelativeArtifactPath, Vec<u8>)>,
     expected_output_artifacts: Vec<RelativeArtifactPath>,
     publish_revision_ref: Option<String>,
@@ -33,7 +29,7 @@ fn resolve_max_output_bytes(
     step_value: Option<u64>,
     workflow_default: Option<u64>,
     state_name: &str,
-) -> Result<NonZeroUsize, StoreError> {
+) -> Result<OutputByteLimit, StoreError> {
     let invalid = |reason: String| StoreError::Domain(DomainError::InvalidWorkflow { reason });
     let effective = step_value.or(workflow_default).ok_or_else(|| {
         invalid(format!(
@@ -41,20 +37,12 @@ fn resolve_max_output_bytes(
              default_max_output_bytes (no factory default)"
         ))
     })?;
-    if effective == 0 || effective > FACTORY_MAX_OUTPUT_BYTES {
-        return Err(invalid(format!(
+    OutputByteLimit::try_new(effective).ok_or_else(|| {
+        invalid(format!(
             "state `{state_name}`: max_output_bytes {effective} must be in \
              1..={FACTORY_MAX_OUTPUT_BYTES} bytes (factory maximum)"
-        )));
-    }
-    usize::try_from(effective)
-        .ok()
-        .and_then(NonZeroUsize::new)
-        .ok_or_else(|| {
-            invalid(format!(
-                "state `{state_name}`: max_output_bytes {effective} does not fit in memory"
-            ))
-        })
+        ))
+    })
 }
 
 /// Builds a [`HarnessRequest`] for a DSL [`TaskState`].
@@ -81,153 +69,29 @@ pub async fn build_task_harness_request(
         || claimed.run.base_commit_sha.clone(),
         |r| r.revision_ref.clone(),
     );
-    let publish_ref = |enabled: bool| {
-        enabled.then(|| format!("refs/factory/runs/{}/{}", claimed.run.id, claimed.task.id))
-    };
 
     let prepared = match &task_state.action {
-        TaskAction::OmpYolo {
-            prompt,
-            model,
-            llm_provider_ref,
-            output_schema,
-            workspace,
-            network,
-            max_output_bytes: step_max_output_bytes,
-            inputs,
-            outputs,
-            require_approval_binding,
-            publish_revision,
-        } => {
-            let remaining_budget = claimed
-                .run
-                .limits
-                .max_cost_usd()
-                .saturating_sub(claimed.run.cost_usd);
-            if remaining_budget.is_zero() {
-                return Err(StoreError::BudgetExceeded {
-                    reason: format!(
-                        "max_cost_usd exceeded ({} / {})",
-                        claimed.run.cost_usd,
-                        claimed.run.limits.max_cost_usd()
-                    ),
-                });
-            }
-            let mut input_files = Vec::new();
-            if *require_approval_binding {
-                let plan_artifact = verify_approval_binding(store, artifacts, claimed).await?;
-                input_files.push((plan_artifact.logical_path, plan_artifact.body));
-            }
-            load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
-
-            PreparedHarnessAction {
-                workspace_mode: map_workspace(*workspace),
-                network_access: map_network(*network),
-                command: HarnessCommand::OmpYolo {
-                    prompt: render_prompt_template(prompt, claimed),
-                    model: model.clone(),
-                    llm_provider_ref: llm_provider_ref.clone(),
-                    max_cost_usd: remaining_budget,
-                    max_time: step_timeout,
-                    output_schema: output_schema.clone(),
-                },
-                max_output_bytes: resolve_max_output_bytes(
-                    *step_max_output_bytes,
-                    default_max_output_bytes,
-                    claimed.task.state_name.as_str(),
-                )?,
-                input_files,
-                expected_output_artifacts: parse_artifact_paths(outputs)?,
-                publish_revision_ref: publish_ref(*publish_revision),
-                change_request: None,
-            }
+        TaskAction::OmpYolo { .. } => {
+            prepare_omp_yolo_action(
+                step_timeout,
+                store,
+                artifacts,
+                claimed,
+                default_max_output_bytes,
+                &task_state.action,
+            )
+            .await?
         }
-        TaskAction::Command {
-            argv,
-            env,
-            workspace,
-            network,
-            max_output_bytes: step_max_output_bytes,
-            inputs,
-            outputs,
-            publish_revision,
-        } => {
-            let mut input_files = Vec::new();
-            load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
-            let resolved_argv = if !argv.is_empty() {
-                argv.clone()
-            } else if !claimed.run.verify_command.is_empty() {
-                claimed.run.verify_command.clone()
-            } else {
-                vec!["cargo".into(), "test".into(), "--all-targets".into()]
-            };
-            PreparedHarnessAction {
-                workspace_mode: map_workspace(*workspace),
-                network_access: map_network(*network),
-                command: HarnessCommand::Command {
-                    argv: resolved_argv,
-                    env: env.clone(),
-                },
-                max_output_bytes: resolve_max_output_bytes(
-                    *step_max_output_bytes,
-                    default_max_output_bytes,
-                    claimed.task.state_name.as_str(),
-                )?,
-                input_files,
-                expected_output_artifacts: parse_artifact_paths(outputs)?,
-                publish_revision_ref: publish_ref(*publish_revision),
-                change_request: None,
-            }
+        TaskAction::Command { .. } => {
+            prepare_command_action(
+                artifacts,
+                claimed,
+                default_max_output_bytes,
+                &task_state.action,
+            )
+            .await?
         }
-        TaskAction::GitPublish {
-            network,
-            change_request_base,
-            change_request_title,
-            change_request_body,
-            ..
-        } => {
-            let change_request = match (
-                change_request_base,
-                change_request_title,
-                change_request_body,
-            ) {
-                (Some(base), Some(title), Some(body)) => Some(
-                    crate::forge::ChangeRequestInput::new(
-                        format!("factory/{}", claimed.run.id),
-                        base.clone(),
-                        title.clone(),
-                        body.clone(),
-                    )
-                    .map_err(|e| {
-                        StoreError::Domain(DomainError::InvalidWorkflow {
-                            reason: e.to_string(),
-                        })
-                    })?,
-                ),
-                (None, None, None) => None,
-                _ => {
-                    return Err(StoreError::Domain(DomainError::InvalidWorkflow {
-                        reason: "git_publish change-request fields must be set together".to_owned(),
-                    }));
-                }
-            };
-            PreparedHarnessAction {
-                workspace_mode: WorkspaceMode::WritableWorktree,
-                network_access: map_network(*network),
-                command: HarnessCommand::GitPublish,
-                // No harness streams; resolved uniformly so a workflow
-                // without any configured limit still aborts here.
-                max_output_bytes: resolve_max_output_bytes(
-                    None,
-                    default_max_output_bytes,
-                    claimed.task.state_name.as_str(),
-                )?,
-                input_files: Vec::new(),
-                expected_output_artifacts: Vec::new(),
-                publish_revision_ref: Some(format!("refs/heads/factory/{}", claimed.run.id)),
-                change_request,
-            }
-        }
+        TaskAction::GitPublish { .. } => prepare_git_publish_action(claimed, &task_state.action)?,
     };
 
     Ok(HarnessRequest {
@@ -239,12 +103,185 @@ pub async fn build_task_harness_request(
         workspace_mode: prepared.workspace_mode,
         network_access: prepared.network_access,
         command: prepared.command,
-        max_output_bytes: prepared.max_output_bytes,
         input_files: prepared.input_files,
         expected_output_artifacts: prepared.expected_output_artifacts,
         publish_revision_ref: prepared.publish_revision_ref,
         change_request: prepared.change_request,
         llm_credentials: Vec::new(),
+    })
+}
+
+fn task_publish_ref(claimed: &ClaimedTask, enabled: bool) -> Option<String> {
+    enabled.then(|| format!("refs/factory/runs/{}/{}", claimed.run.id, claimed.task.id))
+}
+
+async fn prepare_omp_yolo_action(
+    step_timeout: Duration,
+    store: &dyn RunStore,
+    artifacts: &dyn ArtifactStore,
+    claimed: &ClaimedTask,
+    default_max_output_bytes: Option<u64>,
+    action: &TaskAction,
+) -> Result<PreparedHarnessAction, StoreError> {
+    let TaskAction::OmpYolo {
+        prompt,
+        model,
+        llm_provider_ref,
+        output_schema,
+        workspace,
+        network,
+        max_output_bytes: step_max_output_bytes,
+        inputs,
+        outputs,
+        require_approval_binding,
+        publish_revision,
+    } = action
+    else {
+        unreachable!("prepare_omp_yolo_action called with non-OmpYolo action");
+    };
+
+    let remaining_budget = claimed
+        .run
+        .limits
+        .max_cost_usd()
+        .saturating_sub(claimed.run.cost_usd);
+    if remaining_budget.is_zero() {
+        return Err(StoreError::BudgetExceeded {
+            reason: format!(
+                "max_cost_usd exceeded ({} / {})",
+                claimed.run.cost_usd,
+                claimed.run.limits.max_cost_usd()
+            ),
+        });
+    }
+    let mut input_files = Vec::new();
+    if *require_approval_binding {
+        let plan_artifact = verify_approval_binding(store, artifacts, claimed).await?;
+        input_files.push((plan_artifact.logical_path, plan_artifact.body));
+    }
+    load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
+
+    Ok(PreparedHarnessAction {
+        workspace_mode: map_workspace(*workspace),
+        network_access: map_network(*network),
+        command: HarnessCommand::OmpYolo {
+            prompt: render_prompt_template(prompt, claimed),
+            model: model.clone(),
+            llm_provider_ref: llm_provider_ref.clone(),
+            max_cost_usd: remaining_budget,
+            max_time: step_timeout,
+            output_schema: output_schema.clone(),
+            max_output_bytes: resolve_max_output_bytes(
+                *step_max_output_bytes,
+                default_max_output_bytes,
+                claimed.task.state_name.as_str(),
+            )?,
+        },
+        input_files,
+        expected_output_artifacts: parse_artifact_paths(outputs)?,
+        publish_revision_ref: task_publish_ref(claimed, *publish_revision),
+        change_request: None,
+    })
+}
+
+async fn prepare_command_action(
+    artifacts: &dyn ArtifactStore,
+    claimed: &ClaimedTask,
+    default_max_output_bytes: Option<u64>,
+    action: &TaskAction,
+) -> Result<PreparedHarnessAction, StoreError> {
+    let TaskAction::Command {
+        argv,
+        env,
+        workspace,
+        network,
+        max_output_bytes: step_max_output_bytes,
+        inputs,
+        outputs,
+        publish_revision,
+    } = action
+    else {
+        unreachable!("prepare_command_action called with non-Command action");
+    };
+
+    let mut input_files = Vec::new();
+    load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
+    let resolved_argv = if !argv.is_empty() {
+        argv.clone()
+    } else if !claimed.run.verify_command.is_empty() {
+        claimed.run.verify_command.clone()
+    } else {
+        vec!["cargo".into(), "test".into(), "--all-targets".into()]
+    };
+
+    Ok(PreparedHarnessAction {
+        workspace_mode: map_workspace(*workspace),
+        network_access: map_network(*network),
+        command: HarnessCommand::Command {
+            argv: resolved_argv,
+            env: env.clone(),
+            max_output_bytes: resolve_max_output_bytes(
+                *step_max_output_bytes,
+                default_max_output_bytes,
+                claimed.task.state_name.as_str(),
+            )?,
+        },
+        input_files,
+        expected_output_artifacts: parse_artifact_paths(outputs)?,
+        publish_revision_ref: task_publish_ref(claimed, *publish_revision),
+        change_request: None,
+    })
+}
+
+fn prepare_git_publish_action(
+    claimed: &ClaimedTask,
+    action: &TaskAction,
+) -> Result<PreparedHarnessAction, StoreError> {
+    let TaskAction::GitPublish {
+        network,
+        change_request_base,
+        change_request_title,
+        change_request_body,
+        ..
+    } = action
+    else {
+        unreachable!("prepare_git_publish_action called with non-GitPublish action");
+    };
+
+    let change_request = match (
+        change_request_base,
+        change_request_title,
+        change_request_body,
+    ) {
+        (Some(base), Some(title), Some(body)) => Some(
+            crate::forge::ChangeRequestInput::new(
+                format!("factory/{}", claimed.run.id),
+                base.clone(),
+                title.clone(),
+                body.clone(),
+            )
+            .map_err(|e| {
+                StoreError::Domain(DomainError::InvalidWorkflow {
+                    reason: e.to_string(),
+                })
+            })?,
+        ),
+        (None, None, None) => None,
+        _ => {
+            return Err(StoreError::Domain(DomainError::InvalidWorkflow {
+                reason: "git_publish change-request fields must be set together".to_owned(),
+            }));
+        }
+    };
+
+    Ok(PreparedHarnessAction {
+        workspace_mode: WorkspaceMode::WritableWorktree,
+        network_access: map_network(*network),
+        command: HarnessCommand::GitPublish,
+        input_files: Vec::new(),
+        expected_output_artifacts: Vec::new(),
+        publish_revision_ref: Some(format!("refs/heads/factory/{}", claimed.run.id)),
+        change_request,
     })
 }
 
@@ -542,6 +579,43 @@ mod tests {
     fn step_limit_overrides_workflow_default() {
         let resolved = resolve_max_output_bytes(Some(2048), Some(4096), "Review").unwrap();
         assert_eq!(resolved.get(), 2048);
+        let fallback = resolve_max_output_bytes(None, Some(4096), "Review").unwrap();
+        assert_eq!(fallback.get(), 4096);
+    }
+
+    #[tokio::test]
+    async fn git_publish_dispatches_without_workflow_default_output_limit() {
+        let (claimed, _, artifact) = fixture();
+        let store = FakeStore {
+            latest_approval: None,
+        };
+        let artifacts = FakeArtifacts { artifact };
+        let task_state = TaskState {
+            action: TaskAction::GitPublish {
+                workspace: WorkspaceAccess::WritableWorktree,
+                network: NetworkPolicy::Enabled,
+                change_request_base: None,
+                change_request_title: None,
+                change_request_body: None,
+            },
+            idempotency: None,
+            retry: Vec::new(),
+            catch: Vec::new(),
+            next: None,
+            end: true,
+        };
+        let req = build_task_harness_request(
+            Duration::from_secs(60),
+            &store,
+            &artifacts,
+            &claimed,
+            None,
+            &task_state,
+            &ExternalExecutionId::fresh(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(req.command, HarnessCommand::GitPublish));
     }
 
     #[test]

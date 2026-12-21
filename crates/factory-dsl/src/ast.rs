@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 /// Current supported workflow DSL schema version.
 pub const SUPPORTED_VERSION: &str = "1";
@@ -11,6 +12,34 @@ pub const SUPPORTED_VERSION: &str = "1";
 /// never succeed for `omp_yolo`/`command` outputs; this ceiling keeps every
 /// configured value in the range that can actually be stored.
 pub const FACTORY_MAX_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Validated byte cap on captured harness stdout and stderr, per stream.
+///
+/// Guaranteed to be in `1..=FACTORY_MAX_OUTPUT_BYTES` (and fit in `usize`)
+/// by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OutputByteLimit(NonZeroUsize);
+
+impl OutputByteLimit {
+    /// Constructs a validated limit if `bytes` is in `1..=FACTORY_MAX_OUTPUT_BYTES`
+    /// and fits in `usize`.
+    #[must_use]
+    pub fn try_new(bytes: u64) -> Option<Self> {
+        if bytes == 0 || bytes > FACTORY_MAX_OUTPUT_BYTES {
+            return None;
+        }
+        usize::try_from(bytes)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .map(Self)
+    }
+
+    /// Returns the cap in bytes.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
 
 /// Top-level Step Functions-inspired workflow definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,7 +150,7 @@ pub enum TaskAction {
         prompt: String,
         /// Required: every `omp_yolo` state must name its model explicitly,
         /// as `<provider>/<model>` (anthropic, openai, openrouter,
-        /// google/gemini, bedrock; OpenRouter ids keep the full
+        /// google/gemini, bedrock; `OpenRouter` ids keep the full
         /// `<vendor>/<model>` remainder). Omitting it fails workflow
         /// parsing; empty values and bare/fuzzy selectors with no explicit
         /// provider are rejected by validation, so a saved workflow can

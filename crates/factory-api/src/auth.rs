@@ -218,10 +218,9 @@ mod tests {
         assert!(by_user.admits("111", &[]));
         assert!(!by_user.admits("222", &[]));
         // User-id admission alone does not join org tenants.
-        assert!(
-            by_user
-                .admitted_groups(&[membership("999", ExternalRole::Admin)])
-                .is_empty()
+        assert_eq!(
+            by_user.admitted_groups(&[membership("999", ExternalRole::Admin)]),
+            Vec::new()
         );
 
         let by_org = LoginAllowlist::parse(None, Some("999"), false).unwrap();

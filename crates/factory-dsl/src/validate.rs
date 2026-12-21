@@ -1,6 +1,6 @@
 use crate::ast::{
-    ChoiceCondition, ChoiceState, FACTORY_MAX_OUTPUT_BYTES, PassState, SUPPORTED_VERSION, StateDef,
-    TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
+    ChoiceCondition, ChoiceState, FACTORY_MAX_OUTPUT_BYTES, OutputByteLimit, PassState,
+    SUPPORTED_VERSION, StateDef, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
 };
 use crate::error::DslError;
 use std::collections::{BTreeSet, VecDeque};
@@ -93,53 +93,44 @@ pub fn validate(def: &WorkflowDef) -> Result<(), DslError> {
     }
 }
 
-/// Validates the harness output limits: the workflow default (required when
-/// the workflow runs any `omp_yolo`/`command` task, since there is no factory
-/// default to fall back to) and every per-step override. Any specified value
-/// must be in `1..=FACTORY_MAX_OUTPUT_BYTES`.
+/// Validates the harness output limits: every `omp_yolo`/`command` task must
+/// have an effective limit (either its own `max_output_bytes` or the workflow
+/// `default_max_output_bytes`, since there is no factory default), and every
+/// specified value must be in `1..=FACTORY_MAX_OUTPUT_BYTES`.
 fn validate_output_limits(def: &WorkflowDef, issues: &mut Vec<String>) {
     if let Some(default) = def.default_max_output_bytes {
         validate_output_limit_value("workflow default_max_output_bytes", default, issues);
-    } else if def.states.values().any(|state| {
-        matches!(
-            state,
-            StateDef::Task(task)
-                if matches!(
-                    task.action,
-                    TaskAction::OmpYolo { .. } | TaskAction::Command { .. }
-                )
-        )
-    }) {
-        issues.push(
-            "workflow must set default_max_output_bytes: harness tasks have no factory default, \
-             each step falls back to it unless it sets its own max_output_bytes"
-                .to_owned(),
-        );
     }
     for (name, state) in &def.states {
         if let StateDef::Task(task) = state {
-            let step_value = match &task.action {
+            match &task.action {
                 TaskAction::OmpYolo {
                     max_output_bytes, ..
                 }
                 | TaskAction::Command {
                     max_output_bytes, ..
-                } => *max_output_bytes,
-                TaskAction::GitPublish { .. } => None,
-            };
-            if let Some(value) = step_value {
-                validate_output_limit_value(
-                    &format!("state `{name}` max_output_bytes"),
-                    value,
-                    issues,
-                );
+                } => {
+                    if let Some(value) = *max_output_bytes {
+                        validate_output_limit_value(
+                            &format!("state `{name}` max_output_bytes"),
+                            value,
+                            issues,
+                        );
+                    } else if def.default_max_output_bytes.is_none() {
+                        issues.push(format!(
+                            "state `{name}`: max_output_bytes must be set on the step or as \
+                             workflow default_max_output_bytes (no factory default)"
+                        ));
+                    }
+                }
+                TaskAction::GitPublish { .. } => {}
             }
         }
     }
 }
 
 fn validate_output_limit_value(label: &str, value: u64, issues: &mut Vec<String>) {
-    if value == 0 || value > FACTORY_MAX_OUTPUT_BYTES {
+    if OutputByteLimit::try_new(value).is_none() {
         issues.push(format!(
             "{label} must be in 1..={FACTORY_MAX_OUTPUT_BYTES} bytes (factory maximum)"
         ));
@@ -347,8 +338,7 @@ pub fn explicit_model_provider(model: &str) -> Option<&'static str> {
         "anthropic" => Some("anthropic"),
         "openai" => Some("openai"),
         "openrouter" => Some("openrouter"),
-        "google" => Some("google"),
-        "gemini" => Some("google"),
+        "google" | "gemini" => Some("google"),
         "bedrock" => Some("bedrock"),
         _ => None,
     }

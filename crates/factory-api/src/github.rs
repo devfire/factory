@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn parse_memberships_rejects_non_array() {
-        assert!(parse_memberships(&serde_json::json!({})).is_empty());
-        assert!(parse_memberships(&serde_json::Value::Null).is_empty());
+        assert_eq!(parse_memberships(&serde_json::json!({})), Vec::new());
+        assert_eq!(parse_memberships(&serde_json::Value::Null), Vec::new());
     }
 }

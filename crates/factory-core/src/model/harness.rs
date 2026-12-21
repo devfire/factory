@@ -4,10 +4,14 @@ use crate::llm_enrollment::LlmProviderKind;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use super::{CostUsd, NetworkAccess, WorkspaceMode};
+use super::{CostUsd, MAX_ARTIFACT_BYTES, NetworkAccess, WorkspaceMode};
+pub use factory_dsl::OutputByteLimit;
+
+// Compile-time guard: the DSL output ceiling must never exceed what the
+// artifact store can persist (captured stdout is stored as an artifact).
+const _: () = assert!(factory_dsl::FACTORY_MAX_OUTPUT_BYTES <= MAX_ARTIFACT_BYTES as u64);
 
 /// What a harness invocation should execute inside the sandbox.
 #[derive(Debug, Clone)]
@@ -25,12 +29,16 @@ pub enum HarnessCommand {
         max_cost_usd: CostUsd,
         max_time: Duration,
         output_schema: Option<String>,
+        /// Effective cap (bytes) on captured harness stdout and stderr, per stream.
+        max_output_bytes: OutputByteLimit,
     },
     /// Run a direct command array (e.g., `["cargo", "test", "--all-targets"]`)
     /// with optional deterministic environment variables.
     Command {
         argv: Vec<String>,
         env: BTreeMap<String, String>,
+        /// Effective cap (bytes) on captured harness stdout and stderr, per stream.
+        max_output_bytes: OutputByteLimit,
     },
     /// Host-only git publish step (checkout + push `publish_revision_ref` +
     /// optional forge change request). Runs entirely on the host using the
@@ -49,12 +57,6 @@ pub struct HarnessRequest {
     pub workspace_mode: WorkspaceMode,
     pub network_access: NetworkAccess,
     pub command: HarnessCommand,
-    /// Effective cap (bytes) on captured harness stdout and stderr, each
-    /// stream separately. Resolved by the worker from the step's
-    /// `max_output_bytes` or the workflow `default_max_output_bytes`
-    /// (already validated against the factory maximum); `git_publish`
-    /// ignores it. Non-zero by construction.
-    pub max_output_bytes: NonZeroUsize,
     /// Optional read-only input files materialized into `/in/<path>` (e.g. approved `plan.md`).
     pub input_files: Vec<(RelativeArtifactPath, Vec<u8>)>,
     /// Relative paths expected inside `/out` to collect as artifacts.

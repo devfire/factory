@@ -280,8 +280,8 @@ pub(crate) struct RevisionRow {
 }
 
 impl RevisionRow {
-    pub(crate) fn into_domain(self) -> Result<WorkspaceRevision, StoreError> {
-        Ok(WorkspaceRevision {
+    pub(crate) fn into_domain(self) -> WorkspaceRevision {
+        WorkspaceRevision {
             id: RevisionId::from_uuid(self.id),
             run_id: RunId::from_uuid(self.run_id),
             repo_url: self.repo_url,
@@ -290,7 +290,7 @@ impl RevisionRow {
             parent_revision_id: self.parent_revision_id.map(RevisionId::from_uuid),
             created_by_task_id: self.created_by_task_id.map(TaskId::from_uuid),
             created_at: self.created_at,
-        })
+        }
     }
 }
 

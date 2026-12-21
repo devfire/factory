@@ -89,7 +89,7 @@ impl PgStore {
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(map_sqlx_err)?;
-            rev_row.map(RevisionRow::into_domain).transpose()?
+            rev_row.map(RevisionRow::into_domain)
         } else {
             None
         };

@@ -126,6 +126,40 @@ fn backend(message: impl Into<String>) -> StoreError {
     }
 }
 
+fn upsert_personal_tenant(
+    inner: &mut Inner,
+    provider: &str,
+    identity: &ExternalIdentity,
+    user_id: Uuid,
+) -> Uuid {
+    let personal_slug = format!("{provider}-user-{}", identity.subject);
+    let existing_personal = inner
+        .tenants
+        .iter()
+        .find(|(_, t)| t.slug == personal_slug)
+        .map(|(id, _)| *id);
+    let personal_tenant_id = if let Some(id) = existing_personal {
+        id
+    } else {
+        let id = Uuid::new_v4();
+        inner.tenants.insert(
+            id,
+            TenantRec {
+                slug: personal_slug,
+                display_name: identity.login.clone(),
+                kind: "personal".to_owned(),
+                source_provider: Some(provider.to_owned()),
+                source_group_id: Some(identity.subject.clone()),
+            },
+        );
+        id
+    };
+    inner
+        .memberships
+        .insert((personal_tenant_id, user_id), TenantRole::Owner);
+    personal_tenant_id
+}
+
 #[async_trait]
 impl IdentityStore for InMemoryIdentityStore {
     async fn sync_login(
@@ -146,32 +180,7 @@ impl IdentityStore for InMemoryIdentityStore {
             .map(|((t, _), r)| (*t, *r))
             .collect();
 
-        // Personal tenant (owner membership).
-        let personal_slug = format!("{provider}-user-{}", identity.subject);
-        let existing_personal = inner
-            .tenants
-            .iter()
-            .find(|(_, t)| t.slug == personal_slug)
-            .map(|(id, _)| *id);
-        let personal_tenant_id = if let Some(id) = existing_personal {
-            id
-        } else {
-            let id = Uuid::new_v4();
-            inner.tenants.insert(
-                id,
-                TenantRec {
-                    slug: personal_slug,
-                    display_name: identity.login.clone(),
-                    kind: "personal".to_owned(),
-                    source_provider: Some(provider.to_owned()),
-                    source_group_id: Some(identity.subject.clone()),
-                },
-            );
-            id
-        };
-        inner
-            .memberships
-            .insert((personal_tenant_id, user_id), TenantRole::Owner);
+        let personal_tenant_id = upsert_personal_tenant(&mut inner, provider, identity, user_id);
 
         // Remove stale group memberships for this provider.
         let wanted: Vec<String> = groups.iter().map(|g| g.external_group_id.clone()).collect();

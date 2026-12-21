@@ -25,7 +25,7 @@ impl TryFrom<RunLimitsBuilder> for RunLimits {
     }
 }
 
-fn check_bound<T: PartialOrd + std::fmt::Display>(
+fn check_bound<T: Copy + PartialOrd + std::fmt::Display>(
     name: &str,
     val: T,
     min: T,

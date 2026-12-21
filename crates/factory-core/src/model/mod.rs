@@ -10,7 +10,7 @@ mod workspace;
 
 pub use approval::{ApprovalBinding, ApprovalDecision, ApprovalRequest, ApprovalStatus};
 pub use cost::CostUsd;
-pub use harness::{HarnessCommand, HarnessRequest, LlmCredentialOffer, TaskOutcome};
+pub use harness::{HarnessCommand, HarnessRequest, LlmCredentialOffer, OutputByteLimit, TaskOutcome};
 pub use limits::{RunLimits, RunLimitsBuilder};
 pub use retry::RetryPolicy;
 pub use run::{

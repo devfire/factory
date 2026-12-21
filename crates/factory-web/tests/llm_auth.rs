@@ -282,5 +282,5 @@ async fn llm_callback_after_demotion_persists_nothing(pool: PgPool) {
 
     let (status, _, _body) = callback(&router, &state).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(store.list_connections(&alice).await.unwrap().is_empty());
+    assert_eq!(store.list_connections(&alice).await.unwrap(), Vec::new());
 }

@@ -339,29 +339,22 @@ pub async fn stream_runs(
             if !sse.revalidate().await {
                 break;
             }
-            let snapshot = match sse.run_store.list_runs(&sse.auth, MAX_UI_RUNS).await {
-                Ok(runs) => {
-                    sse.reset_backoff();
-                    match runs_snapshot(&runs) {
-                        Ok(snapshot) => snapshot,
-                        Err(_) => {
-                            // Serialization of plain strings/numbers cannot
-                            // fail; treat as a transient store error anyway.
-                            if !sse.backoff_and_sleep().await {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
+            let Ok(runs) = sse.run_store.list_runs(&sse.auth, MAX_UI_RUNS).await else {
+                // Keep the stream open and tell the client to back off;
+                // tearing it down would cause an immediate reconnect storm.
+                if !sse.backoff_and_sleep().await {
+                    break;
                 }
-                Err(_) => {
-                    // Keep the stream open and tell the client to back off;
-                    // tearing it down would cause an immediate reconnect storm.
-                    if !sse.backoff_and_sleep().await {
-                        break;
-                    }
-                    continue;
+                continue;
+            };
+            sse.reset_backoff();
+            let Ok(snapshot) = runs_snapshot(&runs) else {
+                // Serialization of plain strings/numbers cannot
+                // fail; treat as a transient store error anyway.
+                if !sse.backoff_and_sleep().await {
+                    break;
                 }
+                continue;
             };
             if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
                 let sse_ev = Event::default().event("runs").data(snapshot.json);

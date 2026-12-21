@@ -46,6 +46,7 @@ pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
 
 /// Mounts the embedded Web UI, SSE event stream, `/health/live`, `/health/ready`,
 /// optional `/metrics`, and low-cardinality RED metrics middleware onto `api_router`.
+#[allow(clippy::too_many_lines)]
 pub fn mount_web_and_metrics(
     api_router: Router,
     api_state: ApiState,

@@ -497,7 +497,7 @@ fn command_env_round_trip_hash_and_validation() {
 }
 
 #[test]
-fn harness_tasks_require_workflow_default_output_limit() {
+fn harness_tasks_require_effective_output_limit() {
     let task_yaml = |extra: &str| {
         format!(
             "version: \"1\"\nname: lim\n{extra}start_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n    end: true\n"
@@ -511,16 +511,49 @@ fn harness_tasks_require_workflow_default_output_limit() {
     );
     // Workflow default satisfies validation.
     assert!(parse_and_validate(&task_yaml("default_max_output_bytes: 1048576\n")).is_ok());
-    // A step override alone does not remove the workflow-default requirement.
+    // Explicit per-step limit on every harness task satisfies validation without a workflow default.
     let step_only = task_yaml("").replace(
         "argv: [\"true\"]",
         "argv: [\"true\"]\n      max_output_bytes: 1048576",
     );
-    let err = parse_and_validate(&step_only).unwrap_err();
-    assert!(err.to_string().contains("default_max_output_bytes"));
-    // Workflows without harness tasks need no default.
+    assert!(parse_and_validate(&step_only).is_ok());
+    // Missing limit on a second harness step still fails when no workflow default is set.
+    let partial = r#"
+version: "1"
+name: partial
+start_at: First
+states:
+  First:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      max_output_bytes: 1048576
+    next: Second
+  Second:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+    end: true
+"#;
+    let err = parse_and_validate(partial).unwrap_err();
+    assert!(err.to_string().contains("Second"));
+    // Workflows without harness tasks (including git_publish-only) need no default.
     let pass_only = "version: \"1\"\nname: plain\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
     assert!(parse_and_validate(pass_only).is_ok());
+    let git_publish_only = r#"
+version: "1"
+name: publish-only
+start_at: Publish
+states:
+  Publish:
+    type: task
+    action:
+      kind: git_publish
+    end: true
+"#;
+    assert!(parse_and_validate(git_publish_only).is_ok());
 }
 
 #[test]
@@ -538,13 +571,18 @@ fn output_limits_must_stay_within_factory_maximum() {
         );
     }
     assert!(parse_and_validate(&with_default("10485760")).is_ok());
-    // Per-step override over the factory maximum is rejected too.
-    let step_over = with_default("1048576").replace(
-        "argv: [\"true\"]",
-        "argv: [\"true\"]\n      max_output_bytes: 99999999",
-    );
-    let err = parse_and_validate(&step_over).unwrap_err();
-    assert!(err.to_string().contains("max_output_bytes"));
+    // Per-step overrides of 0 or over the factory maximum are rejected too.
+    for bad in ["0", "99999999"] {
+        let step_bad = with_default("1048576").replace(
+            "argv: [\"true\"]",
+            &format!("argv: [\"true\"]\n      max_output_bytes: {bad}"),
+        );
+        let err = parse_and_validate(&step_bad).unwrap_err();
+        assert!(
+            err.to_string().contains("max_output_bytes"),
+            "step override {bad} must be rejected: {err}"
+        );
+    }
     // Per-step override within the factory maximum validates.
     let step_ok = with_default("1048576").replace(
         "argv: [\"true\"]",

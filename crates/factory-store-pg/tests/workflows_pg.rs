@@ -431,12 +431,9 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
             .unwrap_err(),
         StoreError::WorkflowRevisionNotFound { .. }
     ));
-    assert!(
-        store
-            .list_workflows(&bob, None, 50)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.list_workflows(&bob, None, 50).await.unwrap(),
+        Vec::new()
     );
     assert!(matches!(
         store
@@ -458,12 +455,12 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
             .unwrap()
             .is_empty()
     );
-    assert!(
+    assert_eq!(
         store
             .list_artifact_summaries(&bob, run.id)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        Vec::new()
     );
     assert!(matches!(
         store.get_artifact(&bob, artifact.id).await.unwrap_err(),

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::ProxyState;
 use super::egress::handle_connect;
-use super::grant::{InFlightGuard, grant_for};
+use super::grant::{Grant, InFlightGuard, grant_for};
 use super::provider::{BedrockAuth, Provider, ProviderConfig};
 use super::response::pump_body;
 
@@ -137,7 +137,7 @@ fn allowlist_rejection(body_json: Option<&serde_json::Value>, allowed: &str) -> 
 }
 
 /// Builds upstream request headers: strips credential, hop-by-hop,
-/// `accept-encoding`, and OpenAI org/project headers, then injects the
+/// `accept-encoding`, and `OpenAI` org/project headers, then injects the
 /// real provider credential.
 fn build_upstream_headers(
     headers: &HeaderMap,
@@ -225,23 +225,10 @@ pub(crate) async fn process_request(
         );
     }
     let (parts, body) = req.into_parts();
-    let path = parts.uri.path().to_owned();
-    // Reject encoded or traversal path tricks outright (`%2f`, `%2e`, `..`,
-    // backslashes): routes are matched exactly below, never joined blindly.
-    if path.contains('%') || path.contains('\\') {
-        return error_response(StatusCode::NOT_FOUND, "route not allowed");
-    }
-    let mut segments = path.splitn(3, '/');
-    let _ = segments.next();
-    let Some(provider) = segments.next().and_then(Provider::from_segment) else {
-        return error_response(StatusCode::NOT_FOUND, "unknown provider");
+    let (provider, rest) = match parse_provider_route(&parts) {
+        Ok(parsed) => parsed,
+        Err(err_resp) => return err_resp,
     };
-    let rest = segments.next().unwrap_or("").to_owned();
-    if rest.split('/').any(|seg| seg == ".." || seg == ".")
-        || !provider.route_allowed(&parts.method, &rest, parts.uri.query())
-    {
-        return error_response(StatusCode::NOT_FOUND, "route not allowed");
-    }
     // Authorize the task socket's implicit grant. The grant is cloned out
     // under a short std Mutex; the guard is never held across an await.
     let grant = match grant_for(&state, &digest) {
@@ -257,35 +244,9 @@ pub(crate) async fn process_request(
         return error_response(StatusCode::NOT_FOUND, "provider not configured");
     };
 
-    // Hard v1 caps: request count + concurrency (body size is enforced by
-    // the bounded read below). USD budget here is soft/post-hoc: it only
-    // reflects proxy-known cost observed from completed responses so far.
-    // `>=` (not `>`): a request arriving exactly at budget is refused, and
-    // a zero budget is *no* budget (fail closed), never unlimited.
-    if grant.usage.snapshot().known_cost_usd >= grant.budget_usd {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "run budget exceeded (proxy-known cost)",
-        );
-    }
-    let request_no = grant.usage.requests.fetch_add(1, Ordering::SeqCst) + 1;
-    if request_no > grant.limits.max_requests {
-        tracing::warn!(
-            task = %grant.task_label,
-            requests = request_no,
-            "credential proxy refused request over grant request-count cap"
-        );
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "request limit exceeded for this task",
-        );
-    }
-    let Some(in_flight) = InFlightGuard::try_acquire(&grant.usage, grant.limits.max_concurrent)
-    else {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many concurrent requests for this task",
-        );
+    let in_flight = match acquire_grant_slot(&grant) {
+        Ok(guard) => guard,
+        Err(err_resp) => return err_resp,
     };
 
     let Ok(body_bytes) = to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
@@ -296,36 +257,15 @@ pub(crate) async fn process_request(
     } else {
         serde_json::from_slice(&body_bytes).ok()
     };
-    // Model allowlist applies to generation requests (which carry a model);
-    // discovery GETs have no model and are allowed under any valid grant.
-    // The request model is also what the response pump prices usage by.
-    // Fail closed: a POST generation route under a model grant must prove
-    // every requested model (model, or each models fallback entry) is the
-    // allowlisted one; missing or malformed models are rejected, never
-    // forwarded unchecked. Google carries the model in the path instead.
     let request_model = provider.request_model(&rest, body_json.as_ref());
-    if let Some(allowed) = &grant.allowed_model {
-        let rejection = if provider == Provider::Google {
-            (request_model
-                .as_deref()
-                .is_some_and(|model| model != allowed))
-            .then_some(StatusCode::FORBIDDEN)
-        } else if parts.method == Method::POST {
-            allowlist_rejection(body_json.as_ref(), allowed)
-        } else {
-            (request_model
-                .as_deref()
-                .is_some_and(|model| model != allowed))
-            .then_some(StatusCode::FORBIDDEN)
-        };
-        if let Some(status) = rejection {
-            tracing::warn!(
-                provider = provider.segment(),
-                task = %grant.task_label,
-                "credential proxy rejected request under model allowlist"
-            );
-            return error_response(status, "model not allowed for this task");
-        }
+    if let Err(err_resp) = enforce_model_allowlist(
+        provider,
+        &parts.method,
+        request_model.as_deref(),
+        body_json.as_ref(),
+        &grant,
+    ) {
+        return err_resp;
     }
 
     // Build the upstream request: fixed origin + allowlisted path, real key
@@ -386,6 +326,16 @@ pub(crate) async fn process_request(
         },
     };
 
+    build_upstream_response(upstream, &grant, provider, request_model, in_flight)
+}
+
+fn build_upstream_response(
+    upstream: reqwest::Response,
+    grant: &Grant,
+    provider: Provider,
+    request_model: Option<String>,
+    in_flight: InFlightGuard,
+) -> Response<Body> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     tracing::info!(
@@ -412,4 +362,93 @@ pub(crate) async fn process_request(
             in_flight,
         ))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "failed to build response"))
+}
+
+fn parse_provider_route(
+    parts: &axum::http::request::Parts,
+) -> Result<(Provider, String), Response<Body>> {
+    let path = parts.uri.path();
+    // Reject encoded or traversal path tricks outright (`%2f`, `%2e`, `..`,
+    // backslashes): routes are matched exactly below, never joined blindly.
+    if path.contains('%') || path.contains('\\') {
+        return Err(error_response(StatusCode::NOT_FOUND, "route not allowed"));
+    }
+    let mut segments = path.splitn(3, '/');
+    let _ = segments.next();
+    let Some(provider) = segments.next().and_then(Provider::from_segment) else {
+        return Err(error_response(StatusCode::NOT_FOUND, "unknown provider"));
+    };
+    let rest = segments.next().unwrap_or("").to_owned();
+    if rest.split('/').any(|seg| seg == ".." || seg == ".")
+        || !provider.route_allowed(&parts.method, &rest, parts.uri.query())
+    {
+        return Err(error_response(StatusCode::NOT_FOUND, "route not allowed"));
+    }
+    Ok((provider, rest))
+}
+
+fn acquire_grant_slot(grant: &Grant) -> Result<InFlightGuard, Response<Body>> {
+    // Hard v1 caps: request count + concurrency (body size is enforced by
+    // the bounded read). USD budget here is soft/post-hoc: it only reflects
+    // proxy-known cost observed from completed responses so far. `>=` (not
+    // `>`): a request arriving exactly at budget is refused, and a zero
+    // budget is *no* budget (fail closed), never unlimited.
+    if grant.usage.snapshot().known_cost_usd >= grant.budget_usd {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "run budget exceeded (proxy-known cost)",
+        ));
+    }
+    let request_no = grant.usage.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    if request_no > grant.limits.max_requests {
+        tracing::warn!(
+            task = %grant.task_label,
+            requests = request_no,
+            "credential proxy refused request over grant request-count cap"
+        );
+        return Err(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "request limit exceeded for this task",
+        ));
+    }
+    InFlightGuard::try_acquire(&grant.usage, grant.limits.max_concurrent).ok_or_else(|| {
+        error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent requests for this task",
+        )
+    })
+}
+
+fn enforce_model_allowlist(
+    provider: Provider,
+    method: &Method,
+    request_model: Option<&str>,
+    body_json: Option<&serde_json::Value>,
+    grant: &Grant,
+) -> Result<(), Response<Body>> {
+    // Model allowlist applies to generation requests (which carry a model);
+    // discovery GETs have no model and are allowed under any valid grant.
+    // Fail closed: a POST generation route under a model grant must prove
+    // every requested model (model, or each models fallback entry) is the
+    // allowlisted one; missing or malformed models are rejected, never
+    // forwarded unchecked. Google carries the model in the path instead.
+    let Some(allowed) = &grant.allowed_model else {
+        return Ok(());
+    };
+    let rejection = if provider == Provider::Google || *method != Method::POST {
+        request_model
+            .is_some_and(|model| model != allowed)
+            .then_some(StatusCode::FORBIDDEN)
+    } else {
+        allowlist_rejection(body_json, allowed)
+    };
+    if let Some(status) = rejection {
+        tracing::warn!(
+            provider = provider.segment(),
+            task = %grant.task_label,
+            "credential proxy rejected request under model allowlist"
+        );
+        return Err(error_response(status, "model not allowed for this task"));
+    }
+    Ok(())
 }

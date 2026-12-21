@@ -219,6 +219,7 @@
       else box.append(field('PR/MR base', el('input', { value: a.change_request_base || '', onChange: e => markVisual(() => { a.change_request_base = e.target.value || undefined; }) })),
         field('PR/MR title', el('input', { value: a.change_request_title || '', onChange: e => markVisual(() => { a.change_request_title = e.target.value || undefined; }) })),
         field('PR/MR body', el('textarea', { rows: 3, value: a.change_request_body || '', onChange: e => markVisual(() => { a.change_request_body = e.target.value || undefined; }) })));
+      if (a.kind === 'omp_yolo' || a.kind === 'command') box.append(field('Max output (bytes, optional)', el('input', { type: 'number', min: 1, max: 10485760, placeholder: S.def.default_max_output_bytes ?? 'workflow default', value: a.max_output_bytes ?? '', onChange: e => markVisual(() => { const v = optPosInt(e.target.value); if (v != null) a.max_output_bytes = v; else delete a.max_output_bytes; }) })));
       box.append(field('Next', stSel(st.next || '', v => markVisual(() => { if (v) { st.next = v; delete st.end; } else delete st.next; }))),
         field('End', el('input', { type: 'checkbox', checked: Boolean(st.end), onChange: e => markVisual(() => { st.end = e.target.checked; if (st.end) delete st.next; }) })),
         jsonF('Retry rules (JSON)', st.retry || [], v => markVisual(() => { st.retry = Array.isArray(v) ? v : []; })),
@@ -274,6 +275,7 @@
     const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.valid) { S.validErr = d.error || d.detail || 'Validation failed'; renderBanners(); renderCanvas(); return false; }
     S.validErr = ''; S.def = d.def; pruneLayout(); if (!isEdit) $('wfName').value = S.def.name || '';
+    if ($('wfMaxOut')) $('wfMaxOut').value = S.def.default_max_output_bytes ?? '';
     renderCanvas(); renderInspector(); renderBanners(); return true;
   }
 
@@ -310,14 +312,24 @@
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.authExpired) refreshCsrf(false); });
 
+  const optPosInt = v => { const s = String(v ?? '').trim(); if (!s) return undefined; const n = Number(s); return Number.isInteger(n) && n > 0 ? n : undefined; };
   const applyHist = (from, to) => {
     const item = from.pop(); if (!item) return; to.push(snap());
-    Object.assign(S, item, { layoutDirty: true }); $('wfeYaml').value = S.yaml; saveDraft(); render();
+    Object.assign(S, item, { layoutDirty: true }); $('wfeYaml').value = S.yaml;
+    if ($('wfMaxOut')) $('wfMaxOut').value = S.def.default_max_output_bytes ?? '';
+    saveDraft(); render();
   };
   $('wfName').value = isEdit ? init.name : (S.def.name || ''); $('wfName').readOnly = isEdit;
   $('wfName').addEventListener('change', e => { if (!isEdit) markVisual(() => { S.def.name = e.target.value.trim(); }); });
   $('wfDesc').value = S.description; $('wfDesc').readOnly = isEdit;
   $('wfDesc').addEventListener('input', e => { if (!isEdit) { S.description = e.target.value; S.yamlDirty = true; saveDraft(); renderBanners(); } });
+  if ($('wfMaxOut')) {
+    $('wfMaxOut').value = S.def.default_max_output_bytes ?? '';
+    $('wfMaxOut').addEventListener('change', e => markVisual(() => {
+      const v = optPosInt(e.target.value);
+      if (v != null) S.def.default_max_output_bytes = v; else delete S.def.default_max_output_bytes;
+    }));
+  }
   $('wfeYaml').value = S.yaml;
   $('wfeYaml').addEventListener('input', e => {
     S.yaml = e.target.value; S.yamlDirty = true; S.visualDirty = false; S.idemKey = null; saveDraft(); renderBanners();
@@ -332,7 +344,17 @@
   });
   $('btnAdd').addEventListener('click', () => {
     let i = 1, n = `State${i}`; while (S.def.states[n]) n = `State${++i}`;
-    markVisual(() => { S.def.states[n] = defaultState($('addKind').value); if (!S.def.start_at) S.def.start_at = n; S.layout.nodes[n] = { x: Object.keys(S.def.states).length * 40, y: 60 }; S.selected = n; });
+    const kind = $('addKind').value;
+    markVisual(() => {
+      S.def.states[n] = defaultState(kind);
+      if (kind === 'task' && S.def.default_max_output_bytes == null) {
+        S.def.default_max_output_bytes = 4194304;
+        if ($('wfMaxOut')) $('wfMaxOut').value = '4194304';
+      }
+      if (!S.def.start_at) S.def.start_at = n;
+      S.layout.nodes[n] = { x: Object.keys(S.def.states).length * 40, y: 60 };
+      S.selected = n;
+    });
   });
   $('btnLayout').addEventListener('click', () => autoLayout(true));
   $('btnUndo').addEventListener('click', () => applyHist(S.undo, S.redo));

@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads() {
     let now = FixedClock.now();
     let identity_store = Arc::new(InMemoryIdentityStore::new());

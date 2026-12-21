@@ -62,6 +62,11 @@ fn make_repo() -> tempfile::TempDir {
     dir
 }
 
+fn test_output_limit() -> factory_core::model::OutputByteLimit {
+    factory_core::model::OutputByteLimit::try_new(4 * 1024 * 1024)
+        .unwrap_or_else(|| panic!("4 MiB is a valid output limit"))
+}
+
 fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> HarnessRequest {
     HarnessRequest {
         llm_credentials: Vec::new(),
@@ -74,8 +79,6 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
         workspace_mode: WorkspaceMode::ReadOnly,
         network_access: network,
         command,
-        max_output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024)
-            .unwrap_or_else(|| panic!("4 MiB is non-zero")),
         input_files: Vec::new(),
         expected_output_artifacts: Vec::new(),
         publish_revision_ref: None,
@@ -142,6 +145,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                     max_cost_usd: CostUsd::from_usd_whole(5),
                     max_time: Duration::from_secs(120),
                     output_schema: None,
+                    max_output_bytes: test_output_limit(),
                 },
                 NetworkAccess::Enabled,
             ),
@@ -167,6 +171,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                 HarnessCommand::Command {
                     argv: vec!["env".to_owned()],
                     env: std::collections::BTreeMap::new(),
+                    max_output_bytes: test_output_limit(),
                 },
                 NetworkAccess::Enabled,
             ),
@@ -228,6 +233,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                         format!("http://127.0.0.1:{upstream_port}/egress-check"),
                     ],
                     env: std::collections::BTreeMap::new(),
+                    max_output_bytes: test_output_limit(),
                 },
                 NetworkAccess::Enabled,
             ),
@@ -263,6 +269,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                     HarnessCommand::Command {
                         argv: argv.iter().map(ToString::to_string).collect(),
                         env: std::collections::BTreeMap::new(),
+                        max_output_bytes: test_output_limit(),
                     },
                     NetworkAccess::Enabled,
                 ),

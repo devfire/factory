@@ -166,6 +166,7 @@ impl ApiError {
     }
 
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn from_store(err: StoreError, request_id: Option<String>) -> Self {
         let mut api_err = match err {
             StoreError::RunNotFound(id) => Self::not_found(format!("workflow run {id} not found")),

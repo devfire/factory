@@ -33,7 +33,7 @@ pub(crate) const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-in
 /// reached under several loopback aliases (`localhost`, `127.0.0.1`)
 /// and previews/proxies may resolve relative actions against a different
 /// alias than the page's origin — the browser then blocks e.g. the
-/// OpenRouter connect form (`form-action 'self'` vs an absolute
+/// `OpenRouter` connect form (`form-action 'self'` vs an absolute
 /// `http://127.0.0.1:8888/...` destination). Explicitly allow every loopback
 /// alias for `script-src`/`connect-src`, with the request's exact port
 /// spelled out (some engines ignore `:*` wildcard-port sources).
@@ -52,7 +52,11 @@ pub(crate) fn loopback_csp(port: Option<&str>) -> String {
     let mut sources = String::from("'self'");
     for scheme in ["http", "https"] {
         for host in ["127.0.0.1", "localhost"] {
-            sources.push_str(&format!(" {scheme}://{host}{suffix}"));
+            sources.push(' ');
+            sources.push_str(scheme);
+            sources.push_str("://");
+            sources.push_str(host);
+            sources.push_str(&suffix);
         }
     }
     format!(

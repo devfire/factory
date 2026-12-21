@@ -381,6 +381,7 @@ mod tests {
     impl StubArtifactStore for EmptyArtifacts {}
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn implement_to_verify_drops_raw_stdout_and_envelopes_while_choice_keeps_verdict() {
         let yaml = include_str!("../../../../examples/plan-review-loop.yaml");
         let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();

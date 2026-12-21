@@ -78,8 +78,14 @@ pub(crate) fn build_artifact_preview(
         };
     };
 
-    let is_json = content_type == "application/json" || logical_path.ends_with(".json");
-    let is_markdown = content_type == "text/markdown" || logical_path.ends_with(".md");
+    let is_json = content_type == "application/json"
+        || std::path::Path::new(logical_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    let is_markdown = content_type == "text/markdown"
+        || std::path::Path::new(logical_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
 
     if is_json && !truncated {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(prefix) {

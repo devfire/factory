@@ -37,6 +37,7 @@ data: {\"type\":\"message_stop\"}\n";
 
 #[tokio::test]
 #[ignore = "requires omp binary (set OMP_BIN or have `omp` on PATH)"]
+#[allow(clippy::too_many_lines)]
 async fn omp_completes_through_credential_proxy() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))

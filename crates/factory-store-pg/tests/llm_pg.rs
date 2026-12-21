@@ -271,19 +271,19 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
             .await
             .unwrap()
     );
-    assert!(
+    assert_eq!(
         store
             .list_workflow_bindings(&alice, wf)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        Vec::new()
     );
-    assert!(
+    assert_eq!(
         store
             .list_run_llm_providers(&alice, run.id.as_uuid())
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        Vec::new()
     );
 }
 

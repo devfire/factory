@@ -86,8 +86,9 @@ mod tests {
             command: HarnessCommand::Command {
                 argv: vec!["python3".to_owned(), "-m".to_owned(), "unittest".to_owned()],
                 env,
+                max_output_bytes: factory_core::model::OutputByteLimit::try_new(4 * 1024 * 1024)
+                    .unwrap(),
             },
-            max_output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             input_files: Vec::new(),
             expected_output_artifacts: Vec::new(),
             publish_revision_ref: None,

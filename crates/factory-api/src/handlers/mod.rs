@@ -67,20 +67,24 @@ where
 {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let Some(raw) = parts.headers.get(&IDEMPOTENCY_KEY_HEADER) else {
-            return Err(ApiError::bad_request(
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let result = match parts.headers.get(&IDEMPOTENCY_KEY_HEADER) {
+            None => Err(ApiError::bad_request(
                 "missing required `Idempotency-Key` header",
-            ));
+            )),
+            Some(raw) => match raw.to_str() {
+                Err(_) => Err(ApiError::bad_request(
+                    "`Idempotency-Key` header must be valid ASCII",
+                )),
+                Ok(key_str) => IdempotencyKey::parse(key_str.trim())
+                    .map(Self)
+                    .map_err(|e| ApiError::unprocessable(e.to_string())),
+            },
         };
-        let Ok(key_str) = raw.to_str() else {
-            return Err(ApiError::bad_request(
-                "`Idempotency-Key` header must be valid ASCII",
-            ));
-        };
-        IdempotencyKey::parse(key_str.trim())
-            .map(Self)
-            .map_err(|e| ApiError::unprocessable(e.to_string()))
+        std::future::ready(result)
     }
 }
 

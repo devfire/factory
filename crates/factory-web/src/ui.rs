@@ -197,7 +197,7 @@ fn decision_summary(
         .into_iter()
         .map(|variable| {
             let actual = factory_dsl::resolve_path(&context, variable)
-                .map_or_else(|| "missing".to_owned(), |value| value.to_string());
+                .map_or_else(|| "missing".to_owned(), std::string::ToString::to_string);
             format!("{variable} = {actual}")
         })
         .collect::<Vec<_>>()
@@ -296,7 +296,7 @@ impl From<&ArtifactSummary> for ArtifactRow {
     fn from(artifact: &ArtifactSummary) -> Self {
         Self {
             id: artifact.id.to_string(),
-            logical_path: artifact.logical_path.as_str().to_owned(),
+            logical_path: artifact.logical_path.as_str(),
             content_type: artifact.content_type.clone(),
             sha256: artifact.sha256.as_str().to_owned(),
             size_bytes: artifact.size_bytes,
@@ -673,13 +673,13 @@ pub async fn index(
         Some(run) => Some(load_pipeline(&state, &auth, run).await?),
         None => None,
     };
-    let stats = summary_stats(&runs);
+    let summary = summary_stats(&runs);
     render_html(&IndexTemplate {
         csrf_token: csrf.0,
         runs: runs.into_iter().map(RunRow::from).collect(),
-        success_rate: stats.success_rate,
-        total_cost: stats.total_cost,
-        running: stats.running,
+        success_rate: summary.success_rate,
+        total_cost: summary.total_cost,
+        running: summary.running,
         selected,
     })
 }
