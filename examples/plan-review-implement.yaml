@@ -1,0 +1,153 @@
+version: "1"
+name: plan-review-implement
+start_at: Plan
+states:
+  Plan:
+    type: task
+    action:
+      kind: omp_yolo
+      model: openrouter/meta/muse-ember-1.1
+      prompt: |
+        Analyze the repository at /workspace (read-only) and create the file
+        /out/plan.md containing a clear, actionable implementation plan.
+        You MUST write the plan to /out/plan.md using your file-writing tools;
+        do not only describe the plan in your reply text.
+
+        Request:
+        {{run.prompt}}
+      workspace: read_only
+      network: enabled
+      outputs:
+        - plan.md
+    idempotency: safe_to_repeat
+    retry:
+      - error_equals:
+          - HarnessError
+        max_attempts: 3
+        initial_interval_secs: 5
+        max_interval_secs: 60
+        backoff_rate: 2.0
+    next: Review
+
+  PlanRevise:
+    type: task
+    action:
+      kind: omp_yolo
+      model: openrouter/meta/muse-ember-1.1
+      prompt: |
+        Revise the implementation plan at /in/plan.md addressing every
+        point in the reviewer feedback at /in/review.md. Write the
+        revised plan to /out/plan.md (overwrite) using your file-writing
+        tools; do not only describe the changes in your reply text.
+
+        Request:
+        {{run.prompt}}
+      workspace: read_only
+      network: enabled
+      inputs:
+        - plan.md
+        - review.md
+      outputs:
+        - plan.md
+    idempotency: safe_to_repeat
+    retry:
+      - error_equals:
+          - HarnessError
+        max_attempts: 3
+        initial_interval_secs: 5
+        max_interval_secs: 60
+        backoff_rate: 2.0
+    next: Review
+
+  Review:
+    type: task
+    action:
+      kind: omp_yolo
+      model: openrouter/deepseek/deepseek-v4.1-flash-1214
+      prompt: |
+        Review the implementation plan at /in/plan.md against the repo
+        at /workspace (read-only). Write detailed, actionable feedback
+        to /out/review.md using your file-writing tools, whether or not
+        the plan is approved. Your final reply MUST be exactly the
+        structured JSON verdict: {"verdict": "approved"} if the plan is
+        ready to implement, or {"verdict": "changes_requested"} with a
+        "summary" string if it is not.
+      workspace: read_only
+      network: enabled
+      inputs:
+        - plan.md
+      outputs:
+        - review.md
+      output_schema: '{"type":"object","properties":{"verdict":{"type":"string","enum":["approved","changes_requested"]},"summary":{"type":"string"}},"required":["verdict"],"additionalProperties":false}'
+    idempotency: safe_to_repeat
+    retry:
+      - error_equals:
+          - HarnessError
+        max_attempts: 3
+        initial_interval_secs: 5
+        max_interval_secs: 60
+        backoff_rate: 2.0
+    next: Decide
+
+  Decide:
+    type: choice
+    choices:
+      - condition:
+          string_equals:
+            variable: $.structured_output.verdict
+            value: approved
+        next: Implement
+      - condition:
+          and:
+            - string_equals:
+                variable: $.structured_output.verdict
+                value: changes_requested
+            - numeric_less_than:
+                variable: $.visit_index
+                value: 3
+        next: PlanRevise
+      - condition:
+          string_equals:
+            variable: $.structured_output.verdict
+            value: changes_requested
+        next: Escalate
+    default: Escalate
+
+  Implement:
+    type: task
+    action:
+      kind: omp_yolo
+      model: openrouter/meta/muse-ember-1.1
+      prompt: |
+        Implement the approved plan located at /in/plan.md inside /workspace.
+        Original request:
+        {{run.prompt}}
+        Commit your changes cleanly when finished.
+      workspace: writable_worktree
+      network: enabled
+      inputs:
+        - plan.md
+      publish_revision: true
+    idempotency: safe_to_repeat
+    retry:
+      - error_equals:
+          - HarnessError
+        max_attempts: 3
+        initial_interval_secs: 5
+        max_interval_secs: 60
+        backoff_rate: 2.0
+    next: Publish
+
+  Publish:
+    type: task
+    action:
+      kind: git_publish
+      workspace: read_only
+      network: enabled
+    idempotency: requires_reconciliation
+    end: true
+
+  Escalate:
+    type: fail
+    error_code: ReviewLoopsExhausted
+    cause: "reviewer requested changes again after the maximum review rounds"
