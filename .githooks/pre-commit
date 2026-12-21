@@ -1,0 +1,5 @@
+#!/bin/sh
+# Block commits that fail pedantic Clippy across the workspace.
+# Opt out for a single commit with: git commit --no-verify
+set -e
+exec cargo clippy --workspace --all-targets -- -W clippy::pedantic -D warnings

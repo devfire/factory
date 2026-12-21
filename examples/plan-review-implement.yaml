@@ -67,7 +67,9 @@ states:
       model: openrouter/deepseek/deepseek-v4.1-flash-1214
       prompt: |
         Review the implementation plan at /in/plan.md against the repo
-        at /workspace (read-only). Write detailed, actionable feedback
+        at /workspace (read-only). Focus on significant issues, i.e. security violations, 
+        architecturally bad choices, etc. No nitpicking.
+        Write detailed, actionable feedback
         to /out/review.md using your file-writing tools, whether or not
         the plan is approved. Your final reply MUST be exactly the
         structured JSON verdict: {"verdict": "approved"} if the plan is
