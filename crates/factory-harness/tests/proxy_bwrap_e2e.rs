@@ -74,6 +74,8 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
         workspace_mode: WorkspaceMode::ReadOnly,
         network_access: network,
         command,
+        max_output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024)
+            .unwrap_or_else(|| panic!("4 MiB is non-zero")),
         input_files: Vec::new(),
         expected_output_artifacts: Vec::new(),
         publish_revision_ref: None,

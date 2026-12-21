@@ -8,9 +8,9 @@ pub mod serialize;
 pub mod validate;
 
 pub use ast::{
-    CatchRule, ChoiceCondition, ChoiceRule, ChoiceState, FailState, IdempotencyMode, NetworkPolicy,
-    PassState, RetryRule, SUPPORTED_VERSION, StateDef, SucceedState, TaskAction, TaskState,
-    WaitForApprovalState, WorkflowDef, WorkspaceAccess,
+    CatchRule, ChoiceCondition, ChoiceRule, ChoiceState, FACTORY_MAX_OUTPUT_BYTES, FailState,
+    IdempotencyMode, NetworkPolicy, PassState, RetryRule, SUPPORTED_VERSION, StateDef,
+    SucceedState, TaskAction, TaskState, WaitForApprovalState, WorkflowDef, WorkspaceAccess,
 };
 pub use choice::{eval_choice, eval_condition, resolve_path};
 pub use env::{

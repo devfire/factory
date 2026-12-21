@@ -4,6 +4,14 @@ use std::collections::BTreeMap;
 /// Current supported workflow DSL schema version.
 pub const SUPPORTED_VERSION: &str = "1";
 
+/// Factory-wide ceiling for any workflow-configured harness output limit.
+///
+/// Captured harness stdout is persisted as an artifact, so a stream budget
+/// above the artifact ceiling (`MAX_ARTIFACT_BYTES` in `factory-core`) could
+/// never succeed for `omp_yolo`/`command` outputs; this ceiling keeps every
+/// configured value in the range that can actually be stored.
+pub const FACTORY_MAX_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Top-level Step Functions-inspired workflow definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,6 +19,14 @@ pub struct WorkflowDef {
     pub version: String,
     pub name: String,
     pub start_at: String,
+    /// Workflow-wide default cap (bytes) on captured harness stdout/stderr
+    /// per stream for every `omp_yolo`/`command` task. A task's own
+    /// `max_output_bytes` overrides it. There is no factory default: a
+    /// workflow with harness tasks must set this (validation rejects it
+    /// otherwise), so the effective limit is always explicit.
+    /// Skipped when unset so existing workflow hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_output_bytes: Option<u64>,
     /// States keyed by name in a `BTreeMap` for deterministic canonical hashing.
     pub states: BTreeMap<String, StateDef>,
 }
@@ -124,6 +140,11 @@ pub enum TaskAction {
         workspace: WorkspaceAccess,
         #[serde(default = "default_network_enabled")]
         network: NetworkPolicy,
+        /// Per-step override of the workflow `default_max_output_bytes` cap
+        /// on captured harness stdout/stderr per stream. Skipped when unset
+        /// so existing workflow hashes remain unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_bytes: Option<u64>,
         #[serde(default)]
         inputs: Vec<String>,
         #[serde(default)]
@@ -145,6 +166,11 @@ pub enum TaskAction {
         workspace: WorkspaceAccess,
         #[serde(default)]
         network: NetworkPolicy,
+        /// Per-step override of the workflow `default_max_output_bytes` cap
+        /// on captured harness stdout/stderr per stream. Skipped when unset
+        /// so existing workflow hashes remain unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_bytes: Option<u64>,
         #[serde(default)]
         inputs: Vec<String>,
         #[serde(default)]

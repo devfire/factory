@@ -1,6 +1,7 @@
 version: "1"
 name: python-plan-review-loop
 start_at: Plan
+default_max_output_bytes: 4194304
 states:
   Plan:
     type: task

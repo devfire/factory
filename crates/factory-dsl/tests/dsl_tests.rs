@@ -77,6 +77,7 @@ fn rejects_omp_yolo_without_model() {
     let missing_model = r#"
 version: "1"
 name: no-model
+default_max_output_bytes: 1048576
 start_at: Plan
 states:
   Plan:
@@ -108,6 +109,7 @@ fn omp_yolo_model_must_name_an_explicit_provider() {
             r#"
 version: "1"
 name: explicit-provider
+default_max_output_bytes: 1048576
 start_at: Plan
 states:
   Plan:
@@ -160,6 +162,7 @@ fn llm_provider_ref_must_be_well_formed_and_match_model_provider() {
             r#"
 version: "1"
 name: pinned
+default_max_output_bytes: 1048576
 start_at: Plan
 states:
   Plan:
@@ -199,6 +202,7 @@ fn rejects_path_traversal_in_artifact_refs() {
     let bad_artifact = r#"
 version: "1"
 name: bad-artifact
+default_max_output_bytes: 1048576
 start_at: Plan
 states:
   Plan:
@@ -217,6 +221,7 @@ states:
     let bad_catch_artifact = r#"
 version: "1"
 name: bad-catch-artifact
+default_max_output_bytes: 1048576
 start_at: Verify
 states:
   Verify:
@@ -458,12 +463,12 @@ fn git_publish_branch_validation_rejects_invalid_git_refs() {
 
 #[test]
 fn command_env_round_trip_hash_and_validation() {
-    let no_env = "version: \"1\"\nname: cmd\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n    end: true\n";
+    let no_env = "version: \"1\"\nname: cmd\ndefault_max_output_bytes: 1048576\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n    end: true\n";
     let def_no_env = parse_and_validate(no_env).unwrap();
     assert!(!canonical_json(&def_no_env).unwrap().contains("\"env\""));
 
-    let yaml_a = "version: \"1\"\nname: cmd\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        Z_VAR: two\n        PYTHONPATH: src\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
-    let yaml_b = "version: \"1\"\nname: cmd\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        PYTHONPATH: src\n        Z_VAR: two\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
+    let yaml_a = "version: \"1\"\nname: cmd\ndefault_max_output_bytes: 1048576\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        Z_VAR: two\n        PYTHONPATH: src\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
+    let yaml_b = "version: \"1\"\nname: cmd\ndefault_max_output_bytes: 1048576\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        PYTHONPATH: src\n        Z_VAR: two\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
     let def_a = parse_and_validate(yaml_a).unwrap();
     let def_b = parse_and_validate(yaml_b).unwrap();
     assert_eq!(
@@ -482,11 +487,68 @@ fn command_env_round_trip_hash_and_validation() {
         ("GOOD", "bad\0val"),
     ] {
         let yaml = format!(
-            "version: \"1\"\nname: cmd\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        {k:?}: {v:?}\n      argv: [\"true\"]\n    end: true\n"
+            "version: \"1\"\nname: cmd\ndefault_max_output_bytes: 1048576\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      env:\n        {k:?}: {v:?}\n      argv: [\"true\"]\n    end: true\n"
         );
         assert!(
             parse_and_validate(&yaml).is_err(),
             "expected rejection for env ({k:?}, {v:?})"
         );
     }
+}
+
+#[test]
+fn harness_tasks_require_workflow_default_output_limit() {
+    let task_yaml = |extra: &str| {
+        format!(
+            "version: \"1\"\nname: lim\n{extra}start_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n    end: true\n"
+        )
+    };
+    // No workflow default and no step override: abort (no factory default).
+    let err = parse_and_validate(&task_yaml("")).unwrap_err();
+    assert!(
+        err.to_string().contains("default_max_output_bytes"),
+        "missing default must abort: {err}"
+    );
+    // Workflow default satisfies validation.
+    assert!(parse_and_validate(&task_yaml("default_max_output_bytes: 1048576\n")).is_ok());
+    // A step override alone does not remove the workflow-default requirement.
+    let step_only = task_yaml("").replace(
+        "argv: [\"true\"]",
+        "argv: [\"true\"]\n      max_output_bytes: 1048576",
+    );
+    let err = parse_and_validate(&step_only).unwrap_err();
+    assert!(err.to_string().contains("default_max_output_bytes"));
+    // Workflows without harness tasks need no default.
+    let pass_only = "version: \"1\"\nname: plain\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    assert!(parse_and_validate(pass_only).is_ok());
+}
+
+#[test]
+fn output_limits_must_stay_within_factory_maximum() {
+    let with_default = |default: &str| {
+        format!(
+            "version: \"1\"\nname: lim\ndefault_max_output_bytes: {default}\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n    end: true\n"
+        )
+    };
+    for bad in ["0", "10485761"] {
+        let err = parse_and_validate(&with_default(bad)).unwrap_err();
+        assert!(
+            err.to_string().contains("1..=10485760"),
+            "workflow default {bad} must be rejected: {err}"
+        );
+    }
+    assert!(parse_and_validate(&with_default("10485760")).is_ok());
+    // Per-step override over the factory maximum is rejected too.
+    let step_over = with_default("1048576").replace(
+        "argv: [\"true\"]",
+        "argv: [\"true\"]\n      max_output_bytes: 99999999",
+    );
+    let err = parse_and_validate(&step_over).unwrap_err();
+    assert!(err.to_string().contains("max_output_bytes"));
+    // Per-step override within the factory maximum validates.
+    let step_ok = with_default("1048576").replace(
+        "argv: [\"true\"]",
+        "argv: [\"true\"]\n      max_output_bytes: 2097152",
+    );
+    assert!(parse_and_validate(&step_ok).is_ok());
 }

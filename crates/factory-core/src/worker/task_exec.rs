@@ -68,6 +68,7 @@ pub(super) async fn execute_dsl_task_state(
         deps.store.as_ref(),
         deps.artifacts.as_ref(),
         claimed,
+        workflow.default_max_output_bytes,
         task_state,
         &external_id,
     )

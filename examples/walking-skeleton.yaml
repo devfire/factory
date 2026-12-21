@@ -1,6 +1,7 @@
 version: "1"
 name: walking-skeleton
 start_at: DraftPlan
+default_max_output_bytes: 4194304
 states:
   DraftPlan:
     type: task

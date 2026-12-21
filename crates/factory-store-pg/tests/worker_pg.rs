@@ -446,6 +446,7 @@ async fn budgets_enforce_cost_invocations_repairs_and_active_seconds(pool: PgPoo
     let two_step = r#"
 version: "1"
 name: two-step
+default_max_output_bytes: 4194304
 start_at: S1
 states:
   S1:
@@ -548,6 +549,7 @@ states:
     let loop_yaml = r#"
 version: "1"
 name: repair-loop
+default_max_output_bytes: 4194304
 start_at: Loop
 states:
   Loop:

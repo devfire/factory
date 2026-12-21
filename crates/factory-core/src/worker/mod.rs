@@ -666,7 +666,7 @@ mod tests {
         assert_eq!(store.claim_calls.load(Ordering::SeqCst), 3);
     }
 
-    const TASK_YAML: &str = "version: \"1\"\nname: test\nstart_at: Work\nstates:\n  Work:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      workspace: read_only\n      network: disabled\n    next: Done\n  Done:\n    type: succeed\n";
+    const TASK_YAML: &str = "version: \"1\"\nname: test\ndefault_max_output_bytes: 1048576\nstart_at: Work\nstates:\n  Work:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      workspace: read_only\n      network: disabled\n    next: Done\n  Done:\n    type: succeed\n";
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_cancelled_task_is_requeued_not_failed() {

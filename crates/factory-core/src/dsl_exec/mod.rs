@@ -107,7 +107,7 @@ mod tests {
 
     #[tokio::test]
     async fn command_env_propagates_to_harness_request() {
-        let yaml = "version: \"1\"\nname: cmd\nstart_at: Verify\nstates:\n  Verify:\n    type: task\n    action:\n      kind: command\n      env:\n        PYTHONPATH: src\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
+        let yaml = "version: \"1\"\nname: cmd\ndefault_max_output_bytes: 1048576\nstart_at: Verify\nstates:\n  Verify:\n    type: task\n    action:\n      kind: command\n      env:\n        PYTHONPATH: src\n      argv: [\"python3\", \"-m\", \"unittest\"]\n    end: true\n";
         let (def, _) = parse_workflow(yaml).unwrap();
         let StateDef::Task(task_state) = def.states.get("Verify").unwrap() else {
             panic!("expected task state");
@@ -119,11 +119,13 @@ mod tests {
             &DummyStore,
             &DummyStore,
             &claimed,
+            def.default_max_output_bytes,
             task_state,
             &ext_id,
         )
         .await
         .unwrap();
+        assert_eq!(req.max_output_bytes.get(), 1_048_576);
         let HarnessCommand::Command { argv, env } = req.command else {
             panic!("expected command");
         };

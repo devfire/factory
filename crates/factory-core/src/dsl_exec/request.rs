@@ -6,17 +6,55 @@ use crate::model::{
     NetworkAccess, WorkspaceMode,
 };
 use crate::ports::{ArtifactStore, RunStore};
-use factory_dsl::{NetworkPolicy, TaskAction, TaskState, WorkspaceAccess};
+use factory_dsl::{
+    FACTORY_MAX_OUTPUT_BYTES, NetworkPolicy, TaskAction, TaskState, WorkspaceAccess,
+};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 struct PreparedHarnessAction {
     workspace_mode: WorkspaceMode,
     network_access: NetworkAccess,
     command: HarnessCommand,
+    /// Effective harness output cap for this step (step override or workflow
+    /// default, factory-max checked). `git_publish` ignores it.
+    max_output_bytes: NonZeroUsize,
     input_files: Vec<(RelativeArtifactPath, Vec<u8>)>,
     expected_output_artifacts: Vec<RelativeArtifactPath>,
     publish_revision_ref: Option<String>,
     change_request: Option<crate::forge::ChangeRequestInput>,
+}
+
+/// Resolves the effective harness output cap for a step: the step's own
+/// `max_output_bytes` wins, else the workflow `default_max_output_bytes`.
+/// There is no factory default, so a step with neither aborts; any value
+/// outside `1..=FACTORY_MAX_OUTPUT_BYTES` aborts as well.
+fn resolve_max_output_bytes(
+    step_value: Option<u64>,
+    workflow_default: Option<u64>,
+    state_name: &str,
+) -> Result<NonZeroUsize, StoreError> {
+    let invalid = |reason: String| StoreError::Domain(DomainError::InvalidWorkflow { reason });
+    let effective = step_value.or(workflow_default).ok_or_else(|| {
+        invalid(format!(
+            "state `{state_name}`: max_output_bytes must be set on the step or as workflow \
+             default_max_output_bytes (no factory default)"
+        ))
+    })?;
+    if effective == 0 || effective > FACTORY_MAX_OUTPUT_BYTES {
+        return Err(invalid(format!(
+            "state `{state_name}`: max_output_bytes {effective} must be in \
+             1..={FACTORY_MAX_OUTPUT_BYTES} bytes (factory maximum)"
+        )));
+    }
+    usize::try_from(effective)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| {
+            invalid(format!(
+                "state `{state_name}`: max_output_bytes {effective} does not fit in memory"
+            ))
+        })
 }
 
 /// Builds a [`HarnessRequest`] for a DSL [`TaskState`].
@@ -25,13 +63,17 @@ struct PreparedHarnessAction {
 ///
 /// Returns `StoreError::BudgetExceeded` when the run's remaining cost budget is
 /// zero, `StoreError` when loading/verifying a referenced input or approval-plan
-/// artifact fails, and propagates `DomainError` when an expected output artifact
+/// artifact fails, `StoreError::Domain(DomainError::InvalidWorkflow)` when the
+/// step has no `max_output_bytes` and the workflow sets no
+/// `default_max_output_bytes` (or the effective value exceeds the factory
+/// maximum), and propagates `DomainError` when an expected output artifact
 /// path fails `RelativeArtifactPath` validation.
 pub async fn build_task_harness_request(
     step_timeout: Duration,
     store: &dyn RunStore,
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
+    default_max_output_bytes: Option<u64>,
     task_state: &TaskState,
     external_id: &ExternalExecutionId,
 ) -> Result<HarnessRequest, StoreError> {
@@ -51,6 +93,7 @@ pub async fn build_task_harness_request(
             output_schema,
             workspace,
             network,
+            max_output_bytes: step_max_output_bytes,
             inputs,
             outputs,
             require_approval_binding,
@@ -88,6 +131,11 @@ pub async fn build_task_harness_request(
                     max_time: step_timeout,
                     output_schema: output_schema.clone(),
                 },
+                max_output_bytes: resolve_max_output_bytes(
+                    *step_max_output_bytes,
+                    default_max_output_bytes,
+                    claimed.task.state_name.as_str(),
+                )?,
                 input_files,
                 expected_output_artifacts: parse_artifact_paths(outputs)?,
                 publish_revision_ref: publish_ref(*publish_revision),
@@ -99,6 +147,7 @@ pub async fn build_task_harness_request(
             env,
             workspace,
             network,
+            max_output_bytes: step_max_output_bytes,
             inputs,
             outputs,
             publish_revision,
@@ -119,6 +168,11 @@ pub async fn build_task_harness_request(
                     argv: resolved_argv,
                     env: env.clone(),
                 },
+                max_output_bytes: resolve_max_output_bytes(
+                    *step_max_output_bytes,
+                    default_max_output_bytes,
+                    claimed.task.state_name.as_str(),
+                )?,
                 input_files,
                 expected_output_artifacts: parse_artifact_paths(outputs)?,
                 publish_revision_ref: publish_ref(*publish_revision),
@@ -161,6 +215,13 @@ pub async fn build_task_harness_request(
                 workspace_mode: WorkspaceMode::WritableWorktree,
                 network_access: map_network(*network),
                 command: HarnessCommand::GitPublish,
+                // No harness streams; resolved uniformly so a workflow
+                // without any configured limit still aborts here.
+                max_output_bytes: resolve_max_output_bytes(
+                    None,
+                    default_max_output_bytes,
+                    claimed.task.state_name.as_str(),
+                )?,
                 input_files: Vec::new(),
                 expected_output_artifacts: Vec::new(),
                 publish_revision_ref: Some(format!("refs/heads/factory/{}", claimed.run.id)),
@@ -178,6 +239,7 @@ pub async fn build_task_harness_request(
         workspace_mode: prepared.workspace_mode,
         network_access: prepared.network_access,
         command: prepared.command,
+        max_output_bytes: prepared.max_output_bytes,
         input_files: prepared.input_files,
         expected_output_artifacts: prepared.expected_output_artifacts,
         publish_revision_ref: prepared.publish_revision_ref,
@@ -473,6 +535,40 @@ mod tests {
         assert_eq!(
             render_prompt_template("{{run.prompt}}", &claimed),
             "{{input.approval_feedback}}"
+        );
+    }
+
+    #[test]
+    fn step_limit_overrides_workflow_default() {
+        let resolved = resolve_max_output_bytes(Some(2048), Some(4096), "Review").unwrap();
+        assert_eq!(resolved.get(), 2048);
+    }
+
+    #[test]
+    fn missing_step_and_workflow_limit_aborts() {
+        let err = resolve_max_output_bytes(None, None, "Review").unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Domain(DomainError::InvalidWorkflow { .. })
+        ));
+        assert!(err.to_string().contains("default_max_output_bytes"));
+    }
+
+    #[test]
+    fn limit_outside_factory_maximum_aborts() {
+        for value in [0, FACTORY_MAX_OUTPUT_BYTES + 1] {
+            let err = resolve_max_output_bytes(Some(value), Some(4096), "Review").unwrap_err();
+            assert!(matches!(
+                err,
+                StoreError::Domain(DomainError::InvalidWorkflow { .. })
+            ));
+        }
+        // The factory maximum itself is accepted.
+        assert_eq!(
+            resolve_max_output_bytes(Some(FACTORY_MAX_OUTPUT_BYTES), None, "Review")
+                .unwrap()
+                .get(),
+            usize::try_from(FACTORY_MAX_OUTPUT_BYTES).unwrap()
         );
     }
 

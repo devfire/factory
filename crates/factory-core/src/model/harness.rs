@@ -4,6 +4,7 @@ use crate::llm_enrollment::LlmProviderKind;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use super::{CostUsd, NetworkAccess, WorkspaceMode};
@@ -48,6 +49,12 @@ pub struct HarnessRequest {
     pub workspace_mode: WorkspaceMode,
     pub network_access: NetworkAccess,
     pub command: HarnessCommand,
+    /// Effective cap (bytes) on captured harness stdout and stderr, each
+    /// stream separately. Resolved by the worker from the step's
+    /// `max_output_bytes` or the workflow `default_max_output_bytes`
+    /// (already validated against the factory maximum); `git_publish`
+    /// ignores it. Non-zero by construction.
+    pub max_output_bytes: NonZeroUsize,
     /// Optional read-only input files materialized into `/in/<path>` (e.g. approved `plan.md`).
     pub input_files: Vec<(RelativeArtifactPath, Vec<u8>)>,
     /// Relative paths expected inside `/out` to collect as artifacts.

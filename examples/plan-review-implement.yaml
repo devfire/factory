@@ -1,6 +1,7 @@
 version: "1"
 name: plan-review-implement
 start_at: Plan
+default_max_output_bytes: 4194304
 states:
   Plan:
     type: task
@@ -74,6 +75,8 @@ states:
         "summary" string if it is not.
       workspace: read_only
       network: enabled
+      # Review transcripts run verbose; allow up to 8 MiB for this step.
+      max_output_bytes: 8388608
       inputs:
         - plan.md
       outputs:

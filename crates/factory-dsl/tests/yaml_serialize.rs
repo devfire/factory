@@ -65,6 +65,7 @@ fn preserves_non_default_values_and_pass_result_payload() {
     let yaml = r#"
 version: "1"
 name: non-default
+default_max_output_bytes: 1048576
 start_at: RunCmd
 states:
   RunCmd:
@@ -135,6 +136,7 @@ fn to_yaml_enforces_max_size_cap() {
         version: "1".to_owned(),
         name: "huge".to_owned(),
         start_at: "Huge".to_owned(),
+        default_max_output_bytes: None,
         states,
     };
     assert!(matches!(

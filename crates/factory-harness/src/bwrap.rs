@@ -40,8 +40,6 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// Maximum captured stdout/stderr bytes per stream (4 MiB).
-const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const OMP_SANDBOX_PATH: &str = "/opt/factory/bin/omp";
 const BRIDGE_SANDBOX_PATH: &str = "/opt/factory/bin/factory-netbridge";
 /// Loopback port inside the sandbox that the netbridge listens on; the only
@@ -235,11 +233,24 @@ impl HarnessRunner for BubblewrapRunner {
             },
         );
 
+        // Defense in depth: the worker already validated the effective limit
+        // against the factory maximum; re-check here so a request built
+        // elsewhere cannot exceed the artifact ceiling either.
+        if req.max_output_bytes.get() > MAX_ARTIFACT_BYTES {
+            return Err(launch_err(
+                format!(
+                    "max_output_bytes {} exceeds factory maximum {MAX_ARTIFACT_BYTES}",
+                    req.max_output_bytes.get()
+                ),
+                false,
+            ));
+        }
+
         let mut child = cmd
             .spawn()
             .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
-        let stdout_task = spawn_bounded_reader(child.stdout.take());
-        let stderr_task = spawn_bounded_reader(child.stderr.take());
+        let stdout_task = spawn_bounded_reader(child.stdout.take(), req.max_output_bytes.get());
+        let stderr_task = spawn_bounded_reader(child.stderr.take(), req.max_output_bytes.get());
 
         // Proxy-observed spend is carried on every failure path too, so a
         // timed-out/cancelled attempt still debits the run. The snapshot is
@@ -913,21 +924,18 @@ async fn maybe_create_change_request(
 
 fn spawn_bounded_reader<R: AsyncRead + Unpin + Send + 'static>(
     handle: Option<R>,
+    max_bytes: usize,
 ) -> tokio::task::JoinHandle<Result<Vec<u8>, HarnessError>> {
     tokio::spawn(async move {
         match handle {
-            Some(r) => read_bounded_async(r, MAX_STREAM_BYTES)
-                .await
-                .map_err(|err| match err {
-                    BoundedReadError::Io(e) => {
-                        launch_err(format!("failed reading harness stream: {e}"), false)
-                    }
-                    BoundedReadError::TooLarge => {
-                        HarnessError::new(HarnessErrorKind::OutputTooLarge {
-                            max_bytes: MAX_STREAM_BYTES,
-                        })
-                    }
-                }),
+            Some(r) => read_bounded_async(r, max_bytes).await.map_err(|err| match err {
+                BoundedReadError::Io(e) => {
+                    launch_err(format!("failed reading harness stream: {e}"), false)
+                }
+                BoundedReadError::TooLarge => {
+                    HarnessError::new(HarnessErrorKind::OutputTooLarge { max_bytes })
+                }
+            }),
             None => Ok(Vec::new()),
         }
     })
@@ -1068,6 +1076,7 @@ mod tests {
                 argv: vec!["cargo".to_owned(), "test".to_owned()],
                 env: std::collections::BTreeMap::new(),
             },
+            max_output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             input_files: Vec::new(),
             expected_output_artifacts: Vec::new(),
             publish_revision_ref: None,
@@ -1159,6 +1168,7 @@ mod tests {
             workspace_mode: WorkspaceMode::WritableWorktree,
             network_access: NetworkAccess::Enabled,
             command: HarnessCommand::GitPublish,
+            max_output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             input_files: Vec::new(),
             expected_output_artifacts: Vec::new(),
             publish_revision_ref: Some(target_ref.clone()),

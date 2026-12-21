@@ -2,6 +2,7 @@
 source: crates/factory-dsl/tests/yaml_serialize.rs
 expression: rendered
 ---
+default_max_output_bytes: 4194304
 name: walking-skeleton
 start_at: DraftPlan
 states:
