@@ -98,20 +98,19 @@ fn ceiling_remaining_micros(conn: &LlmProviderConnection) -> Option<i64> {
 /// strictly by its explicit provider kind; a selector naming no provider
 /// fails closed.
 ///
-/// Provider pinning: when the workflow revision pinned an exact
+/// Provider pinning: when the workflow revision pins an exact
 /// connection (`provider_ref`), only that connection is in scope and a
 /// binding pointing at any other connection of the kind fails closed —
 /// an admin rebinding A→B can therefore never silently bill B under an
-/// A-pinned revision. Saved-workflow tasks whose selector names an
-/// explicit provider kind likewise require a pin whenever a usable
-/// tenant connection of that kind is bound. Inline runs are exempt
-/// (the submitter's `llm_provider_ids` are the run-level pin). The
+/// A-pinned revision. When `provider_ref` is `None`, the task scopes to
+/// the bound connection for the selector's explicit provider kind
+/// (snapshotted onto the run at creation time for saved workflows, or
+/// chosen by the submitter's `llm_provider_ids` for inline runs). The
 /// `Err(String)` is the non-retryable failure message.
 fn plan<'a>(
     rows: &'a [LlmProviderConnection],
     model: Option<&str>,
     provider_ref: Option<&str>,
-    saved_workflow: bool,
     now: DateTime<Utc>,
 ) -> Result<(Vec<&'a LlmProviderConnection>, Option<CostUsd>), String> {
     let usable: Vec<&LlmProviderConnection> = rows
@@ -164,20 +163,11 @@ fn plan<'a>(
                 });
             }
         }
-    } else if saved_workflow
-        && let Some(kind) = selector_kind
-        && let Some(bound) = usable.iter().find(|conn| conn.kind.as_str() == kind)
-    {
-        return Err(format!(
-            "saved-workflow task with an explicit provider model must pin \
-             llm_provider_ref (bound connection is `{}`); refusing to bill whichever \
-             connection is currently bound",
-            bound.provider_ref()
-        ));
     } else if let Some(kind) = selector_kind {
-        // Inline runs (submitter's `llm_provider_ids` are the run-level
-        // pin) and unbound saved-workflow kinds: only connections of the
-        // named kind are in scope — never every bound connection.
+        // Unpinned tasks (both saved workflows using their creation-time
+        // binding snapshot and inline runs using `llm_provider_ids`): only
+        // connections of the named kind are in scope — never every bound
+        // connection.
         usable
             .into_iter()
             .filter(|conn| conn.kind.as_str() == kind)
@@ -218,14 +208,7 @@ pub(super) async fn resolve_task_credentials(
         )
         .await
         .map_err(|err| non_retryable(format!("llm credential load failed: {err}")))?;
-    let (usable, clamp) = plan(
-        &rows,
-        model,
-        provider_ref,
-        claimed.run.workflow_id.is_some(),
-        now,
-    )
-    .map_err(non_retryable)?;
+    let (usable, clamp) = plan(&rows, model, provider_ref, now).map_err(non_retryable)?;
     let mut offers = Vec::with_capacity(usable.len());
     for conn in usable {
         let resolved = deps.source.resolve(conn).await.map_err(|err| {
@@ -293,12 +276,11 @@ mod tests {
             conn("anthropic", Some(100), 100, true), // exhausted -> excluded
             conn("openai", None, 0, false),          // disabled -> excluded
         ];
-        let (usable, clamp) =
-            plan(&rows, Some("openrouter/vendor/model"), None, false, now()).unwrap();
+        let (usable, clamp) = plan(&rows, Some("openrouter/vendor/model"), None, now()).unwrap();
         assert_eq!(usable.len(), 1);
         assert_eq!(clamp, CostUsd::try_from_micros(750_000).ok());
         // Explicit selector naming an unbound kind: no in-scope clamp.
-        let (_, clamp) = plan(&rows, Some("anthropic/claude-x"), None, false, now()).unwrap();
+        let (_, clamp) = plan(&rows, Some("anthropic/claude-x"), None, now()).unwrap();
         assert_eq!(clamp, None);
     }
 
@@ -316,7 +298,6 @@ mod tests {
             &rows,
             Some("bedrock/amazon.nova-pro-v1:0"),
             Some(pin_a.as_str()),
-            true,
             now(),
         )
         .unwrap();
@@ -335,7 +316,6 @@ mod tests {
             &rows,
             Some("bedrock/amazon.nova-pro-v1:0"),
             Some(pin_a.as_str()),
-            true,
             now(),
         )
         .unwrap_err();
@@ -343,41 +323,32 @@ mod tests {
     }
 
     #[test]
-    fn plan_saved_explicit_selector_requires_pin_but_inline_does_not() {
-        let rows = vec![conn_with_id(1, "bedrock")];
-        let err = plan(
-            &rows,
-            Some("bedrock/amazon.nova-pro-v1:0"),
-            None,
-            true,
-            now(),
-        )
-        .unwrap_err();
-        assert!(err.contains("must pin"), "{err}");
-        let (scoped, _) = plan(
-            &rows,
-            Some("bedrock/amazon.nova-pro-v1:0"),
-            None,
-            false,
-            now(),
-        )
-        .unwrap();
+    fn plan_unpinned_explicit_selector_uses_bound_connection_of_kind() {
+        let rows = vec![
+            conn_with_id(CONN_A, "openrouter"),
+            conn_with_id(CONN_B, "anthropic"),
+        ];
+        let (scoped, _) = plan(&rows, Some("openrouter/meta/muse-ember-1.1"), None, now()).unwrap();
         assert_eq!(scoped.len(), 1);
+        assert_eq!(
+            scoped.first().map(|conn| conn.id),
+            Some(Uuid::from_u128(CONN_A))
+        );
     }
 
     #[test]
     fn plan_rejects_selectors_without_an_explicit_provider() {
         let rows = vec![conn_with_id(1, "openrouter")];
         for model in ["meta/muse-ember-1.1", "claude-sonnet-4-5", "openrouter/"] {
-            let err = plan(&rows, Some(model), None, false, now()).unwrap_err();
+            let err = plan(&rows, Some(model), None, now()).unwrap_err();
             assert!(
                 err.contains("must name an explicit provider"),
                 "{model}: {err}"
             );
         }
-        // Inline explicit selectors scope strictly to the named kind.
+        // Explicit selectors scope strictly to the named kind.
         let rows = vec![conn_with_id(1, "openrouter"), conn_with_id(2, "anthropic")];
-        let (scoped, _) = plan(&rows, Some("openrouter/vendor/model"), None, false, now()).unwrap();
+        let (scoped, _) = plan(&rows, Some("openrouter/vendor/model"), None, now()).unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(
             scoped.first().map(|conn| conn.kind.as_str()),
