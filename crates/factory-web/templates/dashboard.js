@@ -45,7 +45,13 @@
   });
 
   // Highlight the nav entry for the page actually being shown.
-  const navPage = location.pathname.startsWith('/ui/workflows') ? '/ui/workflows' : '/ui';
+  const navPage = location.pathname.startsWith('/ui/workflows')
+    ? '/ui/workflows'
+    : location.pathname.startsWith('/ui/skills')
+      ? '/ui/skills'
+      : location.pathname.startsWith('/ui/llm-providers')
+        ? '/ui/llm-providers'
+        : '/ui';
   for (const item of document.querySelectorAll('.nav-item')) {
     item.classList.toggle('active', item.getAttribute('href') === navPage);
   }
