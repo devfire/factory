@@ -189,32 +189,51 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
     now: DateTime<Utc>,
     cached_label: &str,
 ) -> Result<IdempotencyClaim<T>, StoreError> {
-    let inserted = sqlx::query(
-        "INSERT INTO idempotency_keys (scope, key, request_fingerprint, state, created_at) \
-         VALUES ($1, $2, $3, 'in_progress', $4) \
-         ON CONFLICT (scope, key) DO NOTHING",
-    )
-    .bind(scope)
-    .bind(idempotency_key.as_str())
-    .bind(fingerprint.as_str())
-    .bind(now)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
+    // Insert, then resolve the existing row. `prune_idempotency_keys`
+    // may delete an expired row between the conflicting insert and the
+    // SELECT, so `fetch_optional` + one insert retry: a `None` is a
+    // lost race with the pruner, not a `RowNotFound` 500.
+    let mut attempt = 0u8;
+    let existing = loop {
+        let inserted = sqlx::query(
+            "INSERT INTO idempotency_keys (scope, key, request_fingerprint, state, created_at) \
+             VALUES ($1, $2, $3, 'in_progress', $4) \
+             ON CONFLICT (scope, key) DO NOTHING",
+        )
+        .bind(scope)
+        .bind(idempotency_key.as_str())
+        .bind(fingerprint.as_str())
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
 
-    if inserted.rows_affected() > 0 {
-        return Ok(IdempotencyClaim::Claimed);
-    }
+        if inserted.rows_affected() > 0 {
+            return Ok(IdempotencyClaim::Claimed);
+        }
 
-    let existing = sqlx::query_as::<_, IdempotencyKeyRow>(
-        "SELECT request_fingerprint, state, response_json \
-         FROM idempotency_keys WHERE scope = $1 AND key = $2",
-    )
-    .bind(scope)
-    .bind(idempotency_key.as_str())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
+        let row = sqlx::query_as::<_, IdempotencyKeyRow>(
+            "SELECT request_fingerprint, state, response_json \
+             FROM idempotency_keys WHERE scope = $1 AND key = $2",
+        )
+        .bind(scope)
+        .bind(idempotency_key.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if let Some(existing) = row {
+            break existing;
+        }
+        // Pruned between insert and select: retry the insert once.
+        // A second miss means another claimant owns the key.
+        attempt += 1;
+        if attempt > 1 {
+            return Err(StoreError::IdempotencyInProgress {
+                scope: scope.to_owned(),
+                key: idempotency_key.as_str().to_owned(),
+            });
+        }
+    };
 
     if existing.request_fingerprint != fingerprint.as_str() {
         return Err(StoreError::IdempotencyConflict {

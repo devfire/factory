@@ -29,11 +29,10 @@ impl PgStore {
         llm_provider_ids: &[uuid::Uuid],
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        let validated_llm = self
-            .validate_conn_ids(auth.tenant_id, llm_provider_ids)
-            .await?;
         let scope = format!("create_run:{}:{}", auth.tenant_id, auth.user_id);
-        let fingerprint = fingerprint_json(req)?;
+        // Include `llm_provider_ids`: reusing a key with different
+        // providers must be a 409 conflict, not a silent replay.
+        let fingerprint = fingerprint_json(&(req, llm_provider_ids))?;
         run_idempotent_tx(
             &self.pool,
             &scope,
@@ -42,6 +41,14 @@ impl PgStore {
             now,
             "run",
             async |tx| {
+        // Validate inside the transaction, after the idempotency replay
+        // lookup in `run_idempotent_tx`: a provider deleted/disabled
+        // after the original creation must not break replays, and
+        // `FOR SHARE` here prevents a concurrent deletion from surfacing
+        // as a raw FK 23503 on insert below.
+        let mut validated_llm = self
+            .validate_conn_ids_tx(tx, auth.tenant_id, llm_provider_ids)
+            .await?;
 
         let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match &req.workflow {
             RunWorkflowSource::Inline {
@@ -75,7 +82,6 @@ impl PgStore {
         // (in this transaction) so a later admin rebind cannot change
         // which connection an in-flight run bills. Inline runs already
         // snapshot the submitter's explicit `llm_provider_ids`.
-        let mut validated_llm = validated_llm;
         if let Some(saved_workflow_id) = workflow_id {
             let bound = sqlx::query_as::<_, (uuid::Uuid, String)>(
                 "SELECT llm_provider_id, kind FROM workflow_llm_providers \

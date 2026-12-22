@@ -76,14 +76,40 @@ impl PgStore {
     }
 
     /// 1. Reclaim expired running leases (`SKIP LOCKED` across active-active replicas).
+    ///
+    /// Rows are re-ordered by `(run_id, id)` before acquiring
+    /// `workflow_runs` locks (via `push_event_tx` / `set_run_status_tx`),
+    /// so concurrent sweeps cannot deadlock on run locks in timestamp
+    /// order; deadlock/serialization failures (40P01 / 40001) retry
+    /// the whole batch up to 3 times.
     async fn reclaim_expired_leases(
         &self,
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
+        let mut attempt: u8 = 0;
+        loop {
+            let snapshot = *report;
+            match self.reclaim_expired_leases_once(now, limit, report).await {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
+                    *report = snapshot;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn reclaim_expired_leases_once(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+        report: &mut SweepReport,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let expired = sqlx::query_as::<_, ExpiredLeaseRow>(
+        let mut expired = sqlx::query_as::<_, ExpiredLeaseRow>(
             "SELECT id, run_id, idempotency_policy FROM workflow_tasks \
              WHERE status = 'running' AND lease_expires_at <= $1 \
              ORDER BY lease_expires_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
@@ -93,6 +119,8 @@ impl PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        // Canonical lock order for `workflow_runs`: `(run_id, id)`.
+        expired.sort_by(|a, b| a.run_id.cmp(&b.run_id).then_with(|| a.id.cmp(&b.id)));
 
         for row in expired {
             let tid = TaskId::from_uuid(row.id);
@@ -171,14 +199,37 @@ impl PgStore {
     }
 
     /// 2. Promote due retries.
+    ///
+    /// Sorted by `(run_id, id)` before `workflow_runs` locks; deadlock
+    /// retry as in (1).
     async fn promote_due_retries(
         &self,
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
+        let mut attempt: u8 = 0;
+        loop {
+            let snapshot = *report;
+            match self.promote_due_retries_once(now, limit, report).await {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
+                    *report = snapshot;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn promote_due_retries_once(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+        report: &mut SweepReport,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let due = sqlx::query_as::<_, DueTaskRow>(
+        let mut due = sqlx::query_as::<_, DueTaskRow>(
             "SELECT id, run_id FROM workflow_tasks \
              WHERE status = 'retry_scheduled' AND next_run_at <= $1 \
              ORDER BY next_run_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
@@ -188,6 +239,7 @@ impl PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        due.sort_by(|a, b| a.run_id.cmp(&b.run_id).then_with(|| a.id.cmp(&b.id)));
 
         for row in due {
             let tid = TaskId::from_uuid(row.id);
@@ -218,14 +270,37 @@ impl PgStore {
     }
 
     /// 3. Expire pending approvals (serialized with `decide_approval_idempotent` via `FOR UPDATE`).
+    ///
+    /// Sorted by `(run_id, id)` before `workflow_runs` locks; deadlock
+    /// retry as in (1).
     async fn expire_pending_approvals(
         &self,
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
+        let mut attempt: u8 = 0;
+        loop {
+            let snapshot = *report;
+            match self.expire_pending_approvals_once(now, limit, report).await {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
+                    *report = snapshot;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn expire_pending_approvals_once(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+        report: &mut SweepReport,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let approvals = sqlx::query_as::<_, ExpiredApprovalRow>(
+        let mut approvals = sqlx::query_as::<_, ExpiredApprovalRow>(
             "SELECT id, run_id, task_id FROM approval_requests \
              WHERE status = 'pending' AND expires_at <= $1 \
              ORDER BY expires_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
@@ -235,6 +310,7 @@ impl PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        approvals.sort_by(|a, b| a.run_id.cmp(&b.run_id).then_with(|| a.id.cmp(&b.id)));
 
         for row in approvals {
             let aid = ApprovalId::from_uuid(row.id);

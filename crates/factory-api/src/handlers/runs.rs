@@ -81,13 +81,12 @@ pub async fn create_run(
                 "llm_provider_ids is only valid on inline runs",
             ));
         }
-        // Same-tenant/enabled/≤1-per-kind validation before creation;
-        // foreign or disabled ids 404, duplicate kinds 409. The PG store
-        // re-validates inside the creation transaction.
-        state
-            .llm_provider_store
-            .validate_run_llm_providers(&auth, &llm_provider_ids)
-            .await?;
+        // No pre-validation here: the PG store validates same-tenant /
+        // enabled / ≤1-per-kind inside the idempotent creation
+        // transaction, after the replay lookup. A pre-check would break
+        // idempotent retries (404) if a provider was deleted/disabled
+        // after the original creation, and races with concurrent
+        // deletion (raw FK 500).
     }
 
     let outcome = state

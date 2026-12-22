@@ -58,6 +58,29 @@ struct KindRow {
     enabled: bool,
 }
 
+/// Pure validation over fetched `KindRow`s: every requested id is present
+/// and enabled, kinds are unique. Output preserves input order.
+fn validate_conn_rows(
+    llm_provider_ids: &[Uuid],
+    rows: Vec<KindRow>,
+) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
+    let by_id: HashMap<Uuid, KindRow> = rows.into_iter().map(|r| (r.id, r)).collect();
+    let mut seen_kinds: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(llm_provider_ids.len());
+    for id in llm_provider_ids {
+        let Some(row) = by_id.get(id).filter(|r| r.enabled) else {
+            return Err(StoreError::LlmProviderNotFound(*id));
+        };
+        if !seen_kinds.insert(row.kind.clone()) {
+            return Err(StoreError::LlmProviderConflict {
+                reason: format!("multiple `{}` LLM providers selected", row.kind),
+            });
+        }
+        out.push((*id, parse_llm_kind("llm_providers", &row.kind)?));
+    }
+    Ok(out)
+}
+
 fn into_binding(row: &BindingRow) -> Result<LlmProviderBinding, StoreError> {
     Ok(LlmProviderBinding {
         llm_provider_id: row.llm_provider_id,
@@ -336,21 +359,34 @@ impl PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        let by_id: HashMap<Uuid, KindRow> = rows.into_iter().map(|r| (r.id, r)).collect();
-        let mut seen_kinds: HashSet<String> = HashSet::new();
-        let mut out = Vec::with_capacity(llm_provider_ids.len());
-        for id in llm_provider_ids {
-            let Some(row) = by_id.get(id).filter(|r| r.enabled) else {
-                return Err(StoreError::LlmProviderNotFound(*id));
-            };
-            if !seen_kinds.insert(row.kind.clone()) {
-                return Err(StoreError::LlmProviderConflict {
-                    reason: format!("multiple `{}` LLM providers selected", row.kind),
-                });
-            }
-            out.push((*id, parse_llm_kind("llm_providers", &row.kind)?));
+        validate_conn_rows(llm_provider_ids, rows)
+    }
+
+    /// Transactional variant used inside the idempotent run-creation
+    /// transaction (after the replay lookup, so a deleted/disabled
+    /// provider cannot break idempotent retries). `FOR SHARE` holds the
+    /// provider rows against concurrent delete/disable until commit, so
+    /// the subsequent `run_llm_providers` insert cannot hit a raw FK
+    /// `23503` from a concurrent deletion.
+    pub(crate) async fn validate_conn_ids_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+        llm_provider_ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
+        if llm_provider_ids.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let rows = sqlx::query_as::<_, KindRow>(
+            "SELECT id, kind, enabled FROM llm_providers \
+             WHERE tenant_id = $1 AND id = ANY($2) FOR SHARE",
+        )
+        .bind(tenant_id)
+        .bind(llm_provider_ids)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        validate_conn_rows(llm_provider_ids, rows)
     }
 
     pub(crate) async fn attach_run_llm_providers_impl(
@@ -360,10 +396,10 @@ impl PgStore {
         llm_provider_ids: &[Uuid],
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let validated = self
-            .validate_conn_ids(auth.tenant_id, llm_provider_ids)
-            .await?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let validated = self
+            .validate_conn_ids_tx(&mut tx, auth.tenant_id, llm_provider_ids)
+            .await?;
         self.insert_run_llm_providers_tx(&mut tx, auth.tenant_id, run_id, &validated, now)
             .await?;
         tx.commit().await.map_err(map_sqlx_err)

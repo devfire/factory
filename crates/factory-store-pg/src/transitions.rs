@@ -273,10 +273,31 @@ pub(crate) async fn apply_run_metrics_tx(
 
     // Spend-ceiling ledger (issue #52 Phase 2): debit each pinned
     // connection's known cost atomically with the run debit above.
-    for (connection_id, cost) in &metrics.llm_debits {
-        if cost.is_zero() {
-            continue;
+    // Sort by `connection_id` and aggregate duplicates first, so
+    // concurrent completions cannot deadlock on `(A, B)` vs `(B, A)`
+    // `llm_providers` row locks (and a repeated connection is debited
+    // in a single UPDATE).
+    let mut debits: Vec<(uuid::Uuid, CostUsd)> = metrics
+        .llm_debits
+        .iter()
+        .copied()
+        .filter(|(_, cost)| !cost.is_zero())
+        .collect();
+    debits.sort_by_key(|(connection_id, _)| *connection_id);
+    let mut aggregated: Vec<(uuid::Uuid, CostUsd)> = Vec::with_capacity(debits.len());
+    for (connection_id, cost) in debits {
+        if let Some((last_id, total)) = aggregated.last_mut()
+            && *last_id == connection_id
+        {
+            *total = total.checked_add(cost).ok_or_else(|| StoreError::Backend {
+                message: format!("llm debit overflow for connection {connection_id}"),
+                source: None,
+            })?;
+        } else {
+            aggregated.push((connection_id, cost));
         }
+    }
+    for (connection_id, cost) in &aggregated {
         sqlx::query(
             "UPDATE llm_providers \
              SET spent_micros_usd = spent_micros_usd + $1, updated_at = $3 \
