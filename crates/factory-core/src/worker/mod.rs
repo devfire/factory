@@ -76,6 +76,10 @@ pub(super) struct WorkerDeps {
     /// worker holds no decryption ring — stored-secret connections then
     /// resolve to nothing and tasks fail closed.
     pub(super) llm: Option<Arc<llm_credentials::LlmExecutionDeps>>,
+    /// Tenant skill store for resolving run skill snapshots at task
+    /// start; `None` fails closed for tasks that request skills and
+    /// mounts nothing for tasks that omit them.
+    pub(super) skills: Option<Arc<dyn crate::ports::SkillStore>>,
 }
 
 /// Active-active task-claiming worker loop.
@@ -100,8 +104,17 @@ impl Worker {
                 harness,
                 clock,
                 llm: None,
+                skills: None,
             },
         }
+    }
+
+    /// Enables tenant skill resolution at task start from the run's
+    /// creation-time snapshot.
+    #[must_use]
+    pub fn with_skill_store(mut self, skills: Arc<dyn crate::ports::SkillStore>) -> Self {
+        self.deps.skills = Some(skills);
+        self
     }
 
     /// Enables tenant LLM credential resolution at task start (issue #52

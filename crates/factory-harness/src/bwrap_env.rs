@@ -94,12 +94,14 @@ mod tests {
             publish_revision_ref: None,
             change_request: None,
             llm_credentials: Vec::new(),
+            skills: Vec::new(),
         };
         let cmd = build_bwrap_command(
             &BubblewrapConfig::default(),
             &req,
             &["python3".to_owned(), "-m".to_owned(), "unittest".to_owned()],
             SandboxPaths {
+                skills_dir: None,
                 workspace_dir: Path::new("/tmp/ws"),
                 in_dir: Path::new("/tmp/in"),
                 out_dir: Path::new("/tmp/out"),

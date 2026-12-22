@@ -22,6 +22,8 @@ pub const MAX_ARTIFACT_REFS: usize = 32;
 pub const MAX_ARGV_LEN: usize = 64;
 pub const MAX_BRANCH_NAME_LEN: usize = 256;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 256;
+/// Maximum number of skill names one `omp_yolo` task may reference.
+pub const MAX_TASK_SKILLS: usize = 64;
 
 /// Returns whether `s` is a valid git branch name accepted by both DSL
 /// validation and the runtime forge broker.
@@ -396,6 +398,7 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
             prompt,
             model,
             llm_provider_ref,
+            skills,
             output_schema,
             inputs,
             outputs,
@@ -414,6 +417,9 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
             }
             if let Some(pin) = llm_provider_ref {
                 validate_llm_provider_ref(name, model, pin, issues);
+            }
+            if let Some(skill_names) = skills {
+                validate_task_skills(name, skill_names, issues);
             }
             if let Some(schema) = output_schema {
                 validate_text(name, "omp_yolo.output_schema", schema, issues);
@@ -481,6 +487,29 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
                     "state `{name}`: git_publish change_request_body exceeds 16384 bytes"
                 ));
             }
+        }
+    }
+}
+
+fn validate_task_skills(state_name: &str, skills: &[String], issues: &mut Vec<String>) {
+    if skills.len() > MAX_TASK_SKILLS {
+        issues.push(format!(
+            "state `{state_name}`: omp_yolo.skills has {} entries (maximum {MAX_TASK_SKILLS})",
+            skills.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for skill_name in skills {
+        if !crate::ast::is_valid_skill_name(skill_name) {
+            issues.push(format!(
+                "state `{state_name}`: omp_yolo.skills entry `{skill_name}` is not a valid \
+                 skill name (1..={} ASCII letters, digits, '-', '_' or '.')",
+                crate::ast::MAX_SKILL_NAME_LEN
+            ));
+        } else if !seen.insert(skill_name.as_str()) {
+            issues.push(format!(
+                "state `{state_name}`: omp_yolo.skills contains duplicate skill `{skill_name}`"
+            ));
         }
     }
 }

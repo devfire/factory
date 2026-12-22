@@ -210,6 +210,35 @@ impl SkillStore for PgStore {
         fetch_skill(&self.pool, auth.tenant_id, skill_id).await
     }
 
+    async fn load_run_skills(
+        &self,
+        tenant_id: Uuid,
+        run_id: RunId,
+    ) -> Result<Vec<SkillSnapshotEntry>, StoreError> {
+        let rows = sqlx::query_as::<_, SkillRow>(
+            "SELECT skill_id AS id, name, description, body, blob_id, created_at, created_at AS updated_at \
+             FROM run_skills WHERE tenant_id = $1 AND run_id = $2 ORDER BY name ASC, skill_id ASC",
+        )
+        .bind(tenant_id)
+        .bind(run_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let skill = Skill::from(row);
+                SkillSnapshotEntry {
+                    skill_id: skill.id,
+                    blob_id: skill.blob_id,
+                    name: skill.name,
+                    description: skill.description,
+                    body: skill.body,
+                }
+            })
+            .collect())
+    }
+
     async fn list_skills(&self, auth: &AuthContext, limit: u32) -> Result<Vec<Skill>, StoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_SKILLS_PAGE_QUERY));
         let rows = sqlx::query_as::<_, SkillRow>(
@@ -276,6 +305,86 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         Ok(())
+    }
+
+    /// Resolves a workflow's skill coverage to snapshot entries inside
+    /// the run-creation transaction. `FOR SHARE` on the skill rows keeps
+    /// a concurrent delete from surfacing as a raw FK failure on the
+    /// snapshot insert; explicit names that do not exist fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidSkill`] when an explicitly referenced
+    /// skill is absent or the tenant has more skills than the snapshot cap.
+    pub async fn resolve_run_snapshot_entries_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+        workflow: &factory_dsl::WorkflowDef,
+    ) -> Result<Vec<SkillSnapshotEntry>, StoreError> {
+        let requirements = factory_core::skill::snapshot_requirements(workflow);
+        if !requirements.all && requirements.names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = if requirements.all {
+            sqlx::query_as::<_, SkillRow>(
+                "SELECT id, name, description, body, blob_id, created_at, updated_at \
+                 FROM skills WHERE tenant_id = $1 ORDER BY name ASC, id ASC FOR SHARE",
+            )
+            .bind(tenant_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?
+        } else {
+            let names: Vec<String> = requirements.names.iter().cloned().collect();
+            sqlx::query_as::<_, SkillRow>(
+                "SELECT id, name, description, body, blob_id, created_at, updated_at \
+                 FROM skills WHERE tenant_id = $1 AND name = ANY($2) ORDER BY name ASC, id ASC FOR SHARE",
+            )
+            .bind(tenant_id)
+            .bind(&names)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?
+        };
+        let entries: Vec<SkillSnapshotEntry> = rows
+            .into_iter()
+            .map(|row| {
+                let skill = Skill::from(row);
+                SkillSnapshotEntry {
+                    skill_id: skill.id,
+                    blob_id: skill.blob_id,
+                    name: skill.name,
+                    description: skill.description,
+                    body: skill.body,
+                }
+            })
+            .collect();
+        if entries.len() > MAX_SNAPSHOT_SKILLS {
+            return Err(StoreError::InvalidSkill {
+                reason: format!(
+                    "tenant has {} skills, exceeding the run snapshot cap of {MAX_SNAPSHOT_SKILLS}",
+                    entries.len()
+                ),
+            });
+        }
+        if !requirements.all {
+            let missing: Vec<&str> = requirements
+                .names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !entries.iter().any(|e| &e.name == name))
+                .collect();
+            if !missing.is_empty() {
+                return Err(StoreError::InvalidSkill {
+                    reason: format!(
+                        "workflow references unknown skill(s): {}",
+                        missing.join(", ")
+                    ),
+                });
+            }
+        }
+        Ok(entries)
     }
 
     /// Deletes up to `limit` orphan `skill_blobs` rows (referenced by no

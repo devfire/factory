@@ -157,6 +157,65 @@ states:
 }
 
 #[test]
+fn omp_skills_parse_validate_and_reject_bad_refs() {
+    let with_skills = |skills: &str| {
+        format!(
+            r#"
+version: "1"
+name: skilled
+default_max_output_bytes: 1048576
+start_at: Plan
+states:
+  Plan:
+    type: task
+    action:
+      kind: omp_yolo
+      model: "anthropic/claude-sonnet-4-5"
+      prompt: "plan"
+      skills: {skills}
+    end: true
+"#
+        )
+    };
+    // Explicit list and explicit opt-out both validate.
+    let def = parse_and_validate(&with_skills(r#"["rust-testing", "juice"]"#)).unwrap();
+    let factory_dsl::StateDef::Task(task) = &def.states["Plan"] else {
+        panic!("Plan must be a task");
+    };
+    let factory_dsl::TaskAction::OmpYolo { skills, .. } = &task.action else {
+        panic!("Plan must be omp_yolo");
+    };
+    assert_eq!(
+        skills.as_deref(),
+        Some(["rust-testing".to_owned(), "juice".to_owned()].as_slice())
+    );
+    assert!(parse_and_validate(&with_skills("[]")).is_ok());
+
+    // Omitted skills stay `None` (mount-all semantics + stable hash).
+    let omitted = with_skills("[]").replace("      skills: []\n", "");
+    let def = parse_and_validate(&omitted).unwrap();
+    let factory_dsl::StateDef::Task(task) = &def.states["Plan"] else {
+        panic!("Plan must be a task");
+    };
+    let factory_dsl::TaskAction::OmpYolo { skills, .. } = &task.action else {
+        panic!("Plan must be omp_yolo");
+    };
+    assert_eq!(skills, &None);
+
+    // Duplicates, path-escaping names, and overlong lists are rejected.
+    let err = parse_and_validate(&with_skills(r#"["juice", "juice"]"#)).unwrap_err();
+    assert!(err.to_string().contains("duplicate"), "{err}");
+    let err = parse_and_validate(&with_skills(r#"["../etc"]"#)).unwrap_err();
+    assert!(err.to_string().contains("not a valid"), "{err}");
+    let many = (0..65)
+        .map(|i| format!("\"s{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let err = parse_and_validate(&with_skills(&format!("[{many}]"))).unwrap_err();
+    assert!(err.to_string().contains("maximum 64"), "{err}");
+}
+
+#[test]
 fn llm_provider_ref_must_be_well_formed_and_match_model_provider() {
     let pinned = |model: &str, pin: &str| {
         format!(

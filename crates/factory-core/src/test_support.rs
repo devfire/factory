@@ -150,6 +150,15 @@ define_stub_trait! {
             now: DateTime<Utc>,
         ) -> Result<(), StoreError>;
 
+        async fn record_attempt_skills(
+            &self,
+            attempt_id: crate::ids::AttemptId,
+            task_id: TaskId,
+            lease_owner: &WorkerId,
+            lease_epoch: LeaseEpoch,
+            skills: &[crate::skill::ResolvedSkillRef],
+        ) -> Result<(), StoreError>;
+
         async fn record_attempt_started(
             &self,
             task_id: TaskId,

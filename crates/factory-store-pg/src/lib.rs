@@ -157,6 +157,18 @@ impl RunStore for PgStore {
             .await
     }
 
+    async fn record_attempt_skills(
+        &self,
+        attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        skills: &[factory_core::skill::ResolvedSkillRef],
+    ) -> Result<(), StoreError> {
+        self.record_attempt_skills_impl(attempt_id, task_id, lease_owner, lease_epoch, skills)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn record_attempt_finished(
         &self,

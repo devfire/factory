@@ -275,6 +275,45 @@ impl PgStore {
         })
     }
 
+    pub(crate) async fn record_attempt_skills_impl(
+        &self,
+        attempt_id: factory_core::ids::AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: factory_core::ids::LeaseEpoch,
+        skills: &[factory_core::skill::ResolvedSkillRef],
+    ) -> Result<(), StoreError> {
+        let skills_json = serde_json::to_value(skills).map_err(|e| StoreError::Backend {
+            message: format!("attempt skills serialize failed: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+        // Same lease fencing as `record_attempt_finished`: a reclaimed
+        // attempt must not be overwritten by its previous owner.
+        let res = sqlx::query(
+            "UPDATE task_attempts a \
+             SET skills_json = $1 \
+             FROM workflow_tasks t \
+             WHERE a.id = $2 AND a.task_id = $3 AND a.status = 'running' \
+               AND t.id = a.task_id AND t.status = 'running' \
+               AND t.lease_owner = $4 AND t.lease_epoch = $5",
+        )
+        .bind(skills_json)
+        .bind(attempt_id.as_uuid())
+        .bind(task_id.as_uuid())
+        .bind(lease_owner.as_str())
+        .bind(lease_epoch.as_i64())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::StaleLease {
+                task_id,
+                expected: lease_epoch,
+            });
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn record_attempt_finished_impl(
         &self,

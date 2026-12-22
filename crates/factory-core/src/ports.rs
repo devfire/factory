@@ -314,6 +314,21 @@ pub trait RunStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
+    /// Records the resolved skills (`[{"name", "sha256"}]`) mounted for a
+    /// running attempt, fenced by `(lease_owner, lease_epoch)`. The
+    /// default implementation drops the audit record; durable stores
+    /// override it (the PG store persists `task_attempts.skills_json`).
+    async fn record_attempt_skills(
+        &self,
+        _attempt_id: crate::ids::AttemptId,
+        _task_id: TaskId,
+        _lease_owner: &WorkerId,
+        _lease_epoch: crate::ids::LeaseEpoch,
+        _skills: &[crate::skill::ResolvedSkillRef],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Atomically commits a fenced task completion, optional output revision,
     /// next task / approval gate / run finish, and appends `run_events`.
     async fn complete_task_fenced(
@@ -593,4 +608,12 @@ pub trait SkillStore: Send + Sync + 'static {
 
     /// Lists skills in the caller's tenant, name-ordered and page-bounded.
     async fn list_skills(&self, auth: &AuthContext, limit: u32) -> Result<Vec<Skill>, StoreError>;
+
+    /// Loads the immutable skill snapshot captured for `run_id` at run
+    /// creation, name-ordered. Empty when the run captured no skills.
+    async fn load_run_skills(
+        &self,
+        tenant_id: uuid::Uuid,
+        run_id: crate::ids::RunId,
+    ) -> Result<Vec<crate::skill::SkillSnapshotEntry>, StoreError>;
 }

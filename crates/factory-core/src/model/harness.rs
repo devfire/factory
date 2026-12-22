@@ -26,6 +26,10 @@ pub enum HarnessCommand {
         /// Resolution fails closed if the workflow's current binding for
         /// that kind is a different connection.
         llm_provider_ref: Option<String>,
+        /// Optional skill-name allowlist from the workflow DSL (`None` = all
+        /// snapshotted tenant skills, `Some([])` = none, `Some([...])` =
+        /// explicit allowlist resolved at task start).
+        skills: Option<Vec<String>>,
         max_cost_usd: CostUsd,
         max_time: Duration,
         output_schema: Option<String>,
@@ -73,6 +77,9 @@ pub struct HarnessRequest {
     /// when no connection is bound (the harness then fails closed unless
     /// deployment-global env credentials were explicitly trusted).
     pub llm_credentials: Vec<LlmCredentialOffer>,
+    /// Materialized tenant skills resolved from the run's creation-time
+    /// snapshot, mounted read-only under `/home/sandbox/.omp/agent/skills/`.
+    pub skills: Vec<crate::skill::MaterializedSkill>,
 }
 
 /// One tenant credential resolved for a single task grant. The secret is

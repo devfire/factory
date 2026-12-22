@@ -946,6 +946,215 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
       security:
       - bearer: []
+  /v1/skills:
+    get:
+      tags:
+      - skills
+      summary: List the caller's tenant skills (name-ordered).
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated or on storage failure.
+      operationId: list_skills
+      responses:
+        "200":
+          description: Own tenant's skills
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - skills
+      summary: Create a skill from a raw `SKILL.md` document (tenant admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
+        callers, `409` on a name conflict, or `422` on validation failure.
+      operationId: create_skill
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSkillApiRequest"
+        required: true
+      responses:
+        "201":
+          description: Created skill
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Skill name conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/skills/{id}":
+    get:
+      tags:
+      - skills
+      summary: Fetch one skill in the caller's tenant.
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated or `404` for absent
+        or cross-tenant ids.
+      operationId: get_skill
+      parameters:
+      - name: id
+        in: path
+        description: Skill UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Skill
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Skill not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - skills
+      summary: |-
+        Delete one skill in the caller's tenant (tenant admin only). Run
+        snapshots that captured it keep their own copy.
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
+        callers, or `404` for absent ids.
+      operationId: delete_skill
+      parameters:
+      - name: id
+        in: path
+        description: Skill UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Skill deleted
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Skill not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - skills
+      summary: Patch a skill's description and/or document (tenant admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
+        callers, `404` for absent ids, or `422` on validation failure.
+      operationId: patch_skill
+      parameters:
+      - name: id
+        in: path
+        description: Skill UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchSkillApiRequest"
+        required: true
+      responses:
+        "200":
+          description: Updated skill
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Skill not found in caller's tenant
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   "/v1/tenants/{tenant_id}/membership-audit":
     get:
       tags:
@@ -1916,6 +2125,17 @@ components:
           - "null"
           description: Inline workflow definition YAML (required when `workflow_id` is unset).
       additionalProperties: false
+    CreateSkillApiRequest:
+      type: object
+      description: |-
+        Create-skill request: the raw `SKILL.md` document. The store parses
+        and validates it, so API and Web UI share one validation path.
+      required:
+      - markdown
+      properties:
+        markdown:
+          type: string
+      additionalProperties: false
     CreateWorkflowApiRequest:
       type: object
       description: >-
@@ -2286,6 +2506,21 @@ components:
           format: int64
           description: Present-with-null clears the spend ceiling.
       additionalProperties: false
+    PatchSkillApiRequest:
+      type: object
+      description: |-
+        Patch-skill request: `description` replaces the description, `markdown`
+        replaces the document (its frontmatter name must stay the same).
+      properties:
+        description:
+          type:
+          - string
+          - "null"
+        markdown:
+          type:
+          - string
+          - "null"
+      additionalProperties: false
     PlanResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}/plan`.
@@ -2602,6 +2837,42 @@ components:
             enum:
             - timed_out
       description: Wire representation of `RunStatus`.
+    SkillListResponse:
+      type: object
+      description: List of the caller's tenant skills, name-ordered.
+      required:
+      - skills
+      properties:
+        skills:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillResponse"
+    SkillResponse:
+      type: object
+      description: One persisted skill, with its canonical rendered `SKILL.md`.
+      required:
+      - id
+      - name
+      - description
+      - markdown
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        description:
+          type: string
+        id:
+          type: string
+          format: uuid
+        markdown:
+          type: string
+        name:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
     TaskDiagnosticsResponse:
       type: object
       description: Compact diagnostic summary attached to each task in `GET /v1/runs/{run_id}`.
@@ -2988,3 +3259,5 @@ tags:
   description: Authenticated caller identity (user, tenant, role)
 - name: llm-providers
   description: Per-tenant LLM provider connections, enrollment, and workflow bindings
+- name: skills
+  description: Tenant-scoped Markdown skills mounted into omp tasks

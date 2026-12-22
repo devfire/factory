@@ -48,8 +48,8 @@ use utoipa_axum::routes;
 use crate::auth::{LoginAllowlist, require_bearer_auth};
 use crate::error::ApiError;
 use crate::handlers::{
-    approvals, artifacts, health, identity, llm_providers, runs, task_logs, workflow_revisions,
-    workflows,
+    approvals, artifacts, health, identity, llm_providers, runs, skills, task_logs,
+    workflow_revisions, workflows,
 };
 use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
@@ -275,6 +275,12 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(identity::me))
         .routes(routes!(identity::revoke_user_sessions))
         .routes(routes!(identity::list_membership_audit))
+        .routes(routes!(skills::list_skills, skills::create_skill))
+        .routes(routes!(
+            skills::get_skill,
+            skills::patch_skill,
+            skills::delete_skill
+        ))
         .routes(routes!(handlers::llm_enroll::enroll_llm_provider))
         .routes(routes!(llm_providers::list_llm_providers))
         .routes(routes!(llm_providers::get_llm_provider))

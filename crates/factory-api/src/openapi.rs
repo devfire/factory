@@ -3,18 +3,18 @@ use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
-    CreateRunApiRequest, CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest,
-    DecideApprovalApiRequest, DisconnectLlmProviderResponse, EnrollLlmProviderRequest,
-    EventListResponse, EventResponse, HealthResponse, JsonPreviewResponse,
-    LlmProviderBindingResponse, LlmProviderListResponse, LlmProviderResponse, MeResponse,
-    MembershipAuditEventResponse, NodePositionDto, PatchLlmProviderRequest, PlanResponse,
-    ReplaceWorkflowLlmBindingsRequest, RevokeSessionsResponse, RunDetailResponse, RunLimitsApiDto,
-    RunLimitsResponse, RunListResponse, RunResponse, RunStatusResponse, TaskDiagnosticsResponse,
-    TaskLogKind, TaskLogListResponse, TaskLogMetadataResponse, TaskResponse,
-    UpdateWorkflowMetadataApiRequest, ValidateWorkflowApiRequest, ValidateWorkflowApiResponse,
-    ViewportDto, WorkflowDetailResponse, WorkflowLayoutDto, WorkflowListResponse,
-    WorkflowLlmBindingsResponse, WorkflowResponse, WorkflowRevisionListResponse,
-    WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
+    CreateRunApiRequest, CreateSkillApiRequest, CreateWorkflowApiRequest,
+    CreateWorkflowRevisionApiRequest, DecideApprovalApiRequest, DisconnectLlmProviderResponse,
+    EnrollLlmProviderRequest, EventListResponse, EventResponse, HealthResponse,
+    JsonPreviewResponse, LlmProviderBindingResponse, LlmProviderListResponse, LlmProviderResponse,
+    MeResponse, MembershipAuditEventResponse, NodePositionDto, PatchLlmProviderRequest,
+    PatchSkillApiRequest, PlanResponse, ReplaceWorkflowLlmBindingsRequest, RevokeSessionsResponse,
+    RunDetailResponse, RunLimitsApiDto, RunLimitsResponse, RunListResponse, RunResponse,
+    RunStatusResponse, SkillListResponse, SkillResponse, TaskDiagnosticsResponse, TaskLogKind,
+    TaskLogListResponse, TaskLogMetadataResponse, TaskResponse, UpdateWorkflowMetadataApiRequest,
+    ValidateWorkflowApiRequest, ValidateWorkflowApiResponse, ViewportDto, WorkflowDetailResponse,
+    WorkflowLayoutDto, WorkflowListResponse, WorkflowLlmBindingsResponse, WorkflowResponse,
+    WorkflowRevisionListResponse, WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
 };
 use crate::error::ProblemDetails;
 
@@ -87,6 +87,10 @@ impl Modify for SecurityAddon {
         WorkflowDetailResponse,
         ProblemDetails,
         EnrollLlmProviderRequest,
+        CreateSkillApiRequest,
+        PatchSkillApiRequest,
+        SkillResponse,
+        SkillListResponse,
         LlmProviderResponse,
         LlmProviderListResponse,
         PatchLlmProviderRequest,
@@ -106,6 +110,7 @@ impl Modify for SecurityAddon {
         (name = "workflows", description = "First-class revisioned workflows, DSL validation, and canonical hashing"),
         (name = "identity", description = "Authenticated caller identity (user, tenant, role)"),
         (name = "llm-providers", description = "Per-tenant LLM provider connections, enrollment, and workflow bindings"),
+        (name = "skills", description = "Tenant-scoped Markdown skills mounted into omp tasks"),
     )
 )]
 pub struct ApiDoc;

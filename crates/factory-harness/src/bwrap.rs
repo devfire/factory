@@ -260,7 +260,7 @@ impl BubblewrapRunner {
                 .execute_git_publish(&req, &workspace_dir, git_auth.as_ref(), deadline, cancel)
                 .await;
         } else {
-            resolve_sandbox_command(&req.command)?
+            resolve_sandbox_command(&req)?
         };
 
         // Fail fast before spawning `bwrap` if the deadline/cancel already hit.
@@ -273,6 +273,7 @@ impl BubblewrapRunner {
         let mut session = self
             .setup_proxy_session(&req, &scratch_dir, deadline)
             .await?;
+        let skills_dir = (!req.skills.is_empty()).then(|| scratch_dir.join("skills"));
         let mut cmd = build_bwrap_command(
             &self.config,
             &req,
@@ -283,6 +284,7 @@ impl BubblewrapRunner {
                 out_dir: &out_dir,
                 proxy_socket_host_path: session.proxy_socket_host_path.as_deref(),
                 models_yml_path: session.models_yml_path.as_deref(),
+                skills_dir: skills_dir.as_deref(),
             },
         );
 
@@ -400,6 +402,7 @@ pub(crate) struct SandboxPaths<'a> {
     pub(crate) out_dir: &'a Path,
     pub(crate) proxy_socket_host_path: Option<&'a Path>,
     pub(crate) models_yml_path: Option<&'a Path>,
+    pub(crate) skills_dir: Option<&'a Path>,
 }
 
 fn push_unique_secrets(target: &mut Vec<String>, values: impl IntoIterator<Item = String>) {
@@ -808,6 +811,13 @@ pub(crate) fn build_bwrap_command(
     if proxied && let Some(socket_path) = paths.proxy_socket_host_path {
         apply_proxy_bwrap_args(&mut cmd, config, socket_path, paths.models_yml_path);
     }
+    if let Some(skills_dir) = paths.skills_dir {
+        cmd.arg("--dir").arg("/home/sandbox/.omp");
+        cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
+        cmd.arg("--ro-bind")
+            .arg(skills_dir)
+            .arg("/home/sandbox/.omp/agent/skills");
+    }
 
     cmd.arg("--");
     if proxied {
@@ -870,6 +880,36 @@ async fn prepare_sandbox_dirs_and_checkout(
         })
         .await
         .map_err(|e| ws_err(format!("failed to write input files: {e}"), true))??;
+    }
+    if !req.skills.is_empty() {
+        // Skill names are validated at skill creation (single safe path
+        // component); re-check here so a name can never escape the
+        // skills dir even if a future caller bypasses that validation.
+        let skills_dir = in_dir
+            .parent()
+            .map(|p| p.join("skills"))
+            .ok_or_else(|| ws_err("skills dir has no parent".to_owned(), true))?;
+        let skills = req.skills.clone();
+        tokio::task::spawn_blocking(move || {
+            for skill in &skills {
+                let name = std::path::Path::new(&skill.name);
+                let mut components = name.components();
+                let single_normal =
+                    matches!(components.next(), Some(std::path::Component::Normal(_)))
+                        && components.next().is_none();
+                if !single_normal {
+                    return Err(ws_err(format!("unsafe skill name `{}`", skill.name), true));
+                }
+                let dir = skills_dir.join(&skill.name);
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| ws_err(format!("failed to create skill dir: {e}"), true))?;
+                std::fs::write(dir.join("SKILL.md"), &skill.skill_md)
+                    .map_err(|e| ws_err(format!("failed to write skill file: {e}"), true))?;
+            }
+            Ok::<_, HarnessError>(())
+        })
+        .await
+        .map_err(|e| ws_err(format!("failed to write skill files: {e}"), true))??;
     }
     Ok(())
 }
@@ -1215,9 +1255,9 @@ fn apply_proxy_bwrap_args(
 }
 
 fn resolve_sandbox_command(
-    command: &HarnessCommand,
+    req: &HarnessRequest,
 ) -> Result<(Vec<String>, factory_core::model::OutputByteLimit), HarnessError> {
-    match command {
+    match &req.command {
         HarnessCommand::OmpYolo {
             prompt,
             model,
@@ -1234,6 +1274,10 @@ fn resolve_sandbox_command(
                 *max_cost_usd,
                 *max_time,
                 output_schema.as_deref(),
+                &req.skills
+                    .iter()
+                    .map(|s| format!("/home/sandbox/.omp/agent/skills/{}/SKILL.md", s.name))
+                    .collect::<Vec<_>>(),
             ),
             *max_output_bytes,
         )),
@@ -1698,6 +1742,7 @@ mod tests {
             publish_revision_ref: None,
             change_request: None,
             llm_credentials: Vec::new(),
+            skills: Vec::new(),
         };
         let cmd = build_bwrap_command(
             &BubblewrapConfig::default(),
@@ -1709,6 +1754,7 @@ mod tests {
                 out_dir: Path::new("/tmp/out"),
                 proxy_socket_host_path: Some(Path::new("/tmp/proxy.sock")),
                 models_yml_path: None,
+                skills_dir: None,
             },
         );
         let args: Vec<&str> = cmd
@@ -1801,6 +1847,7 @@ mod tests {
             publish_revision_ref: Some(target_ref.clone()),
             change_request: None,
             llm_credentials: Vec::new(),
+            skills: Vec::new(),
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let outcome = runner
@@ -1913,6 +1960,7 @@ mod tests {
             publish_revision_ref: None,
             change_request: None,
             llm_credentials: Vec::new(),
+            skills: Vec::new(),
         };
         let cmd = build_bwrap_command(
             &BubblewrapConfig::default(),
@@ -1924,6 +1972,7 @@ mod tests {
                 out_dir: Path::new("/tmp/out"),
                 proxy_socket_host_path: None,
                 models_yml_path: None,
+                skills_dir: None,
             },
         );
         assert!(cmd.get_kill_on_drop());

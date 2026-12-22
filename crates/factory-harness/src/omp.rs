@@ -3,6 +3,10 @@ use serde::Deserialize;
 use std::time::Duration;
 
 /// Builds the argument vector for headless `omp` YOLO execution inside `bwrap`.
+///
+/// Always passes `--no-skills` to disable workspace/implicit skill
+/// discovery, followed by one `--skill <path>` per explicitly mounted
+/// tenant skill.
 #[must_use]
 pub fn build_omp_yolo_argv(
     omp_sandbox_path: &str,
@@ -11,6 +15,7 @@ pub fn build_omp_yolo_argv(
     max_cost_usd: CostUsd,
     max_time: Duration,
     output_schema: Option<&str>,
+    skill_paths: &[String],
 ) -> Vec<String> {
     let mut argv = vec![
         omp_sandbox_path.to_owned(),
@@ -19,11 +24,16 @@ pub fn build_omp_yolo_argv(
         "--mode=json".to_owned(),
         "--no-pty".to_owned(),
         "--no-session".to_owned(),
+        "--no-skills".to_owned(),
         "--cwd=/workspace".to_owned(),
         format!("--max-cost={max_cost_usd}"),
         format!("--max-time={}", max_time.as_secs().max(1)),
         format!("--model={model}"),
     ];
+    for skill_path in skill_paths {
+        argv.push("--skill".to_owned());
+        argv.push(skill_path.clone());
+    }
     if let Some(schema) = output_schema {
         argv.push(format!("--output-schema={schema}"));
         argv.push("--output-schema-mode=strict".to_owned());
@@ -349,6 +359,7 @@ mod tests {
             CostUsd::from_usd_whole(5),
             Duration::from_secs(300),
             None,
+            &[],
         );
         let sep_pos = argv.iter().position(|a| a == "--").unwrap();
         assert_eq!(argv[sep_pos + 1], "--sneaky-flag-looking-prompt");

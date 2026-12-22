@@ -9,9 +9,9 @@ pub mod validate;
 
 pub use ast::{
     CatchRule, ChoiceCondition, ChoiceRule, ChoiceState, FACTORY_MAX_OUTPUT_BYTES, FailState,
-    IdempotencyMode, NetworkPolicy, OutputByteLimit, PassState, RetryRule, SUPPORTED_VERSION,
-    StateDef, SucceedState, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
-    WorkspaceAccess,
+    IdempotencyMode, MAX_SKILL_NAME_LEN, NetworkPolicy, OutputByteLimit, PassState, RetryRule,
+    SUPPORTED_VERSION, StateDef, SucceedState, TaskAction, TaskState, WaitForApprovalState,
+    WorkflowDef, WorkspaceAccess, is_valid_skill_name,
 };
 pub use choice::{eval_choice, eval_condition, resolve_path};
 pub use env::{
@@ -25,6 +25,6 @@ pub use parser::{
 };
 pub use serialize::to_yaml;
 pub use validate::{
-    explicit_model_provider, is_valid_branch, is_valid_relative_artifact_path, is_valid_state_name,
-    validate, validate_existing,
+    MAX_TASK_SKILLS, explicit_model_provider, is_valid_branch, is_valid_relative_artifact_path,
+    is_valid_state_name, validate, validate_existing,
 };

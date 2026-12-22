@@ -412,7 +412,8 @@ fn build_worker(
     // wired, a missing source leg fails closed per connection shape
     // (`CompositeCredentialSource`) and pinned tasks fail in
     // `llm_credentials::plan`.
-    worker = worker.with_llm_execution(store, llm.ring, llm.federated_source);
+    worker = worker.with_llm_execution(store.clone(), llm.ring, llm.federated_source);
+    worker = worker.with_skill_store(store);
     Ok((worker, wid))
 }
 

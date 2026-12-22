@@ -2,6 +2,7 @@ mod identity;
 mod llm;
 mod requests;
 mod responses;
+mod skills;
 mod task_logs;
 mod workflows;
 
@@ -11,6 +12,7 @@ pub use llm::{
     LlmProviderListResponse, LlmProviderResponse, PatchLlmProviderRequest,
     ReplaceWorkflowLlmBindingsRequest, WorkflowLlmBindingsResponse, json_contains_nul,
 };
+pub use skills::{CreateSkillApiRequest, PatchSkillApiRequest, SkillListResponse, SkillResponse};
 
 pub use requests::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT,

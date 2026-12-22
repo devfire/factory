@@ -102,6 +102,12 @@ impl PgStore {
 
         let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&workflow_yaml)?;
         let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
+        // Resolve tenant skills inside the creation transaction so the
+        // snapshot below captures exactly what the workflow referenced
+        // (or every tenant skill when a task omits `skills`).
+        let skill_entries = self
+            .resolve_run_snapshot_entries_tx(tx, auth.tenant_id, &workflow)
+            .await?;
 
         let run_id = RunId::new();
         let wall_clock_deadline_at = checked_deadline(
@@ -155,6 +161,9 @@ impl PgStore {
             now,
         )
         .await?;
+
+        self.snapshot_run_skills_tx(tx, auth.tenant_id, run_id, &skill_entries, now)
+            .await?;
 
         let base_rev_id = RevisionId::new();
         sqlx::query(

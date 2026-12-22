@@ -125,6 +125,23 @@ pub enum NetworkPolicy {
     Enabled,
 }
 
+/// Maximum length of a skill name referenced by an `omp_yolo` task.
+pub const MAX_SKILL_NAME_LEN: usize = 128;
+
+/// Returns whether `s` is a valid tenant skill name, mirroring the
+/// `factory-core` skill-name rules (ASCII letters/digits plus `-`, `_`,
+/// `.`; never `.`/`..`), so a referenced name is always a safe single
+/// path component when materialized as `<name>/SKILL.md`.
+#[must_use]
+pub fn is_valid_skill_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= MAX_SKILL_NAME_LEN
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// The provider kind named by a well-formed LLM provider ref
 /// (`<kind>-<12 lowercase hex>`), or `None` when the shape is wrong.
 /// The kind segment is lowercase ASCII letters (every provider kind).
@@ -163,6 +180,15 @@ pub enum TaskAction {
         /// fails the task closed instead of silently billing the new one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         llm_provider_ref: Option<String>,
+        /// Optional list of tenant skill names to mount into `omp`.
+        /// - `None` (omitted): mount all tenant skills captured in the run snapshot.
+        /// - `Some([])`: mount no skills (explicit opt-out).
+        /// - `Some([...])`: mount only those skills (validated at run creation;
+        ///   fails closed at task start if absent from the run snapshot).
+        ///
+        /// Skipped when unset so existing workflow canonical hashes remain unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skills: Option<Vec<String>>,
         #[serde(default)]
         output_schema: Option<String>,
         #[serde(default)]

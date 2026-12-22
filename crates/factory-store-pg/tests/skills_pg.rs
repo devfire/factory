@@ -131,30 +131,20 @@ async fn skill_crud_rbac_bounds_snapshot_and_prune(pool: PgPool) {
         .await
         .unwrap()
         .into_inner();
-    let mut tx = store.pool().begin().await.unwrap();
-    store
-        .snapshot_run_skills_tx(
-            &mut tx,
-            admin.tenant_id,
-            run.id,
-            &[SkillSnapshotEntry {
-                skill_id: skill.id,
-                blob_id: skill.blob_id,
-                name: skill.name.clone(),
-                description: skill.description.clone(),
-                body: skill.body.clone(),
-            }],
-            now,
-        )
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
+    // The walking-skeleton tasks omit `skills`, so run creation itself
+    // captured every tenant skill (just `demo-skill` at this point).
     let snap_count: i64 = sqlx::query_scalar("SELECT count(*) FROM run_skills WHERE run_id = $1")
         .bind(run.id.as_uuid())
         .fetch_one(store.pool())
         .await
         .unwrap();
     assert_eq!(snap_count, 1);
+    let loaded = store
+        .load_run_skills(admin.tenant_id, run.id)
+        .await
+        .unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].name, "demo-skill");
 
     // Oversize snapshots are rejected before any insert.
     let oversize = vec![
@@ -193,4 +183,95 @@ async fn skill_crud_rbac_bounds_snapshot_and_prune(pool: PgPool) {
     store.delete_skill(&admin, other.id, now).await.unwrap();
     let pruned_orphan = store.prune_skill_blobs(500).await.unwrap();
     assert_eq!(pruned_orphan, 1);
+}
+
+const SKILLED_WF: &str = "version: \"1\"\nname: skilled\ndefault_max_output_bytes: 1048576\nstart_at: Plan\nstates:\n  Plan:\n    type: task\n    action:\n      kind: omp_yolo\n      model: \"anthropic/claude-sonnet-4-5\"\n      prompt: \"plan\"\n      skills: [\"demo-skill\"]\n    end: true\n";
+
+#[sqlx::test(migrations = "./migrations")]
+async fn run_creation_snapshots_explicit_skills_and_rejects_unknown(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let admin = test_auth(&store, TenantRole::Owner).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
+    let demo = store
+        .create_skill(
+            &admin,
+            &CreateSkillRequest {
+                markdown: SKILL_MD.to_owned(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .create_skill(
+            &admin,
+            &CreateSkillRequest {
+                markdown: "---\nname: unreferenced\n---\nunused\n".to_owned(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let req = CreateRunRequest {
+        workflow: RunWorkflowSource::Inline {
+            workflow_name: "skilled".to_owned(),
+            workflow_yaml: SKILLED_WF.to_owned(),
+        },
+        repo_url: "/tmp/repo".to_owned(),
+        base_commit_sha: "abc1234".to_owned(),
+        prompt: "Use the skill".to_owned(),
+        verify_command: vec![],
+        limits: RunLimits::default(),
+    };
+    let run = store
+        .create_run_idempotent(
+            &admin,
+            &IdempotencyKey::parse("skilled-run-1").unwrap(),
+            &req,
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Only the referenced skill is captured, not the whole tenant list.
+    let loaded = store
+        .load_run_skills(admin.tenant_id, run.id)
+        .await
+        .unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].skill_id, demo.id);
+    assert_eq!(loaded[0].name, "demo-skill");
+
+    // The snapshot is immutable: deleting the skill leaves the copy intact.
+    store.delete_skill(&admin, demo.id, now).await.unwrap();
+    let loaded = store
+        .load_run_skills(admin.tenant_id, run.id)
+        .await
+        .unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert!(loaded[0].body.contains("Body."));
+
+    // Unknown explicit names fail run creation closed.
+    let bad_req = CreateRunRequest {
+        workflow: RunWorkflowSource::Inline {
+            workflow_name: "skilled".to_owned(),
+            workflow_yaml: SKILLED_WF.replace("demo-skill", "ghost-skill"),
+        },
+        ..req
+    };
+    let err = store
+        .create_run_idempotent(
+            &admin,
+            &IdempotencyKey::parse("skilled-run-2").unwrap(),
+            &bad_req,
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StoreError::InvalidSkill { reason } if reason.contains("ghost-skill")),
+        "{err}"
+    );
 }

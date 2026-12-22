@@ -27,6 +27,10 @@ pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 1024;
 pub const MAX_SKILLS_PAGE_QUERY: u32 = 200;
 /// Maximum number of skills captured in one run snapshot.
 pub const MAX_SNAPSHOT_SKILLS: usize = 64;
+/// Maximum number of skills mounted into one `omp` task.
+pub const MAX_MOUNTED_SKILLS: usize = 64;
+/// Maximum total rendered `SKILL.md` bytes mounted into one `omp` task.
+pub const MAX_TOTAL_MOUNTED_SKILL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors returned by [`parse_skill_markdown`] and [`render_skill_md`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -44,6 +48,8 @@ pub enum SkillError {
     InvalidName(String),
     #[error("invalid skill description: {0}")]
     InvalidDescription(String),
+    #[error("requested skill(s) not present in run snapshot: {0}")]
+    NotInSnapshot(String),
 }
 
 impl From<SkillError> for crate::error::StoreError {
@@ -141,6 +147,106 @@ pub struct SkillSnapshotEntry {
     pub name: String,
     pub description: String,
     pub body: String,
+}
+
+/// A skill rendered to canonical `SKILL.md`, ready to materialize into a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedSkill {
+    pub name: String,
+    pub skill_md: String,
+}
+
+/// Audit reference to one mounted skill (`{"name", "sha256"}` of the
+/// rendered `SKILL.md`, matching the content-addressed blob digest).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSkillRef {
+    pub name: String,
+    pub sha256: crate::ids::Sha256Hex,
+}
+
+impl From<&MaterializedSkill> for ResolvedSkillRef {
+    fn from(skill: &MaterializedSkill) -> Self {
+        Self {
+            name: skill.name.clone(),
+            sha256: crate::ids::Sha256Hex::digest_bytes(skill.skill_md.as_bytes()),
+        }
+    }
+}
+
+/// Renders one snapshot entry to its canonical `SKILL.md` form.
+///
+/// # Errors
+///
+/// Returns [`SkillError`] when rendering fails.
+pub fn materialize_snapshot_entry(
+    entry: &SkillSnapshotEntry,
+) -> Result<MaterializedSkill, SkillError> {
+    let skill_md = render_skill_md(&ParsedSkill {
+        name: entry.name.clone(),
+        description: entry.description.clone(),
+        body: entry.body.clone(),
+    })?;
+    Ok(MaterializedSkill {
+        name: entry.name.clone(),
+        skill_md,
+    })
+}
+
+/// Selects the skills for one task from the run's creation-time snapshot:
+/// `None` mounts every snapshotted skill, `Some([])` mounts none, and
+/// `Some(names)` mounts exactly those (fail closed when a name is absent).
+///
+/// # Errors
+///
+/// Returns [`SkillError::NotInSnapshot`] listing every requested name
+/// missing from the snapshot.
+pub fn select_task_skills(
+    requested: Option<&[String]>,
+    snapshot: &[SkillSnapshotEntry],
+) -> Result<Vec<SkillSnapshotEntry>, SkillError> {
+    let Some(names) = requested else {
+        return Ok(snapshot.to_vec());
+    };
+    let mut selected = Vec::with_capacity(names.len());
+    let mut missing = Vec::new();
+    for name in names {
+        if let Some(entry) = snapshot.iter().find(|e| &e.name == name) {
+            selected.push(entry.clone());
+        } else {
+            missing.push(name.as_str());
+        }
+    }
+    if missing.is_empty() {
+        Ok(selected)
+    } else {
+        Err(SkillError::NotInSnapshot(missing.join(", ")))
+    }
+}
+
+/// Skill coverage a workflow needs captured at run creation: `all` when
+/// any `omp_yolo` task omits `skills` (mount-everything semantics),
+/// otherwise the union of explicitly referenced names.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SnapshotRequirements {
+    pub all: bool,
+    pub names: std::collections::BTreeSet<String>,
+}
+
+/// Computes the [`SnapshotRequirements`] of a parsed workflow.
+#[must_use]
+pub fn snapshot_requirements(workflow: &factory_dsl::WorkflowDef) -> SnapshotRequirements {
+    let mut req = SnapshotRequirements::default();
+    for state in workflow.states.values() {
+        if let factory_dsl::StateDef::Task(task) = state
+            && let factory_dsl::TaskAction::OmpYolo { skills, .. } = &task.action
+        {
+            match skills {
+                None => req.all = true,
+                Some(names) => req.names.extend(names.iter().cloned()),
+            }
+        }
+    }
+    req
 }
 
 fn skill_parse_options() -> serde_saphyr::Options {
@@ -269,6 +375,59 @@ mod tests {
     use super::*;
 
     const DOC: &str = "---\nname: my-skill\ndescription: Does things\n---\n# Hello\n\nBody text.\n";
+
+    fn entry(name: &str) -> SkillSnapshotEntry {
+        SkillSnapshotEntry {
+            skill_id: SkillId::new(),
+            blob_id: Uuid::new_v4(),
+            name: name.to_owned(),
+            description: "demo".to_owned(),
+            body: format!("# {name}\n"),
+        }
+    }
+
+    #[test]
+    fn select_task_skills_none_all_explicit_and_missing() {
+        let snapshot = vec![entry("alpha"), entry("beta")];
+        assert_eq!(select_task_skills(None, &snapshot).unwrap().len(), 2);
+        assert!(select_task_skills(Some(&[]), &snapshot).unwrap().is_empty());
+        let picked = select_task_skills(Some(&["beta".to_owned()]), &snapshot).unwrap();
+        assert_eq!(picked[0].name, "beta");
+        let err = select_task_skills(
+            Some(&["beta".to_owned(), "nope".to_owned(), "gone".to_owned()]),
+            &snapshot,
+        )
+        .unwrap_err();
+        assert_eq!(err, SkillError::NotInSnapshot("nope, gone".to_owned()));
+    }
+
+    #[test]
+    fn materialized_skill_renders_canonical_md_and_ref_hashes_it() {
+        let materialized = materialize_snapshot_entry(&entry("alpha")).unwrap();
+        assert!(materialized.skill_md.contains("name: alpha"));
+        assert!(materialized.skill_md.contains("# alpha"));
+        let audit = ResolvedSkillRef::from(&materialized);
+        assert_eq!(audit.name, "alpha");
+        assert_eq!(
+            audit.sha256,
+            crate::ids::Sha256Hex::digest_bytes(materialized.skill_md.as_bytes())
+        );
+    }
+
+    #[test]
+    fn snapshot_requirements_distinguish_omitted_and_explicit() {
+        let yaml = "version: \"1\"\nname: wf\ndefault_max_output_bytes: 1024\nstart_at: A\nstates:\n  A:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"a\", skills: [\"alpha\"] }\n    next: B\n  B:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"b\" }\n    end: true\n";
+        let def = factory_dsl::parse_and_validate(yaml).unwrap();
+        let req = snapshot_requirements(&def);
+        assert!(req.all);
+        assert_eq!(req.names, ["alpha".to_owned()].into_iter().collect());
+
+        let yaml_explicit = yaml.replace(", prompt: \"b\" }", ", prompt: \"b\", skills: [] }");
+        let def = factory_dsl::parse_and_validate(&yaml_explicit).unwrap();
+        let req = snapshot_requirements(&def);
+        assert!(!req.all);
+        assert_eq!(req.names.len(), 1);
+    }
 
     #[test]
     fn parses_valid_document() {

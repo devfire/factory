@@ -13,6 +13,10 @@ use crate::model::{
     TaskAttempt, TaskStatus,
 };
 use crate::ports::ScheduleRetryTransition;
+use crate::skill::{
+    MAX_MOUNTED_SKILLS, MAX_TOTAL_MOUNTED_SKILL_BYTES, MaterializedSkill, ResolvedSkillRef,
+    materialize_snapshot_entry, select_task_skills,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_dsl::{TaskState, WorkflowDef};
 use std::sync::Arc;
@@ -276,7 +280,16 @@ pub(super) async fn execute_dsl_task_state(
 
     let effective_command = EffectiveCommand::from_harness_command(&req.command);
 
-    let outcome_res = match credential_error {
+    // Resolve tenant skills from the run's creation-time snapshot and
+    // record the audit refs before launching; failures funnel through
+    // the same harness-error channel as `credential_error` so a started
+    // attempt is never abandoned on error.
+    let preflight_error = match credential_error {
+        Some(herr) => Some(herr),
+        None => resolve_and_record_task_skills(deps, claimed, &attempt, &mut req).await,
+    };
+
+    let outcome_res = match preflight_error {
         Some(herr) => Err(herr),
         None => deps.harness.execute(req, deadline, exec_cancel).await,
     };
@@ -348,6 +361,125 @@ pub(super) async fn execute_dsl_task_state(
             .await
         }
     }
+}
+
+fn skill_launch_err(message: impl Into<String>) -> HarnessError {
+    HarnessError::new(HarnessErrorKind::LaunchFailed {
+        message: message.into(),
+        retryable: false,
+    })
+}
+
+/// Resolves skills for an `OmpYolo` task from the run's creation-time
+/// snapshot, enforces mount caps, materializes canonical `SKILL.md`
+/// documents, and records the resolved audit refs on the attempt. Only
+/// `OmpYolo` tasks mount skills; every failure is a non-retryable
+/// launch failure (missing skills/config cannot fix themselves).
+async fn resolve_and_record_task_skills(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    attempt: &TaskAttempt,
+    req: &mut crate::model::HarnessRequest,
+) -> Option<HarnessError> {
+    let HarnessCommand::OmpYolo { skills, .. } = &req.command else {
+        return None;
+    };
+    let requested = skills.clone();
+
+    let resolved: Vec<MaterializedSkill> = match &requested {
+        // Explicit opt-out mounts nothing even without a skill store.
+        Some(list) if list.is_empty() => Vec::new(),
+        Some(list) => {
+            let Some(store) = &deps.skills else {
+                return Some(skill_launch_err(format!(
+                    "task requested skills [{}] but worker has no skill store configured",
+                    list.join(", ")
+                )));
+            };
+            let snapshot = match store
+                .load_run_skills(claimed.tenant_id, claimed.run.id)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    return Some(skill_launch_err(format!(
+                        "failed to load run skill snapshot: {err}"
+                    )));
+                }
+            };
+            let entries = match select_task_skills(Some(list), &snapshot) {
+                Ok(entries) => entries,
+                Err(err) => return Some(skill_launch_err(err.to_string())),
+            };
+            let mut materialized = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                match materialize_snapshot_entry(entry) {
+                    Ok(skill) => materialized.push(skill),
+                    Err(err) => return Some(skill_launch_err(err.to_string())),
+                }
+            }
+            materialized
+        }
+        None => match &deps.skills {
+            Some(store) => match store
+                .load_run_skills(claimed.tenant_id, claimed.run.id)
+                .await
+            {
+                Ok(rows) => {
+                    let mut materialized = Vec::with_capacity(rows.len());
+                    for entry in &rows {
+                        match materialize_snapshot_entry(entry) {
+                            Ok(skill) => materialized.push(skill),
+                            Err(err) => return Some(skill_launch_err(err.to_string())),
+                        }
+                    }
+                    materialized
+                }
+                Err(err) => {
+                    return Some(skill_launch_err(format!(
+                        "failed to load run skill snapshot: {err}"
+                    )));
+                }
+            },
+            None => Vec::new(),
+        },
+    };
+
+    if resolved.len() > MAX_MOUNTED_SKILLS {
+        return Some(skill_launch_err(format!(
+            "resolved {} skills exceeds maximum of {MAX_MOUNTED_SKILLS} mounted skills per task",
+            resolved.len()
+        )));
+    }
+    let total_bytes: usize = resolved.iter().map(|s| s.skill_md.len()).sum();
+    if total_bytes > MAX_TOTAL_MOUNTED_SKILL_BYTES {
+        return Some(skill_launch_err(format!(
+            "resolved skills total {total_bytes} bytes exceeds maximum of {MAX_TOTAL_MOUNTED_SKILL_BYTES} bytes per task"
+        )));
+    }
+
+    let refs: Vec<ResolvedSkillRef> = resolved.iter().map(ResolvedSkillRef::from).collect();
+    // An empty resolution is the column default (`'[]'`); recording it
+    // would only add a fenced write (and break stub stores) for no audit gain.
+    if !refs.is_empty()
+        && let Err(err) = deps
+            .store
+            .record_attempt_skills(
+                attempt.id,
+                claimed.task.id,
+                &claimed.lease_owner,
+                claimed.lease_epoch,
+                &refs,
+            )
+            .await
+    {
+        return Some(skill_launch_err(format!(
+            "failed to record resolved attempt skills: {err}"
+        )));
+    }
+
+    req.skills = resolved;
+    None
 }
 
 /// Clamps the configured step timeout to the remaining wall-clock and
@@ -524,8 +656,239 @@ async fn handle_shutdown_cancellation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::test_claimed_task;
+    use crate::ids::{AttemptId, LeaseEpoch, TaskId};
+    use crate::model::{NetworkAccess, OutputByteLimit, WorkspaceMode};
+    use crate::ports::{HarnessRunner, SkillStore};
+    use crate::skill::{Skill, SkillId, SkillSnapshotEntry};
+    use crate::test_support::{FixedClock, StubArtifacts, StubRunStore, test_claimed_task};
+    use crate::worker::WorkerConfig;
+    use async_trait::async_trait;
     use chrono::Utc;
+    use std::sync::Mutex;
+
+    struct RecordingStore {
+        recorded: Mutex<Vec<Vec<ResolvedSkillRef>>>,
+    }
+
+    #[async_trait]
+    impl StubRunStore for RecordingStore {
+        async fn record_attempt_skills(
+            &self,
+            _: AttemptId,
+            _: TaskId,
+            _: &crate::ids::WorkerId,
+            _: LeaseEpoch,
+            skills: &[ResolvedSkillRef],
+        ) -> Result<(), StoreError> {
+            self.recorded.lock().unwrap().push(skills.to_vec());
+            Ok(())
+        }
+    }
+
+    struct FakeSkillStore {
+        snapshot: Vec<SkillSnapshotEntry>,
+    }
+
+    #[async_trait]
+    impl SkillStore for FakeSkillStore {
+        async fn create_skill(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &crate::skill::CreateSkillRequest,
+            _: DateTime<Utc>,
+        ) -> Result<Skill, StoreError> {
+            unimplemented!()
+        }
+        async fn patch_skill(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: SkillId,
+            _: &crate::skill::PatchSkillRequest,
+            _: DateTime<Utc>,
+        ) -> Result<Skill, StoreError> {
+            unimplemented!()
+        }
+        async fn delete_skill(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: SkillId,
+            _: DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+        async fn get_skill(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: SkillId,
+        ) -> Result<Skill, StoreError> {
+            unimplemented!()
+        }
+        async fn list_skills(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: u32,
+        ) -> Result<Vec<Skill>, StoreError> {
+            unimplemented!()
+        }
+        async fn load_run_skills(
+            &self,
+            _: uuid::Uuid,
+            _: crate::ids::RunId,
+        ) -> Result<Vec<SkillSnapshotEntry>, StoreError> {
+            Ok(self.snapshot.clone())
+        }
+    }
+
+    struct StubHarness;
+    #[async_trait]
+    impl HarnessRunner for StubHarness {
+        async fn execute(
+            &self,
+            _: crate::model::HarnessRequest,
+            _: Instant,
+            _: CancellationToken,
+        ) -> Result<crate::model::TaskOutcome, HarnessError> {
+            unimplemented!()
+        }
+    }
+
+    fn snapshot_entry(name: &str) -> SkillSnapshotEntry {
+        SkillSnapshotEntry {
+            skill_id: SkillId::new(),
+            blob_id: uuid::Uuid::new_v4(),
+            name: name.to_owned(),
+            description: "demo".to_owned(),
+            body: format!("# {name}\n"),
+        }
+    }
+
+    fn omp_request(skills: Option<Vec<String>>) -> crate::model::HarnessRequest {
+        crate::model::HarnessRequest {
+            run_id: crate::ids::RunId::new(),
+            task_id: TaskId::new(),
+            external_id: ExternalExecutionId::fresh(),
+            repo_url: "https://example.com/repo.git".to_owned(),
+            input_commit_or_ref: "abc1234".to_owned(),
+            workspace_mode: WorkspaceMode::ReadOnly,
+            network_access: NetworkAccess::Disabled,
+            command: HarnessCommand::OmpYolo {
+                prompt: "hi".to_owned(),
+                model: "anthropic/claude-sonnet-4-5".to_owned(),
+                llm_provider_ref: None,
+                skills,
+                max_cost_usd: CostUsd::from_usd_whole(5),
+                max_time: Duration::from_secs(60),
+                output_schema: None,
+                max_output_bytes: OutputByteLimit::try_new(1024).unwrap(),
+            },
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: None,
+            change_request: None,
+            llm_credentials: Vec::new(),
+            skills: Vec::new(),
+        }
+    }
+
+    fn test_deps(
+        store: Arc<RecordingStore>,
+        skills: Option<Arc<dyn SkillStore>>,
+    ) -> (WorkerDeps, ClaimedTask, TaskAttempt) {
+        let now = Utc::now();
+        let claimed = test_claimed_task(now);
+        let attempt = TaskAttempt {
+            id: AttemptId::new(),
+            task_id: claimed.task.id,
+            attempt_number: 1,
+            external_execution_id: ExternalExecutionId::fresh(),
+            status: crate::model::AttemptStatus::Running,
+            exit_code: None,
+            cost_usd: None,
+            error_kind: None,
+            started_at: now,
+            finished_at: None,
+        };
+        let deps = WorkerDeps {
+            config: WorkerConfig::default_for(claimed.lease_owner.clone()),
+            store,
+            artifacts: Arc::new(StubArtifacts),
+            harness: Arc::new(StubHarness),
+            clock: Arc::new(FixedClock(now)),
+            llm: None,
+            skills,
+        };
+        (deps, claimed, attempt)
+    }
+
+    #[tokio::test]
+    async fn explicit_skills_resolve_materialize_and_record() {
+        let store = Arc::new(RecordingStore {
+            recorded: Mutex::new(Vec::new()),
+        });
+        let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore {
+            snapshot: vec![snapshot_entry("alpha"), snapshot_entry("beta")],
+        });
+        let (deps, claimed, attempt) = test_deps(store.clone(), Some(skill_store));
+        let mut req = omp_request(Some(vec!["beta".to_owned()]));
+        let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req).await;
+        assert!(err.is_none());
+        assert_eq!(req.skills.len(), 1);
+        assert_eq!(req.skills[0].name, "beta");
+        assert!(req.skills[0].skill_md.contains("name: beta"));
+        let recorded = store.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0][0].name, "beta");
+        assert_eq!(
+            recorded[0][0].sha256,
+            crate::ids::Sha256Hex::digest_bytes(req.skills[0].skill_md.as_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_snapshot_skill_fails_closed_without_recording() {
+        let store = Arc::new(RecordingStore {
+            recorded: Mutex::new(Vec::new()),
+        });
+        let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore {
+            snapshot: vec![snapshot_entry("alpha")],
+        });
+        let (deps, claimed, attempt) = test_deps(store.clone(), Some(skill_store));
+        let mut req = omp_request(Some(vec!["nope".to_owned()]));
+        let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req)
+            .await
+            .expect("missing skill must fail");
+        assert!(err.to_string().contains("nope"), "{err}");
+        assert!(req.skills.is_empty());
+        assert!(store.recorded.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_opt_out_needs_no_skill_store() {
+        let store = Arc::new(RecordingStore {
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (deps, claimed, attempt) = test_deps(store, None);
+        let mut req = omp_request(Some(Vec::new()));
+        let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req).await;
+        assert!(err.is_none());
+        assert!(req.skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn omitted_skills_mount_whole_snapshot() {
+        let store = Arc::new(RecordingStore {
+            recorded: Mutex::new(Vec::new()),
+        });
+        let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore {
+            snapshot: vec![snapshot_entry("alpha"), snapshot_entry("beta")],
+        });
+        let (deps, claimed, attempt) = test_deps(store.clone(), Some(skill_store));
+        let mut req = omp_request(None);
+        let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req).await;
+        assert!(err.is_none());
+        assert_eq!(req.skills.len(), 2);
+        assert_eq!(store.recorded.lock().unwrap()[0].len(), 2);
+    }
 
     #[test]
     fn step_timeout_clamps_to_remaining_budgets() {
