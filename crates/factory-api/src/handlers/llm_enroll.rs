@@ -1,7 +1,8 @@
 //! Federation enrollment endpoint (issue #52 Phase 3): `POST
 //! /v1/llm-providers/{kind}/enroll` persists a secret-less connection
-//! from validated non-secret config (Bedrock `role_arn`/`region`/
-//! `external_id`). Interactive kinds enroll via `/auth/llm/{kind}/connect`
+//! from validated non-secret config (Bedrock `role_arn`/`region`; the
+//! confused-deputy `external_id` is server-generated here and callers
+//! may not supply one). Interactive kinds enroll via `/auth/llm/{kind}/connect`
 //! and are refused here.
 
 use axum::Json;
@@ -17,8 +18,8 @@ use crate::handlers::ApiJson;
 
 /// Enroll a federation connection (admin only): validates the kind's
 /// non-secret config and persists a secret-less connection row. `Bedrock`
-/// `config_json` (`role_arn`, `region`, `external_id`?) — an absent
-/// `external_id` is Factory-generated here.
+/// `config_json` (`role_arn`, `region`) — the Bedrock `external_id`
+/// is always Factory-generated here; a caller-supplied one is rejected.
 ///
 /// # Errors
 /// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
@@ -61,17 +62,27 @@ pub async fn enroll_llm_provider(
         )));
     }
     let mut config = body.config;
-    // Bedrock: Factory generates the confused-deputy external_id when
-    // the tenant did not supply one (their role trust policy must
-    // require the value returned in the enrolled config).
-    if kind.as_str() == LlmProviderKind::BEDROCK
-        && let Some(object) = config.as_object_mut()
-        && !object.contains_key("external_id")
-    {
-        object.insert(
-            "external_id".to_owned(),
-            serde_json::Value::String(format!("factory-{}", Uuid::new_v4().simple())),
-        );
+    // Bedrock: the confused-deputy `external_id` is server-owned and
+    // bound to this connection. A caller-supplied value would let a
+    // tenant admin impersonate another connection's `AssumeRole`
+    // (cross-tenant role assumption through Factory's shared caller
+    // identity), so it is rejected outright and always generated here
+    // (their role trust policy must require the returned value).
+    if kind.as_str() == LlmProviderKind::BEDROCK {
+        if config
+            .as_object()
+            .is_some_and(|object| object.contains_key("external_id"))
+        {
+            return Err(ApiError::unprocessable(
+                "bedrock `external_id` is server-generated and must not be supplied",
+            ));
+        }
+        if let Some(object) = config.as_object_mut() {
+            object.insert(
+                "external_id".to_owned(),
+                serde_json::Value::String(format!("factory-{}", Uuid::new_v4().simple())),
+            );
+        }
     }
     if json_contains_nul(&config) {
         return Err(ApiError::unprocessable(

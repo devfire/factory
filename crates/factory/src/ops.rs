@@ -250,14 +250,17 @@ fn configure_llm_providers(opts: &WorkerArgs, dev_loopback: bool) -> Result<LlmP
     // Bedrock federation (issue #52 Phase 3): the deployment AWS
     // identity allowed to AssumeRole tenant roles. Unset => federated
     // connections fail closed per task (no stored secret to decrypt).
-    let federated_source = sts_caller_from_env()?.map(|(caller, region)| {
-        info!(
-            region = %region,
-            "STS AssumeRole federation enabled for tenant Bedrock connections"
-        );
-        Arc::new(factory_harness::BedrockFederatedSource::new(caller, region))
-            as Arc<dyn CredentialSource>
-    });
+    let federated_source = sts_caller_from_env()?
+        .map(|(caller, region)| {
+            info!(
+                region = %region,
+                "STS AssumeRole federation enabled for tenant Bedrock connections"
+            );
+            factory_harness::BedrockFederatedSource::new(caller, region)
+                .context("invalid STS client configuration")
+                .map(|source| Arc::new(source) as Arc<dyn CredentialSource>)
+        })
+        .transpose()?;
 
     // Deployment-global env LLM keys (issue #52 Phase 2): only loaded
     // behind the explicit single-trusted-tenant opt-in (or loopback `dev`).
@@ -390,17 +393,25 @@ fn build_worker(
 /// (`FACTORY_AWS_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY` [/ `_SESSION_TOKEN`],
 /// region `FACTORY_AWS_REGION`, default `us-east-1`). Partial
 /// configuration is a hard error, never a silent half-identity.
-fn sts_caller_from_env()
--> anyhow::Result<Option<(factory_core::llm_bedrock::AwsCallerCredentials, String)>> {
+fn sts_caller_from_env() -> anyhow::Result<
+    Option<(
+        factory_core::llm_bedrock::AwsCallerCredentials,
+        factory_core::llm_bedrock::AwsRegion,
+    )>,
+> {
     let id = std::env::var("FACTORY_AWS_ACCESS_KEY_ID").ok();
     let secret = std::env::var("FACTORY_AWS_SECRET_ACCESS_KEY").ok();
     let token = std::env::var("FACTORY_AWS_SESSION_TOKEN").ok();
     match (id, secret) {
         (Some(id), Some(secret)) if !id.trim().is_empty() && !secret.trim().is_empty() => {
-            let region = std::env::var("FACTORY_AWS_REGION")
-                .ok()
-                .filter(|r| !r.trim().is_empty())
-                .unwrap_or_else(|| "us-east-1".to_owned());
+            let region = factory_core::llm_bedrock::AwsRegion::parse(
+                std::env::var("FACTORY_AWS_REGION")
+                    .ok()
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "us-east-1".to_owned())
+                    .as_str(),
+            )
+            .context("FACTORY_AWS_REGION is malformed")?;
             Ok(Some((
                 factory_core::llm_bedrock::AwsCallerCredentials::new(id, secret, token),
                 region,

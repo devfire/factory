@@ -29,7 +29,7 @@ pub struct BedrockAuth {
     pub access_key_id: String,
     pub secret_access_key: SecretString,
     pub session_token: Option<SecretString>,
-    pub region: String,
+    pub region: factory_core::llm_bedrock::AwsRegion,
 }
 
 impl std::fmt::Debug for BedrockAuth {

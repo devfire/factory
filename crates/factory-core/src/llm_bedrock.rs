@@ -31,15 +31,71 @@ fn invalid(reason: impl Into<String>) -> LlmLoginError {
     }
 }
 
+/// Validated AWS region (`^[a-z][a-z0-9-]{2,31}$`): the only form ever
+/// interpolated into an AWS HTTPS URL. Private field + fallible
+/// constructor, so a region string cannot be smuggled past validation
+/// (a value containing `.`, `@`, `#`, or `/` would otherwise redirect
+/// SigV4-signed requests to an unintended host).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AwsRegion(String);
+
+impl AwsRegion {
+    /// Validates `region` (`^[a-z][a-z0-9-]{2,31}$`).
+    ///
+    /// # Errors
+    /// [`LlmLoginError::InvalidResponse`] when malformed.
+    pub fn parse(region: &str) -> Result<Self, LlmLoginError> {
+        validate_region(region)?;
+        Ok(Self(region.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// AWS DNS suffix for this region's partition: `cn-` regions are
+    /// `aws-cn` (`amazonaws.com.cn`), everything else is `aws`
+    /// (`amazonaws.com`). GovCloud (`us-gov-*`) uses the standard suffix.
+    #[must_use]
+    pub fn dns_suffix(&self) -> &'static str {
+        if self.0.starts_with("cn-") {
+            "amazonaws.com.cn"
+        } else {
+            "amazonaws.com"
+        }
+    }
+}
+
+impl std::fmt::Display for AwsRegion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::ops::Deref for AwsRegion {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for AwsRegion {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Non-secret Bedrock enrollment config (`llm_providers.config_json`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BedrockConfig {
     pub role_arn: String,
-    pub region: String,
+    pub region: AwsRegion,
     /// Factory-generated confused-deputy token; the tenant's role trust
-    /// policy must require it. `None` only for hand-written rows — the
-    /// enroll endpoint generates one when absent.
-    pub external_id: Option<String>,
+    /// policy must require it. Server-owned and mandatory: enrollment
+    /// generates it (bound to the connection), callers may not supply
+    /// or clear it, and `AssumeRole` always presents it.
+    pub external_id: String,
 }
 
 #[derive(Deserialize)]
@@ -47,8 +103,7 @@ pub struct BedrockConfig {
 struct RawBedrockConfig {
     role_arn: String,
     region: String,
-    #[serde(default)]
-    external_id: Option<String>,
+    external_id: String,
 }
 
 impl BedrockConfig {
@@ -61,29 +116,47 @@ impl BedrockConfig {
         let raw: RawBedrockConfig =
             serde_json::from_value(config.clone()).map_err(|e| invalid(e.to_string()))?;
         validate_role_arn(&raw.role_arn)?;
-        validate_region(&raw.region)?;
-        if let Some(id) = &raw.external_id {
-            // STS ExternalId bounds: 2..=1224 chars of [\w+=,.@-].
-            let ok = (2..=1224).contains(&id.len())
-                && id.bytes().all(|b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(b, b'_' | b'+' | b'=' | b',' | b'.' | b'@' | b'-')
-                });
-            if !ok {
-                return Err(invalid("bedrock config `external_id` is malformed"));
-            }
+        let region = AwsRegion::parse(&raw.region)?;
+        // STS ExternalId bounds: 2..=1224 chars of [\w+=,.@-]. Mandatory:
+        // an absent/empty external_id would let `AssumeRole` run without
+        // the confused-deputy guard the tenant's trust policy requires.
+        let id = &raw.external_id;
+        let ok = (2..=1224).contains(&id.len())
+            && id.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'_' | b'+' | b'=' | b',' | b'.' | b'@' | b'-')
+            });
+        if !ok {
+            return Err(invalid("bedrock config `external_id` is malformed"));
         }
         Ok(Self {
             role_arn: raw.role_arn,
-            region: raw.region,
+            region,
             external_id: raw.external_id,
         })
     }
 
     /// Runtime endpoint for this region (OpenAI-compatible surface).
+    /// Partition-aware: `aws-cn` roles live under `amazonaws.com.cn`.
+    /// Built only from the validated [`AwsRegion`] and the allowlisted
+    /// partition suffix, so the resulting host is exactly
+    /// `bedrock-runtime.<region>.<suffix>`.
     #[must_use]
     pub fn runtime_base(&self) -> String {
-        format!("https://bedrock-runtime.{}.amazonaws.com", self.region)
+        let suffix = match self.role_arn.split(':').nth(1) {
+            Some("aws-cn") => "amazonaws.com.cn",
+            _ => self.region.dns_suffix(),
+        };
+        let base = format!("https://bedrock-runtime.{}.{suffix}", self.region);
+        // Defence in depth: the validated region + allowlisted suffix
+        // make this infallible; an unexpected host is a programming
+        // error, never a value to send credentials to.
+        debug_assert_eq!(
+            Url::parse(&base).ok().and_then(|u| u.host_str().map(str::to_owned)),
+            Some(format!("bedrock-runtime.{}.{suffix}", self.region)),
+            "bedrock runtime host derivation"
+        );
+        base
     }
 }
 
@@ -178,7 +251,7 @@ pub struct FederatedCredential {
     pub access_key_id: String,
     pub secret_access_key: SecretString,
     pub session_token: Option<SecretString>,
-    pub region: String,
+    pub region: AwsRegion,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -284,6 +357,80 @@ fn sigv4_key(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] 
     hmac_sha256(&k_service[..], b"aws4_request")
 }
 
+/// RFC 3986 percent-encoding (unreserved set passes through).
+fn sigv4_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let written = write!(out, "%{byte:02X}");
+                debug_assert!(written.is_ok());
+            }
+        }
+    }
+    out
+}
+
+/// Canonical URI: empty path normalizes to `/`; each segment is
+/// SigV4-encoded from its (already-encoded) URL form, so a `%` in the
+/// URL becomes `%25` (double-encoding) and a literal `:` (e.g. in a
+/// Bedrock model id) becomes `%3A`. `/` separators are preserved.
+fn canonical_uri(path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_owned();
+    }
+    path.split('/')
+        .map(sigv4_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Canonical query: each name/value is SigV4-encoded, pairs are sorted
+/// by encoded name then encoded value, and joined with `&`. A bare
+/// flag (`?flag`) canonicalizes to `flag=`.
+fn canonical_query(query: &str) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(String, String)> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (sigv4_encode(name), sigv4_encode(value))
+        })
+        .collect();
+    pairs.sort();
+    pairs
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Trims leading/trailing whitespace and collapses interior runs of
+/// ASCII whitespace to a single space (`trimall` in SigV4 terms).
+fn collapse_header_whitespace(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if ch.is_ascii_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Signs one request SigV4-style and returns the headers to set
 /// (`X-Amz-Date`, `X-Amz-Content-Sha256`, `X-Amz-Security-Token` when a
 /// session token exists, and `Authorization`). `headers` are the
@@ -307,7 +454,12 @@ pub fn sigv4_sign_headers(
     let date = now.format("%Y%m%d").to_string();
     let amz_date = format!("{}T{}Z", now.format("%Y%m%d"), now.format("%H%M%S"));
     let payload_hash = sha256_hex(body);
-    let host = url.host_str().unwrap_or_default().to_owned();
+    // `host` includes a non-default port; the default port is omitted
+    // per the SigV4 canonical-request rules.
+    let host = match (url.host_str().unwrap_or_default(), url.port()) {
+        (host, Some(port)) => format!("{host}:{port}"),
+        (host, None) => host.to_owned(),
+    };
 
     // Canonical headers: signed set = host + x-amz-* we set + caller
     // headers (lowercased, values trimmed, duplicates joined), sorted.
@@ -331,7 +483,7 @@ pub fn sigv4_sign_headers(
         if lower == "host" || lower == "authorization" || lower.starts_with("x-amz-") {
             continue;
         }
-        canonical.push((lower, value.trim().to_owned()));
+        canonical.push((lower, collapse_header_whitespace(value)));
     }
     canonical.sort_by(|a, b| a.0.cmp(&b.0));
     let mut merged: Vec<(String, String)> = Vec::with_capacity(canonical.len());
@@ -356,10 +508,10 @@ pub fn sigv4_sign_headers(
         canonical_headers.push_str(value);
         canonical_headers.push('\n');
     }
-    let query = url.query().unwrap_or_default();
     let canonical_request = format!(
-        "{method}\n{}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-        url.path()
+        "{method}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
+        canonical_uri(url.path()),
+        canonical_query(url.query().unwrap_or_default())
     );
     let scope = format!("{date}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
@@ -417,6 +569,63 @@ mod tests {
             "role_arn": "arn:aws:iam::123:role/x", "region": "us-east-1"
         });
         assert!(BedrockConfig::parse(&bad_arn).is_err());
+        // external_id is mandatory: absent or empty must be rejected
+        // (AssumeRole without it defeats the confused-deputy guard).
+        let no_external = serde_json::json!({
+            "role_arn": "arn:aws:iam::123456789012:role/x", "region": "us-east-1"
+        });
+        assert!(BedrockConfig::parse(&no_external).is_err());
+        let empty_external = serde_json::json!({
+            "role_arn": "arn:aws:iam::123456789012:role/x", "region": "us-east-1",
+            "external_id": ""
+        });
+        assert!(BedrockConfig::parse(&empty_external).is_err());
+        // Region smuggling attempts are rejected by the newtype.
+        for region in ["us-east-1.evil.com", "us-east-1@evil.com", "a/b", "us#1", "US-EAST-1"] {
+            assert!(AwsRegion::parse(region).is_err(), "region {region}");
+        }
+        assert_eq!(AwsRegion::parse("cn-north-1").unwrap().dns_suffix(), "amazonaws.com.cn");
+        assert_eq!(AwsRegion::parse("eu-west-1").unwrap().dns_suffix(), "amazonaws.com");
+    }
+
+    #[test]
+    fn bedrock_runtime_base_is_partition_aware() {
+        let cn = serde_json::json!({
+            "role_arn": "arn:aws-cn:iam::123456789012:role/x", "region": "cn-north-1",
+            "external_id": "factory-abc"
+        });
+        assert_eq!(
+            BedrockConfig::parse(&cn).unwrap().runtime_base(),
+            "https://bedrock-runtime.cn-north-1.amazonaws.com.cn"
+        );
+        let aws = serde_json::json!({
+            "role_arn": "arn:aws:iam::123456789012:role/x", "region": "eu-west-1",
+            "external_id": "factory-abc"
+        });
+        assert_eq!(
+            BedrockConfig::parse(&aws).unwrap().runtime_base(),
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+        );
+    }
+
+    #[test]
+    fn sigv4_canonicalization_rules() {
+        assert_eq!(canonical_uri(""), "/");
+        assert_eq!(canonical_uri("/model/a:b"), "/model/a%3Ab");
+        // Already-encoded % is double-encoded.
+        assert_eq!(canonical_uri("/model/a%3Ab"), "/model/a%253Ab");
+        assert_eq!(canonical_query("b=2&a=1"), "a=1&b=2");
+        assert_eq!(canonical_query("b=2&b=1"), "b=1&b=2");
+        assert_eq!(canonical_query("flag"), "flag=");
+        assert_eq!(collapse_header_whitespace("  a\t  b   c "), "a b c");
+        assert_eq!(collapse_header_whitespace(""), "");
+        // Non-default port is part of the signed host.
+        let url = Url::parse("https://iam.amazonaws.com:8443/?Action=ListUsers").unwrap();
+        let creds = AwsCallerCredentials::new("AKIDEXAMPLE", "secret", None);
+        let now = Utc.with_ymd_and_hms(2015, 8, 30, 12, 36, 0).unwrap();
+        let headers = sigv4_sign_headers("GET", &url, &[], b"", &creds, "us-east-1", "iam", now);
+        let auth = headers.iter().find(|(n, _)| n == "authorization").unwrap().1.clone();
+        assert!(auth.contains("SignedHeaders=host;"), "{auth}");
     }
 
     #[test]

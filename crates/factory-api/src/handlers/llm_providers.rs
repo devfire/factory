@@ -8,6 +8,7 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
+use factory_core::llm_provider::LlmProviderKind;
 use uuid::Uuid;
 
 use crate::ApiState;
@@ -96,10 +97,10 @@ pub async fn patch_llm_provider(
     ApiJson(body): ApiJson<PatchLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>, ApiError> {
     auth.require_admin("updating LLM provider connections")?;
-    let patch = body.into_domain()?;
+    let mut patch = body.into_domain()?;
     // Federation config patches validate against the connection kind's
     // enrollment before anything is persisted.
-    if let Some(config) = &patch.config_json {
+    if let Some(config) = patch.config_json.clone() {
         let existing = state
             .llm_provider_store
             .get_connection(&auth, id)
@@ -107,6 +108,34 @@ pub async fn patch_llm_provider(
             .ok_or_else(|| {
                 ApiError::not_found(format!("LLM provider connection {id} not found"))
             })?;
+        // Bedrock `external_id` is server-owned: a patch may not
+        // change or clear it (that would rebind the connection to a
+        // different tenant role's trust, or drop the confused-deputy
+        // guard). A patch that omits it inherits the stored value so
+        // `role_arn`/`region` can still be updated, and the inherited
+        // value is what gets persisted.
+        let mut config = config;
+        if existing.kind.as_str() == LlmProviderKind::BEDROCK {
+            let existing_external_id = existing
+                .config_json
+                .get("external_id")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            match config.get("external_id") {
+                Some(supplied) if *supplied == existing_external_id => {}
+                Some(_) => {
+                    return Err(ApiError::unprocessable(
+                        "bedrock `external_id` is server-generated and cannot be changed",
+                    ));
+                }
+                None => {
+                    if let Some(object) = config.as_object_mut() {
+                        object.insert("external_id".to_owned(), existing_external_id);
+                    }
+                }
+            }
+            patch.config_json = Some(config.clone());
+        }
         match state.llm_enrollments.get(existing.kind.as_str()) {
             Some(enrollment) => {
                 // Interactive (PKCE login) kinds own their connection via
@@ -120,7 +149,7 @@ pub async fn patch_llm_provider(
                     )));
                 }
                 enrollment
-                    .validate_config(config)
+                    .validate_config(&config)
                     .map_err(|e| ApiError::unprocessable(e.to_string()))?
             }
             None => {

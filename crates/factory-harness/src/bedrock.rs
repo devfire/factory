@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::llm_bedrock::{
-    AwsCallerCredentials, BedrockConfig, FederatedCredential, sigv4_sign_headers,
+    AwsCallerCredentials, AwsRegion, BedrockConfig, FederatedCredential, sigv4_sign_headers,
 };
 use factory_core::llm_provider::{
     CredentialResolveError, CredentialSource, LlmProviderConnection, ResolvedCredential,
@@ -21,6 +21,10 @@ use secrecy::SecretString;
 use url::Url;
 
 const STS_TIMEOUT: Duration = Duration::from_secs(15);
+const STS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// STS XML responses are a few hundred bytes; cap at 64 KiB so a
+/// misbehaving/compromised endpoint cannot buffer unbounded memory.
+const MAX_STS_RESPONSE_BYTES: usize = 64 * 1024;
 /// 15 minutes: covers a task grant without minting long-lived material.
 const ASSUME_ROLE_DURATION_SECS: u32 = 900;
 
@@ -61,9 +65,39 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(xml[start..end].to_owned())
 }
 
+/// Reads an STS response body with a strict byte cap, propagating
+/// transport/read errors as transient failures. Rejects bodies over
+/// `MAX_STS_RESPONSE_BYTES` instead of buffering them unboundedly.
+async fn read_capped_body(
+    response: reqwest::Response,
+    conn_id: &str,
+) -> Result<String, CredentialResolveError> {
+    use futures_util::StreamExt as _;
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            transient(format!(
+                "sts AssumeRole response for connection {conn_id} failed to read"
+            ))
+        })?;
+        if body.len() + chunk.len() > MAX_STS_RESPONSE_BYTES {
+            return Err(transient(format!(
+                "sts AssumeRole response for connection {conn_id} exceeds size cap"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| {
+        failed(format!(
+            "sts AssumeRole response for connection {conn_id} is not UTF-8"
+        ))
+    })
+}
+
 fn parse_assume_role_xml(
     xml: &str,
-    region: &str,
+    region: AwsRegion,
     conn_id: &str,
 ) -> Result<FederatedCredential, CredentialResolveError> {
     let missing = |tag: &str| {
@@ -87,7 +121,7 @@ fn parse_assume_role_xml(
         access_key_id,
         secret_access_key: SecretString::from(secret_access_key),
         session_token: Some(SecretString::from(session_token)),
-        region: region.to_owned(),
+        region,
         expires_at,
     })
 }
@@ -95,7 +129,7 @@ fn parse_assume_role_xml(
 /// [`CredentialSource`] for Bedrock federation connections.
 pub struct BedrockFederatedSource {
     caller: AwsCallerCredentials,
-    caller_region: String,
+    caller_region: AwsRegion,
     client: reqwest::Client,
     // Test-only endpoint override (wiremock); never set in production.
     endpoint: Option<String>,
@@ -111,14 +145,29 @@ impl std::fmt::Debug for BedrockFederatedSource {
 }
 
 impl BedrockFederatedSource {
-    #[must_use]
-    pub fn new(caller: AwsCallerCredentials, caller_region: impl Into<String>) -> Self {
-        Self {
+    /// Builds the STS client with redirects disabled (`Policy::none()`):
+    /// reqwest strips `Authorization` on cross-host redirects but NOT
+    /// `X-Amz-Security-Token` (nor a 307/308 POST body), so following
+    /// redirects would leak the caller's credentials. Connect + total
+    /// timeouts bound every attempt.
+    ///
+    /// # Errors
+    /// Propagates reqwest client construction failure.
+    pub fn new(
+        caller: AwsCallerCredentials,
+        caller_region: AwsRegion,
+    ) -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(STS_CONNECT_TIMEOUT)
+            .timeout(STS_TIMEOUT)
+            .build()?;
+        Ok(Self {
             caller,
-            caller_region: caller_region.into(),
-            client: reqwest::Client::new(),
+            caller_region,
+            client,
             endpoint: None,
-        }
+        })
     }
 
     /// Test-only: point `AssumeRole` at a mock STS endpoint.
@@ -129,9 +178,26 @@ impl BedrockFederatedSource {
     }
 
     fn sts_url(&self) -> String {
-        self.endpoint
-            .clone()
-            .unwrap_or_else(|| format!("https://sts.{}.amazonaws.com/", self.caller_region))
+        self.endpoint.clone().unwrap_or_else(|| {
+            format!(
+                "https://sts.{}.{}",
+                self.caller_region,
+                self.caller_region.dns_suffix()
+            )
+        })
+    }
+
+    /// Expected STS host for the caller region (test endpoints exempt).
+    fn expected_sts_host(&self) -> Option<String> {
+        if self.endpoint.is_some() {
+            None
+        } else {
+            Some(format!(
+                "sts.{}.{}",
+                self.caller_region,
+                self.caller_region.dns_suffix()
+            ))
+        }
     }
 }
 
@@ -159,6 +225,16 @@ impl CredentialSource for BedrockFederatedSource {
                 conn.id
             ))
         })?;
+        // Verify the resolved host is exactly the STS host for the
+        // validated caller region before sending SigV4-signed material.
+        if let Some(expected) = self.expected_sts_host()
+            && url.host_str() != Some(expected.as_str())
+        {
+            return Err(failed(format!(
+                "sts endpoint for connection {} has unexpected host",
+                conn.id
+            )));
+        }
         // Session name: factory-<connection short id> (STS pattern [\w+=,.@-]{2,64}).
         let session_name = format!(
             "factory-{}",
@@ -169,17 +245,14 @@ impl CredentialSource for BedrockFederatedSource {
                 .take(16)
                 .collect::<String>()
         );
-        let mut form = format!(
-            "Action=AssumeRole&Version=2011-06-15&RoleArn={}&RoleSessionName={}&DurationSeconds={ASSUME_ROLE_DURATION_SECS}",
+        // `external_id` is mandatory (enforced by `BedrockConfig::parse`):
+        // `AssumeRole` always presents the confused-deputy guard.
+        let form = format!(
+            "Action=AssumeRole&Version=2011-06-15&RoleArn={}&RoleSessionName={}&DurationSeconds={ASSUME_ROLE_DURATION_SECS}&ExternalId={}",
             form_encode(&config.role_arn),
             form_encode(&session_name),
+            form_encode(&config.external_id),
         );
-        if let Some(external_id) = &config.external_id {
-            use std::fmt::Write as _;
-            // Writing to a `String` is infallible.
-            let written = write!(form, "&ExternalId={}", form_encode(external_id));
-            debug_assert!(written.is_ok());
-        }
         let headers = vec![(
             "content-type".to_owned(),
             "application/x-www-form-urlencoded".to_owned(),
@@ -191,7 +264,7 @@ impl CredentialSource for BedrockFederatedSource {
             &headers,
             form.as_bytes(),
             &self.caller,
-            &self.caller_region,
+            self.caller_region.as_str(),
             "sts",
             now,
         );
@@ -216,7 +289,9 @@ impl CredentialSource for BedrockFederatedSource {
             ))
         })?;
         let status = response.status();
-        let xml = response.text().await.unwrap_or_default();
+        // Bounded body read: propagate read errors instead of silently
+        // treating a failed read as an empty (unparseable) document.
+        let xml = read_capped_body(response, &conn.id.to_string()).await?;
         if !status.is_success() {
             // Surface only the AWS error code (no body echo: it can
             // carry request ids / account hints we do not need).
@@ -232,7 +307,7 @@ impl CredentialSource for BedrockFederatedSource {
                 status.as_u16()
             )));
         }
-        let federated = parse_assume_role_xml(&xml, &config.region, &conn.id.to_string())?;
+        let federated = parse_assume_role_xml(&xml, config.region.clone(), &conn.id.to_string())?;
         Ok(ResolvedCredential {
             secret: SecretString::from(String::new()),
             expires_at: Some(federated.expires_at),
@@ -253,11 +328,11 @@ mod tests {
             <SessionToken>tokenvalue</SessionToken>\
             <Expiration>2026-12-19T04:00:00Z</Expiration>\
             </Credentials></AssumeRoleResult></AssumeRoleResponse>";
-        let cred = parse_assume_role_xml(xml, "eu-west-1", "conn-1").unwrap();
+        let cred = parse_assume_role_xml(xml, AwsRegion::parse("eu-west-1").unwrap(), "conn-1").unwrap();
         assert_eq!(cred.access_key_id, "ASIAEXAMPLE");
-        assert_eq!(cred.region, "eu-west-1");
+        assert_eq!(cred.region.as_str(), "eu-west-1");
         assert_eq!(cred.secret_values().len(), 2);
-        assert!(parse_assume_role_xml("<x/>", "r", "conn-1").is_err());
+        assert!(parse_assume_role_xml("<x/>", AwsRegion::parse("eu-west-1").unwrap(), "conn-1").is_err());
     }
 
     #[test]

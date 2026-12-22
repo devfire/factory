@@ -430,8 +430,10 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "member enroll is 403");
 
-    // Patching bedrock config revalidates.
-    let (status, body) = request(
+    // Patching bedrock config revalidates; the server-owned
+    // external_id cannot be changed or cleared, and a patch that
+    // omits it inherits the stored value.
+    let (status, _) = request(
         &app,
         "PATCH",
         &format!("/v1/llm-providers/{bedrock_id}"),
@@ -446,6 +448,45 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
         None,
     )
     .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, body) = request(
+        &app,
+        "PATCH",
+        &format!("/v1/llm-providers/{bedrock_id}"),
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "config_json": {
+                "role_arn": "arn:aws:iam::123456789012:role/factory-bedrock",
+                "region": "us-east-1"
+            }
+        })),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["config_json"]["region"], "us-east-1");
+    assert!(
+        body["config_json"]["external_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("factory-"),
+        "external_id preserved: {body}"
+    );
+    // Enrolling with a caller-supplied external_id is rejected.
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/v1/llm-providers/bedrock/enroll",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "config": {
+                "role_arn": "arn:aws:iam::123456789012:role/factory-bedrock",
+                "region": "eu-west-1",
+                "external_id": "factory-guessed"
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
