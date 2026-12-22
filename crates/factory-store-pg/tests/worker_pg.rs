@@ -430,13 +430,14 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     let artifacts = store.list_artifacts(&auth, run.id).await.unwrap();
     assert_eq!(artifacts.len(), 2);
-    let mut paths: Vec<String> = artifacts
-        .iter()
-        .map(|a| a.logical_path.as_str())
-        .collect();
+    let mut paths: Vec<String> = artifacts.iter().map(|a| a.logical_path.as_str()).collect();
     paths.sort_unstable();
     paths.dedup();
-    assert_eq!(paths.len(), artifacts.len(), "duplicate artifact path: {paths:?}");
+    assert_eq!(
+        paths.len(),
+        artifacts.len(),
+        "duplicate artifact path: {paths:?}"
+    );
     let plan = artifacts
         .iter()
         .find(|a| a.logical_path.as_str() == "plan.md")
