@@ -28,7 +28,7 @@
       </section>
 
       <section class="table-card" aria-label="Saved workflows">
-        <div class="detail-sub">Saved Workflows</div>
+        <div class="table-toolbar"><div class="detail-sub">Saved Workflows</div></div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Workflow</th><th>Revision</th><th>Description</th><th>Created By</th><th>Updated</th></tr></thead>
@@ -51,7 +51,7 @@
 
       {% if !snapshots.is_empty() %}
       <section class="table-card" aria-label="Unregistered run snapshots">
-        <div class="detail-sub">Unregistered Run Snapshots (inline runs without a saved workflow)</div>
+        <div class="table-toolbar"><div class="detail-sub">Unregistered Run Snapshots (inline runs without a saved workflow)</div></div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Name</th><th>Schema</th><th>States</th><th>SHA-256</th><th>Runs</th><th>Latest Run</th><th></th></tr></thead>
