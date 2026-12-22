@@ -108,9 +108,21 @@ pub async fn patch_llm_provider(
                 ApiError::not_found(format!("LLM provider connection {id} not found"))
             })?;
         match state.llm_enrollments.get(existing.kind.as_str()) {
-            Some(enrollment) => enrollment
-                .validate_config(config)
-                .map_err(|e| ApiError::unprocessable(e.to_string()))?,
+            Some(enrollment) => {
+                // Interactive (PKCE login) kinds own their connection via
+                // relogin; arbitrary config_json must never be persisted
+                // for them, even if an enrollment's validate_config
+                // permissively accepts it.
+                if enrollment.supports_interactive_login() {
+                    return Err(ApiError::unprocessable(format!(
+                        "config_json updates are not supported for interactive provider kind `{}`",
+                        existing.kind.as_str()
+                    )));
+                }
+                enrollment
+                    .validate_config(config)
+                    .map_err(|e| ApiError::unprocessable(e.to_string()))?
+            }
             None => {
                 return Err(ApiError::unprocessable(format!(
                     "config updates are not supported for provider kind `{}`",
@@ -229,6 +241,7 @@ pub async fn replace_workflow_llm_bindings(
     ApiJson(body): ApiJson<ReplaceWorkflowLlmBindingsRequest>,
 ) -> Result<Json<WorkflowLlmBindingsResponse>, ApiError> {
     auth.require_admin("binding LLM providers to workflows")?;
+    body.validate_len()?;
     let bindings = state
         .llm_provider_store
         .replace_workflow_bindings(

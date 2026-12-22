@@ -2345,6 +2345,10 @@ components:
           items:
             type: string
             format: uuid
+            maxLength: 64
+          description: |-
+            At most [`MAX_LLM_PROVIDER_IDS`] ids (unbounded lists are a
+            resource-exhaustion vector: one query + row per id).
       additionalProperties: false
     RevokeSessionsResponse:
       type: object

@@ -7,11 +7,11 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{DomainError, StoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkflowId;
 use factory_core::llm_provider::{
-    LlmProviderBinding, LlmProviderConnection, LlmProviderKind, audit,
+    LlmProviderBinding, LlmProviderConnection, LlmProviderKind, MAX_LLM_PROVIDER_IDS, audit,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -21,7 +21,7 @@ use crate::db::map_sqlx_err;
 use crate::llm_providers::{
     ConnectionRow, PREFIXED_CONNECTION_COLUMNS, insert_audit_tx, parse_llm_kind,
 };
-use crate::workflow_rows::ensure_workflow_exists;
+use crate::workflow_rows::{ensure_workflow_exists, lock_workflow_tx};
 
 async fn connection_kind_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -56,6 +56,17 @@ struct KindRow {
     id: Uuid,
     kind: String,
     enabled: bool,
+}
+
+/// Rejects unbounded id lists before any query: one query + row per id.
+fn check_id_count(llm_provider_ids: &[Uuid]) -> Result<(), StoreError> {
+    if llm_provider_ids.len() > MAX_LLM_PROVIDER_IDS {
+        return Err(StoreError::Domain(DomainError::TooManyLlmProviders {
+            count: llm_provider_ids.len(),
+            max: MAX_LLM_PROVIDER_IDS,
+        }));
+    }
+    Ok(())
 }
 
 /// Pure validation over fetched `KindRow`s: every requested id is present
@@ -137,9 +148,9 @@ impl PgStore {
         llm_provider_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<LlmProviderBinding, StoreError> {
+        auth.require_admin("binding LLM providers to workflows")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        ensure_workflow_exists(&mut *tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id))
-            .await?;
+        lock_workflow_tx(&mut tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id)).await?;
         let kind = connection_kind_tx(&mut tx, auth.tenant_id, llm_provider_id).await?;
         let existing: Option<Uuid> = sqlx::query_scalar(
             "SELECT llm_provider_id FROM workflow_llm_providers \
@@ -197,14 +208,15 @@ impl PgStore {
                 .await?;
             }
             None => {
+                // Plain INSERT, not ON CONFLICT DO UPDATE: the workflow
+                // row lock above serializes concurrent binders, so a
+                // conflict here means a bug — it must surface as an
+                // error, never silently displace a binding without an
+                // `unbound` audit row.
                 sqlx::query(
                     "INSERT INTO workflow_llm_providers \
                      (tenant_id, workflow_id, llm_provider_id, kind, created_by_user_id, created_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6) \
-                     ON CONFLICT (tenant_id, workflow_id, kind) DO UPDATE \
-                     SET llm_provider_id = EXCLUDED.llm_provider_id, \
-                         created_by_user_id = EXCLUDED.created_by_user_id, \
-                         created_at = EXCLUDED.created_at",
+                     VALUES ($1, $2, $3, $4, $5, $6)",
                 )
                 .bind(auth.tenant_id)
                 .bind(workflow_id)
@@ -240,9 +252,9 @@ impl PgStore {
         llm_provider_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        auth.require_admin("unbinding LLM providers from workflows")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        ensure_workflow_exists(&mut *tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id))
-            .await?;
+        lock_workflow_tx(&mut tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id)).await?;
         let deleted = sqlx::query(
             "DELETE FROM workflow_llm_providers \
              WHERE tenant_id = $1 AND workflow_id = $2 AND llm_provider_id = $3",
@@ -276,17 +288,33 @@ impl PgStore {
         llm_provider_ids: &[Uuid],
         now: DateTime<Utc>,
     ) -> Result<Vec<LlmProviderBinding>, StoreError> {
+        auth.require_admin("binding LLM providers to workflows")?;
+        check_id_count(llm_provider_ids)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        ensure_workflow_exists(&mut *tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id))
-            .await?;
+        lock_workflow_tx(&mut tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id)).await?;
+        // One batched lookup (`= ANY($2)`) instead of N sequential
+        // SELECTs; presence + kind-uniqueness validation preserves
+        // input order exactly as the per-id loop did.
+        let rows = sqlx::query_as::<_, KindRow>(
+            "SELECT id, kind, enabled FROM llm_providers \
+             WHERE tenant_id = $1 AND id = ANY($2)",
+        )
+        .bind(auth.tenant_id)
+        .bind(llm_provider_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let by_id: HashMap<Uuid, KindRow> = rows.into_iter().map(|r| (r.id, r)).collect();
         let mut kinds: Vec<(Uuid, String)> = Vec::with_capacity(llm_provider_ids.len());
         let mut seen_kinds: HashSet<String> = HashSet::new();
         for id in llm_provider_ids {
-            let kind = connection_kind_tx(&mut tx, auth.tenant_id, *id).await?;
-            if !seen_kinds.insert(kind.clone()) {
-                return Err(kind_conflict(workflow_id, &kind));
+            let Some(row) = by_id.get(id) else {
+                return Err(StoreError::LlmProviderNotFound(*id));
+            };
+            if !seen_kinds.insert(row.kind.clone()) {
+                return Err(kind_conflict(workflow_id, &row.kind));
             }
-            kinds.push((*id, kind));
+            kinds.push((*id, row.kind.clone()));
         }
         sqlx::query("DELETE FROM workflow_llm_providers WHERE tenant_id = $1 AND workflow_id = $2")
             .bind(auth.tenant_id)
@@ -347,6 +375,7 @@ impl PgStore {
         tenant_id: Uuid,
         llm_provider_ids: &[Uuid],
     ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
+        check_id_count(llm_provider_ids)?;
         if llm_provider_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -374,6 +403,7 @@ impl PgStore {
         tenant_id: Uuid,
         llm_provider_ids: &[Uuid],
     ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
+        check_id_count(llm_provider_ids)?;
         if llm_provider_ids.is_empty() {
             return Ok(Vec::new());
         }

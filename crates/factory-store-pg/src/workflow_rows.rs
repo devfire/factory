@@ -205,3 +205,26 @@ pub(crate) async fn ensure_workflow_exists<'e, E: sqlx::PgExecutor<'e>>(
     }
     Ok(())
 }
+
+/// Same existence check, but locks the workflow row `FOR UPDATE` for the
+/// caller's transaction. Binding mutations take this first so concurrent
+/// bind/replace operations on one workflow serialize instead of racing
+/// into unique-violation (`23505`) HTTP 500s or silently displacing each
+/// other's bindings.
+pub(crate) async fn lock_workflow_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    workflow_id: WorkflowId,
+) -> Result<(), StoreError> {
+    let exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(workflow_id.as_uuid())
+            .bind(tenant_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
+    if exists.is_none() {
+        return Err(StoreError::WorkflowNotFound(workflow_id));
+    }
+    Ok(())
+}

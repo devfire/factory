@@ -19,10 +19,27 @@ use crate::llm_crypto::{LlmCryptoError, SecretEncryption};
 use crate::llm_provider::LlmProviderConnection;
 
 /// Extensible provider kind (`openrouter`, `bedrock`, …). Stored as TEXT;
-/// validated to the same shape the `0012` CHECK enforces.
+/// validated to the same shape the `0012` CHECK enforces. Deserialization
+/// goes through [`LlmProviderKind::parse`] (`try_from`), so invalid
+/// strings (empty, uppercase, NUL, `../`, >64 bytes) cannot bypass
+/// validation via serde.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct LlmProviderKind(String);
+
+impl TryFrom<String> for LlmProviderKind {
+    type Error = LlmLoginError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl From<LlmProviderKind> for String {
+    fn from(kind: LlmProviderKind) -> Self {
+        kind.0
+    }
+}
 
 impl LlmProviderKind {
     pub const OPENROUTER: &'static str = "openrouter";
@@ -173,9 +190,15 @@ pub trait LlmProviderEnrollment: Send + Sync + 'static {
 
     /// # Errors
     /// Returns [`LlmLoginError::InvalidResponse`] when non-secret enrollment
-    /// config is malformed for this kind.
+    /// config is malformed for this kind. Fails closed by default: kinds
+    /// that accept federation config (e.g. Bedrock) must override this.
     fn validate_config(&self, _config: &Value) -> Result<(), LlmLoginError> {
-        Ok(())
+        Err(LlmLoginError::InvalidResponse {
+            reason: format!(
+                "provider kind `{}` does not accept config_json updates",
+                self.kind()
+            ),
+        })
     }
 }
 
@@ -388,5 +411,40 @@ mod tests {
     #[test]
     fn enrollments_empty_registry_is_empty() {
         assert!(LlmEnrollmentRegistry::new().enrollments().is_empty());
+    }
+
+    #[test]
+    fn kind_deserialization_validates() {
+        let valid: LlmProviderKind =
+            serde_json::from_str("\"openrouter\"").expect("valid kind should deserialize");
+        assert_eq!(valid, LlmProviderKind::openrouter());
+        assert_eq!(
+            serde_json::to_string(&valid).expect("kind should serialize"),
+            "\"openrouter\""
+        );
+        for invalid in [
+            "\"\"",
+            "\"OpenRouter\"",
+            "\"a\\u0000b\"",
+            "\"../etc\"",
+            "\"-leading\"",
+        ] {
+            assert!(
+                serde_json::from_str::<LlmProviderKind>(invalid).is_err(),
+                "invalid kind {invalid} must be rejected"
+            );
+        }
+        let too_long = format!("\"{}\"", "a".repeat(65));
+        assert!(serde_json::from_str::<LlmProviderKind>(&too_long).is_err());
+    }
+
+    #[test]
+    fn validate_config_fails_closed_by_default() {
+        let enrollment = fake("openrouter", true);
+        assert!(
+            enrollment
+                .validate_config(&serde_json::json!({"arbitrary": true}))
+                .is_err()
+        );
     }
 }

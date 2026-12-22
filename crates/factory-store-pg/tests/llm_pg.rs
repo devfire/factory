@@ -496,3 +496,88 @@ async fn pg_llm_ciphertext_swap_fails_aad(pool: PgPool) {
     let opened = ring.open("v1", &sealed, &aad).unwrap();
     assert_eq!(opened.expose_secret(), b"sk-or-alice");
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_llm_store_rejects_member_writes_and_oversized_lists(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let alice = seed_owner(&store, "111", "alice").await;
+    let conn_id = Uuid::new_v4();
+    store
+        .insert_connection(&alice, &new_conn(conn_id), now())
+        .await
+        .unwrap();
+    let wf = seed_workflow(&store, &alice, "llm-member-wf").await;
+
+    // Same tenant/user, member role: every connection/binding write is
+    // forbidden at the store layer (handlers check too, but the store is
+    // the enforcement point for any other caller).
+    let member = AuthContext {
+        role: TenantRole::Member,
+        ..alice.clone()
+    };
+    assert!(matches!(
+        store
+            .insert_connection(&member, &new_conn(Uuid::new_v4()), now())
+            .await
+            .unwrap_err(),
+        StoreError::Forbidden { .. }
+    ));
+    assert!(matches!(
+        store
+            .patch_connection(
+                &member,
+                conn_id,
+                &factory_core::llm_provider::LlmProviderPatch {
+                    display_name: Some("nope".to_owned()),
+                    ..Default::default()
+                },
+                now()
+            )
+            .await
+            .unwrap_err(),
+        StoreError::Forbidden { .. }
+    ));
+    assert!(matches!(
+        store
+            .delete_connection(&member, conn_id, now())
+            .await
+            .unwrap_err(),
+        StoreError::Forbidden { .. }
+    ));
+    assert!(matches!(
+        store
+            .bind_workflow_llm_provider(&member, wf, conn_id, now())
+            .await
+            .unwrap_err(),
+        StoreError::Forbidden { .. }
+    ));
+    assert!(matches!(
+        store
+            .replace_workflow_bindings(&member, wf, &[conn_id], now())
+            .await
+            .unwrap_err(),
+        StoreError::Forbidden { .. }
+    ));
+
+    // Reads stay open to members, and oversized id lists are rejected.
+    assert!(
+        store
+            .get_connection(&member, conn_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let oversized = vec![Uuid::new_v4(); 65];
+    assert!(
+        store
+            .replace_workflow_bindings(&alice, wf, &oversized, now())
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .validate_run_llm_providers(&alice, &oversized)
+            .await
+            .is_err()
+    );
+}

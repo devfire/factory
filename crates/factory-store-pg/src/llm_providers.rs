@@ -9,7 +9,7 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::llm_provider::{
     LlmProviderConnection, LlmProviderKind, LlmProviderPatch, LlmProviderStore,
-    NewLlmProviderConnection, audit,
+    MAX_LLM_PROVIDER_CONNECTIONS, NewLlmProviderConnection, audit,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -119,6 +119,7 @@ impl LlmProviderStore for PgStore {
         new: &NewLlmProviderConnection,
         now: DateTime<Utc>,
     ) -> Result<LlmProviderConnection, StoreError> {
+        auth.require_admin("inserting LLM provider connections")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let row = sqlx::query_as::<_, ConnectionRow>(
             &format!(
@@ -169,6 +170,7 @@ impl LlmProviderStore for PgStore {
         let key_id = secret.key_id.clone();
         let provider_expires_at = secret.provider_expires_at;
         let account_label = secret.account_label.clone();
+        auth.require_admin("updating LLM provider secrets")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let row = sqlx::query_as::<_, ConnectionRow>(&format!(
             "UPDATE llm_providers SET secret_encrypted = $3, key_id = $4, \
@@ -225,9 +227,10 @@ impl LlmProviderStore for PgStore {
     ) -> Result<Vec<LlmProviderConnection>, StoreError> {
         let rows = sqlx::query_as::<_, ConnectionRow>(&format!(
             "SELECT {CONNECTION_COLUMNS} FROM llm_providers \
-                 WHERE tenant_id = $1 ORDER BY created_at, id"
+                 WHERE tenant_id = $1 ORDER BY created_at, id LIMIT $2"
         ))
         .bind(auth.tenant_id)
+        .bind(MAX_LLM_PROVIDER_CONNECTIONS)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -243,6 +246,7 @@ impl LlmProviderStore for PgStore {
         patch: &LlmProviderPatch,
         now: DateTime<Utc>,
     ) -> Result<LlmProviderConnection, StoreError> {
+        auth.require_admin("updating LLM provider connections")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let current = sqlx::query_as::<_, ConnectionRow>(&format!(
             "SELECT {CONNECTION_COLUMNS} FROM llm_providers \
@@ -310,6 +314,7 @@ impl LlmProviderStore for PgStore {
         id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        auth.require_admin("disconnecting LLM provider connections")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let deleted = sqlx::query("DELETE FROM llm_providers WHERE tenant_id = $1 AND id = $2")
             .bind(auth.tenant_id)

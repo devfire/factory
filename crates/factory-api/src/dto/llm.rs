@@ -1,12 +1,25 @@
 //! Wire DTOs for LLM provider connection, enrollment, and workflow binding endpoints.
 
 use chrono::{DateTime, Utc};
-use factory_core::llm_provider::{LlmProviderBinding, LlmProviderConnection, LlmProviderPatch};
-use serde::{Deserialize, Serialize};
+use factory_core::llm_provider::{
+    LlmProviderBinding, LlmProviderConnection, LlmProviderPatch, MAX_LLM_PROVIDER_IDS,
+};
+use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::ApiError;
+
+/// Deserializes `Option<Option<T>>` patch fields so that an explicit JSON
+/// `null` means "clear" (`Some(None)`) instead of collapsing to the
+/// absent-field outer `None` (the stock derive behavior).
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 
 /// True when any string (key or value) in a JSON document contains a NUL
 /// byte. Such strings are persisted as `jsonb`/`text` and would fail in
@@ -92,10 +105,18 @@ pub struct PatchLlmProviderRequest {
     #[serde(default)]
     pub enabled: Option<bool>,
     /// Present-with-null clears the policy expiry.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub local_expires_at: Option<Option<DateTime<Utc>>>,
     /// Present-with-null clears the spend ceiling.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub spend_ceiling_micros_usd: Option<Option<i64>>,
     /// Non-secret federation config replacement (validated per kind enrollment).
     #[serde(default)]
@@ -179,7 +200,21 @@ pub struct WorkflowLlmBindingsResponse {
 #[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceWorkflowLlmBindingsRequest {
+    /// At most [`MAX_LLM_PROVIDER_IDS`] ids (unbounded lists are a
+    /// resource-exhaustion vector: one query + row per id).
+    #[schema(value_type = Vec<Uuid>, max_length = 64)]
     pub llm_provider_ids: Vec<Uuid>,
+}
+
+impl ReplaceWorkflowLlmBindingsRequest {
+    pub(crate) fn validate_len(&self) -> Result<(), ApiError> {
+        if self.llm_provider_ids.len() > MAX_LLM_PROVIDER_IDS {
+            return Err(ApiError::unprocessable(format!(
+                "llm_provider_ids must contain at most {MAX_LLM_PROVIDER_IDS} ids"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Federation enrollment request: non-secret provider config only.
@@ -190,4 +225,47 @@ pub struct EnrollLlmProviderRequest {
     #[serde(default)]
     pub display_name: Option<String>,
     pub config: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_null_clears_double_option_fields() {
+        let cleared: PatchLlmProviderRequest =
+            serde_json::from_str(r#"{"local_expires_at": null, "spend_ceiling_micros_usd": null}"#)
+                .expect("patch with explicit nulls should deserialize");
+        assert_eq!(cleared.local_expires_at, Some(None));
+        assert_eq!(cleared.spend_ceiling_micros_usd, Some(None));
+
+        let empty: PatchLlmProviderRequest =
+            serde_json::from_str("{}").expect("empty patch should deserialize");
+        assert_eq!(empty.local_expires_at, None);
+        assert_eq!(empty.spend_ceiling_micros_usd, None);
+
+        let set: PatchLlmProviderRequest = serde_json::from_str(
+            r#"{"local_expires_at": "2030-01-01T00:00:00Z", "spend_ceiling_micros_usd": 42}"#,
+        )
+        .expect("patch with values should deserialize");
+        assert_eq!(
+            set.local_expires_at,
+            Some(Some(
+                "2030-01-01T00:00:00Z".parse().expect("valid timestamp")
+            ))
+        );
+        assert_eq!(set.spend_ceiling_micros_usd, Some(Some(42)));
+    }
+
+    #[test]
+    fn replace_bindings_len_validation() {
+        let ok = ReplaceWorkflowLlmBindingsRequest {
+            llm_provider_ids: vec![Uuid::new_v4(); MAX_LLM_PROVIDER_IDS],
+        };
+        assert!(ok.validate_len().is_ok());
+        let too_many = ReplaceWorkflowLlmBindingsRequest {
+            llm_provider_ids: vec![Uuid::new_v4(); MAX_LLM_PROVIDER_IDS + 1],
+        };
+        assert!(too_many.validate_len().is_err());
+    }
 }

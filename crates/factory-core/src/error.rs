@@ -27,6 +27,8 @@ pub enum DomainError {
     InvalidRunLimits { reason: String },
     #[error("invalid cost value: {reason}")]
     InvalidCost { reason: String },
+    #[error("too many LLM provider ids: {count} exceeds max {max}")]
+    TooManyLlmProviders { count: usize, max: usize },
 }
 
 /// Error returned when parsing a database string representation of a domain enum fails.

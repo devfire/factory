@@ -20,6 +20,14 @@ pub use crate::llm_enrollment::{
     LlmProviderEnrollment, LlmProviderKind, MintedCredential, ResolvedCredential,
 };
 
+/// Upper bound on LLM provider ids in one binding/run request. Every id
+/// costs queries and a persisted row, so an unbounded list is a cheap
+/// resource-exhaustion vector.
+pub const MAX_LLM_PROVIDER_IDS: usize = 64;
+
+/// Upper bound on connections returned by `list_connections`.
+pub const MAX_LLM_PROVIDER_CONNECTIONS: i64 = 1000;
+
 /// One tenant's provider connection (migration `0012`). `secret_encrypted`
 /// is HPKE ciphertext or `None` for federation connections — plaintext
 /// never appears in this struct.
@@ -181,6 +189,10 @@ pub mod audit {
 /// login state. Every method is tenant-scoped through [`AuthContext`];
 /// cross-tenant ids resolve to `None`/`NotFound` (404, never 403).
 /// Mutations write audit rows in the same transaction as the change.
+/// Connection/binding writes additionally require a tenant admin/owner
+/// role (enforced by the store, not just the API handlers); run
+/// validation/attachment and execution loads stay open to any tenant
+/// member because run creation is not admin-gated.
 #[async_trait]
 pub trait LlmProviderStore: Send + Sync + 'static {
     async fn create_llm_auth_request(&self, request: &NewLlmAuthRequest) -> Result<(), StoreError>;
