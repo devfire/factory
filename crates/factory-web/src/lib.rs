@@ -90,38 +90,67 @@ pub fn mount_web_and_metrics(
             Some(Duration::from_secs(5)),
         )
         .route_layer(axum_mw::from_fn_with_state(
-            LoginRateLimiter::new(),
+            LoginRateLimiter::new(5, api_config.trusted_proxy_cidrs.clone()),
             login_rate_limit,
         )),
     );
 
-    let login_routes = with_observability_and_security(with_post_guards(
-        Router::new()
-            .route("/ui/login", get(auth::login_page))
-            .route("/ui/logout", post(auth::logout))
-            .route("/auth/github/callback", get(oauth::github_callback))
-            .route("/auth/device", get(oauth::device_page))
-            .route("/auth/device/approve", post(oauth::device_approve))
-            .route("/auth/device/token", post(oauth::device_token))
-            .route("/auth/logout", post(oauth::bearer_logout))
-            .route("/auth/tenant/switch", post(oauth::tenant_switch))
-            .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
-            .route(
-                "/auth/llm/connections/{id}/relogin",
-                post(llm_auth::relogin),
-            )
-            .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
-            .route(
-                "/ui/login.js",
-                js_asset(include_str!("../templates/login.js")),
-            )
-            .route(
-                "/ui/app.css",
-                css_asset(include_str!("../templates/app.css")),
-            )
-            .with_state(auth_state.clone())
-            .layer(axum_mw::from_fn(origin::canonical_loopback_redirect)),
+    // Device-flow polling (`/auth/device/token`) is hit every few seconds by
+    // the CLI while a human approves, so it gets its own, more generous
+    // per-IP throttle (30/minute) on a separate limiter instance — sharing
+    // the login-submit bucket would let one polling client exhaust it.
+    let device_routes = with_observability_and_security(
+        with_capacity_limits(
+            with_post_guards(
+                Router::new()
+                    .route("/auth/device/approve", post(oauth::device_approve))
+                    .route("/auth/device/token", post(oauth::device_token))
+                    .with_state(auth_state.clone())
+                    .layer(axum_mw::from_fn(origin::canonical_loopback_redirect)),
+            ),
+            max_concurrency,
+            Some(request_timeout),
+        )
+        .route_layer(axum_mw::from_fn_with_state(
+            LoginRateLimiter::new(30, api_config.trusted_proxy_cidrs.clone()),
+            login_rate_limit,
+        )),
+    );
+
+    // Unauthenticated login/callback/LLM-connect endpoints hit Postgres and
+    // outbound OAuth providers, so they get the same bounded
+    // concurrency/load-shedding/timeout pool as the authenticated UI routes
+    // instead of running unbounded.
+    let login_routes = with_observability_and_security(with_capacity_limits(
+        with_post_guards(
+            Router::new()
+                .route("/ui/login", get(auth::login_page))
+                .route("/ui/logout", post(auth::logout))
+                .route("/auth/github/callback", get(oauth::github_callback))
+                .route("/auth/device", get(oauth::device_page))
+                .route("/auth/logout", post(oauth::bearer_logout))
+                .route("/auth/tenant/switch", post(oauth::tenant_switch))
+                .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
+                .route(
+                    "/auth/llm/connections/{id}/relogin",
+                    post(llm_auth::relogin),
+                )
+                .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
+                .route(
+                    "/ui/login.js",
+                    js_asset(include_str!("../templates/login.js")),
+                )
+                .route(
+                    "/ui/app.css",
+                    css_asset(include_str!("../templates/app.css")),
+                )
+                .with_state(auth_state.clone())
+                .layer(axum_mw::from_fn(origin::canonical_loopback_redirect)),
+        ),
+        max_concurrency,
+        Some(request_timeout),
     ))
+    .merge(device_routes)
     .merge(login_submit);
 
     let web_state = WebState {
@@ -242,7 +271,10 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::middleware::{CSP_HEADER, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, loopback_csp};
+    use crate::middleware::{
+        CSP_HEADER, MAX_TRACKED_IPS, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, client_ip,
+        loopback_csp, metric_method,
+    };
     use async_trait::async_trait;
     use axum::extract::Request;
     use chrono::{DateTime, TimeZone, Utc};
@@ -753,7 +785,7 @@ mod tests {
         let app = Router::new()
             .route("/ui/login", post(|| async { "ok" }))
             .route_layer(axum_mw::from_fn_with_state(
-                LoginRateLimiter::new(),
+                LoginRateLimiter::new(5, Vec::new()),
                 login_rate_limit,
             ));
         let req = |ip: &str, port: u16| {
@@ -785,7 +817,7 @@ mod tests {
 
     #[test]
     fn login_rate_limiter_evicts_expired_entries() {
-        let limiter = LoginRateLimiter::new();
+        let limiter = LoginRateLimiter::new(5, Vec::new());
         limiter.attempts.lock().unwrap().insert(
             "stale".to_owned(),
             (
@@ -799,6 +831,87 @@ mod tests {
         assert!(
             !limiter.attempts.lock().unwrap().contains_key("stale"),
             "expired window must be evicted"
+        );
+    }
+
+    #[test]
+    fn login_rate_limiter_is_hard_capped() {
+        let limiter = LoginRateLimiter::new(5, Vec::new());
+        for i in 0..MAX_TRACKED_IPS {
+            assert!(limiter.allowed(&format!("ip-{i}")));
+        }
+        assert_eq!(
+            limiter.attempts.lock().unwrap().len(),
+            MAX_TRACKED_IPS,
+            "map must not grow past the cap"
+        );
+        // A new IP past the cap evicts an existing entry instead of growing.
+        assert!(limiter.allowed("overflow"));
+        assert_eq!(limiter.attempts.lock().unwrap().len(), MAX_TRACKED_IPS);
+    }
+
+    #[test]
+    fn client_ip_ignores_forwarded_for_from_untrusted_peer() {
+        // Spoofing guard: without a trusted-proxy CIDR the header is never
+        // believed, so a client cannot pick its own bucket.
+        let req = Request::builder()
+            .uri("/ui/login")
+            .header("x-forwarded-for", "203.0.113.9")
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                "198.51.100.1".parse().unwrap(),
+                40_000,
+            )))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(client_ip(&req, &[]), "198.51.100.1");
+        let untrusted = [factory_api::IpCidr::parse("10.0.0.0/8").unwrap()];
+        assert_eq!(client_ip(&req, &untrusted), "198.51.100.1");
+    }
+
+    #[test]
+    fn client_ip_resolves_forwarded_for_behind_trusted_proxy() {
+        // Global-lockout regression: two clients behind one trusted proxy
+        // must get distinct buckets, not share the proxy's.
+        let trusted = [factory_api::IpCidr::parse("10.0.0.0/8").unwrap()];
+        let req = |forwarded: &str| {
+            Request::builder()
+                .uri("/ui/login")
+                .header("x-forwarded-for", forwarded)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    "10.0.0.1".parse().unwrap(),
+                    40_000,
+                )))
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert_eq!(client_ip(&req("203.0.113.9"), &trusted), "203.0.113.9");
+        assert_eq!(client_ip(&req("198.51.100.2"), &trusted), "198.51.100.2");
+        // Trusted hops are skipped right-to-left; the first untrusted
+        // address from the right is the client.
+        assert_eq!(
+            client_ip(&req("203.0.113.9, 10.0.0.2"), &trusted),
+            "203.0.113.9"
+        );
+        // All hops trusted: the leftmost address is the client.
+        assert_eq!(
+            client_ip(&req("10.0.0.3, 10.0.0.2"), &trusted),
+            "10.0.0.3"
+        );
+    }
+
+    #[test]
+    fn metric_method_normalizes_unknown_methods() {
+        assert_eq!(metric_method(&axum::http::Method::GET), "GET");
+        assert_eq!(metric_method(&axum::http::Method::POST), "POST");
+        assert_eq!(metric_method(&axum::http::Method::DELETE), "DELETE");
+        // Arbitrary HTTP/1.1 method tokens must not mint new metric series.
+        assert_eq!(
+            metric_method(&axum::http::Method::from_bytes(b"BREW").unwrap()),
+            "OTHER"
+        );
+        assert_eq!(
+            metric_method(&axum::http::Method::from_bytes(b"X-CUSTOM-999").unwrap()),
+            "OTHER"
         );
     }
 }

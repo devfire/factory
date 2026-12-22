@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use factory_api::auth::LoginAllowlist;
 use factory_api::github::GithubProvider;
 use factory_api::{
-    ApiConfig, ApiState, ReadinessCheck, build_router, serve_with_graceful_shutdown,
+    ApiConfig, ApiState, IpCidr, ReadinessCheck, build_router, serve_with_graceful_shutdown,
 };
 use factory_core::error::StoreError;
 use factory_core::events::EventBus;
@@ -147,10 +147,25 @@ fn build_http_router(
         }
     }
 
+    let trusted_proxy_cidrs: Vec<IpCidr> = opts
+        .trusted_proxy_cidrs
+        .as_deref()
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(IpCidr::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .context("invalid FACTORY_TRUSTED_PROXY_CIDRS entry")
+        })
+        .transpose()?
+        .unwrap_or_default();
     let config = ApiConfig {
         allow_local_repos: opts.allow_local_repos,
         max_concurrency: opts.max_concurrency.get(),
         drain_timeout: Duration::from_secs(opts.drain_timeout_secs.get()),
+        trusted_proxy_cidrs,
         ..ApiConfig::default()
     };
     let secret_sealer = match (

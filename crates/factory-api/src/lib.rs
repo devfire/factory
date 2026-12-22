@@ -12,7 +12,8 @@ pub mod llm_openrouter;
 pub mod middleware;
 pub mod openapi;
 
-use std::net::SocketAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -61,6 +62,110 @@ pub trait ReadinessCheck: Send + Sync + 'static {
     async fn check_ready(&self) -> Result<(), StoreError>;
 }
 
+/// An IPv4/IPv6 CIDR range (e.g. `10.0.0.0/8`, `2001:db8::/32`, or a bare
+/// address meaning a single host). Used to decide whether the TCP peer of a
+/// request is a trusted reverse proxy whose `X-Forwarded-For` may be believed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    /// Network address with host bits already masked off.
+    network: IpAddr,
+    prefix_len: u8,
+}
+
+impl IpCidr {
+    /// Parses `"10.0.0.0/8"`-style notation; a bare address is a /32 or /128
+    /// host route. Host bits in the address are masked off.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpCidrParseError`] for a malformed address or prefix length.
+    pub fn parse(value: &str) -> Result<Self, IpCidrParseError> {
+        let (addr, prefix) = match value.split_once('/') {
+            Some((addr, prefix)) => {
+                let prefix_len: u8 = prefix
+                    .trim()
+                    .parse()
+                    .map_err(|_| IpCidrParseError(value.to_owned()))?;
+                (addr.trim(), Some(prefix_len))
+            }
+            None => (value.trim(), None),
+        };
+        let ip: IpAddr = addr.parse().map_err(|_| IpCidrParseError(value.to_owned()))?;
+        let ip = normalize_ip(ip);
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        let prefix_len = prefix.unwrap_or(max_prefix);
+        if prefix_len > max_prefix {
+            return Err(IpCidrParseError(value.to_owned()));
+        }
+        Ok(Self {
+            network: mask_ip(ip, prefix_len),
+            prefix_len,
+        })
+    }
+
+    /// Whether `ip` falls in this range. IPv4-mapped IPv6 addresses
+    /// (`::ffff:a.b.c.d`) are compared as their IPv4 form so a proxy reached
+    /// over a dual-stack socket still matches an IPv4 CIDR.
+    #[must_use]
+    pub fn contains(&self, ip: &IpAddr) -> bool {
+        let ip = normalize_ip(*ip);
+        match (self.network, ip) {
+            (IpAddr::V4(network), IpAddr::V4(ip)) => {
+                u32::from(network) == mask_v4(u32::from(ip), self.prefix_len)
+            }
+            (IpAddr::V6(network), IpAddr::V6(ip)) => {
+                u128::from(network) == mask_v6(u128::from(ip), self.prefix_len)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+fn mask_ip(ip: IpAddr, prefix_len: u8) -> IpAddr {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(mask_v4(u32::from(v4), prefix_len))),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(mask_v6(u128::from(v6), prefix_len))),
+    }
+}
+
+fn mask_v4(value: u32, prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        value & (u32::MAX << (32 - prefix_len))
+    }
+}
+
+fn mask_v6(value: u128, prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        value & (u128::MAX << (128 - prefix_len))
+    }
+}
+
+/// Error returned by [`IpCidr::parse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpCidrParseError(String);
+
+impl fmt::Display for IpCidrParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid CIDR: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for IpCidrParseError {}
+
 /// Server configuration for `factory-api`.
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
@@ -72,6 +177,13 @@ pub struct ApiConfig {
     pub request_timeout: Duration,
     /// Maximum time to wait for in-flight requests to finish during shutdown before truncating.
     pub drain_timeout: Duration,
+    /// CIDRs of reverse proxies whose `X-Forwarded-For` header is trusted for
+    /// client-IP resolution (e.g. login rate limiting). Empty (default):
+    /// never trust the header — the TCP peer address is the client, so a
+    /// client cannot spoof its identity by sending the header itself.
+    /// Only set this when the server is reachable exclusively through those
+    /// proxies.
+    pub trusted_proxy_cidrs: Vec<IpCidr>,
 }
 
 impl Default for ApiConfig {
@@ -81,6 +193,7 @@ impl Default for ApiConfig {
             max_concurrency: 128,
             request_timeout: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(15),
+            trusted_proxy_cidrs: Vec::new(),
         }
     }
 }
@@ -292,5 +405,48 @@ pub async fn serve_with_graceful_shutdown(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_cidr_contains_ipv4_and_ipv6() {
+        let v4 = IpCidr::parse("10.0.0.0/8").unwrap();
+        assert!(v4.contains(&"10.1.2.3".parse().unwrap()));
+        assert!(!v4.contains(&"11.0.0.1".parse().unwrap()));
+        assert!(!v4.contains(&"2001:db8::1".parse().unwrap()));
+
+        let v6 = IpCidr::parse("2001:db8::/32").unwrap();
+        assert!(v6.contains(&"2001:db8:abcd::1".parse().unwrap()));
+        assert!(!v6.contains(&"2001:db9::1".parse().unwrap()));
+
+        // Bare address is a host route; host bits are masked off.
+        assert!(IpCidr::parse("192.168.1.1")
+            .unwrap()
+            .contains(&"192.168.1.1".parse().unwrap()));
+        assert!(!IpCidr::parse("192.168.1.1")
+            .unwrap()
+            .contains(&"192.168.1.2".parse().unwrap()));
+        assert!(IpCidr::parse("10.1.2.3/8")
+            .unwrap()
+            .contains(&"10.9.9.9".parse().unwrap()));
+        // /0 matches any address of the same family.
+        assert!(IpCidr::parse("0.0.0.0/0")
+            .unwrap()
+            .contains(&"203.0.113.1".parse().unwrap()));
+        // IPv4-mapped IPv6 compares as IPv4.
+        assert!(v4.contains(&"::ffff:10.0.0.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn ip_cidr_rejects_malformed_input() {
+        assert!(IpCidr::parse("10.0.0.0/33").is_err());
+        assert!(IpCidr::parse("2001:db8::/129").is_err());
+        assert!(IpCidr::parse("not-an-ip").is_err());
+        assert!(IpCidr::parse("10.0.0.0/-1").is_err());
+        assert!(IpCidr::parse("").is_err());
     }
 }

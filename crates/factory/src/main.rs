@@ -100,6 +100,11 @@ pub(crate) struct ServeArgs {
     /// Maximum concurrent in-flight HTTP requests before load-shedding with 503.
     #[arg(long, default_value = "128")]
     pub max_concurrency: NonZeroUsize,
+    /// Comma-separated CIDRs of trusted reverse proxies whose `X-Forwarded-For`
+    /// is believed for client-IP resolution (login rate limiting). Unset:
+    /// the header is never trusted and the TCP peer is the client.
+    #[arg(long, env = "FACTORY_TRUSTED_PROXY_CIDRS")]
+    pub trusted_proxy_cidrs: Option<String>,
     /// Graceful shutdown drain deadline in seconds before truncating remaining connections.
     #[arg(long, default_value = "15")]
     pub drain_timeout_secs: NonZeroU64,
