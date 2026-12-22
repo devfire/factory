@@ -224,9 +224,89 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
     .map_err(|err| ValidationError::Invalid(err.to_string()))
 }
 
-/// True for IP literals that must never be a repository host: loopback,
-/// private, link-local (incl. cloud metadata 169.254.169.254), multicast,
-/// unspecified, documentation, and IPv6 ULA / site-local ranges.
+/// IPv4 ranges that must never be a repository host: loopback, private,
+/// link-local (incl. cloud metadata 169.254.169.254), documentation,
+/// broadcast, multicast, `0.0.0.0/8` (routes locally on Linux, so broader
+/// than `is_unspecified()` which only matches `0.0.0.0`), and CGNAT
+/// shared address space `100.64.0.0/10` (RFC 6598 — EKS, Tailscale,
+/// Alibaba metadata `100.100.100.200`).
+fn is_blocked_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [first, second, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || first == 0
+        || (first == 100 && (64..=127).contains(&second))
+}
+
+/// Loopback/internal hostnames that are never IP literals but always
+/// resolve locally: `localhost`, `*.localhost`, `*.local`, `*.internal`,
+/// `*.localdomain` (case-insensitive, trailing `.` stripped —
+/// `localhost.` is `localhost`).
+fn is_blocked_hostname(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    normalized == "localhost"
+        || normalized == "local"
+        || normalized == "internal"
+        || normalized == "localdomain"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+        || normalized.ends_with(".localdomain")
+}
+
+/// True for non-canonical IPv4 host forms that resolvers/`inet_aton` still
+/// interpret as IP addresses but `IpAddr` parsing (and WHATWG `Url` for
+/// non-special schemes such as `ssh://`) does not normalize: a bare
+/// decimal/hex integer (`2130706433`, `0x7f000001`), 1–3 dotted parts
+/// (`127.1`), octal parts (`0177.0.0.1`), `0x` dotted parts, or parts
+/// with leading zeros / out-of-range values. Canonical dotted-decimal
+/// (`127.0.0.1`) returns `false` and is judged by the IP-literal check.
+fn is_noncanonical_ipv4_form(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    let mut parts = 0usize;
+    let mut canonical = true;
+    for part in host.split('.') {
+        parts += 1;
+        if part.is_empty() {
+            return false;
+        }
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return false;
+            }
+            canonical = false;
+            continue;
+        }
+        if !part.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            canonical = false;
+        }
+        if part.parse::<u32>().map_or(true, |v| v > 255) {
+            canonical = false;
+        }
+    }
+    // Any all-numeric dotted form that is not canonical dotted-decimal is
+    // rejected outright (fail-closed): public values need no such encoding.
+    !(parts == 4 && canonical)
+}
+
+/// True for hosts that must never be a repository host: blocked hostnames
+/// (`localhost`/`*.local`/`*.internal`), non-canonical IPv4 forms, and IP
+/// literals that are loopback, private, link-local (incl. cloud metadata
+/// 169.254.169.254), multicast, unspecified, broadcast, documentation,
+/// `0.0.0.0/8`, CGNAT `100.64.0.0/10`, and IPv6 ULA / site-local /
+/// documentation ranges — including IPv4-mapped (`::ffff:a.b.c.d`) and
+/// IPv4-compatible (`::a.b.c.d`) IPv6 forms of blocked IPv4 addresses.
 fn is_blocked_ip_literal(host: &str) -> bool {
     // Url::host_str() keeps IPv6 brackets (`[::1]`), which IpAddr
     // cannot parse; strip them so the check actually runs.
@@ -234,6 +314,9 @@ fn is_blocked_ip_literal(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
+    if is_blocked_hostname(host) || is_noncanonical_ipv4_form(host) {
+        return true;
+    }
     let Ok(ip) = host.parse::<std::net::IpAddr>() else {
         return false;
     };
@@ -241,20 +324,23 @@ fn is_blocked_ip_literal(host: &str) -> bool {
         return true;
     }
     match ip {
-        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_documentation(),
+        std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
         std::net::IpAddr::V6(v6) => {
             if v6.is_unicast_link_local() {
                 return true;
             }
-            // ULA fc00::/7 and site-local fec0::/10; v4-mapped/compat unwrap.
+            // Apply the full IPv4 policy to mapped/compatible forms.
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_documentation();
+                return is_blocked_v4(v4);
             }
-            let seg = v6.segments()[0];
-            (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfec0
+            if let Some(v4) = v6.to_ipv4() {
+                return is_blocked_v4(v4);
+            }
+            let [seg0, seg1, ..] = v6.segments();
+            // Documentation 2001:db8::/32, ULA fc00::/7, site-local fec0::/10.
+            (seg0 == 0x2001 && seg1 == 0x0db8)
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfec0
         }
     }
 }
@@ -514,5 +600,90 @@ mod tests {
         assert!(is_blocked_ip_literal("[fe80::1]"));
         assert!(!is_blocked_ip_literal("[2606:4700:4700::1111]"));
         assert!(validate_repo_url("https://[::1]/o/r.git", false).is_err());
+    }
+
+    #[test]
+    fn loopback_and_internal_hostnames_are_blocked() {
+        for url in [
+            "https://localhost/o/r.git",
+            "https://LOCALHOST./o/r.git",
+            "https://x.localhost/o/r.git",
+            "https://foo.local/o/r.git",
+            "https://foo.internal/o/r.git",
+            "ssh://git@localhost/o/r.git",
+            "ssh://git@x.localhost/o/r.git",
+            "git@localhost:o/r.git",
+            "git@foo.local:o/r.git",
+            "git@foo.internal:o/r.git",
+            "git@LOCALHOST:o/r.git",
+        ] {
+            assert!(
+                validate_repo_url(url, false).is_err(),
+                "{url} must be rejected"
+            );
+        }
+        assert!(validate_repo_url("https://github.com/o/r.git", false).is_ok());
+        assert!(validate_repo_url("git@github.com:o/r.git", false).is_ok());
+    }
+
+    #[test]
+    fn noncanonical_ipv4_forms_are_blocked_on_ssh_and_scp() {
+        for url in [
+            "ssh://git@2130706433/r.git",
+            "ssh://git@0x7f000001/r.git",
+            "ssh://git@0177.0.0.1/r.git",
+            "ssh://git@127.1/r.git",
+            "ssh://git@0x7f.0.0.1/r.git",
+            "ssh://git@017700000001/r.git",
+            "git@2130706433:o/r.git",
+            "git@0x7f000001:o/r.git",
+            "git@0177.0.0.1:o/r.git",
+            "https://2130706433/o/r.git",
+        ] {
+            assert!(
+                validate_repo_url(url, false).is_err(),
+                "{url} must be rejected"
+            );
+        }
+        // Canonical public IPs remain allowed.
+        assert!(validate_repo_url("ssh://git@8.8.8.8/r.git", false).is_ok());
+        assert!(validate_repo_url("git@8.8.8.8:o/r.git", false).is_ok());
+    }
+
+    #[test]
+    fn extended_ip_ranges_and_mapped_forms_are_blocked() {
+        for url in [
+            "https://100.64.0.1/o/r.git",
+            "https://100.100.100.200/o/r.git",
+            "https://100.127.255.255/o/r.git",
+            "https://0.0.0.1/o/r.git",
+            "https://0.1.2.3/o/r.git",
+            "https://255.255.255.255/o/r.git",
+            "https://224.0.0.1/o/r.git",
+            "https://[::ffff:0.0.0.0]/o/r.git",
+            "https://[::ffff:255.255.255.255]/o/r.git",
+            "https://[::ffff:100.64.0.1]/o/r.git",
+            "https://[::127.0.0.1]/o/r.git",
+            "https://[::ffff:127.0.0.1]/o/r.git",
+            "https://[2001:db8::1]/o/r.git",
+        ] {
+            assert!(
+                validate_repo_url(url, false).is_err(),
+                "{url} must be rejected"
+            );
+        }
+        // Just outside CGNAT / 0.0.0.0/8 remains allowed.
+        for url in [
+            "https://100.63.255.255/o/r.git",
+            "https://100.128.0.1/o/r.git",
+            "https://8.8.8.8/o/r.git",
+            "https://[::ffff:8.8.8.8]/o/r.git",
+            "https://[::8.8.8.8]/o/r.git",
+        ] {
+            assert!(
+                validate_repo_url(url, false).is_ok(),
+                "{url} must be allowed"
+            );
+        }
     }
 }
