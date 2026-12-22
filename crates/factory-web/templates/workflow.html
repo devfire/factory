@@ -72,18 +72,77 @@
         {% endif %}
       </section>
 
-      {% if !stages.is_empty() %}
+      {% if let Some(line) = preview %}
+      {% if !line.stages.is_empty() %}
       <section class="pipeline-bay" aria-label="Pipeline preview">
-        <div class="pipeline-stage"><div class="pipeline-track">
-          {% for stage in stages %}
-          <div class="stage-node is-{{ stage.status.class }}{% if stage.connected %} connected{% endif %}">
-            <div class="stage-top"><span class="stage-index">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span><span class="stage-duration">{{ stage.icon }}</span></div>
-            <div class="stage-name">{{ stage.name }}</div>
-            {% for route in stage.routes %}<span class="stage-duration">{{ route }}</span>{% endfor %}
+        <div class="pipeline-header">
+          <div class="pipeline-meta">
+            <h2 class="pipeline-workflow-name">State Machine</h2>
+            <span class="fsm-node-sub">{{ line.stages.len() }} states · {{ line.edges.len() }} transitions</span>
           </div>
-          {% endfor %}
-        </div></div>
+          <div class="pipeline-actions">
+            <button class="btn btn-ghost fsm-reset-btn" type="button" data-fsm-reset hidden>Reset layout</button>
+          </div>
+        </div>
+        <div class="pipeline-stage fsm-stage">
+          <div class="fsm-fit-wrap" data-fsm-fit data-fsm-key="preview:{{ line.workflow_name }}">
+            <div class="fsm-viewport" data-width="{{ line.canvas_width }}" data-height="{{ line.canvas_height }}" style="width:{{ line.canvas_width }}px;height:{{ line.canvas_height }}px;">
+              <svg class="fsm-edges" viewBox="0 0 {{ line.canvas_width }} {{ line.canvas_height }}" width="{{ line.canvas_width }}" height="{{ line.canvas_height }}" aria-hidden="true">
+                <defs>
+                  <marker id="{{ line.grad_id }}-arrPreview" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                    <path d="M0,1 L0,6 L6.5,3.5 z" fill="#6f86b8" />
+                  </marker>
+                  <marker id="{{ line.grad_id }}-arrPreviewCatch" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                    <path d="M0,1 L0,6 L6.5,3.5 z" fill="#c4687e" />
+                  </marker>
+                </defs>
+                {% for edge in line.edges %}
+                <path class="fsm-edge {{ edge.state_class }}{% if edge.is_catch %} is-catch{% endif %}{% if edge.is_back %} is-back{% endif %}"
+                      data-edge-path data-from="{{ edge.from }}" data-to="{{ edge.to }}" data-back="{% if edge.is_back %}1{% else %}0{% endif %}"
+                      d="{{ edge.path_d }}"
+                      marker-end="url(#{{ line.grad_id }}-{{ edge.marker_id }})"><title>{{ edge.tooltip }}</title></path>
+                {% endfor %}
+              </svg>
+
+              <div class="fsm-edge-labels">
+                {% for edge in line.edges %}
+                  {% if !edge.label.is_empty() %}
+                  <span class="fsm-edge-pill {{ edge.state_class }}{% if edge.is_catch %} is-catch{% endif %}"
+                        data-edge-label data-from="{{ edge.from }}" data-to="{{ edge.to }}" data-back="{% if edge.is_back %}1{% else %}0{% endif %}"
+                        style="left:{{ edge.label_x }}px;top:{{ edge.label_y }}px;"
+                        title="{{ edge.tooltip }}">{{ edge.label }}</span>
+                  {% endif %}
+                {% endfor %}
+              </div>
+
+              <div class="fsm-nodes">
+                {% for stage in line.stages %}
+                <div class="fsm-node kind-{{ stage.kind }} is-preview{% if stage.is_terminal %} is-terminal{% endif %}"
+                     data-node="{{ stage.name }}"
+                     data-x="{{ stage.x }}" data-y="{{ stage.y }}" data-w="{{ stage.width }}" data-h="{{ stage.height }}"
+                     style="left:{{ stage.x }}px;top:{{ stage.y }}px;width:{{ stage.width }}px;height:{{ stage.height }}px;">
+                  {% if stage.kind == "choice" %}
+                    <div class="fsm-node-name" title="{{ stage.name }}">{{ stage.name }}</div>
+                    <div class="fsm-node-sub">{{ stage.sublabel }}</div>
+                  {% else %}
+                    <div class="fsm-node-head">
+                      <span class="fsm-node-badges">
+                        {% if stage.is_start %}<span class="fsm-chip">START</span>{% endif %}
+                        {% if stage.is_terminal && stage.kind != "fail" %}<span class="fsm-chip is-end">END</span>{% endif %}
+                      </span>
+                      <span class="fsm-node-sub">{{ stage.kind }}</span>
+                    </div>
+                    <div class="fsm-node-name" title="{{ stage.name }}">{{ stage.name }}</div>
+                    <div class="fsm-node-sub">{{ stage.sublabel }}</div>
+                  {% endif %}
+                </div>
+                {% endfor %}
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
+      {% endif %}
       {% endif %}
 
       <section class="table-card" aria-label="Workflow states">

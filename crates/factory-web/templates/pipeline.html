@@ -6,53 +6,136 @@
       <span class="status-pill status-{{ line.status.class }}"><span class="status-dot"></span>{{ line.status.label }}</span>
     </div>
     <div class="pipeline-actions">
+      <div class="fsm-legend" aria-hidden="true">
+        <span class="fsm-legend-item"><span class="fsm-swatch traversed"></span>Traversed</span>
+        <span class="fsm-legend-item"><span class="fsm-swatch active"></span>Active</span>
+        <span class="fsm-legend-item"><span class="fsm-swatch error"></span>Catch</span>
+        <span class="fsm-legend-item"><span class="fsm-swatch untaken"></span>Untaken</span>
+      </div>
+      <button class="btn btn-ghost fsm-reset-btn" type="button" data-fsm-reset hidden>Reset layout</button>
       <a class="btn btn-ghost" href="/ui/runs/{{ line.id }}#details" data-inspect>Inspect Run</a>
     </div>
   </div>
-  <div class="pipeline-stage">
+  <div class="pipeline-stage fsm-stage">
     {% if line.stages.is_empty() %}
       <p>Workflow definition unavailable. Inspect the run for recorded tasks.</p>
     {% else %}
-      <div class="pipeline-track">
-        {% for stage in line.stages %}
-        <a class="stage-node is-{{ stage.status.class }}{% if stage.connected %} connected{% endif %}"
-           href="/ui/runs/{{ line.id }}#stage-{{ stage.name }}" data-inspect>
-          <div class="stage-top">
-            <span class="stage-index">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span>
-            <span class="stage-icon" aria-hidden="true">
-              {% if stage.icon == "plan" %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-              {% else if stage.icon == "approval" %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
-              {% else if stage.icon == "verify" %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-              {% else if stage.icon == "publish" %}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
-              {% else if stage.icon == "route" %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8.5 8.5L15.5 15.5"/><circle cx="18" cy="6" r="3"/><path d="M8.5 6H15"/></svg>
-              {% else if stage.icon == "stop" %}<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-              {% else %}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>{% endif %}
-            </span>
-          </div>
-          <div class="stage-name">{{ stage.name }}</div>
-          <div class="stage-wheel-wrap"><div class="stage-wheel" data-wheel data-stage="{{ stage.name }}" role="log" aria-label="Live events for {{ stage.name }}" tabindex="0">
-            {% if stage.events.is_empty() %}
-              <div class="wheel-row wheel-empty" aria-hidden="true"><span class="wheel-label">No events yet</span></div>
-            {% else %}
-              {% if stage.events_total > stage.events.len() %}
-              <div class="wheel-row wheel-earlier" data-seq="0"><span class="wheel-label">+{{ stage.events_total - stage.events.len() }} earlier</span><span class="wheel-time"></span></div>
+      <div class="fsm-fit-wrap" data-fsm-fit data-fsm-key="{{ line.workflow_name }}">
+        <div class="fsm-viewport" data-width="{{ line.canvas_width }}" data-height="{{ line.canvas_height }}" style="width:{{ line.canvas_width }}px;height:{{ line.canvas_height }}px;">
+          <svg class="fsm-edges" viewBox="0 0 {{ line.canvas_width }} {{ line.canvas_height }}" width="{{ line.canvas_width }}" height="{{ line.canvas_height }}" aria-hidden="true">
+            <defs>
+              <linearGradient id="{{ line.grad_id }}" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="{{ line.canvas_width }}" y2="0">
+                <stop offset="0%" stop-color="#5b7cff" />
+                <stop offset="100%" stop-color="#a855f7" />
+              </linearGradient>
+              <marker id="{{ line.grad_id }}-arrTraversed" markerWidth="8" markerHeight="8" refX="6.5" refY="3.5" orient="auto">
+                <path d="M0,0.5 L0,6.5 L7,3.5 z" fill="#7c6cf8" />
+              </marker>
+              <marker id="{{ line.grad_id }}-arrActiveRun" markerWidth="8" markerHeight="8" refX="6.5" refY="3.5" orient="auto">
+                <path d="M0,0.5 L0,6.5 L7,3.5 z" fill="#0f766e" />
+              </marker>
+              <marker id="{{ line.grad_id }}-arrActiveWait" markerWidth="8" markerHeight="8" refX="6.5" refY="3.5" orient="auto">
+                <path d="M0,0.5 L0,6.5 L7,3.5 z" fill="#b45309" />
+              </marker>
+              <marker id="{{ line.grad_id }}-arrUntaken" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <path d="M0,1 L0,6 L6.5,3.5 z" fill="#b4c2dc" />
+              </marker>
+              <marker id="{{ line.grad_id }}-arrCatchTraversed" markerWidth="8" markerHeight="8" refX="6.5" refY="3.5" orient="auto">
+                <path d="M0,0.5 L0,6.5 L7,3.5 z" fill="#f43f5e" />
+              </marker>
+              <marker id="{{ line.grad_id }}-arrCatchUntaken" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <path d="M0,1 L0,6 L6.5,3.5 z" fill="#e29aad" />
+              </marker>
+            </defs>
+            {% for edge in line.edges %}
+              {% if !edge.active_glow_class.is_empty() %}
+              <path class="fsm-edge {{ edge.active_glow_class }}" data-edge-path data-from="{{ edge.from }}" data-to="{{ edge.to }}" data-back="{% if edge.is_back %}1{% else %}0{% endif %}" d="{{ edge.path_d }}" />
               {% endif %}
-              {% for event in stage.events %}
-              <div class="wheel-row tone-{{ event.tone }}{% if loop.last %} is-latest{% endif %}" data-seq="{{ event.seq }}" title="#{{ event.seq }}">
-                <span class="wheel-dot" aria-hidden="true"></span>
-                <span class="wheel-label">{{ event.label }}</span>{% if !event.detail.is_empty() %}<span class="wheel-detail"> · {{ event.detail }}</span>{% endif %}
-                <span class="wheel-time">{{ event.time }}</span>
-              </div>
-              {% endfor %}
-            {% endif %}
-          </div></div>
-          <div class="stage-foot">
-            <span class="status-pill status-{{ stage.status.class }}"><span class="status-dot"></span>{{ stage.status.label }}</span>
-            {% if stage.visits > 1 %}<span class="stage-duration">×{{ stage.visits }} visits</span>{% endif %}
+              <path class="fsm-edge {{ edge.state_class }}{% if edge.is_catch %} is-catch{% endif %}{% if edge.is_back %} is-back{% endif %}"
+                    data-edge-path data-from="{{ edge.from }}" data-to="{{ edge.to }}" data-back="{% if edge.is_back %}1{% else %}0{% endif %}"
+                    {% if edge.anim_period_ms > 0 %}data-steady-anim="{{ edge.anim_period_ms }}"{% endif %}
+                    {% if edge.state_class == "is-traversed" && !edge.is_catch %}style="stroke:url(#{{ line.grad_id }})"{% endif %}
+                    d="{{ edge.path_d }}"
+                    marker-end="url(#{{ line.grad_id }}-{{ edge.marker_id }})"><title>{{ edge.tooltip }}</title></path>
+            {% endfor %}
+          </svg>
+
+          <div class="fsm-edge-labels">
+            {% for edge in line.edges %}
+              {% if !edge.label.is_empty() %}
+              <span class="fsm-edge-pill {{ edge.state_class }}{% if edge.is_catch %} is-catch{% endif %}"
+                    data-edge-label data-from="{{ edge.from }}" data-to="{{ edge.to }}" data-back="{% if edge.is_back %}1{% else %}0{% endif %}"
+                    style="left:{{ edge.label_x }}px;top:{{ edge.label_y }}px;"
+                    title="{{ edge.tooltip }}">{{ edge.label }}{% if edge.is_back && edge.traversals > 0 %}<span class="fsm-edge-count">×{{ edge.traversals }}</span>{% endif %}</span>
+              {% endif %}
+            {% endfor %}
           </div>
-          {% for route in stage.routes %}<span class="stage-duration">{{ route }}</span>{% endfor %}
-        </a>
-        {% endfor %}
+
+          <div class="fsm-nodes">
+            {% for stage in line.stages %}
+            <a class="fsm-node kind-{{ stage.kind }} is-{{ stage.status.class }}{% if stage.expanded %} is-expanded{% endif %}{% if stage.is_terminal %} is-terminal{% endif %}"
+               href="/ui/runs/{{ line.id }}#stage-{{ stage.name }}"
+               data-inspect
+               data-node="{{ stage.name }}"
+               data-x="{{ stage.x }}" data-y="{{ stage.y }}" data-w="{{ stage.width }}" data-h="{{ stage.height }}"
+               style="left:{{ stage.x }}px;top:{{ stage.y }}px;width:{{ stage.width }}px;height:{{ stage.height }}px;">
+              {% if stage.kind == "choice" %}
+                <div class="fsm-node-head is-centered">
+                  <span class="fsm-node-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8.5 8.5L15.5 15.5"/><circle cx="18" cy="6" r="3"/><path d="M8.5 6H15"/></svg></span>
+                  <span class="fsm-node-name">{{ stage.name }}</span>
+                </div>
+                <div class="fsm-node-badges">
+                  <span class="fsm-status-mini"><span class="status-dot"></span>{{ stage.status.label }}</span>
+                  {% if stage.visits > 1 %}<span class="fsm-chip is-visit">×{{ stage.visits }}</span>{% endif %}
+                </div>
+              {% else %}
+                <div class="fsm-node-head">
+                  <span class="fsm-node-badges">
+                    {% if stage.is_start %}<span class="fsm-chip">START</span>{% endif %}
+                    {% if stage.is_terminal && stage.kind != "fail" %}<span class="fsm-chip is-end">END</span>{% endif %}
+                    {% if stage.visits > 1 %}<span class="fsm-chip is-visit">×{{ stage.visits }}</span>{% endif %}
+                    {% if !stage.is_start && (!stage.is_terminal || stage.kind == "fail") && stage.visits <= 1 %}<span class="fsm-node-sub">{{ stage.sublabel }}</span>{% endif %}
+                  </span>
+                  <span class="fsm-node-icon" aria-hidden="true">
+                    {% if stage.icon == "plan" %}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                    {% else if stage.icon == "approval" %}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+                    {% else if stage.icon == "verify" %}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                    {% else if stage.icon == "publish" %}<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
+                    {% else if stage.icon == "stop" %}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                    {% else %}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>{% endif %}
+                  </span>
+                </div>
+                <div class="fsm-node-name" title="{{ stage.name }}">{{ stage.name }}</div>
+                {% if stage.expanded %}
+                <div class="stage-wheel-wrap"><div class="stage-wheel" data-wheel data-stage="{{ stage.name }}" role="log" aria-label="Live events for {{ stage.name }}" tabindex="0">
+                  {% if stage.events.is_empty() %}
+                    <div class="wheel-row wheel-empty" aria-hidden="true"><span class="wheel-label">No events yet</span></div>
+                  {% else %}
+                    {% if stage.events_total > stage.events.len() %}
+                    <div class="wheel-row wheel-earlier" data-seq="0"><span class="wheel-label">+{{ stage.events_total - stage.events.len() }} earlier</span><span class="wheel-time"></span></div>
+                    {% endif %}
+                    {% for event in stage.events %}
+                    <div class="wheel-row tone-{{ event.tone }}{% if loop.last %} is-latest{% endif %}" data-seq="{{ event.seq }}" title="#{{ event.seq }}">
+                      <span class="wheel-dot" aria-hidden="true"></span>
+                      <span class="wheel-label">{{ event.label }}</span>{% if !event.detail.is_empty() %}<span class="wheel-detail"> · {{ event.detail }}</span>{% endif %}
+                      <span class="wheel-time">{{ event.time }}</span>
+                    </div>
+                    {% endfor %}
+                  {% endif %}
+                </div></div>
+                <div class="fsm-node-foot">
+                  <span class="status-pill status-{{ stage.status.class }}"><span class="status-dot"></span>{{ stage.status.label }}</span>
+                </div>
+                {% else %}
+                <div class="fsm-node-foot">
+                  <span class="fsm-status-mini"><span class="status-dot"></span>{{ stage.status.label }}</span>
+                </div>
+                {% endif %}
+              {% endif %}
+            </a>
+            {% endfor %}
+          </div>
+        </div>
       </div>
     {% endif %}
   </div>

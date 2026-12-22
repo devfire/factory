@@ -304,6 +304,313 @@
     }
   }
 
+  // ---------- 2D FSM canvas: fit-to-width, steady animation, drag-to-rearrange ----------
+  const fsmSavedLayouts = new Map();
+
+  function loadSavedLayout(key) {
+    if (!key) return null;
+    if (fsmSavedLayouts.has(key)) return fsmSavedLayouts.get(key);
+    try {
+      const raw = sessionStorage.getItem(`factory:fsm-pos:${key}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          fsmSavedLayouts.set(key, parsed);
+          return parsed;
+        }
+      }
+    } catch { /* ignore storage errors */ }
+    return null;
+  }
+
+  function saveLayout(key, map) {
+    if (!key) return;
+    fsmSavedLayouts.set(key, map);
+    try {
+      if (map && Object.keys(map).length) {
+        sessionStorage.setItem(`factory:fsm-pos:${key}`, JSON.stringify(map));
+      } else {
+        sessionStorage.removeItem(`factory:fsm-pos:${key}`);
+      }
+    } catch { /* ignore storage errors */ }
+  }
+
+  function fitFsmCanvas(wrap) {
+    const vp = wrap.querySelector('.fsm-viewport');
+    if (!vp) return;
+    const w = Number(vp.dataset.width) || 1;
+    const h = Number(vp.dataset.height) || 1;
+    const avail = wrap.clientWidth;
+    if (!avail) return;
+    const scale = Math.min(1, avail / w);
+    vp.dataset.scale = String(scale);
+    vp.style.position = 'absolute';
+    vp.style.top = '0';
+    vp.style.left = `${Math.max(0, (avail - w * scale) / 2)}px`;
+    vp.style.transform = `scale(${scale.toFixed(4)})`;
+    wrap.style.height = `${Math.ceil(h * scale)}px`;
+  }
+
+  function routeDraggedEdge(a, b, isBack) {
+    const acx = a.x + a.w / 2, acy = a.y + a.h / 2;
+    const bcx = b.x + b.w / 2, bcy = b.y + b.h / 2;
+    const dx = bcx - acx, dy = bcy - acy;
+    let x1, y1, cx1, cy1, cx2, cy2, x2, y2;
+
+    if (isBack && dx <= 0) {
+      if (acy > bcy + 20) {
+        x1 = a.x; y1 = acy;
+        x2 = bcx; y2 = b.y + b.h;
+        cx1 = x2 + 24; cy1 = y1;
+        cx2 = x2; cy2 = y1 - 36;
+      } else {
+        const ch = Math.max(a.y + a.h, b.y + b.h) + 44;
+        x1 = acx; y1 = a.y + a.h;
+        x2 = bcx; y2 = b.y + b.h;
+        cx1 = x1; cy1 = ch;
+        cx2 = x2; cy2 = ch;
+      }
+    } else if (Math.abs(dx) >= Math.abs(dy) * 0.85) {
+      if (dx >= 0) {
+        x1 = a.x + a.w; y1 = acy;
+        x2 = b.x; y2 = bcy;
+      } else {
+        x1 = a.x; y1 = acy;
+        x2 = b.x + b.w; y2 = bcy;
+      }
+      const bend = Math.max(36, Math.abs(x2 - x1) * 0.45);
+      cx1 = dx >= 0 ? x1 + bend : x1 - bend; cy1 = y1;
+      cx2 = dx >= 0 ? x2 - bend : x2 + bend; cy2 = y2;
+    } else {
+      if (dy >= 0) {
+        x1 = acx; y1 = a.y + a.h;
+        x2 = bcx; y2 = b.y;
+      } else {
+        x1 = acx; y1 = a.y;
+        x2 = bcx; y2 = b.y + b.h;
+      }
+      const bend = Math.max(30, Math.abs(y2 - y1) * 0.45);
+      cx1 = x1; cy1 = dy >= 0 ? y1 + bend : y1 - bend;
+      cx2 = x2; cy2 = dy >= 0 ? y2 - bend : y2 + bend;
+    }
+
+    const d = `M ${Math.round(x1)} ${Math.round(y1)} C ${Math.round(cx1)} ${Math.round(cy1)}, ${Math.round(cx2)} ${Math.round(cy2)}, ${Math.round(x2)} ${Math.round(y2)}`;
+    const lx = Math.round(0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2);
+    const ly = Math.round(0.125 * y1 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y2);
+    return { d, lx, ly };
+  }
+
+  function updateIncidentEdges(vp, nodeMap, movedName) {
+    for (const path of vp.querySelectorAll('[data-edge-path]')) {
+      const from = path.dataset.from, to = path.dataset.to;
+      if (movedName && from !== movedName && to !== movedName) continue;
+      const a = nodeMap.get(from), b = nodeMap.get(to);
+      if (!a || !b) continue;
+      const routed = routeDraggedEdge(a, b, path.dataset.back === '1');
+      path.setAttribute('d', routed.d);
+    }
+    for (const pill of vp.querySelectorAll('[data-edge-label]')) {
+      const from = pill.dataset.from, to = pill.dataset.to;
+      if (movedName && from !== movedName && to !== movedName) continue;
+      const a = nodeMap.get(from), b = nodeMap.get(to);
+      if (!a || !b) continue;
+      const routed = routeDraggedEdge(a, b, pill.dataset.back === '1');
+      pill.style.left = `${routed.lx}px`;
+      pill.style.top = `${routed.ly}px`;
+    }
+  }
+
+  function updateCanvasBounds(wrap, vp, nodeMap) {
+    let maxW = Number(vp.dataset.baseWidth) || Number(vp.dataset.width) || 1;
+    let maxH = Number(vp.dataset.baseHeight) || Number(vp.dataset.height) || 1;
+    for (const r of nodeMap.values()) {
+      maxW = Math.max(maxW, r.x + r.w + 24);
+      maxH = Math.max(maxH, r.y + r.h + 24);
+    }
+    vp.dataset.width = String(maxW);
+    vp.dataset.height = String(maxH);
+    vp.style.width = `${maxW}px`;
+    vp.style.height = `${maxH}px`;
+    const svgEl = vp.querySelector('.fsm-edges');
+    if (svgEl) {
+      svgEl.setAttribute('viewBox', `0 0 ${maxW} ${maxH}`);
+      svgEl.setAttribute('width', String(maxW));
+      svgEl.setAttribute('height', String(maxH));
+      const grad = svgEl.querySelector('linearGradient');
+      if (grad) grad.setAttribute('x2', String(maxW));
+    }
+    fitFsmCanvas(wrap);
+  }
+
+  function enhanceFsmCanvases(root) {
+    // Sync active dash animations to wall-clock phase so SSE swaps never stutter.
+    const now = Date.now();
+    for (const path of root.querySelectorAll('[data-steady-anim]')) {
+      const period = Number(path.dataset.steadyAnim) || 700;
+      path.style.animationDelay = `-${now % period}ms`;
+    }
+
+    for (const wrap of root.querySelectorAll('[data-fsm-fit]')) {
+      const vp = wrap.querySelector('.fsm-viewport');
+      if (!vp) continue;
+      if (!vp.dataset.baseWidth) {
+        vp.dataset.baseWidth = vp.dataset.width;
+        vp.dataset.baseHeight = vp.dataset.height;
+      }
+
+      const bay = wrap.closest('.pipeline-bay');
+      const resetBtn = bay?.querySelector('[data-fsm-reset]');
+      const key = wrap.dataset.fsmKey || '';
+      const nodeMap = new Map();
+
+      // Snapshot original server-computed geometry for Reset layout.
+      for (const node of vp.querySelectorAll('.fsm-node[data-node]')) {
+        if (!node.dataset.baseX) {
+          node.dataset.baseX = node.dataset.x;
+          node.dataset.baseY = node.dataset.y;
+        }
+        nodeMap.set(node.dataset.node, {
+          x: Number(node.dataset.x),
+          y: Number(node.dataset.y),
+          w: Number(node.dataset.w),
+          h: Number(node.dataset.h),
+        });
+      }
+      for (const path of vp.querySelectorAll('[data-edge-path]')) {
+        if (!path.dataset.baseD) path.dataset.baseD = path.getAttribute('d') || '';
+      }
+      for (const pill of vp.querySelectorAll('[data-edge-label]')) {
+        if (!pill.dataset.baseLeft) {
+          pill.dataset.baseLeft = pill.style.left;
+          pill.dataset.baseTop = pill.style.top;
+        }
+      }
+
+      // Restore any user-dragged positions for this workflow across SSE refreshes.
+      const saved = loadSavedLayout(key);
+      let hasCustom = false;
+      if (saved) {
+        for (const node of vp.querySelectorAll('.fsm-node[data-node]')) {
+          const pos = saved[node.dataset.node];
+          if (!pos || typeof pos.x !== 'number' || typeof pos.y !== 'number') continue;
+          const rect = nodeMap.get(node.dataset.node);
+          if (!rect) continue;
+          rect.x = pos.x;
+          rect.y = pos.y;
+          node.dataset.x = String(pos.x);
+          node.dataset.y = String(pos.y);
+          node.style.left = `${pos.x}px`;
+          node.style.top = `${pos.y}px`;
+          hasCustom = true;
+        }
+        if (hasCustom) {
+          updateIncidentEdges(vp, nodeMap, null);
+          updateCanvasBounds(wrap, vp, nodeMap);
+        }
+      }
+      if (resetBtn) resetBtn.hidden = !hasCustom;
+
+      if (!wrap.dataset.fsmReady) {
+        wrap.dataset.fsmReady = '1';
+        if (typeof ResizeObserver !== 'undefined') {
+          new ResizeObserver(() => fitFsmCanvas(wrap)).observe(wrap);
+        } else {
+          window.addEventListener('resize', () => fitFsmCanvas(wrap));
+        }
+
+        if (resetBtn) {
+          resetBtn.addEventListener('click', () => {
+            saveLayout(key, null);
+            for (const node of vp.querySelectorAll('.fsm-node[data-node]')) {
+              const bx = Number(node.dataset.baseX);
+              const by = Number(node.dataset.baseY);
+              node.dataset.x = String(bx);
+              node.dataset.y = String(by);
+              node.style.left = `${bx}px`;
+              node.style.top = `${by}px`;
+              const rect = nodeMap.get(node.dataset.node);
+              if (rect) { rect.x = bx; rect.y = by; }
+            }
+            for (const path of vp.querySelectorAll('[data-edge-path]')) {
+              if (path.dataset.baseD) path.setAttribute('d', path.dataset.baseD);
+            }
+            for (const pill of vp.querySelectorAll('[data-edge-label]')) {
+              if (pill.dataset.baseLeft) {
+                pill.style.left = pill.dataset.baseLeft;
+                pill.style.top = pill.dataset.baseTop;
+              }
+            }
+            updateCanvasBounds(wrap, vp, nodeMap);
+            resetBtn.hidden = true;
+          });
+        }
+
+        for (const node of vp.querySelectorAll('.fsm-node[data-node]')) {
+          node.addEventListener('dragstart', e => e.preventDefault());
+          node.addEventListener('click', e => {
+            if (node.dataset.justDragged === '1') {
+              delete node.dataset.justDragged;
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }, { capture: true });
+
+          node.addEventListener('pointerdown', ev => {
+            if (ev.target.closest?.('[data-wheel]')) return;
+            if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+            const name = node.dataset.node;
+            const rect = nodeMap.get(name);
+            if (!rect) return;
+            const startX = ev.clientX, startY = ev.clientY;
+            const origX = rect.x, origY = rect.y;
+            let moved = false;
+
+            const onMove = e => {
+              const scale = Number(vp.dataset.scale) || 1;
+              const dx = e.clientX - startX;
+              const dy = e.clientY - startY;
+              if (!moved && Math.hypot(dx, dy) > 4) {
+                moved = true;
+                node.classList.add('is-dragging');
+                try { node.setPointerCapture(ev.pointerId); } catch { /* already released */ }
+              }
+              if (!moved) return;
+              const nx = Math.max(8, Math.round(origX + dx / scale));
+              const ny = Math.max(8, Math.round(origY + dy / scale));
+              rect.x = nx;
+              rect.y = ny;
+              node.dataset.x = String(nx);
+              node.dataset.y = String(ny);
+              node.style.left = `${nx}px`;
+              node.style.top = `${ny}px`;
+              updateIncidentEdges(vp, nodeMap, name);
+            };
+
+            const onUp = () => {
+              window.removeEventListener('pointermove', onMove);
+              window.removeEventListener('pointerup', onUp);
+              window.removeEventListener('pointercancel', onUp);
+              if (!moved) return;
+              node.classList.remove('is-dragging');
+              node.dataset.justDragged = '1';
+              setTimeout(() => { delete node.dataset.justDragged; }, 80);
+              const nextSaved = { ...(loadSavedLayout(key) || {}), [name]: { x: rect.x, y: rect.y } };
+              saveLayout(key, nextSaved);
+              if (resetBtn) resetBtn.hidden = false;
+              updateCanvasBounds(wrap, vp, nodeMap);
+            };
+
+            window.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', onUp);
+            window.addEventListener('pointercancel', onUp);
+          });
+        }
+      }
+
+      fitFsmCanvas(wrap);
+    }
+  }
+
   // ---------- Live updates over SSE ----------
   // Index page: `/ui/events` pushes run-list snapshots; the page re-renders
   // the table/KPIs from them. Both pages: `/ui/runs/{id}/events` pushes a
@@ -413,8 +720,14 @@
       if (isStandalone) window.scrollTo(0, winY);
     }
 
-    if (inPipeline || isStandalone) enhanceWheels(workflow, savedWheels);
-    if (target) enhanceWheels(target, savedWheels);
+    if (inPipeline || isStandalone) {
+      enhanceWheels(workflow, savedWheels);
+      enhanceFsmCanvases(workflow);
+    }
+    if (target) {
+      enhanceWheels(target, savedWheels);
+      enhanceFsmCanvases(target);
+    }
     const pill = newLine.querySelector('.pipeline-header .status-pill');
     if (pill && TERMINAL_PILLS.some(cls => pill.classList.contains(cls))) stopWatching();
     // The swap reset the indicator to its SSR state; reflect the stream.
@@ -487,6 +800,7 @@
   }
 
   if (!drawer) {
+    enhanceFsmCanvases(document);
     const details = document.getElementById('details');
     if (!details) return;
     const update = () => {
@@ -632,6 +946,7 @@
   });
   watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
   enhanceWheels(document);
+  enhanceFsmCanvases(document);
 
   drawer.addEventListener('close', () => {
     if (drawer.open) return;
@@ -662,6 +977,7 @@
         candidate.classList.toggle('is-selected', candidate.dataset.runId === line.dataset.line);
       }
       enhanceWheels(workflow);
+      enhanceFsmCanvases(workflow);
       if (inspect) {
         drawerRunId = line.dataset.line;
         const details = page.getElementById('details');
@@ -670,6 +986,7 @@
         showSection(drawer, link.hash);
         drawer.showModal();
         enhanceWheels(drawer);
+        enhanceFsmCanvases(drawer);
       } else {
         workflow.scrollIntoView({ block: 'nearest' });
       }

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::workflow::{Stage, preview_stages};
+use super::workflow::{Pipeline, preview_pipeline};
 use super::{
     MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, RunRow, WorkflowStateRow, fmt_ts, internal_error,
     render_html, require_csrf, state_rows, store_err,
@@ -175,7 +175,7 @@ struct WorkflowDetailTemplate {
     latest_revision: Option<u32>,
     archived_at: Option<String>,
     revisions: Vec<RevisionRow>,
-    stages: Vec<Stage>,
+    preview: Option<Pipeline>,
     states: Vec<WorkflowStateRow>,
     runs: Vec<RunRow>,
     yaml: String,
@@ -288,15 +288,15 @@ fn editor_page(
     })
 }
 
-fn fill_from_yaml(yaml: &str) -> (String, String, Vec<Stage>, Vec<WorkflowStateRow>) {
+fn fill_from_yaml(yaml: &str) -> (String, String, Option<Pipeline>, Vec<WorkflowStateRow>) {
     match factory_dsl::parse_and_validate(yaml) {
         Ok(def) => (
             def.version.clone(),
             def.start_at.clone(),
-            preview_stages(&def),
+            Some(preview_pipeline(&def)),
             state_rows(&def),
         ),
-        Err(_) => ("—".to_owned(), "—".to_owned(), Vec::new(), Vec::new()),
+        Err(_) => ("—".to_owned(), "—".to_owned(), None, Vec::new()),
     }
 }
 
@@ -399,7 +399,7 @@ pub async fn workflow_detail(
         .into_iter()
         .map(RunRow::from)
         .collect();
-    let (schema, start_at, ordered_stages, state_table) = fill_from_yaml(&rev.workflow_yaml);
+    let (schema, start_at, preview, state_table) = fill_from_yaml(&rev.workflow_yaml);
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
         workflow_id: Some(id.to_string()),
@@ -413,7 +413,7 @@ pub async fn workflow_detail(
         latest_revision: Some(detail.workflow.latest_revision),
         archived_at: detail.workflow.archived_at.map(fmt_ts),
         revisions,
-        stages: ordered_stages,
+        preview,
         states: state_table,
         runs,
         yaml: rev.workflow_yaml,
@@ -437,7 +437,7 @@ pub async fn workflow_snapshot(
     };
     let (yaml, fallback) = (first.workflow_yaml.clone(), first.workflow_name.clone());
     let name = factory_dsl::parse_and_validate(&yaml).map_or(fallback, |d| d.name);
-    let (schema, start_at, ordered_stages, state_table) = fill_from_yaml(&yaml);
+    let (schema, start_at, preview, state_table) = fill_from_yaml(&yaml);
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
         workflow_id: None,
@@ -451,7 +451,7 @@ pub async fn workflow_snapshot(
         latest_revision: None,
         archived_at: None,
         revisions: Vec::new(),
-        stages: ordered_stages,
+        preview,
         states: state_table,
         runs: runs.into_iter().map(RunRow::from).collect(),
         yaml,
