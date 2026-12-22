@@ -171,14 +171,27 @@ pub(crate) fn with_observability_and_security<S: Clone + Send + Sync + 'static>(
 pub(crate) fn js_asset<S: Clone + Send + Sync + 'static>(body: &'static str) -> MethodRouter<S> {
     get(move || async move {
         (
-            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                // Editor/dashboard JS changes often; stale cached scripts
+                // resurrect old draft keys and logic.
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
             body,
         )
     })
 }
 
 pub(crate) fn css_asset<S: Clone + Send + Sync + 'static>(body: &'static str) -> MethodRouter<S> {
-    get(move || async move { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], body) })
+    get(move || async move {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            body,
+        )
+    })
 }
 
 /// Hard cap on tracked client IPs per limiter instance. Legitimate login

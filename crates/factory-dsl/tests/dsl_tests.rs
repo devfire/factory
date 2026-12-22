@@ -1,6 +1,7 @@
 use factory_dsl::{
     ChoiceCondition, DslError, MAX_WORKFLOW_YAML_BYTES, StateDef, canonical_json, canonical_sha256,
-    eval_choice, eval_condition, parse_and_validate, parse_and_validate_reader, parse_str,
+    eval_choice, eval_condition, parse_and_validate, parse_and_validate_existing,
+    parse_and_validate_reader, parse_str,
 };
 use serde_json::json;
 use std::fmt::Write as _;
@@ -590,4 +591,23 @@ fn output_limits_must_stay_within_factory_maximum() {
         "argv: [\"true\"]\n      max_output_bytes: 2097152",
     );
     assert!(parse_and_validate(&step_ok).is_ok());
+}
+
+#[test]
+fn grandfathered_definitions_parse_existing_but_not_strict() {
+    // Persisted before output limits became mandatory: no limits anywhere.
+    let legacy = "version: \"1\"\nname: legacy\nstart_at: Run\nstates:\n  Run:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n    end: true\n";
+    assert!(parse_and_validate(legacy).is_err());
+    let def = parse_and_validate_existing(legacy).expect("legacy must stay readable");
+    assert_eq!(def.name, "legacy");
+    assert!(def.states.contains_key("Run"));
+    // Structural rules still apply to existing definitions.
+    let broken = legacy.replace("start_at: Run", "start_at: Gone");
+    assert!(parse_and_validate_existing(&broken).is_err());
+    // Specified values are still range-checked.
+    let bad_value = legacy.replace(
+        "argv: [\"true\"]",
+        "argv: [\"true\"]\n      max_output_bytes: 0",
+    );
+    assert!(parse_and_validate_existing(&bad_value).is_err());
 }

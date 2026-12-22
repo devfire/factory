@@ -20,7 +20,7 @@
 
   const init = JSON.parse($('workflow-initial-data')?.textContent || 'null');
   if (!init) return;
-  const draftKey = `factory:wf-draft:${init.workflowId || 'new'}`, isEdit = init.mode === 'edit';
+  const draftKey = `factory:wf-draft:${init.workflowId || (init.fromSnapshot ? `snapshot:${init.fromSnapshot}` : 'new')}`, isEdit = init.mode === 'edit';
   let csrf = init.csrfToken || '', draftWire = null, yamlTimer;
   const S = {
     mode: 'visual', yaml: init.yaml || '', def: init.def || { version: '1', name: init.name || '', start_at: '', states: {} },
@@ -55,6 +55,9 @@
     }
   } catch (_) {}
   window.addEventListener('beforeunload', e => { if (isDirty()) { e.preventDefault(); e.returnValue = ''; } });
+  // A stored definition that no longer parses even leniently still opens
+  // (YAML tab), but say why the canvas is empty instead of going blank.
+  if (init.defError) S.validErr = init.defError;
 
   const syncUndo = () => { $('btnUndo').disabled = !S.undo.length; $('btnRedo').disabled = !S.redo.length; };
   const push = () => { S.undo.push(snap()); if (S.undo.length > 50) S.undo.shift(); S.redo = []; syncUndo(); };

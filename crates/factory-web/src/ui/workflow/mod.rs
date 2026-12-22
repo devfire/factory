@@ -216,7 +216,7 @@ impl Pipeline {
         let display_id: String = id.chars().take(13).collect();
         let grad_id = format!("fsmGrad-{}", id.chars().take(8).collect::<String>());
         // A historical definition may no longer validate. Keep the task history accessible.
-        let mut graph = match factory_dsl::parse_and_validate(&run.workflow_yaml) {
+        let mut graph = match factory_dsl::parse_and_validate_existing(&run.workflow_yaml) {
             Ok(def) => {
                 let history: Vec<(&str, TaskStatus)> = tasks
                     .iter()

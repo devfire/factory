@@ -295,7 +295,7 @@ fn editor_page(
 }
 
 fn fill_from_yaml(yaml: &str) -> (String, String, Option<Pipeline>, Vec<WorkflowStateRow>) {
-    match factory_dsl::parse_and_validate(yaml) {
+    match factory_dsl::parse_and_validate_existing(yaml) {
         Ok(def) => (
             def.version.clone(),
             def.start_at.clone(),
@@ -346,7 +346,7 @@ pub async fn workflows(
             row.runs_count += 1;
             continue;
         }
-        let def = factory_dsl::parse_and_validate(&run.workflow_yaml).ok();
+        let def = factory_dsl::parse_and_validate_existing(&run.workflow_yaml).ok();
         by_sha.insert(sha.clone(), snapshots.len());
         snapshots.push(SnapshotRow {
             name: def.as_ref().map_or(run.workflow_name, |d| d.name.clone()),
@@ -442,7 +442,7 @@ pub async fn workflow_snapshot(
         return Err(ApiError::not_found("snapshot not found"));
     };
     let (yaml, fallback) = (first.workflow_yaml.clone(), first.workflow_name.clone());
-    let name = factory_dsl::parse_and_validate(&yaml).map_or(fallback, |d| d.name);
+    let name = factory_dsl::parse_and_validate_existing(&yaml).map_or(fallback, |d| d.name);
     let (schema, start_at, preview, state_table) = fill_from_yaml(&yaml);
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
@@ -475,22 +475,35 @@ pub async fn workflow_new(
     Extension(csrf): Extension<CsrfToken>,
     Query(q): Query<NewWorkflowQuery>,
 ) -> Result<Response, ApiError> {
-    let yaml = match q.from_snapshot {
-        Some(raw) => find_snapshot_runs(&state, &auth, &raw)
-            .await?
-            .into_iter()
-            .next()
-            .map_or_else(|| STARTER_YAML.to_owned(), |r| r.workflow_yaml),
-        None => STARTER_YAML.to_owned(),
+    let (yaml, from_snapshot) = match &q.from_snapshot {
+        Some(raw) => {
+            let run = find_snapshot_runs(&state, &auth, raw)
+                .await?
+                .into_iter()
+                .next()
+                .map_or_else(|| STARTER_YAML.to_owned(), |r| r.workflow_yaml);
+            (run, Some(raw.clone()))
+        }
+        None => (STARTER_YAML.to_owned(), None),
     };
-    let def = factory_dsl::parse_and_validate(&yaml).ok();
-    let payload = json!({ "mode": "new", "csrfToken": csrf.0, "yaml": yaml, "def": def, "layout": null, "name": def.as_ref().map_or("", |d| d.name.as_str()), "description": "", "archived": false });
-    editor_page(
-        csrf.0,
-        "New Workflow".to_owned(),
-        "/ui/workflows".to_owned(),
-        &payload,
-    )
+    // Existing definitions (snapshot, older revision) parse leniently:
+    // they were valid when written and must stay openable.
+    let parsed = factory_dsl::parse_and_validate_existing(&yaml);
+    let def = parsed.as_ref().ok();
+    let def_error = parsed.as_ref().err().map(ToString::to_string);
+    let name = def.map_or("", |d| d.name.as_str());
+    let (title, back_href) = match &from_snapshot {
+        Some(sha) => (
+            format!(
+                "Open {} in Designer",
+                if name.is_empty() { "snapshot" } else { name }
+            ),
+            format!("/ui/workflows/snapshots/{sha}"),
+        ),
+        None => ("New Workflow".to_owned(), "/ui/workflows".to_owned()),
+    };
+    let payload = json!({ "mode": "new", "csrfToken": csrf.0, "yaml": yaml, "def": def, "defError": def_error, "layout": null, "name": name, "description": "", "archived": false, "fromSnapshot": from_snapshot });
+    editor_page(csrf.0, title, back_href, &payload)
 }
 
 /// `GET /ui/workflows/{workflow_id}/edit?revision=N` — editor preloaded with a revision.
@@ -506,8 +519,10 @@ pub async fn workflow_edit(
     Query(q): Query<RevisionQuery>,
 ) -> Result<Response, ApiError> {
     let (detail, rev) = load_revision(&state, &auth, WorkflowId::from_uuid(id), q.revision).await?;
-    let def = factory_dsl::parse_and_validate(&rev.workflow_yaml).ok();
-    let payload = json!({ "mode": "edit", "workflowId": id, "csrfToken": csrf.0, "name": detail.workflow.name, "description": detail.workflow.description, "editingRevision": rev.revision, "latestRevision": detail.workflow.latest_revision, "latestSha256": detail.revision.workflow_sha256.as_str(), "archived": detail.workflow.archived_at.is_some(), "yaml": rev.workflow_yaml, "def": def, "layout": rev.layout.map(WorkflowLayoutDto::from) });
+    let parsed = factory_dsl::parse_and_validate_existing(&rev.workflow_yaml);
+    let def = parsed.as_ref().ok();
+    let def_error = parsed.as_ref().err().map(ToString::to_string);
+    let payload = json!({ "mode": "edit", "workflowId": id, "csrfToken": csrf.0, "name": detail.workflow.name, "description": detail.workflow.description, "editingRevision": rev.revision, "latestRevision": detail.workflow.latest_revision, "latestSha256": detail.revision.workflow_sha256.as_str(), "archived": detail.workflow.archived_at.is_some(), "yaml": rev.workflow_yaml, "def": def, "defError": def_error, "layout": rev.layout.map(WorkflowLayoutDto::from) });
     editor_page(
         csrf.0,
         format!("Edit {} (r{})", detail.workflow.name, rev.revision),

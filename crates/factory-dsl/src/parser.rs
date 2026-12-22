@@ -86,6 +86,21 @@ pub fn parse_and_validate(yaml: &str) -> Result<WorkflowDef, DslError> {
     Ok(def)
 }
 
+/// Parses a workflow YAML string that was already accepted when written
+/// (historical snapshot, older revision) and validates it with
+/// [`validate_existing`](crate::validate_existing): structural rules apply,
+/// harness output-limit completeness does not. Use for read/display paths
+/// only — never for accepting new definitions.
+///
+/// # Errors
+///
+/// Returns the [`parse_str`] errors or [`validate_existing`] errors.
+pub fn parse_and_validate_existing(yaml: &str) -> Result<WorkflowDef, DslError> {
+    let def = parse_str(yaml)?;
+    crate::validate_existing(&def)?;
+    Ok(def)
+}
+
 /// Parses and validates a workflow YAML stream with bounded memory (`MAX + 1`).
 ///
 /// # Errors

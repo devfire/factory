@@ -133,7 +133,7 @@ pub async fn run_detail(
     };
 
     let pipeline = Pipeline::new(&run, &tasks, &events);
-    let definition = factory_dsl::parse_and_validate(&run.workflow_yaml).ok();
+    let definition = factory_dsl::parse_and_validate_existing(&run.workflow_yaml).ok();
     let mut grouped: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
     for task in tasks {
         let row = TaskRow::new(task, &events, &artifacts, definition.as_ref());

@@ -50,6 +50,24 @@ pub fn is_valid_branch(s: &str) -> bool {
 /// names, state bounds, transitions, task/choice/wait constraints, artifact paths,
 /// or graph reachability are invalid.
 pub fn validate(def: &WorkflowDef) -> Result<(), DslError> {
+    validate_inner(def, true)
+}
+
+/// Validates a parsed [`WorkflowDef`] that was already accepted when it was
+/// written (a historical run snapshot, an older revision): every rule still
+/// applies except harness output-limit *completeness* — definitions
+/// persisted before output limits became mandatory have no
+/// `max_output_bytes` and must remain readable, though saving them back
+/// requires setting limits. Specified values are still range-checked.
+///
+/// # Errors
+///
+/// Returns the same errors as [`validate`].
+pub fn validate_existing(def: &WorkflowDef) -> Result<(), DslError> {
+    validate_inner(def, false)
+}
+
+fn validate_inner(def: &WorkflowDef, require_output_limits: bool) -> Result<(), DslError> {
     if def.version != SUPPORTED_VERSION {
         return Err(DslError::UnsupportedVersion {
             version: def.version.clone(),
@@ -59,7 +77,7 @@ pub fn validate(def: &WorkflowDef) -> Result<(), DslError> {
 
     let mut issues = Vec::new();
     validate_name("workflow name", &def.name, &mut issues);
-    validate_output_limits(def, &mut issues);
+    validate_output_limits(def, &mut issues, require_output_limits);
 
     if def.states.is_empty() {
         issues.push("workflow must define at least one state".to_owned());
@@ -93,11 +111,16 @@ pub fn validate(def: &WorkflowDef) -> Result<(), DslError> {
     }
 }
 
-/// Validates the harness output limits: every `omp_yolo`/`command` task must
-/// have an effective limit (either its own `max_output_bytes` or the workflow
-/// `default_max_output_bytes`, since there is no factory default), and every
-/// specified value must be in `1..=FACTORY_MAX_OUTPUT_BYTES`.
-fn validate_output_limits(def: &WorkflowDef, issues: &mut Vec<String>) {
+/// Validates the harness output limits: when `require_output_limits` holds,
+/// every `omp_yolo`/`command` task must have an effective limit (either its
+/// own `max_output_bytes` or the workflow `default_max_output_bytes`, since
+/// there is no factory default); every specified value must be in
+/// `1..=FACTORY_MAX_OUTPUT_BYTES`.
+fn validate_output_limits(
+    def: &WorkflowDef,
+    issues: &mut Vec<String>,
+    require_output_limits: bool,
+) {
     if let Some(default) = def.default_max_output_bytes {
         validate_output_limit_value("workflow default_max_output_bytes", default, issues);
     }
@@ -116,7 +139,7 @@ fn validate_output_limits(def: &WorkflowDef, issues: &mut Vec<String>) {
                             value,
                             issues,
                         );
-                    } else if def.default_max_output_bytes.is_none() {
+                    } else if require_output_limits && def.default_max_output_bytes.is_none() {
                         issues.push(format!(
                             "state `{name}`: max_output_bytes must be set on the step or as \
                              workflow default_max_output_bytes (no factory default)"
