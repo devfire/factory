@@ -14,6 +14,9 @@ pub(super) struct RunRow {
     pub(super) id: String,
     pub(super) display_id: String,
     pub(super) workflow_name: String,
+    /// Saved workflow detail (`/ui/workflows/{guid}`), or the read-only
+    /// snapshot view for inline runs without a saved workflow.
+    pub(super) workflow_href: String,
     pub(super) status: Status,
     pub(super) cost_usd: String,
     pub(super) created: String,
@@ -26,6 +29,10 @@ impl From<&WorkflowRun> for RunRow {
             display_id: id.chars().take(13).collect(),
             id,
             workflow_name: run.workflow_name.clone(),
+            workflow_href: match run.workflow_id {
+                Some(workflow_id) => format!("/ui/workflows/{workflow_id}"),
+                None => format!("/ui/workflows/snapshots/{}", run.workflow_sha256),
+            },
             status: Status::run(&run.status),
             cost_usd: run.cost_usd.to_string(),
             created: fmt_ts(run.created_at),

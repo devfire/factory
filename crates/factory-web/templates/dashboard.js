@@ -891,9 +891,9 @@
       const nameCell = document.createElement('td');
       nameCell.className = 'workflow-cell';
       const select = document.createElement('a');
-      select.href = `/ui/runs/${run.id}#workflow`;
-      select.title = 'Show workflow stages';
-      select.setAttribute('data-select', '');
+      select.href = run.workflow_href;
+      select.title = 'Open workflow';
+      select.setAttribute('data-workflow-link', '');
       select.textContent = run.workflow_name;
       nameCell.append(select);
 
@@ -1011,6 +1011,8 @@
       }
       return;
     }
+    // Workflow name navigates to the workflow GUID/snapshot; not a row select.
+    if (link?.matches('[data-workflow-link]')) return;
     const row = event.target.closest('tr[data-run-id]');
     if (row || link?.matches('[data-inspect]')) {
       event.preventDefault();

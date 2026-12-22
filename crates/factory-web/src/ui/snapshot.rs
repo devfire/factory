@@ -58,6 +58,7 @@ pub(crate) struct RunSnapshotRow {
     pub(crate) id: String,
     pub(crate) display_id: String,
     pub(crate) workflow_name: String,
+    pub(crate) workflow_href: String,
     pub(crate) status_class: &'static str,
     pub(crate) status_label: &'static str,
     pub(crate) cost_usd: String,
@@ -70,6 +71,7 @@ impl From<RunRow> for RunSnapshotRow {
             id: row.id,
             display_id: row.display_id,
             workflow_name: row.workflow_name,
+            workflow_href: row.workflow_href,
             status_class: row.status.class,
             status_label: row.status.label,
             cost_usd: row.cost_usd,
@@ -109,6 +111,8 @@ pub(crate) fn runs_snapshot(runs: &[WorkflowRun]) -> Result<RunsSnapshot, serde_
             signature.push('|');
             signature.push_str(&row.workflow_name);
             signature.push('|');
+            signature.push_str(&row.workflow_href);
+            signature.push('|');
             signature.push_str(&row.cost_usd);
             signature.push('|');
             signature.push_str(&run.transitions_count.to_string());
@@ -132,7 +136,7 @@ pub(crate) fn runs_snapshot(runs: &[WorkflowRun]) -> Result<RunsSnapshot, serde_
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
-    use factory_core::ids::{RunId, Sha256Hex};
+    use factory_core::ids::{RunId, Sha256Hex, WorkflowId};
     use factory_core::model::RunLimits;
     use uuid::Uuid;
 
@@ -230,5 +234,21 @@ mod tests {
         assert_eq!(value["runs"][0]["status_class"], "running");
         assert_eq!(value["runs"][0]["status_label"], "Running");
         assert_eq!(value["runs"][0]["workflow_name"], "wf");
+        assert_eq!(
+            value["runs"][0]["workflow_href"],
+            format!("/ui/workflows/snapshots/{}", "0".repeat(64))
+        );
+    }
+
+    #[test]
+    fn snapshot_workflow_href_uses_saved_workflow_guid() {
+        let mut run = test_run(Uuid::from_u128(7), RunStatus::Running, CostUsd::ZERO);
+        run.workflow_id = Some(WorkflowId::from_uuid(Uuid::from_u128(9)));
+        let snapshot = runs_snapshot(&[run]).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&snapshot.json).unwrap();
+        assert_eq!(
+            value["runs"][0]["workflow_href"],
+            "/ui/workflows/00000000-0000-0000-0000-000000000009"
+        );
     }
 }

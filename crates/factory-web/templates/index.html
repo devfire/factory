@@ -77,7 +77,7 @@
                 <td><a class="run-id-link" href="/ui/runs/{{ run.id }}" title="{{ run.id }}" data-inspect>
                   {{ run.display_id }} <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
                 </a></td>
-                <td class="workflow-cell"><a href="/ui/runs/{{ run.id }}#workflow" title="Show workflow stages" data-select>{{ run.workflow_name }}</a></td>
+                <td class="workflow-cell"><a href="{{ run.workflow_href }}" title="Open workflow" data-workflow-link>{{ run.workflow_name }}</a></td>
                 <td><span class="status-pill status-{{ run.status.class }}"><span class="status-dot"></span>{{ run.status.label }}</span></td>
                 <td class="cost-cell">${{ run.cost_usd }}</td>
                 <td class="created-cell">{{ run.created }}</td>
