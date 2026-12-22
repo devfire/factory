@@ -38,7 +38,19 @@ impl FactoryClient {
         offset: Option<u64>,
         limit: Option<u64>,
     ) -> Result<Vec<u8>, ClientError> {
-        let mut url = self.join_url(&format!("v1/runs/{run_id}/tasks/{task_id}/logs/{log_id}"))?;
+        // `log_id` is caller-supplied: never interpolate it into the URL
+        // string, where `../`, `?`, or `#` would traverse or inject a
+        // query/fragment. Push it as a single (percent-encoded) segment.
+        if log_id.is_empty() || log_id == ".." || log_id == "." || log_id.contains(['/', '\\'])
+        {
+            return Err(ClientError::InvalidUrl(format!(
+                "log_id must be a single non-empty path segment, got `{log_id}`"
+            )));
+        }
+        let mut url = self.join_url(&format!("v1/runs/{run_id}/tasks/{task_id}/logs"))?;
+        url.path_segments_mut()
+            .map_err(|_| ClientError::InvalidUrl("base URL cannot have path segments".to_owned()))?
+            .push(log_id);
         {
             let mut pairs = url.query_pairs_mut();
             if let Some(off) = offset {
@@ -52,5 +64,25 @@ impl FactoryClient {
             .execute_with_retry(Method::GET, &url, None, None::<&()>)
             .await?;
         read_bounded_bytes(resp, MAX_ARTIFACT_BYTES).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::FactoryClient;
+    use crate::client::ClientError;
+
+    #[tokio::test]
+    async fn download_task_log_rejects_path_traversal_log_id() {
+        let client = FactoryClient::anonymous("http://127.0.0.1:9").unwrap();
+        for bad in ["", "..", ".", "../x", "a/b", "a\\b"] {
+            let err = client
+                .download_task_log(Uuid::nil(), Uuid::nil(), bad, None, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ClientError::InvalidUrl(_)), "{bad}: {err:?}");
+        }
     }
 }

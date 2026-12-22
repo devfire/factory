@@ -17,6 +17,7 @@ use factory_core::identity::{
     AuthContext, ExternalMembership, ExternalRole, GroupSync, IdentityStore, SessionKind,
     TenantRole,
 };
+use factory_core::error::StoreError;
 use factory_core::ids::Sha256Hex;
 
 use crate::ApiState;
@@ -151,16 +152,19 @@ pub fn hash_session_token(raw: &str) -> Sha256Hex {
 /// Resolves a Bearer CLI session token to an [`AuthContext`].
 /// Returns `None` for missing/unknown/expired/revoked tokens and for
 /// browser-kind sessions (those authenticate via cookie only).
+/// Storage failures propagate as [`StoreError`] so callers can return
+/// `503 Service Unavailable` instead of masking an outage as `401`.
 pub async fn resolve_bearer_session(
     store: &dyn IdentityStore,
     raw_token: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<AuthContext> {
+) -> Result<Option<AuthContext>, StoreError> {
     let resolved = store
         .resolve_session(&hash_session_token(raw_token), now)
-        .await
-        .ok()??;
-    (resolved.kind == SessionKind::Cli).then(|| resolved.context())
+        .await?;
+    Ok(resolved
+        .filter(|r| r.kind == SessionKind::Cli)
+        .map(|r| r.context()))
 }
 
 /// Axum middleware enforcing `Authorization: Bearer <cli-session-token>` on
@@ -175,11 +179,16 @@ pub async fn require_bearer_auth(
             .into_response();
     };
     match resolve_bearer_session(state.identity_store.as_ref(), &token, state.clock.now()).await {
-        Some(context) => {
+        Ok(Some(context)) => {
             req.extensions_mut().insert(context);
             next.run(req).await
         }
-        None => ApiError::unauthorized("invalid or expired session token").into_response(),
+        Ok(None) => ApiError::unauthorized("invalid or expired session token").into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "identity store failure resolving bearer session");
+            ApiError::service_unavailable("identity store unavailable; retry later")
+                .into_response()
+        }
     }
 }
 
@@ -267,10 +276,13 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let resolved = resolve_bearer_session(&store, raw, now).await;
+            let resolved = resolve_bearer_session(&store, raw, now).await.unwrap();
             assert_eq!(resolved.is_some(), expected, "{raw}");
         }
-        assert!(resolve_bearer_session(&store, "nope", now).await.is_none());
+        assert!(resolve_bearer_session(&store, "nope", now)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[test]

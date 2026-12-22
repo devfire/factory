@@ -11,7 +11,7 @@ use factory_core::llm_provider::{LlmProviderKind, NewLlmProviderConnection};
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::dto::{EnrollLlmProviderRequest, LlmProviderResponse};
+use crate::dto::{EnrollLlmProviderRequest, LlmProviderResponse, json_contains_nul};
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::ApiJson;
 
@@ -73,10 +73,20 @@ pub async fn enroll_llm_provider(
             serde_json::Value::String(format!("factory-{}", Uuid::new_v4().simple())),
         );
     }
+    if json_contains_nul(&config) {
+        return Err(ApiError::unprocessable(
+            "config must not contain NUL bytes",
+        ));
+    }
     enrollment
         .validate_config(&config)
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let display_name = match body.display_name {
+        Some(name) if name.contains('\0') => {
+            return Err(ApiError::unprocessable(
+                "display_name must not contain NUL bytes",
+            ));
+        }
         Some(name) if !name.trim().is_empty() && name.len() <= 128 => name,
         Some(_) => {
             return Err(ApiError::unprocessable(

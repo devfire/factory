@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::dto::requests::reject_nul;
 use crate::dto::{MAX_WORKFLOW_NAME_BYTES, MAX_WORKFLOW_YAML_BYTES, ValidationError};
 
 pub const DEFAULT_WORKFLOWS_LIST_LIMIT: u32 = 50;
@@ -42,6 +43,7 @@ pub(crate) fn resolve_run_workflow_source(
             })
         }
         (None, None, workflow_name, Some(workflow_yaml)) => {
+            reject_nul(&workflow_yaml, "workflow_yaml")?;
             if workflow_yaml.trim().is_empty() || workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
                 return Err(ValidationError::Invalid(format!(
                     "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"
@@ -51,6 +53,7 @@ pub(crate) fn resolve_run_workflow_source(
                 .map_err(|err| ValidationError::Invalid(err.to_string()))?;
             let workflow_name = match workflow_name {
                 Some(workflow_name) => {
+                    reject_nul(&workflow_name, "workflow_name")?;
                     if workflow_name.chars().any(char::is_control) {
                         return Err(ValidationError::Invalid(
                             "workflow_name must not contain control characters".to_owned(),
@@ -308,6 +311,7 @@ fn parse_yaml_and_layout(
     workflow_yaml: &str,
     layout_dto: Option<WorkflowLayoutDto>,
 ) -> Result<(String, Sha256Hex, Option<WorkflowLayout>), ValidationError> {
+    reject_nul(workflow_yaml, "workflow_yaml")?;
     if workflow_yaml.trim().is_empty() || workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
         return Err(ValidationError::Invalid(format!(
             "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"
@@ -319,6 +323,11 @@ fn parse_yaml_and_layout(
         .map_err(|err| ValidationError::Invalid(err.to_string()))?;
     let workflow_sha256 =
         Sha256Hex::parse(&sha_str).map_err(|err| ValidationError::Invalid(err.to_string()))?;
+    if let Some(dto) = &layout_dto {
+        for node_id in dto.nodes.keys() {
+            reject_nul(node_id, "layout node id")?;
+        }
+    }
     let layout = match layout_dto {
         Some(dto) => {
             let domain = WorkflowLayout::from(dto);

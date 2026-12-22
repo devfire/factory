@@ -306,6 +306,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   /v1/runs:
     get:
       tags:
@@ -959,6 +961,15 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int32
+          minimum: 0
       responses:
         "200":
           description: Membership audit events
@@ -968,6 +979,12 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/MembershipAuditEventResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "403":
           description: Requires tenant admin
           content:
@@ -980,6 +997,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   "/v1/tenants/{tenant_id}/memberships/{user_id}/revoke-sessions":
     post:
       tags:
@@ -1008,6 +1033,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RevokeSessionsResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "403":
           description: Requires tenant admin
           content:
@@ -1020,6 +1051,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   /v1/workflows:
     get:
       tags:

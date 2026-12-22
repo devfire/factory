@@ -19,6 +19,18 @@ pub const DEFAULT_RUNS_LIST_LIMIT: u32 = 50;
 pub const MAX_EVENTS_LIST_LIMIT: u32 = 500;
 pub const DEFAULT_EVENTS_LIST_LIMIT: u32 = 100;
 
+/// Rejects NUL bytes in a string destined for Postgres: text columns reject
+/// `\0` with SQLSTATE `22021`, which would otherwise surface as HTTP `500`.
+/// Returns `422` via [`ValidationError`] instead.
+pub(crate) fn reject_nul(value: &str, field: &str) -> Result<(), ValidationError> {
+    if value.contains('\0') {
+        return Err(ValidationError::Invalid(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Validation errors returned as `422 Unprocessable Entity`.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ValidationError {
@@ -90,6 +102,7 @@ impl CreateRunApiRequest {
         validate_repo_url(&self.repo_url, allow_local_repos)?;
         validate_base_commit_sha(&self.base_commit_sha)?;
 
+        reject_nul(&self.prompt, "prompt")?;
         if self.prompt.trim().is_empty() {
             return Err(ValidationError::Invalid(
                 "prompt must not be empty".to_owned(),
@@ -431,6 +444,9 @@ impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
     fn try_from(value: DecideApprovalApiRequest) -> Result<Self, Self::Error> {
         match value {
             DecideApprovalApiRequest::Approve { comment } => {
+                if let Some(c) = &comment {
+                    reject_nul(c, "comment")?;
+                }
                 if let Some(ref c) = comment
                     && c.len() > MAX_FEEDBACK_BYTES
                 {
@@ -441,6 +457,7 @@ impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
                 Ok(Self::Approve { comment })
             }
             DecideApprovalApiRequest::Reject { feedback } => {
+                reject_nul(&feedback, "feedback")?;
                 if feedback.trim().is_empty() {
                     return Err(ValidationError::Invalid(
                         "feedback must not be empty when rejecting".to_owned(),
@@ -459,7 +476,34 @@ impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_blocked_ip_literal, validate_repo_url};
+    use super::{
+        DecideApprovalApiRequest, ValidationError, is_blocked_ip_literal, reject_nul,
+        validate_repo_url,
+    };
+    use factory_core::model::ApprovalDecision;
+
+    #[test]
+    fn nul_bytes_are_rejected_as_validation_errors() {
+        assert!(reject_nul("clean", "prompt").is_ok());
+        assert_eq!(
+            reject_nul("bad\0prompt", "prompt"),
+            Err(ValidationError::Invalid(
+                "prompt must not contain NUL bytes".to_owned()
+            ))
+        );
+        assert!(matches!(
+            ApprovalDecision::try_from(DecideApprovalApiRequest::Reject {
+                feedback: "bad\0feedback".to_owned(),
+            }),
+            Err(ValidationError::Invalid(_))
+        ));
+        assert!(matches!(
+            ApprovalDecision::try_from(DecideApprovalApiRequest::Approve {
+                comment: Some("bad\0comment".to_owned()),
+            }),
+            Err(ValidationError::Invalid(_))
+        ));
+    }
 
     #[test]
     fn bracketed_ipv6_literals_are_blocked() {

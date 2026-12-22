@@ -24,7 +24,7 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
         .get(&X_REQUEST_ID)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128 && s.is_ascii())
+        .filter(|s| is_valid_request_id(s))
         .map(ToOwned::to_owned);
 
     let id = incoming.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -42,6 +42,19 @@ pub async fn request_id_middleware(mut req: Request, next: Next) -> Response {
             .insert(X_REQUEST_ID.clone(), header_val);
     }
     response
+}
+
+/// A client-supplied `X-Request-Id` is only trusted when it is a short,
+/// printable token: ASCII alphanumerics plus `-`, `_`, `.`. Anything else
+/// (control bytes incl. ESC/CR/LF, spaces, separators) is discarded and
+/// replaced with a generated UUID, so it can never inject log/terminal
+/// escape sequences into tracing spans or `ProblemDetails`.
+pub(crate) fn is_valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Builds a low-cardinality tracing span using the matched route template (`MatchedPath`),
@@ -84,4 +97,22 @@ pub async fn handle_tower_error(err: BoxError) -> ApiError {
         .with_retry_after(1);
     }
     ApiError::internal("middleware error")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_request_id;
+
+    #[test]
+    fn request_id_allowlist_rejects_controls_and_separators() {
+        assert!(is_valid_request_id("abc-123_X.1"));
+        assert!(!is_valid_request_id(""));
+        assert!(!is_valid_request_id("bad\x1b[31mred"));
+        assert!(!is_valid_request_id("bad\r\nx"));
+        assert!(!is_valid_request_id("bad\x00id"));
+        assert!(!is_valid_request_id("bad\x7fid"));
+        assert!(!is_valid_request_id("has space"));
+        assert!(!is_valid_request_id("a/b"));
+        assert!(!is_valid_request_id(&"a".repeat(129)));
+    }
 }

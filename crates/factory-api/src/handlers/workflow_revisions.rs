@@ -16,6 +16,7 @@ use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct ListRevisionsQuery {
     /// Maximum number of revisions to return (1..=200, default 50).
     pub limit: Option<u32>,

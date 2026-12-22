@@ -9,7 +9,7 @@ pub use identity::{MeResponse, MembershipAuditEventResponse, RevokeSessionsRespo
 pub use llm::{
     DisconnectLlmProviderResponse, EnrollLlmProviderRequest, LlmProviderBindingResponse,
     LlmProviderListResponse, LlmProviderResponse, PatchLlmProviderRequest,
-    ReplaceWorkflowLlmBindingsRequest, WorkflowLlmBindingsResponse,
+    ReplaceWorkflowLlmBindingsRequest, WorkflowLlmBindingsResponse, json_contains_nul,
 };
 
 pub use requests::{

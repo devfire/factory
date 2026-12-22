@@ -8,6 +8,22 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 
+/// True when any string (key or value) in a JSON document contains a NUL
+/// byte. Such strings are persisted as `jsonb`/`text` and would fail in
+/// Postgres (`22021`) as HTTP `500`; reject them as `422` at the boundary.
+pub fn json_contains_nul(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.contains('\0'),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_nul),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || json_contains_nul(v)),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
+    }
+}
+
 /// Metadata view of one connection. Deliberately has no secret fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct LlmProviderResponse {
@@ -93,6 +109,20 @@ impl PatchLlmProviderRequest {
         {
             return Err(ApiError::unprocessable(
                 "display_name must be 1..=128 bytes".to_owned(),
+            ));
+        }
+        if let Some(name) = &self.display_name
+            && name.contains('\0')
+        {
+            return Err(ApiError::unprocessable(
+                "display_name must not contain NUL bytes".to_owned(),
+            ));
+        }
+        if let Some(config) = &self.config_json
+            && json_contains_nul(config)
+        {
+            return Err(ApiError::unprocessable(
+                "config_json must not contain NUL bytes".to_owned(),
             ));
         }
         if let Some(Some(ceiling)) = self.spend_ceiling_micros_usd

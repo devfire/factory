@@ -18,6 +18,7 @@ use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct ListWorkflowsQuery {
     /// Optional exact workflow name filter (matches active workflows only).
     pub name: Option<String>,
@@ -48,6 +49,11 @@ pub struct ListWorkflowsQuery {
 pub async fn validate_workflow(
     ApiJson(payload): ApiJson<ValidateWorkflowApiRequest>,
 ) -> Result<Json<ValidateWorkflowApiResponse>, ApiError> {
+    if payload.workflow_yaml.contains('\0') {
+        return Err(ApiError::unprocessable(
+            "workflow_yaml must not contain NUL bytes",
+        ));
+    }
     if payload.workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
         return Err(ApiError::bad_request(format!(
             "workflow_yaml exceeds max size of {MAX_WORKFLOW_YAML_BYTES} bytes"

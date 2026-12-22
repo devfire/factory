@@ -17,12 +17,14 @@ use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct ListRunsQuery {
     /// Maximum number of runs to return (1..=200, default 50).
     pub limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct ListEventsQuery {
     /// Return events with `seq > after_seq` (default 0).
     pub after_seq: Option<i64>,
@@ -247,4 +249,16 @@ pub async fn list_events(
         next_after_seq,
         has_more,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListEventsQuery, ListRunsQuery};
+
+    #[test]
+    fn query_dtos_reject_unknown_fields() {
+        assert!(serde_json::from_str::<ListRunsQuery>(r#"{"limit":1,"bogus":2}"#).is_err());
+        assert!(serde_json::from_str::<ListEventsQuery>(r#"{"after_seq":0,"bogus":2}"#).is_err());
+        assert!(serde_json::from_str::<ListRunsQuery>(r#"{"limit":1}"#).is_ok());
+    }
 }
