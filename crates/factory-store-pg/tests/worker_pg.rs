@@ -307,6 +307,7 @@ async fn custom_dsl_pass_choice_catch_and_succeed(pool: PgPool) {
     let yaml = r#"
 version: "1"
 name: custom-routing
+default_max_output_bytes: 4194304
 start_at: Seed
 states:
   Seed:
@@ -423,18 +424,30 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
             .is_empty()
     );
 
-    // Reclaimed retry completes atomically with exactly one plan.md bound to approval.
+    // Reclaimed retry completes atomically with exactly one artifact per
+    // logical path: the collected plan.md plus the offloaded omp stdout
+    // transcript (logs/<state>-<task>-stdout.jsonl, see prepare_task_output).
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     let artifacts = store.list_artifacts(&auth, run.id).await.unwrap();
-    assert_eq!(artifacts.len(), 1);
-    assert_eq!(artifacts[0].logical_path.as_str(), "plan.md");
+    assert_eq!(artifacts.len(), 2);
+    let mut paths: Vec<String> = artifacts
+        .iter()
+        .map(|a| a.logical_path.as_str())
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    assert_eq!(paths.len(), artifacts.len(), "duplicate artifact path: {paths:?}");
+    let plan = artifacts
+        .iter()
+        .find(|a| a.logical_path.as_str() == "plan.md")
+        .expect("plan.md artifact present");
     let approval = store
         .get_latest_approval(&auth, run.id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(approval.binding.plan_artifact_id, artifacts[0].id);
-    assert_eq!(approval.binding.plan_sha256, artifacts[0].sha256);
+    assert_eq!(approval.binding.plan_artifact_id, plan.id);
+    assert_eq!(approval.binding.plan_sha256, plan.sha256);
 }
 
 #[sqlx::test(migrations = "./migrations")]
