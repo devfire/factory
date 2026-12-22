@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use zeroize::Zeroizing;
+
 use crate::llm_crypto::{LlmCryptoError, SecretEncryption};
 use crate::llm_provider::LlmProviderConnection;
 
@@ -298,7 +300,10 @@ impl CredentialSource for StoredSecretCredentialSource {
         let aad =
             crate::llm_crypto::canonical_aad(conn.tenant_id, conn.id, conn.kind.as_str(), key_id);
         let opened = self.ring.open(key_id, ciphertext, &aad)?;
-        let secret = String::from_utf8(opened.expose_secret().to_vec()).map_err(|_| {
+        // Convert to `String` via a `Zeroizing` buffer so no unzeroized
+        // copy of the decrypted credential survives on the heap.
+        let mut bytes = Zeroizing::new(opened.expose_secret().to_vec());
+        let secret = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|_| {
             CredentialResolveError::Failed {
                 reason: format!(
                     "decrypted credential for connection {} is not UTF-8",

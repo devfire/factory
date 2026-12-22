@@ -1,6 +1,7 @@
 //! Device-flow bootstrap, identity, and tenant-switch client methods.
 
 use reqwest::Method;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::client::{ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, read_bounded_bytes};
@@ -29,10 +30,20 @@ struct TenantSwitchRequest<'a> {
     slug: &'a str,
 }
 
-/// Response of `POST /auth/device/code`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
+struct DeviceCodeWire {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    expires_in: i64,
+    interval: i64,
+}
+
+/// Response of `POST /auth/device/code`. `device_code` is a
+/// [`SecretString`]: its `Debug` output is redacted.
+#[derive(Debug, Clone)]
 pub struct DeviceCodeResponse {
-    pub device_code: String,
+    pub device_code: SecretString,
     pub user_code: String,
     pub verification_uri: String,
     pub expires_in: i64,
@@ -40,10 +51,11 @@ pub struct DeviceCodeResponse {
 }
 
 /// One poll of `POST /auth/device/token`, decoded without treating device
-/// errors as transport failures.
-#[derive(Debug, Clone, PartialEq)]
+/// errors as transport failures. `access_token` is a [`SecretString`]:
+/// its `Debug` output is redacted.
+#[derive(Debug, Clone)]
 pub enum DeviceTokenOutcome {
-    Authorized { access_token: String },
+    Authorized { access_token: SecretString },
     Pending,
     SlowDown { interval_secs: i64 },
     Expired,
@@ -59,8 +71,16 @@ impl FactoryClient {
     /// Returns [`ClientError::Api`]/[`ClientError::Transport`] and friends as
     /// for [`Self::create_run`].
     pub async fn device_code(&self) -> Result<DeviceCodeResponse, ClientError> {
-        self.post_json("auth/device/code", None, &EmptyBody {})
-            .await
+        let wire: DeviceCodeWire = self
+            .post_json("auth/device/code", None, &EmptyBody {})
+            .await?;
+        Ok(DeviceCodeResponse {
+            device_code: SecretString::from(wire.device_code),
+            user_code: wire.user_code,
+            verification_uri: wire.verification_uri,
+            expires_in: wire.expires_in,
+            interval: wire.interval,
+        })
     }
 
     /// Polls `POST /auth/device/token` once. Non-success device errors are
@@ -86,7 +106,7 @@ impl FactoryClient {
         if status.is_success() {
             let ok: AccessTokenResponse = serde_json::from_slice(&bytes)?;
             return Ok(DeviceTokenOutcome::Authorized {
-                access_token: ok.access_token,
+                access_token: SecretString::from(ok.access_token),
             });
         }
         let err: DeviceTokenErrorResponse = serde_json::from_slice(&bytes)?;
@@ -126,10 +146,10 @@ impl FactoryClient {
     /// # Errors
     ///
     /// As for [`Self::create_run`].
-    pub async fn switch_tenant(&self, slug: &str) -> Result<String, ClientError> {
+    pub async fn switch_tenant(&self, slug: &str) -> Result<SecretString, ClientError> {
         let resp: AccessTokenResponse = self
             .post_json("auth/tenant/switch", None, &TenantSwitchRequest { slug })
             .await?;
-        Ok(resp.access_token)
+        Ok(SecretString::from(resp.access_token))
     }
 }

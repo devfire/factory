@@ -15,6 +15,7 @@ factory-core.workspace = true
 metrics.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+secrecy.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -23,4 +24,3 @@ uuid.workspace = true
 
 [dev-dependencies]
 factory-dsl.workspace = true
-secrecy.workspace = true

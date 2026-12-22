@@ -9,6 +9,7 @@ use factory_core::ids::Sha256Hex;
 use factory_core::model::CreateWorkflowRequest;
 use factory_core::ports::{RunStore, WorkflowStore};
 use factory_store_pg::PgStore;
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::PgPool;
 
 fn now() -> chrono::DateTime<Utc> {
@@ -131,7 +132,7 @@ async fn pg_oauth_transients_single_use_and_device_poll(pool: PgPool) {
     store
         .create_auth_request(&NewAuthRequest {
             state_sha256: state_hash.clone(),
-            code_verifier: "verifier-1".to_owned(),
+            code_verifier: SecretString::from("verifier-1"),
             next: "/ui".to_owned(),
             expires_at: now + Duration::minutes(10),
             created_at: now,
@@ -143,7 +144,7 @@ async fn pg_oauth_transients_single_use_and_device_poll(pool: PgPool) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(consumed.code_verifier, "verifier-1");
+    assert_eq!(consumed.code_verifier.expose_secret(), "verifier-1");
     assert!(
         store
             .consume_auth_request(&state_hash, now)

@@ -80,6 +80,7 @@ url = "2.5"
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-axum = "0.2"
 uuid = { version = "1.16", features = ["v4", "serde"] }
+zeroize = "1"
 wiremock = "0.6"
 
 factory-dsl = { path = "crates/factory-dsl" }

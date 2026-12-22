@@ -21,6 +21,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use zeroize::Zeroizing;
+
 use crate::llm_enrollment::{LlmLoginError, LlmProviderEnrollment, LlmProviderKind};
 
 fn invalid(reason: impl Into<String>) -> LlmLoginError {
@@ -183,10 +185,10 @@ pub struct FederatedCredential {
 impl FederatedCredential {
     /// Every bearer of secret material, for per-task redaction.
     #[must_use]
-    pub fn secret_values(&self) -> Vec<String> {
-        let mut values = vec![self.secret_access_key.expose_secret().to_owned()];
+    pub fn secret_values(&self) -> Vec<SecretString> {
+        let mut values = vec![self.secret_access_key.clone()];
         if let Some(token) = &self.session_token {
-            values.push(token.expose_secret().to_owned());
+            values.push(token.clone());
         }
         values
     }
@@ -247,9 +249,14 @@ fn sha256_hex(data: &[u8]) -> String {
 /// four `SigV4` signing keys.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; 64];
+    // Key material lives in `Zeroizing` buffers so the padded key block
+    // and the ipad/opad pads are wiped on drop instead of lingering on
+    // the stack/heap.
+    let mut block = Zeroizing::new([0u8; 64]);
+    let hashed: Zeroizing<[u8; 32]>;
     let key_block: &[u8] = if key.len() > 64 {
-        &Sha256::digest(key)
+        hashed = Zeroizing::new(Sha256::digest(key).into());
+        &hashed[..]
     } else {
         key
     };
@@ -257,21 +264,24 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     for (dst, src) in block.iter_mut().zip(key_block.iter()) {
         *dst = *src;
     }
+    let ipad = Zeroizing::new(block.map(|b| b ^ 0x36));
     let mut inner = Sha256::new();
-    inner.update(block.iter().map(|b| b ^ 0x36).collect::<Vec<_>>());
+    inner.update(&ipad[..]);
     inner.update(data);
-    let inner_hash = inner.finalize();
+    let inner_hash: Zeroizing<[u8; 32]> = Zeroizing::new(inner.finalize().into());
+    let opad = Zeroizing::new(block.map(|b| b ^ 0x5c));
     let mut outer = Sha256::new();
-    outer.update(block.iter().map(|b| b ^ 0x5c).collect::<Vec<_>>());
-    outer.update(inner_hash);
+    outer.update(&opad[..]);
+    outer.update(&inner_hash[..]);
     outer.finalize().into()
 }
 
 fn sigv4_key(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] {
-    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    hmac_sha256(&k_service, b"aws4_request")
+    let secret_key = Zeroizing::new(format!("AWS4{secret}"));
+    let k_date = Zeroizing::new(hmac_sha256(secret_key.as_bytes(), date.as_bytes()));
+    let k_region = Zeroizing::new(hmac_sha256(&k_date[..], region.as_bytes()));
+    let k_service = Zeroizing::new(hmac_sha256(&k_region[..], service.as_bytes()));
+    hmac_sha256(&k_service[..], b"aws4_request")
 }
 
 /// Signs one request SigV4-style and returns the headers to set
@@ -356,13 +366,13 @@ pub fn sigv4_sign_headers(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
-    let signing_key = sigv4_key(
+    let signing_key = Zeroizing::new(sigv4_key(
         creds.secret_access_key.expose_secret(),
         &date,
         region,
         service,
-    );
-    let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    ));
+    let signature = hex::encode(hmac_sha256(&signing_key[..], string_to_sign.as_bytes()));
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={}",
         creds.access_key_id, signature

@@ -5,7 +5,7 @@ mod workflow_cmds;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
@@ -322,7 +322,10 @@ async fn main() -> Result<()> {
             let (public_key, private_key) = factory_core::llm_crypto::generate_keypair();
             println!("FACTORY_SECRET_ENCRYPTION_PUBKEY={public_key}");
             println!("FACTORY_SECRET_ENCRYPTION_KEY_ID={key_id}");
-            println!("FACTORY_SECRET_DECRYPTION_KEYS={key_id}={private_key}");
+            println!(
+                "FACTORY_SECRET_DECRYPTION_KEYS={key_id}={}",
+                private_key.expose_secret()
+            );
             Ok(())
         }
         Commands::Dev { db, serve, worker } => {

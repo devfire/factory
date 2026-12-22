@@ -9,6 +9,7 @@ use std::hash::BuildHasher;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -278,18 +279,18 @@ pub struct GroupSync {
     pub role: TenantRole,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct NewAuthRequest {
     pub state_sha256: Sha256Hex,
-    pub code_verifier: String,
+    pub code_verifier: SecretString,
     pub next: String,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ConsumedAuthRequest {
-    pub code_verifier: String,
+    pub code_verifier: SecretString,
     pub next: String,
 }
 

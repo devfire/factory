@@ -14,6 +14,7 @@ use factory_core::ids::Sha256Hex;
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
 use factory_core::ports::Clock;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -189,15 +190,15 @@ pub(crate) fn request_is_https(headers: &HeaderMap) -> bool {
 pub(crate) struct OAuthPkce {
     pub(crate) state: String,
     pub(crate) state_sha256: Sha256Hex,
-    pub(crate) verifier: String,
+    pub(crate) verifier: SecretString,
     pub(crate) challenge: String,
 }
 
 impl OAuthPkce {
     pub(crate) fn generate() -> Self {
         let state = mint_session_id();
-        let verifier = mint_session_id();
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let verifier = SecretString::from(mint_session_id());
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose_secret().as_bytes()));
         let state_sha256 = hash_session_token(&state);
         Self {
             state,

@@ -15,8 +15,9 @@ use hpke::{
     Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
     kdf::HkdfSha256, kem::X25519HkdfSha256,
 };
-use secrecy::SecretBox;
+use secrecy::{SecretBox, SecretString};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 type KemImpl = X25519HkdfSha256;
 type KdfImpl = HkdfSha256;
@@ -60,9 +61,10 @@ pub fn canonical_aad(tenant_id: Uuid, id: Uuid, kind: &str, key_id: &str) -> Vec
     aad
 }
 
-fn decode_key(what: &'static str, encoded: &str) -> Result<Vec<u8>, LlmCryptoError> {
+fn decode_key(what: &'static str, encoded: &str) -> Result<Zeroizing<Vec<u8>>, LlmCryptoError> {
     BASE64
         .decode(encoded.trim())
+        .map(Zeroizing::new)
         .map_err(|e| LlmCryptoError::InvalidKey {
             what,
             reason: e.to_string(),
@@ -70,13 +72,14 @@ fn decode_key(what: &'static str, encoded: &str) -> Result<Vec<u8>, LlmCryptoErr
 }
 
 /// Generates a fresh X25519 HPKE keypair as base64 (standard alphabet,
-/// padded) raw 32-byte encodings: `(public, private)`.
+/// padded) raw 32-byte encodings: `(public, private)`. The private key is
+/// a [`SecretString`] so it cannot leak through `Debug`/logs.
 #[must_use]
-pub fn generate_keypair() -> (String, String) {
+pub fn generate_keypair() -> (String, SecretString) {
     let (private_key, public_key) = KemImpl::gen_keypair();
     (
         BASE64.encode(public_key.to_bytes().as_slice()),
-        BASE64.encode(private_key.to_bytes().as_slice()),
+        SecretString::from(BASE64.encode(private_key.to_bytes().as_slice())),
     )
 }
 
@@ -103,12 +106,13 @@ impl SecretEncryption {
             });
         }
         let bytes = decode_key("public", public_key_base64)?;
-        let public_key = <KemImpl as KemTrait>::PublicKey::from_bytes(&bytes).map_err(|e| {
-            LlmCryptoError::InvalidKey {
-                what: "public",
-                reason: e.to_string(),
-            }
-        })?;
+        let public_key =
+            <KemImpl as KemTrait>::PublicKey::from_bytes(bytes.as_slice()).map_err(|e| {
+                LlmCryptoError::InvalidKey {
+                    what: "public",
+                    reason: e.to_string(),
+                }
+            })?;
         Ok(Self {
             key_id: key_id.trim().to_owned(),
             public_key,
@@ -202,12 +206,13 @@ impl SecretDecryptionRing {
             });
         }
         let bytes = decode_key("private", encoded)?;
-        let private_key = <KemImpl as KemTrait>::PrivateKey::from_bytes(&bytes).map_err(|e| {
-            LlmCryptoError::InvalidKey {
-                what: "private",
-                reason: e.to_string(),
-            }
-        })?;
+        let private_key =
+            <KemImpl as KemTrait>::PrivateKey::from_bytes(bytes.as_slice()).map_err(|e| {
+                LlmCryptoError::InvalidKey {
+                    what: "private",
+                    reason: e.to_string(),
+                }
+            })?;
         self.keys.insert(key_id.trim().to_owned(), private_key);
         Ok(())
     }
@@ -245,7 +250,13 @@ impl SecretDecryptionRing {
         let plaintext = receiver
             .open(sealed, aad)
             .map_err(|_| LlmCryptoError::OpenFailed)?;
-        Ok(SecretBox::new(Box::from(plaintext)))
+        // Move the buffer into the `SecretBox` without an intermediate
+        // copy: `Box::from(Vec)` may shrink-to-fit and abandon the
+        // decrypted bytes in freed heap memory.
+        let mut plaintext = Zeroizing::new(plaintext);
+        Ok(SecretBox::new(
+            std::mem::take(&mut *plaintext).into_boxed_slice(),
+        ))
     }
 }
 
@@ -278,7 +289,8 @@ mod tests {
         let (public_key, private_key) = generate_keypair();
         let sealer = SecretEncryption::from_base64("v1", &public_key).expect("sealer");
         let mut ring = SecretDecryptionRing::new();
-        ring.insert_base64("v1", &private_key).expect("ring");
+        ring.insert_base64("v1", private_key.expose_secret())
+            .expect("ring");
 
         let ciphertext = sealer.seal(b"sk-or-test", &aad()).expect("seal");
         let plaintext = ring.open("v1", &ciphertext, &aad()).expect("open");
@@ -314,8 +326,12 @@ mod tests {
             .expect("s2")
             .seal(b"two", &aad2)
             .expect("seal2");
-        let ring =
-            SecretDecryptionRing::parse_ring(&format!("v1={priv1},v2={priv2}")).expect("ring");
+        let ring = SecretDecryptionRing::parse_ring(&format!(
+            "v1={},v2={}",
+            priv1.expose_secret(),
+            priv2.expose_secret()
+        ))
+        .expect("ring");
         assert_eq!(
             ring.open("v1", &sealed_v1, &aad())
                 .expect("o1")

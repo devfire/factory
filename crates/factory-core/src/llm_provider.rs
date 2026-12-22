@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use secrecy::SecretString;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -132,10 +133,10 @@ pub struct LlmProviderBinding {
 
 /// Transient PKCE state for `POST /auth/llm/{kind}/connect` (10-min rows,
 /// atomically consumed at callback).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct NewLlmAuthRequest {
     pub state_sha256: Sha256Hex,
-    pub code_verifier: String,
+    pub code_verifier: SecretString,
     pub provider_kind: LlmProviderKind,
     pub tenant_id: Uuid,
     pub user_id: Uuid,
@@ -151,9 +152,9 @@ pub struct NewLlmAuthRequest {
 
 /// A consumed auth request that passed expiry + still-admin re-verification
 /// inside the consuming store call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ConsumedLlmAuthRequest {
-    pub code_verifier: String,
+    pub code_verifier: SecretString,
     pub provider_kind: LlmProviderKind,
     pub tenant_id: Uuid,
     pub user_id: Uuid,

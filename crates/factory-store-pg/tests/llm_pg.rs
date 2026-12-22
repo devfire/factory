@@ -358,7 +358,7 @@ async fn pg_llm_consume_reverifies_admin_and_relogin_preserves_spent(pool: PgPoo
     store
         .create_llm_auth_request(&NewLlmAuthRequest {
             state_sha256: state.clone(),
-            code_verifier: "verifier".to_owned(),
+            code_verifier: secrecy::SecretString::from("verifier"),
             provider_kind: LlmProviderKind::openrouter(),
             tenant_id: alice.tenant_id,
             user_id: alice.user_id,
@@ -462,7 +462,8 @@ async fn pg_llm_ciphertext_swap_fails_aad(pool: PgPool) {
     let (public_key, private_key) = factory_core::llm_crypto::generate_keypair();
     let sealer = SecretEncryption::from_base64("v1", &public_key).unwrap();
     let mut ring = SecretDecryptionRing::new();
-    ring.insert_base64("v1", &private_key).unwrap();
+    ring.insert_base64("v1", private_key.expose_secret())
+        .unwrap();
 
     let alice_conn = Uuid::new_v4();
     let aad = canonical_aad(alice.tenant_id, alice_conn, "openrouter", "v1");

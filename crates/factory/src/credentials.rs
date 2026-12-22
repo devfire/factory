@@ -3,6 +3,9 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use secrecy::{ExposeSecret, SecretString};
 
 fn credentials_path() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("FACTORY_CREDENTIALS_FILE")
@@ -17,36 +20,115 @@ fn credentials_path() -> Option<PathBuf> {
     Some(base.join("factory").join("credentials"))
 }
 
-/// Persists the raw CLI session token with `0600` permissions (unix).
-pub(crate) fn save(token: &str) -> std::io::Result<()> {
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path(dir: &std::path::Path) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(
+        ".credentials.tmp.{}.{now}.{seq}",
+        std::process::id()
+    ))
+}
+
+/// Persists the CLI session token atomically with `0600` permissions:
+/// parent dir `0700`, write to an `O_CREAT | O_EXCL` temp file in the same
+/// directory, `fsync`, then `rename` over the destination. A pre-existing
+/// credentials file with loose permissions is therefore replaced by a
+/// `0600` one instead of keeping its mode.
+pub(crate) fn save(token: &SecretString) -> std::io::Result<()> {
     let path = credentials_path().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "no home directory for credentials file",
         )
     })?;
-    if let Some(parent) = path.parent() {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    let dir = parent.map_or_else(
+        || std::path::PathBuf::from("."),
+        std::path::Path::to_path_buf,
+    );
+    // Write to a fresh temp file, then rename into place. `create_new`
+    // (O_CREAT | O_EXCL) refuses to follow a pre-planted symlink.
+    let file = {
+        let mut last_err = None;
+        let mut created = None;
+        for _ in 0..16 {
+            let candidate = temp_path(&dir);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "could not create temporary credentials file",
+                    )
+                }));
+            }
+        }
+    };
+    let tmp = file.0;
+    let mut file = file.1;
+    let write_result = (|| {
+        file.write_all(token.expose_secret().as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        drop(std::fs::remove_file(&tmp));
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        drop(std::fs::remove_file(&tmp));
+        return Err(err);
+    }
+    // Ensure the destination never carries looser permissions than `0600`
+    // (e.g. an unusual umask cannot widen the temp file's mode, and the
+    // rename target is exactly the file we created).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
-    let mut file = options.open(&path)?;
-    file.write_all(token.as_bytes())?;
-    file.write_all(b"\n")?;
     Ok(())
 }
 
 /// Loads the stored token, if any.
-pub(crate) fn load() -> Option<String> {
+pub(crate) fn load() -> Option<SecretString> {
     let path = credentials_path()?;
     let content = std::fs::read_to_string(path).ok()?;
     let token = content.trim();
-    (!token.is_empty()).then(|| token.to_owned())
+    (!token.is_empty()).then(|| SecretString::from(token.to_owned()))
 }
 
 /// Deletes the credentials file (logout). Missing file is not an error.

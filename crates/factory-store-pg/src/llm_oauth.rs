@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::Sha256Hex;
 use factory_core::llm_provider::{ConsumedLlmAuthRequest, NewLlmAuthRequest};
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::FromRow;
 
 use crate::PgStore;
@@ -24,7 +25,7 @@ impl PgStore {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(request.state_sha256.as_str())
-        .bind(&request.code_verifier)
+        .bind(request.code_verifier.expose_secret())
         .bind(request.provider_kind.as_str())
         .bind(request.tenant_id)
         .bind(request.user_id)
@@ -81,7 +82,7 @@ impl PgStore {
         .map_err(map_sqlx_err)?;
         row.map(|r| {
             Ok(ConsumedLlmAuthRequest {
-                code_verifier: r.code_verifier,
+                code_verifier: SecretString::from(r.code_verifier),
                 provider_kind: parse_llm_kind("llm_oauth_auth_requests", &r.provider_kind)?,
                 tenant_id: r.tenant_id,
                 user_id: r.user_id,

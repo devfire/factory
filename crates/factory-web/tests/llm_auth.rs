@@ -125,7 +125,7 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
         None,
         CancellationToken::new(),
     );
-    (store, router, alice, private_key)
+    (store, router, alice, private_key.expose_secret().to_owned())
 }
 
 fn csrf_for_admin() -> String {

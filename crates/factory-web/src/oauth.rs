@@ -7,6 +7,7 @@ use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use factory_core::identity::{DevicePoll, NewAuthRequest, NewDeviceCode, NewSession, SessionKind};
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -124,7 +125,7 @@ pub async fn github_callback(
     };
     let authenticated = match auth
         .identity_provider
-        .authenticate(&code, &consumed.code_verifier)
+        .authenticate(&code, consumed.code_verifier.expose_secret())
         .await
     {
         Ok(a) => a,

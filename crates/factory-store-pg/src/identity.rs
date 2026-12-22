@@ -9,6 +9,7 @@ use factory_core::identity::{
     ResolvedSession, SyncOutcome, TenantMembershipInfo, TenantRole,
 };
 use factory_core::ids::Sha256Hex;
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -262,7 +263,7 @@ impl IdentityStore for PgStore {
              VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(request.state_sha256.as_str())
-        .bind(&request.code_verifier)
+        .bind(request.code_verifier.expose_secret())
         .bind(&request.next)
         .bind(request.expires_at)
         .bind(request.created_at)
@@ -293,7 +294,7 @@ impl IdentityStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         Ok(row.map(|r| ConsumedAuthRequest {
-            code_verifier: r.code_verifier,
+            code_verifier: SecretString::from(r.code_verifier),
             next: r.next,
         }))
     }

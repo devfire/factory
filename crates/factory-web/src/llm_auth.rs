@@ -20,6 +20,7 @@ use factory_core::llm_provider::{
     ConsumedLlmAuthRequest, LlmProviderStore, MintedCredential, NewLlmAuthRequest,
     NewLlmProviderConnection, ReloginSecret,
 };
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
 use uuid::Uuid;
@@ -309,7 +310,10 @@ pub async fn callback(
     };
     // No DB connection is held across the outbound exchange: the auth row
     // was consumed (and deleted) by the store call above.
-    let minted = match enrollment.exchange(&code, &consumed.code_verifier).await {
+    let minted = match enrollment
+        .exchange(&code, consumed.code_verifier.expose_secret())
+        .await
+    {
         Ok(m) => m,
         Err(err) => {
             tracing::warn!(error = %err, "llm provider exchange failed");

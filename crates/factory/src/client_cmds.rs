@@ -4,7 +4,7 @@ use factory_api::client::{DeviceTokenOutcome, FactoryClient};
 use factory_api::dto::{CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto};
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::CostUsd;
-use secrecy::SecretString;
+use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::fs::File;
 use std::io::Read;
@@ -67,7 +67,7 @@ pub(crate) fn resolve_idempotency_key(raw: Option<String>, prefix: &str) -> Resu
 pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
     let token = crate::credentials::load()
         .context("no stored CLI session token; run `factory login` first")?;
-    FactoryClient::new(&api.resolved_api_url(), SecretString::from(token))
+    FactoryClient::new(&api.resolved_api_url(), token)
         .context("failed to initialize control-plane API client")
 }
 
@@ -101,7 +101,7 @@ pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
         }
         tokio::time::sleep(interval).await;
         match client
-            .device_token_poll(&code.device_code)
+            .device_token_poll(code.device_code.expose_secret())
             .await
             .context("device token poll failed")?
         {
