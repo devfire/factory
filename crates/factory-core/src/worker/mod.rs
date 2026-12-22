@@ -140,13 +140,14 @@ impl Worker {
             .max(Duration::from_millis(10));
         let sweep_store = Arc::clone(&self.deps.store);
         let sweep_clock = Arc::clone(&self.deps.clock);
-        let sweep_cancel = cancel.clone();
-        let sweep_handle = tokio::spawn(async move {
+        let sweep_cancel = cancel.child_token();
+        let sweep_cancel_loop = sweep_cancel.clone();
+        let mut sweep_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(sweep_interval);
             loop {
                 tokio::select! {
                     biased;
-                    () = sweep_cancel.cancelled() => break,
+                    () = sweep_cancel_loop.cancelled() => break,
                     _ = ticker.tick() => {
                         if let Err(err) = sweep_store.sweep_maintenance(sweep_clock.now(), 50).await {
                             warn!(error = %err, "maintenance sweep failed");
@@ -181,19 +182,26 @@ impl Worker {
                 }
             };
 
+            // `claim_next_task` commits a durable lease transition; racing
+            // it against cancellation would drop the future mid-commit and
+            // leak the claimed task until TTL expiry. Check cancellation
+            // before claiming, then await the claim to completion: a task
+            // claimed while shutdown raced in is still spawned (under
+            // `task_cancel`, never the loop token) and drained below.
+            if cancel.is_cancelled() {
+                drop(permit);
+                break;
+            }
             let now = self.deps.clock.now();
-            let claim = tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                res = self
-                    .deps
-                    .store
-                    .claim_next_task(
-                        &self.deps.config.worker_id,
-                        self.deps.config.lease_ttl,
-                        now,
-                    ) => res,
-            };
+            let claim = self
+                .deps
+                .store
+                .claim_next_task(
+                    &self.deps.config.worker_id,
+                    self.deps.config.lease_ttl,
+                    now,
+                )
+                .await;
             match claim {
                 Ok(Some(claimed)) => {
                     consecutive_claim_failures = 0;
@@ -269,11 +277,45 @@ impl Worker {
                 "worker drain deadline expired; cancelling in-flight tasks"
             );
             task_cancel.cancel();
-            drain_join_set(&mut join_set, &mut drain_err).await;
+            // Bounded post-cancel drain: tasks that do not unwind shortly
+            // after cancellation are aborted (last resort) rather than
+            // hanging shutdown until SIGKILL.
+            if tokio::time::timeout(
+                Duration::from_secs(5),
+                drain_join_set(&mut join_set, &mut drain_err),
+            )
+            .await
+            .is_err()
+            {
+                warn!("post-cancel drain deadline expired; aborting in-flight tasks");
+                join_set.abort_all();
+                let mut abort_err: Option<StoreError> = None;
+                drop(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        drain_join_set(&mut join_set, &mut abort_err),
+                    )
+                    .await,
+                );
+                if drain_err.is_none() {
+                    drain_err = abort_err;
+                }
+            }
         }
-        sweep_handle.abort();
-        if sweep_handle.await.is_err() {
-            // Expected: the sweeper was aborted (cancelled) on shutdown.
+        // Signal the sweeper to stop and give it a bounded window to finish
+        // any in-flight maintenance transaction before aborting.
+        sweep_cancel.cancel();
+        tokio::select! {
+            res = &mut sweep_handle => {
+                if res.is_err() {
+                    // Expected: the sweeper was aborted (cancelled) on shutdown.
+                }
+            }
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                warn!("sweep drain deadline expired; aborting maintenance sweeper");
+                sweep_handle.abort();
+                drop(sweep_handle.await);
+            }
         }
         if let Some(err) = fatal_err.or(drain_err) {
             return Err(err);

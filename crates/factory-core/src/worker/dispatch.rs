@@ -1,6 +1,7 @@
 use super::WorkerDeps;
 use super::outcome::{TaskCompletion, complete_claimed, fail_claimed, fail_claimed_on_permanent};
 use super::task_exec;
+use chrono::{DateTime, Utc};
 use crate::dsl_exec;
 use crate::error::StoreError;
 use crate::model::{ClaimedTask, CostUsd, RunStatus, TaskStatus};
@@ -17,7 +18,7 @@ pub(super) async fn execute_claimed_task(
     let state_name = claimed.task.state_name.clone();
 
     // Enforce run budgets before executing.
-    if let Some(reason) = pre_dispatch_budget_exceeded(&claimed) {
+    if let Some(reason) = pre_dispatch_budget_exceeded(&claimed, deps.clock.now()) {
         return fail_claimed(
             deps.store.as_ref(),
             &claimed,
@@ -106,8 +107,15 @@ pub(super) async fn execute_claimed_task(
     }
 }
 
-fn pre_dispatch_budget_exceeded(claimed: &ClaimedTask) -> Option<String> {
+fn pre_dispatch_budget_exceeded(claimed: &ClaimedTask, now: DateTime<Utc>) -> Option<String> {
     let limits = &claimed.run.limits;
+    if now >= claimed.run.wall_clock_deadline_at {
+        return Some(format!(
+            "wall_clock_deadline exceeded (now {} >= deadline {})",
+            now.to_rfc3339(),
+            claimed.run.wall_clock_deadline_at.to_rfc3339()
+        ));
+    }
     if claimed.run.transitions_count >= limits.max_transitions() {
         return Some("max_transitions exceeded".to_owned());
     }
@@ -331,13 +339,33 @@ mod tests {
         let limits = RunLimits::new(50, 10, 3, CostUsd::from_usd_whole(25), 7200, 172_800).unwrap();
         // Just below both limits: dispatch proceeds.
         let below = claimed(limits.clone(), 7199, CostUsd::from_usd_whole(24));
-        assert!(pre_dispatch_budget_exceeded(&below).is_none());
+        let now = below.run.wall_clock_deadline_at - chrono::Duration::seconds(1);
+        assert!(pre_dispatch_budget_exceeded(&below, now).is_none());
         // At the limits nothing further can be billed, so dispatch stops —
         // consistent with max_transitions (>=) and the post-step check.
-        let at_active = pre_dispatch_budget_exceeded(&claimed(limits.clone(), 7200, CostUsd::ZERO));
+        let at_active = pre_dispatch_budget_exceeded(
+            &claimed(limits.clone(), 7200, CostUsd::ZERO),
+            now,
+        );
         assert!(at_active.as_deref().unwrap().contains("max_active_seconds"));
-        let at_cost =
-            pre_dispatch_budget_exceeded(&claimed(limits, 0, CostUsd::from_usd_whole(25)));
+        let at_cost = pre_dispatch_budget_exceeded(
+            &claimed(limits, 0, CostUsd::from_usd_whole(25)),
+            now,
+        );
         assert!(at_cost.as_deref().unwrap().contains("max_cost_usd"));
+    }
+
+    #[test]
+    fn wall_clock_deadline_blocks_dispatch() {
+        let limits = RunLimits::new(50, 10, 3, CostUsd::from_usd_whole(25), 7200, 172_800).unwrap();
+        let mut exceeded = claimed(limits, 0, CostUsd::ZERO);
+        let deadline = exceeded.run.wall_clock_deadline_at;
+        assert!(pre_dispatch_budget_exceeded(&exceeded, deadline - chrono::Duration::seconds(1)).is_none());
+        let at_deadline = pre_dispatch_budget_exceeded(&exceeded, deadline);
+        assert!(at_deadline.as_deref().unwrap().contains("wall_clock_deadline"));
+        // Also blocked just past the deadline.
+        exceeded.run.wall_clock_deadline_at = deadline - chrono::Duration::seconds(1);
+        let past = pre_dispatch_budget_exceeded(&exceeded, deadline);
+        assert!(past.as_deref().unwrap().contains("wall_clock_deadline"));
     }
 }

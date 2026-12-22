@@ -542,7 +542,7 @@ pub(crate) async fn run_dev(
             // in-flight tasks at the deadline); this outer bound only
             // guards against the worker itself hanging.
             () = wrk_cancel.cancelled() => tokio::time::timeout(
-                worker_drain_timeout + Duration::from_secs(5),
+                worker_drain_timeout + Duration::from_secs(10),
                 run_fut,
             )
                 .await
@@ -566,15 +566,24 @@ pub(crate) async fn run_worker(
     opts: WorkerArgs,
 ) -> Result<()> {
     let store = connect_pg_store(database_url, auto_migrate).await?;
+    let drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs.get());
     let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false)?;
     let cancel = CancellationToken::new();
     spawn_shutdown_signal_listener(cancel.clone());
 
     info!(worker_id = %wid, "starting factory worker");
-    worker
-        .run_until_cancelled(cancel)
+    let mut run_fut = Box::pin(worker.run_until_cancelled(cancel.clone()));
+    let res = tokio::select! {
+        r = &mut run_fut => r.context("worker loop failed"),
+        () = cancel.cancelled() => tokio::time::timeout(
+            drain_timeout + Duration::from_secs(10),
+            run_fut,
+        )
         .await
-        .context("worker loop failed")?;
+        .context("worker drain deadline expired")?
+        .context("worker loop failed during drain"),
+    };
+    res?;
     info!("worker drained cleanly");
     Ok(())
 }

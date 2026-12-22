@@ -28,6 +28,10 @@ fn failed(reason: String) -> CredentialResolveError {
     CredentialResolveError::Failed { reason }
 }
 
+fn transient(reason: String) -> CredentialResolveError {
+    CredentialResolveError::Transient { reason }
+}
+
 /// Percent-encodes one form value (unreserved set passes through).
 fn form_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -201,7 +205,7 @@ impl CredentialSource for BedrockFederatedSource {
             request = request.header(name, value);
         }
         let response = request.send().await.map_err(|err| {
-            failed(format!(
+            transient(format!(
                 "sts AssumeRole request for connection {} failed: {}",
                 conn.id,
                 if err.is_timeout() {
@@ -217,8 +221,13 @@ impl CredentialSource for BedrockFederatedSource {
             // Surface only the AWS error code (no body echo: it can
             // carry request ids / account hints we do not need).
             let code = xml_tag(&xml, "Code").unwrap_or_else(|| "unknown".to_owned());
-            return Err(failed(format!(
-                "sts AssumeRole for connection {} denied: {code} (HTTP {})",
+            let (map, code_label) = if status.as_u16() == 429 || status.is_server_error() {
+                (transient as fn(String) -> CredentialResolveError, code)
+            } else {
+                (failed as fn(String) -> CredentialResolveError, code)
+            };
+            return Err(map(format!(
+                "sts AssumeRole for connection {} denied: {code_label} (HTTP {})",
                 conn.id,
                 status.as_u16()
             )));

@@ -5,8 +5,9 @@
 //! drops expired/disabled/ceiling-exhausted rows, decrypts the rest via
 //! [`CredentialSource`] into per-task offers, and clamps the task budget
 //! to the smallest remaining spend ceiling among in-scope connections.
-//! Resolution failures are non-retryable: retrying cannot resurrect a
-//! dead credential, and workflows must not burn retries on one.
+//! Transient resolution failures (DB backend errors, STS transport /
+//! timeout / 429 / 5xx) are retryable (schedule a retry); decrypt and
+//! config failures are non-retryable and fail the task closed.
 
 use std::sync::Arc;
 
@@ -84,6 +85,13 @@ fn non_retryable(message: String) -> HarnessError {
     HarnessError::new(HarnessErrorKind::LaunchFailed {
         message,
         retryable: false,
+    })
+}
+
+fn retryable(message: String) -> HarnessError {
+    HarnessError::new(HarnessErrorKind::LaunchFailed {
+        message,
+        retryable: true,
     })
 }
 
@@ -189,9 +197,11 @@ fn plan<'a>(
 /// Returns the offers plus the spend-ceiling budget clamp, if any.
 ///
 /// # Errors
-/// Non-retryable [`HarnessError`] when the load fails or any usable
-/// bound credential cannot be materialized (decrypt failure fails the
-/// whole task closed rather than silently dropping a provider).
+/// [`HarnessError`] when the load fails or any usable bound credential
+/// cannot be materialized. Transient failures (DB backend errors,
+/// STS transport/timeout/429/5xx) are retryable; decrypt failures and
+/// config errors fail closed (non-retryable) rather than silently
+/// dropping a provider.
 pub(super) async fn resolve_task_credentials(
     deps: &LlmExecutionDeps,
     claimed: &ClaimedTask,
@@ -207,15 +217,29 @@ pub(super) async fn resolve_task_credentials(
             claimed.run.id.as_uuid(),
         )
         .await
-        .map_err(|err| non_retryable(format!("llm credential load failed: {err}")))?;
+        .map_err(|err| {
+            if matches!(err, crate::error::StoreError::Backend { .. }) {
+                retryable(format!("llm credential load failed: {err}"))
+            } else {
+                non_retryable(format!("llm credential load failed: {err}"))
+            }
+        })?;
     let (usable, clamp) = plan(&rows, model, provider_ref, now).map_err(non_retryable)?;
     let mut offers = Vec::with_capacity(usable.len());
     for conn in usable {
         let resolved = deps.source.resolve(conn).await.map_err(|err| {
-            non_retryable(format!(
+            let message = format!(
                 "llm credential for connection {} could not be resolved: {err}",
                 conn.id
-            ))
+            );
+            if matches!(
+                err,
+                crate::llm_provider::CredentialResolveError::Transient { .. }
+            ) {
+                retryable(message)
+            } else {
+                non_retryable(message)
+            }
         })?;
         offers.push(LlmCredentialOffer {
             connection_id: conn.id,

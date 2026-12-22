@@ -251,6 +251,8 @@ pub enum CredentialResolveError {
     Decrypt(#[from] LlmCryptoError),
     #[error("credential materialization failed: {reason}")]
     Failed { reason: String },
+    #[error("credential materialization failed transiently (retryable): {reason}")]
+    Transient { reason: String },
 }
 
 /// Worker-side: turn a stored connection row into usable credential

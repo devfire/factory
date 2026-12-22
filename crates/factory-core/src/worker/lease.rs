@@ -67,17 +67,26 @@ impl LeaseHeartbeater {
                 tokio::select! {
                     () = stop_loop.cancelled() => break,
                     () = tokio::time::sleep(interval) => {
-                        match store
-                            .renew_lease(task_id, &owner, epoch, lease_ttl, clock.now())
-                            .await
-                        {
-                            Ok(()) => last_renewed_at = Instant::now(),
-                            Err(StoreError::StaleLease { .. }) => {
+                        // Bound the renewal by the remaining TTL so a hung DB
+                        // cannot stall self-fencing, and race it against
+                        // stop_loop so shutdown is not delayed.
+                        let remaining = lease_ttl.saturating_sub(last_renewed_at.elapsed());
+                        let renew_timeout = remaining.max(Duration::from_millis(100));
+                        let renew_res = tokio::select! {
+                            () = stop_loop.cancelled() => break,
+                            res = tokio::time::timeout(
+                                renew_timeout,
+                                store.renew_lease(task_id, &owner, epoch, lease_ttl, clock.now()),
+                            ) => res,
+                        };
+                        match renew_res {
+                            Ok(Ok(())) => last_renewed_at = Instant::now(),
+                            Ok(Err(StoreError::StaleLease { .. })) => {
                                 lost_flag.store(true, Ordering::SeqCst);
                                 exec_cancel.cancel();
                                 break;
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 if last_renewed_at.elapsed() >= lease_ttl {
                                     lost_flag.store(true, Ordering::SeqCst);
                                     exec_cancel.cancel();
@@ -88,6 +97,14 @@ impl LeaseHeartbeater {
                                     error = %err,
                                     "transient lease renewal error"
                                 );
+                            }
+                            Err(_elapsed) => {
+                                if last_renewed_at.elapsed() >= lease_ttl {
+                                    lost_flag.store(true, Ordering::SeqCst);
+                                    exec_cancel.cancel();
+                                    break;
+                                }
+                                warn!(task_id = %task_id, "lease renewal timed out");
                             }
                         }
                     }

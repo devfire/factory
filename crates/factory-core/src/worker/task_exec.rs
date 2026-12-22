@@ -16,6 +16,7 @@ use crate::ports::ScheduleRetryTransition;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_dsl::{TaskState, WorkflowDef};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -63,8 +64,66 @@ pub(super) async fn execute_dsl_task_state(
         Err(err) => return Err(err),
     };
 
+    // Heartbeater starts NOW, before any pre-flight I/O (artifact loads,
+    // credential loads, STS), so a slow pre-flight cannot outlive the
+    // lease and the task be reclaimed while still preparing.
+    let exec_cancel = cancel.child_token();
+    let heartbeater = LeaseHeartbeater::spawn(
+        Arc::clone(&deps.store),
+        Arc::clone(&deps.clock),
+        claimed,
+        deps.config.lease_ttl,
+        exec_cancel.clone(),
+    );
+    let step_timeout =
+        effective_step_timeout(claimed, deps.config.step_timeout, deps.clock.now());
+    if step_timeout.is_zero() {
+        match deps
+            .store
+            .record_attempt_finished(
+                attempt.id,
+                claimed.task.id,
+                &claimed.lease_owner,
+                claimed.lease_epoch,
+                AttemptStatus::Failed,
+                None,
+                None,
+                Some(AttemptErrorKind::BudgetExceeded),
+                None,
+                deps.clock.now(),
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(StoreError::StaleLease { .. }) => {
+                let _ = heartbeater.stop_and_check_lost().await;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+        if heartbeater.stop_and_check_lost().await {
+            warn!(
+                run_id = %run_id,
+                task_id = %task_id,
+                "lease lost during budget check; aborting commit"
+            );
+            return Ok(());
+        }
+        return fail_claimed(
+            deps.store.as_ref(),
+            claimed,
+            TaskStatus::Failed,
+            AttemptErrorKind::BudgetExceeded.as_db_str(),
+            "no remaining wall-clock or active-seconds budget for task execution".to_owned(),
+            CostUsd::ZERO,
+            0,
+            deps.clock.now(),
+        )
+        .await;
+    }
+
     let req = match dsl_exec::build_task_harness_request(
-        deps.config.step_timeout,
+        step_timeout,
         deps.store.as_ref(),
         deps.artifacts.as_ref(),
         claimed,
@@ -76,12 +135,20 @@ pub(super) async fn execute_dsl_task_state(
     {
         Ok(req) => req,
         Err(err) => {
-            let (error_kind, message) = if let StoreError::BudgetExceeded { reason } = err {
-                (AttemptErrorKind::BudgetExceeded, reason)
+            if matches!(err, StoreError::StaleLease { .. }) {
+                // Lease already lost: abort without failing the task; the
+                // new owner owns the attempt row.
+                let _ = heartbeater.stop_and_check_lost().await;
+                return Ok(());
+            }
+            let is_transient = matches!(err, StoreError::Backend { .. });
+            let (error_kind, message) = if let StoreError::BudgetExceeded { reason } = &err {
+                (AttemptErrorKind::BudgetExceeded, reason.clone())
             } else {
                 (AttemptErrorKind::PrepareFailed, err.to_string())
             };
-            deps.store
+            match deps
+                .store
                 .record_attempt_finished(
                     attempt.id,
                     claimed.task.id,
@@ -94,7 +161,28 @@ pub(super) async fn execute_dsl_task_state(
                     None,
                     deps.clock.now(),
                 )
-                .await?;
+                .await
+            {
+                Ok(()) => {}
+                Err(StoreError::StaleLease { .. }) => {
+                    let _ = heartbeater.stop_and_check_lost().await;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
+            if heartbeater.stop_and_check_lost().await {
+                warn!(
+                    run_id = %run_id,
+                    task_id = %task_id,
+                    "lease lost during pre-flight; aborting commit"
+                );
+                return Ok(());
+            }
+            if is_transient {
+                // Transient pre-flight failure: propagate so the task is
+                // retried via reclaim, never permanently failed.
+                return Err(err);
+            }
             return fail_claimed(
                 deps.store.as_ref(),
                 claimed,
@@ -112,7 +200,8 @@ pub(super) async fn execute_dsl_task_state(
     // Tenant LLM credentials resolve at task start (issue #52 Phase 2):
     // load bound rows, decrypt into the request, clamp the omp budget to
     // the smallest in-scope remaining spend ceiling. Failures land in the
-    // harness-error path as non-retryable errors.
+    // harness-error path (retryable transient vs non-retryable decrypt /
+    // config errors); the heartbeater is already running at this point.
     let mut req = req;
     let credential_error = match (&deps.llm, &req.command) {
         (
@@ -155,15 +244,7 @@ pub(super) async fn execute_dsl_task_state(
         "executing task in isolated harness"
     );
 
-    let deadline = Instant::now() + deps.config.step_timeout;
-    let exec_cancel = cancel.child_token();
-    let heartbeater = LeaseHeartbeater::spawn(
-        Arc::clone(&deps.store),
-        Arc::clone(&deps.clock),
-        claimed,
-        deps.config.lease_ttl,
-        exec_cancel.clone(),
-    );
+    let deadline = Instant::now() + step_timeout;
 
     let effective_command = EffectiveCommand::from_harness_command(&req.command);
 
@@ -239,6 +320,31 @@ pub(super) async fn execute_dsl_task_state(
             .await
         }
     }
+}
+
+/// Clamps the configured step timeout to the remaining wall-clock and
+/// active-seconds budgets so one task cannot overshoot its run by up to
+/// the full step timeout.
+fn effective_step_timeout(
+    claimed: &ClaimedTask,
+    configured: Duration,
+    now: DateTime<Utc>,
+) -> Duration {
+    let wall_ms = claimed
+        .run
+        .wall_clock_deadline_at
+        .signed_duration_since(now)
+        .num_milliseconds()
+        .max(0);
+    let wall = Duration::from_millis(u64::try_from(wall_ms).unwrap_or(u64::MAX));
+    let active = Duration::from_secs(
+        claimed
+            .run
+            .limits
+            .max_active_seconds()
+            .saturating_sub(claimed.run.active_seconds),
+    );
+    configured.min(wall).min(active)
 }
 
 async fn handle_harness_error(
@@ -373,4 +479,59 @@ async fn handle_shutdown_cancellation(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_claimed_task;
+    use chrono::Utc;
+
+    #[test]
+    fn step_timeout_clamps_to_remaining_budgets() {
+        let now = Utc::now();
+        let mut claimed = test_claimed_task(now);
+        // 900s configured, 60s wall remaining, 3600s active remaining.
+        claimed.run.wall_clock_deadline_at = now + ChronoDuration::seconds(60);
+        claimed.run.limits = crate::model::RunLimits::new(
+            50,
+            10,
+            3,
+            crate::model::CostUsd::from_usd_whole(25),
+            3600,
+            172_800,
+        )
+        .unwrap();
+        claimed.run.active_seconds = 0;
+        assert_eq!(
+            effective_step_timeout(&claimed, Duration::from_secs(900), now),
+            Duration::from_secs(60)
+        );
+        // Active-seconds remaining (10s) is tighter than wall (60s).
+        claimed.run.active_seconds = 3590;
+        assert_eq!(
+            effective_step_timeout(&claimed, Duration::from_secs(900), now),
+            Duration::from_secs(10)
+        );
+        // Configured wins when budgets are ample.
+        claimed.run.active_seconds = 0;
+        claimed.run.wall_clock_deadline_at = now + ChronoDuration::hours(4);
+        assert_eq!(
+            effective_step_timeout(&claimed, Duration::from_secs(900), now),
+            Duration::from_secs(900)
+        );
+        // Past the wall deadline clamps to zero.
+        claimed.run.wall_clock_deadline_at = now - ChronoDuration::seconds(1);
+        assert_eq!(
+            effective_step_timeout(&claimed, Duration::from_secs(900), now),
+            Duration::ZERO
+        );
+        // Active budget exhausted clamps to zero.
+        claimed.run.wall_clock_deadline_at = now + ChronoDuration::hours(4);
+        claimed.run.active_seconds = 3600;
+        assert_eq!(
+            effective_step_timeout(&claimed, Duration::from_secs(900), now),
+            Duration::ZERO
+        );
+    }
 }
