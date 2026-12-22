@@ -155,8 +155,13 @@ fn git_config_has_credentialed_remote(config: &str) -> bool {
 /// Fail-closed: *host* git dir config has no credentialed remote.
 /// Bounded read (`O_NONBLOCK|O_NOFOLLOW`, regular file, `MAX+1`), never
 /// the sandbox-writable worktree `.git`, no `gitdir:` following.
-fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
-    let bytes = read_bounded_file(&host_git_dir(worktree).join("config"), MAX_CONFIG_BYTES)
+/// Async wrapper: the bounded config read is file I/O, so it runs on the
+/// blocking pool instead of a Tokio worker thread.
+async fn assert_no_credentialed_remote(worktree: &Path) -> Result<(), HarnessError> {
+    let path = host_git_dir(worktree).join("config");
+    let bytes = tokio::task::spawn_blocking(move || read_bounded_file(&path, MAX_CONFIG_BYTES))
+        .await
+        .map_err(|_| unreadable_git_config())?
         .map_err(|_| unreadable_git_config())?;
     let config = String::from_utf8_lossy(&bytes);
     if git_config_has_credentialed_remote(&config) {
@@ -214,7 +219,7 @@ pub async fn checkout_revision(
     )
     .await?;
     // Prove host clone config is credential-free pre-bind-mount.
-    assert_no_credentialed_remote(dest)?;
+    assert_no_credentialed_remote(dest).await?;
 
     if commit_or_ref.starts_with("refs/") {
         let refspec = format!("{commit_or_ref}:FETCH_HEAD");
@@ -289,7 +294,7 @@ pub async fn publish_revision(
         .to_owned();
 
     // Push target is the validated URL, never `origin`.
-    assert_no_credentialed_remote(worktree)?;
+    assert_no_credentialed_remote(worktree).await?;
     let push_spec = format!("HEAD:{target_ref}");
     run_git(
         Some(worktree),

@@ -7,8 +7,8 @@ use crate::omp::{
 use crate::path::{TailReadOutput, read_bounded_artifact, read_tail_async, write_input_file};
 use crate::proxy::{
     CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, Provider, ProviderConfig,
-    TokenGuard, reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
-    resolve_grant_scope,
+    TokenGuard, reconcile_task_cost, redact_bytes, redact_json_value, redact_secrets,
+    render_models_yml, resolve_grant_scope,
 };
 use async_trait::async_trait;
 use factory_core::error::{HarnessError, HarnessErrorKind};
@@ -25,6 +25,21 @@ fn ws_err(message: impl Into<String>, retryable: bool) -> HarnessError {
         message: message.into(),
         retryable,
     })
+}
+
+/// Race a step (git checkout/publish/forge) against `cancel` and
+/// `deadline`, mirroring `execute_git_publish`: the step is dropped on
+/// cancel/timeout (its spawned git children have `kill_on_drop`).
+async fn cancellable<T>(
+    fut: impl Future<Output = Result<T, HarnessError>>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<T, HarnessError> {
+    tokio::select! {
+        () = cancel.cancelled() => Err(HarnessError::new(HarnessErrorKind::Cancelled)),
+        () = tokio::time::sleep_until(deadline) => Err(HarnessError::new(HarnessErrorKind::Timeout)),
+        res = fut => res,
+    }
 }
 use factory_core::forge::ForgeBroker as _;
 use factory_core::model::{
@@ -155,11 +170,49 @@ impl HarnessRunner for BubblewrapRunner {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<TaskOutcome, HarnessError> {
+        // Fail fast before doing any work (incl. scratch creation) if the
+        // task is already cancelled or past its deadline.
+        if cancel.is_cancelled() {
+            return Err(HarnessError::new(HarnessErrorKind::Cancelled));
+        }
+        if Instant::now() >= deadline {
+            return Err(HarnessError::new(HarnessErrorKind::Timeout));
+        }
         let scratch =
             tempdir().map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))?;
         let workspace_dir = scratch.path().join("workspace");
         let out_dir = scratch.path().join("out");
         let in_dir = scratch.path().join("in");
+        let scratch_dir = scratch.path().to_path_buf();
+        let result = self
+            .execute_inner(req, &workspace_dir, &in_dir, &out_dir, deadline, cancel)
+            .await;
+        // `TempDir::drop` recursively deletes the workspace (potentially
+        // multi-GiB incl. `target/`); offload it to the blocking pool so a
+        // Tokio worker is never stalled by the delete, on every exit path.
+        drop(tokio::task::spawn_blocking(move || drop(scratch)).await);
+        drop(scratch_dir);
+        result
+    }
+}
+
+impl BubblewrapRunner {
+    async fn execute_inner(
+        &self,
+        req: HarnessRequest,
+        workspace_dir: &Path,
+        in_dir: &Path,
+        out_dir: &Path,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<TaskOutcome, HarnessError> {
+        let workspace_dir = workspace_dir.to_path_buf();
+        let in_dir = in_dir.to_path_buf();
+        let out_dir = out_dir.to_path_buf();
+        let scratch_dir = workspace_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
 
         // Brokered credentials (issue #11): host git authenticates with a
         // repo-scoped token via GIT_ASKPASS env; the sandbox never sees it.
@@ -170,12 +223,16 @@ impl HarnessRunner for BubblewrapRunner {
             .forge
             .as_ref()
             .and_then(|b| b.git_auth_for(&req.repo_url));
-        prepare_sandbox_dirs_and_checkout(
-            &req,
-            &workspace_dir,
-            &in_dir,
-            &out_dir,
-            git_auth.as_ref(),
+        cancellable(
+            prepare_sandbox_dirs_and_checkout(
+                &req,
+                &workspace_dir,
+                &in_dir,
+                &out_dir,
+                git_auth.as_ref(),
+            ),
+            deadline,
+            &cancel,
         )
         .await?;
 
@@ -187,8 +244,15 @@ impl HarnessRunner for BubblewrapRunner {
             resolve_sandbox_command(&req.command)?
         };
 
+        // Fail fast before spawning `bwrap` if the deadline/cancel already hit.
+        if cancel.is_cancelled() {
+            return Err(HarnessError::new(HarnessErrorKind::Cancelled));
+        }
+        if Instant::now() >= deadline {
+            return Err(HarnessError::new(HarnessErrorKind::Timeout));
+        }
         let mut session = self
-            .setup_proxy_session(&req, scratch.path(), deadline)
+            .setup_proxy_session(&req, &scratch_dir, deadline)
             .await?;
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
         let mut cmd = build_bwrap_command(
@@ -211,7 +275,7 @@ impl HarnessRunner for BubblewrapRunner {
             StdoutMode::from_command(&req.command),
             &mut session,
             deadline,
-            cancel,
+            cancel.clone(),
         )
         .await?;
         let cost_usd =
@@ -229,20 +293,28 @@ impl HarnessRunner for BubblewrapRunner {
             Vec::new()
         };
 
-        let (output_revision_ref, output_commit_sha) = maybe_publish_worktree(
-            &workspace_dir,
-            &req,
-            captured.exit_code,
-            git_auth.as_ref(),
-            captured.proxy_cost,
+        let (output_revision_ref, output_commit_sha) = cancellable(
+            maybe_publish_worktree(
+                &workspace_dir,
+                &req,
+                captured.exit_code,
+                git_auth.as_ref(),
+                captured.proxy_cost,
+            ),
+            deadline,
+            &cancel,
         )
         .await?;
 
-        let change_request_url = maybe_create_change_request(
-            self.config.forge.as_deref(),
-            &req,
-            captured.exit_code,
-            captured.proxy_cost,
+        let change_request_url = cancellable(
+            maybe_create_change_request(
+                self.config.forge.as_deref(),
+                &req,
+                captured.exit_code,
+                captured.proxy_cost,
+            ),
+            deadline,
+            &cancel,
         )
         .await?;
 
@@ -519,19 +591,23 @@ impl BubblewrapRunner {
                     && !grant_providers.is_empty()
                 {
                     let agent_dir = scratch_dir.join("omp_agent");
-                    std::fs::create_dir_all(&agent_dir).map_err(|e| {
-                        ws_err(format!("failed to create omp agent dir: {e}"), true)
-                    })?;
-                    let models_path = agent_dir.join("models.yml");
-                    std::fs::write(
-                        &models_path,
-                        render_models_yml(
-                            &format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}"),
-                            guard.token(),
-                            &grant_providers,
-                        ),
-                    )
-                    .map_err(|e| ws_err(format!("failed to write omp models.yml: {e}"), true))?;
+                    let models_content = render_models_yml(
+                        &format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}"),
+                        guard.token(),
+                        &grant_providers,
+                    );
+                    let models_path = tokio::task::spawn_blocking(move || {
+                        std::fs::create_dir_all(&agent_dir).map_err(|e| {
+                            ws_err(format!("failed to create omp agent dir: {e}"), true)
+                        })?;
+                        let models_path = agent_dir.join("models.yml");
+                        std::fs::write(&models_path, &models_content).map_err(|e| {
+                            ws_err(format!("failed to write omp models.yml: {e}"), true)
+                        })?;
+                        Ok::<_, HarnessError>(models_path)
+                    })
+                    .await
+                    .map_err(|e| ws_err(format!("failed to write omp models.yml: {e}"), true))??;
                     redaction_secrets = resolved
                         .grant_configs
                         .iter()
@@ -667,9 +743,12 @@ pub(crate) fn build_bwrap_command(
         cmd.arg("--");
     }
     cmd.args(inner_argv);
+    // `kill_on_drop`: dropping `execute()` (e.g. caller timeout/cancel
+    // racing away) must not orphan the `bwrap` subtree.
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     cmd
 }
 
@@ -680,10 +759,20 @@ async fn prepare_sandbox_dirs_and_checkout(
     out_dir: &Path,
     git_auth: Option<&GitAuth>,
 ) -> Result<(), HarnessError> {
-    for (dir, label) in [(out_dir, "/out"), (in_dir, "/in")] {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| ws_err(format!("failed to create {label} dir: {e}"), true))?;
-    }
+    // Directory creation + input-file writes are blocking FS I/O: run them
+    // on the blocking pool, not a Tokio worker.
+    let out_dir = out_dir.to_path_buf();
+    let in_dir = in_dir.to_path_buf();
+    let in_dir_for_dirs = in_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        for (dir, label) in [(&out_dir, "/out"), (&in_dir_for_dirs, "/in")] {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| ws_err(format!("failed to create {label} dir: {e}"), true))?;
+        }
+        Ok::<_, HarnessError>(())
+    })
+    .await
+    .map_err(|e| ws_err(format!("failed to create sandbox dirs: {e}"), true))??;
     git::checkout_revision(
         &req.repo_url,
         &req.input_commit_or_ref,
@@ -691,8 +780,22 @@ async fn prepare_sandbox_dirs_and_checkout(
         git_auth,
     )
     .await?;
-    for (rel_path, body) in &req.input_files {
-        write_input_file(in_dir, rel_path, body)?;
+    if !req.input_files.is_empty() {
+        let in_dir = in_dir.to_path_buf();
+        let files = req
+            .input_files
+            .iter()
+            .map(|(rel, body)| (rel.clone(), body.clone()))
+            .collect::<Vec<_>>();
+        tokio::task::spawn_blocking(move || {
+            for (rel_path, body) in &files {
+                write_input_file(&in_dir, rel_path, body)
+                    .map_err(|e| ws_err(format!("failed to write input file: {e}"), true))?;
+            }
+            Ok::<_, HarnessError>(())
+        })
+        .await
+        .map_err(|e| ws_err(format!("failed to write input files: {e}"), true))??;
     }
     Ok(())
 }
@@ -768,6 +871,17 @@ async fn run_bwrap_and_capture(
     deadline: Instant,
     cancel: CancellationToken,
 ) -> Result<CapturedOutput, HarnessError> {
+    // Fail fast: never spawn `bwrap` if already cancelled/past deadline.
+    if cancel.is_cancelled() {
+        let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+        return Err(HarnessError::new(HarnessErrorKind::Cancelled)
+            .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+    }
+    if Instant::now() >= deadline {
+        let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+        return Err(HarnessError::new(HarnessErrorKind::Timeout)
+            .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
@@ -781,18 +895,31 @@ async fn run_bwrap_and_capture(
     let status = tokio::select! {
         () = cancel.cancelled() => {
             kill_and_reap(&mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
             let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
             return Err(HarnessError::new(HarnessErrorKind::Cancelled)
                 .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
         }
         () = tokio::time::sleep_until(deadline) => {
             kill_and_reap(&mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
             let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
             return Err(HarnessError::new(HarnessErrorKind::Timeout)
                 .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
         }
-        wait_res = child.wait() => {
-            wait_res.map_err(|e| launch_err(format!("failed waiting for bwrap child: {e}"), true))?
+        wait_res = child.wait() => wait_res,
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(e) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(launch_err(
+                format!("failed waiting for bwrap child: {e}"),
+                true,
+            ));
         }
     };
 
@@ -1031,18 +1158,27 @@ async fn collect_artifacts(
 ) -> Result<Vec<(factory_core::ids::RelativeArtifactPath, Vec<u8>)>, HarnessError> {
     let out_dir = out_dir.to_path_buf();
     let rel_paths = expected_output_artifacts.to_vec();
+    let secrets = redaction_secrets.to_vec();
     let collected = tokio::task::spawn_blocking(move || {
-        rel_paths
-            .iter()
-            .map(|rel| {
-                Ok::<_, factory_core::error::DomainError>((
-                    rel.clone(),
-                    read_bounded_artifact(&out_dir, rel, MAX_ARTIFACT_BYTES)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()
+        let mut out = Vec::with_capacity(rel_paths.len());
+        for rel in &rel_paths {
+            let bytes = read_bounded_artifact(&out_dir, rel, MAX_ARTIFACT_BYTES)?;
+            // Byte-slice redaction: binary artifacts pass through unchanged
+            // except for secret byte sequences (no UTF-8 lossy corruption).
+            let redacted = redact_bytes(&bytes, &secrets);
+            // Redaction can expand (short secret -> `[REDACTED]`): re-check
+            // the cap post-redaction instead of persisting oversize bytes.
+            if redacted.len() > MAX_ARTIFACT_BYTES {
+                return Err(factory_core::error::DomainError::ArtifactTooLarge {
+                    path: rel.as_str().to_owned(),
+                    max_bytes: MAX_ARTIFACT_BYTES,
+                });
+            }
+            out.push((rel.clone(), redacted));
+        }
+        Ok::<_, factory_core::error::DomainError>(out)
     });
-    let mut artifacts = tokio::time::timeout(std::time::Duration::from_secs(30), collected)
+    let artifacts = tokio::time::timeout(std::time::Duration::from_secs(30), collected)
         .await
         .map_err(|_| {
             launch_err("artifact collection timed out", true).with_observed_cost(proxy_cost)
@@ -1052,10 +1188,6 @@ async fn collect_artifacts(
                 .with_observed_cost(proxy_cost)
         })?
         .map_err(|e| HarnessError::from(e).with_observed_cost(proxy_cost))?;
-    for (_, bytes) in &mut artifacts {
-        let redacted = redact_secrets(&String::from_utf8_lossy(bytes), redaction_secrets);
-        *bytes = redacted.into_bytes();
-    }
     Ok(artifacts)
 }
 
@@ -1474,5 +1606,42 @@ mod tests {
     fn tail_truncate_str_respects_utf8_boundaries() {
         assert_eq!(super::tail_truncate_str("hello".to_owned(), 5), "hello");
         assert_eq!(super::tail_truncate_str("éabc".to_owned(), 4), "abc");
+    }
+
+    #[test]
+    fn build_bwrap_command_kills_child_on_drop() {
+        let req = HarnessRequest {
+            run_id: factory_core::ids::RunId::new(),
+            task_id: factory_core::ids::TaskId::new(),
+            external_id: factory_core::ids::ExternalExecutionId::parse("test-exec").unwrap(),
+            repo_url: "https://example.com/repo.git".to_owned(),
+            input_commit_or_ref: "main".to_owned(),
+            workspace_mode: WorkspaceMode::ReadOnly,
+            network_access: NetworkAccess::Disabled,
+            command: HarnessCommand::Command {
+                argv: vec!["true".to_owned()],
+                env: std::collections::BTreeMap::new(),
+                max_output_bytes: factory_core::model::OutputByteLimit::try_new(1024).unwrap(),
+            },
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: None,
+            change_request: None,
+            llm_credentials: Vec::new(),
+        };
+        let cmd = build_bwrap_command(
+            &BubblewrapConfig::default(),
+            &req,
+            &["true".to_owned()],
+            SandboxPaths {
+                workspace_dir: Path::new("/tmp/ws"),
+                in_dir: Path::new("/tmp/in"),
+                out_dir: Path::new("/tmp/out"),
+                proxy_socket_host_path: None,
+                models_yml_path: None,
+                host_home: None,
+            },
+        );
+        assert!(cmd.get_kill_on_drop());
     }
 }

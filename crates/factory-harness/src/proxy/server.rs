@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::ProxyState;
 use super::egress::handle_connect;
-use super::grant::{Grant, InFlightGuard, grant_for};
+use super::grant::{ConnectionPermitSlot, Grant, InFlightGuard, grant_for};
 use super::provider::{BedrockAuth, Provider, ProviderConfig};
 use super::response::pump_body;
 
@@ -211,9 +211,10 @@ pub(crate) async fn process_request(
     state: Arc<ProxyState>,
     digest: [u8; 32],
     req: Request<Body>,
+    permit_slot: Option<ConnectionPermitSlot>,
 ) -> Response<Body> {
     if req.method() == Method::CONNECT {
-        return handle_connect(state, digest, req).await;
+        return handle_connect(state, digest, req, permit_slot).await;
     }
     // Only CONNECT tunnels and origin-form provider routes are served.
     // Plain-HTTP forward-proxy requests (absolute-URI, e.g.
@@ -249,7 +250,15 @@ pub(crate) async fn process_request(
         Err(err_resp) => return err_resp,
     };
 
-    let Ok(body_bytes) = to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
+    // Slowloris body trickle: bound the buffered body read (30s) in
+    // addition to the byte cap; `to_bytes` alone waits indefinitely for a
+    // client that never finishes its body.
+    let body_result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        to_bytes(body, MAX_REQUEST_BODY_BYTES),
+    )
+    .await;
+    let Ok(Ok(body_bytes)) = body_result else {
         return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     };
     let body_json: Option<serde_json::Value> = if body_bytes.is_empty() {

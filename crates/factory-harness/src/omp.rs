@@ -1,4 +1,5 @@
 use factory_core::model::CostUsd;
+use serde::Deserialize;
 use std::time::Duration;
 
 /// Builds the argument vector for headless `omp` YOLO execution inside `bwrap`.
@@ -36,8 +37,13 @@ pub fn build_omp_yolo_argv(
 ///
 /// Allows extracting `yield` from large `agent_end` transcripts that exceed
 /// `max_output_bytes` while still bounding memory against an unbounded line
-/// without newlines.
+/// without newlines. Lines over [`STREAMING_THRESHOLD`] are parsed with the
+/// streaming extractor below (no full `serde_json::Value` DOM), so a 64 MiB
+/// `agent_end` line costs ~the line buffer, not ~10x for a DOM.
 pub const MAX_OMP_LINE_PARSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Lines at least this large use the streaming extractor instead of a DOM.
+const STREAMING_THRESHOLD: usize = 256 * 1024;
 
 const LINE_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
 
@@ -124,6 +130,17 @@ impl OmpStreamParser {
         if trimmed.is_empty() {
             return;
         }
+        if trimmed.len() > STREAMING_THRESHOLD {
+            if let Some((cost, structured)) = streaming_summary(trimmed) {
+                if let Some(cost) = cost {
+                    self.cost_usd = Some(cost);
+                }
+                if structured.is_some() {
+                    self.structured_output = structured;
+                }
+            }
+            return;
+        }
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) {
             if let Some(cost) = extract_cost(&val) {
                 self.cost_usd = Some(cost);
@@ -133,6 +150,114 @@ impl OmpStreamParser {
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct StreamingUsage {
+    #[serde(default)]
+    cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamingDetails {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamingMessage {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default, rename = "toolName")]
+    tool_name: Option<String>,
+    #[serde(default, rename = "isError")]
+    is_error: Option<bool>,
+    #[serde(default)]
+    details: Option<StreamingDetails>,
+}
+
+/// `messages` array deserialized by keeping only its last element, so a
+/// large transcript never materializes as a `Vec` of all messages (nor as
+/// a DOM of their `content`).
+#[derive(Debug, Default)]
+struct LastMessageOnly(Option<StreamingMessage>);
+
+impl<'de> Deserialize<'de> for LastMessageOnly {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct VisitorImpl;
+        impl<'de> serde::de::Visitor<'de> for VisitorImpl {
+            type Value = LastMessageOnly;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("messages array")
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LastMessageOnly(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LastMessageOnly(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut last = None;
+                while let Some(msg) = seq.next_element::<StreamingMessage>()? {
+                    last = Some(msg);
+                }
+                Ok(LastMessageOnly(last))
+            }
+        }
+        deserializer.deserialize_any(VisitorImpl)
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamingEnvelope {
+    #[serde(default, rename = "type")]
+    type_: Option<String>,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    total_cost_usd: Option<f64>,
+    #[serde(default)]
+    usage: Option<StreamingUsage>,
+    #[serde(default)]
+    messages: LastMessageOnly,
+}
+
+/// Streaming equivalent of the DOM path for large lines: extracts cost and,
+/// for `agent_end`, only the confirmed `yield` payload. Non-`agent_end`
+/// large lines yield no structured output (returning the whole line as a
+/// DOM is exactly what this avoids); `None` means the line did not parse.
+fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json::Value>)> {
+    let env: StreamingEnvelope = serde_json::from_slice(bytes).ok()?;
+    let cost = env
+        .cost_usd
+        .or(env.total_cost_usd)
+        .or_else(|| env.usage.and_then(|u| u.cost_usd))
+        .and_then(|v| CostUsd::try_from_usd_f64(v).ok());
+    let structured = if env.type_.as_deref() == Some("agent_end") {
+        env.messages.0.and_then(|msg| {
+            if msg.role.as_deref() == Some("toolResult")
+                && msg.tool_name.as_deref() == Some("yield")
+                && msg.is_error != Some(true)
+            {
+                msg.details
+                    .filter(|d| d.status.as_deref() == Some("success"))
+                    .and_then(|d| d.data)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    Some((cost, structured))
+}
+
 /// Best-effort extraction of `cost_usd` and structured JSON payload from `omp --mode=json` stdout.
 ///
 /// For `agent_end` envelopes, only a confirmed successful `yield` tool result is returned;
@@ -140,6 +265,12 @@ impl OmpStreamParser {
 /// `structured_output`.
 #[must_use]
 pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_json::Value>) {
+    // Large single-object stdout: streaming extraction avoids a full DOM.
+    if stdout.len() > STREAMING_THRESHOLD
+        && let Some(summary) = streaming_summary(stdout.trim().as_bytes())
+    {
+        return summary;
+    }
     // Try parsing the full stdout as a single JSON object first.
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
         let cost = extract_cost(&val);
@@ -365,5 +496,34 @@ mod tests {
             Some(CostUsd::try_from_micros(50_000).unwrap())
         );
         assert!(summary.structured_output.is_some());
+    }
+
+    #[test]
+    fn stream_parser_large_agent_end_uses_streaming_extraction() {
+        // Line well over STREAMING_THRESHOLD: the streaming path (no DOM)
+        // must still extract cost and the confirmed yield payload.
+        let filler = "x".repeat(300 * 1024);
+        let envelope = serde_json::json!({
+            "type": "agent_end",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "text", "text": filler}]},
+                {
+                    "role": "toolResult",
+                    "toolName": "yield",
+                    "isError": false,
+                    "details": {"status": "success", "data": {"verdict": "approved"}}
+                }
+            ]
+        });
+        let line = envelope.to_string();
+        assert!(line.len() > super::STREAMING_THRESHOLD);
+        let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
+        parser.push(line.as_bytes());
+        parser.push(b"\n");
+        let summary = parser.finish();
+        assert_eq!(
+            summary.structured_output,
+            Some(serde_json::json!({"verdict": "approved"}))
+        );
     }
 }

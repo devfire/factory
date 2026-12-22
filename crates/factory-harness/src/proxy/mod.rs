@@ -52,8 +52,8 @@ mod tests;
 pub use egress::{EgressHost, parse_egress_allowlist};
 pub use grant::{GrantLimits, GrantUsageSnapshot, TokenGuard, TokenUsage};
 pub use provider::{
-    BedrockAuth, GrantScopeError, Provider, ProviderConfig, redact_json_value, redact_secrets,
-    render_models_yml, resolve_grant_scope,
+    BedrockAuth, GrantScopeError, Provider, ProviderConfig, redact_bytes, redact_json_value,
+    redact_secrets, render_models_yml, resolve_grant_scope,
 };
 pub use response::reconcile_task_cost;
 
@@ -95,6 +95,8 @@ pub enum ProxyError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("proxy grants mutex poisoned")]
+    Poisoned,
 }
 
 /// Host-side credential proxy state. No listener of its own: each grant is
@@ -141,9 +143,12 @@ impl CredentialProxy {
         port: u16,
         addr: std::net::SocketAddr,
     ) {
-        if let Ok(mut map) = self.state.test_egress_dial.lock() {
-            map.insert((host.to_ascii_lowercase(), port), addr);
-        }
+        let mut map = self
+            .state
+            .test_egress_dial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert((host.to_ascii_lowercase(), port), addr);
     }
 
     /// Mints a per-task token valid for `ttl` (callers pass the remaining
@@ -196,8 +201,28 @@ impl CredentialProxy {
             ttl_secs = ttl.as_secs(),
             "minted LLM proxy token"
         );
-        if let Ok(mut grants) = self.state.grants.lock() {
-            grants.insert(digest, grant);
+        // Poison is a hard error: silently dropping the insert would hand
+        // out a guard that can never authorize (every request 401s).
+        let mut grants = self.state.grants.lock().map_err(|_| ProxyError::Poisoned)?;
+        grants.insert(digest, grant);
+        drop(grants);
+        // Proactive TTL expiry: cancel + reap the grant at `expires_at` so
+        // open CONNECT tunnels/connections are torn down past TTL, not
+        // only lazily on the next new request. Best-effort when called
+        // outside a Tokio runtime (tests calling `mint` synchronously):
+        // lazy expiry in `grant_for` still applies there.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let state = Arc::clone(&self.state);
+            let usage = Arc::clone(&usage);
+            tokio::spawn(async move {
+                tokio::time::sleep(ttl).await;
+                usage.cancel.cancel();
+                if let Ok(mut grants) = state.grants.lock() {
+                    grants.remove(&digest);
+                } else if let Err(poisoned) = state.grants.lock() {
+                    poisoned.into_inner().remove(&digest);
+                }
+            });
         }
         Ok(TokenGuard::new(
             Arc::clone(&self.state),

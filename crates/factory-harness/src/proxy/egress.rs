@@ -2,8 +2,10 @@ use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use super::grant::grant_for;
+use super::grant::{ConnectionPermitSlot, grant_for};
 use super::server::error_response;
 use super::{ProxyError, ProxyState};
 
@@ -254,6 +256,7 @@ pub(crate) async fn handle_connect(
     state: Arc<ProxyState>,
     digest: [u8; 32],
     req: Request<Body>,
+    permit_slot: Option<ConnectionPermitSlot>,
 ) -> Response<Body> {
     if req.uri().scheme().is_some() {
         return error_response(
@@ -268,6 +271,15 @@ pub(crate) async fn handle_connect(
         Ok(g) => g,
         Err(resp) => return resp,
     };
+    // CONNECT counts against `max_requests` like provider requests;
+    // previously it bypassed the cap entirely.
+    let request_no = grant.usage.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    if request_no > grant.limits.max_requests {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "request limit exceeded for this task",
+        );
+    }
     // `Authority::host` keeps the brackets on IPv6 literals; strip them so
     // allowlist matching and resolution see the bare address.
     let host = authority
@@ -285,17 +297,10 @@ pub(crate) async fn handle_connect(
         );
         return error_response(StatusCode::FORBIDDEN, "egress host not allowlisted");
     }
-    // Tunnels draw from the same per-task connection slots as socket
-    // connections: an upgraded tunnel outlives its HTTP connection, so it
-    // must hold its own slot for its whole life or idle tunnels would be
-    // uncapped. Acquired before resolving/dialing so refused tunnels cost
-    // no upstream FDs.
-    let Ok(tunnel_permit) = Arc::clone(&grant.usage.connection_slots).try_acquire_owned() else {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "connection limit exceeded for this task",
-        );
-    };
+    // Tunnel slot is acquired after a successful dial (below): the
+    // carrying connection already holds a slot during resolve/dial, so
+    // no extra slot is needed until the tunnel actually lives. See the
+    // handoff there.
     // SSRF / DNS-rebinding gate: resolve once, refuse every non-public
     // address, and dial the validated SocketAddr below — never re-resolve
     // the hostname, so the address checked is the address connected to.
@@ -319,17 +324,31 @@ pub(crate) async fn handle_connect(
     };
     let mut upstream = None;
     for addr in &addrs {
-        match tokio::net::TcpStream::connect(addr).await {
-            Ok(stream) => {
+        // Per-candidate TCP timeout (10s): a black-holed address must not
+        // park the CONNECT handler (and its connection slot) indefinitely.
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => {
                 upstream = Some((stream, *addr));
                 break;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 tracing::debug!(
                     task = %grant.task_label,
                     egress_addr = %addr,
                     error = %err,
                     "credential proxy CONNECT candidate failed"
+                );
+            }
+            Err(_) => {
+                tracing::debug!(
+                    task = %grant.task_label,
+                    egress_addr = %addr,
+                    "credential proxy CONNECT candidate timed out"
                 );
             }
         }
@@ -350,6 +369,26 @@ pub(crate) async fn handle_connect(
         egress_addr = %dialed,
         "credential proxy CONNECT tunnel opened"
     );
+    // Permit handoff (see earlier note): reuse the carrying connection's
+    // slot so `max_connections == 1` can tunnel; the tunnel task holds it
+    // for its whole life. Direct callers without a connection acquire a
+    // fresh slot (refused tunnels above cost no slot, but a successful
+    // dial with no slot available must close the upstream just dialed).
+    let handed_off = permit_slot
+        .as_ref()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|mut guard| guard.take());
+    let tunnel_permit = if let Some(permit) = handed_off {
+        permit
+    } else {
+        let Ok(permit) = Arc::clone(&grant.usage.connection_slots).try_acquire_owned() else {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "connection limit exceeded for this task",
+            );
+        };
+        permit
+    };
     let cancel = grant.usage.cancel.clone();
     tokio::spawn(async move {
         let _tunnel_permit = tunnel_permit;
@@ -396,10 +435,14 @@ async fn validated_addrs(
     // The stand-in is only reachable under `cfg(test)` — production always
     // resolves and validates for real.
     #[cfg(test)]
-    if let Ok(map) = state.test_egress_dial.lock()
-        && let Some(addr) = map.get(&(host.to_ascii_lowercase(), port))
     {
-        return Ok(vec![*addr]);
+        let map = state
+            .test_egress_dial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(addr) = map.get(&(host.to_ascii_lowercase(), port)) {
+            return Ok(vec![*addr]);
+        }
     }
     // IP literals need no DNS (and a bare IPv6 literal is not a valid
     // lookup name on every resolver): build the candidate directly and
@@ -412,9 +455,15 @@ async fn validated_addrs(
             Ok(vec![addr])
         };
     }
-    let resolved = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| ResolveFailure::Lookup)?;
+    // DNS timeout (10s): a slow/black-holed resolver must not park the
+    // CONNECT handler indefinitely.
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| ResolveFailure::Lookup)?
+    .map_err(|_| ResolveFailure::Lookup)?;
     let mut addrs: Vec<SocketAddr> = Vec::new();
     for addr in resolved {
         if is_blocked_egress_ip(addr.ip()) {

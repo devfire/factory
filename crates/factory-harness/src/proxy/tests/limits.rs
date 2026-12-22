@@ -680,3 +680,116 @@ async fn dropping_guard_cancels_in_flight_request() {
         "in-flight request must be cancelled on guard drop"
     );
 }
+
+#[tokio::test]
+async fn connect_with_single_connection_slot_succeeds_via_handoff() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("egress listener");
+    let egress_port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 1024];
+        drop(stream.read(&mut buf).await);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi")
+            .await
+            .expect("write");
+    });
+    let upstream = MockServer::start().await;
+    let (proxy, _guard, _socket) = start_proxy(&upstream);
+    let _ = &_socket;
+    proxy.register_test_egress_dial(
+        "tunnel.example.test",
+        egress_port,
+        format!("127.0.0.1:{egress_port}").parse().expect("addr"),
+    );
+    // max_connections == 1: the carrying connection holds the only slot;
+    // CONNECT must reuse it (permit handoff), not starve.
+    let mut guard = proxy
+        .mint(
+            Vec::new(),
+            None,
+            CostUsd::ZERO,
+            vec![EgressHost::parse(&format!("tunnel.example.test:{egress_port}")).expect("entry")],
+            GrantLimits {
+                max_requests: 512,
+                max_concurrent: 8,
+                max_connections: 1,
+            },
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint single-slot grant");
+    let socket = serve_task_socket(&mut guard);
+    let proxy_addr = socket.path().to_path_buf();
+    let mut tunnel = tokio::net::UnixStream::connect(&proxy_addr)
+        .await
+        .expect("connect");
+    tunnel
+        .write_all(
+            format!(
+                "CONNECT tunnel.example.test:{egress_port} HTTP/1.1\r\nhost: tunnel.example.test:{egress_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write connect");
+    tunnel
+        .write_all(b"GET / HTTP/1.1\r\nhost: e\r\n\r\n")
+        .await
+        .expect("tunnel req");
+    let mut out = Vec::new();
+    tunnel.read_to_end(&mut out).await.expect("read tunnel");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("200"), "single-slot tunnel: {text}");
+    assert!(text.ends_with("hi"), "tunnel body: {text}");
+    drop(guard);
+}
+
+#[tokio::test]
+async fn connect_counts_against_max_requests() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let upstream = MockServer::start().await;
+    let (proxy, _guard, _socket) = start_proxy(&upstream);
+    let mut guard = proxy
+        .mint(
+            Vec::new(),
+            None,
+            CostUsd::ZERO,
+            vec![EgressHost::parse("tunnel.example.test:443").expect("entry")],
+            GrantLimits {
+                max_requests: 1,
+                max_concurrent: 8,
+                max_connections: 32,
+            },
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint capped grant");
+    let socket = serve_task_socket(&mut guard);
+    let proxy_addr = socket.path().to_path_buf();
+    async fn attempt(addr: &std::path::Path) -> String {
+        let mut s = tokio::net::UnixStream::connect(addr)
+            .await
+            .expect("connect");
+        s.write_all(
+            b"CONNECT tunnel.example.test:443 HTTP/1.1\r\nhost: tunnel.example.test:443\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        let mut buf = Vec::new();
+        s.read_buf(&mut buf).await.expect("read");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+    // First CONNECT consumes the single request slot (then fails DNS in
+    // this environment or is refused non-public; either way it counted).
+    let _first = attempt(proxy_addr.as_path()).await;
+    let second = attempt(proxy_addr.as_path()).await;
+    assert!(
+        second.contains("429"),
+        "second CONNECT over max_requests must be 429: {second}"
+    );
+    drop(guard);
+}

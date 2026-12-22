@@ -83,33 +83,61 @@ fn main() {
     let active_connections = Arc::new(AtomicUsize::new(0));
     let accept_counter = Arc::clone(&active_connections);
     // Accept loop lives until the wrapped command exits and we exit with it.
-    thread::spawn(move || {
-        for incoming in listener.incoming() {
-            match incoming {
-                Ok(client) => {
-                    if accept_counter.fetch_add(1, Ordering::SeqCst) >= MAX_FORWARDED_CONNECTIONS {
-                        accept_counter.fetch_sub(1, Ordering::SeqCst);
-                        drop(client);
-                        continue;
+    // `Builder::spawn` (not panicking `thread::spawn`): under sandbox
+    // `RLIMIT_NPROC` pressure a failed spawn is logged/refused, not a panic.
+    let accept_spawn = thread::Builder::new()
+        .name("factory-netbridge-accept".to_owned())
+        .spawn(move || {
+            let mut backoff = Duration::from_millis(5);
+            for incoming in listener.incoming() {
+                match incoming {
+                    Ok(client) => {
+                        backoff = Duration::from_millis(5);
+                        if accept_counter.fetch_add(1, Ordering::SeqCst)
+                            >= MAX_FORWARDED_CONNECTIONS
+                        {
+                            accept_counter.fetch_sub(1, Ordering::SeqCst);
+                            drop(client);
+                            continue;
+                        }
+                        let permit = ConnectionPermit(Arc::clone(&accept_counter));
+                        let upstream_path = accept_socket.clone();
+                        if thread::Builder::new()
+                            .name("factory-netbridge-forward".to_owned())
+                            .spawn(move || {
+                                let _permit = permit;
+                                forward(client, &upstream_path);
+                            })
+                            .is_err()
+                        {
+                            eprintln!(
+                                "factory-netbridge: failed to spawn forward thread (thread limit?); dropping connection"
+                            );
+                            // `permit` was moved into the failed spawn and
+                            // dropped with it, releasing the slot.
+                        }
                     }
-                    let permit = ConnectionPermit(Arc::clone(&accept_counter));
-                    let upstream_path = accept_socket.clone();
-                    thread::spawn(move || {
-                        let _permit = permit;
-                        forward(client, &upstream_path);
-                    });
-                }
-                Err(e) if matches!(e.raw_os_error(), Some(24 | 103 | 11)) => {
-                    // Transient (EMFILE/ECONNABORTED/EAGAIN): retry.
-                    eprintln!("factory-netbridge: accept transient error: {e}");
-                }
-                Err(e) => {
-                    eprintln!("factory-netbridge: accept failed: {e}");
-                    break;
+                    Err(e) if matches!(e.raw_os_error(), Some(24 | 23 | 103 | 11)) => {
+                        // Transient (EMFILE/ENFILE/ECONNABORTED/EAGAIN):
+                        // back off instead of spinning, and never kill the
+                        // accept loop on ENFILE.
+                        eprintln!(
+                            "factory-netbridge: accept transient error: {e} (backing off)"
+                        );
+                        thread::sleep(backoff);
+                        backoff = backoff.saturating_mul(2).min(Duration::from_secs(1));
+                    }
+                    Err(e) => {
+                        eprintln!("factory-netbridge: accept failed: {e}");
+                        break;
+                    }
                 }
             }
-        }
-    });
+        });
+    if accept_spawn.is_err() {
+        eprintln!("factory-netbridge: failed to spawn accept thread (thread limit?)");
+        exit(1);
+    }
 
     // The wrapped command leads its own process group so signals can be
     // forwarded to the whole task (command + its children) without ever
@@ -290,20 +318,30 @@ fn forward(client: TcpStream, socket_path: &Path) {
     else {
         return;
     };
-    let to_upstream = thread::spawn(move || {
-        let mut upstream = upstream;
-        copy(client_reader, &mut upstream);
-        // Peer may already have closed; failing to half-close does not affect the copied bytes.
-        let shutdown_result = upstream.shutdown(Shutdown::Write);
-        drop(shutdown_result);
-    });
-    let to_client = thread::spawn(move || {
-        let mut client = client;
-        copy(upstream_reader, &mut client);
-        // Peer may already have closed; failing to half-close does not affect the copied bytes.
-        let shutdown_result = client.shutdown(Shutdown::Write);
-        drop(shutdown_result);
-    });
+    // `Builder::spawn`: a thread-limit failure drops this connection
+    // instead of panicking the bridge.
+    let to_upstream = thread::Builder::new()
+        .name("factory-netbridge-up".to_owned())
+        .spawn(move || {
+            let mut upstream = upstream;
+            copy(client_reader, &mut upstream);
+            // Peer may already have closed; failing to half-close does not affect the copied bytes.
+            let shutdown_result = upstream.shutdown(Shutdown::Write);
+            drop(shutdown_result);
+        });
+    let to_client = thread::Builder::new()
+        .name("factory-netbridge-down".to_owned())
+        .spawn(move || {
+            let mut client = client;
+            copy(upstream_reader, &mut client);
+            // Peer may already have closed; failing to half-close does not affect the copied bytes.
+            let shutdown_result = client.shutdown(Shutdown::Write);
+            drop(shutdown_result);
+        });
+    let (Ok(to_upstream), Ok(to_client)) = (to_upstream, to_client) else {
+        eprintln!("factory-netbridge: failed to spawn forward threads (thread limit?)");
+        return;
+    };
     // Forwarding threads only exit on EOF/error and have no result to propagate.
     let upstream_join = to_upstream.join();
     drop(upstream_join);

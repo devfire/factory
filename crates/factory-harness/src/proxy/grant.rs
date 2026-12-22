@@ -108,6 +108,14 @@ impl TokenGuard {
     /// Returns `ProxyError::SocketBind` if the socket's parent directory
     /// cannot be created or the Unix listener cannot be bound at `path`.
     pub fn serve_task_socket(&mut self, path: &Path) -> Result<(), ProxyError> {
+        // Double-call must not leak the prior listener task/socket: abort
+        // and unlink whatever a previous call installed before rebinding.
+        if let Some(old_task) = self.socket_task.take() {
+            old_task.abort();
+        }
+        if let Some(old_path) = self.socket_path.take() {
+            drop(std::fs::remove_file(old_path));
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| ProxyError::SocketBind {
                 path: path.to_path_buf(),
@@ -122,22 +130,31 @@ impl TokenGuard {
                 source,
             })?;
         // Only the sandbox (same UID via the bind-mount) should reach it.
+        // A chmod failure is a hard error (socket would be world-reachable
+        // or at least not owner-only): propagate and clean up the bind.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            drop(std::fs::set_permissions(
-                path,
-                std::fs::Permissions::from_mode(0o600),
-            ));
+            if let Err(source) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            {
+                drop(std::fs::remove_file(path));
+                return Err(ProxyError::SocketBind {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
         }
         self.socket_path = Some(path.to_path_buf());
         let state = Arc::clone(&self.state);
         let digest = self.digest;
         let usage = Arc::clone(&self.usage);
         self.socket_task = Some(tokio::spawn(async move {
+            let mut backoff = std::time::Duration::from_millis(5);
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
+                        backoff = std::time::Duration::from_millis(5);
                         // Per-task connection cap: excess connections
                         // (idle or otherwise) are dropped at accept, so
                         // one task cannot pin unbounded worker FDs/tasks.
@@ -152,19 +169,27 @@ impl TokenGuard {
                         let conn_state = Arc::clone(&state);
                         let cancel = usage.cancel.clone();
                         tokio::spawn(async move {
-                            let _permit = permit;
-                            handle_task_connection(conn_state, digest, stream, cancel).await;
+                            handle_task_connection(conn_state, digest, stream, cancel, permit)
+                                .await;
                         });
                     }
                     Err(err)
                         if matches!(
                             err.raw_os_error(),
-                            // EMFILE (24), ECONNABORTED (103), EAGAIN (11) on Linux.
-                            Some(24 | 103 | 11)
+                            // EMFILE (24), ENFILE (23), ECONNABORTED (103),
+                            // EAGAIN (11) on Linux. ENFILE is transient too:
+                            // killing the accept loop on system-wide FD
+                            // exhaustion would wedge the task socket.
+                            Some(24 | 23 | 103 | 11)
                         ) =>
                     {
-                        // Transient: retry instead of killing the socket.
-                        tracing::warn!(error = %err, "task proxy socket accept transient error; retrying");
+                        // Transient: back off (capped) instead of spinning
+                        // CPU/log in a tight loop while FDs are exhausted.
+                        tracing::warn!(error = %err, backoff_ms = backoff.as_millis(), "task proxy socket accept transient error; retrying with backoff");
+                        tokio::time::sleep(backoff).await;
+                        backoff = backoff
+                            .saturating_mul(2)
+                            .min(std::time::Duration::from_secs(1));
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "task proxy socket accept failed");
@@ -182,25 +207,38 @@ impl TokenGuard {
 /// life, and is torn down the moment the grant is revoked — including when
 /// it is idle between (or before any) requests, which no request-level
 /// cancellation could otherwise reach.
+/// Per-connection slot handed to `CONNECT` handling (see `handle_connect`):
+/// the tunnel reuses the connection's permit instead of acquiring a second
+/// one, so `max_connections == 1` does not deadlock/starve CONNECT.
+pub(crate) type ConnectionPermitSlot =
+    Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
 async fn handle_task_connection(
     state: Arc<ProxyState>,
     digest: [u8; 32],
     stream: tokio::net::UnixStream,
     cancel: tokio_util::sync::CancellationToken,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let io = hyper_util::rt::TokioIo::new(stream);
+    let permit_slot: ConnectionPermitSlot = Arc::new(std::sync::Mutex::new(Some(permit)));
     let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
         let conn_state = Arc::clone(&state);
+        let permit_slot = Arc::clone(&permit_slot);
         async move {
             let req = req.map(axum::body::Body::new);
             Ok::<Response<Body>, std::convert::Infallible>(
-                process_request(conn_state, digest, req).await,
+                process_request(conn_state, digest, req, Some(permit_slot)).await,
             )
         }
     });
-    let serve = hyper::server::conn::http1::Builder::new()
-        .serve_connection(io, service)
-        .with_upgrades();
+    // Slowloris: bound header read time explicitly (10s) with a Tokio
+    // timer; without it a client trickling headers pins the connection.
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(std::time::Duration::from_secs(10));
+    let serve = builder.serve_connection(io, service).with_upgrades();
     tokio::select! {
         () = cancel.cancelled() => {
             tracing::debug!("task proxy socket connection torn down on grant revocation");
@@ -224,9 +262,9 @@ impl Drop for TokenGuard {
         if let Some(path) = self.socket_path.take() {
             drop(std::fs::remove_file(path));
         }
-        if let Ok(mut grants) = self.state.grants.lock() {
-            grants.remove(&self.digest);
-        }
+        // Recover from poisoning on cleanup: revocation must still happen.
+        let mut grants = self.state.grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.remove(&self.digest);
     }
 }
 

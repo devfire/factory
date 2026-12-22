@@ -28,6 +28,32 @@ fn redaction_longest_first_and_json_keys() {
 }
 
 #[test]
+fn redact_bytes_preserves_binary_and_replaces_secret_bytes() {
+    // Non-UTF-8 bytes pass through unchanged; only secret bytes are replaced.
+    let binary = vec![0xff, 0xfe, 0x00, b'x', 0x80];
+    let mut input = binary.clone();
+    input.extend_from_slice(REAL_KEY.as_bytes());
+    input.extend_from_slice(&[0xff, 0x00]);
+    let out = redact_bytes(&input, &[REAL_KEY.to_owned()]);
+    assert_eq!(&out[..5], &binary[..]);
+    assert_eq!(&out[out.len() - 2..], &[0xff, 0x00][..]);
+    assert!(
+        !out.windows(REAL_KEY.len())
+            .any(|w| w == REAL_KEY.as_bytes())
+    );
+    assert!(
+        out.windows(REDACTED.len())
+            .any(|w| w == REDACTED.as_bytes())
+    );
+    // No secrets: identity.
+    assert_eq!(redact_bytes(&input, &[]), input);
+    // Short secret expands to the placeholder (caller re-checks the cap).
+    let expanded = redact_bytes(b"abcd", &["abcd".to_owned()]);
+    assert_eq!(expanded, REDACTED.as_bytes());
+    assert!(expanded.len() > 4);
+}
+
+#[test]
 fn bedrock_routes_and_scope() {
     use crate::proxy::response::pricing_for;
     // OpenAI-compatible Bedrock surface only (Phase 3): native
