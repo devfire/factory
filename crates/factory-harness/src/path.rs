@@ -1,10 +1,13 @@
 use factory_core::error::DomainError;
 use factory_core::ids::RelativeArtifactPath;
-use nix::fcntl::OFlag;
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::Mode;
 use std::collections::VecDeque;
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Debug)]
@@ -105,17 +108,12 @@ where
     Ok(tail.into_output())
 }
 
-/// Reads an existing regular file with `O_NONBLOCK | O_NOFOLLOW` and a strict
-/// `max_bytes` cap (`MAX + 1` read, rejecting oversize files instead of truncating).
-pub(crate) fn read_bounded_file(
-    path: &Path,
+/// Reads an already-open file with a strict `max_bytes` cap (`MAX + 1`
+/// read, rejecting oversize files instead of truncating).
+fn read_bounded_from_file(
+    file: File,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BoundedReadError> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits())
-        .open(path)
-        .map_err(|_| BoundedReadError::Io)?;
     if !file.metadata().map_err(|_| BoundedReadError::Io)?.is_file() {
         return Err(BoundedReadError::Io);
     }
@@ -128,6 +126,101 @@ pub(crate) fn read_bounded_file(
         return Err(BoundedReadError::TooLarge);
     }
     Ok(buf)
+}
+
+/// Reads an existing regular file with `O_NONBLOCK | O_NOFOLLOW` and a strict
+/// `max_bytes` cap (`MAX + 1` read, rejecting oversize files instead of truncating).
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits())
+        .open(path)
+        .map_err(|_| BoundedReadError::Io)?;
+    read_bounded_from_file(file, max_bytes)
+}
+
+fn invalid_err(rel: &RelativeArtifactPath) -> DomainError {
+    DomainError::InvalidArtifactPath { path: rel.as_str() }
+}
+
+/// Normal components of a relative artifact path, or `None` if any component
+/// is not a plain name (defence in depth: `RelativeArtifactPath` already
+/// guarantees this, but the containment traversal below must not depend on
+/// that guarantee alone).
+fn normal_components(rel: &RelativeArtifactPath) -> Option<Vec<std::ffi::OsString>> {
+    let mut components = Vec::new();
+    for component in rel.as_path().components() {
+        match component {
+            Component::Normal(name) => components.push(name.to_os_string()),
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return None;
+            }
+        }
+    }
+    if components.is_empty() {
+        return None;
+    }
+    Some(components)
+}
+
+/// Opens `base_dir` as a directory fd. `base_dir` is a trusted, caller-owned
+/// scratch directory; canonicalizing it first only pins the starting point —
+/// every component *beneath* it is then traversed with
+/// `O_DIRECTORY | O_NOFOLLOW`, so a symlink planted at any depth (by a
+/// sandbox) cannot redirect the open outside `base_dir` between check and
+/// use (no canonicalize-then-open TOCTOU).
+fn open_base_dir(base_dir: &Path) -> Result<OwnedFd, DomainError> {
+    let canonical = std::fs::canonicalize(base_dir)
+        .map_err(|_| DomainError::InvalidArtifactPath { path: String::new() })?;
+    openat(
+        nix::fcntl::AT_FDCWD,
+        &canonical,
+        OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| DomainError::InvalidArtifactPath { path: String::new() })
+}
+
+/// Opens the parent directory of `components` beneath `base_dir`, one
+/// component at a time with `O_DIRECTORY | O_NOFOLLOW`. Returns the final
+/// directory fd plus nothing else; the caller opens the last component
+/// relative to it. With `create`, missing directories are created with
+/// `mkdirat` (mode `0o755`) instead of failing.
+fn open_parent_dir(
+    base_dir: &Path,
+    components: &[std::ffi::OsString],
+    create: bool,
+    rel: &RelativeArtifactPath,
+) -> Result<OwnedFd, DomainError> {
+    let mut dir = open_base_dir(base_dir).map_err(|_| invalid_err(rel))?;
+    // All components except the last are directories.
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        let component = component.as_os_str();
+        match openat(
+            &dir,
+            component,
+            OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(next) => dir = next,
+            Err(e) if create && e == nix::errno::Errno::ENOENT => {
+                nix::sys::stat::mkdirat(&dir, component, Mode::from_bits_truncate(0o755))
+                    .map_err(|_| invalid_err(rel))?;
+                dir = openat(
+                    &dir,
+                    component,
+                    OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|_| invalid_err(rel))?;
+            }
+            Err(_) => return Err(invalid_err(rel)),
+        }
+    }
+    Ok(dir)
 }
 
 /// Reads an async stream up to `max_bytes`, rejecting oversize streams instead of truncating.
@@ -150,32 +243,40 @@ pub(crate) async fn read_bounded_async<R: AsyncRead + Unpin>(
 
 /// Reads an artifact file from `base_dir` safely:
 /// 1. Validates `rel` contains only `Component::Normal` (enforced by `RelativeArtifactPath`).
-/// 2. Canonicalizes both `base_dir` and the target path to block symlink escapes.
-/// 3. Opens with `O_NONBLOCK | O_NOFOLLOW` and verifies via fstat that the
-///    target is a regular file (a sandbox can plant a FIFO at the artifact
-///    path; a blocking open would stall the caller thread indefinitely).
+/// 2. Traverses from a `base_dir` directory fd with `openat` +
+///    `O_DIRECTORY | O_NOFOLLOW` per component, so a symlink at any depth
+///    (final or intermediate) is rejected at open time — containment is
+///    enforced by the kernel, not by a canonicalize-then-open check that a
+///    sandbox could race.
+/// 3. Opens the final component with `O_NONBLOCK | O_NOFOLLOW` and verifies
+///    via fstat that the target is a regular file (a sandbox can plant a
+///    FIFO at the artifact path; a blocking open would stall the caller
+///    thread indefinitely).
 /// 4. Reads at most `max_bytes + 1` bytes and rejects oversize files instead of truncating.
 ///
 /// # Errors
 ///
 /// Returns `DomainError::InvalidArtifactPath` if `base_dir` or the target
-/// cannot be canonicalized, the canonical target escapes `base_dir`, the
-/// target is not a regular file, or it cannot be opened or read. Returns
-/// `DomainError::ArtifactTooLarge` if the file contains more than `max_bytes` bytes.
+/// cannot be opened beneath `base_dir`, the target is not a regular file, or
+/// it cannot be read. Returns `DomainError::ArtifactTooLarge` if the file
+/// contains more than `max_bytes` bytes.
 pub fn read_bounded_artifact(
     base_dir: &Path,
     rel: &RelativeArtifactPath,
     max_bytes: usize,
 ) -> Result<Vec<u8>, DomainError> {
-    let invalid = || DomainError::InvalidArtifactPath { path: rel.as_str() };
-    let canonical_base = std::fs::canonicalize(base_dir).map_err(|_| invalid())?;
-    let joined = canonical_base.join(rel.as_path());
-    let canonical_target = std::fs::canonicalize(&joined).map_err(|_| invalid())?;
-    if !canonical_target.starts_with(&canonical_base) {
-        return Err(invalid());
-    }
-    read_bounded_file(&canonical_target, max_bytes).map_err(|err| match err {
-        BoundedReadError::Io => invalid(),
+    let components = normal_components(rel).ok_or_else(|| invalid_err(rel))?;
+    let dir = open_parent_dir(base_dir, &components, false, rel)?;
+    let last = components.last().ok_or_else(|| invalid_err(rel))?;
+    let fd = openat(
+        &dir,
+        last.as_os_str(),
+        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| invalid_err(rel))?;
+    read_bounded_from_file(File::from(fd), max_bytes).map_err(|err| match err {
+        BoundedReadError::Io => invalid_err(rel),
         BoundedReadError::TooLarge => DomainError::ArtifactTooLarge {
             path: rel.as_str(),
             max_bytes,
@@ -183,25 +284,35 @@ pub fn read_bounded_artifact(
     })
 }
 
-/// Safely writes an input file inside `base_dir`, creating parent directories inside `base_dir`.
+/// Safely writes an input file inside `base_dir`, creating parent directories
+/// inside `base_dir`. Parent directories are created and traversed with
+/// `mkdirat` + `openat` (`O_DIRECTORY | O_NOFOLLOW`) and the final file is
+/// opened with `O_NOFOLLOW`, so a symlink at any depth cannot redirect the
+/// write outside `base_dir`.
 ///
 /// # Errors
 ///
-/// Returns `DomainError::InvalidArtifactPath` if the parent directories
-/// inside `base_dir` cannot be created or the file cannot be written.
+/// Returns `DomainError::InvalidArtifactPath` if `rel` is not a plain
+/// relative path, the parent directories inside `base_dir` cannot be created
+/// or traversed, or the file cannot be written.
 pub fn write_input_file(
     base_dir: &Path,
     rel: &RelativeArtifactPath,
     body: &[u8],
 ) -> Result<PathBuf, DomainError> {
-    let target = base_dir.join(rel.as_path());
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|_| DomainError::InvalidArtifactPath { path: rel.as_str() })?;
-    }
-    std::fs::write(&target, body)
-        .map_err(|_| DomainError::InvalidArtifactPath { path: rel.as_str() })?;
-    Ok(target)
+    let components = normal_components(rel).ok_or_else(|| invalid_err(rel))?;
+    let dir = open_parent_dir(base_dir, &components, true, rel)?;
+    let last = components.last().ok_or_else(|| invalid_err(rel))?;
+    let fd = openat(
+        &dir,
+        last.as_os_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o644),
+    )
+    .map_err(|_| invalid_err(rel))?;
+    let mut file = File::from(fd);
+    file.write_all(body).map_err(|_| invalid_err(rel))?;
+    Ok(base_dir.join(rel.as_path()))
 }
 
 #[cfg(test)]
@@ -241,6 +352,58 @@ mod tests {
                 .len(),
             10
         );
+    }
+
+    #[test]
+    fn read_bounded_artifact_rejects_intermediate_symlink_escape() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        // Symlinked intermediate directory pointing outside the base.
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+        let rel = RelativeArtifactPath::parse("sub/secret.txt").unwrap();
+        assert!(matches!(
+            read_bounded_artifact(dir.path(), &rel, 1024),
+            Err(DomainError::InvalidArtifactPath { .. })
+        ));
+        // Nested regular file still reads fine.
+        let nested = dir.path().join("a/b/c.md");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"hello").unwrap();
+        let rel_nested = RelativeArtifactPath::parse("a/b/c.md").unwrap();
+        assert_eq!(
+            read_bounded_artifact(dir.path(), &rel_nested, 1024).unwrap(),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn write_input_file_rejects_symlink_escape_and_writes_nested() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("victim.txt");
+        std::fs::write(&target, b"original").unwrap();
+
+        // Final-component symlink must not be followed/truncated.
+        std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+        let rel_link = RelativeArtifactPath::parse("link.txt").unwrap();
+        assert!(write_input_file(dir.path(), &rel_link, b"pwned").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        // Intermediate symlink directory must not be traversed.
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+        let rel_sub = RelativeArtifactPath::parse("sub/new.txt").unwrap();
+        assert!(write_input_file(dir.path(), &rel_sub, b"pwned").is_err());
+        assert!(!outside.path().join("new.txt").exists());
+
+        // Nested parents are created beneath the base.
+        let rel_nested = RelativeArtifactPath::parse("a/b/input.md").unwrap();
+        let written = write_input_file(dir.path(), &rel_nested, b"body").unwrap();
+        assert_eq!(std::fs::read(&written).unwrap(), b"body");
+        // Overwriting an existing regular file still works.
+        write_input_file(dir.path(), &rel_nested, b"v2").unwrap();
+        assert_eq!(std::fs::read(&written).unwrap(), b"v2");
     }
 
     #[test]

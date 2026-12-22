@@ -105,7 +105,6 @@ mod tests {
                 out_dir: Path::new("/tmp/out"),
                 proxy_socket_host_path: Some(Path::new("/tmp/proxy.sock")),
                 models_yml_path: None,
-                host_home: None,
             },
         );
         let args: Vec<&str> = cmd

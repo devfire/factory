@@ -356,6 +356,9 @@ fn build_worker(
     if let Some(bridge) = opts.bridge_bin {
         bwrap_cfg.bridge_bin = bridge;
     }
+    if let Some(toolchain_dir) = opts.toolchain_dir {
+        bwrap_cfg.toolchain_dir = Some(toolchain_dir);
+    }
     if let Some(allowlist) = &opts.egress_allowlist {
         bwrap_cfg.egress_allowlist = factory_harness::parse_egress_allowlist(allowlist)
             .context("invalid FACTORY_EGRESS_ALLOWLIST")?;

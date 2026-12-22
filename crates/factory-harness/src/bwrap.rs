@@ -64,6 +64,17 @@ const BRIDGE_SANDBOX_PATH: &str = "/opt/factory/bin/factory-netbridge";
 /// network endpoint a network-enabled sandbox can reach.
 const SANDBOX_PROXY_PORT: u16 = 43117;
 const PROXY_SOCKET_SANDBOX_PATH: &str = "/home/sandbox/.factory/proxy.sock";
+/// Writable disk quota for one sandbox: growth of `/workspace` above its
+/// pre-run checkout size, and total size of `/out` (which starts empty).
+/// `/tmp` and `/home/sandbox` are additionally total-capped by tmpfs
+/// `--size` mounts; `/workspace` and `/out` are host bind mounts with no
+/// tmpfs cap, so this host-side quota (enforced by
+/// `run_bwrap_and_capture` while the sandbox runs) is what bounds their
+/// disk usage. The workspace forbids `unsafe` code, so `RLIMIT_FSIZE` via
+/// `pre_exec` is unavailable; the quota watchdog is the safe equivalent.
+const SANDBOX_WRITABLE_QUOTA_BYTES: u64 = 1 << 30; // 1 GiB
+/// How often the quota watchdog checks writable disk usage.
+const SANDBOX_QUOTA_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Configuration for the Bubblewrap (`bwrap`) sandbox harness.
 #[derive(Debug, Clone)]
@@ -92,6 +103,13 @@ pub struct BubblewrapConfig {
     /// credentials and change-request creation; workflows requesting a
     /// change request then fail closed.
     pub forge: Option<Arc<HttpForgeBroker>>,
+    /// Explicit opt-in root of a dedicated, sanitized toolchain/cache tree
+    /// bound read-only into `Command` sandboxes (see `toolchain_binds` for
+    /// the layout). `None` (the default) binds no host toolchain/cache at
+    /// all: the worker's `$HOME/.cargo` / `$HOME/.rustup` are never
+    /// discovered or mounted, so host credentials and other tenants'
+    /// cached sources cannot leak into a sandbox.
+    pub toolchain_dir: Option<PathBuf>,
 }
 
 impl Default for BubblewrapConfig {
@@ -109,6 +127,7 @@ impl Default for BubblewrapConfig {
             egress_allowlist: Vec::new(),
             proxy_grant_limits: GrantLimits::default(),
             forge: None,
+            toolchain_dir: None,
         }
     }
 }
@@ -254,7 +273,6 @@ impl BubblewrapRunner {
         let mut session = self
             .setup_proxy_session(&req, &scratch_dir, deadline)
             .await?;
-        let host_home = std::env::var_os("HOME").map(PathBuf::from);
         let mut cmd = build_bwrap_command(
             &self.config,
             &req,
@@ -265,7 +283,6 @@ impl BubblewrapRunner {
                 out_dir: &out_dir,
                 proxy_socket_host_path: session.proxy_socket_host_path.as_deref(),
                 models_yml_path: session.models_yml_path.as_deref(),
-                host_home: host_home.as_deref(),
             },
         );
 
@@ -276,6 +293,10 @@ impl BubblewrapRunner {
             &mut session,
             deadline,
             cancel.clone(),
+            DiskQuotaDirs {
+                workspace_dir: &workspace_dir,
+                out_dir: &out_dir,
+            },
         )
         .await?;
         let cost_usd =
@@ -363,7 +384,6 @@ pub(crate) struct SandboxPaths<'a> {
     pub(crate) out_dir: &'a Path,
     pub(crate) proxy_socket_host_path: Option<&'a Path>,
     pub(crate) models_yml_path: Option<&'a Path>,
-    pub(crate) host_home: Option<&'a Path>,
 }
 
 fn push_unique_secrets(target: &mut Vec<String>, values: impl IntoIterator<Item = String>) {
@@ -659,7 +679,7 @@ pub(crate) fn build_bwrap_command(
     }
 
     let is_command = matches!(req.command, HarnessCommand::Command { .. });
-    let toolchain_binds = toolchain_binds(paths.host_home, is_command);
+    let toolchain_binds = toolchain_binds(config.toolchain_dir.as_deref(), is_command);
     let path_env = if toolchain_binds
         .iter()
         .any(|(_, _, dst)| *dst == "/home/sandbox/.cargo/bin")
@@ -815,7 +835,16 @@ fn apply_base_bwrap_mounts(cmd: &mut Command) {
         "/bin",
         "/bin",
     ]);
-    for etc_entry in ["ssl", "resolv.conf", "nsswitch.conf", "hosts"] {
+    // Only the public CA bundle is exposed: never `/etc/ssl` as a whole,
+    // which would also mount `/etc/ssl/private` inside the sandbox.
+    for etc_entry in [
+        "ssl/certs",
+        "ssl/openssl.cnf",
+        "ca-certificates",
+        "resolv.conf",
+        "nsswitch.conf",
+        "hosts",
+    ] {
         let src = format!("/etc/{etc_entry}");
         if Path::new(&src).exists() {
             cmd.arg("--ro-bind").arg(&src).arg(&src);
@@ -863,6 +892,43 @@ struct StreamCapture {
     omp_summary: Option<OmpStreamSummary>,
 }
 
+/// Total size of regular files beneath `root`, stopping early once `cap` is
+/// exceeded. Symlinks are never followed (their own size counts, not the
+/// target's), so a sandbox-planted symlink cannot inflate or escape the
+/// measurement. Unreadable entries count as `cap + 1` (fail closed: an
+/// unmeasurable tree is treated as over quota).
+fn dir_size_capped(root: &Path, cap: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return cap.saturating_add(1);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                return cap.saturating_add(1);
+            };
+            if metadata.is_dir() {
+                stack.push(path);
+            } else if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+                if total > cap {
+                    return total;
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Host directories whose growth the writable-disk quota watchdog bounds
+/// (`/workspace` above its checkout baseline, `/out` from empty).
+struct DiskQuotaDirs<'a> {
+    workspace_dir: &'a Path,
+    out_dir: &'a Path,
+}
+
 async fn run_bwrap_and_capture(
     cmd: &mut Command,
     max_output_bytes: factory_core::model::OutputByteLimit,
@@ -870,7 +936,10 @@ async fn run_bwrap_and_capture(
     session: &mut ProxySession,
     deadline: Instant,
     cancel: CancellationToken,
+    quota_dirs: DiskQuotaDirs<'_>,
 ) -> Result<CapturedOutput, HarnessError> {
+    let workspace_dir = quota_dirs.workspace_dir;
+    let out_dir = quota_dirs.out_dir;
     // Fail fast: never spawn `bwrap` if already cancelled/past deadline.
     if cancel.is_cancelled() {
         let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
@@ -882,6 +951,16 @@ async fn run_bwrap_and_capture(
         return Err(HarnessError::new(HarnessErrorKind::Timeout)
             .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
     }
+    // Writable-disk quota baseline: `/workspace` growth is measured above
+    // its pre-run checkout size; `/out` starts empty (quota = its total).
+    // Measured on the blocking pool: the walk is filesystem I/O.
+    let workspace_baseline = {
+        let workspace_dir = workspace_dir.to_path_buf();
+        // Full walk (no cap): the checkout itself may exceed the quota.
+        tokio::task::spawn_blocking(move || dir_size_capped(&workspace_dir, u64::MAX))
+            .await
+            .unwrap_or(0)
+    };
     let mut child = cmd
         .spawn()
         .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
@@ -892,24 +971,56 @@ async fn run_bwrap_and_capture(
     // Proxy-observed spend is carried on every failure path too, so a
     // timed-out/cancelled attempt still debits the run. The snapshot is
     // taken *after* revoking the grant (see `revoke_and_snapshot`).
-    let status = tokio::select! {
-        () = cancel.cancelled() => {
-            kill_and_reap(&mut child).await;
-            stdout_task.abort();
-            stderr_task.abort();
-            let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-            return Err(HarnessError::new(HarnessErrorKind::Cancelled)
-                .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+    let mut quota_tick = tokio::time::interval(SANDBOX_QUOTA_CHECK_INTERVAL);
+    quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let status = loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                kill_and_reap(&mut child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+                return Err(HarnessError::new(HarnessErrorKind::Cancelled)
+                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                kill_and_reap(&mut child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+                return Err(HarnessError::new(HarnessErrorKind::Timeout)
+                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+            }
+            _ = quota_tick.tick() => {
+                // Quota check on the blocking pool; awaiting it delays
+                // cancel/deadline handling by at most one walk, which
+                // early-exits as soon as the quota is exceeded.
+                let workspace_dir = workspace_dir.to_path_buf();
+                let out_dir = out_dir.to_path_buf();
+                let over_quota = tokio::task::spawn_blocking(move || {
+                    dir_size_capped(&workspace_dir, workspace_baseline.saturating_add(SANDBOX_WRITABLE_QUOTA_BYTES))
+                        > workspace_baseline.saturating_add(SANDBOX_WRITABLE_QUOTA_BYTES)
+                        || dir_size_capped(&out_dir, SANDBOX_WRITABLE_QUOTA_BYTES)
+                            > SANDBOX_WRITABLE_QUOTA_BYTES
+                })
+                .await
+                .unwrap_or(false);
+                if over_quota {
+                    kill_and_reap(&mut child).await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+                    return Err(HarnessError::new(HarnessErrorKind::WorkspaceFailed {
+                        message: format!(
+                            "sandbox exceeded writable disk quota of {SANDBOX_WRITABLE_QUOTA_BYTES} bytes on /workspace or /out"
+                        ),
+                        retryable: false,
+                    })
+                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+                }
+            }
+            wait_res = child.wait() => break wait_res,
         }
-        () = tokio::time::sleep_until(deadline) => {
-            kill_and_reap(&mut child).await;
-            stdout_task.abort();
-            stderr_task.abort();
-            let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-            return Err(HarnessError::new(HarnessErrorKind::Timeout)
-                .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
-        }
-        wait_res = child.wait() => wait_res,
     };
     let status = match status {
         Ok(status) => status,
@@ -1299,32 +1410,42 @@ fn tail_truncate_str(s: String, max_bytes: usize) -> String {
 /// Read-only toolchain binds exposed to `Command` sandboxes, as
 /// `((flag, host_path, sandbox_path))` triples.
 ///
-/// `~/.cargo` is allowlisted subdirectory by subdirectory (`bin`,
-/// `registry`, `git`) so host credential/config files
-/// (`credentials.toml`, `config.toml`, ...) are never visible inside
-/// the sandbox. The sandbox `.cargo` root itself is sandbox-local (on
-/// the `/home/sandbox` tmpfs), so cargo can still write its
-/// global-cache/lock state without touching the host. `~/.rustup`
-/// (toolchains only, no secrets) is bound whole, read-only.
+/// Binds come only from the operator-configured, dedicated sanitized
+/// `toolchain_dir` (explicit opt-in via `BubblewrapConfig::toolchain_dir`
+/// / `FACTORY_TOOLCHAIN_DIR`) with this layout:
+///
+/// ```text
+/// <toolchain_dir>/cargo/bin        -> /home/sandbox/.cargo/bin
+/// <toolchain_dir>/cargo/registry   -> /home/sandbox/.cargo/registry
+/// <toolchain_dir>/rustup           -> /home/sandbox/.rustup
+/// ```
+///
+/// The operator prepares that tree as a sanitized copy (toolchains and
+/// the public crate cache only). The worker's `$HOME/.cargo` is never
+/// discovered: `cargo/git` checkouts (private source and credentialed
+/// remote URLs), `credentials.toml`/`config.toml`, and other tenants'
+/// cached crates therefore cannot leak into a sandbox. The sandbox
+/// `.cargo` root itself is sandbox-local (on the `/home/sandbox` tmpfs),
+/// so cargo can still write its global-cache/lock state without touching
+/// the host.
 fn toolchain_binds(
-    host_home: Option<&Path>,
+    toolchain_dir: Option<&Path>,
     is_command: bool,
 ) -> Vec<(&'static str, PathBuf, &'static str)> {
-    let Some(home) = host_home.filter(|_| is_command) else {
+    let Some(root) = toolchain_dir.filter(|_| is_command) else {
         return Vec::new();
     };
     let mut binds = Vec::new();
     for (name, sandbox_path) in [
         ("bin", "/home/sandbox/.cargo/bin"),
         ("registry", "/home/sandbox/.cargo/registry"),
-        ("git", "/home/sandbox/.cargo/git"),
     ] {
-        let src = home.join(".cargo").join(name);
+        let src = root.join("cargo").join(name);
         if src.is_dir() {
             binds.push(("--ro-bind", src, sandbox_path));
         }
     }
-    let rustup = home.join(".rustup");
+    let rustup = root.join("rustup");
     if rustup.is_dir() {
         binds.push(("--ro-bind", rustup, "/home/sandbox/.rustup"));
     }
@@ -1366,37 +1487,52 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test]
-    fn toolchain_binds_are_read_only_and_exclude_cargo_secrets() {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path();
-        for dir in [
-            ".cargo/bin",
-            ".cargo/registry",
-            ".cargo/git",
-            ".rustup/toolchains",
+    fn toolchain_binds_are_explicit_opt_in_and_exclude_cargo_secrets() {
+        // No opt-in: nothing is bound, even if $HOME/.cargo exists on the
+        // host (this function never looks at $HOME).
+        assert_eq!(
+            toolchain_binds(None, true),
+            [] as [(&str, PathBuf, &str); 0]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for sub in [
+            "cargo/bin",
+            "cargo/registry",
+            "cargo/git",
+            "rustup/toolchains",
         ] {
-            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::create_dir_all(root.join(sub)).unwrap();
         }
-        // Host secrets that must never be bound into the sandbox.
-        fs::write(root.join(".cargo/credentials.toml"), "secret").unwrap();
-        fs::write(root.join(".cargo/config.toml"), "secret").unwrap();
+        // Secrets and private checkouts that must never be bound.
+        fs::write(root.join("cargo/credentials.toml"), "secret").unwrap();
+        fs::write(root.join("cargo/config.toml"), "secret").unwrap();
+        fs::write(root.join("cargo/git/db-config"), "secret").unwrap();
 
         let binds = toolchain_binds(Some(root), true);
 
         assert!(binds.iter().all(|(flag, _, _)| *flag == "--ro-bind"));
-        assert!(binds.iter().all(|(_, src, _)| {
-            src.file_name()
-                .is_none_or(|n| n != "credentials.toml" && n != "config.toml")
-        }));
         assert!(
-            binds.iter().all(|(_, src, _)| *src != root.join(".cargo")),
-            "whole ~/.cargo must not be bound"
+            binds.iter().all(|(_, src, _)| src.starts_with(root)),
+            "binds must come only from the explicit toolchain_dir: {binds:?}"
+        );
+        assert!(
+            binds.iter().all(|(_, src, _)| {
+                let s = src.to_string_lossy();
+                !s.contains("git") && !s.contains("credentials.toml") && !s.contains("config.toml")
+            }),
+            "cargo/git and credential files must not be bound: {binds:?}"
+        );
+        assert!(
+            binds.iter().all(|(_, src, _)| *src != root.join("cargo")),
+            "whole cargo dir must not be bound"
         );
         let dsts: Vec<&str> = binds.iter().map(|(_, _, dst)| *dst).collect();
         assert!(dsts.contains(&"/home/sandbox/.cargo/bin"));
         assert!(dsts.contains(&"/home/sandbox/.cargo/registry"));
-        assert!(dsts.contains(&"/home/sandbox/.cargo/git"));
         assert!(dsts.contains(&"/home/sandbox/.rustup"));
+        assert!(!dsts.contains(&"/home/sandbox/.cargo/git"));
 
         assert_eq!(
             toolchain_binds(Some(root), false),
@@ -1436,7 +1572,6 @@ mod tests {
                 out_dir: Path::new("/tmp/out"),
                 proxy_socket_host_path: Some(Path::new("/tmp/proxy.sock")),
                 models_yml_path: None,
-                host_home: None,
             },
         );
         let args: Vec<&str> = cmd
@@ -1445,6 +1580,16 @@ mod tests {
             .map(|a| a.to_str().unwrap())
             .collect();
         assert!(args.contains(&"--clearenv"));
+        // /etc/ssl is never bound whole (that would expose /etc/ssl/private);
+        // only the public CA bundle files are.
+        assert!(!args.contains(&"/etc/ssl"), "whole /etc/ssl bound: {args:?}");
+        if Path::new("/etc/ssl/certs").exists() {
+            assert!(
+                args.windows(3)
+                    .any(|w| w == ["--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs"]),
+                "CA bundle not bound: {args:?}"
+            );
+        }
         assert!(args.contains(&"--unshare-net"));
         assert!(
             args.windows(3)
@@ -1639,7 +1784,6 @@ mod tests {
                 out_dir: Path::new("/tmp/out"),
                 proxy_socket_host_path: None,
                 models_yml_path: None,
-                host_home: None,
             },
         );
         assert!(cmd.get_kill_on_drop());

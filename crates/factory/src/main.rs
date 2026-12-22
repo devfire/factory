@@ -138,6 +138,12 @@ pub(crate) struct WorkerArgs {
     /// sandboxes (defaults to a sibling of the factory executable).
     #[arg(long)]
     pub bridge_bin: Option<PathBuf>,
+    /// Dedicated, sanitized toolchain/cache directory bound read-only into
+    /// `Command` sandboxes (layout: `cargo/{bin,registry}`, `rustup`), or
+    /// `FACTORY_TOOLCHAIN_DIR`. Unset: no host toolchain/cache is bound and
+    /// `$HOME/.cargo` is never used.
+    #[arg(long, env = "FACTORY_TOOLCHAIN_DIR")]
+    pub toolchain_dir: Option<PathBuf>,
     /// Comma-separated extra egress endpoints (host[:port], `*.suffix`
     /// wildcards allowed) sandboxed tasks may reach through the credential
     /// proxy, e.g. MCP server endpoints (or `FACTORY_EGRESS_ALLOWLIST`).
