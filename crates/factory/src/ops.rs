@@ -203,6 +203,7 @@ fn build_http_router(
         identity_provider: Arc::new(GithubProvider::new(github_client_id, github_client_secret)),
         allowlist,
         workflow_store: store.clone(),
+        skill_store: store.clone(),
         clock,
         readiness: Arc::new(PgStoreReadiness(store)),
         config,

@@ -95,6 +95,7 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         )),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
+        skill_store: store.clone(),
         llm_provider_store: store.clone(),
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new(),

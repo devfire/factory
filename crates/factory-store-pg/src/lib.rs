@@ -12,6 +12,7 @@ mod maintenance;
 mod mapping;
 mod queries;
 mod runs;
+mod skills;
 mod transitions;
 mod workflow_rows;
 mod workflows;

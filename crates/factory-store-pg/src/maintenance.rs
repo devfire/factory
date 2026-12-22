@@ -34,6 +34,7 @@ impl PgStore {
         self.purge_expired_llm_auth_requests_impl(now, batch_limit)
             .await?;
         report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
+        report.pruned_skill_blobs = self.prune_skill_blobs(batch_limit).await?;
 
         Ok(report)
     }

@@ -248,6 +248,18 @@ impl ApiError {
                 "Budget Exceeded",
                 reason,
             ),
+            StoreError::SkillNotFound(_) => Self::new(
+                StatusCode::NOT_FOUND,
+                "urn:factory:error:skill-not-found",
+                "Skill Not Found",
+                "the requested skill does not exist",
+            ),
+            StoreError::SkillNameConflict { name } => Self::conflict(
+                "urn:factory:error:skill-name-conflict",
+                "Skill Name Conflict",
+                format!("a skill named `{name}` already exists"),
+            ),
+            StoreError::InvalidSkill { reason } => Self::unprocessable(reason),
             StoreError::Domain(domain_err) => Self::unprocessable(domain_err.to_string()),
             StoreError::Decode {
                 entity,

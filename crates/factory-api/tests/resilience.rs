@@ -427,6 +427,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         identity_provider: common::test_provider(),
         allowlist: common::test_allowlist(),
         workflow_store: inner.clone(),
+        skill_store: inner.clone(),
         llm_provider_store: inner.clone(),
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new(),
@@ -480,6 +481,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         identity_provider: common::test_provider(),
         allowlist: common::test_allowlist(),
         workflow_store: inner.clone(),
+        skill_store: inner.clone(),
         llm_provider_store: inner,
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new(),

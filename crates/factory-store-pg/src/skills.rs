@@ -1,0 +1,307 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
+use factory_core::ids::{RunId, Sha256Hex};
+use factory_core::ports::SkillStore;
+use factory_core::skill::{
+    CreateSkillRequest, MAX_SKILLS_PAGE_QUERY, MAX_SNAPSHOT_SKILLS, PatchSkillRequest, Skill,
+    SkillId, SkillSnapshotEntry, parse_skill_markdown, render_skill_md,
+};
+use sqlx::{FromRow, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::PgStore;
+use crate::db::map_sqlx_err;
+
+#[derive(Debug, FromRow)]
+struct SkillRow {
+    id: Uuid,
+    name: String,
+    description: String,
+    body: String,
+    blob_id: Uuid,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<SkillRow> for Skill {
+    fn from(row: SkillRow) -> Self {
+        Self {
+            id: SkillId::from_uuid(row.id),
+            name: row.name,
+            description: row.description,
+            body: row.body,
+            blob_id: row.blob_id,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+/// Inserts (or reuses) the content-addressed blob for `content` inside
+/// `tx`, returning its id. Blobs are deduplicated per tenant by SHA-256.
+async fn upsert_blob_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    content: &str,
+    now: DateTime<Utc>,
+) -> Result<Uuid, StoreError> {
+    let sha = Sha256Hex::digest_bytes(content.as_bytes());
+    let inserted = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO skill_blobs (id, tenant_id, sha256, content, created_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (tenant_id, sha256) DO NOTHING RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_id)
+    .bind(sha.as_str())
+    .bind(content)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    if let Some(id) = inserted {
+        return Ok(id);
+    }
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM skill_blobs WHERE tenant_id = $1 AND sha256 = $2")
+        .bind(tenant_id)
+        .bind(sha.as_str())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)
+}
+
+async fn fetch_skill(
+    pool: &sqlx::PgPool,
+    tenant_id: Uuid,
+    skill_id: SkillId,
+) -> Result<Skill, StoreError> {
+    let row = sqlx::query_as::<_, SkillRow>(
+        "SELECT id, name, description, body, blob_id, created_at, updated_at \
+         FROM skills WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(skill_id.as_uuid())
+    .fetch_optional(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    row.map(Skill::from)
+        .ok_or(StoreError::SkillNotFound(skill_id))
+}
+
+#[async_trait]
+impl SkillStore for PgStore {
+    async fn create_skill(
+        &self,
+        auth: &AuthContext,
+        req: &CreateSkillRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Skill, StoreError> {
+        auth.require_admin("creating skills")?;
+        let parsed = parse_skill_markdown(&req.markdown)?;
+        let canonical = render_skill_md(&parsed)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let blob_id = upsert_blob_tx(&mut tx, auth.tenant_id, &canonical, now).await?;
+        let skill_id = SkillId::new();
+        let res = sqlx::query(
+            "INSERT INTO skills (id, tenant_id, name, description, body, blob_id, \
+             created_by_user_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+        )
+        .bind(skill_id.as_uuid())
+        .bind(auth.tenant_id)
+        .bind(&parsed.name)
+        .bind(&parsed.description)
+        .bind(&parsed.body)
+        .bind(blob_id)
+        .bind(auth.user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            let is_unique_violation = err
+                .as_database_error()
+                .and_then(|e| e.code())
+                .is_some_and(|code| code.as_ref() == "23505");
+            if is_unique_violation {
+                StoreError::SkillNameConflict {
+                    name: parsed.name.clone(),
+                }
+            } else {
+                map_sqlx_err(err)
+            }
+        })?;
+        debug_assert_eq!(res.rows_affected(), 1);
+        tx.commit().await.map_err(map_sqlx_err)?;
+        fetch_skill(&self.pool, auth.tenant_id, skill_id).await
+    }
+
+    async fn patch_skill(
+        &self,
+        auth: &AuthContext,
+        skill_id: SkillId,
+        req: &PatchSkillRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Skill, StoreError> {
+        auth.require_admin("patching skills")?;
+        let existing = fetch_skill(&self.pool, auth.tenant_id, skill_id).await?;
+        let mut description = existing.description.clone();
+        let mut body = existing.body.clone();
+        let mut blob_id = existing.blob_id;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        if let Some(markdown) = &req.markdown {
+            let parsed = parse_skill_markdown(markdown)?;
+            if parsed.name != existing.name {
+                return Err(StoreError::InvalidSkill {
+                    reason: "skill name is immutable".to_owned(),
+                });
+            }
+            let canonical = render_skill_md(&parsed)?;
+            description = parsed.description;
+            body = parsed.body;
+            blob_id = upsert_blob_tx(&mut tx, auth.tenant_id, &canonical, now).await?;
+        }
+        if let Some(next) = &req.description {
+            if next.len() > factory_core::skill::MAX_SKILL_DESCRIPTION_BYTES {
+                return Err(StoreError::InvalidSkill {
+                    reason: "description too large".to_owned(),
+                });
+            }
+            description = next.clone();
+        }
+        sqlx::query(
+            "UPDATE skills SET description = $1, body = $2, blob_id = $3, updated_at = $4 \
+             WHERE tenant_id = $5 AND id = $6",
+        )
+        .bind(&description)
+        .bind(&body)
+        .bind(blob_id)
+        .bind(now)
+        .bind(auth.tenant_id)
+        .bind(skill_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        fetch_skill(&self.pool, auth.tenant_id, skill_id).await
+    }
+
+    async fn delete_skill(
+        &self,
+        auth: &AuthContext,
+        skill_id: SkillId,
+        _now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        auth.require_admin("deleting skills")?;
+        let res = sqlx::query("DELETE FROM skills WHERE tenant_id = $1 AND id = $2")
+            .bind(auth.tenant_id)
+            .bind(skill_id.as_uuid())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::SkillNotFound(skill_id));
+        }
+        Ok(())
+    }
+
+    async fn get_skill(&self, auth: &AuthContext, skill_id: SkillId) -> Result<Skill, StoreError> {
+        fetch_skill(&self.pool, auth.tenant_id, skill_id).await
+    }
+
+    async fn list_skills(&self, auth: &AuthContext, limit: u32) -> Result<Vec<Skill>, StoreError> {
+        let limit_i64 = i64::from(limit.clamp(1, MAX_SKILLS_PAGE_QUERY));
+        let rows = sqlx::query_as::<_, SkillRow>(
+            "SELECT id, name, description, body, blob_id, created_at, updated_at \
+             FROM skills WHERE tenant_id = $1 ORDER BY name ASC, id ASC LIMIT $2",
+        )
+        .bind(auth.tenant_id)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows.into_iter().map(Skill::from).collect())
+    }
+}
+
+impl PgStore {
+    /// Captures `entries` into `run_skills` inside the caller's
+    /// run-creation transaction with a single batched `UNNEST` insert
+    /// (not one INSERT per skill), bounded to [`MAX_SNAPSHOT_SKILLS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidSkill`] when the snapshot exceeds the
+    /// cap, or a backend error when the run does not exist.
+    pub async fn snapshot_run_skills_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+        run_id: RunId,
+        entries: &[SkillSnapshotEntry],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        if entries.len() > MAX_SNAPSHOT_SKILLS {
+            return Err(StoreError::InvalidSkill {
+                reason: format!(
+                    "too many skills in run snapshot: {} exceeds {MAX_SNAPSHOT_SKILLS}",
+                    entries.len()
+                ),
+            });
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let skill_ids: Vec<Uuid> = entries.iter().map(|e| e.skill_id.as_uuid()).collect();
+        let blob_ids: Vec<Uuid> = entries.iter().map(|e| e.blob_id).collect();
+        let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        let descriptions: Vec<String> = entries.iter().map(|e| e.description.clone()).collect();
+        let bodies: Vec<String> = entries.iter().map(|e| e.body.clone()).collect();
+        sqlx::query(
+            "INSERT INTO run_skills (tenant_id, run_id, skill_id, blob_id, name, description, body, created_at) \
+             SELECT $1, $2, u.skill_id, u.blob_id, u.name, u.description, u.body, $3 \
+             FROM UNNEST($4::uuid[], $5::uuid[], $6::text[], $7::text[], $8::text[]) \
+             AS u(skill_id, blob_id, name, description, body)",
+        )
+        .bind(tenant_id)
+        .bind(run_id.as_uuid())
+        .bind(now)
+        .bind(&skill_ids)
+        .bind(&blob_ids)
+        .bind(&names)
+        .bind(&descriptions)
+        .bind(&bodies)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Deletes up to `limit` orphan `skill_blobs` rows (referenced by no
+    /// skill and no run snapshot), oldest first. Bounded so one sweep
+    /// cannot delete unboundedly; the maintenance sweep calls it with the
+    /// sweep batch limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error on failure.
+    pub async fn prune_skill_blobs(&self, limit: u32) -> Result<u64, StoreError> {
+        let limit_i64 = i64::from(limit.clamp(1, 500));
+        let res = sqlx::query(
+            "DELETE FROM skill_blobs \
+             WHERE id IN ( \
+                 SELECT b.id FROM skill_blobs b \
+                 WHERE NOT EXISTS (SELECT 1 FROM skills s WHERE s.blob_id = b.id AND s.tenant_id = b.tenant_id) \
+                   AND NOT EXISTS (SELECT 1 FROM run_skills rs WHERE rs.blob_id = b.id AND rs.tenant_id = b.tenant_id) \
+                 ORDER BY b.created_at ASC \
+                 LIMIT $1 \
+             )",
+        )
+        .bind(limit_i64)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+}

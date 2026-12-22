@@ -66,6 +66,7 @@ pub mod llm_enrollment;
 pub mod llm_provider;
 pub mod model;
 pub mod ports;
+pub mod skill;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod worker;

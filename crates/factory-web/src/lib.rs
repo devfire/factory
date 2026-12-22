@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::middleware::{
     LoginRateLimiter, css_asset, js_asset, login_rate_limit, red_metrics_middleware,
     security_headers_middleware, with_capacity_limits, with_observability_and_security,
-    with_observability_layers, with_post_guards,
+    with_observability_layers, with_post_guards, with_skill_post_guards,
 };
 
 /// Shared state for embedded Web UI and SSE handlers.
@@ -175,6 +175,7 @@ pub fn mount_web_and_metrics(
         None,
     ));
 
+    let web_state_skills = web_state.clone();
     let ui_routes = with_observability_layers(with_capacity_limits(
         with_post_guards(
             Router::new()
@@ -235,10 +236,37 @@ pub fn mount_web_and_metrics(
     ))
     .merge(sse_routes)
     .route_layer(axum_mw::from_fn_with_state(
-        auth_state,
+        auth_state.clone(),
         auth::require_ui_auth,
     ))
     .route_layer(axum_mw::from_fn(security_headers_middleware));
+
+    // Skill routes get their own body limit (see
+    // `MAX_SKILL_FORM_BODY_BYTES`): the Markdown form is percent-encoded
+    // `application/x-www-form-urlencoded`, so the shared 256 KiB guard
+    // would reject valid 90–128 KiB skills with 413. They are kept out of
+    // `ui_routes` so the tighter limit never applies to them; the decoded
+    // 128 KiB cap is enforced again by `parse_skill_markdown`.
+    let skill_routes = with_observability_and_security(with_capacity_limits(
+        with_skill_post_guards(
+            Router::new()
+                .route("/ui/skills", get(ui::list_skills).post(ui::create_skill))
+                .route("/ui/skills/new", get(ui::skill_new))
+                .route("/ui/skills/parse", post(ui::parse_skill_import))
+                .route("/ui/skills/{id}/delete", post(ui::delete_skill))
+                .route(
+                    "/ui/skill-editor.js",
+                    js_asset(include_str!("../templates/skill-editor.js")),
+                )
+                .with_state(web_state_skills),
+        ),
+        max_concurrency,
+        Some(request_timeout),
+    ))
+    .route_layer(axum_mw::from_fn_with_state(
+        auth_state,
+        auth::require_ui_auth,
+    ));
 
     let mut misc_routes = Router::new()
         .route("/", get(|| async { Redirect::to("/ui") }))
@@ -252,6 +280,7 @@ pub fn mount_web_and_metrics(
     api_router
         .merge(misc_routes)
         .merge(ui_routes)
+        .merge(skill_routes)
         .merge(login_routes)
         .route_layer(axum_mw::from_fn(red_metrics_middleware))
 }
@@ -893,10 +922,7 @@ mod tests {
             "203.0.113.9"
         );
         // All hops trusted: the leftmost address is the client.
-        assert_eq!(
-            client_ip(&req("10.0.0.3, 10.0.0.2"), &trusted),
-            "10.0.0.3"
-        );
+        assert_eq!(client_ip(&req("10.0.0.3, 10.0.0.2"), &trusted), "10.0.0.3");
     }
 
     #[test]

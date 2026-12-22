@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>New Skill — Dark Software Factory</title>
+  <link rel="stylesheet" href="/ui/app.css" />
+</head>
+<body>
+  <main>
+    <h1>New Skill</h1>
+    <p>Paste a <code>SKILL.md</code> document (YAML frontmatter + Markdown body, up to 128 KiB), or import a file — imports are parsed server-side so the browser never re-implements YAML.</p>
+    {% if !error.is_empty() %}<p role="alert">{{ error }}</p>{% endif %}
+    <form method="post" action="/ui/skills">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <label for="skill-markdown">SKILL.md</label>
+      <textarea id="skill-markdown" name="markdown" rows="24" cols="80" required></textarea>
+      <label for="skill-file">Import SKILL.md file</label>
+      <input id="skill-file" type="file" accept=".md,text/markdown" />
+      <p id="skill-file-error" role="alert"></p>
+      <button type="submit">Create skill</button>
+    </form>
+    <p><a href="/ui/skills">Back to skills</a></p>
+  </main>
+  <script defer src="/ui/skill-editor.js"></script>
+</body>
+</html>

@@ -29,7 +29,7 @@ use factory_core::error::StoreError;
 use factory_core::identity::{IdentityProvider, IdentityStore};
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
-use factory_core::ports::{ArtifactStore, Clock, RunStore, WorkflowStore};
+use factory_core::ports::{ArtifactStore, Clock, RunStore, SkillStore, WorkflowStore};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -207,6 +207,7 @@ pub struct ApiState {
     pub identity_provider: Arc<dyn IdentityProvider>,
     pub allowlist: Arc<LoginAllowlist>,
     pub workflow_store: Arc<dyn WorkflowStore>,
+    pub skill_store: Arc<dyn SkillStore>,
     pub llm_provider_store: Arc<dyn LlmProviderStore>,
     pub llm_enrollments: Arc<LlmEnrollmentRegistry>,
     /// Serve-side HPKE sealer (public key only). `None` when

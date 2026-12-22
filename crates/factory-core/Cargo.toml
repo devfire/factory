@@ -17,6 +17,7 @@ factory-dsl.workspace = true
 hex.workspace = true
 metrics.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 secrecy.workspace = true
 sha2.workspace = true

@@ -12,6 +12,7 @@ use crate::model::{
     WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, WorkflowTask,
     WorkspaceRevision,
 };
+use crate::skill::{CreateSkillRequest, PatchSkillRequest, Skill, SkillId};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::time::Duration;
@@ -196,6 +197,7 @@ pub struct SweepReport {
     pub timed_out_runs: u64,
     pub expired_sessions: u64,
     pub pruned_idempotency_keys: u64,
+    pub pruned_skill_blobs: u64,
 }
 
 /// Atomic next action committed alongside task completion.
@@ -548,4 +550,44 @@ pub trait WorkflowStore: Send + Sync + 'static {
         workflow_id: WorkflowId,
         limit: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError>;
+}
+
+/// Persistence port for `SKILL.md` skills.
+///
+/// Write methods enforce tenant-admin RBAC at the store layer (fail closed
+/// for member roles, mirroring `WorkflowStore`); the page size of every
+/// list query is clamped server-side.
+#[async_trait]
+pub trait SkillStore: Send + Sync + 'static {
+    /// Creates (or replaces the content blob of) a skill from raw `SKILL.md`.
+    async fn create_skill(
+        &self,
+        auth: &AuthContext,
+        req: &CreateSkillRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Skill, StoreError>;
+
+    /// Patches a skill's description and/or Markdown content.
+    async fn patch_skill(
+        &self,
+        auth: &AuthContext,
+        skill_id: SkillId,
+        req: &PatchSkillRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Skill, StoreError>;
+
+    /// Deletes a skill. Its content blob remains until the bounded
+    /// orphan-prune sweep reclaims it.
+    async fn delete_skill(
+        &self,
+        auth: &AuthContext,
+        skill_id: SkillId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Fetches one skill by id within the caller's tenant.
+    async fn get_skill(&self, auth: &AuthContext, skill_id: SkillId) -> Result<Skill, StoreError>;
+
+    /// Lists skills in the caller's tenant, name-ordered and page-bounded.
+    async fn list_skills(&self, auth: &AuthContext, limit: u32) -> Result<Vec<Skill>, StoreError>;
 }

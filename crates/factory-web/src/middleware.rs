@@ -86,6 +86,23 @@ pub(crate) fn with_post_guards<S: Clone + Send + Sync + 'static>(router: Router<
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
 }
 
+/// Body limit for skill form/import POST routes. A valid skill is up to
+/// 128 KiB decoded, but submitted as `application/x-www-form-urlencoded`
+/// the same Markdown expands 3x–9x (newlines, punctuation and UTF-8 are
+/// percent-encoded), so the default 256 KiB guard would reject valid
+/// 90–128 KiB skills with 413. 1 MiB covers the worst-case expansion plus
+/// the other form fields; the decoded 128 KiB cap is still enforced by
+/// `parse_skill_markdown` in the handler.
+pub(crate) const MAX_SKILL_FORM_BODY_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn with_skill_post_guards<S: Clone + Send + Sync + 'static>(
+    router: Router<S>,
+) -> Router<S> {
+    router
+        .route_layer(axum_mw::from_fn(auth::reject_cross_origin_post))
+        .route_layer(RequestBodyLimitLayer::new(MAX_SKILL_FORM_BODY_BYTES))
+}
+
 pub(crate) fn with_capacity_limits<S: Clone + Send + Sync + 'static>(
     router: Router<S>,
     max_concurrency: usize,

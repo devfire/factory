@@ -1,5 +1,6 @@
 use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, TaskId, WorkflowId};
 use crate::model::CostUsd;
+use crate::skill::SkillId;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -93,6 +94,12 @@ pub enum StoreError {
     LlmProviderNotFound(Uuid),
     #[error("LLM provider conflict: {reason}")]
     LlmProviderConflict { reason: String },
+    #[error("skill {0} not found")]
+    SkillNotFound(SkillId),
+    #[error("skill name `{name}` already exists")]
+    SkillNameConflict { name: String },
+    #[error("invalid skill: {reason}")]
+    InvalidSkill { reason: String },
     #[error("domain validation failed: {0}")]
     Domain(#[from] DomainError),
     #[error("storage row decode failed for {entity}: {message}")]

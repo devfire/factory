@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Skills — Dark Software Factory</title>
+  <link rel="stylesheet" href="/ui/app.css" />
+</head>
+<body>
+  <main>
+    <h1>Skills</h1>
+    <p><a href="/ui/skills/new">New skill</a></p>
+    {% if skills.is_empty() %}
+    <p>No skills yet.</p>
+    {% else %}
+    <ul>
+      {% for skill in skills %}
+      <li>
+        <strong>{{ skill.name }}</strong> — {{ skill.description }}
+        <form method="post" action="/ui/skills/{{ skill.id }}/delete">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <button type="submit">Delete</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </main>
+</body>
+</html>

@@ -8,6 +8,7 @@ mod llm_providers;
 mod rows;
 mod run_detail;
 mod runs;
+mod skills;
 mod snapshot;
 mod states;
 mod task_logs;
@@ -18,6 +19,7 @@ pub use common::SanitizedHtml;
 pub use llm_providers::{disconnect_llm_provider, list_llm_providers, set_llm_provider_enabled};
 pub use run_detail::{UiDecisionForm, decide_approval, run_detail};
 pub use runs::index;
+pub use skills::{create_skill, delete_skill, list_skills, parse_skill_import, skill_new};
 pub use task_logs::download_task_log;
 pub use workflows::{
     SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_detail,

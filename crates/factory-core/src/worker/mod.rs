@@ -379,6 +379,9 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::Forbidden { .. }
         | StoreError::LlmProviderNotFound(_)
         | StoreError::LlmProviderConflict { .. }
+        | StoreError::SkillNotFound(_)
+        | StoreError::SkillNameConflict { .. }
+        | StoreError::InvalidSkill { .. }
         | StoreError::Decode { .. } => false,
     }
 }
