@@ -18,6 +18,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use url::Url;
 
 /// Name of the `HttpOnly` cookie carrying the UI session.
 pub const SESSION_COOKIE: &str = "factory_session";
@@ -45,6 +46,20 @@ pub struct AuthState {
     /// Serve-side HPKE sealer (public key only); `None` disables the
     /// `/auth/llm/*` routes with 503.
     pub secret_sealer: Option<SecretEncryption>,
+    /// Trusted reverse-proxy CIDRs gating every forwarding header (see
+    /// `crate::origin::OriginPolicy`).
+    pub trusted_proxy_cidrs: Arc<Vec<factory_api::IpCidr>>,
+    /// Canonical public origin anchoring authority/scheme checks, when set.
+    pub public_base_url: Option<Url>,
+}
+
+impl AuthState {
+    pub(crate) fn origin_policy(&self) -> crate::origin::OriginPolicy {
+        crate::origin::OriginPolicy::new(
+            (*self.trusted_proxy_cidrs).clone(),
+            self.public_base_url.clone(),
+        )
+    }
 }
 
 #[derive(Template)]
@@ -96,7 +111,7 @@ pub fn csrf_matches(expected: &CsrfToken, provided: Option<&str>) -> bool {
     provided.is_some_and(|candidate| tokens_match(&expected.0, candidate))
 }
 
-pub use crate::origin::{reject_cross_origin_post, same_origin};
+pub use crate::origin::reject_cross_origin_post;
 
 /// Only same-origin UI paths may be post-login destinations; anything else
 /// (absolute URLs, `//host`, backslash tricks) falls back to `/ui`.
@@ -180,16 +195,6 @@ pub(crate) fn append_cookie(res: &mut Response, value: &str) {
     if let Ok(cookie) = HeaderValue::try_from(value) {
         res.headers_mut().append(header::SET_COOKIE, cookie);
     }
-}
-
-pub(crate) fn request_is_https(headers: &HeaderMap) -> bool {
-    // Only the first (closest-proxy) value counts; deployments must strip
-    // this header at the edge or set it themselves.
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|raw| raw.to_str().ok())
-        .and_then(|proto| proto.split(',').next())
-        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
 }
 
 pub(crate) struct OAuthPkce {
@@ -323,6 +328,7 @@ pub async fn login_page(
 /// middleware. Resolves the session once (this route sits outside `require_ui_auth`).
 pub async fn logout(
     State(auth): State<AuthState>,
+    peer: crate::origin::MaybeConnectInfo,
     headers: HeaderMap,
     Form(form): Form<LogoutForm>,
 ) -> Response {
@@ -340,16 +346,14 @@ pub async fn logout(
     {
         tracing::warn!(error = %err, "failed to revoke ui session in store");
     }
+    let secure = auth
+        .origin_policy()
+        .request_is_https(&headers, crate::origin::connect_peer(peer));
     let mut res = Redirect::to("/ui/login").into_response();
-    if let Ok(cookie) =
-        HeaderValue::try_from(session_cookie_value("", request_is_https(&headers), None))
-    {
+    if let Ok(cookie) = HeaderValue::try_from(session_cookie_value("", secure, None)) {
         res.headers_mut().insert(header::SET_COOKIE, cookie);
     }
-    append_cookie(
-        &mut res,
-        &clear_state_cookie_value(request_is_https(&headers)),
-    );
+    append_cookie(&mut res, &clear_state_cookie_value(secure));
     res
 }
 
@@ -456,19 +460,20 @@ mod tests {
         assert!(!csrf_matches(&expected, None));
         let mut headers = HeaderMap::new();
         // Cross-origin Origin is rejected; same-origin and absent pass.
+        let policy = crate::origin::OriginPolicy::new(Vec::new(), None);
         headers.insert(header::HOST, HeaderValue::from_static("factory.internal"));
         headers.insert(
             header::ORIGIN,
-            HeaderValue::from_static("https://evil.example"),
+            HeaderValue::from_static("http://evil.example"),
         );
-        assert!(!same_origin(&headers));
+        assert!(!policy.same_origin(&headers, None));
         headers.insert(
             header::ORIGIN,
-            HeaderValue::from_static("https://factory.internal"),
+            HeaderValue::from_static("http://factory.internal"),
         );
-        assert!(same_origin(&headers));
+        assert!(policy.same_origin(&headers, None));
         headers.remove(header::ORIGIN);
-        assert!(same_origin(&headers));
+        assert!(policy.same_origin(&headers, None));
     }
 
     #[test]

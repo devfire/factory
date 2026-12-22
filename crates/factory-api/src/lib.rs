@@ -182,8 +182,18 @@ pub struct ApiConfig {
     /// never trust the header — the TCP peer address is the client, so a
     /// client cannot spoof its identity by sending the header itself.
     /// Only set this when the server is reachable exclusively through those
-    /// proxies.
+    /// proxies. The same CIDRs gate every other forwarding header
+    /// (`X-Forwarded-Host`, `X-Forwarded-Proto`, RFC 7239 `Forwarded`):
+    /// they are honored only when the TCP peer is inside one of these CIDRs.
     pub trusted_proxy_cidrs: Vec<IpCidr>,
+    /// Canonical public origin (`scheme://host[:port]`, no path/query) of this
+    /// deployment, when served behind a proxy or under a public name. When set,
+    /// it is the sole source of the effective authority and scheme used for
+    /// OAuth callback URLs, cookie `Secure`, CSP loopback widening, and
+    /// same-origin checks — client-supplied forwarding headers can never move
+    /// them. `None` (default): derive from `Host` (plus forwarding headers
+    /// from trusted proxies only, see [`Self::trusted_proxy_cidrs`]).
+    pub public_base_url: Option<url::Url>,
 }
 
 impl Default for ApiConfig {
@@ -194,6 +204,7 @@ impl Default for ApiConfig {
             request_timeout: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(15),
             trusted_proxy_cidrs: Vec::new(),
+            public_base_url: None,
         }
     }
 }

@@ -105,6 +105,13 @@ pub(crate) struct ServeArgs {
     /// the header is never trusted and the TCP peer is the client.
     #[arg(long, env = "FACTORY_TRUSTED_PROXY_CIDRS")]
     pub trusted_proxy_cidrs: Option<String>,
+    /// Canonical public origin (`https://host[:port]`, no path) this deployment
+    /// is served under. When set it anchors OAuth callback URLs, cookie
+    /// `Secure`, CSP, and same-origin checks, and forwarding headers are
+    /// ignored for them. Unset: `Host` is used, plus forwarding headers only
+    /// from the trusted proxies above.
+    #[arg(long, env = "FACTORY_PUBLIC_BASE_URL")]
+    pub public_base_url: Option<String>,
     /// Graceful shutdown drain deadline in seconds before truncating remaining connections.
     #[arg(long, default_value = "15")]
     pub drain_timeout_secs: NonZeroU64,

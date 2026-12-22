@@ -1,63 +1,269 @@
 //! Same-origin enforcement for state-changing requests: forwarded-header
 //! aware authority comparison plus the `reject_cross_origin_post` middleware.
 
-use std::net::IpAddr;
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
-use axum::extract::Request;
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use factory_api::IpCidr;
+use url::Url;
 
-/// Rejects cross-origin state-changing requests. If `Origin` (preferred) or
-/// `Referer` is present, its authority must equal the request's effective
-/// authority — this blocks cross-site and same-site-sibling-subdomain form
-/// posts. Requests with neither header (non-browser clients) fall through
-/// to the token check.
+/// How the effective authority/scheme of a request is derived.
 ///
-/// The effective authority is the public one the edge proxy reports
-/// (`X-Forwarded-Host`, else the `host=` parameter of RFC 7239 `Forwarded`,
-/// else `Host`): behind a TLS-terminating proxy the browser's `Origin` names
-/// the public authority while `Host` may name the internal upstream, which
-/// rejected legitimate logins. A public port carried only in
-/// `X-Forwarded-Port` is re-attached. This trusts the forwarding headers
-/// exactly as the https check trusts `X-Forwarded-Proto` — the edge
-/// must strip or set them; a cross-site form post cannot forge them
-/// (non-CORS-safelisted headers require a preflight the attacker's page
-/// never passes).
-///
-/// Authorities compare after normalization: case-folded, userinfo and a
-/// single trailing dot stripped, and the scheme's default port (`80`/`443`)
-/// dropped — browsers omit default ports in `Origin` while proxies often
-/// add them to `Host`, and vice versa.
-///
-/// The serialized opaque origin `Origin: null` (sandboxed/preview frames,
-/// privacy modes) carries no authority to compare, so — like an absent
-/// header — it falls through to the CSRF token checks. That stays safe:
-/// every state-changing handler verifies a synchronizer token, and any
-/// cross-site form post would still need that token.
-#[must_use]
-pub fn same_origin(headers: &HeaderMap) -> bool {
-    let source = headers
-        .get(header::ORIGIN)
-        .or_else(|| headers.get(header::REFERER));
-    let Some(source) = source.and_then(|v| v.to_str().ok()) else {
-        return true;
-    };
-    if source.trim().eq_ignore_ascii_case("null") {
-        return true;
+/// Forwarding headers (`X-Forwarded-Host`, `X-Forwarded-Port`,
+/// `X-Forwarded-Proto`, RFC 7239 `Forwarded`) are client-controllable, so
+/// they are honored only when the TCP peer is inside a configured trusted
+/// proxy CIDR (the same list that gates `X-Forwarded-For`). When a
+/// `public_base_url` is configured it is the sole source of authority and
+/// scheme and forwarding headers are ignored entirely. Otherwise `Host`
+/// is authoritative and the scheme is plain `http` (TLS is only ever
+/// terminated by the trusted proxy, which reports it via the headers).
+#[derive(Clone, Debug)]
+pub struct OriginPolicy {
+    trusted_proxy_cidrs: Arc<Vec<IpCidr>>,
+    public_base_url: Option<Url>,
+}
+
+impl OriginPolicy {
+    pub(crate) fn new(trusted_proxy_cidrs: Vec<IpCidr>, public_base_url: Option<Url>) -> Self {
+        Self {
+            trusted_proxy_cidrs: Arc::new(trusted_proxy_cidrs),
+            public_base_url,
+        }
     }
-    let Some((scheme, rest)) = source.split_once("://") else {
-        return false;
-    };
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() {
-        return false;
+
+    /// Whether `peer` is a configured trusted proxy. A missing peer (no
+    /// `ConnectInfo`, e.g. in-process tests) is never trusted.
+    fn trusts(&self, peer: Option<IpAddr>) -> bool {
+        peer.is_some_and(|ip| {
+            self.trusted_proxy_cidrs
+                .iter()
+                .any(|cidr| cidr.contains(&ip))
+        })
     }
-    let Some(effective) = effective_authority(headers) else {
-        return false;
-    };
-    normalize_authority(authority, &scheme) == normalize_authority(&effective, &scheme)
+
+    /// The request scheme: the configured public origin's scheme, else the
+    /// trusted proxy's forwarded proto, else `http`.
+    pub(crate) fn request_scheme(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> &'static str {
+        if let Some(base) = &self.public_base_url {
+            return if base.scheme() == "https" {
+                "https"
+            } else {
+                "http"
+            };
+        }
+        if self.trusts(peer) {
+            if let Some(proto) = first_header_value(headers, "x-forwarded-proto") {
+                return if proto.eq_ignore_ascii_case("https") {
+                    "https"
+                } else {
+                    "http"
+                };
+            }
+            if let Some(proto) = forwarded_param(headers, "proto") {
+                return if proto.eq_ignore_ascii_case("https") {
+                    "https"
+                } else {
+                    "http"
+                };
+            }
+        }
+        "http"
+    }
+
+    #[must_use]
+    pub(crate) fn request_is_https(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
+        self.request_scheme(headers, peer) == "https"
+    }
+
+    /// Public authority the browser addressed: the configured public
+    /// origin's authority, else (from a trusted proxy) the forwarded host
+    /// with `X-Forwarded-Port` re-attached, else the RFC 7239 `Forwarded`
+    /// host, else the request `Host`.
+    pub(crate) fn effective_authority(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Option<String> {
+        if let Some(base) = &self.public_base_url {
+            let host = base.host_str()?;
+            let host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+            return Some(match base.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            });
+        }
+        if self.trusts(peer) {
+            if let Some(forwarded_host) = first_header_value(headers, "x-forwarded-host") {
+                let (_, port) = split_authority(forwarded_host);
+                return Some(match port {
+                    Some(_) => forwarded_host.to_owned(),
+                    None => match first_header_value(headers, "x-forwarded-port") {
+                        Some(port) if is_numeric_port(port) => {
+                            format!("{forwarded_host}:{port}")
+                        }
+                        _ => forwarded_host.to_owned(),
+                    },
+                });
+            }
+            if let Some(host) = forwarded_param(headers, "host") {
+                return Some(host.to_owned());
+            }
+        }
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// True when the effective authority names a loopback host: `localhost`
+    /// (or a `*.localhost` subdomain, which browsers resolve to loopback),
+    /// or a loopback IP literal (`127.0.0.0/8`, `::1`). Used to widen the
+    /// CSP `'self'` sources on local dev deployments, where the same server
+    /// is reachable under several loopback aliases that are distinct
+    /// origins to a browser (`localhost:8888` vs `127.0.0.1:8888`).
+    #[must_use]
+    pub(crate) fn request_host_is_loopback(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> bool {
+        let Some(authority) = self.effective_authority(headers, peer) else {
+            return false;
+        };
+        let (host, _port) = split_authority(&authority);
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&host);
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// Rejects cross-origin state-changing requests. If `Origin` (preferred)
+    /// or `Referer` is present, its scheme and authority must equal the
+    /// request's effective scheme and authority — this blocks cross-site
+    /// and same-site-sibling-subdomain form posts. A present-but-non-UTF-8
+    /// `Origin`/`Referer` fails closed. Requests with neither header
+    /// (non-browser clients) fall through to the token check.
+    ///
+    /// The serialized opaque origin `Origin: null` carries no authority to
+    /// compare, so — like an absent header — it falls through to the CSRF
+    /// token checks; every state-changing handler verifies a synchronizer
+    /// token, and any cross-site form post would still need that token.
+    #[must_use]
+    pub(crate) fn same_origin(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
+        let Some(source) = headers
+            .get(header::ORIGIN)
+            .or_else(|| headers.get(header::REFERER))
+        else {
+            return true;
+        };
+        // Present but not valid UTF-8: fail closed rather than skipping
+        // the check entirely.
+        let Ok(source) = source.to_str() else {
+            return false;
+        };
+        if source.trim().eq_ignore_ascii_case("null") {
+            return true;
+        }
+        let Some((scheme, rest)) = source.split_once("://") else {
+            return false;
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        // The origin's scheme must match the request's (effective) scheme:
+        // an `http://` origin must not match an HTTPS host.
+        if scheme != self.request_scheme(headers, peer) {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() {
+            return false;
+        }
+        let Some(effective) = self.effective_authority(headers, peer) else {
+            return false;
+        };
+        normalize_authority(authority, &scheme) == normalize_authority(&effective, &scheme)
+    }
+
+    /// Canonical loopback location for an auth entry point, if the request
+    /// was addressed to a `localhost` alias: the same scheme/port/
+    /// path+query on the `127.0.0.1` literal. GitHub OAuth callbacks are
+    /// registered for the IP literal (README; RFC 8252 §7.3 prefers it over
+    /// `localhost`), and cookies are host-only — a flow started on
+    /// `localhost` loses the OAuth state (and session) cookie when GitHub
+    /// redirects back to `127.0.0.1`, so every sign-in failed with the
+    /// generic login error. Canonicalizing at the entry points keeps the
+    /// whole browser journey on the registered host. Public (non-loopback)
+    /// hosts and non-auth paths are untouched.
+    #[must_use]
+    pub(crate) fn canonical_loopback_location(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+        path_and_query: &str,
+    ) -> Option<String> {
+        let authority = self.effective_authority(headers, peer)?;
+        let (host, port) = split_authority(&authority);
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&host)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if bare != "localhost" && !bare.ends_with(".localhost") {
+            return None;
+        }
+        let scheme = self.request_scheme(headers, peer);
+        let port = port.map_or(String::new(), |p| format!(":{p}"));
+        Some(format!("{scheme}://127.0.0.1{port}{path_and_query}"))
+    }
+}
+
+/// TCP peer of the request, when the server was built with connect info.
+pub(crate) fn peer_ip(req: &Request) -> Option<IpAddr> {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+}
+
+/// Optional `ConnectInfo` extractor: `Option<ConnectInfo<_>>` is not itself
+/// an extractor (its rejection is not infallible), so handlers that need the
+/// TCP peer take this instead. Missing connect info (in-process tests)
+/// yields `None`, which [`OriginPolicy`] always treats as untrusted.
+pub struct MaybeConnectInfo(pub Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for MaybeConnectInfo
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0),
+        ))
+    }
+}
+
+/// TCP peer carried by a [`MaybeConnectInfo`] extractor.
+pub(crate) fn connect_peer(peer: MaybeConnectInfo) -> Option<IpAddr> {
+    peer.0.map(|addr| addr.ip())
 }
 
 /// First comma-separated value of a forwarding header, trimmed.
@@ -70,19 +276,20 @@ fn first_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str>
         .filter(|v| !v.is_empty())
 }
 
-/// The `host=` parameter of the first RFC 7239 `Forwarded` element, if any.
-fn forwarded_host_param(headers: &HeaderMap) -> Option<&str> {
+/// The value of the `param=` parameter of the first RFC 7239 `Forwarded`
+/// element, if any.
+fn forwarded_param<'a>(headers: &'a HeaderMap, param: &str) -> Option<&'a str> {
     let first = headers
         .get("forwarded")
         .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.split(',').next())?;
     first.split(';').find_map(|pair| {
         let (name, value) = pair.trim().split_once('=')?;
-        if !name.trim().eq_ignore_ascii_case("host") {
+        if !name.trim().eq_ignore_ascii_case(param) {
             return None;
         }
-        let host = value.trim().trim_matches('"');
-        (!host.is_empty()).then_some(host)
+        let value = value.trim().trim_matches('"');
+        (!value.is_empty()).then_some(value)
     })
 }
 
@@ -109,52 +316,6 @@ fn is_numeric_port(port: &str) -> bool {
     !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Public authority the browser addressed: the edge proxy's forwarded host
-/// (with `X-Forwarded-Port` re-attached when the host carries no port), else
-/// the RFC 7239 `Forwarded` host, else the request `Host`.
-pub(crate) fn effective_authority(headers: &HeaderMap) -> Option<String> {
-    if let Some(forwarded_host) = first_header_value(headers, "x-forwarded-host") {
-        let (_, port) = split_authority(forwarded_host);
-        return Some(match port {
-            Some(_) => forwarded_host.to_owned(),
-            None => match first_header_value(headers, "x-forwarded-port") {
-                Some(port) if is_numeric_port(port) => format!("{forwarded_host}:{port}"),
-                _ => forwarded_host.to_owned(),
-            },
-        });
-    }
-    if let Some(host) = forwarded_host_param(headers) {
-        return Some(host.to_owned());
-    }
-    headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .filter(|host| !host.is_empty())
-        .map(str::to_owned)
-}
-
-/// True when the effective authority (see [`effective_authority`]) names a
-/// loopback host: `localhost` (or a `*.localhost` subdomain, which browsers
-/// resolve to loopback), or a loopback IP literal (`127.0.0.0/8`, `::1`).
-/// Used to widen the CSP `'self'` sources on local dev deployments, where
-/// the same server is reachable under several loopback aliases that are
-/// distinct origins to a browser (`localhost:8888` vs `127.0.0.1:8888`).
-#[must_use]
-pub fn request_host_is_loopback(headers: &HeaderMap) -> bool {
-    let Some(authority) = effective_authority(headers) else {
-        return false;
-    };
-    let (host, _port) = split_authority(&authority);
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&host);
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
 /// Lowercases `authority`, strips userinfo/trailing dot, and drops `port`
 /// when it is `scheme`'s default, so `Example.COM:443` and `example.com`
 /// compare equal under `https`.
@@ -171,58 +332,26 @@ fn normalize_authority(authority: &str, scheme: &str) -> String {
     }
 }
 
-/// Canonical loopback location for an auth entry point, if the request was
-/// addressed to a `localhost` alias: the same scheme/port/path+query on the
-/// `127.0.0.1` literal. GitHub OAuth callbacks are registered for the IP
-/// literal (README; RFC 8252 §7.3 prefers it over `localhost`), and cookies
-/// are host-only — a flow started on `localhost` loses the OAuth state (and
-/// session) cookie when GitHub redirects back to `127.0.0.1`, so every
-/// sign-in failed with the generic login error. Canonicalizing at the entry
-/// points keeps the whole browser journey on the registered host. Public
-/// (non-loopback) hosts and non-auth paths are untouched.
-#[must_use]
-pub fn canonical_loopback_location(headers: &HeaderMap, path_and_query: &str) -> Option<String> {
-    let authority = effective_authority(headers)?;
-    let (host, port) = split_authority(&authority);
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&host)
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if bare != "localhost" && !bare.ends_with(".localhost") {
-        return None;
-    }
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map_or("http", |p| {
-            if p.trim().eq_ignore_ascii_case("https") {
-                "https"
-            } else {
-                "http"
-            }
-        });
-    let port = port.map_or(String::new(), |p| format!(":{p}"));
-    Some(format!("{scheme}://127.0.0.1{port}{path_and_query}"))
-}
-
 /// Browser entry points of the sign-in/device journey, canonicalized by
 /// [`canonical_loopback_redirect`]. The GitHub callback itself is excluded:
 /// it must serve whichever host GitHub was registered with.
 const CANONICALIZED_PATHS: [&str; 3] = ["/auth/device", "/auth/github", "/ui/login"];
 
 /// Redirects `localhost`-alias requests for the auth entry points to
-/// `127.0.0.1` (see [`canonical_loopback_location`]).
-pub async fn canonical_loopback_redirect(req: Request, next: Next) -> Response {
+/// `127.0.0.1` (see `OriginPolicy::canonical_loopback_location`).
+pub async fn canonical_loopback_redirect(
+    State(policy): State<OriginPolicy>,
+    req: Request,
+    next: Next,
+) -> Response {
     if matches!(req.method(), &Method::GET | &Method::HEAD)
         && CANONICALIZED_PATHS.contains(&req.uri().path())
         && let Some(path_and_query) = req
             .uri()
             .path_and_query()
             .map(axum::http::uri::PathAndQuery::as_str)
-        && let Some(location) = canonical_loopback_location(req.headers(), path_and_query)
+        && let Some(location) =
+            policy.canonical_loopback_location(req.headers(), peer_ip(&req), path_and_query)
         && let Ok(location) = HeaderValue::from_str(&location)
     {
         return (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response();
@@ -230,8 +359,12 @@ pub async fn canonical_loopback_redirect(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Middleware applying `same_origin` to every non-GET/HEAD request.
-pub async fn reject_cross_origin_post(mut req: Request, next: Next) -> Response {
+/// Middleware applying `OriginPolicy::same_origin` to every non-GET/HEAD request.
+pub async fn reject_cross_origin_post(
+    State(policy): State<OriginPolicy>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     if !matches!(req.method(), &Method::GET | &Method::HEAD) {
         // Proxies speaking origin-form may omit `Host` and carry the
         // authority only in the request URI; restore it for the check.
@@ -241,7 +374,7 @@ pub async fn reject_cross_origin_post(mut req: Request, next: Next) -> Response 
         {
             req.headers_mut().insert(header::HOST, host);
         }
-        if !same_origin(req.headers()) {
+        if !policy.same_origin(req.headers(), peer_ip(&req)) {
             let headers = req.headers();
             tracing::warn!(
                 method = %req.method(),
@@ -264,6 +397,8 @@ pub async fn reject_cross_origin_post(mut req: Request, next: Next) -> Response 
 mod tests {
     use super::*;
 
+    use std::net::Ipv4Addr;
+
     fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
         use axum::http::HeaderName;
         let mut headers = HeaderMap::new();
@@ -276,39 +411,95 @@ mod tests {
         headers
     }
 
+    fn plain() -> OriginPolicy {
+        OriginPolicy::new(Vec::new(), None)
+    }
+
+    fn trusted() -> OriginPolicy {
+        OriginPolicy::new(vec![IpCidr::parse("198.51.100.0/24").unwrap()], None)
+    }
+
+    fn anchored() -> OriginPolicy {
+        OriginPolicy::new(
+            Vec::new(),
+            Some(Url::parse("https://factory.example.com").unwrap()),
+        )
+    }
+
+    const TRUSTED_PEER: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+    const UNTRUSTED_PEER: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+
     #[test]
     fn canonical_loopback_location_rewrites_only_localhost_aliases() {
+        let plain = plain();
         assert_eq!(
-            canonical_loopback_location(
-                &headers_with(&[("host", "localhost:8888")]),
-                "/auth/device?user_code=ABCD2345"
-            )
-            .as_deref(),
+            plain
+                .canonical_loopback_location(
+                    &headers_with(&[("host", "localhost:8888")]),
+                    None,
+                    "/auth/device?user_code=ABCD2345"
+                )
+                .as_deref(),
             Some("http://127.0.0.1:8888/auth/device?user_code=ABCD2345")
         );
         assert_eq!(
-            canonical_loopback_location(&headers_with(&[("host", "app.localhost")]), "/ui/login")
+            plain
+                .canonical_loopback_location(
+                    &headers_with(&[("host", "app.localhost")]),
+                    None,
+                    "/ui/login"
+                )
                 .as_deref(),
             Some("http://127.0.0.1/ui/login")
         );
-        // Already-canonical, public, and proxied-public hosts are untouched.
+        // Already-canonical and public hosts are untouched.
         assert_eq!(
-            canonical_loopback_location(&headers_with(&[("host", "127.0.0.1:8888")]), "/ui/login"),
-            None
-        );
-        assert_eq!(
-            canonical_loopback_location(
-                &headers_with(&[("host", "factory.example.com")]),
+            plain.canonical_loopback_location(
+                &headers_with(&[("host", "127.0.0.1:8888")]),
+                None,
                 "/ui/login"
             ),
             None
         );
         assert_eq!(
-            canonical_loopback_location(
+            plain.canonical_loopback_location(
+                &headers_with(&[("host", "factory.example.com")]),
+                None,
+                "/ui/login"
+            ),
+            None
+        );
+        // An untrusted peer's X-Forwarded-Host is ignored: the request is
+        // still addressed to Host=localhost, so it is canonicalized.
+        assert!(
+            plain
+                .canonical_loopback_location(
+                    &headers_with(&[
+                        ("host", "localhost:8888"),
+                        ("x-forwarded-host", "factory.example.com"),
+                    ]),
+                    UNTRUSTED_PEER,
+                    "/ui/login"
+                )
+                .is_some()
+        );
+        // A trusted proxy's public host is honored: no rewrite.
+        assert_eq!(
+            trusted().canonical_loopback_location(
                 &headers_with(&[
                     ("host", "localhost:8888"),
                     ("x-forwarded-host", "factory.example.com"),
                 ]),
+                TRUSTED_PEER,
+                "/ui/login"
+            ),
+            None
+        );
+        // The configured anchor wins over everything.
+        assert_eq!(
+            anchored().canonical_loopback_location(
+                &headers_with(&[("host", "localhost:8888")]),
+                None,
                 "/ui/login"
             ),
             None
@@ -316,105 +507,195 @@ mod tests {
     }
 
     #[test]
-    fn same_origin_accepts_proxy_and_default_port_authorities() {
-        assert!(same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("origin", "http://127.0.0.1:8888")
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("x-forwarded-host", "factory.example.com"),
-            ("origin", "https://factory.example.com"),
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "factory.example.com:443"),
-            ("origin", "https://factory.example.com")
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "factory.example.com"),
-            ("origin", "https://factory.example.com:443")
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "Factory.Example.COM."),
-            ("origin", "https://factory.example.com")
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("referer", "http://alice@127.0.0.1:8888/ui/login")
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "[::1]:8888"),
-            ("origin", "http://[::1]:8888")
-        ])));
-        assert!(same_origin(&headers_with(&[("host", "127.0.0.1:8888")])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "localhost:8888"),
-            ("origin", "null")
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("x-forwarded-host", "factory.example.com"),
-            ("x-forwarded-port", "8443"),
-            ("origin", "https://factory.example.com:8443"),
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("x-forwarded-host", "factory.example.com:8443"),
-            ("x-forwarded-port", "9999"),
-            ("origin", "https://factory.example.com:8443"),
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            (
-                "forwarded",
-                "for=203.0.113.1;proto=https;host=\"factory.example.com\""
-            ),
-            ("origin", "https://factory.example.com"),
-        ])));
-        assert!(same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            (
-                "forwarded",
-                "host=factory.example.com:8443, for=203.0.113.1"
-            ),
-            ("origin", "https://factory.example.com:8443"),
-        ])));
+    fn same_origin_direct_requests() {
+        let plain = plain();
+        assert!(plain.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("origin", "http://127.0.0.1:8888")
+            ]),
+            None
+        ));
+        assert!(plain.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("referer", "http://alice@127.0.0.1:8888/ui/login")
+            ]),
+            None
+        ));
+        assert!(plain.same_origin(
+            &headers_with(&[("host", "[::1]:8888"), ("origin", "http://[::1]:8888")]),
+            None
+        ));
+        assert!(plain.same_origin(&headers_with(&[("host", "127.0.0.1:8888")]), None));
+        assert!(plain.same_origin(
+            &headers_with(&[("host", "localhost:8888"), ("origin", "null")]),
+            None
+        ));
+        // Scheme mismatch: an https origin must not match a direct http
+        // request, even with a default port.
+        assert!(!plain.same_origin(
+            &headers_with(&[
+                ("host", "factory.example.com:443"),
+                ("origin", "https://factory.example.com")
+            ]),
+            None
+        ));
+        assert!(!plain.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("origin", "https://evil.example")
+            ]),
+            None
+        ));
+        // Non-UTF-8 Origin/Referer fails closed.
+        let mut headers = headers_with(&[("host", "127.0.0.1:8888")]);
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        assert!(!plain.same_origin(&headers, None));
+        let mut headers = headers_with(&[("host", "127.0.0.1:8888")]);
+        headers.insert(header::REFERER, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(!plain.same_origin(&headers, None));
     }
 
     #[test]
-    fn same_origin_still_rejects_cross_origin() {
-        assert!(!same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("origin", "https://evil.example")
-        ])));
-        assert!(!same_origin(&headers_with(&[
-            ("host", "factory.example.com"),
-            ("origin", "https://evil.factory.example.com")
-        ])));
-        assert!(!same_origin(&headers_with(&[
-            ("host", "factory.example.com:8443"),
-            ("origin", "https://factory.example.com")
-        ])));
-        assert!(!same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("x-forwarded-host", "factory.example.com"),
-            ("origin", "https://evil.example"),
-        ])));
-        assert!(!same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("x-forwarded-host", "factory.example.com"),
-            ("x-forwarded-port", "8443"),
-            ("origin", "https://factory.example.com"),
-        ])));
-        assert!(!same_origin(&headers_with(&[
-            ("host", "127.0.0.1:8888"),
-            ("forwarded", "host=other.example.com"),
-            ("origin", "https://factory.example.com"),
-        ])));
+    fn same_origin_trusted_proxy() {
+        let trusted = trusted();
+        assert!(trusted.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "factory.example.com"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://factory.example.com"),
+            ]),
+            TRUSTED_PEER
+        ));
+        assert!(trusted.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "factory.example.com"),
+                ("x-forwarded-port", "8443"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://factory.example.com:8443"),
+            ]),
+            TRUSTED_PEER
+        ));
+        assert!(trusted.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                (
+                    "forwarded",
+                    "for=203.0.113.1;proto=https;host=\"factory.example.com\""
+                ),
+                ("origin", "https://factory.example.com"),
+            ]),
+            TRUSTED_PEER
+        ));
+        assert!(trusted.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                (
+                    "forwarded",
+                    "host=factory.example.com:8443, for=203.0.113.1"
+                ),
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://factory.example.com:8443"),
+            ]),
+            TRUSTED_PEER
+        ));
+        // Default-port normalization under the trusted proxy's scheme.
+        assert!(trusted.same_origin(
+            &headers_with(&[
+                ("host", "factory.example.com:443"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://factory.example.com")
+            ]),
+            TRUSTED_PEER
+        ));
+        // The same headers from an untrusted peer are ignored: the
+        // effective authority is Host and the scheme is http, so the
+        // spoofed https origin is rejected.
+        assert!(!trusted.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "factory.example.com"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://factory.example.com"),
+            ]),
+            UNTRUSTED_PEER
+        ));
+        assert!(!plain().same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "factory.example.com"),
+                ("origin", "http://factory.example.com"),
+            ]),
+            UNTRUSTED_PEER
+        ));
+        // Cross-origin is still rejected behind a trusted proxy.
+        assert!(!trusted.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "factory.example.com"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://evil.example"),
+            ]),
+            TRUSTED_PEER
+        ));
+        assert!(!trusted.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("forwarded", "host=other.example.com"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://factory.example.com"),
+            ]),
+            TRUSTED_PEER
+        ));
+    }
+
+    #[test]
+    fn same_origin_anchored_to_public_base_url() {
+        let anchored = anchored();
+        // Host and forwarding headers are irrelevant: only the anchor counts.
+        assert!(anchored.same_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "evil.example"),
+                ("x-forwarded-proto", "http"),
+                ("origin", "https://factory.example.com"),
+            ]),
+            UNTRUSTED_PEER
+        ));
+        assert!(!anchored.same_origin(
+            &headers_with(&[
+                ("host", "factory.example.com"),
+                ("origin", "http://factory.example.com"),
+            ]),
+            None
+        ));
+        assert!(!anchored.same_origin(
+            &headers_with(&[
+                ("host", "factory.example.com"),
+                ("origin", "https://evil.example"),
+            ]),
+            None
+        ));
+        assert!(anchored.request_is_https(&HeaderMap::new(), None));
+        assert!(!plain().request_is_https(
+            &headers_with(&[("x-forwarded-proto", "https")]),
+            UNTRUSTED_PEER
+        ));
+        assert!(trusted().request_is_https(
+            &headers_with(&[("x-forwarded-proto", "https")]),
+            TRUSTED_PEER
+        ));
     }
 
     #[test]
     fn loopback_detection_covers_aliases_and_rejects_lookalikes() {
+        let plain = plain();
         for host in [
             "localhost:8888",
             "LOCALHOST",
@@ -425,15 +706,31 @@ mod tests {
             "localhost.:8888",
         ] {
             assert!(
-                request_host_is_loopback(&headers_with(&[("host", host)])),
+                plain.request_host_is_loopback(&headers_with(&[("host", host)]), None),
                 "{host} is loopback"
             );
         }
-        // Forwarded host wins over Host, as in same_origin.
-        assert!(request_host_is_loopback(&headers_with(&[
-            ("host", "factory.example.com"),
-            ("x-forwarded-host", "localhost:8888"),
-        ])));
+        // An untrusted peer's X-Forwarded-Host cannot widen the CSP.
+        assert!(!plain.request_host_is_loopback(
+            &headers_with(&[
+                ("host", "factory.example.com"),
+                ("x-forwarded-host", "localhost:8888"),
+            ]),
+            UNTRUSTED_PEER
+        ));
+        // A trusted proxy's forwarded loopback host is honored.
+        assert!(trusted().request_host_is_loopback(
+            &headers_with(&[
+                ("host", "factory.example.com"),
+                ("x-forwarded-host", "localhost:8888"),
+            ]),
+            TRUSTED_PEER
+        ));
+        // The anchor is never loopback-spoofable either.
+        assert!(
+            !anchored()
+                .request_host_is_loopback(&headers_with(&[("host", "localhost:8888")]), None)
+        );
         for host in [
             "factory.example.com",
             "evil-localhost.com",
@@ -442,10 +739,10 @@ mod tests {
             "192.168.1.10:8888",
         ] {
             assert!(
-                !request_host_is_loopback(&headers_with(&[("host", host)])),
+                !plain.request_host_is_loopback(&headers_with(&[("host", host)]), None),
                 "{host} is not loopback"
             );
         }
-        assert!(!request_host_is_loopback(&HeaderMap::new()));
+        assert!(!plain.request_host_is_loopback(&HeaderMap::new(), None));
     }
 }

@@ -63,8 +63,11 @@ pub fn mount_web_and_metrics(
         llm_provider_store: Some(Arc::clone(&api_state.llm_provider_store)),
         llm_enrollments: Arc::clone(&api_state.llm_enrollments),
         secret_sealer: api_state.secret_sealer.clone(),
+        trusted_proxy_cidrs: Arc::new(api_state.config.trusted_proxy_cidrs.clone()),
+        public_base_url: api_state.config.public_base_url.clone(),
     };
     let api_config = api_state.config.clone();
+    let origin_policy = auth_state.origin_policy();
     let max_concurrency = api_config.max_concurrency.max(1);
     let request_timeout = api_config.request_timeout;
 
@@ -84,7 +87,11 @@ pub fn mount_web_and_metrics(
                     .route("/auth/github", get(oauth::github_authorize))
                     .route("/auth/device/code", post(oauth::device_code))
                     .with_state(auth_state.clone())
-                    .layer(axum_mw::from_fn(origin::canonical_loopback_redirect)),
+                    .layer(axum_mw::from_fn_with_state(
+                        origin_policy.clone(),
+                        origin::canonical_loopback_redirect,
+                    )),
+                origin_policy.clone(),
             ),
             4,
             Some(Duration::from_secs(5)),
@@ -93,6 +100,7 @@ pub fn mount_web_and_metrics(
             LoginRateLimiter::new(5, api_config.trusted_proxy_cidrs.clone()),
             login_rate_limit,
         )),
+        origin_policy.clone(),
     );
 
     // Device-flow polling (`/auth/device/token`) is hit every few seconds by
@@ -106,7 +114,11 @@ pub fn mount_web_and_metrics(
                     .route("/auth/device/approve", post(oauth::device_approve))
                     .route("/auth/device/token", post(oauth::device_token))
                     .with_state(auth_state.clone())
-                    .layer(axum_mw::from_fn(origin::canonical_loopback_redirect)),
+                    .layer(axum_mw::from_fn_with_state(
+                        origin_policy.clone(),
+                        origin::canonical_loopback_redirect,
+                    )),
+                origin_policy.clone(),
             ),
             max_concurrency,
             Some(request_timeout),
@@ -115,41 +127,49 @@ pub fn mount_web_and_metrics(
             LoginRateLimiter::new(30, api_config.trusted_proxy_cidrs.clone()),
             login_rate_limit,
         )),
+        origin_policy.clone(),
     );
 
     // Unauthenticated login/callback/LLM-connect endpoints hit Postgres and
     // outbound OAuth providers, so they get the same bounded
     // concurrency/load-shedding/timeout pool as the authenticated UI routes
     // instead of running unbounded.
-    let login_routes = with_observability_and_security(with_capacity_limits(
-        with_post_guards(
-            Router::new()
-                .route("/ui/login", get(auth::login_page))
-                .route("/ui/logout", post(auth::logout))
-                .route("/auth/github/callback", get(oauth::github_callback))
-                .route("/auth/device", get(oauth::device_page))
-                .route("/auth/logout", post(oauth::bearer_logout))
-                .route("/auth/tenant/switch", post(oauth::tenant_switch))
-                .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
-                .route(
-                    "/auth/llm/connections/{id}/relogin",
-                    post(llm_auth::relogin),
-                )
-                .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
-                .route(
-                    "/ui/login.js",
-                    js_asset(include_str!("../templates/login.js")),
-                )
-                .route(
-                    "/ui/app.css",
-                    css_asset(include_str!("../templates/app.css")),
-                )
-                .with_state(auth_state.clone())
-                .layer(axum_mw::from_fn(origin::canonical_loopback_redirect)),
+    let login_routes = with_observability_and_security(
+        with_capacity_limits(
+            with_post_guards(
+                Router::new()
+                    .route("/ui/login", get(auth::login_page))
+                    .route("/ui/logout", post(auth::logout))
+                    .route("/auth/github/callback", get(oauth::github_callback))
+                    .route("/auth/device", get(oauth::device_page))
+                    .route("/auth/logout", post(oauth::bearer_logout))
+                    .route("/auth/tenant/switch", post(oauth::tenant_switch))
+                    .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
+                    .route(
+                        "/auth/llm/connections/{id}/relogin",
+                        post(llm_auth::relogin),
+                    )
+                    .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
+                    .route(
+                        "/ui/login.js",
+                        js_asset(include_str!("../templates/login.js")),
+                    )
+                    .route(
+                        "/ui/app.css",
+                        css_asset(include_str!("../templates/app.css")),
+                    )
+                    .with_state(auth_state.clone())
+                    .layer(axum_mw::from_fn_with_state(
+                        origin_policy.clone(),
+                        origin::canonical_loopback_redirect,
+                    )),
+                origin_policy.clone(),
+            ),
+            max_concurrency,
+            Some(request_timeout),
         ),
-        max_concurrency,
-        Some(request_timeout),
-    ))
+        origin_policy.clone(),
+    )
     .merge(device_routes)
     .merge(login_submit);
 
@@ -230,6 +250,7 @@ pub fn mount_web_and_metrics(
                 .route("/ui/runs/{run_id}", get(ui::run_detail))
                 .route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
                 .with_state(web_state),
+            origin_policy.clone(),
         ),
         max_concurrency,
         Some(request_timeout),
@@ -239,7 +260,10 @@ pub fn mount_web_and_metrics(
         auth_state.clone(),
         auth::require_ui_auth,
     ))
-    .route_layer(axum_mw::from_fn(security_headers_middleware));
+    .route_layer(axum_mw::from_fn_with_state(
+        origin_policy.clone(),
+        security_headers_middleware,
+    ));
 
     // Skill routes get their own body limit (see
     // `MAX_SKILL_FORM_BODY_BYTES`): the Markdown form is percent-encoded
@@ -247,22 +271,26 @@ pub fn mount_web_and_metrics(
     // would reject valid 90–128 KiB skills with 413. They are kept out of
     // `ui_routes` so the tighter limit never applies to them; the decoded
     // 128 KiB cap is enforced again by `parse_skill_markdown`.
-    let skill_routes = with_observability_and_security(with_capacity_limits(
-        with_skill_post_guards(
-            Router::new()
-                .route("/ui/skills", get(ui::list_skills).post(ui::create_skill))
-                .route("/ui/skills/new", get(ui::skill_new))
-                .route("/ui/skills/parse", post(ui::parse_skill_import))
-                .route("/ui/skills/{id}/delete", post(ui::delete_skill))
-                .route(
-                    "/ui/skill-editor.js",
-                    js_asset(include_str!("../templates/skill-editor.js")),
-                )
-                .with_state(web_state_skills),
+    let skill_routes = with_observability_and_security(
+        with_capacity_limits(
+            with_skill_post_guards(
+                Router::new()
+                    .route("/ui/skills", get(ui::list_skills).post(ui::create_skill))
+                    .route("/ui/skills/new", get(ui::skill_new))
+                    .route("/ui/skills/parse", post(ui::parse_skill_import))
+                    .route("/ui/skills/{id}/delete", post(ui::delete_skill))
+                    .route(
+                        "/ui/skill-editor.js",
+                        js_asset(include_str!("../templates/skill-editor.js")),
+                    )
+                    .with_state(web_state_skills),
+                origin_policy.clone(),
+            ),
+            max_concurrency,
+            Some(request_timeout),
         ),
-        max_concurrency,
-        Some(request_timeout),
-    ))
+        origin_policy.clone(),
+    )
     .route_layer(axum_mw::from_fn_with_state(
         auth_state,
         auth::require_ui_auth,
@@ -275,7 +303,7 @@ pub fn mount_web_and_metrics(
     if let Some(handle) = metrics_handle {
         misc_routes = misc_routes.route("/metrics", get(prometheus_metrics).with_state(handle));
     }
-    let misc_routes = with_observability_and_security(misc_routes);
+    let misc_routes = with_observability_and_security(misc_routes, origin_policy);
 
     api_router
         .merge(misc_routes)
@@ -407,16 +435,22 @@ mod tests {
             llm_provider_store: None,
             llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
             secret_sealer: None,
+            trusted_proxy_cidrs: Arc::new(Vec::new()),
+            public_base_url: None,
         }
     }
 
     fn test_app_with(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> Router {
         let auth_state = test_auth_state(store, clock);
+        let policy = auth_state.origin_policy();
         let login_routes = Router::new()
             .route("/ui/login", get(auth::login_page))
             .route("/ui/logout", post(auth::logout))
             .with_state(auth_state.clone())
-            .route_layer(axum_mw::from_fn(security_headers_middleware));
+            .route_layer(axum_mw::from_fn_with_state(
+                policy.clone(),
+                security_headers_middleware,
+            ));
         Router::new()
             .route("/ui", get(|| async { "ok" }))
             .route("/ui/dashboard.js", get(|| async { "//js" }))
@@ -424,7 +458,10 @@ mod tests {
                 auth_state,
                 auth::require_ui_auth,
             ))
-            .route_layer(axum_mw::from_fn(security_headers_middleware))
+            .route_layer(axum_mw::from_fn_with_state(
+                policy,
+                security_headers_middleware,
+            ))
             .merge(login_routes)
     }
 

@@ -25,7 +25,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::{auth, origin};
+use crate::auth;
+use crate::origin::{OriginPolicy, peer_ip};
 
 pub(crate) static CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
 pub(crate) static X_CONTENT_TYPE_OPTIONS: HeaderName =
@@ -46,8 +47,8 @@ pub(crate) const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'self' 'un
 /// redirect chain ends at the provider's authorize URL — on a loopback dev
 /// instance the form targets are this app's own endpoints, so the wider
 /// form-action costs nothing there. Only served when the request's
-/// effective host is loopback (see `origin::request_host_is_loopback`), so
-/// public deployments keep the strict policy.
+/// effective host is loopback (see `OriginPolicy::request_host_is_loopback`),
+/// so public deployments keep the strict policy.
 pub(crate) fn loopback_csp(port: Option<&str>) -> String {
     let suffix = port.map_or(String::new(), |p| format!(":{p}"));
     // No `[::1]` source: the CSP host-source grammar has no IPv6-literal
@@ -70,19 +71,34 @@ pub(crate) fn loopback_csp(port: Option<&str>) -> String {
     )
 }
 
-pub(crate) fn csp_for_request(headers: &HeaderMap) -> Cow<'static, str> {
-    if origin::request_host_is_loopback(headers) {
-        let port = origin::effective_authority(headers)
-            .and_then(|authority| origin::split_authority(&authority).1.map(str::to_owned));
+pub(crate) fn csp_for_request(
+    policy: &OriginPolicy,
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+) -> Cow<'static, str> {
+    if policy.request_host_is_loopback(headers, peer) {
+        let port = policy
+            .effective_authority(headers, peer)
+            .and_then(|authority| {
+                crate::origin::split_authority(&authority)
+                    .1
+                    .map(str::to_owned)
+            });
         Cow::Owned(loopback_csp(port.as_deref()))
     } else {
         Cow::Borrowed(STRICT_UI_CSP)
     }
 }
 
-pub(crate) fn with_post_guards<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Router<S> {
+pub(crate) fn with_post_guards<S: Clone + Send + Sync + 'static>(
+    router: Router<S>,
+    policy: OriginPolicy,
+) -> Router<S> {
     router
-        .route_layer(axum_mw::from_fn(auth::reject_cross_origin_post))
+        .route_layer(axum_mw::from_fn_with_state(
+            policy,
+            auth::reject_cross_origin_post,
+        ))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
 }
 
@@ -97,9 +113,13 @@ pub(crate) const MAX_SKILL_FORM_BODY_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn with_skill_post_guards<S: Clone + Send + Sync + 'static>(
     router: Router<S>,
+    policy: OriginPolicy,
 ) -> Router<S> {
     router
-        .route_layer(axum_mw::from_fn(auth::reject_cross_origin_post))
+        .route_layer(axum_mw::from_fn_with_state(
+            policy,
+            auth::reject_cross_origin_post,
+        ))
         .route_layer(RequestBodyLimitLayer::new(MAX_SKILL_FORM_BODY_BYTES))
 }
 
@@ -140,8 +160,12 @@ pub(crate) fn with_observability_layers<S: Clone + Send + Sync + 'static>(
 
 pub(crate) fn with_observability_and_security<S: Clone + Send + Sync + 'static>(
     router: Router<S>,
+    policy: OriginPolicy,
 ) -> Router<S> {
-    with_observability_layers(router).route_layer(axum_mw::from_fn(security_headers_middleware))
+    with_observability_layers(router).route_layer(axum_mw::from_fn_with_state(
+        policy,
+        security_headers_middleware,
+    ))
 }
 
 pub(crate) fn js_asset<S: Clone + Send + Sync + 'static>(body: &'static str) -> MethodRouter<S> {
@@ -274,9 +298,14 @@ pub(crate) async fn login_rate_limit(
     }
 }
 
-pub(crate) async fn security_headers_middleware(req: Request, next: Next) -> Response {
-    let csp = csp_for_request(req.headers());
-    let is_https = auth::request_is_https(req.headers());
+pub(crate) async fn security_headers_middleware(
+    State(policy): State<OriginPolicy>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer = peer_ip(&req);
+    let csp = csp_for_request(&policy, req.headers(), peer);
+    let is_https = policy.request_is_https(req.headers(), peer);
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     // `csp` interpolates only a numeric port into fixed literals, so it is

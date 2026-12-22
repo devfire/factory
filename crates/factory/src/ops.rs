@@ -161,11 +161,33 @@ fn build_http_router(
         })
         .transpose()?
         .unwrap_or_default();
+    let public_base_url = opts
+        .public_base_url
+        .as_deref()
+        .map(|value| {
+            let url = url::Url::parse(value.trim())
+                .context("invalid FACTORY_PUBLIC_BASE_URL")?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.path() != "/"
+            {
+                anyhow::bail!(
+                    "FACTORY_PUBLIC_BASE_URL must be an http(s) origin like https://factory.example.com (no path, query, or credentials)"
+                );
+            }
+            Ok(url)
+        })
+        .transpose()?;
     let config = ApiConfig {
         allow_local_repos: opts.allow_local_repos,
         max_concurrency: opts.max_concurrency.get(),
         drain_timeout: Duration::from_secs(opts.drain_timeout_secs.get()),
         trusted_proxy_cidrs,
+        public_base_url,
         ..ApiConfig::default()
     };
     let secret_sealer = match (

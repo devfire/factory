@@ -15,9 +15,9 @@ use crate::auth::{
     AUTH_REQUEST_TTL_SECS, AuthState, DEVICE_CODE_INTERVAL_SECS, DEVICE_CODE_TTL_SECS, OAuthPkce,
     SESSION_MAX_AGE_SECS, append_cookie, authenticate_any, authenticate_request,
     clear_state_cookie_value, cookie_session_id, csrf_token_for, mint_session_id, render_login,
-    request_is_https, safe_next, session_cookie_value, state_cookie_value, tokens_match,
-    verify_state_cookie,
+    safe_next, session_cookie_value, state_cookie_value, tokens_match, verify_state_cookie,
 };
+use crate::origin::{MaybeConnectInfo, connect_peer};
 use factory_api::auth::{extract_bearer_token, hash_session_token};
 
 fn session_expiry(now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -34,6 +34,7 @@ pub struct NextQuery {
 /// redirects to the provider authorize URL with the state cookie planted.
 pub async fn github_authorize(
     State(auth): State<AuthState>,
+    peer: MaybeConnectInfo,
     headers: HeaderMap,
     Query(query): Query<NextQuery>,
 ) -> Response {
@@ -69,7 +70,11 @@ pub async fn github_authorize(
     let mut res = Redirect::to(url.as_str()).into_response();
     append_cookie(
         &mut res,
-        &state_cookie_value(&pkce.state, request_is_https(&headers)),
+        &state_cookie_value(
+            &pkce.state,
+            auth.origin_policy()
+                .request_is_https(&headers, connect_peer(peer)),
+        ),
     );
     res
 }
@@ -89,10 +94,13 @@ pub struct CallbackQuery {
 /// memberships, and plants a browser session cookie.
 pub async fn github_callback(
     State(auth): State<AuthState>,
+    peer: MaybeConnectInfo,
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
-    let secure = request_is_https(&headers);
+    let secure = auth
+        .origin_policy()
+        .request_is_https(&headers, connect_peer(peer));
     let login_error = |status: StatusCode| {
         let mut res = render_login(true, "/ui", status);
         append_cookie(&mut res, &clear_state_cookie_value(secure));
@@ -452,6 +460,7 @@ pub struct TenantSwitchForm {
 /// their tenants (Bearer CLI or browser cookie). Returns the new raw token.
 pub async fn tenant_switch(
     State(auth): State<AuthState>,
+    peer: MaybeConnectInfo,
     headers: HeaderMap,
     axum::Json(form): axum::Json<TenantSwitchForm>,
 ) -> Response {
@@ -506,7 +515,8 @@ pub async fn tenant_switch(
             &mut res,
             &session_cookie_value(
                 &raw_token,
-                request_is_https(&headers),
+                auth.origin_policy()
+                    .request_is_https(&headers, connect_peer(peer)),
                 Some(SESSION_MAX_AGE_SECS),
             ),
         );
