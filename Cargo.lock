@@ -934,6 +934,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
  "wiremock",
 ]
 

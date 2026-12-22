@@ -383,9 +383,14 @@ fn build_worker(
         Arc::new(BubblewrapRunner::new(bwrap_cfg)),
         clock,
     );
-    if llm.ring.is_some() || llm.federated_source.is_some() {
-        worker = worker.with_llm_execution(store, llm.ring, llm.federated_source);
-    }
+    // Always wire LLM execution deps (issue #83): skipping this when no
+    // ring/federated source is configured caused `task_exec` to skip
+    // tenant credential resolution entirely, silently billing
+    // deployment-global env keys even for pinned tasks. With deps
+    // wired, a missing source leg fails closed per connection shape
+    // (`CompositeCredentialSource`) and pinned tasks fail in
+    // `llm_credentials::plan`.
+    worker = worker.with_llm_execution(store, llm.ring, llm.federated_source);
     Ok((worker, wid))
 }
 

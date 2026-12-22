@@ -176,10 +176,21 @@ fn plan<'a>(
         // binding snapshot and inline runs using `llm_provider_ids`): only
         // connections of the named kind are in scope — never every bound
         // connection.
-        usable
+        let scoped: Vec<_> = usable
             .into_iter()
             .filter(|conn| conn.kind.as_str() == kind)
-            .collect()
+            .collect();
+        // Fail closed (issue #83): a bound connection of the named kind
+        // that is disabled/expired/spend-exhausted must not silently fall
+        // back to deployment-global env keys. No bound connection of the
+        // kind at all keeps the trusted-env path (single-tenant local
+        // deployments), which is an explicit operator opt-in.
+        if scoped.is_empty() && rows.iter().any(|conn| conn.kind.as_str() == kind) {
+            return Err(format!(
+                "bound LLM provider connection of kind `{kind}` is disabled, expired, or spend-exhausted; refusing to fall back to deployment-global env keys"
+            ));
+        }
+        scoped
     } else {
         usable
     };
@@ -303,9 +314,11 @@ mod tests {
         let (usable, clamp) = plan(&rows, Some("openrouter/vendor/model"), None, now()).unwrap();
         assert_eq!(usable.len(), 1);
         assert_eq!(clamp, CostUsd::try_from_micros(750_000).ok());
-        // Explicit selector naming an unbound kind: no in-scope clamp.
-        let (_, clamp) = plan(&rows, Some("anthropic/claude-x"), None, now()).unwrap();
-        assert_eq!(clamp, None);
+        // Explicit selector naming a bound-but-exhausted kind fails
+        // closed (issue #83) instead of returning an empty scope that
+        // would fall back to env-global keys.
+        let err = plan(&rows, Some("anthropic/claude-x"), None, now()).unwrap_err();
+        assert!(err.contains("refusing to fall back"), "{err}");
     }
 
     // High-bit UUIDs: provider refs use the first 12 hex chars, so the
@@ -358,6 +371,30 @@ mod tests {
             scoped.first().map(|conn| conn.id),
             Some(Uuid::from_u128(CONN_A))
         );
+    }
+
+    #[test]
+    fn plan_unpinned_selector_fails_closed_when_bound_kind_unusable() {
+        // Bound connection of the selector kind, but disabled: must not
+        // return Ok(empty) and fall back to env-global keys.
+        let rows = vec![conn("openrouter", None, 0, false)];
+        let err = plan(&rows, Some("openrouter/vendor/model"), None, now()).unwrap_err();
+        assert!(err.contains("refusing to fall back"), "{err}");
+        // Spend-exhausted bound connection: same fail-closed rule.
+        let rows = vec![conn("openrouter", Some(100), 100, true)];
+        let err = plan(&rows, Some("openrouter/vendor/model"), None, now()).unwrap_err();
+        assert!(err.contains("refusing to fall back"), "{err}");
+        // Expired bound connection: same fail-closed rule.
+        let mut expired = conn("openrouter", None, 0, true);
+        expired.local_expires_at = Some(now());
+        let rows = vec![expired];
+        let err = plan(&rows, Some("openrouter/vendor/model"), None, now()).unwrap_err();
+        assert!(err.contains("refusing to fall back"), "{err}");
+        // No bound connection of the kind at all: trusted-env path stays
+        // open (explicit operator opt-in), so this is not an error.
+        let rows = vec![conn("anthropic", None, 0, true)];
+        let (scoped, _) = plan(&rows, Some("openrouter/vendor/model"), None, now()).unwrap();
+        assert!(scoped.is_empty());
     }
 
     #[test]

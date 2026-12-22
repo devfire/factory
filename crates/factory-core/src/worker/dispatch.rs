@@ -28,6 +28,7 @@ pub(super) async fn execute_claimed_task(
             CostUsd::ZERO,
             0,
             deps.clock.now(),
+            Vec::new(),
         )
         .await;
     }
@@ -44,6 +45,7 @@ pub(super) async fn execute_claimed_task(
                 CostUsd::ZERO,
                 0,
                 deps.clock.now(),
+                Vec::new(),
             )
             .await;
         }
@@ -59,6 +61,7 @@ pub(super) async fn execute_claimed_task(
             CostUsd::ZERO,
             0,
             deps.clock.now(),
+            Vec::new(),
         )
         .await;
     };
@@ -101,6 +104,7 @@ pub(super) async fn execute_claimed_task(
                 CostUsd::ZERO,
                 0,
                 deps.clock.now(),
+                Vec::new(),
             )
             .await
         }
@@ -177,6 +181,7 @@ async fn execute_pass_state(
                 0,
                 deps.clock.now(),
                 err,
+                Vec::new(),
             )
             .await;
         }
@@ -239,6 +244,7 @@ async fn execute_choice_state(
                         0,
                         deps.clock.now(),
                         err,
+                        Vec::new(),
                     )
                     .await;
                 }
@@ -269,6 +275,7 @@ async fn execute_choice_state(
                 CostUsd::ZERO,
                 0,
                 deps.clock.now(),
+                Vec::new(),
             )
             .await
         }
@@ -298,6 +305,7 @@ async fn execute_wait_for_approval_state(
                 0,
                 deps.clock.now(),
                 err,
+                Vec::new(),
             )
             .await;
         }

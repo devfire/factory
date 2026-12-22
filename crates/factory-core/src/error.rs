@@ -139,6 +139,12 @@ pub struct HarnessError {
     #[source]
     pub kind: HarnessErrorKind,
     pub cost_usd: Option<CostUsd>,
+    /// Per-connection known spend observed before the failure (issue #83):
+    /// timeout/cancel paths carry the same breakdown as a completed
+    /// outcome's `llm_provider_costs`, so retries/catches/failures debit
+    /// `llm_providers.spent_micros_usd`. Empty when no proxy spend was
+    /// observed or all spend was env-global (no connection to debit).
+    pub llm_debits: Vec<(Uuid, CostUsd)>,
 }
 
 /// Classification of harness execution failures.
@@ -164,6 +170,7 @@ impl From<HarnessErrorKind> for HarnessError {
         Self {
             kind,
             cost_usd: None,
+            llm_debits: Vec::new(),
         }
     }
 }
@@ -176,10 +183,11 @@ impl From<DomainError> for HarnessError {
 
 impl HarnessError {
     #[must_use]
-    pub const fn new(kind: HarnessErrorKind) -> Self {
+    pub fn new(kind: HarnessErrorKind) -> Self {
         Self {
             kind,
             cost_usd: None,
+            llm_debits: Vec::new(),
         }
     }
 
@@ -210,5 +218,33 @@ impl HarnessError {
     pub const fn with_observed_cost(mut self, cost_usd: Option<CostUsd>) -> Self {
         self.cost_usd = cost_usd;
         self
+    }
+
+    /// Per-connection spend observed before the failure, carried into
+    /// every run-level debit (retry/catch/fail) so a failed attempt's
+    /// spend advances each connection's ceiling ledger.
+    #[must_use]
+    pub fn observed_llm_debits(&self) -> &[(Uuid, CostUsd)] {
+        &self.llm_debits
+    }
+
+    /// Attaches per-connection spend to a failure, overwriting any value
+    /// already present. The harness calls this once the grant is revoked
+    /// and its final snapshot is known.
+    #[must_use]
+    pub fn with_llm_debits(mut self, llm_debits: Vec<(Uuid, CostUsd)>) -> Self {
+        self.llm_debits = llm_debits;
+        self
+    }
+
+    /// Attaches both aggregate and per-connection observed spend.
+    #[must_use]
+    pub fn with_observed_spend(
+        self,
+        cost_usd: Option<CostUsd>,
+        llm_debits: Vec<(Uuid, CostUsd)>,
+    ) -> Self {
+        self.with_observed_cost(cost_usd)
+            .with_llm_debits(llm_debits)
     }
 }

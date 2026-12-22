@@ -617,16 +617,26 @@ impl PgStore {
 
         // Debit spend and active time observed before the failure (e.g.
         // proxy-tracked LLM cost on a timed-out attempt) so retries are
-        // not free.
-        if retry.cost_delta_usd > CostUsd::ZERO || retry.active_seconds_delta > 0 {
+        // not free (issue #83: per-connection debits are now carried on
+        // the transition instead of dropped).
+        if retry.cost_delta_usd > CostUsd::ZERO
+            || retry.active_seconds_delta > 0
+            || !retry.llm_debits.is_empty()
+        {
             let metrics = RunMetricsDelta::try_new(
                 run_id,
                 retry.active_seconds_delta,
                 retry.cost_delta_usd,
                 false,
-                Vec::new(),
+                retry.llm_debits.clone(),
             )?;
-            let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
+            let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
+            // A retry that already blew the run budget must fail the run
+            // now (issue #83), not schedule another paid attempt.
+            if let Some(reason) = check_post_step_budgets(&budgets, true) {
+                fail_run_budget_exceeded_tx(&mut tx, run_id, retry.fence.task_id, &reason, now)
+                    .await?;
+            }
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;

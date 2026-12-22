@@ -301,6 +301,13 @@ impl BubblewrapRunner {
         .await?;
         let cost_usd =
             reconcile_and_log_cost(&req, captured.usage_snapshot.as_ref(), captured.omp_cost);
+        // Per-connection spend for every post-capture failure path
+        // (issue #83): computed once from the final snapshot and the
+        // grant-bound connections, then attached to any error below.
+        let llm_debits = provider_debits(
+            captured.usage_snapshot.as_ref(),
+            &session.scoped_connections,
+        );
 
         let collected_artifacts = if captured.exit_code == 0 {
             collect_artifacts(
@@ -308,6 +315,7 @@ impl BubblewrapRunner {
                 &req.expected_output_artifacts,
                 &session.redaction_secrets,
                 captured.proxy_cost,
+                llm_debits.clone(),
             )
             .await?
         } else {
@@ -325,7 +333,8 @@ impl BubblewrapRunner {
             deadline,
             &cancel,
         )
-        .await?;
+        .await
+        .map_err(|e| e.with_llm_debits(llm_debits.clone()))?;
 
         let change_request_url = cancellable(
             maybe_create_change_request(
@@ -337,7 +346,8 @@ impl BubblewrapRunner {
             deadline,
             &cancel,
         )
-        .await?;
+        .await
+        .map_err(|e| e.with_llm_debits(llm_debits.clone()))?;
 
         let mut outcome = TaskOutcome {
             exit_code: captured.exit_code,
@@ -353,9 +363,9 @@ impl BubblewrapRunner {
             llm_provider_id: None,
         };
         attribute_provider_costs(
-            &req,
             captured.usage_snapshot.as_ref(),
             &session.scoped_providers,
+            &session.scoped_connections,
             &mut outcome,
         );
         Ok(outcome)
@@ -368,6 +378,11 @@ struct ProxySession {
     models_yml_path: Option<PathBuf>,
     proxy_socket_host_path: Option<PathBuf>,
     scoped_providers: Vec<Provider>,
+    /// `(provider, connection)` for every granted provider, bound at
+    /// grant-mint time from the *same* resolved configs that mint the
+    /// grant (issue #83): execution and billing always target the same
+    /// connection. `None` = deployment-global env key (never debited).
+    scoped_connections: Vec<(Provider, Option<uuid::Uuid>)>,
 }
 
 struct ResolvedProviderConfigs {
@@ -375,6 +390,7 @@ struct ResolvedProviderConfigs {
     allowed_model: Option<String>,
     max_cost: CostUsd,
     scoped_providers: Vec<Provider>,
+    scoped_connections: Vec<(Provider, Option<uuid::Uuid>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -409,17 +425,22 @@ fn resolve_provider_configs(
             allowed_model: None,
             max_cost: CostUsd::ZERO,
             scoped_providers: Vec::new(),
+            scoped_connections: Vec::new(),
         });
     };
 
     // Tenant-bound credentials first (decrypted at task start by the worker);
     // trusted env-global configs fill providers the tenant did not bind —
     // never the reverse (issue #52 Phase 2).
-    let mut merged: Vec<ProviderConfig> = Vec::new();
+    // Each entry carries its chosen connection id (issue #83): the first
+    // offer for a provider wins for *both* execution and attribution, so
+    // a duplicate offer can never bill a different connection than the
+    // one whose credential was minted into the grant.
+    let mut merged: Vec<(ProviderConfig, Option<uuid::Uuid>)> = Vec::new();
     for offer in &req.llm_credentials {
         if let Some(federated) = &offer.federated {
             let provider = Provider::Bedrock;
-            if merged.iter().any(|c| c.provider == provider) {
+            if merged.iter().any(|(c, _)| c.provider == provider) {
                 tracing::warn!(
                     provider = %provider,
                     "duplicate tenant credential for provider; keeping the first"
@@ -449,17 +470,20 @@ fn resolve_provider_configs(
                         .host_str()
                         .is_some_and(|host| expected_hosts.iter().any(|expected| expected == host)) =>
                 {
-                    merged.push(ProviderConfig {
-                        provider,
-                        upstream_base,
-                        api_key: secrecy::SecretString::from(String::new()),
-                        bedrock: Some(crate::proxy::BedrockAuth {
-                            access_key_id: federated.access_key_id.clone(),
-                            secret_access_key: federated.secret_access_key.clone(),
-                            session_token: federated.session_token.clone(),
-                            region: federated.region.clone(),
-                        }),
-                    })
+                    merged.push((
+                        ProviderConfig {
+                            provider,
+                            upstream_base,
+                            api_key: secrecy::SecretString::from(String::new()),
+                            bedrock: Some(crate::proxy::BedrockAuth {
+                                access_key_id: federated.access_key_id.clone(),
+                                secret_access_key: federated.secret_access_key.clone(),
+                                session_token: federated.session_token.clone(),
+                                region: federated.region.clone(),
+                            }),
+                        },
+                        Some(offer.connection_id),
+                    ))
                 }
                 Ok(_) => tracing::warn!(
                     provider = %provider,
@@ -474,14 +498,17 @@ fn resolve_provider_configs(
             continue;
         }
         match Provider::from_kind_str(offer.kind.as_str()) {
-            Some(provider) if !merged.iter().any(|c| c.provider == provider) => {
+            Some(provider) if !merged.iter().any(|(c, _)| c.provider == provider) => {
                 match url::Url::parse(provider.default_upstream()) {
-                    Ok(upstream_base) => merged.push(ProviderConfig {
-                        provider,
-                        upstream_base,
-                        api_key: offer.secret.clone(),
-                        bedrock: None,
-                    }),
+                    Ok(upstream_base) => merged.push((
+                        ProviderConfig {
+                            provider,
+                            upstream_base,
+                            api_key: offer.secret.clone(),
+                            bedrock: None,
+                        },
+                        Some(offer.connection_id),
+                    )),
                     Err(err) => tracing::warn!(
                         provider = %provider,
                         error = %err,
@@ -503,28 +530,34 @@ fn resolve_provider_configs(
     let env_configs =
         proxy_providers.map_or_else(ProviderConfig::from_env, <[ProviderConfig]>::to_vec);
     for config in env_configs {
-        if !merged.iter().any(|c| c.provider == config.provider) {
-            merged.push(config);
+        if !merged.iter().any(|(c, _)| c.provider == config.provider) {
+            merged.push((config, None));
         }
     }
 
-    let available: Vec<Provider> = merged.iter().map(|c| c.provider).collect();
+    let available: Vec<Provider> = merged.iter().map(|(c, _)| c.provider).collect();
     let (scoped_providers, allowed) = resolve_grant_scope(model, &available).map_err(|err| {
         launch_err(
             format!("llm provider scope resolution failed: {err}"),
             false,
         )
     })?;
-    let grant_configs = merged
+    let scoped_entries: Vec<(ProviderConfig, Option<uuid::Uuid>)> = merged
         .into_iter()
-        .filter(|c| scoped_providers.contains(&c.provider))
+        .filter(|(c, _)| scoped_providers.contains(&c.provider))
         .collect();
+    let scoped_connections: Vec<(Provider, Option<uuid::Uuid>)> = scoped_entries
+        .iter()
+        .map(|(c, conn)| (c.provider, *conn))
+        .collect();
+    let grant_configs = scoped_entries.into_iter().map(|(c, _)| c).collect();
 
     Ok(ResolvedProviderConfigs {
         grant_configs,
         allowed_model: Some(allowed),
         max_cost: *max_cost_usd,
         scoped_providers,
+        scoped_connections,
     })
 }
 
@@ -592,11 +625,13 @@ impl BubblewrapRunner {
         let mut models_yml_path: Option<PathBuf> = None;
         let mut proxy_socket_host_path: Option<PathBuf> = None;
         let mut scoped_providers: Vec<Provider> = Vec::new();
+        let mut scoped_connections: Vec<(Provider, Option<uuid::Uuid>)> = Vec::new();
 
         if self.config.llm_proxy_enabled && matches!(req.network_access, NetworkAccess::Enabled) {
             let proxy = self.credential_proxy().await?;
             let resolved = resolve_provider_configs(req, self.config.proxy_providers.as_deref())?;
             scoped_providers = resolved.scoped_providers;
+            scoped_connections = resolved.scoped_connections;
             let grant_providers: Vec<Provider> =
                 resolved.grant_configs.iter().map(|c| c.provider).collect();
 
@@ -684,6 +719,7 @@ impl BubblewrapRunner {
             models_yml_path,
             proxy_socket_host_path,
             scoped_providers,
+            scoped_connections,
         })
     }
 }
@@ -965,15 +1001,25 @@ async fn run_bwrap_and_capture(
     let workspace_dir = quota_dirs.workspace_dir;
     let out_dir = quota_dirs.out_dir;
     // Fail fast: never spawn `bwrap` if already cancelled/past deadline.
+    // Every error below carries both aggregate and per-connection spend
+    // (issue #83) so retries/catches/failures debit the ceiling ledger.
     if cancel.is_cancelled() {
         let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-        return Err(HarnessError::new(HarnessErrorKind::Cancelled)
-            .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+        return Err(
+            HarnessError::new(HarnessErrorKind::Cancelled).with_observed_spend(
+                proxy_known_cost(snapshot.as_ref()),
+                provider_debits(snapshot.as_ref(), &session.scoped_connections),
+            ),
+        );
     }
     if Instant::now() >= deadline {
         let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-        return Err(HarnessError::new(HarnessErrorKind::Timeout)
-            .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+        return Err(
+            HarnessError::new(HarnessErrorKind::Timeout).with_observed_spend(
+                proxy_known_cost(snapshot.as_ref()),
+                provider_debits(snapshot.as_ref(), &session.scoped_connections),
+            ),
+        );
     }
     // Writable-disk quota baseline: `/workspace` growth is measured above
     // its pre-run checkout size; `/out` starts empty (quota = its total).
@@ -1004,16 +1050,20 @@ async fn run_bwrap_and_capture(
                 stdout_task.abort();
                 stderr_task.abort();
                 let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                return Err(HarnessError::new(HarnessErrorKind::Cancelled)
-                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+                return Err(HarnessError::new(HarnessErrorKind::Cancelled).with_observed_spend(
+                    proxy_known_cost(snapshot.as_ref()),
+                    provider_debits(snapshot.as_ref(), &session.scoped_connections),
+                ));
             }
             () = tokio::time::sleep_until(deadline) => {
                 kill_and_reap(&mut child).await;
                 stdout_task.abort();
                 stderr_task.abort();
                 let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                return Err(HarnessError::new(HarnessErrorKind::Timeout)
-                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+                return Err(HarnessError::new(HarnessErrorKind::Timeout).with_observed_spend(
+                    proxy_known_cost(snapshot.as_ref()),
+                    provider_debits(snapshot.as_ref(), &session.scoped_connections),
+                ));
             }
             _ = quota_tick.tick() => {
                 // Quota check on the blocking pool; awaiting it delays
@@ -1040,7 +1090,10 @@ async fn run_bwrap_and_capture(
                         ),
                         retryable: false,
                     })
-                    .with_observed_cost(proxy_known_cost(snapshot.as_ref())));
+                    .with_observed_spend(
+                        proxy_known_cost(snapshot.as_ref()),
+                        provider_debits(snapshot.as_ref(), &session.scoped_connections),
+                    ));
                 }
             }
             wait_res = child.wait() => break wait_res,
@@ -1051,18 +1104,24 @@ async fn run_bwrap_and_capture(
         Err(e) => {
             stdout_task.abort();
             stderr_task.abort();
-            return Err(launch_err(
-                format!("failed waiting for bwrap child: {e}"),
-                true,
-            ));
+            let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+            return Err(
+                launch_err(format!("failed waiting for bwrap child: {e}"), true)
+                    .with_observed_spend(
+                        proxy_known_cost(snapshot.as_ref()),
+                        provider_debits(snapshot.as_ref(), &session.scoped_connections),
+                    ),
+            );
         }
     };
 
     let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
     let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
+    let llm_debits = provider_debits(usage_snapshot.as_ref(), &session.scoped_connections);
 
-    let stdout_capture = join_tail_reader(stdout_task, "stdout", proxy_cost).await?;
-    let stderr_capture = join_tail_reader(stderr_task, "stderr", proxy_cost).await?;
+    let stdout_capture =
+        join_tail_reader(stdout_task, "stdout", proxy_cost, llm_debits.clone()).await?;
+    let stderr_capture = join_tail_reader(stderr_task, "stderr", proxy_cost, llm_debits).await?;
 
     if stdout_capture.tail.truncated {
         tracing::warn!(
@@ -1250,37 +1309,48 @@ async fn maybe_publish_worktree(
 }
 
 /// Per-connection spend attribution (issue #52 Phase 2): env-global
-/// providers have no connection and are never attributed.
-fn attribute_provider_costs(
-    req: &HarnessRequest,
+/// providers have no connection and are never attributed. The
+/// provider→connection binding comes from the resolved grant configs
+/// (`scoped_connections`), not from re-deriving a map over the request's
+/// offers — so a duplicate offer bills the connection whose credential
+/// was actually minted (issue #83: the old `HashMap::collect` kept the
+/// *last* offer while grant minting kept the *first*).
+fn provider_debits(
     usage_snapshot: Option<&crate::proxy::GrantUsageSnapshot>,
-    scoped_providers: &[Provider],
-    outcome: &mut TaskOutcome,
-) {
+    scoped_connections: &[(Provider, Option<uuid::Uuid>)],
+) -> Vec<(uuid::Uuid, CostUsd)> {
     let Some(usage) = usage_snapshot else {
-        return;
+        return Vec::new();
     };
-    let offer_providers: std::collections::HashMap<Provider, _> = req
-        .llm_credentials
-        .iter()
-        .filter_map(|offer| {
-            Provider::from_kind_str(offer.kind.as_str())
-                .map(|provider| (provider, offer.connection_id))
-        })
-        .collect();
-    outcome.llm_provider_costs = Provider::ALL
+    Provider::ALL
         .iter()
         .zip(usage.known_cost_by_provider)
         .filter_map(|(provider, cost)| {
             if cost.is_zero() {
                 None
             } else {
-                offer_providers.get(provider).map(|id| (*id, cost))
+                scoped_connections
+                    .iter()
+                    .find(|(p, _)| p == provider)
+                    .and_then(|(_, conn)| *conn)
+                    .map(|id| (id, cost))
             }
         })
-        .collect();
+        .collect()
+}
+
+fn attribute_provider_costs(
+    usage_snapshot: Option<&crate::proxy::GrantUsageSnapshot>,
+    scoped_providers: &[Provider],
+    scoped_connections: &[(Provider, Option<uuid::Uuid>)],
+    outcome: &mut TaskOutcome,
+) {
+    outcome.llm_provider_costs = provider_debits(usage_snapshot, scoped_connections);
     outcome.llm_provider_id = match scoped_providers {
-        [only] => offer_providers.get(only).copied(),
+        [only] => scoped_connections
+            .iter()
+            .find(|(p, _)| p == only)
+            .and_then(|(_, conn)| *conn),
         _ => None,
     };
 }
@@ -1290,6 +1360,7 @@ async fn collect_artifacts(
     expected_output_artifacts: &[factory_core::ids::RelativeArtifactPath],
     redaction_secrets: &[String],
     proxy_cost: Option<CostUsd>,
+    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 ) -> Result<Vec<(factory_core::ids::RelativeArtifactPath, Vec<u8>)>, HarnessError> {
     let out_dir = out_dir.to_path_buf();
     let rel_paths = expected_output_artifacts.to_vec();
@@ -1316,13 +1387,14 @@ async fn collect_artifacts(
     let artifacts = tokio::time::timeout(std::time::Duration::from_secs(30), collected)
         .await
         .map_err(|_| {
-            launch_err("artifact collection timed out", true).with_observed_cost(proxy_cost)
+            launch_err("artifact collection timed out", true)
+                .with_observed_spend(proxy_cost, llm_debits.clone())
         })?
         .map_err(|e| {
             launch_err(format!("artifact collection task failed: {e}"), true)
-                .with_observed_cost(proxy_cost)
+                .with_observed_spend(proxy_cost, llm_debits.clone())
         })?
-        .map_err(|e| HarnessError::from(e).with_observed_cost(proxy_cost))?;
+        .map_err(|e| HarnessError::from(e).with_observed_spend(proxy_cost, llm_debits.clone()))?;
     Ok(artifacts)
 }
 
@@ -1411,13 +1483,14 @@ async fn join_tail_reader(
     task: tokio::task::JoinHandle<Result<StreamCapture, HarnessError>>,
     stream_name: &str,
     proxy_cost: Option<CostUsd>,
+    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 ) -> Result<StreamCapture, HarnessError> {
     task.await
         .map_err(|e| {
             launch_err(format!("{stream_name} task failed: {e}"), false)
-                .with_observed_cost(proxy_cost)
+                .with_observed_spend(proxy_cost, llm_debits.clone())
         })?
-        .map_err(|e| e.with_observed_cost(proxy_cost))
+        .map_err(|e| e.with_llm_debits(llm_debits))
 }
 
 fn tail_truncate_str(s: String, max_bytes: usize) -> String {
@@ -1505,10 +1578,56 @@ async fn kill_and_reap(child: &mut tokio::process::Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BubblewrapConfig, SandboxPaths, build_bwrap_command, toolchain_binds};
-    use factory_core::model::{HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode};
+    use super::{
+        BubblewrapConfig, SandboxPaths, build_bwrap_command, provider_debits, toolchain_binds,
+    };
+    use crate::proxy::{GrantUsageSnapshot, Provider, TokenUsage};
+    use factory_core::model::{
+        CostUsd, HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode,
+    };
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn provider_debits_bill_the_grant_bound_connection_not_a_duplicate_offer() {
+        // Issue #83: grant minting keeps the first offer per provider, so
+        // attribution must debit that same connection — never a later
+        // duplicate. `scoped_connections` is built from the minted grant
+        // configs, encoding exactly that choice.
+        let first = uuid::Uuid::from_u128(1);
+        let duplicate = uuid::Uuid::from_u128(2);
+        let cost = CostUsd::try_from_micros(42_000).unwrap();
+        // Provider::ALL order: find the anthropic slot.
+        let idx = Provider::ALL
+            .iter()
+            .position(|p| *p == Provider::Anthropic)
+            .unwrap();
+        let mut by_provider = [CostUsd::ZERO; 5];
+        by_provider[idx] = cost;
+        let snapshot = GrantUsageSnapshot {
+            requests: 1,
+            in_flight: 0,
+            reported_cost_usd: cost,
+            known_cost_usd: cost,
+            known_cost_by_provider: by_provider,
+            tokens: TokenUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cost_authoritative: true,
+        };
+        let debits = provider_debits(Some(&snapshot), &[(Provider::Anthropic, Some(first))]);
+        assert_eq!(debits, vec![(first, cost)]);
+        assert_ne!(debits.first().map(|(id, _)| *id), Some(duplicate));
+        // Env-global grant entries (no connection) are never debited.
+        let debits = provider_debits(Some(&snapshot), &[(Provider::Anthropic, None)]);
+        assert!(debits.is_empty());
+        // No snapshot: no debits.
+        assert!(provider_debits(None, &[(Provider::Anthropic, Some(first))]).is_empty());
+    }
 
     #[test]
     fn toolchain_binds_are_explicit_opt_in_and_exclude_cargo_secrets() {

@@ -288,6 +288,73 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn pg_snapshotted_run_never_falls_back_to_live_bindings(pool: PgPool) {
+    // Issue #83: a run created with no bindings is snapshotted (empty);
+    // binding a provider to its workflow afterwards must not switch the
+    // in-flight run's billing to that provider.
+    let store = PgStore::new(pool.clone());
+    let alice = seed_owner(&store, "111", "alice").await;
+    let wf = seed_workflow(&store, &alice, "llm-snap-wf").await;
+    let conn_id = Uuid::new_v4();
+    store
+        .insert_connection(&alice, &new_conn(conn_id), now())
+        .await
+        .unwrap();
+
+    let run = store
+        .create_run_idempotent_with_llm_providers(
+            &alice,
+            &IdempotencyKey::parse("llm-snap-run-1").unwrap(),
+            &CreateRunRequest {
+                workflow: RunWorkflowSource::Saved {
+                    workflow_id: WorkflowId::from_uuid(wf),
+                    revision: None,
+                },
+                repo_url: "https://github.com/org/repo.git".to_owned(),
+                base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                prompt: "p".to_owned(),
+                verify_command: vec![],
+                limits: RunLimits::default(),
+            },
+            &[],
+            now(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    // Bind after run creation: the snapshotted run must not pick it up.
+    store
+        .bind_workflow_llm_provider(&alice, wf, conn_id, now())
+        .await
+        .unwrap();
+    let loaded = store
+        .load_execution_connections(alice.tenant_id, Some(wf), run.id.as_uuid())
+        .await
+        .unwrap();
+    assert!(
+        loaded.is_empty(),
+        "snapshotted run with no bindings must not fall back to live bindings"
+    );
+    // Legacy runs (flag cleared) still fall back, proving the flag is
+    // what gates the fallback.
+    sqlx::query(
+        "UPDATE workflow_runs SET llm_providers_snapshotted = false \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(alice.tenant_id)
+    .bind(run.id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let loaded = store
+        .load_execution_connections(alice.tenant_id, Some(wf), run.id.as_uuid())
+        .await
+        .unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, conn_id);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn pg_llm_schema_tightenings(pool: PgPool) {
     let store = PgStore::new(pool.clone());
     let alice = seed_owner(&store, "111", "alice").await;

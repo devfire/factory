@@ -343,8 +343,10 @@ pub trait LlmProviderStore: Send + Sync + 'static {
 
     /// Execution-plane load for the worker (issue #52 Phase 2): full rows
     /// (including ciphertext) from the run's creation-time snapshot;
-    /// legacy saved-workflow runs without a snapshot fall back to the
-    /// workflow's live bindings. Tenant-scoped by
+    /// only legacy pre-snapshot saved-workflow runs
+    /// (`llm_providers_snapshotted = false`) fall back to the workflow's
+    /// live bindings — snapshotted runs never do (issue #83).
+    /// Tenant-scoped by
     /// construction — the worker plane is trusted and carries no user
     /// session, so the tenant id comes from the claimed run row, never
     /// from client input. No caching: callers load at task start.

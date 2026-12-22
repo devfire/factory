@@ -185,6 +185,9 @@ pub struct ScheduleRetryTransition {
     /// Active harness time before the failure, in whole seconds (rounded
     /// up); charged against the run so retries consume `max_active_seconds`.
     pub active_seconds_delta: u64,
+    /// Per-connection known spend debited alongside the run debit
+    /// (issue #83); empty for env-global spend and pre-proxy failures.
+    pub llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 /// Counts of state transitions performed during a lock-free maintenance sweep.

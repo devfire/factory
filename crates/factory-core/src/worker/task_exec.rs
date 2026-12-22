@@ -118,6 +118,7 @@ pub(super) async fn execute_dsl_task_state(
             CostUsd::ZERO,
             0,
             deps.clock.now(),
+            Vec::new(),
         )
         .await;
     }
@@ -192,6 +193,7 @@ pub(super) async fn execute_dsl_task_state(
                 CostUsd::ZERO,
                 0,
                 deps.clock.now(),
+                Vec::new(),
             )
             .await;
         }
@@ -203,6 +205,11 @@ pub(super) async fn execute_dsl_task_state(
     // harness-error path (retryable transient vs non-retryable decrypt /
     // config errors); the heartbeater is already running at this point.
     let mut req = req;
+    // Fail closed (issue #83): an OmpYolo task on a worker without LLM
+    // execution deps must never fall through to deployment-global env
+    // keys — especially when it pins `llm_provider_ref`. `build_worker`
+    // always wires execution deps now; this is the defence in depth for
+    // any other construction path.
     let credential_error = match (&deps.llm, &req.command) {
         (
             Some(llm),
@@ -222,17 +229,39 @@ pub(super) async fn execute_dsl_task_state(
             .await
             {
                 Ok((offers, clamp)) => {
-                    req.llm_credentials = offers;
-                    if let (Some(clamp), HarnessCommand::OmpYolo { max_cost_usd, .. }) =
-                        (clamp, &mut req.command)
-                    {
-                        *max_cost_usd = (*max_cost_usd).min(clamp);
+                    if llm_provider_ref.is_some() && offers.is_empty() {
+                        Some(HarnessError::new(HarnessErrorKind::LaunchFailed {
+                            message: format!(
+                                "pinned llm_provider_ref `{}` could not be resolved to a usable tenant connection; refusing to bill deployment-global env keys",
+                                llm_provider_ref.as_deref().unwrap_or_default()
+                            ),
+                            retryable: false,
+                        }))
+                    } else {
+                        req.llm_credentials = offers;
+                        if let (Some(clamp), HarnessCommand::OmpYolo { max_cost_usd, .. }) =
+                            (clamp, &mut req.command)
+                        {
+                            *max_cost_usd = (*max_cost_usd).min(clamp);
+                        }
+                        None
                     }
-                    None
                 }
                 Err(herr) => Some(herr),
             }
         }
+        // Only pinned tasks fail closed here: unpinned tasks may
+        // legitimately run on explicitly-trusted deployment-global env
+        // keys (`FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true`), which is
+        // the harness's env-fill path, not a silent fallback.
+        (None, HarnessCommand::OmpYolo {
+            llm_provider_ref: Some(_),
+            ..
+        }) => Some(HarnessError::new(HarnessErrorKind::LaunchFailed {
+            message: "task pins llm_provider_ref but this worker has no LLM execution deps (no decryption ring / provider store); refusing to bill deployment-global env keys"
+                .to_owned(),
+            retryable: false,
+        })),
         _ => None,
     };
 
@@ -390,8 +419,16 @@ async fn handle_harness_error(
         .await?;
 
     if shutdown_cancelled
-        && handle_shutdown_cancellation(deps, claimed, &ctx, attempt, observed_cost, finished_at)
-            .await?
+        && handle_shutdown_cancellation(
+            deps,
+            claimed,
+            &ctx,
+            attempt,
+            observed_cost,
+            herr.observed_llm_debits().to_vec(),
+            finished_at,
+        )
+        .await?
     {
         return Ok(());
     }
@@ -419,6 +456,7 @@ async fn handle_harness_error(
             error_code: "HarnessError",
             message: herr.to_string(),
             cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
+            llm_debits: herr.observed_llm_debits().to_vec(),
             retry_policy,
             allow_catch: safe_to_repeat,
             terminal_status,
@@ -438,6 +476,7 @@ async fn handle_shutdown_cancellation(
     ctx: &OutcomeContext<'_>,
     attempt: &TaskAttempt,
     observed_cost: Option<CostUsd>,
+    observed_debits: Vec<(uuid::Uuid, CostUsd)>,
     finished_at: DateTime<Utc>,
 ) -> Result<bool, StoreError> {
     info!(
@@ -458,6 +497,7 @@ async fn handle_shutdown_cancellation(
                     message: "worker shut down mid-task; requeued for reclaim".to_owned(),
                     cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
                     active_seconds_delta: ctx.active_delta,
+                    llm_debits: observed_debits.clone(),
                 },
                 finished_at,
             )
@@ -474,6 +514,7 @@ async fn handle_shutdown_cancellation(
             observed_cost.unwrap_or(CostUsd::ZERO),
             ctx.active_delta,
             finished_at,
+            observed_debits,
         )
         .await?;
         return Ok(true);

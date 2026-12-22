@@ -703,6 +703,7 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
                 message: "boom".to_owned(),
                 cost_delta_usd: cost,
                 active_seconds_delta: 5,
+                llm_debits: Vec::new(),
             },
             t0,
         )

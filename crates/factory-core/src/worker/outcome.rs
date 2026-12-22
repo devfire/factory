@@ -41,6 +41,10 @@ pub(super) struct TaskFailure<'a> {
     pub(super) error_code: &'a str,
     pub(super) message: String,
     pub(super) cost_delta_usd: CostUsd,
+    /// Per-connection spend (issue #83): debited on retry, catch, and
+    /// terminal-fail paths alike, so a failed attempt is never free
+    /// against any connection's spend ceiling.
+    pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
     pub(super) retry_policy: Option<RetryPolicy>,
     pub(super) allow_catch: bool,
     pub(super) terminal_status: TaskStatus,
@@ -79,6 +83,7 @@ pub(super) async fn route_task_failure(
                         message: failure.message,
                         cost_delta_usd: failure.cost_delta_usd,
                         active_seconds_delta: ctx.active_delta,
+                        llm_debits: failure.llm_debits.clone(),
                     },
                     ctx.now,
                 )
@@ -98,6 +103,7 @@ pub(super) async fn route_task_failure(
                 error_code: failure.error_code,
                 message: failure.message,
                 cost_delta_usd: failure.cost_delta_usd,
+                llm_debits: failure.llm_debits.clone(),
                 evidence: failure.evidence,
             },
         )
@@ -112,6 +118,7 @@ pub(super) async fn route_task_failure(
         failure.cost_delta_usd,
         ctx.active_delta,
         ctx.now,
+        failure.llm_debits,
     )
     .await
 }
@@ -123,6 +130,7 @@ pub(super) struct CatchTransition<'a> {
     pub(super) error_code: &'a str,
     pub(super) message: String,
     pub(super) cost_delta_usd: CostUsd,
+    pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
     pub(super) evidence: Option<FailureEvidence<'a>>,
 }
 
@@ -154,6 +162,7 @@ pub(super) async fn fail_claimed_on_permanent(
     active_seconds_delta: u64,
     now: DateTime<Utc>,
     err: StoreError,
+    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 ) -> Result<(), StoreError> {
     if !is_permanent_transition_error(&err) {
         return Err(err);
@@ -176,6 +185,7 @@ pub(super) async fn fail_claimed_on_permanent(
         cost_delta_usd,
         active_seconds_delta,
         now,
+        llm_debits,
     )
     .await
 }
@@ -226,6 +236,7 @@ pub(super) async fn handle_task_outcome(
                 error_code,
                 message,
                 cost_delta_usd: cost_delta,
+                llm_debits: outcome.llm_provider_costs.clone(),
                 retry_policy: dsl_exec::matching_retry_policy(&ctx.task_state.retry, error_code),
                 allow_catch: true,
                 terminal_status: TaskStatus::Failed,
@@ -266,6 +277,7 @@ pub(super) async fn handle_task_outcome(
                 ctx.active_delta,
                 ctx.now,
                 err.into(),
+                llm_debits.clone(),
             )
             .await;
         }
@@ -296,6 +308,7 @@ pub(super) async fn handle_task_outcome(
                 ctx.active_delta,
                 ctx.now,
                 err,
+                llm_debits.clone(),
             )
             .await;
         }
@@ -344,6 +357,7 @@ pub(super) async fn transition_to_catch(
                     ctx.active_delta,
                     ctx.now,
                     err.into(),
+                    catch.llm_debits.clone(),
                 )
                 .await;
             }
@@ -378,6 +392,7 @@ pub(super) async fn transition_to_catch(
                 ctx.active_delta,
                 ctx.now,
                 err,
+                catch.llm_debits.clone(),
             )
             .await;
         }
@@ -392,7 +407,7 @@ pub(super) async fn transition_to_catch(
             cost_delta_usd: catch.cost_delta_usd,
             active_seconds_delta: ctx.active_delta,
             next,
-            llm_debits: Vec::new(),
+            llm_debits: catch.llm_debits,
         },
         ctx.now,
     )
@@ -441,6 +456,7 @@ pub(super) async fn fail_claimed(
     cost_delta_usd: CostUsd,
     active_seconds_delta: u64,
     now: DateTime<Utc>,
+    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 ) -> Result<(), StoreError> {
     store
         .fail_task_fenced(
@@ -451,7 +467,7 @@ pub(super) async fn fail_claimed(
                 message,
                 cost_delta_usd,
                 active_seconds_delta,
-                llm_debits: Vec::new(),
+                llm_debits,
             },
             now,
         )

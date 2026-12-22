@@ -432,6 +432,17 @@ impl PgStore {
             .await?;
         self.insert_run_llm_providers_tx(&mut tx, auth.tenant_id, run_id, &validated, now)
             .await?;
+        // This attach is the run's snapshot: mark it so execution never
+        // falls back to a workflow's live bindings afterwards (issue #83).
+        sqlx::query(
+            "UPDATE workflow_runs SET llm_providers_snapshotted = true \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(auth.tenant_id)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
         tx.commit().await.map_err(map_sqlx_err)
     }
 
@@ -467,10 +478,14 @@ impl PgStore {
     /// the run's creation-time snapshot (`run_llm_providers`). Saved-workflow
     /// runs snapshot their bindings at creation, so a later admin rebind
     /// cannot switch an in-flight run's billing. Runs created before
-    /// snapshotting existed have no snapshot rows and fall back to the
-    /// workflow's live bindings. Tenant-scoped by construction; callers
-    /// pass the claimed run's tenant. No caching — workers call this at
-    /// every task start.
+    /// snapshotting existed (`llm_providers_snapshotted = false`) have no
+    /// snapshot and fall back to the workflow's live bindings; snapshotted
+    /// runs never fall back — including when the snapshot is empty (a run
+    /// created with no bindings, or whose snapshotted provider was deleted
+    /// and cascaded) — so an in-flight run cannot silently switch billing
+    /// to newly bound providers (issue #83). Tenant-scoped by construction;
+    /// callers pass the claimed run's tenant. No caching — workers call
+    /// this at every task start.
     pub(crate) async fn load_execution_connections_impl(
         &self,
         tenant_id: Uuid,
@@ -480,6 +495,18 @@ impl PgStore {
         let snapshot = fetch_run_connections(&self.pool, tenant_id, run_id).await?;
         if !snapshot.is_empty() {
             return Ok(snapshot);
+        }
+        let snapshotted: Option<bool> = sqlx::query_scalar(
+            "SELECT llm_providers_snapshotted FROM workflow_runs \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if snapshotted.unwrap_or(false) {
+            return Ok(Vec::new());
         }
         let Some(workflow_id) = workflow_id else {
             return Ok(Vec::new());
