@@ -6,6 +6,7 @@ use askama::Template;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
+use factory_core::error::StoreError;
 use factory_core::identity::{DevicePoll, NewAuthRequest, NewDeviceCode, NewSession, SessionKind};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
@@ -457,7 +458,10 @@ pub struct TenantSwitchForm {
 }
 
 /// `POST /auth/tenant/switch` — rotates the caller's session onto another of
-/// their tenants (Bearer CLI or browser cookie). Returns the new raw token.
+/// their tenants (Bearer CLI or browser cookie). Browser callers must present
+/// the session-bound `X-CSRF-Token` and receive the rotated session solely
+/// via `Set-Cookie` (never in the JSON body, which would defeat `HttpOnly`);
+/// the raw token is returned in JSON only for `SessionKind::Cli`.
 pub async fn tenant_switch(
     State(auth): State<AuthState>,
     peer: MaybeConnectInfo,
@@ -476,6 +480,27 @@ pub async fn tenant_switch(
     else {
         return device_error(StatusCode::NOT_FOUND, "tenant not found");
     };
+    // Recompute the old token hash from whichever credential was presented.
+    let old_hash = if let Some(raw) = extract_bearer_token(&headers) {
+        hash_session_token(&raw)
+    } else if let Some(session_id) = cookie_session_id(&headers) {
+        hash_session_token(&session_id)
+    } else {
+        return device_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    // Browser sessions are ambient credentials (the `HttpOnly` cookie rides
+    // along on cross-site requests), so the synchronizer CSRF token bound
+    // to the old session is required before any state change. CLI (Bearer)
+    // callers are not ambient and are exempt.
+    if record.kind == SessionKind::Browser {
+        let provided = headers
+            .get("x-csrf-token")
+            .and_then(|v| v.to_str().ok());
+        let expected = csrf_token_for(old_hash.as_str());
+        if !provided.is_some_and(|candidate| tokens_match(&expected, candidate)) {
+            return device_error(StatusCode::FORBIDDEN, "CSRF validation failed.");
+        }
+    }
     let now = auth.clock.now();
     let Some(expires_at) = session_expiry(now) else {
         return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
@@ -489,27 +514,31 @@ pub async fn tenant_switch(
         expires_at,
         created_at: now,
     };
-    // Recompute the old token hash from whichever credential was presented.
-    let old_hash = if let Some(raw) = extract_bearer_token(&headers) {
-        hash_session_token(&raw)
-    } else if let Some(session_id) = cookie_session_id(&headers) {
-        hash_session_token(&session_id)
-    } else {
-        return device_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    };
     if let Err(err) = auth
         .identity_store
         .rotate_session(&old_hash, &new_session, now)
         .await
     {
-        return device_error(StatusCode::BAD_REQUEST, &err.to_string());
+        tracing::error!(error = %err, "tenant switch rotate_session failed");
+        return if matches!(err, StoreError::Forbidden { .. }) {
+            device_error(StatusCode::FORBIDDEN, "forbidden")
+        } else {
+            device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+        };
     }
-    let mut res = Json(serde_json::json!({
-        "access_token": raw_token,
+    let mut body = serde_json::json!({
         "tenant_slug": tenant.slug,
         "expires_in": SESSION_MAX_AGE_SECS,
-    }))
-    .into_response();
+    });
+    if record.kind == SessionKind::Cli
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert(
+            "access_token".to_owned(),
+            serde_json::Value::String(raw_token.clone()),
+        );
+    }
+    let mut res = Json(body).into_response();
     if record.kind == SessionKind::Browser {
         append_cookie(
             &mut res,
