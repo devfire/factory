@@ -13,11 +13,11 @@ use axum::extract::{Request, State};
 use axum::http::header;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use factory_core::error::StoreError;
 use factory_core::identity::{
     AuthContext, ExternalMembership, ExternalRole, GroupSync, IdentityStore, SessionKind,
     TenantRole,
 };
-use factory_core::error::StoreError;
 use factory_core::ids::Sha256Hex;
 
 use crate::ApiState;
@@ -186,8 +186,7 @@ pub async fn require_bearer_auth(
         Ok(None) => ApiError::unauthorized("invalid or expired session token").into_response(),
         Err(err) => {
             tracing::error!(error = %err, "identity store failure resolving bearer session");
-            ApiError::service_unavailable("identity store unavailable; retry later")
-                .into_response()
+            ApiError::service_unavailable("identity store unavailable; retry later").into_response()
         }
     }
 }
@@ -279,10 +278,12 @@ mod tests {
             let resolved = resolve_bearer_session(&store, raw, now).await.unwrap();
             assert_eq!(resolved.is_some(), expected, "{raw}");
         }
-        assert!(resolve_bearer_session(&store, "nope", now)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            resolve_bearer_session(&store, "nope", now)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

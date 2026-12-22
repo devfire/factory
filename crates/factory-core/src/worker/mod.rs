@@ -196,11 +196,7 @@ impl Worker {
             let claim = self
                 .deps
                 .store
-                .claim_next_task(
-                    &self.deps.config.worker_id,
-                    self.deps.config.lease_ttl,
-                    now,
-                )
+                .claim_next_task(&self.deps.config.worker_id, self.deps.config.lease_ttl, now)
                 .await;
             match claim {
                 Ok(Some(claimed)) => {

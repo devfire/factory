@@ -85,9 +85,7 @@ pub async fn enroll_llm_provider(
         }
     }
     if json_contains_nul(&config) {
-        return Err(ApiError::unprocessable(
-            "config must not contain NUL bytes",
-        ));
+        return Err(ApiError::unprocessable("config must not contain NUL bytes"));
     }
     enrollment
         .validate_config(&config)

@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -228,7 +228,8 @@ impl LoginRateLimiter {
             .fetch_add(1, Ordering::Relaxed)
             .is_multiple_of(CLEANUP_INTERVAL)
         {
-            attempts.retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(60));
+            attempts
+                .retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(60));
         }
         if !attempts.contains_key(key) && attempts.len() >= MAX_TRACKED_IPS {
             // Evict one arbitrary entry so a new IP is still tracked without
@@ -280,7 +281,9 @@ pub(crate) fn client_ip(req: &Request, trusted_proxy_cidrs: &[IpCidr]) -> String
             return ip.to_string();
         }
     }
-    forwarded.first().map_or_else(|| peer.to_string(), ToString::to_string)
+    forwarded
+        .first()
+        .map_or_else(|| peer.to_string(), ToString::to_string)
 }
 
 pub(crate) async fn login_rate_limit(

@@ -41,8 +41,7 @@ impl FactoryClient {
         // `log_id` is caller-supplied: never interpolate it into the URL
         // string, where `../`, `?`, or `#` would traverse or inject a
         // query/fragment. Push it as a single (percent-encoded) segment.
-        if log_id.is_empty() || log_id == ".." || log_id == "." || log_id.contains(['/', '\\'])
-        {
+        if log_id.is_empty() || log_id == ".." || log_id == "." || log_id.contains(['/', '\\']) {
             return Err(ClientError::InvalidUrl(format!(
                 "log_id must be a single non-empty path segment, got `{log_id}`"
             )));

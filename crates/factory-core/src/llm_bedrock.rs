@@ -152,7 +152,9 @@ impl BedrockConfig {
         // make this infallible; an unexpected host is a programming
         // error, never a value to send credentials to.
         debug_assert_eq!(
-            Url::parse(&base).ok().and_then(|u| u.host_str().map(str::to_owned)),
+            Url::parse(&base)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned)),
             Some(format!("bedrock-runtime.{}.{suffix}", self.region)),
             "bedrock runtime host derivation"
         );
@@ -581,11 +583,23 @@ mod tests {
         });
         assert!(BedrockConfig::parse(&empty_external).is_err());
         // Region smuggling attempts are rejected by the newtype.
-        for region in ["us-east-1.evil.com", "us-east-1@evil.com", "a/b", "us#1", "US-EAST-1"] {
+        for region in [
+            "us-east-1.evil.com",
+            "us-east-1@evil.com",
+            "a/b",
+            "us#1",
+            "US-EAST-1",
+        ] {
             assert!(AwsRegion::parse(region).is_err(), "region {region}");
         }
-        assert_eq!(AwsRegion::parse("cn-north-1").unwrap().dns_suffix(), "amazonaws.com.cn");
-        assert_eq!(AwsRegion::parse("eu-west-1").unwrap().dns_suffix(), "amazonaws.com");
+        assert_eq!(
+            AwsRegion::parse("cn-north-1").unwrap().dns_suffix(),
+            "amazonaws.com.cn"
+        );
+        assert_eq!(
+            AwsRegion::parse("eu-west-1").unwrap().dns_suffix(),
+            "amazonaws.com"
+        );
     }
 
     #[test]
@@ -624,7 +638,12 @@ mod tests {
         let creds = AwsCallerCredentials::new("AKIDEXAMPLE", "secret", None);
         let now = Utc.with_ymd_and_hms(2015, 8, 30, 12, 36, 0).unwrap();
         let headers = sigv4_sign_headers("GET", &url, &[], b"", &creds, "us-east-1", "iam", now);
-        let auth = headers.iter().find(|(n, _)| n == "authorization").unwrap().1.clone();
+        let auth = headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .unwrap()
+            .1
+            .clone();
         assert!(auth.contains("SignedHeaders=host;"), "{auth}");
     }
 

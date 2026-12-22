@@ -90,7 +90,9 @@ impl IpCidr {
             }
             None => (value.trim(), None),
         };
-        let ip: IpAddr = addr.parse().map_err(|_| IpCidrParseError(value.to_owned()))?;
+        let ip: IpAddr = addr
+            .parse()
+            .map_err(|_| IpCidrParseError(value.to_owned()))?;
         let ip = normalize_ip(ip);
         let max_prefix = match ip {
             IpAddr::V4(_) => 32,
@@ -436,19 +438,27 @@ mod tests {
         assert!(!v6.contains(&"2001:db9::1".parse().unwrap()));
 
         // Bare address is a host route; host bits are masked off.
-        assert!(IpCidr::parse("192.168.1.1")
-            .unwrap()
-            .contains(&"192.168.1.1".parse().unwrap()));
-        assert!(!IpCidr::parse("192.168.1.1")
-            .unwrap()
-            .contains(&"192.168.1.2".parse().unwrap()));
-        assert!(IpCidr::parse("10.1.2.3/8")
-            .unwrap()
-            .contains(&"10.9.9.9".parse().unwrap()));
+        assert!(
+            IpCidr::parse("192.168.1.1")
+                .unwrap()
+                .contains(&"192.168.1.1".parse().unwrap())
+        );
+        assert!(
+            !IpCidr::parse("192.168.1.1")
+                .unwrap()
+                .contains(&"192.168.1.2".parse().unwrap())
+        );
+        assert!(
+            IpCidr::parse("10.1.2.3/8")
+                .unwrap()
+                .contains(&"10.9.9.9".parse().unwrap())
+        );
         // /0 matches any address of the same family.
-        assert!(IpCidr::parse("0.0.0.0/0")
-            .unwrap()
-            .contains(&"203.0.113.1".parse().unwrap()));
+        assert!(
+            IpCidr::parse("0.0.0.0/0")
+                .unwrap()
+                .contains(&"203.0.113.1".parse().unwrap())
+        );
         // IPv4-mapped IPv6 compares as IPv4.
         assert!(v4.contains(&"::ffff:10.0.0.5".parse().unwrap()));
     }

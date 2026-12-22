@@ -451,14 +451,8 @@ fn resolve_provider_configs(
             // built from it and its host is verified to be exactly the
             // expected Bedrock Runtime host before any signed request.
             let expected_hosts = [
-                format!(
-                    "bedrock-runtime.{}.amazonaws.com",
-                    federated.region
-                ),
-                format!(
-                    "bedrock-runtime.{}.amazonaws.com.cn",
-                    federated.region
-                ),
+                format!("bedrock-runtime.{}.amazonaws.com", federated.region),
+                format!("bedrock-runtime.{}.amazonaws.com.cn", federated.region),
             ];
             match url::Url::parse(&format!(
                 "https://bedrock-runtime.{}.{}",
@@ -466,9 +460,9 @@ fn resolve_provider_configs(
                 federated.region.dns_suffix()
             )) {
                 Ok(upstream_base)
-                    if upstream_base
-                        .host_str()
-                        .is_some_and(|host| expected_hosts.iter().any(|expected| expected == host)) =>
+                    if upstream_base.host_str().is_some_and(|host| {
+                        expected_hosts.iter().any(|expected| expected == host)
+                    }) =>
                 {
                     merged.push((
                         ProviderConfig {
@@ -1725,7 +1719,10 @@ mod tests {
         assert!(args.contains(&"--clearenv"));
         // /etc/ssl is never bound whole (that would expose /etc/ssl/private);
         // only the public CA bundle files are.
-        assert!(!args.contains(&"/etc/ssl"), "whole /etc/ssl bound: {args:?}");
+        assert!(
+            !args.contains(&"/etc/ssl"),
+            "whole /etc/ssl bound: {args:?}"
+        );
         if Path::new("/etc/ssl/certs").exists() {
             assert!(
                 args.windows(3)

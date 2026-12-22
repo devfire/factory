@@ -110,10 +110,7 @@ where
 
 /// Reads an already-open file with a strict `max_bytes` cap (`MAX + 1`
 /// read, rejecting oversize files instead of truncating).
-fn read_bounded_from_file(
-    file: File,
-    max_bytes: usize,
-) -> Result<Vec<u8>, BoundedReadError> {
+fn read_bounded_from_file(file: File, max_bytes: usize) -> Result<Vec<u8>, BoundedReadError> {
     if !file.metadata().map_err(|_| BoundedReadError::Io)?.is_file() {
         return Err(BoundedReadError::Io);
     }
@@ -155,7 +152,10 @@ fn normal_components(rel: &RelativeArtifactPath) -> Option<Vec<std::ffi::OsStrin
     for component in rel.as_path().components() {
         match component {
             Component::Normal(name) => components.push(name.to_os_string()),
-            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
                 return None;
             }
         }
@@ -173,15 +173,19 @@ fn normal_components(rel: &RelativeArtifactPath) -> Option<Vec<std::ffi::OsStrin
 /// sandbox) cannot redirect the open outside `base_dir` between check and
 /// use (no canonicalize-then-open TOCTOU).
 fn open_base_dir(base_dir: &Path) -> Result<OwnedFd, DomainError> {
-    let canonical = std::fs::canonicalize(base_dir)
-        .map_err(|_| DomainError::InvalidArtifactPath { path: String::new() })?;
+    let canonical =
+        std::fs::canonicalize(base_dir).map_err(|_| DomainError::InvalidArtifactPath {
+            path: String::new(),
+        })?;
     openat(
         nix::fcntl::AT_FDCWD,
         &canonical,
         OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|_| DomainError::InvalidArtifactPath { path: String::new() })
+    .map_err(|_| DomainError::InvalidArtifactPath {
+        path: String::new(),
+    })
 }
 
 /// Opens the parent directory of `components` beneath `base_dir`, one

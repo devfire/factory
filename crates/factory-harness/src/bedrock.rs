@@ -328,11 +328,15 @@ mod tests {
             <SessionToken>tokenvalue</SessionToken>\
             <Expiration>2026-12-19T04:00:00Z</Expiration>\
             </Credentials></AssumeRoleResult></AssumeRoleResponse>";
-        let cred = parse_assume_role_xml(xml, AwsRegion::parse("eu-west-1").unwrap(), "conn-1").unwrap();
+        let cred =
+            parse_assume_role_xml(xml, AwsRegion::parse("eu-west-1").unwrap(), "conn-1").unwrap();
         assert_eq!(cred.access_key_id, "ASIAEXAMPLE");
         assert_eq!(cred.region.as_str(), "eu-west-1");
         assert_eq!(cred.secret_values().len(), 2);
-        assert!(parse_assume_role_xml("<x/>", AwsRegion::parse("eu-west-1").unwrap(), "conn-1").is_err());
+        assert!(
+            parse_assume_role_xml("<x/>", AwsRegion::parse("eu-west-1").unwrap(), "conn-1")
+                .is_err()
+        );
     }
 
     #[test]

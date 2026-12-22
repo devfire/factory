@@ -75,8 +75,7 @@ pub(super) async fn execute_dsl_task_state(
         deps.config.lease_ttl,
         exec_cancel.clone(),
     );
-    let step_timeout =
-        effective_step_timeout(claimed, deps.config.step_timeout, deps.clock.now());
+    let step_timeout = effective_step_timeout(claimed, deps.config.step_timeout, deps.clock.now());
     if step_timeout.is_zero() {
         match deps
             .store
