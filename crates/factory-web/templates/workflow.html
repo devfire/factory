@@ -36,7 +36,7 @@
       {% endif %}
 
       {% if !description.is_empty() %}
-      <section class="table-card"><div class="detail-sub">{{ description }}</div></section>
+      <section class="table-card"><div class="table-toolbar"><div class="detail-sub">{{ description }}</div></div></section>
       {% endif %}
 
       <section class="kpi-grid" aria-label="Workflow summary">
@@ -59,16 +59,16 @@
       </section>
 
       <section class="table-card" aria-label="Workflow definition">
-        <div class="detail-sub">SHA-256: <code class="font-mono">{{ sha256 }}</code></div>
+        <div class="table-toolbar"><div class="detail-sub">SHA-256: <code class="font-mono">{{ sha256 }}</code></div></div>
         {% if !revisions.is_empty() %}
-        <div class="detail-sub" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <div class="table-toolbar"><div class="detail-sub" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <span>Revisions:</span>
           {% if let Some(id) = workflow_id %}
             {% for r in revisions %}
             <a class="btn {% if r.active %}btn-primary{% else %}btn-ghost{% endif %}" href="/ui/workflows/{{ id }}?revision={{ r.revision }}" title="{{ r.created_by }} · {{ r.created }} · {{ r.sha_short }}">r{{ r.revision }}</a>
             {% endfor %}
           {% endif %}
-        </div>
+        </div></div>
         {% endif %}
       </section>
 
