@@ -116,6 +116,10 @@ pub async fn download_artifact(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; sandbox"),
     );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     if let Ok(val) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, val);
     }
@@ -128,7 +132,7 @@ pub async fn download_artifact(
 
 /// Extracts the final path component and strips quotes, backslashes, CR/LF, and non-ASCII/control
 /// bytes so `Content-Disposition: attachment; filename="..."` cannot be injected.
-pub(crate) fn sanitize_disposition_filename(logical_path: &str) -> String {
+pub fn sanitize_disposition_filename(logical_path: &str) -> String {
     let base = logical_path
         .rsplit(['/', '\\'])
         .next()

@@ -44,8 +44,13 @@ impl SafeScriptJson {
     pub fn from_value<T: Serialize>(value: &T) -> Result<Self, ApiError> {
         let raw = serde_json::to_string(value)
             .map_err(|_| internal_error("failed to serialize editor payload"))?;
+        // Escape `<`, `>`, `&` so `<!--` cannot enter the script-data
+        // double-escaped state (WHATWG HTML5 §13.2.5.17–19) and corrupt the
+        // DOM / break out of the `<script>` block, plus U+2028/2029.
         Ok(Self(
-            raw.replace("</", "<\\/")
+            raw.replace('&', "\\u0026")
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e")
                 .replace('\u{2028}', "\\u2028")
                 .replace('\u{2029}', "\\u2029"),
         ))

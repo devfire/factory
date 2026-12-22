@@ -185,22 +185,34 @@ pub(crate) async fn login_rate_limit(
 
 pub(crate) async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let csp = csp_for_request(req.headers());
+    let is_https = auth::request_is_https(req.headers());
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     // `csp` interpolates only a numeric port into fixed literals, so it is
     // always a valid header value; fall back to the strict policy if not.
+    // `or_insert` preserves stricter handler-set policies (e.g. downloads
+    // serving `default-src 'none'; sandbox` / `private, no-store`, static
+    // assets serving `no-cache`) instead of overwriting them.
     let csp_value = HeaderValue::try_from(csp.as_ref())
         .unwrap_or_else(|_| HeaderValue::from_static(STRICT_UI_CSP));
-    headers.insert(CSP_HEADER.clone(), csp_value);
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        X_CONTENT_TYPE_OPTIONS.clone(),
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        REFERRER_POLICY.clone(),
-        HeaderValue::from_static("no-referrer"),
-    );
+    headers.entry(CSP_HEADER.clone()).or_insert(csp_value);
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS.clone())
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(REFERRER_POLICY.clone())
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    if is_https {
+        headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert_with(|| HeaderValue::from_static("max-age=31536000; includeSubDomains"));
+    }
     res
 }
 

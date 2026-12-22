@@ -305,7 +305,7 @@ pub async fn device_token(
 
 /// Percent-encodes everything outside the RFC 3986 unreserved set, for
 /// embedding a path+query as a single query parameter value.
-fn percent_encode(input: &str) -> String {
+pub(crate) fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {

@@ -17,6 +17,7 @@ use factory_core::ports::Clock;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 /// Name of the `HttpOnly` cookie carrying the UI session.
 pub const SESSION_COOKIE: &str = "factory_session";
@@ -61,12 +62,10 @@ struct LoginTemplate {
 pub struct CsrfToken(pub String);
 
 pub(crate) fn render_login(error: bool, next: &str, status: StatusCode) -> Response {
-    match (LoginTemplate {
-        error,
-        next: next.to_owned(),
-    })
-    .render()
-    {
+    // Sanitize to a same-origin UI path and percent-encode so `&`/`#` in a
+    // query/fragment cannot mangle the `?next=` parameter in login.html.
+    let next = crate::oauth::percent_encode(&safe_next(Some(next)));
+    match (LoginTemplate { error, next }).render() {
         Ok(html) => (status, Html(html)).into_response(),
         Err(_) => (status, "Sign in to continue.").into_response(),
     }
@@ -84,8 +83,7 @@ pub fn csrf_token_for(token: &str) -> String {
 
 /// Constant-time equality so token checks do not leak prefix matches.
 pub(crate) fn tokens_match(expected: &str, provided: &str) -> bool {
-    let (a, b) = (expected.as_bytes(), provided.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    expected.as_bytes().ct_eq(provided.as_bytes()).into()
 }
 
 /// True when `provided` matches the session-bound [`CsrfToken`] extension
@@ -155,18 +153,25 @@ pub(crate) fn clear_state_cookie_value(secure: bool) -> String {
 }
 
 pub(crate) fn cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in raw.split(';') {
-        let Some(value) = pair
-            .trim()
-            .strip_prefix(name)
-            .and_then(|rest| rest.strip_prefix('='))
-        else {
-            continue;
-        };
-        let value = value.trim();
-        return (!value.is_empty() && value.len() <= 128 && value.is_ascii())
-            .then(|| value.to_owned());
+    // `get_all`: cookies may be split across multiple Cookie headers (HTTP/2).
+    for raw in headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+    {
+        for pair in raw.split(';') {
+            let Some(value) = pair
+                .trim()
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('='))
+            else {
+                continue;
+            };
+            let value = value.trim();
+            if !value.is_empty() && value.len() <= 128 && value.is_ascii() {
+                return Some(value.to_owned());
+            }
+        }
     }
     None
 }
@@ -341,6 +346,10 @@ pub async fn logout(
     {
         res.headers_mut().insert(header::SET_COOKIE, cookie);
     }
+    append_cookie(
+        &mut res,
+        &clear_state_cookie_value(request_is_https(&headers)),
+    );
     res
 }
 

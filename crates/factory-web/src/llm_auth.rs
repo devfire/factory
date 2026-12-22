@@ -305,6 +305,23 @@ pub async fn callback(
     if consumed.provider_kind.as_str() != kind {
         return fail(StatusCode::BAD_REQUEST, "Provider kind mismatch.");
     }
+    // Fail closed: credentials are only persisted for a live browser session
+    // matching the auth request's user/tenant (the consume step already
+    // re-verified still-admin membership in the store). Never synthesize
+    // an admin context for a missing/mismatched session.
+    let context = match authenticate_request(&headers, &auth).await {
+        Some((ctx, _))
+            if ctx.user_id == consumed.user_id && ctx.tenant_id == consumed.tenant_id =>
+        {
+            ctx
+        }
+        _ => {
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                "Login session expired or no longer authorized.",
+            );
+        }
+    };
     let Some(enrollment) = auth.llm_enrollments.get(consumed.provider_kind.as_str()) else {
         return fail(StatusCode::BAD_GATEWAY, "Provider enrollment unavailable.");
     };
@@ -319,22 +336,6 @@ pub async fn callback(
             tracing::warn!(error = %err, "llm provider exchange failed");
             return fail(StatusCode::UNAUTHORIZED, "Provider login failed.");
         }
-    };
-    // Prefer the live browser session's context for actor columns; the
-    // consume step already re-verified still-admin membership.
-    let context = match authenticate_request(&headers, &auth).await {
-        Some((ctx, _))
-            if ctx.user_id == consumed.user_id && ctx.tenant_id == consumed.tenant_id =>
-        {
-            ctx
-        }
-        _ => AuthContext {
-            user_id: consumed.user_id,
-            tenant_id: consumed.tenant_id,
-            tenant_slug: String::new(),
-            role: factory_core::identity::TenantRole::Admin,
-            login: String::new(),
-        },
     };
     let persisted = persist_minted(store, sealer, &context, &consumed, minted, now).await;
     if let Err(err) = persisted {

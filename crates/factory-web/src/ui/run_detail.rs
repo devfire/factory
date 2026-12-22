@@ -216,6 +216,12 @@ pub(crate) async fn artifact_detail(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
+        let filename = factory_api::handlers::artifacts::sanitize_disposition_filename(
+            &artifact.logical_path.as_str(),
+        );
+        if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+            headers.insert(header::CONTENT_DISPOSITION, val);
+        }
         return Ok(response);
     }
 
