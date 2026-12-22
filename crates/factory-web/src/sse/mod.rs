@@ -7,4 +7,4 @@ mod test_support;
 
 pub use lists::{stream_runs, stream_workflows};
 pub use run_events::{SseEventsQuery, stream_run_events};
-pub(crate) use stream_loop::MAX_SSE_CONNECTIONS;
+pub use stream_loop::SseQuota;

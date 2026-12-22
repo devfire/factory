@@ -57,6 +57,7 @@ pub(crate) struct FakeStore {
     pub(crate) state: Mutex<FakeState>,
     pub(crate) list_runs_calls: AtomicUsize,
     pub(crate) list_workflows_calls: AtomicUsize,
+    pub(crate) count_snapshot_shas_calls: AtomicUsize,
 }
 
 impl FakeStore {
@@ -71,6 +72,7 @@ impl FakeStore {
             }),
             list_runs_calls: AtomicUsize::new(0),
             list_workflows_calls: AtomicUsize::new(0),
+            count_snapshot_shas_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -188,6 +190,24 @@ impl RunStore for FakeStore {
         let state = self.state.lock().unwrap();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(state.runs.iter().take(limit).cloned().collect())
+    }
+    async fn count_distinct_inline_snapshot_shas(
+        &self,
+        _auth: &AuthContext,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        self.count_snapshot_shas_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let state = self.state.lock().unwrap();
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let distinct = state
+            .runs
+            .iter()
+            .take(limit)
+            .filter(|r| r.workflow_id.is_none())
+            .map(|r| r.workflow_sha256.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        Ok(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
     }
     async fn list_tasks(&self, _: &AuthContext, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> {
         unimplemented!()

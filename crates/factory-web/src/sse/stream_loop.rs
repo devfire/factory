@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::HeaderMap;
@@ -14,6 +15,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::WebState;
 
@@ -34,6 +36,17 @@ pub(crate) const SSE_RESYNC_INTERVAL: Duration = Duration::from_secs(20);
 pub(crate) const SSE_MIN_READ_GAP: Duration = Duration::from_millis(500);
 /// Global cap on concurrent SSE streams.
 pub(crate) const MAX_SSE_CONNECTIONS: usize = 128;
+/// Per-tenant cap on concurrent SSE streams: one tenant cannot starve
+/// every other tenant of the shared global pool (bulkhead).
+pub(crate) const MAX_SSE_PER_TENANT: usize = 32;
+/// Per-session cap on concurrent SSE streams: one authenticated session
+/// (e.g. one browser tab family / scripted client) cannot hold the whole
+/// per-tenant quota either.
+pub(crate) const MAX_SSE_PER_SESSION: usize = 8;
+/// Slow-consumer bound for [`SseLoop::send`]: a client that stops reading
+/// disconnects within this long instead of blocking the send loop (and
+/// holding its permit) indefinitely past the session-revocation check.
+pub(crate) const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct ActiveSseGuard;
 impl ActiveSseGuard {
     pub(crate) fn enter() -> Self {
@@ -47,13 +60,150 @@ impl Drop for ActiveSseGuard {
     }
 }
 
-pub(crate) fn try_acquire_sse_permit(
-    slots: &Arc<Semaphore>,
-) -> Result<OwnedSemaphorePermit, ApiError> {
-    slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::service_unavailable("too many SSE connections, retry later"))
+/// Identity of one SSE quota holder for per-session accounting: the
+/// session-token hash when a browser session is present, otherwise the
+/// authenticated user (CLI/device sessions have no cookie to hash).
+pub(crate) fn sse_session_key(auth: &AuthContext, headers: &HeaderMap) -> String {
+    crate::auth::cookie_session_id(headers).map_or_else(
+        || format!("user:{auth_user}", auth_user = auth.user_id),
+        |raw| format!("session:{}", hash_session_token(&raw).as_str()),
+    )
+}
+
+fn quota_err(detail: &'static str) -> ApiError {
+    ApiError::service_unavailable(detail)
+}
+
+fn lock_counts(
+    counts: &Mutex<HashMap<Uuid, usize>>,
+) -> std::sync::MutexGuard<'_, HashMap<Uuid, usize>> {
+    counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lock_session_counts(
+    counts: &Mutex<HashMap<String, usize>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+    counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Global + per-tenant + per-session SSE admission control.
+///
+/// A single global semaphore alone lets one tenant (or one session)
+/// exhaust all 128 slots and deny service to everyone else; the
+/// per-tenant/per-session counters bound each holder to its share.
+/// Counters are removed when they reach zero so the maps stay bounded
+/// by live streams, not by every tenant/session ever seen.
+pub struct SseQuota {
+    global: Arc<Semaphore>,
+    tenants: Mutex<HashMap<Uuid, usize>>,
+    sessions: Mutex<HashMap<String, usize>>,
+}
+
+impl SseQuota {
+    pub fn new() -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+            tenants: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Non-blocking admission: `503` when any of global / tenant /
+    /// session caps is reached. The returned permit releases all three
+    /// quotas on drop, including early stream termination.
+    pub fn try_acquire(
+        self: &Arc<Self>,
+        auth: &AuthContext,
+        headers: &HeaderMap,
+    ) -> Result<SsePermit, ApiError> {
+        let session_key = sse_session_key(auth, headers);
+        let global = self
+            .global
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| quota_err("too many SSE connections, retry later"))?;
+        {
+            let mut tenants = lock_counts(&self.tenants);
+            if tenants.get(&auth.tenant_id).copied().unwrap_or(0) >= MAX_SSE_PER_TENANT {
+                return Err(quota_err(
+                    "too many SSE connections for this tenant, retry later",
+                ));
+            }
+            *tenants.entry(auth.tenant_id).or_insert(0) += 1;
+        }
+        {
+            let mut sessions = lock_session_counts(&self.sessions);
+            if sessions.get(&session_key).copied().unwrap_or(0) >= MAX_SSE_PER_SESSION {
+                drop(sessions);
+                // Roll back the tenant increment above; the global
+                // permit drops with the error return.
+                let mut tenants = lock_counts(&self.tenants);
+                if let Some(count) = tenants.get_mut(&auth.tenant_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        tenants.remove(&auth.tenant_id);
+                    }
+                }
+                return Err(quota_err(
+                    "too many SSE connections for this session, retry later",
+                ));
+            }
+            *sessions.entry(session_key.clone()).or_insert(0) += 1;
+        }
+        Ok(SsePermit {
+            quota: Arc::clone(self),
+            tenant_id: auth.tenant_id,
+            session_key,
+            _global: global,
+        })
+    }
+}
+
+impl Default for SseQuota {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One admitted SSE stream; dropping it releases the global permit and
+/// the per-tenant/per-session counters.
+pub struct SsePermit {
+    quota: Arc<SseQuota>,
+    tenant_id: Uuid,
+    session_key: String,
+    _global: OwnedSemaphorePermit,
+}
+
+impl std::fmt::Debug for SsePermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsePermit")
+            .field("tenant_id", &self.tenant_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SsePermit {
+    fn drop(&mut self) {
+        let mut tenants = lock_counts(&self.quota.tenants);
+        if let Some(count) = tenants.get_mut(&self.tenant_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                tenants.remove(&self.tenant_id);
+            }
+        }
+        drop(tenants);
+        let mut sessions = lock_session_counts(&self.quota.sessions);
+        if let Some(count) = sessions.get_mut(&self.session_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                sessions.remove(&self.session_key);
+            }
+        }
+    }
 }
 
 /// One re-validation of a live stream: the session must still resolve to
@@ -140,10 +290,23 @@ impl SseLoop {
         (sse, ReceiverStream::new(rx))
     }
 
-    pub(crate) async fn send(&self, event: Event) -> bool {
+    /// Sends one event, bounded by [`SSE_SEND_TIMEOUT`]: a slow consumer
+    /// that stops reading disconnects (returns `false`) instead of
+    /// blocking the loop indefinitely, holding its permit and bypassing
+    /// the session-revocation check. Re-validation is also re-checked
+    /// before each send, so a revocation that lands while a large batch
+    /// is being sent terminates the stream before the next event.
+    pub(crate) async fn send(&mut self, event: Event) -> bool {
+        if !self.revalidate_if_due().await {
+            return false;
+        }
         tokio::select! {
+            biased;
             () = self.cancel.cancelled() => false,
-            res = self.tx.send(Ok(event)) => res.is_ok(),
+            () = self.tx.closed() => false,
+            res = tokio::time::timeout(SSE_SEND_TIMEOUT, self.tx.send(Ok(event))) => {
+                matches!(res, Ok(Ok(())))
+            }
         }
     }
 
@@ -289,13 +452,116 @@ impl SseLoop {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use axum::http::StatusCode;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use factory_core::events::BroadcastEventBus;
+    use factory_core::identity::TenantRole;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::sse::test_support::FakeStore;
+    use crate::sse::test_support::build_sse_loop;
+
+    fn auth_for(tenant_id: Uuid) -> AuthContext {
+        AuthContext {
+            user_id: Uuid::new_v4(),
+            tenant_id,
+            tenant_slug: "t".to_owned(),
+            role: TenantRole::Owner,
+            login: "alice".to_owned(),
+        }
+    }
+
+    fn headers_for(session: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("factory_session={session}")).unwrap(),
+        );
+        headers
+    }
 
     #[test]
-    fn sse_cap_rejects_additional_streams_with_503() {
-        let slots = Arc::new(Semaphore::new(1));
-        let _held = try_acquire_sse_permit(&slots).unwrap();
-        let err = try_acquire_sse_permit(&slots).unwrap_err();
+    fn sse_per_session_cap_rejects_additional_streams_with_503() {
+        let quota = Arc::new(SseQuota::new());
+        let auth = auth_for(Uuid::new_v4());
+        let headers = headers_for("session-a");
+        let _held: Vec<_> = (0..MAX_SSE_PER_SESSION)
+            .map(|_| quota.try_acquire(&auth, &headers).unwrap())
+            .collect();
+        let err = quota.try_acquire(&auth, &headers).unwrap_err();
         assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        // A different session in the same tenant is unaffected.
+        let other = headers_for("session-b");
+        assert!(quota.try_acquire(&auth, &other).is_ok());
+    }
+
+    #[test]
+    fn sse_per_tenant_cap_isolates_tenants_and_releases_on_drop() {
+        let quota = Arc::new(SseQuota::new());
+        let tenant_a = Uuid::new_v4();
+        let tenant_b = Uuid::new_v4();
+        let auth_a = auth_for(tenant_a);
+        let mut held = Vec::new();
+        // 32 distinct sessions so the per-session cap does not bind first.
+        for i in 0..MAX_SSE_PER_TENANT {
+            held.push(
+                quota
+                    .try_acquire(&auth_a, &headers_for(&format!("a-{i}")))
+                    .unwrap(),
+            );
+        }
+        let err = quota
+            .try_acquire(&auth_a, &headers_for("a-overflow"))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        // Another tenant still gets service (no cross-tenant starvation).
+        let auth_b = auth_for(tenant_b);
+        assert!(quota.try_acquire(&auth_b, &headers_for("b-0")).is_ok());
+        // Dropping one permit frees the tenant slot again.
+        drop(held.pop().unwrap());
+        assert!(
+            quota
+                .try_acquire(&auth_a, &headers_for("a-overflow"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn sse_global_cap_rejects_once_all_tenant_shares_are_full() {
+        let quota = Arc::new(SseQuota::new());
+        let mut held = Vec::new();
+        // 4 tenants x 32 = the 128 global cap.
+        for t in 0..4 {
+            let auth = auth_for(Uuid::new_v4());
+            for i in 0..MAX_SSE_PER_TENANT {
+                held.push(
+                    quota
+                        .try_acquire(&auth, &headers_for(&format!("t{t}-s{i}")))
+                        .unwrap(),
+                );
+            }
+        }
+        let auth = auth_for(Uuid::new_v4());
+        let err = quota
+            .try_acquire(&auth, &headers_for("overflow"))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_send_times_out_for_slow_consumer() {
+        let bus = BroadcastEventBus::default();
+        let cancel = CancellationToken::new();
+        let store = Arc::new(FakeStore::new(vec![], vec![]));
+        let (mut sse, _body, _auth) =
+            build_sse_loop(store, &bus, cancel, None, Duration::ZERO).await;
+        // Fill the bounded channel without polling the body stream:
+        // the consumer is stalled.
+        for _ in 0..SSE_CHANNEL_CAPACITY {
+            assert!(sse.send(Event::default().data("x")).await);
+        }
+        // The next send must disconnect within SSE_SEND_TIMEOUT rather
+        // than blocking indefinitely.
+        assert!(!sse.send(Event::default().data("overflow")).await);
     }
 }

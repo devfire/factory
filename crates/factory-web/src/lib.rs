@@ -18,7 +18,6 @@ use axum::routing::{get, post};
 use factory_api::{ApiState, handlers::health};
 use factory_core::events::EventBus;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::middleware::{
@@ -33,7 +32,7 @@ pub struct WebState {
     pub api: ApiState,
     pub event_bus: Arc<dyn EventBus>,
     pub cancel: CancellationToken,
-    pub sse_slots: Arc<Semaphore>,
+    pub sse_quota: Arc<sse::SseQuota>,
 }
 
 /// Installs the process-global Prometheus metrics recorder and returns its scrape handle.
@@ -74,13 +73,18 @@ pub fn mount_web_and_metrics(
     // auth wraps the capacity pool, so unauthenticated floods never reach it.
     // Login submit alone is rate-limited (5 attempts/minute, 4 concurrent,
     // 5s) so credential spraying stays cheap to reject.
+    // `canonical_loopback_redirect` is layered on the base routers
+    // *before* `with_observability_and_security` wraps them, so its
+    // redirects are traced, carry a request-id, and get security
+    // headers instead of bypassing observability.
     let login_submit = with_observability_and_security(
         with_capacity_limits(
             with_post_guards(
                 Router::new()
                     .route("/auth/github", get(oauth::github_authorize))
                     .route("/auth/device/code", post(oauth::device_code))
-                    .with_state(auth_state.clone()),
+                    .with_state(auth_state.clone())
+                    .layer(axum_mw::from_fn(origin::canonical_loopback_redirect)),
             ),
             4,
             Some(Duration::from_secs(5)),
@@ -115,21 +119,24 @@ pub fn mount_web_and_metrics(
                 "/ui/app.css",
                 css_asset(include_str!("../templates/app.css")),
             )
-            .with_state(auth_state.clone()),
+            .with_state(auth_state.clone())
+            .layer(axum_mw::from_fn(origin::canonical_loopback_redirect)),
     ))
-    .merge(login_submit)
-    .layer(axum_mw::from_fn(origin::canonical_loopback_redirect));
+    .merge(login_submit);
 
     let web_state = WebState {
         api: api_state.clone(),
         event_bus,
         cancel,
-        sse_slots: Arc::new(Semaphore::new(sse::MAX_SSE_CONNECTIONS)),
+        sse_quota: Arc::new(sse::SseQuota::new()),
     };
 
     // SSE is exempt from the per-request timeout (streams run until the run
     // closes) but still shares bounded concurrency/load-shedding, and auth.
-    let sse_routes = with_capacity_limits(
+    // It gets its own `with_observability_layers`: merging SSE routes into
+    // the already-wrapped UI router would leave them without sensitive-
+    // header redaction, request-ids, and trace spans.
+    let sse_routes = with_observability_layers(with_capacity_limits(
         Router::new()
             .route("/ui/events", get(sse::stream_runs))
             .route("/ui/workflows/events", get(sse::stream_workflows))
@@ -137,7 +144,7 @@ pub fn mount_web_and_metrics(
             .with_state(web_state.clone()),
         max_concurrency,
         None,
-    );
+    ));
 
     let ui_routes = with_observability_layers(with_capacity_limits(
         with_post_guards(

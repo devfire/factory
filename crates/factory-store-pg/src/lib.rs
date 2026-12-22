@@ -241,6 +241,15 @@ impl RunStore for PgStore {
         self.list_runs_impl(auth, limit).await
     }
 
+    async fn count_distinct_inline_snapshot_shas(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        self.count_distinct_inline_snapshot_shas_impl(auth, limit)
+            .await
+    }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,

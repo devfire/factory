@@ -361,6 +361,29 @@ pub trait RunStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError>;
+    /// Counts distinct `workflow_sha256` values among the tenant's newest
+    /// `limit` runs whose `workflow_id IS NULL` (inline snapshots), without
+    /// loading full runs — in particular without `workflow_yaml`/`prompt`.
+    /// This is the lightweight counterpart to scanning [`Self::list_runs`]
+    /// for the workflows-page snapshot count, which SSE polling otherwise
+    /// repeats per tick per connected client.
+    ///
+    /// The default implementation derives the count from `list_runs` for
+    /// stores without a dedicated query; the PostgreSQL store overrides it
+    /// with a `COUNT(DISTINCT ...)` over a bounded subquery.
+    async fn count_distinct_inline_snapshot_shas(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let runs = self.list_runs(auth, limit).await?;
+        let distinct = runs
+            .iter()
+            .filter(|r| r.workflow_id.is_none())
+            .map(|r| r.workflow_sha256.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        Ok(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
+    }
     async fn list_tasks(
         &self,
         auth: &AuthContext,

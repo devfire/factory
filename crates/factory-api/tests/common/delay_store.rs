@@ -154,6 +154,15 @@ impl RunStore for DelayStore {
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         self.inner.list_runs(auth, limit).await
     }
+    async fn count_distinct_inline_snapshot_shas(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .count_distinct_inline_snapshot_shas(auth, limit)
+            .await
+    }
     async fn list_tasks(
         &self,
         auth: &AuthContext,

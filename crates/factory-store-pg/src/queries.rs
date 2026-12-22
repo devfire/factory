@@ -45,6 +45,28 @@ impl PgStore {
         rows.into_iter().map(RunRow::into_domain).collect()
     }
 
+    pub(crate) async fn count_distinct_inline_snapshot_shas_impl(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let limit_i64 = i64::from(limit.min(500));
+        // Bounded subquery + COUNT(DISTINCT): only the sha column leaves
+        // the DB, never workflow_yaml/prompt for up to 500 runs.
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(DISTINCT workflow_sha256) FROM (\
+                 SELECT workflow_sha256 FROM workflow_runs \
+                 WHERE tenant_id = $1 AND workflow_id IS NULL \
+                 ORDER BY created_at DESC LIMIT $2) AS recent",
+        )
+        .bind(auth.tenant_id)
+        .bind(limit_i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
     pub(crate) async fn list_tasks_impl(
         &self,
         auth: &AuthContext,

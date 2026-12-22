@@ -7,9 +7,7 @@ use factory_api::error::ApiError;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 
-use super::stream_loop::{
-    ActiveSseGuard, SSE_MIN_READ_GAP, SseLoop, WaitOutcome, try_acquire_sse_permit,
-};
+use super::stream_loop::{ActiveSseGuard, SSE_MIN_READ_GAP, SseLoop, WaitOutcome};
 use crate::WebState;
 use crate::ui::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, runs_snapshot, workflows_snapshot};
 
@@ -20,14 +18,14 @@ use crate::ui::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, runs_snapshot, workflows_snap
 ///
 /// # Errors
 ///
-/// Returns a service-unavailable status when the global SSE connection cap
-/// is reached.
+/// Returns a service-unavailable status when the global, per-tenant, or
+/// per-session SSE connection cap is reached.
 pub async fn stream_runs(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let permit = try_acquire_sse_permit(&state.sse_slots)?;
+    let permit = state.sse_quota.try_acquire(&auth, &headers)?;
     let (sse, stream) = SseLoop::new(&state, auth, &headers, None, SSE_MIN_READ_GAP);
 
     tokio::spawn(async move {
@@ -92,14 +90,14 @@ async fn drive_runs_stream(mut sse: SseLoop) {
 ///
 /// # Errors
 ///
-/// Returns a service-unavailable status when the global SSE connection cap
-/// is reached.
+/// Returns a service-unavailable status when the global, per-tenant, or
+/// per-session SSE connection cap is reached.
 pub async fn stream_workflows(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let permit = try_acquire_sse_permit(&state.sse_slots)?;
+    let permit = state.sse_quota.try_acquire(&auth, &headers)?;
     let (sse, stream) = SseLoop::new(&state, auth, &headers, None, SSE_MIN_READ_GAP);
 
     tokio::spawn(async move {
@@ -130,13 +128,15 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
             }
             continue;
         };
-        sse.reset_backoff();
         // Snapshots are derived from the run list (any inline run adds
         // one); count distinct shas over the same window the SSR
-        // page scans, without loading every run's YAML.
-        let Ok(runs) = sse
+        // page scans via the lightweight count query, without loading
+        // every run's YAML/prompt per tick per client.
+        // Backoff is only reset after *all* store queries succeed, so a
+        // failing snapshot count still escalates the backoff.
+        let Ok(snapshots_total) = sse
             .run_store
-            .list_runs(&sse.auth, MAX_UI_WORKFLOW_RUNS)
+            .count_distinct_inline_snapshot_shas(&sse.auth, MAX_UI_WORKFLOW_RUNS)
             .await
         else {
             if !sse.backoff_and_sleep().await {
@@ -144,12 +144,8 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
             }
             continue;
         };
-        let snapshots_total = runs
-            .iter()
-            .filter(|r| r.workflow_id.is_none())
-            .map(|r| r.workflow_sha256.as_str())
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+        sse.reset_backoff();
+        let snapshots_total = usize::try_from(snapshots_total).unwrap_or(usize::MAX);
         let Ok(snapshot) = workflows_snapshot(&saved, snapshots_total) else {
             // Serialization of plain strings/numbers cannot
             // fail; treat as a transient store error anyway.
@@ -286,6 +282,10 @@ mod tests {
         let first = body.next().await.unwrap().unwrap();
         assert!(String::from_utf8_lossy(&first).contains("\"total\":0"));
         assert_eq!(store.list_workflows_calls.load(Ordering::SeqCst), 1);
+        // The snapshot count must come from the lightweight query, not
+        // a full `list_runs` scan loading every run's YAML/prompt.
+        assert_eq!(store.count_snapshot_shas_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.list_runs_calls.load(Ordering::SeqCst), 0);
 
         // Publish continuous workflow notifications inside the 500ms window.
         for _ in 0..4 {

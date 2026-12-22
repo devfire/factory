@@ -11,7 +11,7 @@ use factory_core::ids::RunId;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::stream_loop::{ActiveSseGuard, SseLoop, WaitOutcome, try_acquire_sse_permit};
+use super::stream_loop::{ActiveSseGuard, SseLoop, WaitOutcome};
 use crate::WebState;
 
 const SSE_BATCH_LIMIT: u32 = 100;
@@ -44,7 +44,7 @@ fn initial_cursor(headers: &HeaderMap, query: &SseEventsQuery) -> Result<i64, Ap
 /// an integer or `after_seq` is negative, and the store-derived `ApiError`
 /// when the run lookup fails (for example, the run does not exist or the
 /// backend is unavailable), and a service-unavailable status when the
-/// global SSE connection cap is reached.
+/// global, per-tenant, or per-session SSE connection cap is reached.
 pub async fn stream_run_events(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -54,7 +54,7 @@ pub async fn stream_run_events(
 ) -> Result<impl IntoResponse, ApiError> {
     let cursor = initial_cursor(&headers, &query)?;
 
-    let permit = try_acquire_sse_permit(&state.sse_slots)?;
+    let permit = state.sse_quota.try_acquire(&auth, &headers)?;
 
     let id = RunId::from_uuid(run_id);
     let _ = state
