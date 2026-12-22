@@ -248,23 +248,26 @@ pub(super) fn build_graph(
         }
     }
 
-    let active_edge: Option<(&str, &str, &'static str)> = history.last().and_then(|&(to, status)| {
-        let active_class = match status {
-            TaskStatus::Running => Some("is-active-running"),
-            TaskStatus::WaitingApproval | TaskStatus::RetryScheduled => Some("is-active-waiting"),
-            TaskStatus::Blocked
-            | TaskStatus::Ready
-            | TaskStatus::Succeeded
-            | TaskStatus::Failed
-            | TaskStatus::OutcomeUnknown
-            | TaskStatus::Cancelled => None,
-        }?;
-        let prev = history
-            .len()
-            .checked_sub(2)
-            .and_then(|idx| history.get(idx))?;
-        Some((prev.0, to, active_class))
-    });
+    let active_edge: Option<(&str, &str, &'static str)> =
+        history.last().and_then(|&(to, status)| {
+            let active_class = match status {
+                TaskStatus::Running => Some("is-active-running"),
+                TaskStatus::WaitingApproval | TaskStatus::RetryScheduled => {
+                    Some("is-active-waiting")
+                }
+                TaskStatus::Blocked
+                | TaskStatus::Ready
+                | TaskStatus::Succeeded
+                | TaskStatus::Failed
+                | TaskStatus::OutcomeUnknown
+                | TaskStatus::Cancelled => None,
+            }?;
+            let prev = history
+                .len()
+                .checked_sub(2)
+                .and_then(|idx| history.get(idx))?;
+            Some((prev.0, to, active_class))
+        });
 
     let mut raw_edges = extract_raw_edges(def);
     let dfs_order = mark_back_edges(def, &mut raw_edges);
@@ -346,7 +349,14 @@ pub(super) fn build_graph(
 
         let pos_x = cx_start + (col_w - width) / 2;
         let pos_y = ry_start + (row_h - height) / 2;
-        let rect = NodeRect { x: pos_x, y: pos_y, w: width, h: height, col, row };
+        let rect = NodeRect {
+            x: pos_x,
+            y: pos_y,
+            w: width,
+            h: height,
+            col,
+            row,
+        };
         node_rects.insert(name.as_str(), rect);
 
         let (visits, status) = match mode {

@@ -381,9 +381,7 @@ impl HarnessRunner for VerifyFixHarness {
                     structured_output: None,
                     collected_artifacts: Vec::new(),
                     output_revision_ref: req.publish_revision_ref,
-                    output_commit_sha: Some(
-                        "1111111111111111111111111111111111111111".to_owned(),
-                    ),
+                    output_commit_sha: Some("1111111111111111111111111111111111111111".to_owned()),
                     change_request_url: None,
                     llm_provider_costs: Vec::new(),
                     llm_provider_id: None,

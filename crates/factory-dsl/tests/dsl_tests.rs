@@ -540,7 +540,8 @@ states:
     let err = parse_and_validate(partial).unwrap_err();
     assert!(err.to_string().contains("Second"));
     // Workflows without harness tasks (including git_publish-only) need no default.
-    let pass_only = "version: \"1\"\nname: plain\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    let pass_only =
+        "version: \"1\"\nname: plain\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
     assert!(parse_and_validate(pass_only).is_ok());
     let git_publish_only = r#"
 version: "1"

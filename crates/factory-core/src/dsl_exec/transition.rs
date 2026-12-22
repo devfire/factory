@@ -157,7 +157,10 @@ pub fn matching_retry_policy(rules: &[RetryRule], error_code: &str) -> Option<Re
 
 /// Finds the first matching [`CatchRule`] for `error_code`.
 #[must_use]
-pub fn matching_catch_rule<'a>(task_state: &'a TaskState, error_code: &str) -> Option<&'a CatchRule> {
+pub fn matching_catch_rule<'a>(
+    task_state: &'a TaskState,
+    error_code: &str,
+) -> Option<&'a CatchRule> {
     task_state
         .catch
         .iter()
@@ -431,8 +434,14 @@ mod tests {
         assert!(use_output_revision);
         assert!(input_json.get("stdout").is_none());
         assert!(input_json.get("structured_output").is_none());
-        assert_eq!(input_json["output_commit_sha"], "e88ac8b179f40b7ab2a85849cbe690ce0dfdd259");
-        assert_eq!(input_json["output_revision_ref"], "refs/factory/runs/run-1/task-1");
+        assert_eq!(
+            input_json["output_commit_sha"],
+            "e88ac8b179f40b7ab2a85849cbe690ce0dfdd259"
+        );
+        assert_eq!(
+            input_json["output_revision_ref"],
+            "refs/factory/runs/run-1/task-1"
+        );
         assert!(serde_json::to_vec(&input_json).unwrap().len() < 1024);
 
         // 2. Review -> Decide (Choice) keeps structured verdict + artifact ref, drops stdout.
@@ -474,11 +483,15 @@ mod tests {
         assert_eq!(choice_state_name.as_str(), "Decide");
         assert!(choice_input.get("stdout").is_none());
         assert_eq!(
-            choice_input.pointer("/structured_output/verdict").and_then(serde_json::Value::as_str),
+            choice_input
+                .pointer("/structured_output/verdict")
+                .and_then(serde_json::Value::as_str),
             Some("approved")
         );
         assert_eq!(
-            choice_input.pointer("/artifacts/0/logical_path").and_then(serde_json::Value::as_str),
+            choice_input
+                .pointer("/artifacts/0/logical_path")
+                .and_then(serde_json::Value::as_str),
             Some("review.md")
         );
 

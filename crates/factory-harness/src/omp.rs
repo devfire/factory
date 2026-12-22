@@ -208,7 +208,8 @@ mod tests {
             "type": "agent_end",
             "messages": messages,
         });
-        let out = format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.15}}}}\n{envelope}\n");
+        let out =
+            format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.15}}}}\n{envelope}\n");
         let (cost, obj) = parse_omp_json_stdout(&out);
         assert_eq!(cost, Some(CostUsd::try_from_micros(150_000).unwrap()));
         assert_eq!(obj, None);

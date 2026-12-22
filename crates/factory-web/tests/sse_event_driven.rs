@@ -112,9 +112,9 @@ async fn read_until(
         while !buf.contains(needle) {
             match stream.next().await {
                 Some(Ok(chunk)) => buf.push_str(&String::from_utf8_lossy(&chunk)),
-                other => panic!(
-                    "stream ended before seeing {needle:?}; got {other:?}; buffer={buf:?}"
-                ),
+                other => {
+                    panic!("stream ended before seeing {needle:?}; got {other:?}; buffer={buf:?}")
+                }
             }
         }
     })

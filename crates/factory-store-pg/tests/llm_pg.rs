@@ -156,7 +156,10 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(unbound_count, 1, "superseding must audit-log unbound for old id");
+    assert_eq!(
+        unbound_count, 1,
+        "superseding must audit-log unbound for old id"
+    );
 
     // Direct SQL: second same-kind binding is still rejected by the UNIQUE.
     let dup = sqlx::query(
@@ -272,10 +275,7 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
             .unwrap()
     );
     assert_eq!(
-        store
-            .list_workflow_bindings(&alice, wf)
-            .await
-            .unwrap(),
+        store.list_workflow_bindings(&alice, wf).await.unwrap(),
         Vec::new()
     );
     assert_eq!(

@@ -49,23 +49,23 @@ pub(super) fn prepare_task_output(
         TaskAction::Command { .. } | TaskAction::GitPublish { .. } => false,
     };
 
-    let (inline_stdout, stdout_artifact_ref) =
-        if !outcome.stdout.is_empty() && (is_omp || outcome.stdout.len() > MAX_INLINE_STDOUT_BYTES)
-        {
-            let (suffix, content_type) = if is_omp {
-                ("stdout.jsonl", "application/x-ndjson")
-            } else {
-                ("stdout.log", "text/plain; charset=utf-8")
-            };
-            let rel_path =
-                RelativeArtifactPath::parse(&format!("logs/{state_name}-{task_id}-{suffix}"))?;
-            let artifact = NewArtifact::new(rel_path, content_type, outcome.stdout.into_bytes())?;
-            let ref_json = artifact_ref_json(&artifact);
-            artifacts.push(artifact);
-            (None, Some(ref_json))
+    let (inline_stdout, stdout_artifact_ref) = if !outcome.stdout.is_empty()
+        && (is_omp || outcome.stdout.len() > MAX_INLINE_STDOUT_BYTES)
+    {
+        let (suffix, content_type) = if is_omp {
+            ("stdout.jsonl", "application/x-ndjson")
         } else {
-            (Some(outcome.stdout), None)
+            ("stdout.log", "text/plain; charset=utf-8")
         };
+        let rel_path =
+            RelativeArtifactPath::parse(&format!("logs/{state_name}-{task_id}-{suffix}"))?;
+        let artifact = NewArtifact::new(rel_path, content_type, outcome.stdout.into_bytes())?;
+        let ref_json = artifact_ref_json(&artifact);
+        artifacts.push(artifact);
+        (None, Some(ref_json))
+    } else {
+        (Some(outcome.stdout), None)
+    };
 
     let (inline_structured_output, structured_output_artifact_ref) = match outcome.structured_output
     {
@@ -205,7 +205,10 @@ mod tests {
         .unwrap();
 
         let serialized_len = serde_json::to_vec(&prepared.output_json).unwrap().len();
-        assert!(serialized_len < 4 * 1024, "output_json was {serialized_len} bytes");
+        assert!(
+            serialized_len < 4 * 1024,
+            "output_json was {serialized_len} bytes"
+        );
         assert!(prepared.output_json.get("stdout").is_none());
         assert_eq!(
             prepared.output_json["structured_output"],

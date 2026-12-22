@@ -173,7 +173,10 @@ mod tests {
             argv: vec!["python3".into(), "-m".into(), "unittest".into()],
             env: BTreeMap::from([("PYTHONPATH".into(), "src".into())]),
         };
-        let big_stderr = format!("{}FAIL: assertion error", "é".repeat(MAX_FAILURE_EXCERPT_BYTES));
+        let big_stderr = format!(
+            "{}FAIL: assertion error",
+            "é".repeat(MAX_FAILURE_EXCERPT_BYTES)
+        );
         let evidence = FailureEvidence {
             exit_code: Some(1),
             stdout: "running tests\n",

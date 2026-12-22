@@ -215,17 +215,21 @@ pub fn build_task_diagnostics(
     task: &WorkflowTask,
     task_artifacts: &[&ArtifactSummary],
 ) -> TaskDiagnosticsResponse {
-    let output_obj = task.output_json.as_ref().and_then(serde_json::Value::as_object);
+    let output_obj = task
+        .output_json
+        .as_ref()
+        .and_then(serde_json::Value::as_object);
     let exit_code = output_obj
         .and_then(|o| o.get("exit_code"))
         .and_then(serde_json::Value::as_i64)
         .and_then(|v| i32::try_from(v).ok());
-    let cost_micros_usd = output_obj
-        .and_then(|o| o.get("cost_usd"))
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_object().and_then(|m| m.get("micros")).and_then(serde_json::Value::as_i64))
-        });
+    let cost_micros_usd = output_obj.and_then(|o| o.get("cost_usd")).and_then(|v| {
+        v.as_i64().or_else(|| {
+            v.as_object()
+                .and_then(|m| m.get("micros"))
+                .and_then(serde_json::Value::as_i64)
+        })
+    });
     let output_commit_sha = output_obj
         .and_then(|o| o.get("output_commit_sha"))
         .and_then(serde_json::Value::as_str)

@@ -174,7 +174,12 @@ pub async fn load_task_log_response(
             let slice = resolved.body.get(start..end).unwrap_or_default().to_vec();
             let next = u64::try_from(end).unwrap_or(total_bytes);
             let more = end < resolved.body.len();
-            (u64::try_from(start).unwrap_or(total_bytes), slice, next, more)
+            (
+                u64::try_from(start).unwrap_or(total_bytes),
+                slice,
+                next,
+                more,
+            )
         }
     };
 

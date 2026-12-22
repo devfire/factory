@@ -456,10 +456,7 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
             .is_empty()
     );
     assert_eq!(
-        store
-            .list_artifact_summaries(&bob, run.id)
-            .await
-            .unwrap(),
+        store.list_artifact_summaries(&bob, run.id).await.unwrap(),
         Vec::new()
     );
     assert!(matches!(

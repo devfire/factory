@@ -167,8 +167,14 @@ impl HarnessRunner for BubblewrapRunner {
             .forge
             .as_ref()
             .and_then(|b| b.git_auth_for(&req.repo_url));
-        prepare_sandbox_dirs_and_checkout(&req, &workspace_dir, &in_dir, &out_dir, git_auth.as_ref())
-            .await?;
+        prepare_sandbox_dirs_and_checkout(
+            &req,
+            &workspace_dir,
+            &in_dir,
+            &out_dir,
+            git_auth.as_ref(),
+        )
+        .await?;
 
         let (inner_argv, max_output_bytes) = if matches!(req.command, HarnessCommand::GitPublish) {
             return self
@@ -202,14 +208,8 @@ impl HarnessRunner for BubblewrapRunner {
             stderr,
             usage_snapshot,
             proxy_cost,
-        } = run_bwrap_and_capture(
-            &mut cmd,
-            max_output_bytes,
-            &mut session,
-            deadline,
-            cancel,
-        )
-        .await?;
+        } = run_bwrap_and_capture(&mut cmd, max_output_bytes, &mut session, deadline, cancel)
+            .await?;
 
         let (omp_cost, mut structured_output) = match req.command {
             HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
@@ -383,8 +383,8 @@ fn resolve_provider_configs(
         }
     }
 
-    let env_configs = proxy_providers
-        .map_or_else(ProviderConfig::from_env, <[ProviderConfig]>::to_vec);
+    let env_configs =
+        proxy_providers.map_or_else(ProviderConfig::from_env, <[ProviderConfig]>::to_vec);
     for config in env_configs {
         if !merged.iter().any(|c| c.provider == config.provider) {
             merged.push(config);
@@ -1035,14 +1035,16 @@ fn spawn_bounded_reader<R: AsyncRead + Unpin + Send + 'static>(
 ) -> tokio::task::JoinHandle<Result<Vec<u8>, HarnessError>> {
     tokio::spawn(async move {
         match handle {
-            Some(r) => read_bounded_async(r, max_bytes).await.map_err(|err| match err {
-                BoundedReadError::Io(e) => {
-                    launch_err(format!("failed reading harness stream: {e}"), false)
-                }
-                BoundedReadError::TooLarge => {
-                    HarnessError::new(HarnessErrorKind::OutputTooLarge { max_bytes })
-                }
-            }),
+            Some(r) => read_bounded_async(r, max_bytes)
+                .await
+                .map_err(|err| match err {
+                    BoundedReadError::Io(e) => {
+                        launch_err(format!("failed reading harness stream: {e}"), false)
+                    }
+                    BoundedReadError::TooLarge => {
+                        HarnessError::new(HarnessErrorKind::OutputTooLarge { max_bytes })
+                    }
+                }),
             None => Ok(Vec::new()),
         }
     })

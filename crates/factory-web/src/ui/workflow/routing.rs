@@ -160,7 +160,11 @@ pub(super) fn route_edge(
     let (x1, y1, x2, y2) = (a.right(), a.cy(), b.x, b.cy());
     let dx = ((x2 - x1).abs() / 2).max(40);
     RoutedEdge {
-        path_d: format!("M {x1} {y1} C {} {y1}, {} {y2}, {x2} {y2}", x1 + dx, x2 - dx),
+        path_d: format!(
+            "M {x1} {y1} C {} {y1}, {} {y2}, {x2} {y2}",
+            x1 + dx,
+            x2 - dx
+        ),
         label_x: i32::midpoint(x1, x2),
         label_y: i32::midpoint(y1, y2) - 14,
         used_bottom_y: a.bottom().max(b.bottom()),

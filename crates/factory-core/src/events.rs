@@ -187,16 +187,22 @@ mod tests {
             });
         }
         assert_eq!(sub.recv().await, Some(ChangeEvent::Resync));
-        assert_eq!(sub.try_recv(), TryRecvEvent::Event(ChangeEvent::Run {
-            tenant_id,
-            run_id,
-            seq: 4,
-        }));
-        assert_eq!(sub.try_recv(), TryRecvEvent::Event(ChangeEvent::Run {
-            tenant_id,
-            run_id,
-            seq: 5,
-        }));
+        assert_eq!(
+            sub.try_recv(),
+            TryRecvEvent::Event(ChangeEvent::Run {
+                tenant_id,
+                run_id,
+                seq: 4,
+            })
+        );
+        assert_eq!(
+            sub.try_recv(),
+            TryRecvEvent::Event(ChangeEvent::Run {
+                tenant_id,
+                run_id,
+                seq: 5,
+            })
+        );
         assert_eq!(sub.try_recv(), TryRecvEvent::Empty);
 
         drop(bus);

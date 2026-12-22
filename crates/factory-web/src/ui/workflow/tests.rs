@@ -80,7 +80,12 @@ states:
             .iter()
             .any(|e| e.from == "Check" && e.to == "Hold" && e.label == "default")
     );
-    assert!(!graph.edges.iter().any(|e| e.from == "Ship" && e.to == "Hold"));
+    assert!(
+        !graph
+            .edges
+            .iter()
+            .any(|e| e.from == "Ship" && e.to == "Hold")
+    );
 }
 
 #[test]
