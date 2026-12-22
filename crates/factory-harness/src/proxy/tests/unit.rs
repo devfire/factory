@@ -305,3 +305,35 @@ fn upstream_headers_force_identity_and_strip_bedrock_amz() {
         Some("kept")
     );
 }
+
+#[test]
+fn expects_usage_distinguishes_generation_from_discovery_and_count_tokens() {
+    assert!(Provider::Anthropic.expects_usage(&Method::POST, "v1/messages"));
+    assert!(!Provider::Anthropic.expects_usage(&Method::POST, "v1/messages/count_tokens"));
+    assert!(!Provider::Anthropic.expects_usage(&Method::GET, "v1/models"));
+
+    assert!(Provider::OpenAi.expects_usage(&Method::POST, "v1/responses"));
+    assert!(Provider::OpenAi.expects_usage(&Method::POST, "v1/chat/completions"));
+    assert!(Provider::OpenAi.expects_usage(&Method::POST, "v1/embeddings"));
+    assert!(!Provider::OpenAi.expects_usage(&Method::GET, "v1/models/gpt-5.2"));
+
+    assert!(Provider::OpenRouter.expects_usage(&Method::POST, "api/v1/chat/completions"));
+    assert!(!Provider::OpenRouter.expects_usage(&Method::GET, "api/v1/models"));
+
+    assert!(Provider::Google.expects_usage(
+        &Method::POST,
+        "v1beta/models/gemini-2.5-flash:generateContent"
+    ));
+    assert!(Provider::Google.expects_usage(
+        &Method::POST,
+        "v1beta/models/gemini-2.5-flash:streamGenerateContent"
+    ));
+    assert!(
+        !Provider::Google
+            .expects_usage(&Method::POST, "v1beta/models/gemini-2.5-flash:countTokens")
+    );
+    assert!(!Provider::Google.expects_usage(&Method::GET, "v1beta/models/gemini-2.5-flash"));
+
+    assert!(Provider::Bedrock.expects_usage(&Method::POST, "openai/v1/chat/completions"));
+    assert!(!Provider::Bedrock.expects_usage(&Method::GET, "openai/v1/models"));
+}

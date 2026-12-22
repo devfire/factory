@@ -277,6 +277,38 @@ impl Provider {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     }
 
+    /// Whether an allowed `(method, rest)` is a billable generation/embedding
+    /// route whose 2xx responses are expected to report usage (as opposed to
+    /// discovery GETs or free `count_tokens` / `countTokens` routes).
+    pub(crate) fn expects_usage(self, method: &Method, rest: &str) -> bool {
+        if method != Method::POST {
+            return false;
+        }
+        match self {
+            Self::Anthropic => rest == "v1/messages",
+            Self::OpenAi => matches!(
+                rest,
+                "v1/responses" | "v1/chat/completions" | "v1/embeddings"
+            ),
+            Self::OpenRouter => matches!(
+                rest,
+                "api/v1/responses" | "api/v1/chat/completions" | "api/v1/embeddings"
+            ),
+            Self::Google => ["v1beta/models/", "v1/models/"].iter().any(|prefix| {
+                rest.strip_prefix(prefix)
+                    .and_then(|tail| tail.split_once(':'))
+                    .is_some_and(|(id, verb)| {
+                        Self::is_id_segment(id)
+                            && matches!(
+                                verb,
+                                "generateContent" | "streamGenerateContent" | "embedContent"
+                            )
+                    })
+            }),
+            Self::Bedrock => rest == "openai/v1/chat/completions",
+        }
+    }
+
     /// Model identifier for an allowed request: from the JSON body, or from
     /// the path for Google (`v1beta/models/<id>:<verb>`).
     pub(crate) fn request_model(

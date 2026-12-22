@@ -12,15 +12,49 @@ use super::provider::Provider;
 /// Final SSE usage chunks live at the end; streaming is never buffered whole.
 const MAX_COST_SCAN_BYTES: usize = 512 * 1024;
 /// Cap on one buffered SSE line while parsing usage incrementally: a
-/// longer line is dropped (it cannot be a usage event worth pricing).
+/// longer line is scanned in bounded windows and flags `cost_unknown`.
 const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+/// Overlap retained when sliding a truncated SSE line window so a trailing
+/// `"usage":{...}` object straddling `MAX_SSE_LINE_BYTES` stays intact.
+const TRUNCATED_LINE_OVERLAP_BYTES: usize = 4 * 1024;
 
-/// Extracts usage from a fragment that is not a well-formed `data:` line
-/// (e.g. the tail of an over-long line whose head was dropped): the
-/// final `response.completed` usage object sits at the end of such a
-/// line, so scan for `"usage"` and parse the object that follows it.
-fn usage_from_fragment(fragment: &[u8]) -> ResponseUsage {
-    let needle = b"\"usage\"";
+const USAGE_FIELDS: &[&str] = &[
+    "input_tokens",
+    "prompt_tokens",
+    "output_tokens",
+    "completion_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "cost",
+    "total_cost",
+];
+
+const USAGE_METADATA_FIELDS: &[&str] = &[
+    "promptTokenCount",
+    "candidatesTokenCount",
+    "cachedContentTokenCount",
+    "thoughtsTokenCount",
+];
+
+fn is_non_empty_object(value: &serde_json::Value) -> bool {
+    value.as_object().is_some_and(|obj| !obj.is_empty())
+}
+
+fn has_numeric_field(value: &serde_json::Value, fields: &[&str]) -> bool {
+    value.as_object().is_some_and(|obj| {
+        fields
+            .iter()
+            .any(|field| obj.get(*field).is_some_and(serde_json::Value::is_number))
+    })
+}
+
+fn scan_fragment_key(
+    fragment: &[u8],
+    needle: &[u8],
+    wrap_key: &str,
+    required_fields: &[&str],
+) -> ResponseUsage {
+    let mut merged = ResponseUsage::default();
     let mut search_from = 0;
     while search_from < fragment.len() {
         let Some(slice) = fragment.get(search_from..) else {
@@ -32,28 +66,59 @@ fn usage_from_fragment(fragment: &[u8]) -> ResponseUsage {
         else {
             break;
         };
-        let after_key = search_from + rel + needle.len();
+        let key_start = search_from.saturating_add(rel);
+        let after_key = key_start.saturating_add(needle.len());
+        // Skip escaped quotes inside JSON string literals (`\"usage\"`).
+        let escaped = key_start
+            .checked_sub(1)
+            .and_then(|idx| fragment.get(idx))
+            .is_some_and(|&b| b == b'\\');
+        if escaped {
+            search_from = after_key;
+            continue;
+        }
         let Some(rest) = fragment.get(after_key..) else {
             break;
         };
-        let Some(colon) = rest.iter().position(|b| *b == b':') else {
-            break;
-        };
-        let value_start = after_key + colon + 1;
+        let ws_len = rest
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        if rest.get(ws_len) != Some(&b':') {
+            search_from = after_key;
+            continue;
+        }
+        let value_start = after_key.saturating_add(ws_len).saturating_add(1);
         let Some(value_slice) = fragment.get(value_start..) else {
             break;
         };
         let mut stream =
             serde_json::Deserializer::from_slice(value_slice).into_iter::<serde_json::Value>();
-        if let Some(Ok(usage_value)) = stream.next() {
-            let usage = usage_from_json(&serde_json::json!({ "usage": usage_value }));
-            if usage.has_usage {
-                return usage;
-            }
+        if let Some(Ok(usage_value)) = stream.next()
+            && has_numeric_field(&usage_value, required_fields)
+        {
+            let mut wrapper = serde_json::Map::with_capacity(1);
+            wrapper.insert(wrap_key.to_owned(), usage_value);
+            merged.merge(&usage_from_json(&serde_json::Value::Object(wrapper)));
         }
         search_from = after_key;
     }
-    ResponseUsage::default()
+    merged
+}
+
+/// Extracts usage from a fragment that is not a well-formed `data:` line
+/// (e.g. a window or tail of an over-long `response.completed` line):
+/// scans for unescaped `"usage": {...}` / `"usageMetadata": {...}` objects
+/// carrying recognized numeric usage fields and merges every match.
+fn usage_from_fragment(fragment: &[u8]) -> ResponseUsage {
+    let mut merged = scan_fragment_key(fragment, b"\"usage\"", "usage", USAGE_FIELDS);
+    merged.merge(&scan_fragment_key(
+        fragment,
+        b"\"usageMetadata\"",
+        "usageMetadata",
+        USAGE_METADATA_FIELDS,
+    ));
+    merged
 }
 
 /// Usage carried by one SSE `data:` line, if it parses as JSON.
@@ -110,7 +175,10 @@ fn json_u64(value: Option<&serde_json::Value>) -> u64 {
 /// OpenAI/OpenRouter `usage` (incl. `*_tokens_details`), Google
 /// `usageMetadata`, plus provider-reported `usage.cost`.
 fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
-    if let Some(meta) = value.get("usageMetadata") {
+    if let Some(meta) = value
+        .get("usageMetadata")
+        .filter(|v| is_non_empty_object(v))
+    {
         return ResponseUsage {
             tokens: TokenUsage {
                 input_tokens: json_u64(meta.get("promptTokenCount")),
@@ -125,10 +193,23 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
     }
     let Some(usage) = value
         .get("usage")
-        .or_else(|| value.get("message").and_then(|m| m.get("usage")))
+        .filter(|v| is_non_empty_object(v))
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .filter(|v| is_non_empty_object(v))
+        })
         // OpenAI Responses API: `response.completed` carries the final
         // `response.usage` (input/output tokens, incl. cached/reasoning).
-        .or_else(|| value.get("response").and_then(|r| r.get("usage")))
+        // Intermediate events (`response.created`, `response.in_progress`)
+        // carry `"usage": null`, which must NOT count as `has_usage`.
+        .or_else(|| {
+            value
+                .get("response")
+                .and_then(|r| r.get("usage"))
+                .filter(|v| is_non_empty_object(v))
+        })
     else {
         return ResponseUsage::default();
     };
@@ -229,32 +310,65 @@ struct ResponsePump {
     finished: bool,
     expect_usage: bool,
     saw_truncated_line: bool,
+    in_truncated_line: bool,
 }
 
 impl ResponsePump {
+    /// Slides an over-long SSE line buffer forward in bounded windows:
+    /// extracts any `"usage"` object visible so far, flags `saw_truncated_line`
+    /// (so cost is never marked authoritative), and retains a small overlap
+    /// tail so a usage object straddling `MAX_SSE_LINE_BYTES` stays intact.
+    fn truncate_line_buffer(&mut self) {
+        self.saw_truncated_line = true;
+        self.in_truncated_line = true;
+        self.accumulated.merge(&usage_from_fragment(&self.line));
+        let drain = self.line.len().saturating_sub(TRUNCATED_LINE_OVERLAP_BYTES);
+        self.line.drain(..drain);
+    }
+
     /// Feeds one upstream chunk through the incremental SSE usage parser:
     /// every complete `data:` line is priced into `accumulated` as it
     /// arrives, so usage survives even if the stream is cut short or the
-    /// rolling tail later evicts it.
-    fn feed(&mut self, chunk: &[u8]) {
-        self.line.extend_from_slice(chunk);
-        while let Some(pos) = self.line.iter().position(|b| *b == b'\n') {
-            let complete: Vec<u8> = self.line.drain(..=pos).collect();
-            let usage = usage_from_data_line(&complete);
-            self.accumulated.merge(&usage);
-            if !usage.has_usage {
-                // Possibly the tail of a truncated over-long line.
-                self.accumulated.merge(&usage_from_fragment(&complete));
+    /// rolling tail later evicts it. Over-long lines are bounded regardless
+    /// of chunk sizes and scanned via sliding windows.
+    fn feed(&mut self, mut chunk: &[u8]) {
+        while !chunk.is_empty() {
+            let (piece, rest, saw_newline) = match chunk.iter().position(|b| *b == b'\n') {
+                Some(pos) => match chunk.split_at_checked(pos.saturating_add(1)) {
+                    Some((line_part, remainder)) => (line_part, remainder, true),
+                    None => (chunk, &[][..], false),
+                },
+                None => (chunk, &[][..], false),
+            };
+            chunk = rest;
+
+            let mut piece_rest = piece;
+            while !piece_rest.is_empty() {
+                let remaining_cap = MAX_SSE_LINE_BYTES.saturating_sub(self.line.len());
+                if remaining_cap == 0 {
+                    self.truncate_line_buffer();
+                    continue;
+                }
+                let take = piece_rest.len().min(remaining_cap);
+                let Some((head, tail)) = piece_rest.split_at_checked(take) else {
+                    break;
+                };
+                self.line.extend_from_slice(head);
+                piece_rest = tail;
+                if !piece_rest.is_empty() {
+                    self.truncate_line_buffer();
+                }
             }
-        }
-        if self.line.len() > MAX_SSE_LINE_BYTES {
-            // One over-long line: drop the buffered prefix. The
-            // remainder (scanned via `usage_from_fragment` when its
-            // newline arrives, and via the scan tail) may still carry
-            // the final usage object — but until usage is actually
-            // recovered this response's cost is unknown, never $0.
-            self.saw_truncated_line = true;
-            self.line.clear();
+
+            if saw_newline {
+                if self.in_truncated_line {
+                    self.in_truncated_line = false;
+                    self.accumulated.merge(&usage_from_fragment(&self.line));
+                } else {
+                    self.accumulated.merge(&usage_from_data_line(&self.line));
+                }
+                self.line.clear();
+            }
         }
     }
 
@@ -263,6 +377,9 @@ impl ResponsePump {
             return;
         }
         self.finished = true;
+        if self.in_truncated_line && !self.line.is_empty() {
+            self.accumulated.merge(&usage_from_fragment(&self.line));
+        }
         // Incremental usage first, then the tail scan as a fallback for
         // non-streamed JSON bodies (merge is per-field max, so a usage
         // sighting both ways is never double-counted).
@@ -351,6 +468,7 @@ pub(crate) fn pump_body(
         finished: false,
         expect_usage,
         saw_truncated_line: false,
+        in_truncated_line: false,
     };
     let stream = futures_util::stream::unfold(initial, |mut pump| async move {
         if pump.finished {

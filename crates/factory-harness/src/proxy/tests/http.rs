@@ -38,11 +38,15 @@ async fn duplicate_model_keys_forward_validated_body() {
                 serde_json::json!({ "id": "resp_1", "usage": { "input_tokens": 1, "output_tokens": 1 } }),
             ),
         )
-        .expect(1)
+        .expect(2)
         .mount(&upstream)
         .await;
     let (_proxy, guard, socket) = start_proxy(&upstream);
     let auth = format!("Bearer {}", guard.token());
+
+    // Duplicate `model` keys where the last key is allowlisted: the
+    // forwarded body must be canonicalized so `"disallowed"` never reaches
+    // a first-key-wins upstream.
     let (status, _) = socket_request(
         socket.path(),
         "POST",
@@ -51,7 +55,51 @@ async fn duplicate_model_keys_forward_validated_body() {
         &[("authorization", &auth)],
     )
     .await;
-    assert_eq!(status, 200);
+    assert_eq!(status, StatusCode::OK);
+
+    // Same for duplicate `models` arrays.
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"models":["disallowed"],"models":["gpt-5.2"],"messages":[]}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Reversed order (disallowed last): rejected before reaching upstream.
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"gpt-5.2","model":"disallowed","messages":[]}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let received = upstream
+        .received_requests()
+        .await
+        .expect("wiremock records requests");
+    assert_eq!(received.len(), 2);
+
+    let first_raw = String::from_utf8(received[0].body.clone()).expect("utf8 body");
+    assert!(
+        !first_raw.contains("disallowed"),
+        "disallowed duplicate key leaked upstream: {first_raw}"
+    );
+    let first_json: serde_json::Value = serde_json::from_str(&first_raw).expect("valid json");
+    assert_eq!(first_json["model"], "gpt-5.2");
+
+    let second_raw = String::from_utf8(received[1].body.clone()).expect("utf8 body");
+    assert!(
+        !second_raw.contains("disallowed"),
+        "disallowed duplicate models key leaked upstream: {second_raw}"
+    );
+    let second_json: serde_json::Value = serde_json::from_str(&second_raw).expect("valid json");
+    assert_eq!(second_json["models"], serde_json::json!(["gpt-5.2"]));
 }
 
 #[tokio::test]
@@ -59,9 +107,10 @@ async fn non_identity_content_encoding_fails_closed() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
+        .and(header("accept-encoding", "identity"))
         .respond_with(
             ResponseTemplate::new(200)
-                .insert_header("content-encoding", "gzip")
+                .insert_header("content-encoding", "identity, gzip")
                 .set_body_string("not really gzipped"),
         )
         .expect(1)
@@ -74,11 +123,140 @@ async fn non_identity_content_encoding_fails_closed() {
         "POST",
         "/openai/v1/responses",
         &chat_body("gpt-5.2"),
-        &[("authorization", &auth)],
+        &[("authorization", &auth), ("accept-encoding", "gzip, br")],
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(!guard.usage_snapshot().cost_authoritative);
+}
+
+#[tokio::test]
+async fn identity_content_encoding_case_insensitive_and_connection_headers_stripped() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("accept-encoding", "identity"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "Identity")
+                .insert_header("connection", "x-internal-hop, keep-alive")
+                .insert_header("x-internal-hop", "must-not-relay")
+                .insert_header("x-request-id", "req-123")
+                .set_body_json(serde_json::json!({
+                    "id": "resp_1",
+                    "usage": { "input_tokens": 10, "output_tokens": 5 }
+                })),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, raw_response) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let lower = raw_response.to_ascii_lowercase();
+    assert!(
+        !lower.contains("x-internal-hop"),
+        "Connection-listed response header leaked: {raw_response}"
+    );
+    assert!(
+        lower.contains("x-request-id: req-123"),
+        "normal response header missing: {raw_response}"
+    );
+    assert!(guard.usage_snapshot().cost_authoritative);
+}
+
+#[tokio::test]
+async fn bedrock_strips_sandbox_amz_headers_and_sigv4_signs_request() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/openai/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl_1",
+            "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let region = factory_core::llm_bedrock::AwsRegion::parse("us-east-1").expect("valid region");
+    let config = ProviderConfig {
+        provider: Provider::Bedrock,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(""),
+        bedrock: Some(BedrockAuth {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            secret_access_key: SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            session_token: Some(SecretString::from("real-session-token")),
+            region,
+        }),
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("amazon.nova-pro-v1:0".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/bedrock/openai/v1/chat/completions",
+        &chat_body("amazon.nova-pro-v1:0"),
+        &[
+            ("x-amz-target", "evil.Target"),
+            ("x-amz-date", "20000101T000000Z"),
+            ("x-amz-security-token", "spoofed-token"),
+            ("x-amz-bedrock-guardrailidentifier", "bypass"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let received = upstream
+        .received_requests()
+        .await
+        .expect("wiremock records requests");
+    let req = received.first().expect("one upstream request");
+    assert!(req.headers.get("x-amz-target").is_none());
+    assert!(
+        req.headers
+            .get("x-amz-bedrock-guardrailidentifier")
+            .is_none()
+    );
+    assert_eq!(
+        req.headers
+            .get("x-amz-security-token")
+            .and_then(|v| v.to_str().ok()),
+        Some("real-session-token")
+    );
+    let amz_date = req
+        .headers
+        .get("x-amz-date")
+        .and_then(|v| v.to_str().ok())
+        .expect("signed x-amz-date");
+    assert_ne!(amz_date, "20000101T000000Z");
+    let auth = req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .expect("sigv4 authorization");
+    assert!(
+        auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"),
+        "unexpected sigv4 auth header: {auth}"
+    );
 }
 
 #[tokio::test]

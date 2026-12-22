@@ -277,11 +277,18 @@ pub(crate) async fn process_request(
     // Forward exactly what was validated: re-serializing the parsed
     // body collapses duplicate JSON keys (last-key-wins in the parser)
     // so a first-key-wins upstream cannot see a different `model` than
-    // the allowlist checked. Non-JSON bodies are forwarded raw.
+    // the allowlist checked. Non-JSON bodies are forwarded raw (and are
+    // rejected by `enforce_model_allowlist` on allowlisted POST routes).
     let body_bytes: axum::body::Bytes = match &body_json {
-        Some(json) => serde_json::to_vec(json)
-            .map(axum::body::Bytes::from)
-            .unwrap_or(body_bytes),
+        Some(json) => match serde_json::to_vec(json) {
+            Ok(serialized) => axum::body::Bytes::from(serialized),
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to serialize validated request body",
+                );
+            }
+        },
         None => body_bytes,
     };
     let request_model = provider.request_model(&rest, body_json.as_ref());
@@ -353,7 +360,15 @@ pub(crate) async fn process_request(
         },
     };
 
-    build_upstream_response(upstream, &grant, provider, request_model, in_flight)
+    let expect_usage = provider.expects_usage(&parts.method, &rest);
+    build_upstream_response(
+        upstream,
+        &grant,
+        provider,
+        request_model,
+        expect_usage,
+        in_flight,
+    )
 }
 
 fn build_upstream_response(
@@ -361,22 +376,26 @@ fn build_upstream_response(
     grant: &Grant,
     provider: Provider,
     request_model: Option<String>,
+    expect_usage: bool,
     in_flight: InFlightGuard,
 ) -> Response<Body> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    // Fail closed on a non-identity Content-Encoding despite requesting
-    // identity: relaying compressed bytes would corrupt the sandbox
-    // stream and silently record $0 (reqwest here cannot decompress).
+    // Fail closed on a non-identity Content-Encoding (including non-UTF-8
+    // header values) despite requesting identity: relaying compressed bytes
+    // would corrupt the sandbox stream and silently record $0 (reqwest here
+    // cannot decompress).
     let non_identity_encoding = upstream
         .headers()
         .get_all(axum::http::header::CONTENT_ENCODING)
         .iter()
-        .filter_map(|value| value.to_str().ok())
         .any(|value| {
-            !value
-                .split(',')
-                .all(|enc| matches!(enc.trim(), "" | "identity"))
+            value.to_str().map_or(true, |raw| {
+                !raw.split(',').all(|enc| {
+                    let enc = enc.trim();
+                    enc.is_empty() || enc.eq_ignore_ascii_case("identity")
+                })
+            })
         });
     if non_identity_encoding {
         grant.usage.cost_unknown.store(true, Ordering::SeqCst);
@@ -404,7 +423,7 @@ fn build_upstream_response(
         }
         builder = builder.header(name, value);
     }
-    let expect_usage = status.is_success() && request_model.is_some();
+    let expect_usage = status.is_success() && expect_usage;
     builder
         .body(pump_body(
             upstream,

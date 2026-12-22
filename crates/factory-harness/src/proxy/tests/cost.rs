@@ -243,19 +243,55 @@ fn usage_extraction_salvages_usage_from_truncated_line_tail() {
     assert_eq!(usage.tokens.output_tokens, 30);
 }
 
+#[test]
+fn usage_extraction_ignores_null_empty_escaped_and_unrelated_usage() {
+    // Intermediate streaming chunks carry `"usage": null` or `{}` and must
+    // never count as `has_usage` (otherwise a truncated/dropped stream
+    // would record an authoritative $0).
+    assert!(!extract_response_usage(br#"{"choices":[],"usage":null}"#).has_usage);
+    assert!(
+        !extract_response_usage(
+            br#"{"type":"response.created","response":{"id":"r1","usage":null}}"#
+        )
+        .has_usage
+    );
+    assert!(!extract_response_usage(br#"{"usage":{}}"#).has_usage);
+
+    // Fragment scanning skips escaped `"usage"` strings, prose colons, and
+    // unrelated objects before finding the real trailing usage object.
+    let noisy_fragment = br#"xxxx \"usage\": {\"input_tokens\": 999999} "usage" note: {"input_tokens": 888888}, "usage": {"limit": "10/min"}, "usage": null, "usage" : {"input_tokens": 120, "output_tokens": 30}}}"#;
+    let usage = extract_response_usage(noisy_fragment);
+    assert!(usage.has_usage);
+    assert_eq!(usage.tokens.input_tokens, 120);
+    assert_eq!(usage.tokens.output_tokens, 30);
+}
+
 #[tokio::test]
-async fn oversized_sse_line_marks_cost_unknown_not_authoritative_zero() {
+async fn oversized_sse_line_marks_cost_unknown_and_salvages_usage_floor() {
     let upstream = MockServer::start().await;
     let filler = "x".repeat(2 * 1024 * 1024);
-    let body = format!(
+    let body_head_usage = format!(
         "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{{\"input_tokens\":1000,\"output_tokens\":100}},\"output_text\":\"{filler}\"}}}}\n\n"
+    );
+    let body_tail_usage = format!(
+        "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"output_text\":\"{filler}\",\"usage\":{{\"input_tokens\":2000,\"output_tokens\":200}}}}}}\n\n"
     );
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(body),
+                .set_body_string(body_head_usage),
+        )
+        .up_to_n_times(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body_tail_usage),
         )
         .mount(&upstream)
         .await;
@@ -289,11 +325,218 @@ async fn oversized_sse_line_marks_cost_unknown_not_authoritative_zero() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let snap = guard.usage_snapshot();
-    // The over-long line is dropped before its newline arrives, so no
-    // complete usage event survives: cost must be unknown, never an
-    // authoritative $0. (Salvage of a recoverable tail is covered by
-    // the unit test above.)
+    // Truncated line marks cost non-authoritative, while sliding-window
+    // salvage still recovers the usage floor (never silently dropping to $0).
     assert!(!snap.cost_authoritative);
+    assert_eq!(snap.tokens.input_tokens, 1000);
+    assert_eq!(snap.tokens.output_tokens, 100);
+    assert!(snap.known_cost_usd > CostUsd::ZERO);
+
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"gpt-5.2"}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    assert!(!snap.cost_authoritative);
+    assert_eq!(snap.tokens.input_tokens, 3000);
+    assert_eq!(snap.tokens.output_tokens, 300);
+}
+
+#[tokio::test]
+async fn oversized_sse_line_salvages_usage_straddling_line_cap_boundary() {
+    let upstream = MockServer::start().await;
+    // Place `"usage":{...}` directly across the 256 KiB line cap so a
+    // naive buffer clear would cut the object in half; the overlap window
+    // must keep it intact while still flagging non-authoritative cost.
+    let prefix = "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"";
+    let pad_len = (256 * 1024usize).saturating_sub(prefix.len() + 20);
+    let pad = "a".repeat(pad_len);
+    let tail_pad = "b".repeat(512 * 1024);
+    let body = format!(
+        "{prefix}{pad}\",\"usage\":{{\"input_tokens\":777,\"output_tokens\":33}},\"extra\":\"{tail_pad}\"}}}}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"gpt-5.2"}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    assert!(!snap.cost_authoritative);
+    assert_eq!(snap.tokens.input_tokens, 777);
+    assert_eq!(snap.tokens.output_tokens, 33);
+    assert!(snap.known_cost_usd > CostUsd::ZERO);
+}
+
+#[tokio::test]
+async fn null_usage_streaming_chunks_mark_cost_unknown_not_authoritative_zero() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "event: response.created\n\
+                     data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"usage\":null}}\n\
+                     \n\
+                     data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\
+                     \n\
+                     data: [DONE]\n\n",
+                ),
+        )
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"gpt-5.2"}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    assert_eq!(snap.known_cost_usd, CostUsd::ZERO);
+    assert!(!snap.cost_authoritative);
+}
+
+#[tokio::test]
+async fn openrouter_models_only_request_prices_from_table_without_usage_cost() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "gen-1",
+            "usage": { "prompt_tokens": 1000, "completion_tokens": 100 }
+        })))
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::OpenRouter,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("gpt-5.2".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openrouter/api/v1/chat/completions",
+        r#"{"models":["gpt-5.2"],"messages":[]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    // 1000 in @ $1.75/MTok + 100 out @ $14/MTok = 1750 + 1400 = 3150 micro-USD.
+    assert_eq!(
+        snap.known_cost_usd,
+        CostUsd::try_from_micros(3_150).expect("cost")
+    );
+    assert!(snap.cost_authoritative);
+}
+
+#[tokio::test]
+async fn discovery_and_count_tokens_routes_keep_cost_authoritative() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/count_tokens"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "input_tokens": 42 })),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models/gemini-2.5-flash"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "name": "models/gemini-2.5-flash" })),
+        )
+        .mount(&upstream)
+        .await;
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let configs = vec![
+        ProviderConfig {
+            provider: Provider::Anthropic,
+            upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+            api_key: SecretString::from(REAL_KEY),
+            bedrock: None,
+        },
+        ProviderConfig {
+            provider: Provider::Google,
+            upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+            api_key: SecretString::from(REAL_KEY),
+            bedrock: None,
+        },
+    ];
+    let mut guard = proxy
+        .mint(
+            configs,
+            None,
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/anthropic/v1/messages/count_tokens",
+        r#"{"model":"claude-sonnet-4-5","messages":[]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = socket_request(
+        socket.path(),
+        "GET",
+        "/google/v1beta/models/gemini-2.5-flash",
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert!(guard.usage_snapshot().cost_authoritative);
 }
 
 #[test]
