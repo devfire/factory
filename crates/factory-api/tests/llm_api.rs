@@ -379,14 +379,24 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["has_secret"], false);
     assert_eq!(body["config_json"]["region"], "eu-west-1");
-    assert!(
-        body["config_json"]["external_id"]
-            .as_str()
-            .unwrap()
-            .starts_with("factory-"),
-        "external_id generated: {body}"
-    );
     let bedrock_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let tenant_id: Uuid = body["tenant_id"].as_str().unwrap().parse().unwrap();
+    let generated_external_id = body["config_json"]["external_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        generated_external_id.starts_with(&format!(
+            "factory-{}-{}-",
+            tenant_id.simple(),
+            bedrock_id.simple()
+        )),
+        "external_id must be bound to (tenant_id, connection_id): {body}"
+    );
+    assert!(
+        generated_external_id.len() >= 130,
+        "external_id must carry high entropy: {generated_external_id}"
+    );
 
     let (status, _) = request(
         &app,
@@ -395,6 +405,22 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
         common::ALICE_TOKEN,
         Some(serde_json::json!({
             "config": {"role_arn": "not-an-arn", "region": "eu-west-1"}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Partition/region mismatch (aws-cn role with commercial region) is rejected.
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/v1/llm-providers/bedrock/enroll",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "config": {
+                "role_arn": "arn:aws-cn:iam::123456789012:role/factory-bedrock",
+                "region": "us-east-1"
+            }
         })),
         None,
     )
@@ -432,7 +458,7 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
 
     // Patching bedrock config revalidates; the server-owned
     // external_id cannot be changed or cleared, and a patch that
-    // omits it inherits the stored value.
+    // omits it inherits the exact stored value.
     let (status, _) = request(
         &app,
         "PATCH",
@@ -443,6 +469,22 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
                 "role_arn": "arn:aws:iam::123456789012:role/factory-bedrock",
                 "region": "us-east-1",
                 "external_id": "factory-fixed"
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &format!("/v1/llm-providers/{bedrock_id}"),
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "config_json": {
+                "role_arn": "arn:aws:iam::123456789012:role/factory-bedrock",
+                "region": "us-east-1",
+                "external_id": null
             }
         })),
         None,
@@ -465,12 +507,10 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["config_json"]["region"], "us-east-1");
-    assert!(
-        body["config_json"]["external_id"]
-            .as_str()
-            .unwrap()
-            .starts_with("factory-"),
-        "external_id preserved: {body}"
+    assert_eq!(
+        body["config_json"]["external_id"].as_str(),
+        Some(generated_external_id.as_str()),
+        "external_id must be preserved verbatim: {body}"
     );
     // Enrolling with a caller-supplied external_id is rejected.
     let (status, _) = request(

@@ -119,19 +119,29 @@ pub async fn patch_llm_provider(
             let existing_external_id = existing
                 .config_json
                 .get("external_id")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            match config.get("external_id") {
-                Some(supplied) if *supplied == existing_external_id => {}
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    ApiError::unprocessable(
+                        "existing bedrock connection is missing a server-generated `external_id`",
+                    )
+                })?;
+            let Some(object) = config.as_object_mut() else {
+                return Err(ApiError::unprocessable(
+                    "bedrock config must be a JSON object",
+                ));
+            };
+            match object.get("external_id") {
+                Some(supplied) if supplied.as_str() == Some(existing_external_id) => {}
                 Some(_) => {
                     return Err(ApiError::unprocessable(
                         "bedrock `external_id` is server-generated and cannot be changed",
                     ));
                 }
                 None => {
-                    if let Some(object) = config.as_object_mut() {
-                        object.insert("external_id".to_owned(), existing_external_id);
-                    }
+                    object.insert(
+                        "external_id".to_owned(),
+                        serde_json::Value::String(existing_external_id.to_owned()),
+                    );
                 }
             }
             patch.config_json = Some(config.clone());

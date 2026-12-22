@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
+use uuid::Uuid;
 
 use zeroize::Zeroizing;
 
@@ -54,6 +55,19 @@ impl AwsRegion {
         &self.0
     }
 
+    /// AWS partition for this region (`aws-cn` for `cn-*`, `aws-us-gov`
+    /// for `us-gov-*`, `aws` for commercial regions).
+    #[must_use]
+    pub fn partition(&self) -> &'static str {
+        if self.0.starts_with("cn-") {
+            "aws-cn"
+        } else if self.0.starts_with("us-gov-") {
+            "aws-us-gov"
+        } else {
+            "aws"
+        }
+    }
+
     /// AWS DNS suffix for this region's partition: `cn-` regions are
     /// `aws-cn` (`amazonaws.com.cn`), everything else is `aws`
     /// (`amazonaws.com`). GovCloud (`us-gov-*`) uses the standard suffix.
@@ -65,6 +79,61 @@ impl AwsRegion {
             "amazonaws.com"
         }
     }
+
+    /// Canonical Bedrock Runtime hostname (`bedrock-runtime.<region>.<suffix>`).
+    #[must_use]
+    pub fn bedrock_runtime_host(&self) -> String {
+        format!("bedrock-runtime.{}.{}", self.0, self.dns_suffix())
+    }
+
+    /// Validated HTTPS Bedrock Runtime base URL with exact host/scheme/port checks.
+    ///
+    /// # Errors
+    /// [`LlmLoginError::InvalidResponse`] if the constructed URL fails host verification.
+    pub fn bedrock_runtime_url(&self) -> Result<Url, LlmLoginError> {
+        verified_aws_https_url(&self.bedrock_runtime_host(), "/")
+    }
+
+    /// Canonical STS hostname (`sts.<region>.<suffix>`).
+    #[must_use]
+    pub fn sts_host(&self) -> String {
+        format!("sts.{}.{}", self.0, self.dns_suffix())
+    }
+
+    /// Validated HTTPS STS endpoint URL with exact host/scheme/port checks.
+    ///
+    /// # Errors
+    /// [`LlmLoginError::InvalidResponse`] if the constructed URL fails host verification.
+    pub fn sts_url(&self) -> Result<Url, LlmLoginError> {
+        verified_aws_https_url(&self.sts_host(), "/")
+    }
+}
+
+/// Generates a server-owned, high-entropy Bedrock `ExternalId` bound to
+/// `(tenant_id, connection_id)` with 244 bits of OS-backed CSPRNG entropy.
+#[must_use]
+pub fn generate_external_id(tenant_id: Uuid, connection_id: Uuid) -> String {
+    format!(
+        "factory-{}-{}-{}{}",
+        tenant_id.simple(),
+        connection_id.simple(),
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple(),
+    )
+}
+
+fn verified_aws_https_url(expected_host: &str, path: &str) -> Result<Url, LlmLoginError> {
+    let url = Url::parse(&format!("https://{expected_host}{path}"))
+        .map_err(|_| invalid("derived AWS endpoint URL is invalid"))?;
+    if url.scheme() != "https"
+        || url.host_str() != Some(expected_host)
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid("derived AWS endpoint URL failed host verification"));
+    }
+    Ok(url)
 }
 
 impl std::fmt::Display for AwsRegion {
@@ -115,8 +184,13 @@ impl BedrockConfig {
     pub fn parse(config: &Value) -> Result<Self, LlmLoginError> {
         let raw: RawBedrockConfig =
             serde_json::from_value(config.clone()).map_err(|e| invalid(e.to_string()))?;
-        validate_role_arn(&raw.role_arn)?;
+        let arn_partition = validate_role_arn(&raw.role_arn)?;
         let region = AwsRegion::parse(&raw.region)?;
+        if arn_partition != region.partition() {
+            return Err(invalid(format!(
+                "bedrock config `role_arn` partition `{arn_partition}` does not match region `{region}`"
+            )));
+        }
         // STS ExternalId bounds: 2..=1224 chars of [\w+=,.@-]. Mandatory:
         // an absent/empty external_id would let `AssumeRole` run without
         // the confused-deputy guard the tenant's trust policy requires.
@@ -143,35 +217,28 @@ impl BedrockConfig {
     /// `bedrock-runtime.<region>.<suffix>`.
     #[must_use]
     pub fn runtime_base(&self) -> String {
-        let suffix = match self.role_arn.split(':').nth(1) {
-            Some("aws-cn") => "amazonaws.com.cn",
-            _ => self.region.dns_suffix(),
-        };
-        let base = format!("https://bedrock-runtime.{}.{suffix}", self.region);
+        let host = self.region.bedrock_runtime_host();
+        let base = format!("https://{host}");
         // Defence in depth: the validated region + allowlisted suffix
         // make this infallible; an unexpected host is a programming
         // error, never a value to send credentials to.
-        debug_assert_eq!(
-            Url::parse(&base)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned)),
-            Some(format!("bedrock-runtime.{}.{suffix}", self.region)),
-            "bedrock runtime host derivation"
-        );
+        debug_assert!(self.region.bedrock_runtime_url().is_ok());
         base
     }
 }
 
-fn validate_role_arn(arn: &str) -> Result<(), LlmLoginError> {
+fn validate_role_arn(arn: &str) -> Result<&str, LlmLoginError> {
     // arn:<partition>:iam::<account>:role[/path]/<name> — account is
     // 12 digits; the resource part must be a role with a non-empty name.
     // arn:<partition>:iam::<account>:role[...] — split(':') yields an
     // empty region segment between "iam" and the account id.
     let mut parts = arn.split(':');
-    let shaped = parts.next() == Some("arn")
-        && parts
-            .next()
-            .is_some_and(|p| matches!(p, "aws" | "aws-cn" | "aws-us-gov"))
+    let prefix_ok = parts.next() == Some("arn");
+    let partition = parts
+        .next()
+        .filter(|p| matches!(*p, "aws" | "aws-cn" | "aws-us-gov"));
+    let shaped = prefix_ok
+        && partition.is_some()
         && parts.next() == Some("iam")
         && parts.next() == Some("")
         && parts
@@ -190,7 +257,7 @@ fn validate_role_arn(arn: &str) -> Result<(), LlmLoginError> {
     {
         return Err(invalid("bedrock config `role_arn` is not an IAM role ARN"));
     }
-    Ok(())
+    partition.ok_or_else(|| invalid("bedrock config `role_arn` is not an IAM role ARN"))
 }
 
 fn validate_region(region: &str) -> Result<(), LlmLoginError> {
@@ -199,6 +266,8 @@ fn validate_region(region: &str) -> Result<(), LlmLoginError> {
             .bytes()
             .next()
             .is_some_and(|b| b.is_ascii_lowercase())
+        && !region.ends_with('-')
+        && !region.contains("--")
         && region
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
@@ -359,10 +428,11 @@ fn sigv4_key(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] 
     hmac_sha256(&k_service[..], b"aws4_request")
 }
 
-/// RFC 3986 percent-encoding (unreserved set passes through).
-fn sigv4_encode(input: &str) -> String {
+/// RFC 3986 percent-encoding of raw bytes (unreserved set passes through,
+/// uppercase hex for all other octets).
+fn sigv4_encode_bytes(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
+    for &byte in input {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(char::from(byte));
@@ -377,23 +447,74 @@ fn sigv4_encode(input: &str) -> String {
     out
 }
 
-/// Canonical URI: empty path normalizes to `/`; each segment is
-/// SigV4-encoded from its (already-encoded) URL form, so a `%` in the
-/// URL becomes `%25` (double-encoding) and a literal `:` (e.g. in a
-/// Bedrock model id) becomes `%3A`. `/` separators are preserved.
-fn canonical_uri(path: &str) -> String {
+/// RFC 3986 percent-encoding (unreserved set passes through).
+fn sigv4_encode(input: &str) -> String {
+    sigv4_encode_bytes(input.as_bytes())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes valid `%XX` sequences into raw bytes without turning `+`
+/// into space (RFC 3986 / SigV4 semantics). Malformed `%` escapes pass through
+/// as literal `%` bytes so the subsequent encoder emits `%25`.
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%'
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(byte);
+        i += 1;
+    }
+    out
+}
+
+/// Canonical URI: empty path normalizes to `/`.
+///
+/// For non-S3 services (`single_encode == false`, including Bedrock/STS/IAM),
+/// each wire segment is SigV4-encoded directly (`PercentEncodingMode::Double`),
+/// so a literal `:` becomes `%3A` and an already-encoded `%3A` becomes `%253A`.
+/// For S3 (`single_encode == true`), each segment is percent-decoded first and
+/// then encoded once (`PercentEncodingMode::Single`). `/` separators are preserved.
+fn canonical_uri(path: &str, single_encode: bool) -> String {
     if path.is_empty() {
         return "/".to_owned();
     }
-    path.split('/')
-        .map(sigv4_encode)
+    let normalized = path
+        .split('/')
+        .map(|segment| {
+            if single_encode {
+                sigv4_encode_bytes(&percent_decode_bytes(segment))
+            } else {
+                sigv4_encode(segment)
+            }
+        })
         .collect::<Vec<_>>()
-        .join("/")
+        .join("/");
+    if normalized.starts_with('/') {
+        normalized
+    } else {
+        format!("/{normalized}")
+    }
 }
 
-/// Canonical query: each name/value is SigV4-encoded, pairs are sorted
-/// by encoded name then encoded value, and joined with `&`. A bare
-/// flag (`?flag`) canonicalizes to `flag=`.
+/// Canonical query: each raw name/value is percent-decoded (without `+` -> space)
+/// and RFC 3986 normalized once, then sorted by encoded name and encoded value
+/// and joined with `&`. A bare flag (`?flag`) canonicalizes to `flag=`.
 fn canonical_query(query: &str) -> String {
     if query.is_empty() {
         return String::new();
@@ -403,7 +524,10 @@ fn canonical_query(query: &str) -> String {
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (sigv4_encode(name), sigv4_encode(value))
+            (
+                sigv4_encode_bytes(&percent_decode_bytes(name)),
+                sigv4_encode_bytes(&percent_decode_bytes(value)),
+            )
         })
         .collect();
     pairs.sort();
@@ -512,7 +636,7 @@ pub fn sigv4_sign_headers(
     }
     let canonical_request = format!(
         "{method}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-        canonical_uri(url.path()),
+        canonical_uri(url.path(), service == "s3"),
         canonical_query(url.query().unwrap_or_default())
     );
     let scope = format!("{date}/{region}/{service}/aws4_request");
@@ -582,13 +706,16 @@ mod tests {
             "external_id": ""
         });
         assert!(BedrockConfig::parse(&empty_external).is_err());
-        // Region smuggling attempts are rejected by the newtype.
+        // Region smuggling attempts and invalid DNS labels are rejected by the newtype.
         for region in [
             "us-east-1.evil.com",
             "us-east-1@evil.com",
             "a/b",
             "us#1",
             "US-EAST-1",
+            "us-east-1-",
+            "us--east-1",
+            "ab",
         ] {
             assert!(AwsRegion::parse(region).is_err(), "region {region}");
         }
@@ -600,6 +727,64 @@ mod tests {
             AwsRegion::parse("eu-west-1").unwrap().dns_suffix(),
             "amazonaws.com"
         );
+        assert_eq!(
+            AwsRegion::parse("us-gov-west-1").unwrap().partition(),
+            "aws-us-gov"
+        );
+        assert_eq!(
+            AwsRegion::parse("cn-north-1")
+                .unwrap()
+                .sts_url()
+                .unwrap()
+                .as_str(),
+            "https://sts.cn-north-1.amazonaws.com.cn/"
+        );
+        assert_eq!(
+            AwsRegion::parse("eu-west-1")
+                .unwrap()
+                .bedrock_runtime_url()
+                .unwrap()
+                .as_str(),
+            "https://bedrock-runtime.eu-west-1.amazonaws.com/"
+        );
+        // Role ARN partition must match the configured region's partition.
+        for mismatched in [
+            serde_json::json!({
+                "role_arn": "arn:aws-cn:iam::123456789012:role/x",
+                "region": "us-east-1",
+                "external_id": "factory-abc"
+            }),
+            serde_json::json!({
+                "role_arn": "arn:aws:iam::123456789012:role/x",
+                "region": "cn-north-1",
+                "external_id": "factory-abc"
+            }),
+            serde_json::json!({
+                "role_arn": "arn:aws-us-gov:iam::123456789012:role/x",
+                "region": "us-east-1",
+                "external_id": "factory-abc"
+            }),
+        ] {
+            assert!(
+                BedrockConfig::parse(&mismatched).is_err(),
+                "partition mismatch must fail: {mismatched}"
+            );
+        }
+        // Server-generated external_id is bound to (tenant_id, connection_id)
+        // with high CSPRNG entropy and round-trips through BedrockConfig::parse.
+        let tenant = Uuid::new_v4();
+        let conn = Uuid::new_v4();
+        let ext_a = generate_external_id(tenant, conn);
+        let ext_b = generate_external_id(tenant, conn);
+        assert_ne!(ext_a, ext_b);
+        assert!(ext_a.starts_with(&format!("factory-{}-{}-", tenant.simple(), conn.simple())));
+        assert!(ext_a.len() >= 130);
+        let generated_cfg = serde_json::json!({
+            "role_arn": "arn:aws:iam::123456789012:role/x",
+            "region": "us-east-1",
+            "external_id": ext_a
+        });
+        assert!(BedrockConfig::parse(&generated_cfg).is_ok());
     }
 
     #[test]
@@ -624,27 +809,45 @@ mod tests {
 
     #[test]
     fn sigv4_canonicalization_rules() {
-        assert_eq!(canonical_uri(""), "/");
-        assert_eq!(canonical_uri("/model/a:b"), "/model/a%3Ab");
-        // Already-encoded % is double-encoded.
-        assert_eq!(canonical_uri("/model/a%3Ab"), "/model/a%253Ab");
+        assert_eq!(canonical_uri("", false), "/");
+        assert_eq!(canonical_uri("/model/a:b", false), "/model/a%3Ab");
+        // Non-S3 services double-encode already percent-encoded path segments.
+        assert_eq!(canonical_uri("/model/a%3Ab", false), "/model/a%253Ab");
+        // S3 normalizes and single-encodes path segments.
+        assert_eq!(canonical_uri("/bucket/a%3ab/%7e", true), "/bucket/a%3Ab/~");
+        // Query parameters are percent-decoded then single-encoded (never double-encoded)
+        // and sorted by encoded key then encoded value.
         assert_eq!(canonical_query("b=2&a=1"), "a=1&b=2");
         assert_eq!(canonical_query("b=2&b=1"), "b=1&b=2");
         assert_eq!(canonical_query("flag"), "flag=");
+        assert_eq!(canonical_query("k=a%2Bb"), "k=a%2Bb");
+        assert_eq!(canonical_query("k=a+b"), "k=a%2Bb");
+        assert_eq!(canonical_query("k=hello%20world"), "k=hello%20world");
+        assert_eq!(canonical_query("p=%2f%7e&a=100%"), "a=100%25&p=%2F~");
         assert_eq!(collapse_header_whitespace("  a\t  b   c "), "a b c");
         assert_eq!(collapse_header_whitespace(""), "");
-        // Non-default port is part of the signed host.
-        let url = Url::parse("https://iam.amazonaws.com:8443/?Action=ListUsers").unwrap();
-        let creds = AwsCallerCredentials::new("AKIDEXAMPLE", "secret", None);
+        // Non-default port changes the signed host (signature differs from default 443).
+        let url_default = Url::parse("https://iam.amazonaws.com:443/?Action=ListUsers").unwrap();
+        let url_bare = Url::parse("https://iam.amazonaws.com/?Action=ListUsers").unwrap();
+        let url_custom = Url::parse("https://iam.amazonaws.com:8443/?Action=ListUsers").unwrap();
+        let creds = AwsCallerCredentials::new("AKIDEXAMPLE", "secret", Some("tok-1".to_owned()));
         let now = Utc.with_ymd_and_hms(2015, 8, 30, 12, 36, 0).unwrap();
-        let headers = sigv4_sign_headers("GET", &url, &[], b"", &creds, "us-east-1", "iam", now);
-        let auth = headers
-            .iter()
-            .find(|(n, _)| n == "authorization")
-            .unwrap()
-            .1
-            .clone();
-        assert!(auth.contains("SignedHeaders=host;"), "{auth}");
+        let auth_of = |url: &Url| {
+            sigv4_sign_headers("GET", url, &[], b"", &creds, "us-east-1", "iam", now)
+                .into_iter()
+                .find(|(n, _)| n == "authorization")
+                .unwrap()
+                .1
+        };
+        let auth_default = auth_of(&url_default);
+        let auth_bare = auth_of(&url_bare);
+        let auth_custom = auth_of(&url_custom);
+        assert_eq!(auth_default, auth_bare);
+        assert_ne!(auth_custom, auth_bare);
+        assert!(
+            auth_custom.contains("SignedHeaders=host;x-amz-date;x-amz-security-token"),
+            "{auth_custom}"
+        );
     }
 
     #[test]

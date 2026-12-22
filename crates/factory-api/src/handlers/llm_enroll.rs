@@ -61,28 +61,33 @@ pub async fn enroll_llm_provider(
             "provider kind `{kind}` uses interactive login; use POST /auth/llm/{kind}/connect"
         )));
     }
+    let connection_id = Uuid::new_v4();
     let mut config = body.config;
     // Bedrock: the confused-deputy `external_id` is server-owned and
-    // bound to this connection. A caller-supplied value would let a
-    // tenant admin impersonate another connection's `AssumeRole`
-    // (cross-tenant role assumption through Factory's shared caller
-    // identity), so it is rejected outright and always generated here
-    // (their role trust policy must require the returned value).
+    // bound to `(tenant_id, connection_id)`. A caller-supplied value
+    // would let a tenant admin impersonate another connection's
+    // `AssumeRole` (cross-tenant role assumption through Factory's
+    // shared caller identity), so it is rejected outright and always
+    // generated here with high CSPRNG entropy (their role trust policy
+    // must require the returned value).
     if kind.as_str() == LlmProviderKind::BEDROCK {
-        if config
-            .as_object()
-            .is_some_and(|object| object.contains_key("external_id"))
-        {
+        let Some(object) = config.as_object_mut() else {
+            return Err(ApiError::unprocessable(
+                "bedrock config must be a JSON object",
+            ));
+        };
+        if object.contains_key("external_id") {
             return Err(ApiError::unprocessable(
                 "bedrock `external_id` is server-generated and must not be supplied",
             ));
         }
-        if let Some(object) = config.as_object_mut() {
-            object.insert(
-                "external_id".to_owned(),
-                serde_json::Value::String(format!("factory-{}", Uuid::new_v4().simple())),
-            );
-        }
+        object.insert(
+            "external_id".to_owned(),
+            serde_json::Value::String(factory_core::llm_bedrock::generate_external_id(
+                auth.tenant_id,
+                connection_id,
+            )),
+        );
     }
     if json_contains_nul(&config) {
         return Err(ApiError::unprocessable("config must not contain NUL bytes"));
@@ -109,7 +114,7 @@ pub async fn enroll_llm_provider(
         .insert_connection(
             &auth,
             &NewLlmProviderConnection {
-                id: Uuid::new_v4(),
+                id: connection_id,
                 kind: kind.clone(),
                 display_name,
                 key_label: None,

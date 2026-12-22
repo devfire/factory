@@ -19,6 +19,7 @@ use factory_core::llm_provider::{
 };
 use secrecy::SecretString;
 use url::Url;
+use zeroize::Zeroizing;
 
 const STS_TIMEOUT: Duration = Duration::from_secs(15);
 const STS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,20 +61,47 @@ fn form_encode(value: &str) -> String {
 fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].to_owned())
+    let start = xml.find(&open)?.checked_add(open.len())?;
+    let rel_end = xml.get(start..)?.find(&close)?;
+    let end = start.checked_add(rel_end)?;
+    Some(xml.get(start..end)?.to_owned())
+}
+
+/// Sanitizes an STS `<Code>` value before surfacing it in an error message
+/// so an unexpected or malicious response cannot inject control characters
+/// or oversized strings into logs.
+fn sanitize_error_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return "unknown".to_owned();
+    }
+    trimmed.to_owned()
 }
 
 /// Reads an STS response body with a strict byte cap, propagating
 /// transport/read errors as transient failures. Rejects bodies over
-/// `MAX_STS_RESPONSE_BYTES` instead of buffering them unboundedly.
+/// `MAX_STS_RESPONSE_BYTES` instead of buffering them unboundedly, and
+/// wipes the temporary XML buffer on drop (it carries temporary AWS
+/// secret credentials).
 async fn read_capped_body(
     response: reqwest::Response,
     conn_id: &str,
-) -> Result<String, CredentialResolveError> {
+) -> Result<Zeroizing<String>, CredentialResolveError> {
     use futures_util::StreamExt as _;
-    let mut body = Vec::new();
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_STS_RESPONSE_BYTES as u64)
+    {
+        return Err(transient(format!(
+            "sts AssumeRole response for connection {conn_id} exceeds size cap"
+        )));
+    }
+    let mut body = Zeroizing::new(Vec::new());
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| {
@@ -81,14 +109,19 @@ async fn read_capped_body(
                 "sts AssumeRole response for connection {conn_id} failed to read"
             ))
         })?;
-        if body.len() + chunk.len() > MAX_STS_RESPONSE_BYTES {
+        if body
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|total| total > MAX_STS_RESPONSE_BYTES)
+        {
             return Err(transient(format!(
                 "sts AssumeRole response for connection {conn_id} exceeds size cap"
             )));
         }
         body.extend_from_slice(&chunk);
     }
-    String::from_utf8(body).map_err(|_| {
+    let raw = std::mem::take(&mut *body);
+    String::from_utf8(raw).map(Zeroizing::new).map_err(|_| {
         failed(format!(
             "sts AssumeRole response for connection {conn_id} is not UTF-8"
         ))
@@ -105,11 +138,18 @@ fn parse_assume_role_xml(
             "sts AssumeRole response for connection {conn_id} missing <{tag}>"
         ))
     };
-    let access_key_id = xml_tag(xml, "AccessKeyId").ok_or_else(|| missing("AccessKeyId"))?;
-    let secret_access_key =
-        xml_tag(xml, "SecretAccessKey").ok_or_else(|| missing("SecretAccessKey"))?;
-    let session_token = xml_tag(xml, "SessionToken").ok_or_else(|| missing("SessionToken"))?;
-    let expiration_raw = xml_tag(xml, "Expiration").ok_or_else(|| missing("Expiration"))?;
+    let access_key_id = xml_tag(xml, "AccessKeyId")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| missing("AccessKeyId"))?;
+    let secret_access_key = xml_tag(xml, "SecretAccessKey")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| missing("SecretAccessKey"))?;
+    let session_token = xml_tag(xml, "SessionToken")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| missing("SessionToken"))?;
+    let expiration_raw = xml_tag(xml, "Expiration")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| missing("Expiration"))?;
     let expires_at = DateTime::parse_from_rfc3339(&expiration_raw)
         .map(|ts| ts.with_timezone(&Utc))
         .map_err(|_| {
@@ -177,27 +217,18 @@ impl BedrockFederatedSource {
         self
     }
 
-    fn sts_url(&self) -> String {
-        self.endpoint.clone().unwrap_or_else(|| {
-            format!(
-                "https://sts.{}.{}",
-                self.caller_region,
-                self.caller_region.dns_suffix()
-            )
-        })
-    }
-
-    /// Expected STS host for the caller region (test endpoints exempt).
-    fn expected_sts_host(&self) -> Option<String> {
-        if self.endpoint.is_some() {
-            None
-        } else {
-            Some(format!(
-                "sts.{}.{}",
-                self.caller_region,
-                self.caller_region.dns_suffix()
-            ))
+    fn resolve_sts_url(&self, conn_id: uuid::Uuid) -> Result<Url, CredentialResolveError> {
+        if let Some(endpoint) = &self.endpoint {
+            return Url::parse(endpoint)
+                .map_err(|_| failed(format!("sts endpoint for connection {conn_id} is invalid")));
         }
+        // Verify the resolved scheme, host, and port match the STS endpoint
+        // for the validated caller region before sending SigV4-signed material.
+        self.caller_region.sts_url().map_err(|_| {
+            failed(format!(
+                "sts endpoint for connection {conn_id} failed host verification"
+            ))
+        })
     }
 }
 
@@ -219,22 +250,7 @@ impl CredentialSource for BedrockFederatedSource {
                 conn.id
             ))
         })?;
-        let url = Url::parse(&self.sts_url()).map_err(|_| {
-            failed(format!(
-                "sts endpoint for connection {} is invalid",
-                conn.id
-            ))
-        })?;
-        // Verify the resolved host is exactly the STS host for the
-        // validated caller region before sending SigV4-signed material.
-        if let Some(expected) = self.expected_sts_host()
-            && url.host_str() != Some(expected.as_str())
-        {
-            return Err(failed(format!(
-                "sts endpoint for connection {} has unexpected host",
-                conn.id
-            )));
-        }
+        let url = self.resolve_sts_url(conn.id)?;
         // Session name: factory-<connection short id> (STS pattern [\w+=,.@-]{2,64}).
         let session_name = format!(
             "factory-{}",
@@ -293,9 +309,11 @@ impl CredentialSource for BedrockFederatedSource {
         // treating a failed read as an empty (unparseable) document.
         let xml = read_capped_body(response, &conn.id.to_string()).await?;
         if !status.is_success() {
-            // Surface only the AWS error code (no body echo: it can
+            // Surface only the sanitized AWS error code (no body echo: it can
             // carry request ids / account hints we do not need).
-            let code = xml_tag(&xml, "Code").unwrap_or_else(|| "unknown".to_owned());
+            let code = xml_tag(&xml, "Code")
+                .map(|raw| sanitize_error_code(&raw))
+                .unwrap_or_else(|| "unknown".to_owned());
             let (map, code_label) = if status.as_u16() == 429 || status.is_server_error() {
                 (transient as fn(String) -> CredentialResolveError, code)
             } else {
@@ -319,6 +337,51 @@ impl CredentialSource for BedrockFederatedSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::llm_provider::LlmProviderKind;
+    use secrecy::ExposeSecret as _;
+    use uuid::Uuid;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn sample_bedrock_conn() -> LlmProviderConnection {
+        let now = Utc::now();
+        LlmProviderConnection {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            kind: LlmProviderKind::bedrock(),
+            display_name: "Bedrock test".to_owned(),
+            key_label: None,
+            account_label: None,
+            config_json: serde_json::json!({
+                "role_arn": "arn:aws:iam::123456789012:role/factory-bedrock",
+                "region": "eu-west-1",
+                "external_id": "factory-tenant-conn-secret1234"
+            }),
+            secret_encrypted: None,
+            key_id: None,
+            provider_expires_at: None,
+            local_expires_at: None,
+            spend_ceiling_micros_usd: None,
+            spent_micros_usd: 0,
+            last_validated_at: None,
+            enabled: true,
+            connected_by_user_id: None,
+            created_by_user_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn test_source(endpoint: String) -> BedrockFederatedSource {
+        let caller = AwsCallerCredentials::new(
+            "AKIAEXAMPLE",
+            "caller-secret-key",
+            Some("caller-session-token".to_owned()),
+        );
+        BedrockFederatedSource::new(caller, AwsRegion::parse("us-east-1").unwrap())
+            .unwrap()
+            .with_endpoint_for_test(endpoint)
+    }
 
     #[test]
     fn parses_assume_role_response() {
@@ -337,6 +400,13 @@ mod tests {
             parse_assume_role_xml("<x/>", AwsRegion::parse("eu-west-1").unwrap(), "conn-1")
                 .is_err()
         );
+        let empty_key = "<Credentials><AccessKeyId></AccessKeyId>\
+            <SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken>\
+            <Expiration>2026-12-19T04:00:00Z</Expiration></Credentials>";
+        assert!(
+            parse_assume_role_xml(empty_key, AwsRegion::parse("eu-west-1").unwrap(), "conn-1")
+                .is_err()
+        );
     }
 
     #[test]
@@ -344,6 +414,132 @@ mod tests {
         assert_eq!(
             form_encode("arn:aws:iam::123456789012:role/a b"),
             "arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fa%20b"
+        );
+    }
+
+    #[tokio::test]
+    async fn assume_role_sends_external_id_and_sigv4_headers() {
+        let sts = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<AssumeRoleResponse><AssumeRoleResult><Credentials>\
+                <AccessKeyId>ASIATEST123</AccessKeyId>\
+                <SecretAccessKey>minted-secret</SecretAccessKey>\
+                <SessionToken>minted-token</SessionToken>\
+                <Expiration>2030-01-01T00:00:00Z</Expiration>\
+                </Credentials></AssumeRoleResult></AssumeRoleResponse>",
+            ))
+            .expect(1)
+            .mount(&sts)
+            .await;
+
+        let conn = sample_bedrock_conn();
+        let resolved = test_source(sts.uri()).resolve(&conn).await.unwrap();
+        let federated = resolved.federated.expect("federated credential");
+        assert_eq!(federated.access_key_id, "ASIATEST123");
+        assert_eq!(federated.secret_access_key.expose_secret(), "minted-secret");
+        assert_eq!(
+            federated.session_token.as_ref().map(|s| s.expose_secret()),
+            Some("minted-token")
+        );
+        assert_eq!(federated.region.as_str(), "eu-west-1");
+
+        let requests = sts.received_requests().await.unwrap();
+        let req = requests.first().expect("one STS POST");
+        let body = String::from_utf8(req.body.clone()).unwrap();
+        assert!(body.contains("Action=AssumeRole"), "{body}");
+        assert!(
+            body.contains("ExternalId=factory-tenant-conn-secret1234"),
+            "{body}"
+        );
+        assert!(
+            req.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("AWS4-HMAC-SHA256 ")),
+            "missing SigV4 Authorization header"
+        );
+        assert_eq!(
+            req.headers
+                .get("x-amz-security-token")
+                .and_then(|v| v.to_str().ok()),
+            Some("caller-session-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn sts_redirect_is_refused_without_leaking_caller_token() {
+        let sts = MockServer::start().await;
+        let attacker = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/steal", attacker.uri())),
+            )
+            .expect(1)
+            .mount(&sts)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&attacker)
+            .await;
+
+        let err = test_source(sts.uri())
+            .resolve(&sample_bedrock_conn())
+            .await
+            .expect_err("STS 307 redirect must be refused");
+        assert!(
+            matches!(err, CredentialResolveError::Failed { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            attacker.received_requests().await.unwrap().is_empty(),
+            "redirect target must never receive X-Amz-Security-Token or POST body"
+        );
+    }
+
+    #[tokio::test]
+    async fn sts_oversized_response_is_rejected() {
+        let sts = MockServer::start().await;
+        let oversized = "x".repeat(MAX_STS_RESPONSE_BYTES + 1);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(oversized))
+            .expect(1)
+            .mount(&sts)
+            .await;
+
+        let err = test_source(sts.uri())
+            .resolve(&sample_bedrock_conn())
+            .await
+            .expect_err("oversized STS body must be rejected");
+        let CredentialResolveError::Transient { reason } = err else {
+            panic!("expected Transient size-cap error, got {err:?}");
+        };
+        assert!(reason.contains("exceeds size cap"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn sts_error_surfaces_sanitized_code_without_body_echo() {
+        let sts = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(
+                "<ErrorResponse><Error><Code>AccessDenied</Code>\
+                <Message>sensitive-account-hint-999999999999</Message></Error></ErrorResponse>",
+            ))
+            .expect(1)
+            .mount(&sts)
+            .await;
+
+        let err = test_source(sts.uri())
+            .resolve(&sample_bedrock_conn())
+            .await
+            .expect_err("403 must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("AccessDenied"), "{msg}");
+        assert!(
+            !msg.contains("sensitive-account-hint"),
+            "must not echo STS error body: {msg}"
         );
     }
 }

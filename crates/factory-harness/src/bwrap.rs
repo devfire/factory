@@ -450,42 +450,24 @@ fn resolve_provider_configs(
                 );
                 continue;
             }
-            // `federated.region` is a validated `AwsRegion`; the URL is
-            // built from it and its host is verified to be exactly the
-            // expected Bedrock Runtime host before any signed request.
-            let expected_hosts = [
-                format!("bedrock-runtime.{}.amazonaws.com", federated.region),
-                format!("bedrock-runtime.{}.amazonaws.com.cn", federated.region),
-            ];
-            match url::Url::parse(&format!(
-                "https://bedrock-runtime.{}.{}",
-                federated.region,
-                federated.region.dns_suffix()
-            )) {
-                Ok(upstream_base)
-                    if upstream_base.host_str().is_some_and(|host| {
-                        expected_hosts.iter().any(|expected| expected == host)
-                    }) =>
-                {
-                    merged.push((
-                        ProviderConfig {
-                            provider,
-                            upstream_base,
-                            api_key: secrecy::SecretString::from(String::new()),
-                            bedrock: Some(crate::proxy::BedrockAuth {
-                                access_key_id: federated.access_key_id.clone(),
-                                secret_access_key: federated.secret_access_key.clone(),
-                                session_token: federated.session_token.clone(),
-                                region: federated.region.clone(),
-                            }),
-                        },
-                        Some(offer.connection_id),
-                    ))
-                }
-                Ok(_) => tracing::warn!(
-                    provider = %provider,
-                    "skipping tenant credential with unexpected bedrock upstream host"
-                ),
+            // `federated.region` is a validated `AwsRegion`; construct and
+            // verify the exact partition-matched Bedrock Runtime HTTPS URL
+            // before minting signed credentials into the proxy grant.
+            match federated.region.bedrock_runtime_url() {
+                Ok(upstream_base) => merged.push((
+                    ProviderConfig {
+                        provider,
+                        upstream_base,
+                        api_key: secrecy::SecretString::from(String::new()),
+                        bedrock: Some(crate::proxy::BedrockAuth {
+                            access_key_id: federated.access_key_id.clone(),
+                            secret_access_key: federated.secret_access_key.clone(),
+                            session_token: federated.session_token.clone(),
+                            region: federated.region.clone(),
+                        }),
+                    },
+                    Some(offer.connection_id),
+                )),
                 Err(err) => tracing::warn!(
                     provider = %provider,
                     error = %err,
