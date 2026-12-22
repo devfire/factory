@@ -32,6 +32,107 @@ pub fn build_omp_yolo_argv(
     argv
 }
 
+/// Upper bound on a single JSONL line buffered by [`OmpStreamParser`] (64 MiB).
+///
+/// Allows extracting `yield` from large `agent_end` transcripts that exceed
+/// `max_output_bytes` while still bounding memory against an unbounded line
+/// without newlines.
+pub const MAX_OMP_LINE_PARSE_BYTES: usize = 64 * 1024 * 1024;
+
+const LINE_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
+
+/// Summary extracted incrementally from an `omp --mode=json` stdout stream.
+#[derive(Debug, Default, PartialEq)]
+pub struct OmpStreamSummary {
+    pub cost_usd: Option<CostUsd>,
+    pub structured_output: Option<serde_json::Value>,
+}
+
+/// Incremental JSONL parser for `omp --mode=json` stdout.
+///
+/// Feeds raw stdout chunks as the pipe is drained so `cost_usd` and the final
+/// confirmed `agent_end` `yield` payload are extracted even when the full
+/// transcript exceeds the retained tail-buffer cap.
+#[derive(Debug)]
+pub struct OmpStreamParser {
+    max_line_bytes: usize,
+    line_buf: Vec<u8>,
+    discarding_oversized_line: bool,
+    cost_usd: Option<CostUsd>,
+    structured_output: Option<serde_json::Value>,
+}
+
+impl OmpStreamParser {
+    #[must_use]
+    pub fn new(max_line_bytes: usize) -> Self {
+        Self {
+            max_line_bytes,
+            line_buf: Vec::new(),
+            discarding_oversized_line: false,
+            cost_usd: None,
+            structured_output: None,
+        }
+    }
+
+    pub fn push(&mut self, mut chunk: &[u8]) {
+        while let Some(newline_pos) = chunk.iter().position(|&b| b == b'\n') {
+            let Some(before) = chunk.get(..newline_pos) else {
+                break;
+            };
+            let rest = chunk
+                .get(newline_pos.saturating_add(1)..)
+                .unwrap_or_default();
+            if !self.discarding_oversized_line {
+                if self.line_buf.len().saturating_add(before.len()) <= self.max_line_bytes {
+                    self.line_buf.extend_from_slice(before);
+                    self.process_line();
+                } else {
+                    self.line_buf.clear();
+                }
+            }
+            self.discarding_oversized_line = false;
+            self.line_buf.clear();
+            if self.line_buf.capacity() > LINE_BUF_SHRINK_THRESHOLD {
+                self.line_buf = Vec::new();
+            }
+            chunk = rest;
+        }
+
+        if !chunk.is_empty() && !self.discarding_oversized_line {
+            if self.line_buf.len().saturating_add(chunk.len()) <= self.max_line_bytes {
+                self.line_buf.extend_from_slice(chunk);
+            } else {
+                self.line_buf.clear();
+                self.discarding_oversized_line = true;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> OmpStreamSummary {
+        if !self.discarding_oversized_line && !self.line_buf.is_empty() {
+            self.process_line();
+        }
+        OmpStreamSummary {
+            cost_usd: self.cost_usd,
+            structured_output: self.structured_output,
+        }
+    }
+
+    fn process_line(&mut self) {
+        let trimmed = self.line_buf.trim_ascii();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) {
+            if let Some(cost) = extract_cost(&val) {
+                self.cost_usd = Some(cost);
+            }
+            self.structured_output = normalize_structured_output(val);
+        }
+    }
+}
+
 /// Best-effort extraction of `cost_usd` and structured JSON payload from `omp --mode=json` stdout.
 ///
 /// For `agent_end` envelopes, only a confirmed successful `yield` tool result is returned;
@@ -213,5 +314,56 @@ mod tests {
         let (cost, obj) = parse_omp_json_stdout(&out);
         assert_eq!(cost, Some(CostUsd::try_from_micros(150_000).unwrap()));
         assert_eq!(obj, None);
+    }
+
+    #[test]
+    fn stream_parser_extracts_cost_and_yield_across_chunk_boundaries() {
+        let envelope = serde_json::json!({
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "x".repeat(2_048)}]
+                },
+                {
+                    "role": "toolResult",
+                    "toolName": "yield",
+                    "isError": false,
+                    "details": {
+                        "status": "success",
+                        "data": {"verdict": "approved"}
+                    }
+                }
+            ]
+        });
+        let stream =
+            format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.27}}}}\n{envelope}\n");
+        let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
+        for chunk in stream.as_bytes().chunks(37) {
+            parser.push(chunk);
+        }
+        let summary = parser.finish();
+        assert_eq!(
+            summary.cost_usd,
+            Some(CostUsd::try_from_micros(270_000).unwrap())
+        );
+        assert_eq!(
+            summary.structured_output,
+            Some(serde_json::json!({"verdict": "approved"}))
+        );
+    }
+
+    #[test]
+    fn stream_parser_skips_oversized_line_and_keeps_parsing_subsequent_lines() {
+        let mut parser = OmpStreamParser::new(64);
+        let huge_line = format!("{{\"noise\":\"{}\"}}\n", "a".repeat(200));
+        parser.push(huge_line.as_bytes());
+        parser.push(b"{\"type\":\"turn_end\",\"usage\":{\"cost_usd\":0.05}}\n");
+        let summary = parser.finish();
+        assert_eq!(
+            summary.cost_usd,
+            Some(CostUsd::try_from_micros(50_000).unwrap())
+        );
+        assert!(summary.structured_output.is_some());
     }
 }

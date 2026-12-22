@@ -1,6 +1,7 @@
 use factory_core::error::DomainError;
 use factory_core::ids::RelativeArtifactPath;
 use nix::fcntl::OFlag;
+use std::collections::VecDeque;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,100 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Debug)]
 pub(crate) enum BoundedReadError {
-    Io(std::io::Error),
+    Io,
     TooLarge,
+}
+
+/// Output of draining a stream into a fixed-capacity trailing ring buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TailReadOutput {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) total_bytes: u64,
+    pub(crate) truncated: bool,
+}
+
+/// Fixed-capacity ring buffer that retains the trailing `max_bytes` of a byte stream.
+pub(crate) struct TailBuffer {
+    max_bytes: usize,
+    buf: VecDeque<u8>,
+    total_bytes: u64,
+}
+
+impl TailBuffer {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            buf: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.total_bytes = self
+            .total_bytes
+            .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if self.max_bytes == 0 || chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= self.max_bytes {
+            self.buf.clear();
+            let start = chunk.len().saturating_sub(self.max_bytes);
+            if let Some(tail) = chunk.get(start..) {
+                self.buf.extend(tail);
+            }
+            return;
+        }
+        let overflow = self
+            .buf
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(self.max_bytes);
+        if overflow > 0 {
+            drop(self.buf.drain(..overflow));
+        }
+        self.buf.extend(chunk);
+    }
+
+    pub(crate) fn into_output(mut self) -> TailReadOutput {
+        let truncated = self.total_bytes > u64::try_from(self.max_bytes).unwrap_or(u64::MAX);
+        if truncated {
+            // Avoid starting the retained tail in the middle of a multi-byte UTF-8 sequence.
+            while self.buf.front().is_some_and(|&b| (b & 0xC0) == 0x80) {
+                self.buf.pop_front();
+            }
+        }
+        TailReadOutput {
+            bytes: Vec::from(self.buf),
+            total_bytes: self.total_bytes,
+            truncated,
+        }
+    }
+}
+
+/// Drains an async stream to EOF, retaining at most the trailing `max_bytes`
+/// in memory and passing every raw chunk to `on_chunk` before eviction.
+pub(crate) async fn read_tail_async<R, F>(
+    mut reader: R,
+    max_bytes: usize,
+    mut on_chunk: F,
+) -> Result<TailReadOutput, std::io::Error>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(&[u8]),
+{
+    let mut tail = TailBuffer::new(max_bytes);
+    let mut chunk = vec![0_u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if let Some(slice) = chunk.get(..n) {
+            on_chunk(slice);
+            tail.push(slice);
+        }
+    }
+    Ok(tail.into_output())
 }
 
 /// Reads an existing regular file with `O_NONBLOCK | O_NOFOLLOW` and a strict
@@ -22,18 +115,15 @@ pub(crate) fn read_bounded_file(
         .read(true)
         .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits())
         .open(path)
-        .map_err(BoundedReadError::Io)?;
-    if !file.metadata().map_err(BoundedReadError::Io)?.is_file() {
-        return Err(BoundedReadError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        )));
+        .map_err(|_| BoundedReadError::Io)?;
+    if !file.metadata().map_err(|_| BoundedReadError::Io)?.is_file() {
+        return Err(BoundedReadError::Io);
     }
     let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
     file.take(cap)
         .read_to_end(&mut buf)
-        .map_err(BoundedReadError::Io)?;
+        .map_err(|_| BoundedReadError::Io)?;
     if buf.len() > max_bytes {
         return Err(BoundedReadError::TooLarge);
     }
@@ -51,7 +141,7 @@ pub(crate) async fn read_bounded_async<R: AsyncRead + Unpin>(
         .take(cap)
         .read_to_end(&mut buf)
         .await
-        .map_err(BoundedReadError::Io)?;
+        .map_err(|_| BoundedReadError::Io)?;
     if buf.len() > max_bytes {
         return Err(BoundedReadError::TooLarge);
     }
@@ -85,7 +175,7 @@ pub fn read_bounded_artifact(
         return Err(invalid());
     }
     read_bounded_file(&canonical_target, max_bytes).map_err(|err| match err {
-        BoundedReadError::Io(_) => invalid(),
+        BoundedReadError::Io => invalid(),
         BoundedReadError::TooLarge => DomainError::ArtifactTooLarge {
             path: rel.as_str(),
             max_bytes,
@@ -163,5 +253,31 @@ mod tests {
             read_bounded_artifact(dir.path(), &rel, 1024),
             Err(DomainError::InvalidArtifactPath { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn read_tail_async_drains_all_chunks_and_keeps_bounded_tail() {
+        let mut seen = Vec::new();
+        let out = read_tail_async(std::io::Cursor::new(b"0123456789".to_vec()), 5, |chunk| {
+            seen.extend_from_slice(chunk);
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen, b"0123456789");
+        assert_eq!(out.bytes, b"56789");
+        assert_eq!(out.total_bytes, 10);
+        assert!(out.truncated);
+    }
+
+    #[test]
+    fn tail_buffer_skips_leading_utf8_continuation_bytes_when_truncated() {
+        // "é" is 2 bytes (0xC3, 0xA9); keeping 4 bytes of "éabc" (5 bytes)
+        // starts on 0xA9, which must be stripped so the tail is valid UTF-8.
+        let mut buf = TailBuffer::new(4);
+        buf.push("éabc".as_bytes());
+        let out = buf.into_output();
+        assert!(out.truncated);
+        assert_eq!(out.total_bytes, 5);
+        assert_eq!(out.bytes, b"abc");
     }
 }

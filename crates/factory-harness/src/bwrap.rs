@@ -1,7 +1,10 @@
 use crate::forge::{GitAuth, HttpForgeBroker};
 use crate::git;
-use crate::omp::{build_omp_yolo_argv, parse_omp_json_stdout};
-use crate::path::{BoundedReadError, read_bounded_artifact, read_bounded_async, write_input_file};
+use crate::omp::{
+    MAX_OMP_LINE_PARSE_BYTES, OmpStreamParser, OmpStreamSummary, build_omp_yolo_argv,
+    parse_omp_json_stdout,
+};
+use crate::path::{TailReadOutput, read_bounded_artifact, read_tail_async, write_input_file};
 use crate::proxy::{
     CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, Provider, ProviderConfig,
     TokenGuard, reconcile_task_cost, redact_json_value, redact_secrets, render_models_yml,
@@ -202,30 +205,24 @@ impl HarnessRunner for BubblewrapRunner {
             },
         );
 
-        let CapturedOutput {
-            exit_code,
-            stdout,
-            stderr,
-            usage_snapshot,
-            proxy_cost,
-        } = run_bwrap_and_capture(&mut cmd, max_output_bytes, &mut session, deadline, cancel)
-            .await?;
+        let captured = run_bwrap_and_capture(
+            &mut cmd,
+            max_output_bytes,
+            StdoutMode::from_command(&req.command),
+            &mut session,
+            deadline,
+            cancel,
+        )
+        .await?;
+        let cost_usd =
+            reconcile_and_log_cost(&req, captured.usage_snapshot.as_ref(), captured.omp_cost);
 
-        let (omp_cost, mut structured_output) = match req.command {
-            HarnessCommand::OmpYolo { .. } => parse_omp_json_stdout(&stdout),
-            HarnessCommand::Command { .. } | HarnessCommand::GitPublish => (None, None),
-        };
-        let cost_usd = reconcile_and_log_cost(&req, usage_snapshot.as_ref(), omp_cost);
-        if let Some(value) = &mut structured_output {
-            redact_json_value(value, &session.redaction_secrets);
-        }
-
-        let collected_artifacts = if exit_code == 0 {
+        let collected_artifacts = if captured.exit_code == 0 {
             collect_artifacts(
                 &out_dir,
                 &req.expected_output_artifacts,
                 &session.redaction_secrets,
-                proxy_cost,
+                captured.proxy_cost,
             )
             .await?
         } else {
@@ -235,22 +232,26 @@ impl HarnessRunner for BubblewrapRunner {
         let (output_revision_ref, output_commit_sha) = maybe_publish_worktree(
             &workspace_dir,
             &req,
-            exit_code,
+            captured.exit_code,
             git_auth.as_ref(),
-            proxy_cost,
+            captured.proxy_cost,
         )
         .await?;
 
-        let change_request_url =
-            maybe_create_change_request(self.config.forge.as_deref(), &req, exit_code, proxy_cost)
-                .await?;
+        let change_request_url = maybe_create_change_request(
+            self.config.forge.as_deref(),
+            &req,
+            captured.exit_code,
+            captured.proxy_cost,
+        )
+        .await?;
 
         let mut outcome = TaskOutcome {
-            exit_code,
-            stdout,
-            stderr,
+            exit_code: captured.exit_code,
+            stdout: captured.stdout,
+            stderr: captured.stderr,
             cost_usd,
-            structured_output,
+            structured_output: captured.structured_output,
             collected_artifacts,
             output_revision_ref,
             output_commit_sha,
@@ -260,7 +261,7 @@ impl HarnessRunner for BubblewrapRunner {
         };
         attribute_provider_costs(
             &req,
-            usage_snapshot.as_ref(),
+            captured.usage_snapshot.as_ref(),
             &session.scoped_providers,
             &mut outcome,
         );
@@ -729,17 +730,40 @@ fn apply_base_bwrap_mounts(cmd: &mut Command) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StdoutMode {
+    Raw,
+    OmpJsonStream,
+}
+
+impl StdoutMode {
+    const fn from_command(command: &HarnessCommand) -> Self {
+        match command {
+            HarnessCommand::OmpYolo { .. } => Self::OmpJsonStream,
+            HarnessCommand::Command { .. } | HarnessCommand::GitPublish => Self::Raw,
+        }
+    }
+}
+
 struct CapturedOutput {
     exit_code: i32,
     stdout: String,
     stderr: String,
+    omp_cost: Option<CostUsd>,
+    structured_output: Option<serde_json::Value>,
     usage_snapshot: Option<crate::proxy::GrantUsageSnapshot>,
     proxy_cost: Option<CostUsd>,
+}
+
+struct StreamCapture {
+    tail: TailReadOutput,
+    omp_summary: Option<OmpStreamSummary>,
 }
 
 async fn run_bwrap_and_capture(
     cmd: &mut Command,
     max_output_bytes: factory_core::model::OutputByteLimit,
+    stdout_mode: StdoutMode,
     session: &mut ProxySession,
     deadline: Instant,
     cancel: CancellationToken,
@@ -747,8 +771,9 @@ async fn run_bwrap_and_capture(
     let mut child = cmd
         .spawn()
         .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
-    let stdout_task = spawn_bounded_reader(child.stdout.take(), max_output_bytes.get());
-    let stderr_task = spawn_bounded_reader(child.stderr.take(), max_output_bytes.get());
+    let stdout_task = spawn_tail_reader(child.stdout.take(), max_output_bytes.get(), stdout_mode);
+    let stderr_task =
+        spawn_tail_reader(child.stderr.take(), max_output_bytes.get(), StdoutMode::Raw);
 
     // Proxy-observed spend is carried on every failure path too, so a
     // timed-out/cancelled attempt still debits the run. The snapshot is
@@ -774,31 +799,72 @@ async fn run_bwrap_and_capture(
     let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
     let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
 
-    let stdout_bytes = join_bounded_reader(stdout_task, "stdout", proxy_cost).await?;
-    let stderr_bytes = join_bounded_reader(stderr_task, "stderr", proxy_cost).await?;
+    let stdout_capture = join_tail_reader(stdout_task, "stdout", proxy_cost).await?;
+    let stderr_capture = join_tail_reader(stderr_task, "stderr", proxy_cost).await?;
 
-    let stdout = redact_secrets(
-        &String::from_utf8_lossy(&stdout_bytes),
-        &session.redaction_secrets,
-    );
-    let stderr = redact_secrets(
-        &String::from_utf8_lossy(&stderr_bytes),
-        &session.redaction_secrets,
-    );
-    // UTF-8 lossy replacement (1 -> 3 bytes) or redacting a short secret to
-    // `[REDACTED]` can expand a stream that sat near the ceiling past
-    // `MAX_ARTIFACT_BYTES`; fail cleanly with `OutputTooLarge` here rather
-    // than tripping artifact persistence later.
-    if stdout.len() > MAX_ARTIFACT_BYTES || stderr.len() > MAX_ARTIFACT_BYTES {
-        return Err(HarnessError::new(HarnessErrorKind::OutputTooLarge {
-            max_bytes: MAX_ARTIFACT_BYTES,
-        })
-        .with_observed_cost(proxy_cost));
+    if stdout_capture.tail.truncated {
+        tracing::warn!(
+            stream = "stdout",
+            total_bytes = stdout_capture.tail.total_bytes,
+            retained_bytes = stdout_capture.tail.bytes.len(),
+            max_output_bytes = max_output_bytes.get(),
+            "harness output exceeded limit; retained bounded tail"
+        );
     }
+    if stderr_capture.tail.truncated {
+        tracing::warn!(
+            stream = "stderr",
+            total_bytes = stderr_capture.tail.total_bytes,
+            retained_bytes = stderr_capture.tail.bytes.len(),
+            max_output_bytes = max_output_bytes.get(),
+            "harness output exceeded limit; retained bounded tail"
+        );
+    }
+
+    let retained_cap = max_output_bytes.get().min(MAX_ARTIFACT_BYTES);
+    // UTF-8 lossy replacement (1 -> 3 bytes) or redacting a short secret to
+    // `[REDACTED]` can expand a stream that sat near the cap; tail-truncate
+    // on a UTF-8 char boundary so artifact persistence always succeeds.
+    let stdout = tail_truncate_str(
+        redact_secrets(
+            &String::from_utf8_lossy(&stdout_capture.tail.bytes),
+            &session.redaction_secrets,
+        ),
+        retained_cap,
+    );
+    let stderr = tail_truncate_str(
+        redact_secrets(
+            &String::from_utf8_lossy(&stderr_capture.tail.bytes),
+            &session.redaction_secrets,
+        ),
+        retained_cap,
+    );
+
+    let (omp_cost, mut structured_output) = match stdout_mode {
+        StdoutMode::OmpJsonStream => {
+            let summary = stdout_capture.omp_summary.unwrap_or_default();
+            if !stdout_capture.tail.truncated
+                && summary.cost_usd.is_none()
+                && summary.structured_output.is_none()
+            {
+                // Fallback for pretty-printed multi-line single JSON output.
+                parse_omp_json_stdout(&stdout)
+            } else {
+                (summary.cost_usd, summary.structured_output)
+            }
+        }
+        StdoutMode::Raw => (None, None),
+    };
+    if let Some(value) = &mut structured_output {
+        redact_json_value(value, &session.redaction_secrets);
+    }
+
     Ok(CapturedOutput {
         exit_code: status.code().unwrap_or(1),
         stdout,
         stderr,
+        omp_cost,
+        structured_output,
         usage_snapshot,
         proxy_cost,
     })
@@ -1029,38 +1095,73 @@ async fn maybe_create_change_request(
     Ok(Some(created.url))
 }
 
-fn spawn_bounded_reader<R: AsyncRead + Unpin + Send + 'static>(
+fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
     handle: Option<R>,
     max_bytes: usize,
-) -> tokio::task::JoinHandle<Result<Vec<u8>, HarnessError>> {
+    mode: StdoutMode,
+) -> tokio::task::JoinHandle<Result<StreamCapture, HarnessError>> {
     tokio::spawn(async move {
-        match handle {
-            Some(r) => read_bounded_async(r, max_bytes)
-                .await
-                .map_err(|err| match err {
-                    BoundedReadError::Io(e) => {
+        let Some(r) = handle else {
+            return Ok(StreamCapture {
+                tail: TailReadOutput {
+                    bytes: Vec::new(),
+                    total_bytes: 0,
+                    truncated: false,
+                },
+                omp_summary: match mode {
+                    StdoutMode::OmpJsonStream => Some(OmpStreamSummary::default()),
+                    StdoutMode::Raw => None,
+                },
+            });
+        };
+        match mode {
+            StdoutMode::Raw => {
+                let tail = read_tail_async(r, max_bytes, |_| {}).await.map_err(|e| {
+                    launch_err(format!("failed reading harness stream: {e}"), false)
+                })?;
+                Ok(StreamCapture {
+                    tail,
+                    omp_summary: None,
+                })
+            }
+            StdoutMode::OmpJsonStream => {
+                let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES.max(max_bytes));
+                let tail = read_tail_async(r, max_bytes, |chunk| parser.push(chunk))
+                    .await
+                    .map_err(|e| {
                         launch_err(format!("failed reading harness stream: {e}"), false)
-                    }
-                    BoundedReadError::TooLarge => {
-                        HarnessError::new(HarnessErrorKind::OutputTooLarge { max_bytes })
-                    }
-                }),
-            None => Ok(Vec::new()),
+                    })?;
+                Ok(StreamCapture {
+                    tail,
+                    omp_summary: Some(parser.finish()),
+                })
+            }
         }
     })
 }
 
-async fn join_bounded_reader(
-    task: tokio::task::JoinHandle<Result<Vec<u8>, HarnessError>>,
+async fn join_tail_reader(
+    task: tokio::task::JoinHandle<Result<StreamCapture, HarnessError>>,
     stream_name: &str,
     proxy_cost: Option<CostUsd>,
-) -> Result<Vec<u8>, HarnessError> {
+) -> Result<StreamCapture, HarnessError> {
     task.await
         .map_err(|e| {
             launch_err(format!("{stream_name} task failed: {e}"), false)
                 .with_observed_cost(proxy_cost)
         })?
         .map_err(|e| e.with_observed_cost(proxy_cost))
+}
+
+fn tail_truncate_str(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while !s.is_char_boundary(start) {
+        start = start.saturating_add(1);
+    }
+    s.get(start..).unwrap_or_default().to_owned()
 }
 
 /// Read-only toolchain binds exposed to `Command` sandboxes, as
@@ -1302,20 +1403,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_bounded_reader_enforces_custom_limit() {
-        let ok = super::spawn_bounded_reader(Some(std::io::Cursor::new(b"hello".to_vec())), 5)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(ok, b"hello");
+    async fn spawn_tail_reader_retains_bounded_tail_and_extracts_omp_summary() {
+        let ok = super::spawn_tail_reader(
+            Some(std::io::Cursor::new(b"hello".to_vec())),
+            5,
+            super::StdoutMode::Raw,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.tail.bytes, b"hello");
+        assert!(!ok.tail.truncated);
 
-        let err = super::spawn_bounded_reader(Some(std::io::Cursor::new(b"hello!".to_vec())), 5)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(matches!(
-            err.kind,
-            factory_core::error::HarnessErrorKind::OutputTooLarge { max_bytes: 5 }
-        ));
+        let truncated = super::spawn_tail_reader(
+            Some(std::io::Cursor::new(b"hello!".to_vec())),
+            5,
+            super::StdoutMode::Raw,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(truncated.tail.bytes, b"ello!");
+        assert_eq!(truncated.tail.total_bytes, 6);
+        assert!(truncated.tail.truncated);
+
+        // Even when both the cost line and the final `agent_end` envelope exceed the
+        // retained tail cap, draining the pipe extracts both cost_usd and yield output.
+        let envelope = serde_json::json!({
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "x".repeat(512)}]
+                },
+                {
+                    "role": "toolResult",
+                    "toolName": "yield",
+                    "isError": false,
+                    "details": {
+                        "status": "success",
+                        "data": {"verdict": "approved"}
+                    }
+                }
+            ]
+        });
+        let stream =
+            format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.33}}}}\n{envelope}\n");
+        let captured = super::spawn_tail_reader(
+            Some(std::io::Cursor::new(stream.as_bytes().to_vec())),
+            128,
+            super::StdoutMode::OmpJsonStream,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(captured.tail.truncated);
+        assert!(captured.tail.bytes.len() <= 128);
+        let summary = captured.omp_summary.unwrap();
+        assert_eq!(
+            summary.cost_usd,
+            Some(factory_core::model::CostUsd::try_from_micros(330_000).unwrap())
+        );
+        assert_eq!(
+            summary.structured_output,
+            Some(serde_json::json!({"verdict": "approved"}))
+        );
+    }
+
+    #[test]
+    fn tail_truncate_str_respects_utf8_boundaries() {
+        assert_eq!(super::tail_truncate_str("hello".to_owned(), 5), "hello");
+        assert_eq!(super::tail_truncate_str("éabc".to_owned(), 4), "abc");
     }
 }
