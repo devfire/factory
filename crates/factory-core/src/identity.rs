@@ -103,6 +103,8 @@ pub enum IdentityError {
     MembershipFetchFailed,
     #[error("invalid response from identity provider: {0}")]
     InvalidResponse(String),
+    #[error("failed to build OAuth HTTP client")]
+    ClientBuildFailed,
 }
 
 /// Consumer-owned identity provider port. Implementations are workspace-only

@@ -132,10 +132,13 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         run_store: fixture.clone(),
         artifact_store: fixture,
         identity_store,
-        identity_provider: Arc::new(GithubProvider::new(
-            "test-client-id".to_owned(),
-            SecretString::from("test-client-secret"),
-        )),
+        identity_provider: Arc::new(
+            GithubProvider::new(
+                "test-client-id".to_owned(),
+                SecretString::from("test-client-secret"),
+            )
+            .expect("build GitHub provider"),
+        ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: lazy_pg.clone(),
         skill_store: lazy_pg.clone(),

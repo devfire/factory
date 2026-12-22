@@ -89,10 +89,13 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
-        identity_provider: Arc::new(GithubProvider::new(
-            "test-client-id".to_owned(),
-            SecretString::from("test-client-secret"),
-        )),
+        identity_provider: Arc::new(
+            GithubProvider::new(
+                "test-client-id".to_owned(),
+                SecretString::from("test-client-secret"),
+            )
+            .expect("build GitHub provider"),
+        ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         skill_store: store.clone(),

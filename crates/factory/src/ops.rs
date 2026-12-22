@@ -189,7 +189,7 @@ fn build_http_router(
     let llm_enrollments = Arc::new(
         factory_core::llm_provider::LlmEnrollmentRegistry::new()
             .register(Arc::new(
-                factory_api::llm_openrouter::OpenRouterEnrollment::new(),
+                factory_api::llm_openrouter::OpenRouterEnrollment::new()?,
             ))
             .register(Arc::new(factory_core::llm_bedrock::BedrockEnrollment)),
     );
@@ -200,7 +200,7 @@ fn build_http_router(
         llm_provider_store: store.clone(),
         llm_enrollments,
         secret_sealer,
-        identity_provider: Arc::new(GithubProvider::new(github_client_id, github_client_secret)),
+        identity_provider: Arc::new(GithubProvider::new(github_client_id, github_client_secret)?),
         allowlist,
         workflow_store: store.clone(),
         skill_store: store.clone(),

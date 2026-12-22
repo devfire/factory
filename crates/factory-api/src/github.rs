@@ -14,7 +14,10 @@ use factory_core::identity::{
 use reqwest::header::{HeaderMap, LINK};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use url::Url;
+
+use crate::client::read_bounded_bytes;
 
 const AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
@@ -22,6 +25,8 @@ const USER_URL: &str = "https://api.github.com/user";
 const MEMBERSHIPS_URL: &str = "https://api.github.com/user/memberships/orgs";
 const SCOPES: &str = "read:user read:org";
 const GITHUB_API_ACCEPT: &str = "application/vnd.github+json";
+const MAX_PAGES: usize = 20;
+const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// GitHub implementation of [`IdentityProvider`].
 pub struct GithubProvider {
@@ -49,24 +54,38 @@ struct GithubUser {
 impl GithubProvider {
     /// Builds the provider with a 10-second-timeout HTTP client.
     ///
-    /// # Panics
+    /// Redirects are disabled so a 307/308 cannot forward the bearer
+    /// token or the token-exchange body (client_secret/code/verifier)
+    /// to another host.
     ///
-    /// Panics if the HTTP client cannot be built (fatal config error:
-    /// no fallback client exists).
-    #[allow(clippy::expect_used)]
-    #[must_use]
-    pub fn new(client_id: String, client_secret: SecretString) -> Self {
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::ClientBuildFailed`] if the HTTP client
+    /// cannot be built.
+    pub fn new(client_id: String, client_secret: SecretString) -> Result<Self, IdentityError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("factory")
             .build()
-            .expect("build GitHub OAuth HTTP client");
-        Self {
+            .map_err(|_| IdentityError::ClientBuildFailed)?;
+        Ok(Self {
             client_id,
             client_secret,
             client,
-        }
+        })
     }
+}
+
+async fn bounded_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+    err: impl Fn(String) -> IdentityError,
+) -> Result<T, IdentityError> {
+    let bytes = read_bounded_bytes(response, MAX_OAUTH_RESPONSE_BYTES)
+        .await
+        .map_err(|e| err(e.to_string()))?;
+    serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))
 }
 
 #[async_trait]
@@ -127,10 +146,8 @@ impl GithubProvider {
         if !response.status().is_success() {
             return Err(IdentityError::ExchangeFailed);
         }
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|_| IdentityError::ExchangeFailed)?;
+        let body: serde_json::Value =
+            bounded_json(response, |_| IdentityError::ExchangeFailed).await?;
         // GitHub reports OAuth errors in a 200 JSON body (`error` field).
         if body.get("error").is_some() {
             return Err(IdentityError::ExchangeFailed);
@@ -155,10 +172,7 @@ impl GithubProvider {
         if !response.status().is_success() {
             return Err(IdentityError::IdentityFetchFailed);
         }
-        let user: GithubUser = response
-            .json()
-            .await
-            .map_err(|e| IdentityError::InvalidResponse(e.to_string()))?;
+        let user: GithubUser = bounded_json(response, IdentityError::InvalidResponse).await?;
         Ok(ExternalIdentity {
             subject: user.id.to_string(),
             login: user.login,
@@ -175,7 +189,12 @@ impl GithubProvider {
             url.query_pairs_mut().append_pair("per_page", "100");
             url
         });
+        let mut page = 0;
         while let Some(url) = next.take() {
+            page += 1;
+            if page > MAX_PAGES {
+                return Err(IdentityError::MembershipFetchFailed);
+            }
             let response = self
                 .client
                 .get(url.clone())
@@ -188,10 +207,8 @@ impl GithubProvider {
                 return Err(IdentityError::MembershipFetchFailed);
             }
             next = parse_next_link(response.headers());
-            let body: serde_json::Value = response
-                .json()
-                .await
-                .map_err(|e| IdentityError::InvalidResponse(e.to_string()))?;
+            let body: serde_json::Value =
+                bounded_json(response, IdentityError::InvalidResponse).await?;
             memberships.extend(parse_memberships(&body));
         }
         Ok(memberships)
@@ -199,6 +216,11 @@ impl GithubProvider {
 }
 
 /// Extracts the `rel="next"` URL from a `Link` header, if present.
+///
+/// Only `https://api.github.com` URLs without userinfo and without a
+/// non-default port are accepted; anything else is dropped so a spoofed
+/// `Link` header cannot exfiltrate the OAuth bearer token to another
+/// host or an internal address.
 fn parse_next_link(headers: &HeaderMap) -> Option<Url> {
     let header = headers.get(LINK)?;
     let value = header.to_str().ok()?;
@@ -207,7 +229,19 @@ fn parse_next_link(headers: &HeaderMap) -> Option<Url> {
         if part.contains("rel=\"next\"") || part.contains("rel=next") {
             let start = part.find('<')? + 1;
             let end = part.find('>')?;
-            return Url::parse(part.get(start..end)?).ok();
+            if end <= start {
+                continue;
+            }
+            let url = Url::parse(part.get(start..end)?).ok()?;
+            if url.scheme() == "https"
+                && url.host_str() == Some("api.github.com")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none_or(|port| port == 443)
+            {
+                return Some(url);
+            }
+            return None;
         }
     }
     None
@@ -270,6 +304,39 @@ mod tests {
             "client-id-123".to_owned(),
             SecretString::from("client-secret".to_owned()),
         )
+        .expect("build GitHub provider")
+    }
+
+    fn link_headers(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(LINK, value.parse().expect("link header value"));
+        headers
+    }
+
+    #[test]
+    fn parse_next_link_accepts_github_api_url() {
+        let headers =
+            link_headers("<https://api.github.com/user/memberships/orgs?page=2>; rel=\"next\"");
+        let url = parse_next_link(&headers).expect("next link");
+        assert_eq!(
+            url.query_pairs()
+                .find(|(k, _)| k == "page")
+                .map(|(_, v)| v.into_owned()),
+            Some("2".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_next_link_rejects_untrusted_urls() {
+        for value in [
+            "<https://attacker.example/memberships?page=2>; rel=\"next\"",
+            "<http://api.github.com/user/memberships/orgs?page=2>; rel=\"next\"",
+            "<https://api.github.com:8443/user/memberships/orgs?page=2>; rel=\"next\"",
+            "<https://user@api.github.com/user/memberships/orgs?page=2>; rel=\"next\"",
+            "<https://api.github.com.evil.example/user/memberships/orgs?page=2>; rel=\"next\"",
+        ] {
+            assert!(parse_next_link(&link_headers(value)).is_none(), "{value}");
+        }
     }
 
     #[test]

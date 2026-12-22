@@ -163,16 +163,20 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         .await
         .unwrap();
 
-    let enrollments =
-        Arc::new(LlmEnrollmentRegistry::new().register(Arc::new(OpenRouterEnrollment::new())));
+    let enrollments = Arc::new(LlmEnrollmentRegistry::new().register(Arc::new(
+        OpenRouterEnrollment::new().expect("build enrollment"),
+    )));
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
-        identity_provider: Arc::new(GithubProvider::new(
-            "test-client-id".to_owned(),
-            SecretString::from("test-client-secret"),
-        )),
+        identity_provider: Arc::new(
+            GithubProvider::new(
+                "test-client-id".to_owned(),
+                SecretString::from("test-client-secret"),
+            )
+            .expect("build GitHub provider"),
+        ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         skill_store: store.clone(),

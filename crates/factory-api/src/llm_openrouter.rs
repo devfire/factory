@@ -14,9 +14,12 @@ use factory_core::llm_provider::{
 use serde::Deserialize;
 use url::Url;
 
+use crate::client::read_bounded_bytes;
+
 const AUTH_URL: &str = "https://openrouter.ai/auth";
 const KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 const KEY_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// `OpenRouter` implementation of [`LlmProviderEnrollment`].
 pub struct OpenRouterEnrollment {
@@ -50,34 +53,38 @@ struct KeysRequest<'a> {
 impl OpenRouterEnrollment {
     /// Builds with a 15-second-timeout HTTP client (Flower's exchange budget).
     ///
-    /// # Panics
-    /// Panics if the HTTP client cannot be built (fatal config error).
-    #[allow(clippy::expect_used)]
-    #[must_use]
-    pub fn new() -> Self {
+    /// Redirects are disabled so a 307/308 cannot forward the POST body
+    /// (`code`/`code_verifier`) to another host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmLoginError::ExchangeFailed`] if the HTTP client
+    /// cannot be built.
+    pub fn new() -> Result<Self, LlmLoginError> {
         let client = reqwest::Client::builder()
             .timeout(KEY_EXCHANGE_TIMEOUT)
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("factory")
             .build()
-            .expect("build OpenRouter enrollment HTTP client");
-        Self {
+            .map_err(|_| LlmLoginError::ExchangeFailed {
+                reason: "failed to build HTTP client".to_owned(),
+            })?;
+        Ok(Self {
             client,
             keys_url: KEYS_URL.to_owned(),
-        }
+        })
     }
 
     /// Test-only constructor pointed at a mock upstream.
-    #[must_use]
-    pub fn with_keys_url(keys_url: String) -> Self {
-        let mut enrollment = Self::new();
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::new`].
+    pub fn with_keys_url(keys_url: String) -> Result<Self, LlmLoginError> {
+        let mut enrollment = Self::new()?;
         enrollment.keys_url = keys_url;
-        enrollment
-    }
-}
-
-impl Default for OpenRouterEnrollment {
-    fn default() -> Self {
-        Self::new()
+        Ok(enrollment)
     }
 }
 
@@ -135,13 +142,15 @@ impl LlmProviderEnrollment for OpenRouterEnrollment {
                 reason: format!("provider returned {}", response.status()),
             });
         }
+        let bytes = read_bounded_bytes(response, MAX_OAUTH_RESPONSE_BYTES)
+            .await
+            .map_err(|_| LlmLoginError::InvalidResponse {
+                reason: "response was not the expected keys payload".to_owned(),
+            })?;
         let body: KeysResponse =
-            response
-                .json()
-                .await
-                .map_err(|_| LlmLoginError::InvalidResponse {
-                    reason: "response was not the expected keys payload".to_owned(),
-                })?;
+            serde_json::from_slice(&bytes).map_err(|_| LlmLoginError::InvalidResponse {
+                reason: "response was not the expected keys payload".to_owned(),
+            })?;
         let key = body.key.filter(|k| !k.trim().is_empty()).ok_or_else(|| {
             LlmLoginError::InvalidResponse {
                 reason: "response contained no key".to_owned(),
@@ -157,7 +166,7 @@ mod tests {
 
     #[test]
     fn authorize_url_carries_pkce_state_and_label() {
-        let enrollment = OpenRouterEnrollment::new();
+        let enrollment = OpenRouterEnrollment::new().expect("build enrollment");
         let callback =
             Url::parse("http://127.0.0.1:8080/auth/llm/openrouter/callback").expect("cb");
         let url = enrollment

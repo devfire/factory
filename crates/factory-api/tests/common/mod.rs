@@ -61,10 +61,13 @@ pub fn test_allowlist() -> Arc<LoginAllowlist> {
 }
 
 pub fn test_provider() -> Arc<factory_api::github::GithubProvider> {
-    Arc::new(GithubProvider::new(
-        "test-client-id".to_owned(),
-        SecretString::from("test-client-secret"),
-    ))
+    Arc::new(
+        GithubProvider::new(
+            "test-client-id".to_owned(),
+            SecretString::from("test-client-secret"),
+        )
+        .expect("build GitHub provider"),
+    )
 }
 
 /// Fixed-clock instant used by all test state.
@@ -179,7 +182,8 @@ pub fn api_state_with_readiness(
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new()
                 .register(Arc::new(
-                    factory_api::llm_openrouter::OpenRouterEnrollment::new(),
+                    factory_api::llm_openrouter::OpenRouterEnrollment::new()
+                        .expect("build enrollment"),
                 ))
                 .register(Arc::new(factory_core::llm_bedrock::BedrockEnrollment)),
         ),

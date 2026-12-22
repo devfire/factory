@@ -97,17 +97,23 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
     let (public_key, private_key) = factory_core::llm_crypto::generate_keypair();
     let sealer =
         factory_core::llm_crypto::SecretEncryption::from_base64("v1", &public_key).unwrap();
-    let enrollments = Arc::new(LlmEnrollmentRegistry::new().register(Arc::new(
-        OpenRouterEnrollment::with_keys_url(format!("{mock_uri}/api/v1/auth/keys")),
-    )));
+    let enrollments = Arc::new(
+        LlmEnrollmentRegistry::new().register(Arc::new(
+            OpenRouterEnrollment::with_keys_url(format!("{mock_uri}/api/v1/auth/keys"))
+                .expect("build enrollment"),
+        )),
+    );
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
-        identity_provider: Arc::new(GithubProvider::new(
-            "test-client-id".to_owned(),
-            SecretString::from("test-client-secret"),
-        )),
+        identity_provider: Arc::new(
+            GithubProvider::new(
+                "test-client-id".to_owned(),
+                SecretString::from("test-client-secret"),
+            )
+            .expect("build GitHub provider"),
+        ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         skill_store: store.clone(),
