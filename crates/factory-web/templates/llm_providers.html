@@ -32,12 +32,12 @@
 
       {% if !is_admin %}
       <section class="table-card" aria-label="Admin notice">
-        <p class="detail-sub">Connecting, relogging in, toggling, and disconnecting providers requires the tenant admin role.</p>
+        <div class="table-toolbar"><p class="detail-sub">Connecting, relogging in, toggling, and disconnecting providers requires the tenant admin role.</p></div>
       </section>
       {% endif %}
 
       <section class="table-card" aria-label="LLM provider connections">
-        <div class="detail-sub">Connected Providers</div>
+        <div class="table-toolbar"><div class="detail-sub">Connected Providers</div></div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Provider</th><th>Kind</th><th>Account</th><th>Status</th><th>Expires</th><th>Spend</th><th></th></tr></thead>
