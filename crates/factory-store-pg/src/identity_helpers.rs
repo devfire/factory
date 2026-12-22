@@ -83,6 +83,14 @@ pub(crate) async fn ensure_identity(
     login: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Uuid, StoreError> {
+    // Serialize concurrent first logins for the same identity on an
+    // advisory lock so the SELECT-then-INSERT below cannot race into a
+    // 23505 on identities PK (provider, external_subject).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("{provider}\u{1f}{subject}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT user_id FROM identities WHERE provider = $1 AND external_subject = $2",
     )
@@ -113,18 +121,45 @@ pub(crate) async fn ensure_identity(
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
-    sqlx::query(
+    let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO identities (provider, external_subject, user_id, external_login) \
-         VALUES ($1, $2, $3, $4)",
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (provider, external_subject) DO NOTHING RETURNING user_id",
     )
     .bind(provider)
     .bind(subject)
     .bind(user_id)
     .bind(login)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-    Ok(user_id)
+    if inserted.is_some() {
+        return Ok(user_id);
+    }
+    // Lost the race despite the advisory lock (e.g. a writer not taking
+    // it): adopt the winner's user and apply the login snapshot.
+    let winner: Uuid = sqlx::query_scalar(
+        "SELECT user_id FROM identities WHERE provider = $1 AND external_subject = $2",
+    )
+    .bind(provider)
+    .bind(subject)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?
+    .ok_or_else(|| backend("identity insert conflicted but row missing"))?;
+    if let Some(login) = login {
+        sqlx::query(
+            "UPDATE identities SET external_login = $3 \
+             WHERE provider = $1 AND external_subject = $2",
+        )
+        .bind(provider)
+        .bind(subject)
+        .bind(login)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    }
+    Ok(winner)
 }
 
 /// Creates the tenant for `slug` if absent and returns its id.

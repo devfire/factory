@@ -148,8 +148,8 @@ fn upsert_personal_tenant(
                 slug: personal_slug,
                 display_name: identity.login.clone(),
                 kind: "personal".to_owned(),
-                source_provider: Some(provider.to_owned()),
-                source_group_id: Some(identity.subject.clone()),
+                source_provider: None,
+                source_group_id: None,
             },
         );
         id
@@ -201,6 +201,15 @@ impl IdentityStore for InMemoryIdentityStore {
             .collect();
         for t in stale {
             inner.memberships.remove(&(t, user_id));
+            // Revoke live sessions for removed tenants so re-adding the
+            // user cannot resurrect previously orphaned tokens.
+            for rec in inner
+                .sessions
+                .values_mut()
+                .filter(|r| r.user_id == user_id && r.tenant_id == t && r.revoked_at.is_none())
+            {
+                rec.revoked_at = Some(_now);
+            }
         }
 
         for group in groups {
@@ -321,13 +330,17 @@ impl IdentityStore for InMemoryIdentityStore {
             .sessions
             .get(old_token_sha256.as_str())
             .filter(|r| r.expires_at > now && r.revoked_at.is_none())
-            .ok_or_else(|| backend("session not found"))?;
+            .ok_or_else(|| StoreError::Forbidden {
+                reason: "session not found".to_owned(),
+            })?;
         if old.user_id != new_session.user_id
             || !inner
                 .memberships
                 .contains_key(&(new_session.tenant_id, new_session.user_id))
         {
-            return Err(backend("not a tenant member"));
+            return Err(StoreError::Forbidden {
+                reason: "not a tenant member".to_owned(),
+            });
         }
         if let Some(rec) = inner.sessions.get_mut(old_token_sha256.as_str()) {
             rec.revoked_at = Some(now);
@@ -445,6 +458,24 @@ impl IdentityStore for InMemoryIdentityStore {
     ) -> Result<DevicePoll, StoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         let key = device_code_sha256.as_str().to_owned();
+        // Validate an authorized approval (complete ids + current
+        // membership) before taking the mutable borrow below.
+        if let Some(peek) = inner.device_codes.get(&key)
+            && peek.authorized_at.is_some()
+            && peek.consumed_at.is_none()
+            && peek.expires_at > now
+        {
+            let (Some(uid), Some(tid)) = (peek.user_id, peek.tenant_id) else {
+                return Err(StoreError::Forbidden {
+                    reason: "device code authorization is incomplete".to_owned(),
+                });
+            };
+            if !inner.memberships.contains_key(&(tid, uid)) {
+                return Err(StoreError::Forbidden {
+                    reason: "device code approver is not a tenant member".to_owned(),
+                });
+            };
+        }
         let Some(rec) = inner.device_codes.get_mut(&key) else {
             return Ok(DevicePoll::Unknown);
         };
@@ -455,10 +486,13 @@ impl IdentityStore for InMemoryIdentityStore {
             return Ok(DevicePoll::Expired);
         }
         if rec.authorized_at.is_some() {
-            let (uid, tid) = (
-                rec.user_id.unwrap_or(new_session.user_id),
-                rec.tenant_id.unwrap_or(new_session.tenant_id),
-            );
+            // Validated above: authorized implies Some ids + membership.
+            let (uid, tid) = (rec.user_id, rec.tenant_id);
+            let (Some(uid), Some(tid)) = (uid, tid) else {
+                return Err(StoreError::Forbidden {
+                    reason: "device code authorization is incomplete".to_owned(),
+                });
+            };
             rec.consumed_at = Some(now);
             inner.sessions.insert(
                 new_session.token_sha256.as_str().to_owned(),

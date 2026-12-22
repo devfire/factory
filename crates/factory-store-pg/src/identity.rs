@@ -60,8 +60,8 @@ impl IdentityStore for PgStore {
             &personal_slug,
             &identity.login,
             "personal",
-            Some(provider),
-            Some(&identity.subject),
+            None,
+            None,
         )
         .await?;
         upsert_membership(&mut tx, personal_tenant_id, user_id, TenantRole::Owner, now).await?;
@@ -71,6 +71,24 @@ impl IdentityStore for PgStore {
             .iter()
             .map(|g| g.external_group_id.as_str())
             .collect();
+        // Revoke live sessions for tenants about to be removed, before the
+        // membership delete, so re-adding the user cannot resurrect
+        // previously orphaned (but unexpired) tokens.
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $4 \
+             WHERE user_id = $1 AND revoked_at IS NULL AND tenant_id IN ( \
+                 SELECT id FROM tenants \
+                 WHERE kind = 'group' AND source_provider = $2 \
+                   AND NOT (source_external_group_id = ANY($3::text[])) \
+             )",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(&wanted)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
         sqlx::query(
             "DELETE FROM tenant_memberships \
              WHERE user_id = $1 AND tenant_id IN ( \
@@ -204,10 +222,14 @@ impl IdentityStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let Some(old_user_id) = old_user else {
-            return Err(backend("session not found"));
+            return Err(StoreError::Forbidden {
+                reason: "session not found".to_owned(),
+            });
         };
         if old_user_id != new_session.user_id {
-            return Err(backend("not a tenant member"));
+            return Err(StoreError::Forbidden {
+                reason: "not a tenant member".to_owned(),
+            });
         }
         let is_member: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM tenant_memberships \
@@ -219,7 +241,9 @@ impl IdentityStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if !is_member {
-            return Err(backend("not a tenant member"));
+            return Err(StoreError::Forbidden {
+                reason: "not a tenant member".to_owned(),
+            });
         }
         sqlx::query("UPDATE sessions SET revoked_at = $2 WHERE token_sha256 = $1")
             .bind(old_token_sha256.as_str())
@@ -365,9 +389,32 @@ impl IdentityStore for PgStore {
             return Ok(DevicePoll::Expired);
         }
         if row.authorized_at.is_some() {
+            // user_id/tenant_id are SET NULL on user/tenant delete, and
+            // callers pass Uuid::nil() placeholders in new_session: never
+            // fall back to them (FK violation / 500). Reject cleanly and
+            // verify the approved pair still holds a membership.
+            let (Some(uid), Some(tid)) = (row.user_id, row.tenant_id) else {
+                return Err(StoreError::Forbidden {
+                    reason: "device code authorization is incomplete".to_owned(),
+                });
+            };
+            let is_member: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tenant_memberships \
+                 WHERE tenant_id = $1 AND user_id = $2)",
+            )
+            .bind(tid)
+            .bind(uid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            if !is_member {
+                return Err(StoreError::Forbidden {
+                    reason: "device code approver is not a tenant member".to_owned(),
+                });
+            }
             let mut session = new_session.clone();
-            session.user_id = row.user_id.unwrap_or(new_session.user_id);
-            session.tenant_id = row.tenant_id.unwrap_or(new_session.tenant_id);
+            session.user_id = uid;
+            session.tenant_id = tid;
             insert_session(&mut tx, &session).await?;
             sqlx::query(
                 "UPDATE oauth_device_codes SET consumed_at = $2 WHERE device_code_sha256 = $1",
