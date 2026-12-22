@@ -14,7 +14,7 @@
 - `export FACTORY_API_URL="http://127.0.0.1:8080"`
 - `cargo run -p factory -- login`, `whoami`, `tenant use <slug>`, `logout` — device-flow session and tenant management. Login stores the CLI session at `~/.config/factory/credentials` mode `0600`; `FACTORY_CREDENTIALS_FILE` overrides the path. `FACTORY_API_KEY`/`FACTORY_API_KEYS` are not used.
 - Saved run: `cargo run -p factory -- run --repo <url> --base-commit <sha> --prompt <p> --workflow <id-or-name> [--workflow-revision N]`.
-- Inline run: `cargo run -p factory -- run --repo <url> --base-commit <sha> --prompt <p> --workflow-name <name> --workflow-file <yaml>`. The inline pair is required together and conflicts with `--workflow`; inline runs accept repeatable `--llm-provider-id`. Local repos also require server `--allow-local-repos`.
+- Inline run: `cargo run -p factory -- run --repo <url> --base-commit <sha> --prompt <p> --workflow-file <yaml>` (workflow name is derived from the YAML `name:` field; optional `--workflow-name` must match it). `--workflow-file` conflicts with `--workflow`; inline runs accept repeatable `--llm-provider-id`. Local repos also require server `--allow-local-repos`.
 - `cargo run -p factory -- status|plan|events <run_id>`; `approve <run_id> --comment <text>` / `reject <run_id> --feedback <text>`. Resumable automation must pass `--idempotency-key` explicitly where supported.
 - `cargo run -p factory -- workflow list|get|create|update|delete|archive|revisions|bind-llm|unbind-llm|llm-bindings ...` — manage saved immutable revisions and tenant LLM bindings (`delete` has visible alias `archive`).
 - `cargo run -p factory -- validate <file.yaml>` — print the canonical SHA-256 locally.

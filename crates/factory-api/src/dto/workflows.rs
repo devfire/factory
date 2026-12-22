@@ -41,17 +41,7 @@ pub(crate) fn resolve_run_workflow_source(
                 revision,
             })
         }
-        (None, None, Some(workflow_name), Some(workflow_yaml)) => {
-            if workflow_name.chars().any(char::is_control) {
-                return Err(ValidationError::Invalid(
-                    "workflow_name must not contain control characters".to_owned(),
-                ));
-            }
-            if workflow_name.trim().is_empty() || workflow_name.len() > MAX_WORKFLOW_NAME_BYTES {
-                return Err(ValidationError::Invalid(format!(
-                    "workflow_name must be 1..={MAX_WORKFLOW_NAME_BYTES} bytes"
-                )));
-            }
+        (None, None, workflow_name, Some(workflow_yaml)) => {
             if workflow_yaml.trim().is_empty() || workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
                 return Err(ValidationError::Invalid(format!(
                     "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"
@@ -59,20 +49,107 @@ pub(crate) fn resolve_run_workflow_source(
             }
             let def = factory_dsl::parse_and_validate(&workflow_yaml)
                 .map_err(|err| ValidationError::Invalid(err.to_string()))?;
-            if workflow_name != def.name {
-                return Err(ValidationError::Invalid(format!(
-                    "workflow_name `{workflow_name}` does not match workflow definition name `{}`",
-                    def.name
-                )));
-            }
+            let workflow_name = match workflow_name {
+                Some(workflow_name) => {
+                    if workflow_name.chars().any(char::is_control) {
+                        return Err(ValidationError::Invalid(
+                            "workflow_name must not contain control characters".to_owned(),
+                        ));
+                    }
+                    if workflow_name.trim().is_empty()
+                        || workflow_name.len() > MAX_WORKFLOW_NAME_BYTES
+                    {
+                        return Err(ValidationError::Invalid(format!(
+                            "workflow_name must be 1..={MAX_WORKFLOW_NAME_BYTES} bytes"
+                        )));
+                    }
+                    if workflow_name != def.name {
+                        return Err(ValidationError::Invalid(format!(
+                            "workflow_name `{workflow_name}` does not match workflow definition name `{}`",
+                            def.name
+                        )));
+                    }
+                    workflow_name
+                }
+                None => def.name,
+            };
             Ok(RunWorkflowSource::Inline {
                 workflow_name,
                 workflow_yaml,
             })
         }
         (None, None, _, _) => Err(ValidationError::Invalid(
-            "provide either workflow_id or both workflow_name and workflow_yaml".to_owned(),
+            "provide either workflow_id or workflow_yaml".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ValidationError, resolve_run_workflow_source};
+    use factory_core::model::RunWorkflowSource;
+
+    const WALKING_SKELETON_YAML: &str = include_str!("../../../../examples/walking-skeleton.yaml");
+
+    #[test]
+    fn inline_run_without_workflow_name_derives_it_from_yaml() {
+        let source =
+            resolve_run_workflow_source(None, None, None, Some(WALKING_SKELETON_YAML.to_owned()))
+                .expect("yaml-only inline source resolves");
+        assert_eq!(
+            source,
+            RunWorkflowSource::Inline {
+                workflow_name: "walking-skeleton".to_owned(),
+                workflow_yaml: WALKING_SKELETON_YAML.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn inline_run_with_matching_workflow_name_still_resolves() {
+        let source = resolve_run_workflow_source(
+            None,
+            None,
+            Some("walking-skeleton".to_owned()),
+            Some(WALKING_SKELETON_YAML.to_owned()),
+        )
+        .expect("matching name resolves");
+        assert_eq!(
+            source,
+            RunWorkflowSource::Inline {
+                workflow_name: "walking-skeleton".to_owned(),
+                workflow_yaml: WALKING_SKELETON_YAML.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn inline_run_with_mismatched_workflow_name_is_rejected() {
+        let err = resolve_run_workflow_source(
+            None,
+            None,
+            Some("plan-review-loop".to_owned()),
+            Some(WALKING_SKELETON_YAML.to_owned()),
+        )
+        .expect_err("mismatched name must be rejected");
+        assert_eq!(
+            err,
+            ValidationError::Invalid(
+                "workflow_name `plan-review-loop` does not match workflow definition name `walking-skeleton`"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn workflow_name_alone_without_yaml_is_rejected() {
+        let err =
+            resolve_run_workflow_source(None, None, Some("walking-skeleton".to_owned()), None)
+                .expect_err("name without yaml must be rejected");
+        assert_eq!(
+            err,
+            ValidationError::Invalid("provide either workflow_id or workflow_yaml".to_owned())
+        );
     }
 }
 

@@ -58,10 +58,11 @@ pub struct CreateRunApiRequest {
     /// Optional revision number when `workflow_id` is set (defaults to latest revision).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_revision: Option<u32>,
-    /// Inline workflow name (required together with `workflow_yaml` when `workflow_id` is unset).
+    /// Inline workflow name (optional when `workflow_yaml` is set; derived from the YAML
+    /// `name:` field when omitted, must match it when supplied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_name: Option<String>,
-    /// Inline workflow definition YAML (required together with `workflow_name` when `workflow_id` is unset).
+    /// Inline workflow definition YAML (required when `workflow_id` is unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_yaml: Option<String>,
     /// Tenant LLM provider connections for an **inline** run (issue #52).
@@ -80,9 +81,11 @@ impl CreateRunApiRequest {
     /// # Errors
     ///
     /// Returns [`ValidationError::Invalid`] if `repo_url` or `base_commit_sha` fail their
-    /// validators, if `prompt`, `workflow_name`, or `workflow_yaml` are empty or oversized, if
-    /// the workflow YAML fails DSL parsing/validation, if any `verify_command`
-    /// argument is empty or oversized, or if any supplied run limit is out of range.
+    /// validators, if `prompt` or `workflow_yaml` are empty or oversized, if a supplied
+    /// `workflow_name` is empty, oversized, or does not match the YAML `name:` field
+    /// (when omitted it is derived from it), if the workflow YAML fails DSL
+    /// parsing/validation, if any `verify_command` argument is empty or oversized, or if
+    /// any supplied run limit is out of range.
     pub fn into_domain(self, allow_local_repos: bool) -> Result<CreateRunRequest, ValidationError> {
         validate_repo_url(&self.repo_url, allow_local_repos)?;
         validate_base_commit_sha(&self.base_commit_sha)?;

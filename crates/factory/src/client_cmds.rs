@@ -31,11 +31,13 @@ pub(crate) struct RunCmdArgs {
     /// Optional revision number for --workflow (defaults to latest revision).
     #[arg(long, requires = "workflow")]
     pub workflow_revision: Option<u32>,
-    /// Inline workflow name (requires --workflow-file; mutually exclusive with --workflow).
+    /// Inline workflow name (optional, derived from the YAML `name:` field when
+    /// omitted; requires --workflow-file; mutually exclusive with --workflow).
     #[arg(long, requires = "workflow_file")]
     pub workflow_name: Option<String>,
-    /// Path to a workflow DSL YAML file (requires --workflow-name; mutually exclusive with --workflow).
-    #[arg(long, requires = "workflow_name")]
+    /// Path to a workflow DSL YAML file (workflow name is derived from the file
+    /// unless --workflow-name is given; mutually exclusive with --workflow).
+    #[arg(long)]
     pub workflow_file: Option<PathBuf>,
     /// Verification command tokens (e.g. --verify cargo --verify test).
     #[arg(long)]
@@ -175,12 +177,12 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
             let id = resolve_workflow_id(&client, &target).await?;
             (Some(id), rev, None, None)
         }
-        (None, None, Some(name), Some(file)) => {
+        (None, None, name, Some(file)) => {
             let yaml = read_bounded_workflow_file(&file)?;
-            (None, None, Some(name), Some(yaml))
+            (None, None, name, Some(yaml))
         }
         _ => anyhow::bail!(
-            "provide either --workflow <id|name> (with optional --workflow-revision) or both --workflow-name and --workflow-file"
+            "provide either --workflow <id|name> (with optional --workflow-revision) or --workflow-file <yaml> (with optional --workflow-name)"
         ),
     };
     let base_commit_sha = resolve_base_commit(&args.repo, &args.base_commit)?;

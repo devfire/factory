@@ -1865,9 +1865,9 @@ components:
           type:
           - string
           - "null"
-          description: >-
-            Inline workflow name (required together with `workflow_yaml` when `workflow_id`
-            is unset).
+          description: |-
+            Inline workflow name (optional when `workflow_yaml` is set; derived from the YAML
+            `name:` field when omitted, must match it when supplied).
         workflow_revision:
           type:
           - integer
@@ -1881,9 +1881,7 @@ components:
           type:
           - string
           - "null"
-          description: >-
-            Inline workflow definition YAML (required together with `workflow_name` when
-            `workflow_id` is unset).
+          description: Inline workflow definition YAML (required when `workflow_id` is unset).
       additionalProperties: false
     CreateWorkflowApiRequest:
       type: object
