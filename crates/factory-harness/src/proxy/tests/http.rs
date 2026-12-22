@@ -29,6 +29,59 @@ async fn injects_real_key_and_forwards_allowed_model() {
 }
 
 #[tokio::test]
+async fn duplicate_model_keys_forward_validated_body() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": "resp_1", "usage": { "input_tokens": 1, "output_tokens": 1 } }),
+            ),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"disallowed","model":"gpt-5.2","messages":[]}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn non_identity_content_encoding_fails_closed() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_string("not really gzipped"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!guard.usage_snapshot().cost_authoritative);
+}
+
+#[tokio::test]
 async fn rejects_non_allowlisted_model() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))

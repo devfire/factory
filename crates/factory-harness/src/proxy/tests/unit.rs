@@ -262,3 +262,46 @@ fn blocked_egress_ip_covers_non_public_ranges() {
         assert!(!is_blocked_egress_ip(ip), "expected public: {raw}");
     }
 }
+
+#[test]
+fn request_model_falls_back_to_first_models_entry() {
+    let body = serde_json::json!({ "models": ["gpt-5.2", "gpt-4o"] });
+    assert_eq!(
+        Provider::OpenRouter.request_model("v1/chat/completions", Some(&body)),
+        Some("gpt-5.2".to_owned())
+    );
+    let empty = serde_json::json!({ "models": [] });
+    assert_eq!(
+        Provider::OpenRouter.request_model("v1/chat/completions", Some(&empty)),
+        None
+    );
+}
+
+#[test]
+fn upstream_headers_force_identity_and_strip_bedrock_amz() {
+    let config = ProviderConfig {
+        provider: Provider::Bedrock,
+        upstream_base: url::Url::parse("https://bedrock-runtime.us-east-1.amazonaws.com")
+            .expect("url"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("accept-encoding", "gzip".parse().expect("header"));
+    headers.insert("x-amz-date", "20000101T000000Z".parse().expect("header"));
+    headers.insert("x-amz-target", "evil".parse().expect("header"));
+    headers.insert("x-custom", "kept".parse().expect("header"));
+    let upstream = server::build_upstream_headers(&headers, Provider::Bedrock, &config);
+    assert_eq!(
+        upstream
+            .get(axum::http::header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("identity")
+    );
+    assert!(!upstream.contains_key("x-amz-date"));
+    assert!(!upstream.contains_key("x-amz-target"));
+    assert_eq!(
+        upstream.get("x-custom").and_then(|v| v.to_str().ok()),
+        Some("kept")
+    );
+}

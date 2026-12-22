@@ -15,6 +15,47 @@ const MAX_COST_SCAN_BYTES: usize = 512 * 1024;
 /// longer line is dropped (it cannot be a usage event worth pricing).
 const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 
+/// Extracts usage from a fragment that is not a well-formed `data:` line
+/// (e.g. the tail of an over-long line whose head was dropped): the
+/// final `response.completed` usage object sits at the end of such a
+/// line, so scan for `"usage"` and parse the object that follows it.
+fn usage_from_fragment(fragment: &[u8]) -> ResponseUsage {
+    let needle = b"\"usage\"";
+    let mut search_from = 0;
+    while search_from < fragment.len() {
+        let Some(slice) = fragment.get(search_from..) else {
+            break;
+        };
+        let Some(rel) = slice
+            .windows(needle.len())
+            .position(|window| window == needle)
+        else {
+            break;
+        };
+        let after_key = search_from + rel + needle.len();
+        let Some(rest) = fragment.get(after_key..) else {
+            break;
+        };
+        let Some(colon) = rest.iter().position(|b| *b == b':') else {
+            break;
+        };
+        let value_start = after_key + colon + 1;
+        let Some(value_slice) = fragment.get(value_start..) else {
+            break;
+        };
+        let mut stream =
+            serde_json::Deserializer::from_slice(value_slice).into_iter::<serde_json::Value>();
+        if let Some(Ok(usage_value)) = stream.next() {
+            let usage = usage_from_json(&serde_json::json!({ "usage": usage_value }));
+            if usage.has_usage {
+                return usage;
+            }
+        }
+        search_from = after_key;
+    }
+    ResponseUsage::default()
+}
+
 /// Usage carried by one SSE `data:` line, if it parses as JSON.
 fn usage_from_data_line(line: &[u8]) -> ResponseUsage {
     let text = String::from_utf8_lossy(line);
@@ -142,6 +183,9 @@ pub(crate) fn extract_response_usage(body: &[u8]) -> ResponseUsage {
     let mut merged = ResponseUsage::default();
     for line in text.lines() {
         let Some(data) = line.trim().strip_prefix("data:") else {
+            // Tail fragment of a truncated over-long line: still try to
+            // salvage a trailing usage object from it.
+            merged.merge(&usage_from_fragment(line.as_bytes()));
             continue;
         };
         let data = data.trim();
@@ -150,6 +194,8 @@ pub(crate) fn extract_response_usage(body: &[u8]) -> ResponseUsage {
         }
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
             merged.merge(&usage_from_json(&value));
+        } else {
+            merged.merge(&usage_from_fragment(data.as_bytes()));
         }
     }
     merged
@@ -181,6 +227,8 @@ struct ResponsePump {
     line: Vec<u8>,
     accumulated: ResponseUsage,
     finished: bool,
+    expect_usage: bool,
+    saw_truncated_line: bool,
 }
 
 impl ResponsePump {
@@ -192,11 +240,20 @@ impl ResponsePump {
         self.line.extend_from_slice(chunk);
         while let Some(pos) = self.line.iter().position(|b| *b == b'\n') {
             let complete: Vec<u8> = self.line.drain(..=pos).collect();
-            self.accumulated.merge(&usage_from_data_line(&complete));
+            let usage = usage_from_data_line(&complete);
+            self.accumulated.merge(&usage);
+            if !usage.has_usage {
+                // Possibly the tail of a truncated over-long line.
+                self.accumulated.merge(&usage_from_fragment(&complete));
+            }
         }
         if self.line.len() > MAX_SSE_LINE_BYTES {
-            // One over-long line: drop the buffered prefix; the remainder
-            // will not parse as a usage event (see `usage_from_data_line`).
+            // One over-long line: drop the buffered prefix. The
+            // remainder (scanned via `usage_from_fragment` when its
+            // newline arrives, and via the scan tail) may still carry
+            // the final usage object — but until usage is actually
+            // recovered this response's cost is unknown, never $0.
+            self.saw_truncated_line = true;
             self.line.clear();
         }
     }
@@ -212,6 +269,11 @@ impl ResponsePump {
         let mut response = self.accumulated;
         response.merge(&extract_response_usage(&self.scan));
         if !response.has_usage {
+            // A truncated line or a 2xx generation response with no
+            // recoverable usage must not record authoritative $0.
+            if self.saw_truncated_line || self.expect_usage {
+                self.usage.cost_unknown.store(true, Ordering::SeqCst);
+            }
             return;
         }
         add_saturating(&self.usage.input_tokens, response.tokens.input_tokens);
@@ -260,6 +322,12 @@ impl ResponsePump {
         } else if !priced_or_reported {
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
         }
+        // Even with salvaged usage, a dropped over-long line means the
+        // recovered figure may be incomplete: keep it as a floor, but
+        // never claim the total is authoritative.
+        if self.saw_truncated_line {
+            self.usage.cost_unknown.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -268,6 +336,7 @@ pub(crate) fn pump_body(
     usage: Arc<GrantUsage>,
     provider: Provider,
     model: Option<String>,
+    expect_usage: bool,
     in_flight: InFlightGuard,
 ) -> Body {
     let initial = ResponsePump {
@@ -280,6 +349,8 @@ pub(crate) fn pump_body(
         line: Vec::new(),
         accumulated: ResponseUsage::default(),
         finished: false,
+        expect_usage,
+        saw_truncated_line: false,
     };
     let stream = futures_util::stream::unfold(initial, |mut pump| async move {
         if pump.finished {

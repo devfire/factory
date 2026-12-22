@@ -139,7 +139,7 @@ fn allowlist_rejection(body_json: Option<&serde_json::Value>, allowed: &str) -> 
 /// Builds upstream request headers: strips credential, hop-by-hop,
 /// `accept-encoding`, and `OpenAI` org/project headers, then injects the
 /// real provider credential.
-fn build_upstream_headers(
+pub(crate) fn build_upstream_headers(
     headers: &HeaderMap,
     provider: Provider,
     config: &ProviderConfig,
@@ -148,20 +148,28 @@ fn build_upstream_headers(
     let mut upstream_headers = HeaderMap::new();
     for (name, value) in headers {
         let lower = name.as_str();
-        // `accept-encoding` is stripped too: the proxy client cannot
-        // decompress (no gzip/brotli/deflate features), so a compressed
-        // upstream response would pass through unpriced. Forcing identity
-        // keeps usage parsing (and the sandbox client) on plain bytes.
         if Provider::is_credential_header(lower)
             || is_hop_by_hop_header(lower)
             || lower == "accept-encoding"
             || connection_headers.iter().any(|listed| listed == lower)
             || matches!(lower, "openai-organization" | "openai-project")
+            // Sandbox-supplied `x-amz-*` must never ride unsigned into a
+            // SigV4-signed Bedrock request: `sigv4_sign_headers` skips
+            // them all, so stripping here is the only thing keeping them
+            // out of the signed request.
+            || (provider == Provider::Bedrock && lower.starts_with("x-amz-"))
         {
             continue;
         }
         upstream_headers.append(name.clone(), value.clone());
     }
+    // Explicitly advertise only identity encoding: omitting
+    // `Accept-Encoding` (RFC 9110 12.5.3) would still permit upstream
+    // compressing, which this client cannot decompress or price.
+    upstream_headers.insert(
+        axum::http::header::ACCEPT_ENCODING,
+        axum::http::HeaderValue::from_static("identity"),
+    );
     provider.inject_auth(&mut upstream_headers, &config.api_key);
     upstream_headers
 }
@@ -266,6 +274,16 @@ pub(crate) async fn process_request(
     } else {
         serde_json::from_slice(&body_bytes).ok()
     };
+    // Forward exactly what was validated: re-serializing the parsed
+    // body collapses duplicate JSON keys (last-key-wins in the parser)
+    // so a first-key-wins upstream cannot see a different `model` than
+    // the allowlist checked. Non-JSON bodies are forwarded raw.
+    let body_bytes: axum::body::Bytes = match &body_json {
+        Some(json) => serde_json::to_vec(json)
+            .map(axum::body::Bytes::from)
+            .unwrap_or(body_bytes),
+        None => body_bytes,
+    };
     let request_model = provider.request_model(&rest, body_json.as_ref());
     if let Err(err_resp) = enforce_model_allowlist(
         provider,
@@ -347,6 +365,27 @@ fn build_upstream_response(
 ) -> Response<Body> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Fail closed on a non-identity Content-Encoding despite requesting
+    // identity: relaying compressed bytes would corrupt the sandbox
+    // stream and silently record $0 (reqwest here cannot decompress).
+    let non_identity_encoding = upstream
+        .headers()
+        .get_all(axum::http::header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            !value
+                .split(',')
+                .all(|enc| matches!(enc.trim(), "" | "identity"))
+        });
+    if non_identity_encoding {
+        grant.usage.cost_unknown.store(true, Ordering::SeqCst);
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream returned an unsupported content encoding",
+        );
+    }
+    let connection_headers = connection_header_names(upstream.headers());
     tracing::info!(
         provider = provider.segment(),
         task = %grant.task_label,
@@ -355,19 +394,24 @@ fn build_upstream_response(
     );
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream.headers() {
-        // `content-encoding` goes with the stripped `accept-encoding`:
-        // the body relayed below is always identity.
-        if is_hop_by_hop_header(name.as_str()) || name.as_str() == "content-encoding" {
+        if is_hop_by_hop_header(name.as_str())
+            || name.as_str() == "content-encoding"
+            || connection_headers
+                .iter()
+                .any(|listed| listed == name.as_str())
+        {
             continue;
         }
         builder = builder.header(name, value);
     }
+    let expect_usage = status.is_success() && request_model.is_some();
     builder
         .body(pump_body(
             upstream,
             Arc::clone(&grant.usage),
             provider,
             request_model,
+            expect_usage,
             in_flight,
         ))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "failed to build response"))

@@ -234,6 +234,69 @@ fn pricing_respects_provider_cache_accounting() {
 }
 
 #[test]
+fn usage_extraction_salvages_usage_from_truncated_line_tail() {
+    // Head of an over-long `response.completed` line was dropped; the
+    // tail fragment still carries the final usage object.
+    let tail = "xxxx\"}},\"usage\":{\"input_tokens\":120,\"output_tokens\":30}}}}".to_string();
+    let usage = extract_response_usage(tail.as_bytes());
+    assert_eq!(usage.tokens.input_tokens, 120);
+    assert_eq!(usage.tokens.output_tokens, 30);
+}
+
+#[tokio::test]
+async fn oversized_sse_line_marks_cost_unknown_not_authoritative_zero() {
+    let upstream = MockServer::start().await;
+    let filler = "x".repeat(2 * 1024 * 1024);
+    let body = format!(
+        "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{{\"input_tokens\":1000,\"output_tokens\":100}},\"output_text\":\"{filler}\"}}}}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::OpenAi,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("gpt-5.2".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"gpt-5.2"}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    // The over-long line is dropped before its newline arrives, so no
+    // complete usage event survives: cost must be unknown, never an
+    // authoritative $0. (Salvage of a recoverable tail is covered by
+    // the unit test above.)
+    assert!(!snap.cost_authoritative);
+}
+
+#[test]
 fn models_yml_points_providers_at_proxy_with_token_only() {
     let yml = render_models_yml(
         "http://127.0.0.1:4321",

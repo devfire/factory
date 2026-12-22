@@ -294,7 +294,17 @@ impl Provider {
         body_json
             .and_then(|v| v.get("model"))
             .and_then(serde_json::Value::as_str)
+            .filter(|model| !model.is_empty())
             .map(ToOwned::to_owned)
+            .or_else(|| {
+                body_json
+                    .and_then(|v| v.get("models"))
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|models| models.first())
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|model| !model.is_empty())
+                    .map(ToOwned::to_owned)
+            })
     }
 
     /// Headers that authenticate (or could authenticate) the sandbox to the
