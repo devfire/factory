@@ -1,6 +1,7 @@
 # Suggested commands (Linux)
 
 ## Infra / run
+- Fresh clone: `git config core.hooksPath .githooks` — enables the pedantic-clippy pre-commit hook (tracked script alone does nothing until this is set).
 - `docker compose up -d postgres` — PostgreSQL 16 with healthcheck and `factory_pgdata` volume.
 - `export DATABASE_URL="postgres://factory:factory_dev_password@127.0.0.1:5432/factory"`
 - `cargo run -p factory -- migrate` — apply embedded migrations; requires `DATABASE_URL`.
@@ -17,6 +18,7 @@
 - `cargo run -p factory -- status|plan|events <run_id>`; `approve <run_id> --comment <text>` / `reject <run_id> --feedback <text>`. Resumable automation must pass `--idempotency-key` explicitly where supported.
 - `cargo run -p factory -- workflow list|get|create|update|delete|archive|revisions|bind-llm|unbind-llm|llm-bindings ...` — manage saved immutable revisions and tenant LLM bindings (`delete` has visible alias `archive`).
 - `cargo run -p factory -- validate <file.yaml>` — print the canonical SHA-256 locally.
+- Examples: `examples/walking-skeleton.yaml`, `examples/plan-review-loop.yaml`, `examples/plan-review-implement.yaml` — harness workflows must declare `default_max_output_bytes` (see `mem:harness_security`).
 
 ## Dev
 - Canonical CI lint: `cargo clippy --workspace --all-targets -- -D warnings`.
@@ -30,4 +32,4 @@ cargo test --workspace --doc
 ```
 - OpenAPI snapshot: `cargo test -p factory-api --test contract openapi_yaml_snapshot_matches_generated_spec`; regenerate intentionally with `UPDATE_OPENAPI=1 cargo test -p factory-api --test contract`.
 - Full tests: `cargo test --workspace` with real PostgreSQL at `DATABASE_URL`.
-- Several API/web integration suites and all PG suites need Postgres. DSL snapshot changes use insta; review `.snap.new` diffs rather than accepting blindly. Real omp/bwrap E2Es are ignored by default and need explicit `-- --ignored`. See `mem:task_completion` for scoped suites.
+- Several API/web integration suites and all PG suites need Postgres. Web suites include `sse_event_driven` and `task_logs_regression` (both `#[sqlx::test]`). DSL snapshot changes use insta; review `.snap.new` diffs rather than accepting blindly. Real omp/bwrap E2Es are ignored by default and need explicit `-- --ignored`. See `mem:task_completion` for scoped suites.
