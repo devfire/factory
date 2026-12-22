@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::middleware::{
-    LoginRateLimiter, js_asset, login_rate_limit, red_metrics_middleware,
+    LoginRateLimiter, css_asset, js_asset, login_rate_limit, red_metrics_middleware,
     security_headers_middleware, with_capacity_limits, with_observability_and_security,
     with_observability_layers, with_post_guards,
 };
@@ -110,6 +110,10 @@ pub fn mount_web_and_metrics(
             .route(
                 "/ui/login.js",
                 js_asset(include_str!("../templates/login.js")),
+            )
+            .route(
+                "/ui/app.css",
+                css_asset(include_str!("../templates/app.css")),
             )
             .with_state(auth_state.clone()),
     ))

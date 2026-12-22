@@ -27,7 +27,7 @@ pub(crate) static CSP_HEADER: HeaderName = HeaderName::from_static("content-secu
 pub(crate) static X_CONTENT_TYPE_OPTIONS: HeaderName =
     HeaderName::from_static("x-content-type-options");
 static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
-pub(crate) const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+pub(crate) const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Loopback-dev variant: `'self'` is one exact origin, but a local server is
 /// reached under several loopback aliases (`localhost`, `127.0.0.1`)
@@ -60,7 +60,7 @@ pub(crate) fn loopback_csp(port: Option<&str>) -> String {
         }
     }
     format!(
-        "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; \
+        "default-src 'none'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
          font-src https://fonts.gstatic.com; script-src {sources}; connect-src {sources}; \
          form-action {sources} http: https:; frame-ancestors 'none'; base-uri 'none'"
     )
@@ -130,6 +130,10 @@ pub(crate) fn js_asset<S: Clone + Send + Sync + 'static>(body: &'static str) -> 
             body,
         )
     })
+}
+
+pub(crate) fn css_asset<S: Clone + Send + Sync + 'static>(body: &'static str) -> MethodRouter<S> {
+    get(move || async move { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], body) })
 }
 
 /// Fixed-window, **per-pod** login throttle: at most 5 submits per peer key per
