@@ -233,8 +233,8 @@ paths:
       summary: |-
         Enroll a federation connection (admin only): validates the kind's
         non-secret config and persists a secret-less connection row. `Bedrock`
-        `config_json` (`role_arn`, `region`, `external_id`?) — an absent
-        `external_id` is Factory-generated here.
+        `config_json` (`role_arn`, `region`) — the Bedrock `external_id`
+        is always Factory-generated here; a caller-supplied one is rejected.
       description: |-
         # Errors
         Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
