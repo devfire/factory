@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::workflow::{Pipeline, preview_pipeline};
-use super::{
-    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, RunRow, WorkflowStateRow, fmt_ts, internal_error,
-    render_html, require_csrf, state_rows, store_err,
+use super::common::{
+    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, fmt_ts, internal_error, render_html, require_csrf, store_err,
 };
+use super::rows::RunRow;
+use super::states::{WorkflowStateRow, state_rows};
+use super::workflow::{Pipeline, preview_pipeline};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
