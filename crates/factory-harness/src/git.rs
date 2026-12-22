@@ -34,6 +34,16 @@ const GIT_ISOLATION: &[&str] = &[
     "http.followRedirects=false",
 ];
 
+/// Askpass script (issue #80): echoes the token only for a quoted
+/// `https://` prompt whose authority host exactly equals the brokered
+/// host. The trailing quote and path/query/fragment are stripped
+/// *before* userinfo, so an `@` in the path cannot smuggle a foreign
+/// host past the check (`https://attacker/x@github.com` resolves to
+/// `attacker`); `http://`, explicit ports, and empty hosts fail closed.
+/// Output uses `printf '%s\n'` so tokens starting with `-n`/`-e` or
+/// containing backslashes are emitted verbatim.
+const ASKPASS_SCRIPT: &str = "#!/bin/sh\nprompt=\"$1\"\ncase \"$prompt\" in *\\'https://*) host=${prompt#*\\'https://};; *) exit 1;; esac\nhost=${host%%\\'*}\nhost=${host%%/*}\nhost=${host%%\\?*}\nhost=${host%%#*}\nhost=${host##*@}\ncase \"$host\" in *:*|*/*|*\\'*|*\" \"*|'') exit 1;; esac\n[ \"$host\" = \"$FACTORY_GIT_HOST\" ] || exit 1\ncase \"$prompt\" in *sername*) printf '%s\\n' \"$FACTORY_GIT_USERNAME\";; *) printf '%s\\n' \"$FACTORY_GIT_TOKEN\";; esac\n";
+
 /// Brokered credentials (#11): token only in host git env via temp
 /// `GIT_ASKPASS`, deleted on return. Askpass echoes it only when the
 /// prompt's URL host (userinfo stripped, so `github.com@attacker` fails)
@@ -42,11 +52,7 @@ fn apply_askpass(cmd: &mut Command, auth: &GitAuth) -> Result<tempfile::TempDir,
     let fail = || ws_err("failed to stage brokered git credentials", true);
     let dir = tempfile::tempdir().map_err(|_| fail())?;
     let script = dir.path().join("askpass.sh");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\nprompt=\"$1\"\ncase \"$prompt\" in *\"://\"*) host=${prompt#*://};; *) exit 1;; esac\nhost=${host##*@}\nhost=${host%%:*}\nhost=${host%%/*}\nhost=${host%'}\n[ \"$host\" = \"$FACTORY_GIT_HOST\" ] || exit 1\ncase \"$prompt\" in *sername*) echo \"$FACTORY_GIT_USERNAME\";; *) echo \"$FACTORY_GIT_TOKEN\";; esac\n",
-    )
-    .map_err(|_| fail())?;
+    std::fs::write(&script, ASKPASS_SCRIPT).map_err(|_| fail())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -102,6 +108,18 @@ fn redact_stderr(stderr: &str) -> String {
     // Mask `scheme://user:pass@` userinfo, then bound size so hostile output
     // cannot grow the error indefinitely.
     redact_userinfo(stderr).chars().take(512).collect()
+}
+
+/// Scrub the brokered token wherever git echoes it (raw, not only in URL
+/// userinfo — issue #80), then apply [`redact_stderr`]. Scrubbing runs
+/// before truncation so a token straddling the 512-char bound cannot leak
+/// a prefix.
+fn git_stderr(stderr: &str, token: Option<&str>) -> String {
+    let scrubbed = match token {
+        Some(secret) => factory_core::forge::scrub_secret(stderr, secret),
+        None => stderr.to_owned(),
+    };
+    redact_stderr(&scrubbed)
 }
 
 fn redact_userinfo(s: &str) -> String {
@@ -343,7 +361,10 @@ async fn run_git(
         .await
         .map_err(|_| fail("git timed out".to_owned(), true))??;
     if !status.success() {
-        let stderr = redact_stderr(&String::from_utf8_lossy(&err));
+        let stderr = git_stderr(
+            &String::from_utf8_lossy(&err),
+            auth.map(GitAuth::token),
+        );
         return Err(fail(format!("git {args:?} failed: {stderr}"), false));
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
@@ -404,6 +425,74 @@ mod tests {
         );
         assert!(GIT_ISOLATION.contains(&"http.followRedirects=false"));
         assert!(GIT_ISOLATION.contains(&"commit.gpgsign=false"));
+    }
+
+    #[cfg(unix)]
+    fn run_askpass(prompt: &str, token: &str) -> (bool, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("askpass.sh");
+        std::fs::write(&script, ASKPASS_SCRIPT).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&script)
+            .arg(prompt)
+            .env("FACTORY_GIT_HOST", "github.com")
+            .env("FACTORY_GIT_USERNAME", "git-user")
+            .env("FACTORY_GIT_TOKEN", token)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_only_serves_brokered_https_host() {
+        // Valid GitHub prompts; token starting with `-n` and containing a
+        // backslash must survive `printf '%s\n'` verbatim.
+        let (ok, out) = run_askpass("Username for 'https://github.com': ", "-n tok\\en");
+        assert!(ok && out == "git-user\n", "{ok} {out:?}");
+        let (ok, out) = run_askpass("Password for 'https://github.com': ", "-n tok\\en");
+        assert!(ok && out == "-n tok\\en\n", "{ok} {out:?}");
+        // Userinfo and path are fine once the real host is the authority.
+        let (ok, out) = run_askpass(
+            "Password for 'https://oauth2@github.com/org/repo.git': ",
+            "tok",
+        );
+        assert!(ok && out == "tok\n", "{ok} {out:?}");
+        for prompt in [
+            // Plaintext downgrade.
+            "Password for 'http://github.com': ",
+            // `@` in the path must not turn the authority into github.com.
+            "Password for 'https://attacker.com/x@github.com': ",
+            // Brokered host as userinfo, attacker as authority.
+            "Password for 'https://github.com@attacker.com': ",
+            // Unexpected port.
+            "Password for 'https://github.com:8443/x': ",
+            // Different host entirely.
+            "Password for 'https://gitlab.com': ",
+            // `https://` smuggled inside an http URL's path.
+            "Password for 'http://attacker.com/https://github.com': ",
+            // No quoted https URL at all.
+            "Password for https://github.com: ",
+        ] {
+            let (ok, out) = run_askpass(prompt, "tok");
+            assert!(!ok && out.is_empty(), "{prompt}: {ok} {out:?}");
+        }
+    }
+
+    #[test]
+    fn raw_token_is_scrubbed_from_git_stderr() {
+        let out = git_stderr(
+            "fatal: token -n canary-secret echoed raw, not in a URL",
+            Some("-n canary-secret"),
+        );
+        assert!(!out.contains("canary-secret"), "{out}");
+        // URL userinfo is still masked, and no token means no scrubbing.
+        let out = git_stderr("fatal: https://oauth2:secret@example.com/r.git", None);
+        assert!(!out.contains("secret") && out.contains("***@example.com"));
     }
 
     fn sh_git(dir: &Path, args: &[&str]) -> String {
