@@ -430,6 +430,24 @@ impl GrantUsageSnapshot {
     }
 }
 
+/// Atomically increments `counter` iff its current value is strictly less
+/// than `limit` (and does not overflow `u64::MAX`), returning the new value
+/// on success or the observed value on rejection.
+pub(crate) fn try_increment_below(counter: &AtomicU64, limit: u64) -> Result<u64, u64> {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        if current >= limit {
+            return Err(current);
+        }
+        let Some(next) = current.checked_add(1) else {
+            return Err(current);
+        };
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Ok(next),
+            Err(observed) => current = observed,
+        }
+    }
+}
 /// Saturating counter increment: token/cost counters must never wrap
 /// (a wrap would silently understate spend).
 pub(crate) fn add_saturating(counter: &AtomicU64, delta: u64) {
@@ -460,13 +478,10 @@ impl GrantUsage {
             in_flight: self.in_flight.load(Ordering::SeqCst),
             reported_cost_usd: micros(self.reported_cost_micros.load(Ordering::SeqCst)),
             known_cost_usd: micros(known),
-            known_cost_by_provider: Provider::ALL
-                .iter()
-                .zip(self.known_cost_micros_by_provider.iter())
-                .map(|(_provider, counter)| micros(counter.load(Ordering::SeqCst)))
-                .collect::<Vec<_>>()
-                .try_into()
-                .unwrap_or([CostUsd::ZERO; 5]),
+            known_cost_by_provider: self
+                .known_cost_micros_by_provider
+                .each_ref()
+                .map(|counter| micros(counter.load(Ordering::SeqCst))),
             tokens: TokenUsage {
                 input_tokens: self.input_tokens.load(Ordering::SeqCst),
                 output_tokens: self.output_tokens.load(Ordering::SeqCst),
@@ -487,14 +502,11 @@ pub(crate) struct InFlightGuard {
 
 impl InFlightGuard {
     pub(crate) fn try_acquire(usage: &Arc<GrantUsage>, max_concurrent: u32) -> Option<Self> {
-        let current = usage.in_flight.fetch_add(1, Ordering::SeqCst);
-        if current >= u64::from(max_concurrent) {
-            usage.in_flight.fetch_sub(1, Ordering::SeqCst);
-            return None;
-        }
-        Some(Self {
-            usage: Arc::clone(usage),
-        })
+        try_increment_below(&usage.in_flight, u64::from(max_concurrent))
+            .ok()
+            .map(|_| Self {
+                usage: Arc::clone(usage),
+            })
     }
 }
 

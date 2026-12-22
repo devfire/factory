@@ -285,7 +285,7 @@ pub(crate) fn extract_response_usage(body: &[u8]) -> ResponseUsage {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn usd_f64_to_micros(usd: f64) -> u64 {
     if usd.is_finite() && usd > 0.0 {
-        (usd * 1_000_000.0) as u64
+        (usd * 1_000_000.0).round() as u64
     } else {
         0
     }
@@ -428,13 +428,12 @@ impl ResponsePump {
         };
         if known > 0 {
             add_saturating(&self.usage.known_cost_micros, known);
-            for (slot_provider, counter) in Provider::ALL
-                .iter()
-                .zip(self.usage.known_cost_micros_by_provider.iter())
+            if let Some(counter) = self
+                .usage
+                .known_cost_micros_by_provider
+                .get(self.provider.idx())
             {
-                if *slot_provider == self.provider {
-                    add_saturating(counter, known);
-                }
+                add_saturating(counter, known);
             }
         } else if !priced_or_reported {
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
@@ -714,7 +713,8 @@ pub(crate) fn price_usage_micros(
 
 #[cfg(test)]
 mod tests {
-    use super::strip_date_suffix;
+    use super::super::provider::Provider;
+    use super::{strip_date_suffix, usd_f64_to_micros};
 
     #[test]
     fn strip_date_suffix_never_panics_on_multibyte_input() {
@@ -722,5 +722,23 @@ mod tests {
         // boundary; the suffix must pass through unchanged.
         assert_eq!(strip_date_suffix("éééééé"), "éééééé");
         assert_eq!(strip_date_suffix("model-é-20250929"), "model-é");
+    }
+
+    #[test]
+    fn usd_f64_to_micros_rounds_without_truncation_drift() {
+        assert_eq!(usd_f64_to_micros(0.29), 290_000);
+        assert_eq!(usd_f64_to_micros(0.000_001), 1);
+        assert_eq!(usd_f64_to_micros(0.0), 0);
+        assert_eq!(usd_f64_to_micros(-0.5), 0);
+        assert_eq!(usd_f64_to_micros(f64::NAN), 0);
+        assert_eq!(usd_f64_to_micros(f64::INFINITY), 0);
+        assert_eq!(usd_f64_to_micros(f64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn provider_idx_matches_all_array() {
+        for (i, &provider) in Provider::ALL.iter().enumerate() {
+            assert_eq!(provider.idx(), i);
+        }
     }
 }

@@ -31,6 +31,9 @@
     <div class="detail-body">
       <section id="plan" class="plan-box">
         {% if let Some(plan) = plan_html %}
+          {% if plan_truncated %}
+            <p class="detail-sub">Showing bounded preview (first 64 KiB).{% if let Some(plan_id) = plan_artifact_id %} <a class="btn btn-ghost" href="/ui/runs/{{ line.id }}/artifacts/{{ plan_id }}">View full plan artifact</a>{% endif %}</p>
+          {% endif %}
           {{ plan.as_str()|safe }}
         {% else %}
           No plan available for this run.

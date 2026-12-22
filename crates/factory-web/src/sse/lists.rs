@@ -44,22 +44,38 @@ async fn drive_runs_stream(mut sse: SseLoop) {
         if !sse.revalidate_if_due().await {
             break;
         }
-        let Ok(runs) = sse.run_store.list_runs(&sse.auth, MAX_UI_RUNS).await else {
-            // Keep the stream open and tell the client to back off;
-            // tearing it down would cause an immediate reconnect storm.
-            if !sse.backoff_and_sleep().await {
-                break;
+        let runs = match sse.run_store.list_runs(&sse.auth, MAX_UI_RUNS).await {
+            Ok(runs) => runs,
+            Err(err) => {
+                // Keep the stream open and tell the client to back off;
+                // tearing it down would cause an immediate reconnect storm.
+                tracing::warn!(
+                    tenant_id = %my_tenant,
+                    error = %err,
+                    "sse runs stream list_runs failed"
+                );
+                if !sse.backoff_and_sleep().await {
+                    break;
+                }
+                continue;
             }
-            continue;
         };
         sse.reset_backoff();
-        let Ok(snapshot) = runs_snapshot(&runs) else {
-            // Serialization of plain strings/numbers cannot
-            // fail; treat as a transient store error anyway.
-            if !sse.backoff_and_sleep().await {
-                break;
+        let snapshot = match runs_snapshot(&runs) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                // Serialization of plain strings/numbers cannot
+                // fail; treat as a transient store error anyway.
+                tracing::warn!(
+                    tenant_id = %my_tenant,
+                    error = %err,
+                    "sse runs stream snapshot serialization failed"
+                );
+                if !sse.backoff_and_sleep().await {
+                    break;
+                }
+                continue;
             }
-            continue;
         };
         if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
             let sse_ev = Event::default().event("runs").data(snapshot.json);
@@ -116,17 +132,25 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
         if !sse.revalidate_if_due().await {
             break;
         }
-        let Ok(saved) = sse
+        let saved = match sse
             .workflow_store
             .list_workflows(&sse.auth, None, MAX_WORKFLOWS_LIST_LIMIT)
             .await
-        else {
-            // Keep the stream open and tell the client to back off;
-            // tearing it down would cause an immediate reconnect storm.
-            if !sse.backoff_and_sleep().await {
-                break;
+        {
+            Ok(saved) => saved,
+            Err(err) => {
+                // Keep the stream open and tell the client to back off;
+                // tearing it down would cause an immediate reconnect storm.
+                tracing::warn!(
+                    tenant_id = %my_tenant,
+                    error = %err,
+                    "sse workflows stream list_workflows failed"
+                );
+                if !sse.backoff_and_sleep().await {
+                    break;
+                }
+                continue;
             }
-            continue;
         };
         // Snapshots are derived from the run list (any inline run adds
         // one); count distinct shas over the same window the SSR
@@ -134,25 +158,41 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
         // every run's YAML/prompt per tick per client.
         // Backoff is only reset after *all* store queries succeed, so a
         // failing snapshot count still escalates the backoff.
-        let Ok(snapshots_total) = sse
+        let snapshots_total = match sse
             .run_store
             .count_distinct_inline_snapshot_shas(&sse.auth, MAX_UI_WORKFLOW_RUNS)
             .await
-        else {
-            if !sse.backoff_and_sleep().await {
-                break;
+        {
+            Ok(count) => count,
+            Err(err) => {
+                tracing::warn!(
+                    tenant_id = %my_tenant,
+                    error = %err,
+                    "sse workflows stream snapshot count failed"
+                );
+                if !sse.backoff_and_sleep().await {
+                    break;
+                }
+                continue;
             }
-            continue;
         };
         sse.reset_backoff();
         let snapshots_total = usize::try_from(snapshots_total).unwrap_or(usize::MAX);
-        let Ok(snapshot) = workflows_snapshot(&saved, snapshots_total) else {
-            // Serialization of plain strings/numbers cannot
-            // fail; treat as a transient store error anyway.
-            if !sse.backoff_and_sleep().await {
-                break;
+        let snapshot = match workflows_snapshot(&saved, snapshots_total) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                // Serialization of plain strings/numbers cannot
+                // fail; treat as a transient store error anyway.
+                tracing::warn!(
+                    tenant_id = %my_tenant,
+                    error = %err,
+                    "sse workflows stream snapshot serialization failed"
+                );
+                if !sse.backoff_and_sleep().await {
+                    break;
+                }
+                continue;
             }
-            continue;
         };
         if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
             let sse_ev = Event::default().event("workflows").data(snapshot.json);

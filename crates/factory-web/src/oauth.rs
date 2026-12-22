@@ -423,8 +423,16 @@ pub async fn device_approve(
     if !tokens_match(&csrf_token_for(&seed), &form.csrf_token) {
         return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
     }
-    let Ok(tenants) = auth.identity_store.list_user_tenants(context.user_id).await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed").into_response();
+    let tenants = match auth.identity_store.list_user_tenants(context.user_id).await {
+        Ok(tenants) => tenants,
+        Err(err) => {
+            tracing::error!(
+                user_id = %context.user_id,
+                error = %err,
+                "device_approve tenant lookup failed"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed").into_response();
+        }
     };
     let Some(tenant) = tenants.iter().find(|t| t.slug == form.tenant) else {
         return (StatusCode::BAD_REQUEST, "unknown tenant").into_response();
@@ -448,7 +456,15 @@ pub async fn device_approve(
             "code unknown, expired, or already used",
         )
             .into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "approval failed").into_response(),
+        Err(err) => {
+            tracing::error!(
+                user_id = %context.user_id,
+                tenant_id = %tenant.tenant_id,
+                error = %err,
+                "device_approve authorize_device_code failed"
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, "approval failed").into_response()
+        }
     }
 }
 
@@ -471,8 +487,16 @@ pub async fn tenant_switch(
     let Some(record) = authenticate_any(&headers, &auth).await else {
         return device_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    let Ok(tenants) = auth.identity_store.list_user_tenants(record.user_id).await else {
-        return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    let tenants = match auth.identity_store.list_user_tenants(record.user_id).await {
+        Ok(tenants) => tenants,
+        Err(err) => {
+            tracing::error!(
+                user_id = %record.user_id,
+                error = %err,
+                "tenant_switch tenant lookup failed"
+            );
+            return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        }
     };
     let Some(tenant) = tenants
         .iter()
@@ -493,9 +517,7 @@ pub async fn tenant_switch(
     // to the old session is required before any state change. CLI (Bearer)
     // callers are not ambient and are exempt.
     if record.kind == SessionKind::Browser {
-        let provided = headers
-            .get("x-csrf-token")
-            .and_then(|v| v.to_str().ok());
+        let provided = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
         let expected = csrf_token_for(old_hash.as_str());
         if !provided.is_some_and(|candidate| tokens_match(&expected, candidate)) {
             return device_error(StatusCode::FORBIDDEN, "CSRF validation failed.");

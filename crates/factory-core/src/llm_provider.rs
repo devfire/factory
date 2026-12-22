@@ -16,8 +16,8 @@ use crate::identity::AuthContext;
 use crate::ids::Sha256Hex;
 
 pub use crate::llm_enrollment::{
-    CredentialResolveError, CredentialSource, LlmEnrollmentRegistry, LlmLoginError,
-    LlmProviderEnrollment, LlmProviderKind, MintedCredential, ResolvedCredential,
+    CredentialMaterial, CredentialResolveError, CredentialSource, LlmEnrollmentRegistry,
+    LlmLoginError, LlmProviderEnrollment, LlmProviderKind, MintedCredential, ResolvedCredential,
 };
 
 /// Upper bound on LLM provider ids in one binding/run request. Every id

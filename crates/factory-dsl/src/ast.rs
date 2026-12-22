@@ -144,17 +144,25 @@ pub fn is_valid_skill_name(s: &str) -> bool {
 
 /// The provider kind named by a well-formed LLM provider ref
 /// (`<kind>-<12 lowercase hex>`), or `None` when the shape is wrong.
-/// The kind segment is lowercase ASCII letters (every provider kind).
+/// The kind segment follows `LlmProviderKind::parse`: 1–64 bytes of
+/// `[a-z0-9_-]` starting with an ASCII lowercase letter or digit.
 #[must_use]
 pub fn llm_provider_ref_kind(pin: &str) -> Option<&str> {
     let (kind, suffix) = pin.rsplit_once('-')?;
-    let shape_ok = !kind.is_empty()
-        && kind.bytes().all(|b| b.is_ascii_lowercase())
-        && suffix.len() == 12
+    let kind_ok = !kind.is_empty()
+        && kind.len() <= 64
+        && kind
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    let suffix_ok = suffix.len() == 12
         && suffix
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    shape_ok.then_some(kind)
+    (kind_ok && suffix_ok).then_some(kind)
 }
 
 /// Action executed by a `Task` state.

@@ -20,7 +20,7 @@ use super::common::{
 };
 use super::rows::{EventRow, StepRow, TaskRow};
 use super::runs::load_run_events;
-use super::task_logs::build_artifact_preview;
+use super::task_logs::{MAX_UI_ARTIFACT_PREVIEW_BYTES, build_artifact_preview};
 use super::workflow::Pipeline;
 use crate::WebState;
 use crate::auth::CsrfToken;
@@ -57,6 +57,8 @@ struct RunTemplate {
     repo_url: String,
     base_commit_sha: String,
     plan_html: Option<SanitizedHtml>,
+    plan_truncated: bool,
+    plan_artifact_id: Option<String>,
     approval_status: Option<ApprovalStatus>,
     approval_plan_sha256: String,
     steps: Vec<StepRow>,
@@ -110,30 +112,68 @@ pub async fn run_detail(
         .await
         .map_err(|e| ApiError::from_store(e, None))?;
 
-    let (plan_html, approval_status, approval_plan_sha256) = match approval {
-        Some(ref req) => {
-            let html = match state
-                .api
-                .artifact_store
-                .get_artifact(&auth, req.binding.plan_artifact_id)
-                .await
-            {
-                Ok(art) => Some(SanitizedHtml::from_markdown(&String::from_utf8_lossy(
-                    &art.body,
-                ))),
-                Err(_) => None,
-            };
-            (
-                html,
-                Some(req.status),
-                req.binding.plan_sha256.as_str().to_owned(),
-            )
-        }
-        None => (None, None, String::new()),
-    };
+    let (plan_html, plan_truncated, plan_artifact_id, approval_status, approval_plan_sha256) =
+        match approval {
+            Some(ref req) => {
+                let artifact_id = req.binding.plan_artifact_id;
+                let (html, truncated) = match state
+                    .api
+                    .artifact_store
+                    .get_artifact(&auth, artifact_id)
+                    .await
+                {
+                    Ok(art) => {
+                        let body = art.body;
+                        match tokio::task::spawn_blocking(move || {
+                            render_bounded_plan_markdown(&body)
+                        })
+                        .await
+                        {
+                            Ok((rendered, truncated)) => (Some(rendered), truncated),
+                            Err(err) => {
+                                tracing::warn!(
+                                    run_id = %id,
+                                    artifact_id = %artifact_id,
+                                    error = %err,
+                                    "plan markdown render task failed"
+                                );
+                                (None, false)
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            run_id = %id,
+                            artifact_id = %artifact_id,
+                            error = %err,
+                            "failed to load plan artifact for run detail"
+                        );
+                        (None, false)
+                    }
+                };
+                (
+                    html,
+                    truncated,
+                    Some(artifact_id.to_string()),
+                    Some(req.status),
+                    req.binding.plan_sha256.as_str().to_owned(),
+                )
+            }
+            None => (None, false, None, None, String::new()),
+        };
 
     let pipeline = Pipeline::new(&run, &tasks, &events);
-    let definition = factory_dsl::parse_and_validate_existing(&run.workflow_yaml).ok();
+    let definition = match factory_dsl::parse_and_validate_existing(&run.workflow_yaml) {
+        Ok(def) => Some(def),
+        Err(err) => {
+            tracing::debug!(
+                run_id = %id,
+                error = %err,
+                "failed to parse run workflow_yaml for step metadata"
+            );
+            None
+        }
+    };
     let mut grouped: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
     for task in tasks {
         let row = TaskRow::new(task, &events, &artifacts, definition.as_ref());
@@ -169,6 +209,8 @@ pub async fn run_detail(
         repo_url: run.repo_url,
         base_commit_sha: run.base_commit_sha,
         plan_html,
+        plan_truncated,
+        plan_artifact_id,
         approval_status,
         approval_plan_sha256,
         steps,
@@ -299,4 +341,52 @@ pub async fn decide_approval(
 
     metrics::counter!("factory_approvals_total", "decision" => label).increment(1);
     Ok(Redirect::to(&format!("/ui/runs/{run_id}")))
+}
+
+/// Renders `plan.md` bytes as sanitized HTML bounded to
+/// [`MAX_UI_ARTIFACT_PREVIEW_BYTES`], matching `artifact_detail` so large
+/// plans cannot monopolize CPU or memory on every SSE `change` refresh.
+fn render_bounded_plan_markdown(body: &[u8]) -> (SanitizedHtml, bool) {
+    let truncated = body.len() > MAX_UI_ARTIFACT_PREVIEW_BYTES;
+    let slice = body
+        .get(..body.len().min(MAX_UI_ARTIFACT_PREVIEW_BYTES))
+        .unwrap_or_default();
+    let prefix = if truncated {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => std::borrow::Cow::Borrowed(valid),
+            Err(err) => {
+                // Avoid splitting a valid multibyte UTF-8 sequence at the cap
+                // boundary; fall back to lossy conversion for truly non-UTF-8 bytes.
+                if err.error_len().is_none() && err.valid_up_to() > 0 {
+                    String::from_utf8_lossy(slice.get(..err.valid_up_to()).unwrap_or_default())
+                } else {
+                    String::from_utf8_lossy(slice)
+                }
+            }
+        }
+    } else {
+        String::from_utf8_lossy(slice)
+    };
+    (SanitizedHtml::from_markdown(&prefix), truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_bounded_plan_markdown_caps_at_preview_limit() {
+        let small = b"# Small Plan\n\nAll good.";
+        let (html, truncated) = render_bounded_plan_markdown(small);
+        assert!(!truncated);
+        assert!(html.as_str().contains("<h1>Small Plan</h1>"));
+
+        let mut large = vec![b'a'; MAX_UI_ARTIFACT_PREVIEW_BYTES - 1];
+        // Straddle the 64 KiB boundary with a 3-byte UTF-8 char (`€`).
+        large.extend_from_slice("€tail-should-be-dropped".as_bytes());
+        let (html, truncated) = render_bounded_plan_markdown(&large);
+        assert!(truncated);
+        assert!(!html.as_str().contains("tail-should-be-dropped"));
+        assert!(!html.as_str().contains('\u{FFFD}'));
+    }
 }

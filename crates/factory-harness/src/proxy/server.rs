@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::ProxyState;
 use super::egress::handle_connect;
-use super::grant::{ConnectionPermitSlot, Grant, InFlightGuard, grant_for};
+use super::grant::{ConnectionPermitSlot, Grant, InFlightGuard, grant_for, try_increment_below};
 use super::provider::{BedrockAuth, Provider, ProviderConfig};
 use super::response::pump_body;
 
@@ -471,11 +471,22 @@ fn acquire_grant_slot(grant: &Grant) -> Result<InFlightGuard, Response<Body>> {
             "run budget exceeded (proxy-known cost)",
         ));
     }
-    let request_no = grant.usage.requests.fetch_add(1, Ordering::SeqCst) + 1;
-    if request_no > grant.limits.max_requests {
+    // Acquire the concurrency slot before reserving a request slot so a
+    // request rejected by `max_concurrent` never consumes `requests`.
+    let in_flight = InFlightGuard::try_acquire(&grant.usage, grant.limits.max_concurrent)
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent requests for this task",
+            )
+        })?;
+    // Atomically reserve a request slot only when strictly below
+    // `max_requests` and without overflowing `u64::MAX`: rejected requests
+    // never inflate `requests`, and `in_flight` drops automatically on error.
+    if let Err(current) = try_increment_below(&grant.usage.requests, grant.limits.max_requests) {
         tracing::warn!(
             task = %grant.task_label,
-            requests = request_no,
+            requests = current,
             "credential proxy refused request over grant request-count cap"
         );
         return Err(error_response(
@@ -483,12 +494,7 @@ fn acquire_grant_slot(grant: &Grant) -> Result<InFlightGuard, Response<Body>> {
             "request limit exceeded for this task",
         ));
     }
-    InFlightGuard::try_acquire(&grant.usage, grant.limits.max_concurrent).ok_or_else(|| {
-        error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many concurrent requests for this task",
-        )
-    })
+    Ok(in_flight)
 }
 
 fn enforce_model_allowlist(
@@ -523,4 +529,74 @@ fn enforce_model_allowlist(
         return Err(error_response(status, "model not allowed for this task"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::grant::{GrantLimits, GrantUsage};
+    use factory_core::model::CostUsd;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    fn test_grant(limits: GrantLimits) -> Grant {
+        Grant {
+            providers: vec![Provider::OpenAi],
+            provider_configs: HashMap::new(),
+            allowed_model: None,
+            budget_usd: CostUsd::try_from_micros(1_000_000).unwrap(),
+            egress_hosts: Vec::new(),
+            limits,
+            usage: Arc::new(GrantUsage::new(limits.max_connections)),
+            expires_at: Instant::now() + Duration::from_secs(60),
+            task_label: "test-task".to_owned(),
+        }
+    }
+
+    #[test]
+    fn acquire_grant_slot_does_not_charge_rejected_requests_or_overflow() {
+        let grant = test_grant(GrantLimits {
+            max_requests: 2,
+            max_concurrent: 1,
+            max_connections: 4,
+        });
+
+        let guard1 = acquire_grant_slot(&grant).expect("first slot succeeds");
+        assert_eq!(grant.usage.requests.load(Ordering::SeqCst), 1);
+
+        // Concurrent rejection must not increment `requests`.
+        let err = acquire_grant_slot(&grant)
+            .err()
+            .expect("second concurrent must fail");
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(grant.usage.requests.load(Ordering::SeqCst), 1);
+
+        drop(guard1);
+
+        let guard2 = acquire_grant_slot(&grant).expect("second request succeeds");
+        assert_eq!(grant.usage.requests.load(Ordering::SeqCst), 2);
+        drop(guard2);
+
+        // Over max_requests rejection must not increment `requests` or leak `in_flight`.
+        let err = acquire_grant_slot(&grant)
+            .err()
+            .expect("third request must fail");
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(grant.usage.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(grant.usage.in_flight.load(Ordering::SeqCst), 0);
+
+        // Overflow boundary: `u64::MAX` must not panic and must reject cleanly.
+        let max_grant = test_grant(GrantLimits {
+            max_requests: u64::MAX,
+            max_concurrent: 2,
+            max_connections: 4,
+        });
+        max_grant.usage.requests.store(u64::MAX, Ordering::SeqCst);
+        let err = acquire_grant_slot(&max_grant)
+            .err()
+            .expect("u64::MAX must reject without overflowing");
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(max_grant.usage.requests.load(Ordering::SeqCst), u64::MAX);
+        assert_eq!(max_grant.usage.in_flight.load(Ordering::SeqCst), 0);
+    }
 }

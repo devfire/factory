@@ -246,24 +246,40 @@ impl LlmEnrollmentRegistry {
     }
 }
 
+/// Resolved credential material for a single task grant: either a bearer/API
+/// key or short-lived federated AWS credentials. Making the two variants
+/// mutually exclusive in the type system eliminates illegal "both set" or
+/// "empty secret alongside federated" states.
+#[derive(Clone)]
+pub enum CredentialMaterial {
+    /// Stored bearer/API key decrypted for this grant.
+    ApiKey(SecretString),
+    /// Short-lived `sts:AssumeRole` credentials for SigV4-signed Bedrock calls.
+    Federated(crate::llm_bedrock::FederatedCredential),
+}
+
+impl std::fmt::Debug for CredentialMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey(_) => f.debug_tuple("ApiKey").field(&"[REDACTED]").finish(),
+            Self::Federated(_) => f.debug_tuple("Federated").field(&"[REDACTED]").finish(),
+        }
+    }
+}
+
 /// Credential material resolved for one task grant (Phase 2 seam). The
 /// secret joins only that task's redaction set and is zeroized with it.
 #[derive(Clone)]
 pub struct ResolvedCredential {
-    pub secret: SecretString,
+    pub material: CredentialMaterial,
     pub expires_at: Option<DateTime<Utc>>,
-    /// Federated material (Bedrock-class, Phase 3): short-lived
-    /// `AssumeRole` credentials SigV4-signing the upstream request.
-    /// `secret` is empty for federated resolutions.
-    pub federated: Option<crate::llm_bedrock::FederatedCredential>,
 }
 
 impl std::fmt::Debug for ResolvedCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedCredential")
-            .field("secret", &"[REDACTED]")
+            .field("material", &self.material)
             .field("expires_at", &self.expires_at)
-            .field("federated", &"[REDACTED]")
             .finish()
     }
 }
@@ -335,9 +351,8 @@ impl CredentialSource for StoredSecretCredentialSource {
             }
         })?;
         Ok(ResolvedCredential {
-            secret: SecretString::from(secret),
+            material: CredentialMaterial::ApiKey(SecretString::from(secret)),
             expires_at: conn.provider_expires_at,
-            federated: None,
         })
     }
 }
@@ -446,5 +461,31 @@ mod tests {
                 .validate_config(&serde_json::json!({"arbitrary": true}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn credential_material_debug_redacts_secrets() {
+        let api_key = ResolvedCredential {
+            material: CredentialMaterial::ApiKey(SecretString::from("sk-super-secret-value")),
+            expires_at: None,
+        };
+        let api_debug = format!("{api_key:?}");
+        assert!(!api_debug.contains("sk-super-secret-value"), "{api_debug}");
+        assert!(api_debug.contains("[REDACTED]"), "{api_debug}");
+
+        let fed = ResolvedCredential {
+            material: CredentialMaterial::Federated(crate::llm_bedrock::FederatedCredential {
+                access_key_id: "ASIATESTKEYID".to_owned(),
+                secret_access_key: SecretString::from("aws-secret-access-key"),
+                session_token: Some(SecretString::from("aws-session-token")),
+                region: crate::llm_bedrock::AwsRegion::parse("us-east-1").unwrap(),
+                expires_at: Utc::now(),
+            }),
+            expires_at: None,
+        };
+        let fed_debug = format!("{fed:?}");
+        assert!(!fed_debug.contains("aws-secret-access-key"), "{fed_debug}");
+        assert!(!fed_debug.contains("aws-session-token"), "{fed_debug}");
+        assert!(fed_debug.contains("[REDACTED]"), "{fed_debug}");
     }
 }

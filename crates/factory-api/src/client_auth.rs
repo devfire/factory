@@ -3,8 +3,13 @@
 use reqwest::Method;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
-use crate::client::{ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, read_bounded_bytes};
+use crate::client::{
+    ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, read_bounded_bytes, redacted_url,
+    summarize_body,
+};
+use crate::error::ProblemDetails;
 
 #[derive(Deserialize)]
 struct AccessTokenResponse {
@@ -83,41 +88,81 @@ impl FactoryClient {
         })
     }
 
-    /// Polls `POST /auth/device/token` once. Non-success device errors are
-    /// mapped onto [`DeviceTokenOutcome`] instead of [`ClientError`].
+    /// Polls `POST /auth/device/token` once. Non-success RFC 8628 device
+    /// errors are mapped onto [`DeviceTokenOutcome`] instead of [`ClientError`];
+    /// non-JSON proxy error pages (e.g. HTML 502/503) surface as
+    /// [`ClientError::UnexpectedStatus`] and the entire send + body read is
+    /// bounded by `policy.overall_deadline`.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError`] only for transport/URL/decode failures.
+    /// Returns [`ClientError`] on transport, URL, timeout/deadline, unexpected
+    /// HTTP error, or malformed success-body failures.
     pub async fn device_token_poll(
         &self,
         device_code: &str,
     ) -> Result<DeviceTokenOutcome, ClientError> {
         let url = self.join_url("auth/device/token")?;
-        let resp = self
-            .http
-            .post(url)
-            .timeout(self.policy.per_attempt_timeout)
-            .json(&DeviceTokenRequest { device_code })
-            .send()
-            .await?;
-        let status = resp.status();
-        let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+        if self.policy.overall_deadline.is_zero() {
+            return Err(ClientError::DeadlineExceeded);
+        }
+        let deadline = Instant::now() + self.policy.overall_deadline;
+
+        let (status, bytes) = tokio::time::timeout_at(deadline, async {
+            let resp = self
+                .http
+                .post(url.clone())
+                .timeout(self.policy.per_attempt_timeout)
+                .json(&DeviceTokenRequest { device_code })
+                .send()
+                .await
+                .map_err(|err| {
+                    if err.is_timeout() && Instant::now() >= deadline {
+                        ClientError::DeadlineExceeded
+                    } else {
+                        ClientError::Transport(err)
+                    }
+                })?;
+            let status = resp.status();
+            let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+            Ok::<_, ClientError>((status, bytes))
+        })
+        .await
+        .map_err(|_| ClientError::DeadlineExceeded)??;
+
         if status.is_success() {
             let ok: AccessTokenResponse = serde_json::from_slice(&bytes)?;
             return Ok(DeviceTokenOutcome::Authorized {
                 access_token: SecretString::from(ok.access_token),
             });
         }
-        let err: DeviceTokenErrorResponse = serde_json::from_slice(&bytes)?;
-        Ok(match err.error.as_deref() {
-            Some("authorization_pending") => DeviceTokenOutcome::Pending,
-            Some("slow_down") => DeviceTokenOutcome::SlowDown {
-                interval_secs: err.interval.unwrap_or(5).max(1),
-            },
-            Some("expired_token") => DeviceTokenOutcome::Expired,
-            Some("consumed") => DeviceTokenOutcome::Consumed,
-            _ => DeviceTokenOutcome::InvalidGrant,
+        if let Ok(err) = serde_json::from_slice::<DeviceTokenErrorResponse>(&bytes) {
+            match err.error.as_deref() {
+                Some("authorization_pending") => return Ok(DeviceTokenOutcome::Pending),
+                Some("slow_down") => {
+                    return Ok(DeviceTokenOutcome::SlowDown {
+                        interval_secs: err.interval.unwrap_or(5).max(1),
+                    });
+                }
+                Some("expired_token") => return Ok(DeviceTokenOutcome::Expired),
+                Some("consumed") => return Ok(DeviceTokenOutcome::Consumed),
+                Some("invalid_grant") => return Ok(DeviceTokenOutcome::InvalidGrant),
+                _ => {}
+            }
+        }
+        if let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&bytes) {
+            return Err(ClientError::Api {
+                status,
+                method: Method::POST.as_str().to_owned(),
+                url: redacted_url(&url),
+                problem: Box::new(problem),
+            });
+        }
+        Err(ClientError::UnexpectedStatus {
+            status,
+            method: Method::POST.as_str().to_owned(),
+            url: redacted_url(&url),
+            body: summarize_body(&bytes),
         })
     }
 
@@ -151,5 +196,143 @@ impl FactoryClient {
             .post_json("auth/tenant/switch", None, &TenantSwitchRequest { slug })
             .await?;
         Ok(SecretString::from(resp.access_token))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use factory_core::model::MAX_ARTIFACT_BYTES;
+    use reqwest::StatusCode;
+    use secrecy::SecretString;
+    use uuid::Uuid;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::client::{ClientError, ClientRetryPolicy, FactoryClient};
+    use crate::client_auth::DeviceTokenOutcome;
+
+    #[tokio::test]
+    async fn device_token_poll_surfaces_non_json_proxy_error_as_unexpected_status() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/device/token"))
+            .respond_with(
+                ResponseTemplate::new(502)
+                    .set_body_string("<html><body>502 Bad Gateway</body></html>"),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let client = FactoryClient::anonymous(&mock.uri()).unwrap();
+        let err = client.device_token_poll("dev-code").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::UnexpectedStatus {
+                    status: StatusCode::BAD_GATEWAY,
+                    ..
+                }
+            ),
+            "expected UnexpectedStatus(502), got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_token_poll_enforces_overall_deadline() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/device/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_json(serde_json::json!({ "access_token": "tok" })),
+            )
+            .mount(&mock)
+            .await;
+
+        let client = FactoryClient::with_policy(
+            &mock.uri(),
+            SecretString::from("unused"),
+            ClientRetryPolicy {
+                max_attempts: 1,
+                initial_interval: Duration::from_millis(10),
+                max_interval: Duration::from_millis(50),
+                connect_timeout: Duration::from_secs(2),
+                per_attempt_timeout: Duration::from_secs(10),
+                overall_deadline: Duration::from_millis(50),
+            },
+        )
+        .unwrap();
+
+        let err = client.device_token_poll("dev-code").await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::DeadlineExceeded),
+            "expected DeadlineExceeded, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_token_poll_maps_rfc8628_device_errors() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/device/token"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({ "error": "authorization_pending" })),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let client = FactoryClient::anonymous(&mock.uri()).unwrap();
+        assert!(matches!(
+            client.device_token_poll("dev-code").await.unwrap(),
+            DeviceTokenOutcome::Pending
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_plan_accepts_max_artifact_size_inside_json_envelope() {
+        let mock = MockServer::start().await;
+        let run_id = Uuid::new_v4();
+        let max_plan_body = "x".repeat(MAX_ARTIFACT_BYTES);
+        let payload = crate::dto::PlanResponse {
+            approval: crate::dto::ApprovalResponse {
+                id: Uuid::new_v4(),
+                run_id,
+                task_id: Uuid::new_v4(),
+                binding: crate::dto::ApprovalBindingResponse {
+                    plan_artifact_id: Uuid::new_v4(),
+                    plan_sha256: "a".repeat(64),
+                    base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    workflow_sha256: "b".repeat(64),
+                },
+                prompt: "Approve plan?".to_owned(),
+                status: "pending".to_owned(),
+                reviewer: None,
+                feedback: None,
+                created_at: Utc::now(),
+                expires_at: Utc::now(),
+                resolved_at: None,
+            },
+            sha256: "a".repeat(64),
+            content_type: "text/markdown".to_owned(),
+            body_utf8: max_plan_body,
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/runs/{run_id}/plan")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&payload))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let client = FactoryClient::new(&mock.uri(), SecretString::from("test-token")).unwrap();
+        let plan = client.get_plan(run_id).await.unwrap();
+        assert_eq!(plan.body_utf8.len(), MAX_ARTIFACT_BYTES);
     }
 }

@@ -8,7 +8,7 @@
 //! this module only renders the forms that target them.
 
 use askama::Template;
-use axum::extract::{Extension, Form, Path, State};
+use axum::extract::{Extension, Form, Path, Query, State};
 use axum::response::{Redirect, Response};
 use chrono::{DateTime, Utc};
 use factory_api::error::ApiError;
@@ -44,8 +44,34 @@ struct ConnectKindRow {
 struct LlmProvidersTemplate {
     csrf_token: String,
     is_admin: bool,
+    disconnect_notice: Option<String>,
     providers: Vec<ProviderRow>,
     connect_kinds: Vec<ConnectKindRow>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListLlmProvidersQuery {
+    #[serde(default)]
+    disconnected: Option<String>,
+    #[serde(default)]
+    key_label: Option<String>,
+}
+
+fn disconnect_notice_for(query: &ListLlmProvidersQuery) -> Option<String> {
+    if query.disconnected.as_deref() != Some("1") {
+        return None;
+    }
+    let label = query
+        .key_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control));
+    Some(match label {
+        Some(label) => format!(
+            "Provider disconnected. Factory deleted its stored copy only; revoke the `{label}` key in your provider account — standard minted keys cannot revoke themselves."
+        ),
+        None => "Provider disconnected. Factory deleted its stored connection only; revoke any provider-side key or IAM trust policy in your provider account.".to_owned(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +161,7 @@ pub async fn list_llm_providers(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
+    Query(query): Query<ListLlmProvidersQuery>,
 ) -> Result<Response, ApiError> {
     let enrollments = state.api.llm_enrollments.enrollments();
     let interactive_kinds: Vec<String> = enrollments
@@ -169,6 +196,7 @@ pub async fn list_llm_providers(
     render_html(&LlmProvidersTemplate {
         csrf_token: csrf.0,
         is_admin: auth.role.is_admin(),
+        disconnect_notice: disconnect_notice_for(&query),
         providers,
         connect_kinds,
     })
@@ -191,6 +219,13 @@ pub async fn disconnect_llm_provider(
     require_csrf(&csrf, Some(&form.csrf_token))?;
     auth.require_admin("disconnecting LLM provider connections")
         .map_err(store_err)?;
+    let existing = state
+        .api
+        .llm_provider_store
+        .get_connection(&auth, id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| ApiError::not_found(format!("LLM provider connection {id} not found")))?;
     let deleted = state
         .api
         .llm_provider_store
@@ -202,7 +237,14 @@ pub async fn disconnect_llm_provider(
             "LLM provider connection {id} not found"
         )));
     }
-    Ok(Redirect::to("/ui/llm-providers"))
+    let redirect = match existing.key_label.as_deref().filter(|s| !s.is_empty()) {
+        Some(label) => format!(
+            "/ui/llm-providers?disconnected=1&key_label={}",
+            crate::oauth::percent_encode(label)
+        ),
+        None => "/ui/llm-providers?disconnected=1".to_owned(),
+    };
+    Ok(Redirect::to(&redirect))
 }
 
 /// `POST /ui/llm-providers/{id}/enabled` — enable/disable a connection
@@ -245,4 +287,30 @@ pub async fn set_llm_provider_enabled(
         .await
         .map_err(store_err)?;
     Ok(Redirect::to("/ui/llm-providers"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_notice_surfaces_revocation_reminder() {
+        assert!(disconnect_notice_for(&ListLlmProvidersQuery::default()).is_none());
+
+        let labeled = disconnect_notice_for(&ListLlmProvidersQuery {
+            disconnected: Some("1".to_owned()),
+            key_label: Some("factory-acme".to_owned()),
+        })
+        .expect("notice expected");
+        assert!(labeled.contains("factory-acme"), "{labeled}");
+        assert!(labeled.contains("revoke"), "{labeled}");
+
+        let generic = disconnect_notice_for(&ListLlmProvidersQuery {
+            disconnected: Some("1".to_owned()),
+            key_label: Some("bad\ncontrol".to_owned()),
+        })
+        .expect("fallback notice expected");
+        assert!(!generic.contains("bad\ncontrol"), "{generic}");
+        assert!(generic.contains("revoke"), "{generic}");
+    }
 }

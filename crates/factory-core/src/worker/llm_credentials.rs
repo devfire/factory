@@ -255,8 +255,7 @@ pub(super) async fn resolve_task_credentials(
         offers.push(LlmCredentialOffer {
             connection_id: conn.id,
             kind: conn.kind.clone(),
-            secret: resolved.secret,
-            federated: resolved.federated,
+            material: resolved.material,
         });
     }
     Ok((offers, clamp))

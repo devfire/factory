@@ -2,10 +2,9 @@ use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::grant::{ConnectionPermitSlot, grant_for};
+use super::grant::{ConnectionPermitSlot, grant_for, try_increment_below};
 use super::server::error_response;
 use super::{ProxyError, ProxyState};
 
@@ -272,9 +271,9 @@ pub(crate) async fn handle_connect(
         Err(resp) => return resp,
     };
     // CONNECT counts against `max_requests` like provider requests;
-    // previously it bypassed the cap entirely.
-    let request_no = grant.usage.requests.fetch_add(1, Ordering::SeqCst) + 1;
-    if request_no > grant.limits.max_requests {
+    // previously it bypassed the cap entirely. Reserve atomically below the
+    // limit so rejected requests never inflate `requests` or overflow `u64::MAX`.
+    if try_increment_below(&grant.usage.requests, grant.limits.max_requests).is_err() {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "request limit exceeded for this task",

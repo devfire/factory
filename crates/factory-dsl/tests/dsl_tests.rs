@@ -506,7 +506,23 @@ states:
 #[test]
 fn git_publish_branch_validation_rejects_invalid_git_refs() {
     for bad in [
-        "a//b", "main/", "main.", "feat~1", "feat^2", "a:b", "a?b", "a*b", "a[b", r"a\b",
+        "a//b",
+        "main/",
+        "/main",
+        ".hidden",
+        "foo/.bar",
+        "main.lock",
+        "foo.lock/bar",
+        "foo@{0}",
+        "@",
+        "main.",
+        "feat~1",
+        "feat^2",
+        "a:b",
+        "a?b",
+        "a*b",
+        "a[b",
+        r"a\b",
     ] {
         let yaml = format!(
             "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      change_request_base: {bad:?}\n      change_request_title: t\n      change_request_body: b\n    end: true\n"
@@ -517,8 +533,76 @@ fn git_publish_branch_validation_rejects_invalid_git_refs() {
             "expected invalid branch for {bad:?}, got: {err}"
         );
     }
-    let ok = "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      change_request_base: release/v1.0\n      change_request_title: t\n      change_request_body: b\n    end: true\n";
+    let ok = "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      change_request_base: release/v1.0\n      change_request_title: t\n      change_request_body: \"line1\\nline2\"\n    end: true\n";
     assert!(parse_and_validate(ok).is_ok());
+    assert!(factory_dsl::is_valid_branch("user@branch"));
+}
+
+#[test]
+fn fail_error_code_and_change_request_text_reject_control_chars_and_blank() {
+    for bad_code in ["   ", "BAD\0CODE", "BAD\nCODE", "BAD\x1bCODE"] {
+        let yaml = format!(
+            "version: \"1\"\nname: fail-test\nstart_at: Bad\nstates:\n  Bad:\n    type: fail\n    error_code: {bad_code:?}\n    cause: something failed\n"
+        );
+        assert!(
+            parse_and_validate(&yaml).is_err(),
+            "expected rejection for fail.error_code {bad_code:?}"
+        );
+    }
+
+    for bad_title in ["   ", "title\0x", "line1\nline2", "bad\x07title"] {
+        let yaml = format!(
+            "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      change_request_base: main\n      change_request_title: {bad_title:?}\n      change_request_body: valid body\n    end: true\n"
+        );
+        assert!(
+            parse_and_validate(&yaml).is_err(),
+            "expected rejection for change_request_title {bad_title:?}"
+        );
+    }
+
+    for bad_body in ["   ", "body\0x", "body\x1b[31m"] {
+        let yaml = format!(
+            "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      change_request_base: main\n      change_request_title: valid title\n      change_request_body: {bad_body:?}\n    end: true\n"
+        );
+        assert!(
+            parse_and_validate(&yaml).is_err(),
+            "expected rejection for change_request_body {bad_body:?}"
+        );
+    }
+}
+
+#[test]
+fn llm_provider_ref_kind_matches_provider_kind_rules() {
+    assert_eq!(
+        factory_dsl::ast::llm_provider_ref_kind("openrouter-0123456789ab"),
+        Some("openrouter")
+    );
+    assert_eq!(
+        factory_dsl::ast::llm_provider_ref_kind("aws_bedrock-0123456789ab"),
+        Some("aws_bedrock")
+    );
+    assert_eq!(
+        factory_dsl::ast::llm_provider_ref_kind("my-provider2-abcdef012345"),
+        Some("my-provider2")
+    );
+    assert_eq!(
+        factory_dsl::ast::llm_provider_ref_kind("2nd-0123456789ab"),
+        Some("2nd")
+    );
+    for bad in [
+        "-leading-0123456789ab",
+        "_leading-0123456789ab",
+        "Upper-0123456789ab",
+        "openrouter-0123456789AB",
+        "openrouter-short",
+        &format!("{}-0123456789ab", "a".repeat(65)),
+    ] {
+        assert_eq!(
+            factory_dsl::ast::llm_provider_ref_kind(bad),
+            None,
+            "expected None for {bad}"
+        );
+    }
 }
 
 #[test]

@@ -26,16 +26,21 @@ pub const MAX_ARTIFACT_PATH_LEN: usize = 256;
 pub const MAX_TASK_SKILLS: usize = 64;
 
 /// Returns whether `s` is a valid git branch name accepted by both DSL
-/// validation and the runtime forge broker.
+/// validation and the runtime forge broker (matching `git check-ref-format`).
 #[must_use]
 pub fn is_valid_branch(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_BRANCH_NAME_LEN
         && !s.starts_with('-')
-        && !s.contains("..")
-        && !s.contains("//")
+        && !s.starts_with('/')
         && !s.ends_with('/')
         && !s.ends_with('.')
+        && s != "@"
+        && !s.contains("..")
+        && !s.contains("//")
+        && !s.contains("@{")
+        && s.split('/')
+            .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
         && s.chars().all(|c| {
             !c.is_control()
                 && !c.is_whitespace()
@@ -234,6 +239,11 @@ fn validate_state(name: &str, state: &StateDef, def: &WorkflowDef, issues: &mut 
             if fail.error_code.trim().is_empty() || fail.error_code.len() > MAX_NAME_LEN {
                 issues.push(format!(
                     "state `{name}`: fail.error_code must be 1..={MAX_NAME_LEN} bytes"
+                ));
+            }
+            if fail.error_code.chars().any(char::is_control) {
+                issues.push(format!(
+                    "state `{name}`: fail.error_code must not contain control characters"
                 ));
             }
             validate_text(name, "fail.cause", &fail.cause, issues);
@@ -474,17 +484,23 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
                 ));
             }
             if let Some(title) = change_request_title
-                && (title.is_empty() || title.chars().count() > 200)
+                && (title.trim().is_empty()
+                    || title.chars().count() > 200
+                    || title.chars().any(char::is_control))
             {
                 issues.push(format!(
-                    "state `{name}`: git_publish change_request_title must be 1..=200 chars"
+                    "state `{name}`: git_publish change_request_title must be 1..=200 non-whitespace chars without control characters"
                 ));
             }
             if let Some(body) = change_request_body
-                && body.len() > 16_384
+                && (body.trim().is_empty()
+                    || body.len() > 16_384
+                    || body
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
             {
                 issues.push(format!(
-                    "state `{name}`: git_publish change_request_body exceeds 16384 bytes"
+                    "state `{name}`: git_publish change_request_body must be non-empty, <= 16384 bytes, and free of NUL/control characters"
                 ));
             }
         }

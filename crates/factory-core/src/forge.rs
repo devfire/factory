@@ -244,10 +244,18 @@ impl ChangeRequestInput {
                 return Err(ForgeError::InvalidBranch);
             }
         }
-        if title.is_empty() || title.chars().count() > 200 {
+        if title.trim().is_empty()
+            || title.chars().count() > 200
+            || title.chars().any(char::is_control)
+        {
             return Err(ForgeError::InvalidTitle);
         }
-        if body.len() > 16_384 {
+        if body.trim().is_empty()
+            || body.len() > 16_384
+            || body
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
             return Err(ForgeError::InvalidBody);
         }
         Ok(Self {

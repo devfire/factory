@@ -15,7 +15,8 @@ use factory_core::llm_bedrock::{
     AwsCallerCredentials, AwsRegion, BedrockConfig, FederatedCredential, sigv4_sign_headers,
 };
 use factory_core::llm_provider::{
-    CredentialResolveError, CredentialSource, LlmProviderConnection, ResolvedCredential,
+    CredentialMaterial, CredentialResolveError, CredentialSource, LlmProviderConnection,
+    ResolvedCredential,
 };
 use secrecy::SecretString;
 use url::Url;
@@ -326,10 +327,10 @@ impl CredentialSource for BedrockFederatedSource {
             )));
         }
         let federated = parse_assume_role_xml(&xml, config.region.clone(), &conn.id.to_string())?;
+        let expires_at = Some(federated.expires_at);
         Ok(ResolvedCredential {
-            secret: SecretString::from(String::new()),
-            expires_at: Some(federated.expires_at),
-            federated: Some(federated),
+            material: CredentialMaterial::Federated(federated),
+            expires_at,
         })
     }
 }
@@ -435,7 +436,9 @@ mod tests {
 
         let conn = sample_bedrock_conn();
         let resolved = test_source(sts.uri()).resolve(&conn).await.unwrap();
-        let federated = resolved.federated.expect("federated credential");
+        let CredentialMaterial::Federated(federated) = resolved.material else {
+            panic!("expected federated credential material");
+        };
         assert_eq!(federated.access_key_id, "ASIATEST123");
         assert_eq!(federated.secret_access_key.expose_secret(), "minted-secret");
         assert_eq!(

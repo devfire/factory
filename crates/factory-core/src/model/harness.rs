@@ -1,7 +1,6 @@
 use crate::forge::ChangeRequestInput;
 use crate::ids::{ExternalExecutionId, RelativeArtifactPath, RunId, TaskId};
-use crate::llm_enrollment::LlmProviderKind;
-use secrecy::SecretString;
+use crate::llm_enrollment::{CredentialMaterial, LlmProviderKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -88,10 +87,7 @@ pub struct HarnessRequest {
 pub struct LlmCredentialOffer {
     pub connection_id: uuid::Uuid,
     pub kind: LlmProviderKind,
-    pub secret: SecretString,
-    /// Federated (Bedrock) material when resolved via `sts:AssumeRole`
-    /// (Phase 3); `secret` is empty then.
-    pub federated: Option<crate::llm_bedrock::FederatedCredential>,
+    pub material: CredentialMaterial,
 }
 
 impl std::fmt::Debug for LlmCredentialOffer {
@@ -99,8 +95,7 @@ impl std::fmt::Debug for LlmCredentialOffer {
         f.debug_struct("LlmCredentialOffer")
             .field("connection_id", &self.connection_id)
             .field("kind", &self.kind)
-            .field("secret", &"[REDACTED]")
-            .field("federated", &"[REDACTED]")
+            .field("material", &self.material)
             .finish()
     }
 }

@@ -22,6 +22,10 @@ use crate::error::ProblemDetails;
 use crate::middleware::IDEMPOTENCY_KEY_HEADER;
 
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on `GET /v1/runs/{run_id}/plan` JSON responses: a legitimate
+/// `MAX_ARTIFACT_BYTES` plan plus JSON string escaping and `PlanResponse`
+/// envelope metadata (`approval`, `sha256`, `content_type`).
+pub(crate) const MAX_PLAN_RESPONSE_BYTES: usize = MAX_ARTIFACT_BYTES * 2 + 64 * 1024;
 const IDEMPOTENCY_IN_PROGRESS_URN: &str = "urn:factory:error:idempotency-in-progress";
 
 /// Client-grade retry & timeout configuration (separate from worker `RetryPolicy`).
@@ -252,7 +256,7 @@ impl FactoryClient {
     /// [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
     /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
     pub async fn get_plan(&self, run_id: Uuid) -> Result<PlanResponse, ClientError> {
-        self.get_json_capped(&format!("v1/runs/{run_id}/plan"), MAX_ARTIFACT_BYTES)
+        self.get_json_capped(&format!("v1/runs/{run_id}/plan"), MAX_PLAN_RESPONSE_BYTES)
             .await
     }
 
@@ -543,7 +547,10 @@ impl FactoryClient {
                     };
                 }
                 Err(err) => {
-                    let is_retryable = err.is_timeout() || err.is_connect() || err.is_request();
+                    // Only retry transient connect/timeout errors — never
+                    // `err.is_request()`, which also fires for deterministic
+                    // TLS verification and request-building failures.
+                    let is_retryable = err.is_timeout() || err.is_connect();
                     if is_retryable && attempt < max_attempts {
                         let delay = self.policy.backoff_delay(attempt);
                         if !sleep_within_deadline(delay, deadline).await {
@@ -561,7 +568,7 @@ impl FactoryClient {
 }
 
 /// URL for error messages: userinfo stripped so credentials never leak via errors.
-fn redacted_url(url: &Url) -> String {
+pub(crate) fn redacted_url(url: &Url) -> String {
     let mut clean = url.clone();
     if clean.set_username("").is_err() {
         return url.to_string();
@@ -573,7 +580,7 @@ fn redacted_url(url: &Url) -> String {
 }
 
 /// Bounds a non-problem response body for inclusion in an error message.
-fn summarize_body(bytes: &[u8]) -> String {
+pub(crate) fn summarize_body(bytes: &[u8]) -> String {
     const MAX_BODY_CHARS: usize = 512;
     if bytes.is_empty() {
         return "<empty body>".to_owned();

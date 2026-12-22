@@ -9,6 +9,7 @@ use factory_api::dto::{
     MAX_WORKFLOWS_LIST_LIMIT, WorkflowDetailResponse, WorkflowLayoutDto, WorkflowRevisionResponse,
 };
 use factory_api::error::ApiError;
+use factory_api::handlers::ApiJson;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
@@ -539,7 +540,7 @@ pub async fn workflow_edit(
 pub async fn workflow_validate(
     Extension(csrf): Extension<CsrfToken>,
     headers: HeaderMap,
-    Json(req): Json<UiValidateRequest>,
+    ApiJson(req): ApiJson<UiValidateRequest>,
 ) -> Result<Response, ApiError> {
     require_csrf(
         &csrf,
@@ -591,7 +592,7 @@ pub async fn create_workflow(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
     headers: HeaderMap,
-    Json(body): Json<CreateWorkflowApiRequest>,
+    ApiJson(body): ApiJson<CreateWorkflowApiRequest>,
 ) -> Result<Response, ApiError> {
     require_csrf(
         &csrf,
@@ -624,7 +625,7 @@ pub async fn create_workflow_revision(
     Extension(csrf): Extension<CsrfToken>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Json(body): Json<CreateWorkflowRevisionApiRequest>,
+    ApiJson(body): ApiJson<CreateWorkflowRevisionApiRequest>,
 ) -> Result<Response, ApiError> {
     require_csrf(
         &csrf,

@@ -30,6 +30,12 @@
         </div>
       </section>
 
+      {% if let Some(notice) = disconnect_notice %}
+      <section class="table-card" aria-label="Disconnect notice" role="status">
+        <div class="table-toolbar"><p class="detail-sub">{{ notice }}</p></div>
+      </section>
+      {% endif %}
+
       {% if !is_admin %}
       <section class="table-card" aria-label="Admin notice">
         <div class="table-toolbar"><p class="detail-sub">Connecting, relogging in, toggling, and disconnecting providers requires the tenant admin role.</p></div>

@@ -229,7 +229,7 @@ async fn request_count_cap_refuses_over_limit() {
     )
     .await;
     assert_eq!(second, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(guard.usage_snapshot().requests, 2);
+    assert_eq!(guard.usage_snapshot().requests, 1);
 }
 
 #[tokio::test]

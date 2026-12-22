@@ -133,11 +133,18 @@ impl Default for BubblewrapConfig {
 }
 
 fn default_bridge_bin() -> PathBuf {
-    std::env::current_exe()
+    let sibling = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("factory-netbridge")))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("factory-netbridge"))
+        .filter(|path| path.is_absolute());
+    if let Some(path) = sibling.as_ref().filter(|path| path.is_file()) {
+        return path.clone();
+    }
+    let system_path = PathBuf::from("/usr/local/bin/factory-netbridge");
+    if system_path.is_file() {
+        return system_path;
+    }
+    sibling.unwrap_or(system_path)
 }
 
 /// Bubblewrap-based `HarnessRunner` executing `omp` YOLO and verification commands
@@ -441,68 +448,75 @@ fn resolve_provider_configs(
     // one whose credential was minted into the grant.
     let mut merged: Vec<(ProviderConfig, Option<uuid::Uuid>)> = Vec::new();
     for offer in &req.llm_credentials {
-        if let Some(federated) = &offer.federated {
-            let provider = Provider::Bedrock;
-            if merged.iter().any(|(c, _)| c.provider == provider) {
-                tracing::warn!(
-                    provider = %provider,
-                    "duplicate tenant credential for provider; keeping the first"
-                );
-                continue;
-            }
-            // `federated.region` is a validated `AwsRegion`; construct and
-            // verify the exact partition-matched Bedrock Runtime HTTPS URL
-            // before minting signed credentials into the proxy grant.
-            match federated.region.bedrock_runtime_url() {
-                Ok(upstream_base) => merged.push((
-                    ProviderConfig {
-                        provider,
-                        upstream_base,
-                        api_key: secrecy::SecretString::from(String::new()),
-                        bedrock: Some(crate::proxy::BedrockAuth {
-                            access_key_id: federated.access_key_id.clone(),
-                            secret_access_key: federated.secret_access_key.clone(),
-                            session_token: federated.session_token.clone(),
-                            region: federated.region.clone(),
-                        }),
-                    },
-                    Some(offer.connection_id),
-                )),
-                Err(err) => tracing::warn!(
-                    provider = %provider,
-                    error = %err,
-                    "skipping tenant credential with invalid bedrock upstream"
-                ),
-            }
-            continue;
-        }
-        match Provider::from_kind_str(offer.kind.as_str()) {
-            Some(provider) if !merged.iter().any(|(c, _)| c.provider == provider) => {
-                match url::Url::parse(provider.default_upstream()) {
+        match &offer.material {
+            factory_core::llm_provider::CredentialMaterial::Federated(federated) => {
+                let provider = Provider::Bedrock;
+                if merged.iter().any(|(c, _)| c.provider == provider) {
+                    tracing::warn!(
+                        provider = %provider,
+                        "duplicate tenant credential for provider; keeping the first"
+                    );
+                    continue;
+                }
+                // `federated.region` is a validated `AwsRegion`; construct and
+                // verify the exact partition-matched Bedrock Runtime HTTPS URL
+                // before minting signed credentials into the proxy grant.
+                match federated.region.bedrock_runtime_url() {
                     Ok(upstream_base) => merged.push((
                         ProviderConfig {
                             provider,
                             upstream_base,
-                            api_key: offer.secret.clone(),
-                            bedrock: None,
+                            api_key: secrecy::SecretString::from(String::new()),
+                            bedrock: Some(crate::proxy::BedrockAuth {
+                                access_key_id: federated.access_key_id.clone(),
+                                secret_access_key: federated.secret_access_key.clone(),
+                                session_token: federated.session_token.clone(),
+                                region: federated.region.clone(),
+                            }),
                         },
                         Some(offer.connection_id),
                     )),
                     Err(err) => tracing::warn!(
                         provider = %provider,
                         error = %err,
-                        "skipping tenant credential with invalid default upstream"
+                        "skipping tenant credential with invalid bedrock upstream"
                     ),
                 }
             }
-            Some(provider) => tracing::warn!(
-                provider = %provider,
-                "duplicate tenant credential for provider; keeping the first"
-            ),
-            None => tracing::warn!(
-                kind = offer.kind.as_str(),
-                "tenant credential kind has no proxy provider (Phase 3)"
-            ),
+            factory_core::llm_provider::CredentialMaterial::ApiKey(secret) => {
+                match Provider::from_kind_str(offer.kind.as_str()) {
+                    Some(Provider::Bedrock) => tracing::warn!(
+                        kind = offer.kind.as_str(),
+                        "skipping non-federated credential for bedrock provider"
+                    ),
+                    Some(provider) if !merged.iter().any(|(c, _)| c.provider == provider) => {
+                        match url::Url::parse(provider.default_upstream()) {
+                            Ok(upstream_base) => merged.push((
+                                ProviderConfig {
+                                    provider,
+                                    upstream_base,
+                                    api_key: secret.clone(),
+                                    bedrock: None,
+                                },
+                                Some(offer.connection_id),
+                            )),
+                            Err(err) => tracing::warn!(
+                                provider = %provider,
+                                error = %err,
+                                "skipping tenant credential with invalid default upstream"
+                            ),
+                        }
+                    }
+                    Some(provider) => tracing::warn!(
+                        provider = %provider,
+                        "duplicate tenant credential for provider; keeping the first"
+                    ),
+                    None => tracing::warn!(
+                        kind = offer.kind.as_str(),
+                        "tenant credential kind has no proxy provider (Phase 3)"
+                    ),
+                }
+            }
         }
     }
 
@@ -1274,9 +1288,10 @@ fn resolve_sandbox_command(
             crate::bwrap_env::validate_runtime_env(env).map_err(|msg| launch_err(msg, false))?;
             Ok((argv.clone(), *max_output_bytes))
         }
-        HarnessCommand::GitPublish => {
-            unreachable!("GitPublish is handled before resolve_sandbox_command")
-        }
+        HarnessCommand::GitPublish => Err(launch_err(
+            "git_publish must execute host-side, not inside sandbox",
+            false,
+        )),
     }
 }
 
@@ -1958,5 +1973,31 @@ mod tests {
             },
         );
         assert!(cmd.get_kill_on_drop());
+    }
+
+    #[test]
+    fn default_bridge_bin_is_always_absolute() {
+        assert!(super::default_bridge_bin().is_absolute());
+    }
+
+    #[test]
+    fn resolve_sandbox_command_returns_error_on_git_publish() {
+        let req = HarnessRequest {
+            run_id: factory_core::ids::RunId::new(),
+            task_id: factory_core::ids::TaskId::new(),
+            external_id: factory_core::ids::ExternalExecutionId::parse("test-exec").unwrap(),
+            repo_url: "https://example.com/repo.git".to_owned(),
+            input_commit_or_ref: "main".to_owned(),
+            workspace_mode: WorkspaceMode::WritableWorktree,
+            network_access: NetworkAccess::Enabled,
+            command: HarnessCommand::GitPublish,
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: None,
+            change_request: None,
+            llm_credentials: Vec::new(),
+            skills: Vec::new(),
+        };
+        assert!(super::resolve_sandbox_command(&req).is_err());
     }
 }

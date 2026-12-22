@@ -151,10 +151,6 @@ pub fn mount_web_and_metrics(
                     )
                     .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
                     .route(
-                        "/ui/login.js",
-                        js_asset(include_str!("../templates/login.js")),
-                    )
-                    .route(
                         "/ui/app.css",
                         css_asset(include_str!("../templates/app.css")),
                     )
@@ -805,9 +801,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
-        let val = app.oneshot(Request::builder().method("POST").uri("/ui/workflows/validate")
+        let val = app.clone().oneshot(Request::builder().method("POST").uri("/ui/workflows/validate")
             .header(header::COOKIE, browser_cookie())
-            .header("x-csrf-token", csrf)
+            .header("x-csrf-token", &csrf)
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(r#"{"yaml":"version: \"1\"\nname: d\nstart_at: S\nstates:\n  S: { type: succeed }\n"}"#)).unwrap()).await.unwrap();
         assert_eq!(val.status(), StatusCode::OK);
@@ -818,6 +814,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body["valid"], true);
+
+        // `ApiJson` returns structured RFC 9457 JSON (`detail`) on 422 instead
+        // of axum's plain-text rejection, so `workflow-editor.js` parses it cleanly.
+        let bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/workflows/validate")
+                    .header(header::COOKIE, browser_cookie())
+                    .header("x-csrf-token", csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(r#"{"unknown_field": true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bad_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            bad_body["detail"].is_string(),
+            "expected JSON detail: {bad_body}"
+        );
     }
 
     #[tokio::test]
@@ -841,6 +864,10 @@ mod tests {
             "expected GitHub sign-in link, got: {body:.200}"
         );
         assert!(!body.contains("api_key"), "token login form must be gone");
+        assert!(
+            !body.contains("login.js"),
+            "dead legacy login.js asset must not be referenced"
+        );
     }
 
     #[tokio::test]
