@@ -135,13 +135,13 @@ async fn git_publish_dispatches_without_workflow_default_output_limit() {
     };
     let artifacts = FakeArtifacts { artifact };
     let task_state = TaskState {
-        action: TaskAction::GitPublish {
+        action: TaskAction::GitPublish(GitPublishAction {
             workspace: WorkspaceAccess::WritableWorktree,
             network: NetworkPolicy::Enabled,
             change_request_base: None,
             change_request_title: None,
             change_request_body: None,
-        },
+        }),
         idempotency: None,
         retry: Vec::new(),
         catch: Vec::new(),

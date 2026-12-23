@@ -1,7 +1,7 @@
 use crate::ast::{
-    ChoiceCondition, ChoiceState, FACTORY_MAX_OUTPUT_BYTES, McpServerRef, NetworkPolicy,
-    OutputByteLimit, PassState, SUPPORTED_VERSION, StateDef, TaskAction, TaskState,
-    WaitForApprovalState, WorkflowDef,
+    ChoiceCondition, ChoiceState, CommandAction, FACTORY_MAX_OUTPUT_BYTES, GitPublishAction,
+    McpServerRef, NetworkPolicy, OmpYoloAction, OutputByteLimit, PassState, SUPPORTED_VERSION,
+    StateDef, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
 };
 use crate::error::DslError;
 use std::collections::{BTreeSet, VecDeque};
@@ -204,12 +204,12 @@ fn validate_output_limits(
     for (name, state) in &def.states {
         if let StateDef::Task(task) = state {
             match &task.action {
-                TaskAction::OmpYolo {
+                TaskAction::OmpYolo(OmpYoloAction {
                     max_output_bytes, ..
-                }
-                | TaskAction::Command {
+                })
+                | TaskAction::Command(CommandAction {
                     max_output_bytes, ..
-                } => {
+                }) => {
                     if let Some(value) = *max_output_bytes {
                         validate_output_limit_value(
                             &format!("state `{name}` max_output_bytes"),
@@ -223,7 +223,7 @@ fn validate_output_limits(
                         ));
                     }
                 }
-                TaskAction::GitPublish { .. } => {}
+                TaskAction::GitPublish(_) => {}
             }
         }
     }
@@ -472,8 +472,8 @@ fn validate_llm_provider_ref(name: &str, model: &str, pin: &str, issues: &mut Ve
     }
 }
 
-fn validate_omp_yolo_action(name: &str, action: &TaskAction, issues: &mut Vec<String>) {
-    let TaskAction::OmpYolo {
+fn validate_omp_yolo_action(name: &str, action: &OmpYoloAction, issues: &mut Vec<String>) {
+    let OmpYoloAction {
         prompt,
         model,
         llm_provider_ref,
@@ -484,10 +484,7 @@ fn validate_omp_yolo_action(name: &str, action: &TaskAction, issues: &mut Vec<St
         inputs,
         outputs,
         ..
-    } = action
-    else {
-        return;
-    };
+    } = action;
     validate_task_mcp_servers(name, mcp_servers, *network, issues);
     validate_text(name, "omp_yolo.prompt", prompt, issues);
     validate_text(name, "omp_yolo.model", model, issues);
@@ -515,14 +512,14 @@ fn validate_omp_yolo_action(name: &str, action: &TaskAction, issues: &mut Vec<St
 
 fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String>) {
     match action {
-        TaskAction::OmpYolo { .. } => validate_omp_yolo_action(name, action, issues),
-        TaskAction::Command {
+        TaskAction::OmpYolo(action) => validate_omp_yolo_action(name, action, issues),
+        TaskAction::Command(CommandAction {
             argv,
             env,
             inputs,
             outputs,
             ..
-        } => {
+        }) => {
             if argv.len() > MAX_ARGV_LEN {
                 issues.push(format!(
                     "state `{name}`: command.argv exceeds maximum {MAX_ARGV_LEN} arguments"
@@ -539,12 +536,12 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
             validate_artifact_paths(name, "inputs", inputs, issues);
             validate_artifact_paths(name, "outputs", outputs, issues);
         }
-        TaskAction::GitPublish {
+        TaskAction::GitPublish(GitPublishAction {
             change_request_base,
             change_request_title,
             change_request_body,
             ..
-        } => {
+        }) => {
             let set = [
                 change_request_base,
                 change_request_title,

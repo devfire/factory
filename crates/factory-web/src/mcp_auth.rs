@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::auth::{
     AUTH_REQUEST_TTL_SECS, AuthState, OAuthPkce, append_cookie, authenticate_request,
-    clear_state_cookie_value, csrf_token_for, safe_next, state_cookie_value, tokens_match,
+    clear_state_cookie_value, csrf_token_for, state_cookie_value, tokens_match,
     verify_state_cookie,
 };
 use crate::origin::{MaybeConnectInfo, OriginPolicy, connect_peer};
@@ -33,8 +33,6 @@ pub use crate::mcp_engine::{ApiMcpOAuthEngine, McpOAuth, McpOAuthEngine, Resolve
 #[derive(Debug, Deserialize)]
 pub struct McpConnectForm {
     csrf_token: String,
-    #[serde(default)]
-    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,9 +175,6 @@ pub async fn connect(
         tracing::error!(error = %err, "failed to persist mcp oauth request");
         return text(StatusCode::SERVICE_UNAVAILABLE, "Unable to start MCP login; try again.");
     }
-    // `next` is retained only via safe_next at callback time through session flow;
-    // the auth request row has no next column, so default post-login target is the list.
-    let _ = safe_next(form.next.as_deref());
     let secure = policy.request_is_https(&headers, peer_ip);
     let mut res = if wants_json(&headers) {
         Json(serde_json::json!({ "authorize_url": authorize.as_str() })).into_response()

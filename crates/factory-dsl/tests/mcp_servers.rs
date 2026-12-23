@@ -1,5 +1,5 @@
 use factory_dsl::{
-    McpServerRef, McpServerStepConfig, StateDef, TaskAction, canonical_json, canonical_sha256,
+    McpServerRef, McpServerStepConfig, OmpYoloAction, StateDef, TaskAction, canonical_json, canonical_sha256,
     parse_and_validate, parse_str, to_yaml, valid_mcp_tool_name, validate_mcp_server_name,
 };
 
@@ -32,7 +32,7 @@ fn servers(yaml: &str) -> Vec<McpServerRef> {
     let Some(StateDef::Task(task)) = def.states.get("Plan") else {
         panic!("task")
     };
-    let TaskAction::OmpYolo { mcp_servers, .. } = &task.action else {
+    let TaskAction::OmpYolo(OmpYoloAction { mcp_servers, .. }) = &task.action else {
         panic!("omp_yolo")
     };
     mcp_servers.clone()

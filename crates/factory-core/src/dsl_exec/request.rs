@@ -7,7 +7,8 @@ use crate::model::{
 };
 use crate::ports::{ArtifactStore, RunStore};
 use factory_dsl::{
-    FACTORY_MAX_OUTPUT_BYTES, NetworkPolicy, TaskAction, TaskState, WorkspaceAccess,
+    CommandAction, FACTORY_MAX_OUTPUT_BYTES, GitPublishAction, NetworkPolicy, OmpYoloAction,
+    TaskAction, TaskState, WorkspaceAccess,
 };
 use std::time::Duration;
 
@@ -77,27 +78,21 @@ pub async fn build_task_harness_request(
         .filter(|r| r.starts_with("refs/"));
 
     let prepared = match &task_state.action {
-        TaskAction::OmpYolo { .. } => {
+        TaskAction::OmpYolo(action) => {
             prepare_omp_yolo_action(
                 step_timeout,
                 store,
                 artifacts,
                 claimed,
                 default_max_output_bytes,
-                &task_state.action,
+                action,
             )
             .await?
         }
-        TaskAction::Command { .. } => {
-            prepare_command_action(
-                artifacts,
-                claimed,
-                default_max_output_bytes,
-                &task_state.action,
-            )
-            .await?
+        TaskAction::Command(action) => {
+            prepare_command_action(artifacts, claimed, default_max_output_bytes, action).await?
         }
-        TaskAction::GitPublish { .. } => prepare_git_publish_action(claimed, &task_state.action)?,
+        TaskAction::GitPublish(action) => prepare_git_publish_action(claimed, action)?,
     };
 
     Ok(HarnessRequest {
@@ -139,9 +134,9 @@ async fn prepare_omp_yolo_action(
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
     default_max_output_bytes: Option<u64>,
-    action: &TaskAction,
+    action: &OmpYoloAction,
 ) -> Result<PreparedHarnessAction, StoreError> {
-    let TaskAction::OmpYolo {
+    let OmpYoloAction {
         prompt,
         model,
         llm_provider_ref,
@@ -155,10 +150,7 @@ async fn prepare_omp_yolo_action(
         outputs,
         require_approval_binding,
         publish_revision,
-    } = action
-    else {
-        unreachable!("prepare_omp_yolo_action called with non-OmpYolo action");
-    };
+    } = action;
 
     let remaining_budget = claimed
         .run
@@ -210,9 +202,9 @@ async fn prepare_command_action(
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
     default_max_output_bytes: Option<u64>,
-    action: &TaskAction,
+    action: &CommandAction,
 ) -> Result<PreparedHarnessAction, StoreError> {
-    let TaskAction::Command {
+    let CommandAction {
         argv,
         env,
         workspace,
@@ -221,10 +213,7 @@ async fn prepare_command_action(
         inputs,
         outputs,
         publish_revision,
-    } = action
-    else {
-        unreachable!("prepare_command_action called with non-Command action");
-    };
+    } = action;
 
     let mut input_files = Vec::new();
     load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
@@ -257,18 +246,15 @@ async fn prepare_command_action(
 
 fn prepare_git_publish_action(
     claimed: &ClaimedTask,
-    action: &TaskAction,
+    action: &GitPublishAction,
 ) -> Result<PreparedHarnessAction, StoreError> {
-    let TaskAction::GitPublish {
+    let GitPublishAction {
         network,
         change_request_base,
         change_request_title,
         change_request_body,
         ..
-    } = action
-    else {
-        unreachable!("prepare_git_publish_action called with non-GitPublish action");
-    };
+    } = action;
 
     let change_request = match (
         change_request_base,

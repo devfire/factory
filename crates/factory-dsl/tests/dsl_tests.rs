@@ -40,6 +40,28 @@ fn byte_cap_rejects_oversized_string_and_reader() {
 }
 
 #[test]
+fn rejects_unknown_fields_inside_every_action_kind() {
+    for action in [
+        "kind: omp_yolo\n      prompt: p\n      model: anthropic/claude-sonnet-4",
+        "kind: command",
+        "kind: git_publish",
+    ] {
+        let yaml = format!(
+            "version: \"1\"\nname: bad\nstart_at: T\nstates:\n  T:\n    type: task\n    action:\n      {action}\n    end: true\n"
+        );
+        assert!(parse_str(&yaml).is_ok(), "{action}");
+        let typo = yaml.replace(
+            "    end: true",
+            "      publish_revison: true\n    end: true",
+        );
+        assert!(
+            matches!(parse_str(&typo), Err(DslError::YamlParse(_))),
+            "{action}"
+        );
+    }
+}
+
+#[test]
 fn rejects_unknown_fields_and_invalid_graphs() {
     let unknown_field = r#"
 version: "1"
@@ -182,7 +204,8 @@ states:
     let factory_dsl::StateDef::Task(task) = &def.states["Plan"] else {
         panic!("Plan must be a task");
     };
-    let factory_dsl::TaskAction::OmpYolo { skills, .. } = &task.action else {
+    let factory_dsl::TaskAction::OmpYolo(factory_dsl::OmpYoloAction { skills, .. }) = &task.action
+    else {
         panic!("Plan must be omp_yolo");
     };
     assert_eq!(
@@ -197,7 +220,8 @@ states:
     let factory_dsl::StateDef::Task(task) = &def.states["Plan"] else {
         panic!("Plan must be a task");
     };
-    let factory_dsl::TaskAction::OmpYolo { skills, .. } = &task.action else {
+    let factory_dsl::TaskAction::OmpYolo(factory_dsl::OmpYoloAction { skills, .. }) = &task.action
+    else {
         panic!("Plan must be omp_yolo");
     };
     assert_eq!(skills, &None);

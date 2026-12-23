@@ -61,7 +61,9 @@ pub use egress::{EgressHost, EgressNetworkPolicy, PinnedEgressResolver, parse_eg
 pub use grant::{McpGrantConfig, render_mcp_json, render_omp_mcp_config_yml};
 pub use mcp_client::McpHttpClient;
 pub use mcp_preflight::{PreflightError, preflight_check_mcp_server};
-pub use mcp_sse::{MAX_SSE_EVENT_BYTES, SseFrameTransformer, SseTransformConfig, SseTransformError};
+pub use mcp_sse::{
+    MAX_SSE_EVENT_BYTES, SseEndpoints, SseFrameTransformer, SseTransformConfig, SseTransformError,
+};
 pub use grant::TokenGuard;
 pub use usage::{GrantLimits, GrantUsageSnapshot, McpLimits, TokenUsage};
 pub use provider::{
@@ -274,7 +276,7 @@ impl CredentialProxy {
             budget_usd,
             egress_hosts,
             mcp_servers: mcp_servers.into_iter().map(|c| (c.name.clone(), c)).collect(),
-            sse_endpoints: Arc::new(Mutex::new(HashMap::new())),
+            sse_endpoints: SseEndpoints::default(),
             limits,
             usage: Arc::clone(&usage),
             expires_at: Instant::now()

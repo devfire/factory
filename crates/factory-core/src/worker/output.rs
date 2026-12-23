@@ -150,7 +150,7 @@ fn infer_content_type(path: &str) -> &'static str {
 mod tests {
     use super::*;
     use crate::model::CostUsd;
-    use factory_dsl::{NetworkPolicy, WorkspaceAccess};
+    use factory_dsl::{CommandAction, NetworkPolicy, OmpYoloAction, WorkspaceAccess};
     use std::collections::BTreeMap;
 
     fn sample_outcome(stdout: String, structured_output: Option<serde_json::Value>) -> TaskOutcome {
@@ -176,7 +176,7 @@ mod tests {
     fn omp_large_jsonl_transcript_is_offloaded_and_output_json_stays_bounded() {
         let state = StateName::parse("PlanRevise").unwrap();
         let task_id = TaskId::new();
-        let action = TaskAction::OmpYolo {
+        let action = TaskAction::OmpYolo(OmpYoloAction {
             prompt: "revise plan".to_owned(),
             model: "anthropic/claude-sonnet-4".to_owned(),
             llm_provider_ref: None,
@@ -190,7 +190,7 @@ mod tests {
             outputs: Vec::new(),
             require_approval_binding: false,
             publish_revision: false,
-        };
+        });
         let chunk = format!(
             "{{\"type\":\"message_update\",\"delta\":\"{}\",\"token\":\"[REDACTED]\"}}\n",
             "a".repeat(4096)
@@ -237,7 +237,7 @@ mod tests {
     fn command_stdout_inline_under_limit_and_offloaded_over_limit() {
         let state = StateName::parse("Verify").unwrap();
         let task_id = TaskId::new();
-        let action = TaskAction::Command {
+        let action = TaskAction::Command(CommandAction {
             argv: vec!["pytest".to_owned()],
             env: BTreeMap::new(),
             workspace: WorkspaceAccess::ReadOnly,
@@ -246,7 +246,7 @@ mod tests {
             inputs: Vec::new(),
             outputs: Vec::new(),
             publish_revision: false,
-        };
+        });
 
         let small = prepare_task_output(
             &state,

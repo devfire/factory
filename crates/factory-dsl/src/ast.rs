@@ -174,100 +174,114 @@ pub fn llm_provider_ref_kind(pin: &str) -> Option<&str> {
 /// Action executed by a `Task` state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[serde(deny_unknown_fields)]
 pub enum TaskAction {
     /// Headless `omp` agent invocation inside Bubblewrap.
-    OmpYolo {
-        prompt: String,
-        /// Required: every `omp_yolo` state must name its model explicitly,
-        /// as `<provider>/<model>` (anthropic, openai, openrouter,
-        /// google/gemini, bedrock; `OpenRouter` ids keep the full
-        /// `<vendor>/<model>` remainder). Omitting it fails workflow
-        /// parsing; empty values and bare/fuzzy selectors with no explicit
-        /// provider are rejected by validation, so a saved workflow can
-        /// never silently bill whichever connection is bound at dispatch.
-        model: String,
-        /// Optional pin to one exact tenant LLM-provider connection, named
-        /// by its stable provider ref (`<kind>-<12 hex>`, see the
-        /// llm-providers API). When set, the run bills only that connection:
-        /// rebinding the workflow to a different connection of the same kind
-        /// fails the task closed instead of silently billing the new one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        llm_provider_ref: Option<String>,
-        /// Optional list of tenant skill names to mount into `omp`.
-        /// - `None` (omitted): mount all tenant skills captured in the run snapshot.
-        /// - `Some([])`: mount no skills (explicit opt-out).
-        /// - `Some([...])`: mount only those skills (validated at run creation;
-        ///   fails closed at task start if absent from the run snapshot).
-        ///
-        /// Skipped when unset so existing workflow canonical hashes remain unchanged.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        skills: Option<Vec<String>>,
-        /// Explicit opt-in remote MCP servers for this step (default empty).
-        /// Skipped when empty so existing workflow canonical hashes remain unchanged.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        mcp_servers: Vec<McpServerRef>,
-        #[serde(default)]
-        output_schema: Option<String>,
-        #[serde(default)]
-        workspace: WorkspaceAccess,
-        #[serde(default = "default_network_enabled")]
-        network: NetworkPolicy,
-        /// Per-step override of the workflow `default_max_output_bytes` cap
-        /// on captured harness stdout/stderr per stream. Skipped when unset
-        /// so existing workflow hashes remain unchanged.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_output_bytes: Option<u64>,
-        #[serde(default)]
-        inputs: Vec<String>,
-        #[serde(default)]
-        outputs: Vec<String>,
-        #[serde(default)]
-        require_approval_binding: bool,
-        #[serde(default)]
-        publish_revision: bool,
-    },
+    OmpYolo(OmpYoloAction),
     /// Direct command execution inside Bubblewrap (empty `argv` falls back to `run.verify_command`).
-    Command {
-        #[serde(default)]
-        argv: Vec<String>,
-        /// Deterministic environment variables applied inside the sandbox after `--clearenv`.
-        /// Skipped when empty so existing workflow hashes remain unchanged.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        env: BTreeMap<String, String>,
-        #[serde(default)]
-        workspace: WorkspaceAccess,
-        #[serde(default)]
-        network: NetworkPolicy,
-        /// Per-step override of the workflow `default_max_output_bytes` cap
-        /// on captured harness stdout/stderr per stream. Skipped when unset
-        /// so existing workflow hashes remain unchanged.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_output_bytes: Option<u64>,
-        #[serde(default)]
-        inputs: Vec<String>,
-        #[serde(default)]
-        outputs: Vec<String>,
-        #[serde(default)]
-        publish_revision: bool,
-    },
+    Command(CommandAction),
     /// Publish the current candidate revision to a Git branch/ref.
-    GitPublish {
-        #[serde(default)]
-        workspace: WorkspaceAccess,
-        #[serde(default = "default_network_enabled")]
-        network: NetworkPolicy,
-        /// When set (all three together), open/reuse a forge change
-        /// request (GitHub PR / GitLab MR) host-side after publishing the
-        /// `refs/heads/factory/<run>` head branch. Skipped during
-        /// serialization when unset so existing workflow hashes are stable.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        change_request_base: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        change_request_title: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        change_request_body: Option<String>,
-    },
+    GitPublish(GitPublishAction),
+}
+
+/// Payload of [`TaskAction::OmpYolo`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OmpYoloAction {
+    pub prompt: String,
+    /// Required: every `omp_yolo` state must name its model explicitly,
+    /// as `<provider>/<model>` (anthropic, openai, openrouter,
+    /// google/gemini, bedrock; `OpenRouter` ids keep the full
+    /// `<vendor>/<model>` remainder). Omitting it fails workflow
+    /// parsing; empty values and bare/fuzzy selectors with no explicit
+    /// provider are rejected by validation, so a saved workflow can
+    /// never silently bill whichever connection is bound at dispatch.
+    pub model: String,
+    /// Optional pin to one exact tenant LLM-provider connection, named
+    /// by its stable provider ref (`<kind>-<12 hex>`, see the
+    /// llm-providers API). When set, the run bills only that connection:
+    /// rebinding the workflow to a different connection of the same kind
+    /// fails the task closed instead of silently billing the new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_provider_ref: Option<String>,
+    /// Optional list of tenant skill names to mount into `omp`.
+    /// - `None` (omitted): mount all tenant skills captured in the run snapshot.
+    /// - `Some([])`: mount no skills (explicit opt-out).
+    /// - `Some([...])`: mount only those skills (validated at run creation;
+    ///   fails closed at task start if absent from the run snapshot).
+    ///
+    /// Skipped when unset so existing workflow canonical hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+    /// Explicit opt-in remote MCP servers for this step (default empty).
+    /// Skipped when empty so existing workflow canonical hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerRef>,
+    #[serde(default)]
+    pub output_schema: Option<String>,
+    #[serde(default)]
+    pub workspace: WorkspaceAccess,
+    #[serde(default = "default_network_enabled")]
+    pub network: NetworkPolicy,
+    /// Per-step override of the workflow `default_max_output_bytes` cap
+    /// on captured harness stdout/stderr per stream. Skipped when unset
+    /// so existing workflow hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<u64>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub require_approval_binding: bool,
+    #[serde(default)]
+    pub publish_revision: bool,
+}
+
+/// Payload of [`TaskAction::Command`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandAction {
+    #[serde(default)]
+    pub argv: Vec<String>,
+    /// Deterministic environment variables applied inside the sandbox after `--clearenv`.
+    /// Skipped when empty so existing workflow hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub workspace: WorkspaceAccess,
+    #[serde(default)]
+    pub network: NetworkPolicy,
+    /// Per-step override of the workflow `default_max_output_bytes` cap
+    /// on captured harness stdout/stderr per stream. Skipped when unset
+    /// so existing workflow hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<u64>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub publish_revision: bool,
+}
+
+/// Payload of [`TaskAction::GitPublish`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitPublishAction {
+    #[serde(default)]
+    pub workspace: WorkspaceAccess,
+    #[serde(default = "default_network_enabled")]
+    pub network: NetworkPolicy,
+    /// When set (all three together), open/reuse a forge change
+    /// request (GitHub PR / GitLab MR) host-side after publishing the
+    /// `refs/heads/factory/<run>` head branch. Skipped during
+    /// serialization when unset so existing workflow hashes are stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_request_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_request_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_request_body: Option<String>,
 }
 
 const fn default_network_enabled() -> NetworkPolicy {

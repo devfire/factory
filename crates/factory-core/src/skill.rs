@@ -238,7 +238,8 @@ pub fn snapshot_requirements(workflow: &factory_dsl::WorkflowDef) -> SnapshotReq
     let mut req = SnapshotRequirements::default();
     for state in workflow.states.values() {
         if let factory_dsl::StateDef::Task(task) = state
-            && let factory_dsl::TaskAction::OmpYolo { skills, .. } = &task.action
+            && let factory_dsl::TaskAction::OmpYolo(factory_dsl::OmpYoloAction { skills, .. }) =
+                &task.action
         {
             match skills {
                 None => req.all = true,
