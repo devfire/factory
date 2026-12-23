@@ -298,6 +298,8 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
                         include_str!("../templates/workflow-editor/navigation.js"),
                         include_str!("../templates/workflow-editor/canvas.js"),
                         include_str!("../templates/workflow-editor/inspector.js"),
+                        include_str!("../templates/workflow-editor/inspector-task.js"),
+                        include_str!("../templates/workflow-editor/inspector-flow.js"),
                         include_str!("../templates/workflow-editor/source.js"),
                         include_str!("../templates/workflow-editor/boot.js"),
                         "})();\n",
