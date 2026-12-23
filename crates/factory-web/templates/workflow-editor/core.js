@@ -40,4 +40,4 @@
   const on401 = () => { S.authExpired = true; saveDraft(); renderBanners(); return false; };
 
   const optPosInt = v => { const s = String(v ?? '').trim(); if (!s) return undefined; const n = Number(s); return Number.isInteger(n) && n > 0 ? n : undefined; };
-  function render() { renderCanvas(); renderInspector(); renderBanners(); syncUndo(); }
+  function render() { syncHeader(); renderCanvas(); renderInspector(); renderBanners(); syncUndo(); }
