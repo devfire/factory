@@ -1,0 +1,443 @@
+mod limits;
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use super::*;
+use crate::middleware::{
+    CSP_HEADER, MAX_TRACKED_IPS, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, client_ip,
+    loopback_csp, metric_method,
+};
+use async_trait::async_trait;
+use axum::extract::Request;
+use chrono::{DateTime, TimeZone, Utc};
+use factory_api::auth::{LoginAllowlist, hash_session_token};
+use factory_core::identity::{
+    AuthenticatedIdentity, IdentityError, IdentityProvider, IdentityStore, ProviderKind,
+    SessionKind,
+};
+use factory_core::identity_memory::InMemoryIdentityStore;
+use factory_core::ports::Clock;
+use tower::ServiceExt;
+use url::Url;
+
+const BROWSER_TOKEN: &str = "browser-session-token-12345678";
+
+struct FakeProvider;
+
+#[async_trait]
+impl IdentityProvider for FakeProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Github
+    }
+    fn authorize_url(&self, _state: &str, _challenge: &str) -> Url {
+        Url::parse("https://github.com/login/oauth/authorize").unwrap()
+    }
+    async fn authenticate(
+        &self,
+        _code: &str,
+        _verifier: &str,
+    ) -> Result<AuthenticatedIdentity, IdentityError> {
+        Err(IdentityError::ExchangeFailed)
+    }
+}
+
+fn seed_browser(store: &InMemoryIdentityStore) {
+    let now = Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
+    let _alice_id = store.seed_session(
+        "111",
+        "alice",
+        BROWSER_TOKEN,
+        SessionKind::Browser,
+        now + chrono::Duration::seconds(43_200),
+        now,
+    );
+}
+
+fn test_store() -> Arc<InMemoryIdentityStore> {
+    let store = Arc::new(InMemoryIdentityStore::new());
+    seed_browser(&store);
+    store
+}
+
+fn browser_cookie() -> String {
+    format!("factory_session={BROWSER_TOKEN}")
+}
+
+fn session_csrf() -> String {
+    auth::csrf_token_for(hash_session_token(BROWSER_TOKEN).as_str())
+}
+
+struct FakeClock(Mutex<DateTime<Utc>>);
+
+impl FakeClock {
+    fn new() -> Self {
+        Self(Mutex::new(
+            Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap(),
+        ))
+    }
+
+    fn advance_secs(&self, secs: i64) {
+        let mut guard = self.0.lock().unwrap();
+        *guard += chrono::Duration::seconds(secs);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().unwrap()
+    }
+}
+
+#[test]
+fn markdown_sanitizer_strips_xss_and_javascript_urls() {
+    let md = "# Plan\n\n<script>alert(1)</script>\n\n[click](javascript:alert(2))\n\n<img src=x onerror=alert(3)>";
+    let html = ui::SanitizedHtml::from_markdown(md);
+    assert!(html.as_str().contains("<h1>Plan</h1>"));
+    assert!(!html.as_str().contains("<script"));
+    assert!(!html.as_str().contains("javascript:"));
+    assert!(!html.as_str().contains("onerror"));
+}
+
+fn test_auth_state(
+    store: Arc<InMemoryIdentityStore>,
+    clock: Arc<dyn Clock>,
+) -> auth::AuthState {
+    auth::AuthState {
+        identity_store: store,
+        identity_provider: Arc::new(FakeProvider),
+        allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+        clock,
+        llm_provider_store: None,
+        llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
+        mcp_admin_store: None,
+        mcp_oauth_flow_store: None,
+        mcp_operator_clients: Arc::new(
+            factory_core::mcp_oauth::OperatorOAuthClientRegistry::empty(),
+        ),
+        mcp_oauth_engine: None,
+        secret_sealer: None,
+        trusted_proxy_cidrs: Arc::new(Vec::new()),
+        public_base_url: None,
+    }
+}
+
+fn test_app_with(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> Router {
+    let auth_state = test_auth_state(store, clock);
+    let policy = auth_state.origin_policy();
+    let login_routes = Router::new()
+        .route("/ui/login", get(auth::login_page))
+        .route("/ui/logout", post(auth::logout))
+        .with_state(auth_state.clone())
+        .route_layer(axum_mw::from_fn_with_state(
+            policy.clone(),
+            security_headers_middleware,
+        ));
+    Router::new()
+        .route("/ui", get(|| async { "ok" }))
+        .route("/ui/dashboard.js", get(|| async { "//js" }))
+        .route_layer(axum_mw::from_fn_with_state(
+            auth_state,
+            auth::require_ui_auth,
+        ))
+        .route_layer(axum_mw::from_fn_with_state(
+            policy,
+            security_headers_middleware,
+        ))
+        .merge(login_routes)
+}
+
+fn test_app() -> Router {
+    test_app_with(test_store(), Arc::new(FakeClock::new()))
+}
+
+#[tokio::test]
+async fn ui_auth_and_security_headers_enforced() {
+    let app = test_app();
+
+    // No WWW-Authenticate challenge: the browser must never show its
+    // native prompt. Page loads get the in-page login screen instead.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert!(!unauth.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert!(!unauth.headers().contains_key(header::SET_COOKIE));
+    // The 401 login page carries the security headers (they wrap auth).
+    assert_eq!(unauth.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
+    assert_eq!(
+        unauth.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let body = axum::body::to_bytes(unauth.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body.contains("login-card"),
+        "expected login page, got: {body:.200}"
+    );
+    assert!(
+        body.contains("/auth/github?next="),
+        "expected GitHub sign-in link, got: {body:.200}"
+    );
+
+    // Script assets get a bare 401, never the login page.
+    let js = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/dashboard.js")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js.status(), StatusCode::UNAUTHORIZED);
+    let js_body = axum::body::to_bytes(js.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(js_body.as_ref(), b"Unauthorized");
+
+    // Non-page requests get a bare 401, still with no challenge header.
+    let unauth_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+    assert!(!unauth_post.headers().contains_key(header::WWW_AUTHENTICATE));
+
+    // Bearer/Basic headers no longer authenticate the UI (cookie only).
+    let basic = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::AUTHORIZATION, "Basic invalid")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(basic.status(), StatusCode::UNAUTHORIZED);
+    let ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, browser_cookie())
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
+    assert_eq!(
+        ok.headers().get(&X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+}
+
+#[tokio::test]
+async fn loopback_hosts_get_loopback_csp_public_hosts_stay_strict() {
+    let app = test_app();
+    let loopback_8888 = loopback_csp(Some("8888"));
+    for (host, expected) in [
+        ("127.0.0.1:8888", loopback_8888.as_str()),
+        ("localhost:8888", loopback_8888.as_str()),
+        ("[::1]:8888", loopback_8888.as_str()),
+        ("factory.example.com", STRICT_UI_CSP),
+        ("factory.example.com:8443", STRICT_UI_CSP),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui")
+                    .header(header::HOST, host)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.headers().get(&CSP_HEADER).unwrap(),
+            expected,
+            "host {host}"
+        );
+    }
+    // The loopback policy must actually cover the reported failure: a
+    // form-action destination on a sibling loopback alias, with the
+    // exact port (no `:*` wildcard some engines ignore) plus scheme
+    // sources for engines that mishandle IP-literal host sources.
+    assert!(
+        loopback_8888
+            .contains("form-action 'self' http://127.0.0.1:8888 http://localhost:8888")
+    );
+    assert!(loopback_8888.contains("http: https:; frame-ancestors"));
+    assert!(!loopback_8888.contains(":*"));
+    // No explicit port in the authority: sources carry no port suffix.
+    assert!(
+        loopback_csp(None).contains("form-action 'self' http://127.0.0.1 http://localhost")
+    );
+    // script/connect stay host-exact: no bare scheme sources there.
+    assert!(!loopback_8888.contains("script-src 'self' http: https:"));
+    assert!(!loopback_8888.contains("connect-src 'self' http: https:"));
+}
+
+#[tokio::test]
+async fn browser_cookie_authenticates_and_logout_requires_csrf() {
+    let app = test_app();
+    let cookie = browser_cookie();
+
+    let authed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), StatusCode::OK);
+
+    let wrong = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, "factory_session=wrong-token")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    let no_token = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/ui/logout")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from("csrf_token=forged"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), StatusCode::FORBIDDEN);
+
+    let out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/ui/logout")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(format!(
+                    "csrf_token={}",
+                    session_csrf()
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert!(
+        out.headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+
+    let again = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn session_survives_across_pods_and_rejects_revocation_or_expiry() {
+    let store = test_store();
+    let clock = Arc::new(FakeClock::new());
+    let pod_a = test_app_with(store.clone(), Arc::clone(&clock) as Arc<dyn Clock>);
+    let pod_b = test_app_with(store.clone(), Arc::clone(&clock) as Arc<dyn Clock>);
+    let cookie = browser_cookie();
+
+    // Pod B (different router) accepts the session minted for Pod A:
+    // sessions are resolved from the shared store by token hash.
+    let ok = pod_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // Revocation immediately kills the session everywhere.
+    store
+        .revoke_session(&hash_session_token(BROWSER_TOKEN), clock.now())
+        .await
+        .unwrap();
+    let revoked = pod_a
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+
+    // A fresh store+clock: advancing past the 12h expiry also rejects.
+    let store2 = test_store();
+    let clock2 = Arc::new(FakeClock::new());
+    let pod_c = test_app_with(store2, Arc::clone(&clock2) as Arc<dyn Clock>);
+    clock2.advance_secs(43_200);
+    let expired = pod_c
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+}

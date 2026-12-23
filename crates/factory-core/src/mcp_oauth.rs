@@ -1,11 +1,14 @@
 //! Operator OAuth client registry (`FACTORY_MCP_OAUTH_CLIENTS`), scope
 //! precedence, and the worker token-refresher contract. No HTTP here.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
+use crate::egress::{EgressNetworkPolicy, parse_egress_allowlist};
 use crate::mcp::{McpEndpointUrl, McpValidationError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -191,6 +194,50 @@ pub fn resolve_oauth_scopes(
     match prm_scopes_supported {
         Some(scopes) if !scopes.is_empty() => Ok(Some(scopes.join(" "))),
         _ => Ok(None),
+    }
+}
+
+/// Operator MCP settings, parsed once by the composition root and injected
+/// into every role that talks to MCP servers or their authorization servers.
+#[derive(Debug, Clone, Default)]
+pub struct McpOperatorConfig {
+    /// Egress policy carrying `FACTORY_MCP_PRIVATE_ALLOWLIST`.
+    pub egress_policy: EgressNetworkPolicy,
+    /// Profiles from `FACTORY_MCP_OAUTH_CLIENTS`.
+    pub oauth_clients: Arc<OperatorOAuthClientRegistry>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum McpOperatorConfigError {
+    #[error("invalid FACTORY_MCP_PRIVATE_ALLOWLIST: {0}")]
+    PrivateAllowlist(String),
+    #[error(transparent)]
+    OAuthClients(#[from] OperatorRegistryError),
+}
+
+impl McpOperatorConfig {
+    /// Parses the raw option values; an absent option means "none configured".
+    ///
+    /// # Errors
+    /// [`McpOperatorConfigError`] when either value is malformed.
+    pub fn parse(
+        private_allowlist: Option<&str>,
+        oauth_clients: Option<&SecretString>,
+    ) -> Result<Self, McpOperatorConfigError> {
+        let private_allowlist = private_allowlist
+            .map(parse_egress_allowlist)
+            .transpose()
+            .map_err(|e| McpOperatorConfigError::PrivateAllowlist(e.to_string()))?
+            .unwrap_or_default();
+        let oauth_clients = oauth_clients
+            .map(|raw| OperatorOAuthClientRegistry::parse(raw.expose_secret()))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            egress_policy: EgressNetworkPolicy::new(private_allowlist),
+            oauth_clients: Arc::new(oauth_clients),
+        })
     }
 }
 
