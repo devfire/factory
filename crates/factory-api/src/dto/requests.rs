@@ -81,6 +81,9 @@ pub struct CreateRunApiRequest {
     /// Rejected on saved-workflow runs; validated same-tenant, ≤1 per kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub llm_provider_ids: Vec<Uuid>,
+    /// Tenant MCP servers for an **inline** run (admin-gated in store).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_server_ids: Vec<Uuid>,
     #[serde(default)]
     pub verify_command: Vec<String>,
     #[serde(default)]

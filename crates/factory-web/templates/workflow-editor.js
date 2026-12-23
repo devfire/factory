@@ -218,6 +218,32 @@
       const a = st.action ||= { kind: 'command', argv: [] };
       box.append(field('Action', el('select', { onChange: e => markVisual(() => { const k = e.target.value; st.action = k === 'omp_yolo' ? { kind: k, prompt: '', model: 'anthropic/claude-sonnet-4-5' } : k === 'git_publish' ? { kind: k } : { kind: 'command', argv: [] }; }) }, ...['omp_yolo', 'command', 'git_publish'].map(k => el('option', { value: k, text: k, selected: a.kind === k })))));
       if (a.kind === 'omp_yolo') box.append(field('Model', el('input', { value: a.model || '', onChange: e => markVisual(() => { a.model = e.target.value; }) })), field('Prompt', el('textarea', { rows: 3, value: a.prompt || '', onChange: e => markVisual(() => { a.prompt = e.target.value; }) })));
+      if (a.kind === 'omp_yolo') {
+        const mcpBox = el('div', { class: 'wfe-mcp', style: 'border:1px solid var(--border);padding:6px;border-radius:6px;display:flex;flex-direction:column;gap:4px' }, el('strong', { text: 'MCP Servers' }));
+        const servers = Array.isArray(init.mcpServers) ? init.mcpServers : [];
+        if (!servers.length) mcpBox.append(el('p', { text: 'No tenant MCP servers available. Bind a server to this workflow first.' }));
+        for (const srv of servers) {
+          const refs = Array.isArray(a.mcp_servers) ? a.mcp_servers : [];
+          const refOf = refs.find(r => (typeof r === 'string' ? r : r?.name) === srv.name);
+          const tools = refOf && typeof refOf === 'object' && Array.isArray(refOf.allowed_tools) ? refOf.allowed_tools.join(', ') : '';
+          const ceiling = srv.bound ? (srv.ceiling_copy || '') : 'Not bound to this workflow';
+          const row = el('div', { style: 'display:flex;flex-direction:column;gap:2px' },
+            el('label', {}, el('input', { type: 'checkbox', checked: Boolean(refOf), onChange: e => markVisual(() => {
+              a.mcp_servers ||= [];
+              a.mcp_servers = a.mcp_servers.filter(r => (typeof r === 'string' ? r : r?.name) !== srv.name);
+              if (e.target.checked) a.mcp_servers.push(srv.name);
+              if (!a.mcp_servers.length) delete a.mcp_servers;
+            }) }), ` ${srv.name} — ${ceiling}`),
+          );
+          if (refOf) row.append(field('allowed_tools (comma-separated, empty = binding ceiling)', el('input', { value: tools, placeholder: srv.binding_allowed_tools ? srv.binding_allowed_tools.join(', ') : 'All tools (includes any current and future tools exposed by this server)', onChange: e => markVisual(() => {
+            const list = e.target.value.split(',').map(s => s.trim()).filter(Boolean);
+            a.mcp_servers = (a.mcp_servers || []).filter(r => (typeof r === 'string' ? r : r?.name) !== srv.name);
+            a.mcp_servers.push(list.length ? { name: srv.name, allowed_tools: list } : srv.name);
+          }) })));
+          mcpBox.append(row);
+        }
+        box.append(mcpBox);
+      }
       else if (a.kind === 'command') box.append(field('argv (JSON)', el('input', { value: JSON.stringify(a.argv || []), onChange: e => { try { const v = JSON.parse(e.target.value); if (Array.isArray(v)) markVisual(() => { a.argv = v; }); } catch (_) {} } })));
       else box.append(field('PR/MR base', el('input', { value: a.change_request_base || '', onChange: e => markVisual(() => { a.change_request_base = e.target.value || undefined; }) })),
         field('PR/MR title', el('input', { value: a.change_request_title || '', onChange: e => markVisual(() => { a.change_request_title = e.target.value || undefined; }) })),

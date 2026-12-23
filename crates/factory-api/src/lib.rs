@@ -3,12 +3,14 @@ pub mod client;
 pub mod client_auth;
 mod client_llm;
 mod client_logs;
+mod client_mcp;
 mod client_workflows;
 pub mod dto;
 pub mod error;
 pub mod github;
 pub mod handlers;
 pub mod llm_openrouter;
+pub mod mcp_oauth_client;
 pub mod middleware;
 pub mod openapi;
 
@@ -222,6 +224,7 @@ pub struct ApiState {
     pub workflow_store: Arc<dyn WorkflowStore>,
     pub skill_store: Arc<dyn SkillStore>,
     pub llm_provider_store: Arc<dyn LlmProviderStore>,
+    pub mcp_store: Arc<dyn factory_core::mcp::McpAdminStore>,
     pub llm_enrollments: Arc<LlmEnrollmentRegistry>,
     /// Serve-side HPKE sealer (public key only). `None` when
     /// `FACTORY_SECRET_ENCRYPTION_PUBKEY` is unset: connect/callback
@@ -295,6 +298,24 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(
             llm_providers::bind_workflow_llm_provider,
             llm_providers::unbind_workflow_llm_provider
+        ))
+        .routes(routes!(
+            handlers::mcp_servers::list_mcp_servers,
+            handlers::mcp_servers::create_mcp_server
+        ))
+        .routes(routes!(
+            handlers::mcp_servers::get_mcp_server,
+            handlers::mcp_servers::patch_mcp_server,
+            handlers::mcp_servers::delete_mcp_server
+        ))
+        .routes(routes!(handlers::mcp_servers::clear_mcp_oauth))
+        .routes(routes!(
+            handlers::mcp_servers::list_workflow_mcp_bindings,
+            handlers::mcp_servers::replace_workflow_mcp_bindings
+        ))
+        .routes(routes!(
+            handlers::mcp_servers::bind_workflow_mcp_server,
+            handlers::mcp_servers::unbind_workflow_mcp_server
         ))
         .routes(routes!(workflow_revisions::get_workflow_revision))
         .split_for_parts();

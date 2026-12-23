@@ -4,6 +4,7 @@ pub mod health;
 pub mod identity;
 pub mod llm_enroll;
 pub mod llm_providers;
+pub mod mcp_servers;
 pub mod runs;
 pub mod skills;
 pub mod task_logs;

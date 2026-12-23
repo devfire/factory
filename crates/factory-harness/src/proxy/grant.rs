@@ -9,11 +9,60 @@ use std::time::Instant;
 use subtle::ConstantTimeEq as _;
 use tokio_util::sync::CancellationToken;
 
+use factory_core::mcp::McpTransport;
+use secrecy::{ExposeSecret as _, SecretString};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
 use super::ProxyState;
 use super::egress::EgressHost;
 use super::provider::{Provider, ProviderConfig};
 use super::server::{error_response, process_request};
 use super::{ProxyError, REDACTED};
+
+/// Per-server MCP grant config (host-side only; token never enters sandbox).
+#[derive(Clone)]
+pub struct McpGrantConfig {
+    pub name: String,
+    pub transport: McpTransport,
+    pub endpoint_url: url::Url,
+    pub allowed_tools: Option<HashSet<String>>,
+    pub bearer_token: Option<SecretString>,
+}
+
+impl std::fmt::Debug for McpGrantConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpGrantConfig")
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("allowed_tools", &self.allowed_tools)
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+impl McpGrantConfig {
+    #[must_use]
+    pub fn bearer_value(&self) -> Option<&str> {
+        self.bearer_token.as_ref().map(|s| s.expose_secret())
+    }
+}
+
+impl From<&factory_core::mcp::McpServerGrantOffer> for McpGrantConfig {
+    fn from(o: &factory_core::mcp::McpServerGrantOffer) -> Self {
+        Self {
+            name: o.name.clone(),
+            transport: o.transport,
+            endpoint_url: o.endpoint_url.url().clone(),
+            allowed_tools: o
+                .allowed_tools
+                .as_ref()
+                .map(|v| v.iter().cloned().collect()),
+            bearer_token: o.access_token.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Grant {
@@ -32,6 +81,8 @@ pub(crate) struct Grant {
     pub(crate) budget_usd: CostUsd,
     /// Endpoints this task may reach via `CONNECT` tunnels (e.g. MCP servers).
     pub(crate) egress_hosts: Vec<EgressHost>,
+    pub(crate) mcp_servers: HashMap<String, McpGrantConfig>,
+    pub(crate) sse_endpoints: Arc<Mutex<HashMap<String, url::Url>>>,
     pub(crate) limits: GrantLimits,
     pub(crate) usage: Arc<GrantUsage>,
     pub(crate) expires_at: Instant,
@@ -356,6 +407,8 @@ pub(crate) struct GrantUsage {
     pub(crate) cache_read_tokens: AtomicU64,
     pub(crate) cache_write_tokens: AtomicU64,
     pub(crate) reasoning_tokens: AtomicU64,
+    pub(crate) mcp_requests: AtomicU64,
+    pub(crate) mcp_auth_failures: AtomicU64,
     pub(crate) cancel: CancellationToken,
     /// Slots for live task-socket connections and `CONNECT` tunnels
     /// (sized by `GrantLimits::max_connections`). Acquired with
@@ -378,6 +431,8 @@ impl GrantUsage {
             cache_read_tokens: AtomicU64::new(0),
             cache_write_tokens: AtomicU64::new(0),
             reasoning_tokens: AtomicU64::new(0),
+            mcp_requests: AtomicU64::new(0),
+            mcp_auth_failures: AtomicU64::new(0),
             cancel: CancellationToken::new(),
             connection_slots: Arc::new(tokio::sync::Semaphore::new(
                 usize::try_from(max_connections.max(1)).unwrap_or(usize::MAX),
@@ -416,6 +471,8 @@ pub struct GrantUsageSnapshot {
     pub known_cost_by_provider: [CostUsd; 5],
     /// Summed token usage across completed responses.
     pub tokens: TokenUsage,
+    pub mcp_requests: u64,
+    pub mcp_auth_failures: u64,
     /// True when `known_cost_usd` covers every usage-bearing response (no
     /// unpriced model was seen), so it may override `omp`'s self-report.
     pub cost_authoritative: bool,
@@ -482,6 +539,8 @@ impl GrantUsage {
                 .known_cost_micros_by_provider
                 .each_ref()
                 .map(|counter| micros(counter.load(Ordering::SeqCst))),
+            mcp_requests: self.mcp_requests.load(Ordering::SeqCst),
+            mcp_auth_failures: self.mcp_auth_failures.load(Ordering::SeqCst),
             tokens: TokenUsage {
                 input_tokens: self.input_tokens.load(Ordering::SeqCst),
                 output_tokens: self.output_tokens.load(Ordering::SeqCst),
@@ -514,4 +573,28 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.usage.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Render sandbox `mcp.json`: explicit transport type, proxy URL only,
+/// zero headers and zero stdio fields.
+#[must_use]
+pub fn render_mcp_json(proxy_base: &str, servers: &[McpGrantConfig]) -> String {
+    let mut map = serde_json::Map::new();
+    for s in servers {
+        let ty = match s.transport {
+            McpTransport::Http => "http",
+            McpTransport::Sse => "sse",
+        };
+        map.insert(
+            s.name.clone(),
+            serde_json::json!({"type": ty, "url": format!("{proxy_base}/mcp/{}", s.name)}),
+        );
+    }
+    serde_json::json!({"mcpServers": map}).to_string()
+}
+
+/// Static omp overlay disabling project/shared MCP config discovery.
+#[must_use]
+pub fn render_omp_mcp_config_yml() -> &'static str {
+    "mcp:\n  enableProjectConfig: false\n  shared: false\n  notifications: false\n"
 }

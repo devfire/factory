@@ -286,7 +286,13 @@ pub(super) async fn execute_dsl_task_state(
     // attempt is never abandoned on error.
     let preflight_error = match credential_error {
         Some(herr) => Some(herr),
-        None => resolve_and_record_task_skills(deps, claimed, &attempt, &mut req).await,
+        None => match resolve_and_record_task_skills(deps, claimed, &attempt, &mut req).await {
+            Some(herr) => Some(herr),
+            None => super::mcp_credentials::resolve_and_record_task_mcp_servers(
+                deps, claimed, &attempt, &mut req, step_timeout,
+            )
+            .await,
+        },
     };
 
     let outcome_res = match preflight_error {
@@ -775,6 +781,7 @@ mod tests {
                 prompt: "hi".to_owned(),
                 model: "anthropic/claude-sonnet-4-5".to_owned(),
                 llm_provider_ref: None,
+                mcp_servers: Vec::new(),
                 skills,
                 max_cost_usd: CostUsd::from_usd_whole(5),
                 max_time: Duration::from_secs(60),
@@ -786,6 +793,7 @@ mod tests {
             publish_revision_ref: None,
             change_request: None,
             llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
             skills: Vec::new(),
         }
     }
@@ -815,6 +823,7 @@ mod tests {
             harness: Arc::new(StubHarness),
             clock: Arc::new(FixedClock(now)),
             llm: None,
+            mcp: None,
             skills,
         };
         (deps, claimed, attempt)

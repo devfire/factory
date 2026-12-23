@@ -3,6 +3,7 @@ use factory_core::error::StoreError;
 use factory_core::identity::IdentityStore;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
 use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunStatus};
+use factory_core::mcp::McpOAuthFlowStore as _;
 use factory_core::ports::SweepReport;
 use uuid::Uuid;
 
@@ -32,6 +33,8 @@ impl PgStore {
             .await?;
         report.expired_sessions = self.purge_identity_transients(now, batch_limit).await?;
         self.purge_expired_llm_auth_requests_impl(now, batch_limit)
+            .await?;
+        self.purge_expired_mcp_oauth_requests(now, batch_limit)
             .await?;
         report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
         report.pruned_skill_blobs = self.prune_skill_blobs(batch_limit).await?;

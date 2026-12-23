@@ -260,6 +260,50 @@ pub trait RunStore: Send + Sync + 'static {
             .await
     }
 
+    /// Like [`Self::create_run_idempotent_with_llm_providers`], additionally
+    /// persisting inline-run MCP server attachments in the creation
+    /// transaction. Carries BOTH id sets so neither is silently dropped:
+    /// the default fails closed when `mcp_server_ids` is non-empty (stores
+    /// without MCP support must not silently drop attachments); the PG
+    /// store overrides this with the atomic version.
+    async fn create_run_idempotent_with_attachments(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateRunRequest,
+        llm_provider_ids: &[uuid::Uuid],
+        mcp_server_ids: &[uuid::Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+        if !mcp_server_ids.is_empty() {
+            return Err(StoreError::InvalidMcpServer {
+                reason: "this store does not persist MCP server run attachments".to_owned(),
+            });
+        }
+        self.create_run_idempotent_with_llm_providers(
+            auth,
+            idempotency_key,
+            req,
+            llm_provider_ids,
+            now,
+        )
+        .await
+    }
+
+    /// Records the resolved MCP servers granted to a running attempt,
+    /// fenced by `(lease_owner, lease_epoch)`. Default drops the audit
+    /// record (like [`Self::record_attempt_skills`]); durable stores override.
+    async fn record_attempt_mcp_servers(
+        &self,
+        _attempt_id: crate::ids::AttemptId,
+        _task_id: TaskId,
+        _lease_owner: &WorkerId,
+        _lease_epoch: crate::ids::LeaseEpoch,
+        _servers: &[crate::mcp::ResolvedMcpServerRef],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Atomically claims the next `Ready` task using `FOR UPDATE SKIP LOCKED`,
     /// incrementing `lease_epoch` and setting `lease_expires_at`.
     async fn claim_next_task(

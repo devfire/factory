@@ -38,6 +38,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p factory-api --test contract openapi_yaml_snapshot_matches_generated_spec
 
+  omp-canary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned omp v19.8.8 (SHA256-verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/omp https://github.com/can1357/oh-my-pi/releases/download/v19.8.8/omp-linux-x64
+          echo "a6a53f1c4f9df12cb8d0b26ab323add15ac4e8fb8e1f1f35edfeb81c00d5608b  /tmp/omp" | sha256sum -c -
+          sudo install -m 0755 /tmp/omp /usr/local/bin/omp
+          omp --version | grep -Fx "omp/19.8.8"
+      - name: Build factory-netbridge
+        run: cargo build -p factory-harness --bin factory-netbridge
+      # Required gate, never skipped: both binaries panic/fail loudly if
+      # omp is missing or fails to execute.
+      - name: Run omp MCP isolation canary
+        run: cargo test -p factory-harness --features test-support --test omp_mcp_isolation_canary -- --ignored
+
   pg:
     runs-on: ubuntu-latest
     services:

@@ -6,9 +6,10 @@ use crate::omp::{
 };
 use crate::path::{TailReadOutput, read_bounded_artifact, read_tail_async, write_input_file};
 use crate::proxy::{
-    CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, Provider, ProviderConfig,
-    TokenGuard, reconcile_task_cost, redact_bytes, redact_json_value, redact_secrets,
-    render_models_yml, resolve_grant_scope,
+    CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, McpGrantConfig, Provider,
+    ProviderConfig, TokenGuard, preflight_check_mcp_server, reconcile_task_cost, redact_bytes,
+    redact_json_value, redact_secrets, render_mcp_json, render_models_yml,
+    render_omp_mcp_config_yml, resolve_grant_scope,
 };
 use async_trait::async_trait;
 use factory_core::error::{HarnessError, HarnessErrorKind};
@@ -95,6 +96,8 @@ pub struct BubblewrapConfig {
     /// through proxy `CONNECT` tunnels. Provider APIs are always reachable
     /// via the credential-proxy routes; everything else is refused.
     pub egress_allowlist: Vec<EgressHost>,
+    /// Private-network MCP hosts allowed via `FACTORY_MCP_PRIVATE_ALLOWLIST`.
+    pub mcp_private_allowlist: Vec<EgressHost>,
     /// Hard per-task proxy caps (request count + concurrency) minted into
     /// every grant. Request-body size is capped inside the proxy; USD
     /// enforcement there is soft/post-hoc (provider-reported cost only).
@@ -125,6 +128,7 @@ impl Default for BubblewrapConfig {
             proxy_providers: None,
             bridge_bin: default_bridge_bin(),
             egress_allowlist: Vec::new(),
+            mcp_private_allowlist: Vec::new(),
             proxy_grant_limits: GrantLimits::default(),
             forge: None,
             toolchain_dir: None,
@@ -179,7 +183,7 @@ impl BubblewrapRunner {
     async fn credential_proxy(&self) -> Result<Arc<CredentialProxy>, HarnessError> {
         self.proxy
             .get_or_try_init(|| async {
-                CredentialProxy::new().map(Arc::new).map_err(|e| {
+                CredentialProxy::with_mcp_egress_policy(factory_core::egress::EgressNetworkPolicy::new(self.config.mcp_private_allowlist.clone())).map(Arc::new).map_err(|e| {
                     launch_err(format!("failed to start LLM credential proxy: {e}"), true)
                 })
             })
@@ -291,6 +295,8 @@ impl BubblewrapRunner {
                 out_dir: &out_dir,
                 proxy_socket_host_path: session.proxy_socket_host_path.as_deref(),
                 models_yml_path: session.models_yml_path.as_deref(),
+                mcp_json_path: session.mcp_json_path.as_deref(),
+                mcp_config_yml_path: session.mcp_config_yml_path.as_deref(),
                 skills_dir: skills_dir.as_deref(),
             },
         );
@@ -385,6 +391,8 @@ struct ProxySession {
     token_guard: Option<TokenGuard>,
     redaction_secrets: Vec<String>,
     models_yml_path: Option<PathBuf>,
+    mcp_json_path: Option<PathBuf>,
+    mcp_config_yml_path: Option<PathBuf>,
     proxy_socket_host_path: Option<PathBuf>,
     scoped_providers: Vec<Provider>,
     /// `(provider, connection)` for every granted provider, bound at
@@ -409,6 +417,8 @@ pub(crate) struct SandboxPaths<'a> {
     pub(crate) out_dir: &'a Path,
     pub(crate) proxy_socket_host_path: Option<&'a Path>,
     pub(crate) models_yml_path: Option<&'a Path>,
+    pub(crate) mcp_json_path: Option<&'a Path>,
+    pub(crate) mcp_config_yml_path: Option<&'a Path>,
     pub(crate) skills_dir: Option<&'a Path>,
 }
 
@@ -616,6 +626,8 @@ impl BubblewrapRunner {
         let mut token_guard: Option<TokenGuard> = None;
         let mut redaction_secrets: Vec<String> = Vec::new();
         let mut models_yml_path: Option<PathBuf> = None;
+        let mut mcp_json_path: Option<PathBuf> = None;
+        let mut mcp_config_yml_path: Option<PathBuf> = None;
         let mut proxy_socket_host_path: Option<PathBuf> = None;
         let mut scoped_providers: Vec<Provider> = Vec::new();
         let mut scoped_connections: Vec<(Provider, Option<uuid::Uuid>)> = Vec::new();
@@ -628,7 +640,7 @@ impl BubblewrapRunner {
             let grant_providers: Vec<Provider> =
                 resolved.grant_configs.iter().map(|c| c.provider).collect();
 
-            if grant_providers.is_empty() && self.config.egress_allowlist.is_empty() {
+            if grant_providers.is_empty() && self.config.egress_allowlist.is_empty() && req.mcp_servers.is_empty() {
                 tracing::warn!(
                     "network-enabled task has no proxy providers or egress allowlist; sandbox will have no outbound network"
                 );
@@ -640,9 +652,13 @@ impl BubblewrapRunner {
                         "no LLM provider keys in worker environment; sandboxed omp runs without credentials"
                     );
                 }
+                // MCP grant configs + host-side preflight before bwrap.
+                let mcp_configs: Vec<McpGrantConfig> =
+                    req.mcp_servers.iter().map(McpGrantConfig::from).collect();
+                let mcp_configs_for_files = mcp_configs.clone();
                 let ttl = deadline.saturating_duration_since(Instant::now());
                 let mut guard = proxy
-                    .mint(
+                    .mint_with_mcp(
                         resolved.grant_configs.clone(),
                         resolved.allowed_model,
                         resolved.max_cost,
@@ -650,6 +666,7 @@ impl BubblewrapRunner {
                         self.config.proxy_grant_limits,
                         ttl,
                         format!("{}/{}", req.run_id, req.task_id),
+                        mcp_configs.clone(),
                     )
                     .map_err(|e| {
                         launch_err(format!("failed to mint LLM proxy token: {e}"), true)
@@ -688,6 +705,31 @@ impl BubblewrapRunner {
                     redaction_secrets.push(guard.token().to_owned());
                     models_yml_path = Some(models_path);
                 }
+                // Preflight each MCP server host-side before spawning bwrap.
+                for cfg in &mcp_configs_for_files {
+                    preflight_check_mcp_server(proxy.mcp_client(), cfg, &CancellationToken::new())
+                        .await
+                        .map_err(|e| launch_err(format!("MCP preflight failed for {}: {e}", cfg.name), e.retryable()))?;
+                    if let Some(tok) = cfg.bearer_value() {
+                        push_unique_secrets(&mut redaction_secrets, [tok.to_owned()]);
+                    }
+                }
+                if matches!(req.command, HarnessCommand::OmpYolo { .. }) {
+                    let agent_dir = scratch_dir.join("omp_agent");
+                    std::fs::create_dir_all(&agent_dir)
+                        .map_err(|e| ws_err(format!("failed to create omp agent dir: {e}"), true))?;
+                    let cfg_path = agent_dir.join("factory-mcp-config.yml");
+                    std::fs::write(&cfg_path, render_omp_mcp_config_yml())
+                        .map_err(|e| ws_err(format!("failed to write factory-mcp-config.yml: {e}"), true))?;
+                    mcp_config_yml_path = Some(cfg_path);
+                    if !mcp_configs_for_files.is_empty() {
+                        let mcp_path = agent_dir.join("mcp.json");
+                        let base = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
+                        std::fs::write(&mcp_path, render_mcp_json(&base, &mcp_configs_for_files))
+                            .map_err(|e| ws_err(format!("failed to write mcp.json: {e}"), true))?;
+                        mcp_json_path = Some(mcp_path);
+                    }
+                }
                 token_guard = Some(guard);
             }
         }
@@ -710,6 +752,8 @@ impl BubblewrapRunner {
             token_guard,
             redaction_secrets,
             models_yml_path,
+            mcp_json_path,
+            mcp_config_yml_path,
             proxy_socket_host_path,
             scoped_providers,
             scoped_connections,
@@ -806,6 +850,16 @@ pub(crate) fn build_bwrap_command(
         && paths.proxy_socket_host_path.is_some();
     if proxied && let Some(socket_path) = paths.proxy_socket_host_path {
         apply_proxy_bwrap_args(&mut cmd, config, socket_path, paths.models_yml_path);
+        if let Some(cfg) = paths.mcp_config_yml_path {
+            cmd.arg("--dir").arg("/home/sandbox/.omp");
+            cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
+            cmd.arg("--ro-bind").arg(cfg).arg("/home/sandbox/.omp/agent/factory-mcp-config.yml");
+        }
+        if let Some(mcp) = paths.mcp_json_path {
+            cmd.arg("--dir").arg("/home/sandbox/.omp");
+            cmd.arg("--dir").arg("/home/sandbox/.omp/agent");
+            cmd.arg("--ro-bind").arg(mcp).arg("/home/sandbox/.omp/agent/mcp.json");
+        }
     }
     if let Some(skills_dir) = paths.skills_dir {
         cmd.arg("--dir").arg("/home/sandbox/.omp");
@@ -1274,6 +1328,7 @@ fn resolve_sandbox_command(
                     .iter()
                     .map(|s| format!("/home/sandbox/.omp/agent/skills/{}/SKILL.md", s.name))
                     .collect::<Vec<_>>(),
+                &req.mcp_servers.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
             ),
             *max_output_bytes,
         )),
@@ -1653,6 +1708,8 @@ mod tests {
                 reasoning_tokens: 0,
             },
             cost_authoritative: true,
+            mcp_requests: 0,
+            mcp_auth_failures: 0,
         };
         let debits = provider_debits(Some(&snapshot), &[(Provider::Anthropic, Some(first))]);
         assert_eq!(debits, vec![(first, cost)]);
@@ -1739,6 +1796,7 @@ mod tests {
             publish_revision_ref: None,
             change_request: None,
             llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
             skills: Vec::new(),
         };
         let cmd = build_bwrap_command(
@@ -1751,6 +1809,8 @@ mod tests {
                 out_dir: Path::new("/tmp/out"),
                 proxy_socket_host_path: Some(Path::new("/tmp/proxy.sock")),
                 models_yml_path: None,
+                mcp_json_path: None,
+                mcp_config_yml_path: None,
                 skills_dir: None,
             },
         );
@@ -1844,6 +1904,7 @@ mod tests {
             publish_revision_ref: Some(target_ref.clone()),
             change_request: None,
             llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
             skills: Vec::new(),
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1957,6 +2018,7 @@ mod tests {
             publish_revision_ref: None,
             change_request: None,
             llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
             skills: Vec::new(),
         };
         let cmd = build_bwrap_command(
@@ -1969,6 +2031,8 @@ mod tests {
                 out_dir: Path::new("/tmp/out"),
                 proxy_socket_host_path: None,
                 models_yml_path: None,
+                mcp_json_path: None,
+                mcp_config_yml_path: None,
                 skills_dir: None,
             },
         );
@@ -1996,6 +2060,7 @@ mod tests {
             publish_revision_ref: None,
             change_request: None,
             llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
             skills: Vec::new(),
         };
         assert!(super::resolve_sandbox_command(&req).is_err());

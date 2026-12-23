@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod choice;
+pub mod mcp;
 pub mod env;
 pub mod error;
 pub mod hash;
@@ -13,6 +14,11 @@ pub use ast::{
     SUPPORTED_VERSION, StateDef, SucceedState, TaskAction, TaskState, WaitForApprovalState,
     WorkflowDef, WorkspaceAccess, is_valid_skill_name,
 };
+pub use mcp::{
+    MAX_MCP_SERVER_NAME_LEN, MAX_MCP_TOOL_NAME_LEN, McpServerRef, McpServerStepConfig,
+    is_valid_mcp_server_name, is_valid_mcp_tool_name, valid_mcp_tool_name,
+    validate_mcp_server_name,
+};
 pub use choice::{eval_choice, eval_condition, resolve_path};
 pub use env::{
     MAX_ENV_KEY_LEN, MAX_ENV_VALUE_LEN, MAX_ENV_VARS, is_valid_env_name, is_valid_env_value,
@@ -25,6 +31,7 @@ pub use parser::{
 };
 pub use serialize::to_yaml;
 pub use validate::{
-    MAX_TASK_SKILLS, explicit_model_provider, is_valid_branch, is_valid_relative_artifact_path,
-    is_valid_state_name, validate, validate_existing,
+    MAX_MCP_ALLOWED_TOOLS, MAX_TASK_MCP_SERVERS, MAX_TASK_SKILLS, explicit_model_provider,
+    is_valid_branch, is_valid_relative_artifact_path, is_valid_state_name, validate,
+    validate_existing, validate_task_mcp_servers,
 };

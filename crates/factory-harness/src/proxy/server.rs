@@ -13,6 +13,10 @@ use super::response::pump_body;
 /// Deliberate hard cap: LLM contexts can be a few MiB, not tens of MiB.
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 
+fn parts_uri_is_mcp(req: &Request<Body>) -> bool {
+    req.uri().path().starts_with("/mcp/")
+}
+
 pub(crate) fn error_response(status: StatusCode, message: &str) -> Response<Body> {
     let body = serde_json::json!({
         "error": { "message": message, "type": "proxy_error" }
@@ -232,6 +236,10 @@ pub(crate) async fn process_request(
             StatusCode::BAD_REQUEST,
             "forward-proxy requests are not supported; use CONNECT",
         );
+    }
+    // MCP routes are served before provider routes.
+    if parts_uri_is_mcp(&req) {
+        return super::mcp::handle_mcp_request(state, digest, req).await;
     }
     let (parts, body) = req.into_parts();
     let (provider, rest) = match parse_provider_route(&parts) {
@@ -546,6 +554,8 @@ mod tests {
             allowed_model: None,
             budget_usd: CostUsd::try_from_micros(1_000_000).unwrap(),
             egress_hosts: Vec::new(),
+            mcp_servers: HashMap::new(),
+            sse_endpoints: Arc::new(std::sync::Mutex::new(HashMap::new())),
             limits,
             usage: Arc::new(GrantUsage::new(limits.max_connections)),
             expires_at: Instant::now() + Duration::from_secs(60),

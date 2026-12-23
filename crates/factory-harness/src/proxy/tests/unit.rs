@@ -208,8 +208,8 @@ fn egress_parse_rejects_broad_or_malformed_entries() {
 
 #[test]
 fn blocked_egress_ip_covers_non_public_ranges() {
-    use super::super::egress::is_blocked_egress_ip;
     use std::net::IpAddr;
+    let is_blocked_egress_ip = |ip: IpAddr| factory_core::egress::is_always_blocked_ip(ip) || factory_core::egress::is_private_ip(ip);
 
     for raw in [
         "127.0.0.1",

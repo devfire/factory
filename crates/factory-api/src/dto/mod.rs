@@ -1,5 +1,6 @@
 mod identity;
 mod llm;
+pub mod mcp;
 mod requests;
 mod responses;
 mod skills;
@@ -11,6 +12,12 @@ pub use llm::{
     DisconnectLlmProviderResponse, EnrollLlmProviderRequest, LlmProviderBindingResponse,
     LlmProviderListResponse, LlmProviderResponse, PatchLlmProviderRequest,
     ReplaceWorkflowLlmBindingsRequest, WorkflowLlmBindingsResponse, json_contains_nul,
+};
+pub use mcp::{
+    BindMcpServerRequest, ClearMcpOAuthResponse, CreateMcpServerRequest, DeleteMcpServerResponse,
+    McpBindingInput, McpBindingResponse, McpOAuthMetadataResponse, McpServerListResponse,
+    McpServerResponse, PatchMcpServerRequest, ReplaceWorkflowMcpBindingsRequest,
+    WorkflowMcpBindingsResponse,
 };
 pub use skills::{CreateSkillApiRequest, PatchSkillApiRequest, SkillListResponse, SkillResponse};
 

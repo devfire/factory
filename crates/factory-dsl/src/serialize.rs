@@ -86,6 +86,7 @@ fn prune_task_action(obj: &mut Map<String, Value>) {
     remove_if_str(obj, "workspace", "read_only");
     match kind.as_deref() {
         Some("omp_yolo") => {
+            remove_if_empty_array(obj, "mcp_servers");
             remove_if_null(obj, "output_schema");
             remove_if_str(obj, "network", "enabled");
             remove_if_empty_array(obj, "inputs");

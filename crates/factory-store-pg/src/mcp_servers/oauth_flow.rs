@@ -1,0 +1,87 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
+use factory_core::mcp::{
+    ConsumedMcpOAuthRequest, McpOAuthFlowStore, McpServerId, McpServerRecord, NewMcpOAuthRequest,
+    StoreMcpOAuthTokens,
+};
+use sqlx::FromRow;
+
+use crate::PgStore;
+use crate::db::{map_sqlx_err, purge_expired_rows};
+
+use super::{COLUMNS, McpServerRow, insert_audit_tx, metadata_json};
+
+#[async_trait]
+impl McpOAuthFlowStore for PgStore {
+    async fn create_mcp_oauth_request(&self, request: &NewMcpOAuthRequest) -> Result<(), StoreError> {
+        let m = &request.oauth_metadata;
+        sqlx::query(
+            "INSERT INTO mcp_oauth_auth_requests (state_sha256, code_verifier, mcp_server_id, tenant_id, user_id, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
+            .bind(&request.state_sha256).bind(&request.code_verifier).bind(request.mcp_server_id.0)
+            .bind(request.tenant_id).bind(request.user_id)
+            .bind(&m.issuer).bind(&m.resource).bind(&m.authorization_endpoint).bind(&m.token_endpoint)
+            .bind(&m.registration_endpoint).bind(&m.client_id).bind(&m.client_profile)
+            .bind(&m.token_endpoint_auth_method).bind(&m.scopes_requested).bind(request.expires_at)
+            .execute(&self.pool).await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn consume_mcp_oauth_request(&self, state_sha256: &str, now: DateTime<Utc>) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError> {
+        #[derive(FromRow)]
+        struct Row {
+            tenant_id: uuid::Uuid, mcp_server_id: uuid::Uuid, user_id: uuid::Uuid, code_verifier: String,
+            issuer: Option<String>, resource: Option<String>, authorization_endpoint: Option<String>,
+            token_endpoint: Option<String>, registration_endpoint: Option<String>, client_id: Option<String>,
+            client_profile: Option<String>, token_endpoint_auth_method: Option<String>, scopes_requested: Option<String>,
+        }
+        let row = sqlx::query_as::<_, Row>(
+            "WITH consumed AS (DELETE FROM mcp_oauth_auth_requests WHERE state_sha256=$1 AND expires_at>$2 \
+             RETURNING tenant_id, mcp_server_id, user_id, code_verifier, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested) \
+             SELECT c.tenant_id, c.mcp_server_id, c.user_id, c.code_verifier, c.issuer, c.resource, c.authorization_endpoint, c.token_endpoint, c.registration_endpoint, c.client_id, c.client_profile, c.token_endpoint_auth_method, c.scopes_requested \
+             FROM consumed c WHERE EXISTS (SELECT 1 FROM tenant_memberships m WHERE m.user_id=c.user_id AND m.tenant_id=c.tenant_id AND m.role IN ('owner','admin'))")
+            .bind(state_sha256).bind(now).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
+        Ok(row.map(|r| ConsumedMcpOAuthRequest {
+            tenant_id: r.tenant_id,
+            mcp_server_id: McpServerId(r.mcp_server_id),
+            user_id: r.user_id,
+            code_verifier: r.code_verifier,
+            oauth_metadata: factory_core::mcp::McpOAuthMetadata {
+                issuer: r.issuer, resource: r.resource, authorization_endpoint: r.authorization_endpoint,
+                token_endpoint: r.token_endpoint, registration_endpoint: r.registration_endpoint,
+                client_id: r.client_id, client_profile: r.client_profile,
+                token_endpoint_auth_method: r.token_endpoint_auth_method,
+                scopes_requested: r.scopes_requested, scopes_granted: None,
+            },
+        }))
+    }
+
+    async fn purge_expired_mcp_oauth_requests(&self, now: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+        purge_expired_rows(&self.pool, "mcp_oauth_auth_requests", "state_sha256", now, limit).await
+    }
+
+    async fn store_mcp_oauth_tokens(&self, auth: &AuthContext, id: McpServerId, tokens: &StoreMcpOAuthTokens, now: DateTime<Utc>) -> Result<McpServerRecord, StoreError> {
+        auth.require_admin("storing MCP OAuth tokens")?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let existing = sqlx::query_as::<_, McpServerRow>(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2 FOR UPDATE"))
+            .bind(auth.tenant_id).bind(id.0).fetch_optional(&mut *tx).await.map_err(map_sqlx_err)?
+            .ok_or(StoreError::McpServerNotFound(id.0))?;
+        let was_connected = existing.secret_encrypted.is_some();
+        let scopes = tokens.oauth_metadata.scopes_requested.clone()
+            .or_else(|| tokens.oauth_metadata.scopes_granted.clone());
+        let profile = tokens.oauth_metadata.client_profile.clone();
+        let row = sqlx::query_as::<_, McpServerRow>(&format!(
+            "UPDATE mcp_servers SET secret_encrypted=$3, key_id=$4, oauth_config_json=$5, oauth_scopes=COALESCE($6, oauth_scopes), \
+             oauth_client_profile=COALESCE($7, oauth_client_profile), token_expires_at=$8, has_refresh_token=$9, \
+             last_auth_error=NULL, refresh_lease_until=NULL, token_generation=token_generation+1, auth_status='connected', \
+             connected_by_user_id=$10, connected_at=$11, updated_at=$11 WHERE tenant_id=$1 AND id=$2 RETURNING {COLUMNS}"))
+            .bind(auth.tenant_id).bind(id.0).bind(&tokens.secret_encrypted).bind(&tokens.key_id)
+            .bind(metadata_json(Some(&tokens.oauth_metadata))?).bind(&scopes).bind(&profile)
+            .bind(tokens.token_expires_at).bind(tokens.has_refresh_token).bind(tokens.connected_by_user_id).bind(now)
+            .fetch_one(&mut *tx).await.map_err(map_sqlx_err)?;
+        insert_audit_tx(&mut tx, auth.tenant_id, Some(auth.user_id), Some(id.0), if was_connected { "oauth_relogin" } else { "oauth_connected" }, now).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_record()
+    }
+}

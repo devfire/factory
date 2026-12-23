@@ -70,6 +70,7 @@ fn test_output_limit() -> factory_core::model::OutputByteLimit {
 fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> HarnessRequest {
     HarnessRequest {
         llm_credentials: Vec::new(),
+        mcp_servers: Vec::new(),
         skills: Vec::new(),
         run_id: RunId::new(),
         task_id: TaskId::new(),
@@ -143,6 +144,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                     prompt: "say hi".to_owned(),
                     model: "anthropic/claude-sonnet-4-5".to_owned(),
                     llm_provider_ref: None,
+                    mcp_servers: Vec::new(),
                     skills: None,
                     max_cost_usd: CostUsd::from_usd_whole(5),
                     max_time: Duration::from_secs(120),

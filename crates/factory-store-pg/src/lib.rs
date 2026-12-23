@@ -9,6 +9,7 @@ mod llm_bindings;
 mod llm_oauth;
 mod llm_providers;
 mod maintenance;
+mod mcp_servers;
 mod mapping;
 mod queries;
 mod runs;
@@ -108,7 +109,7 @@ impl RunStore for PgStore {
         req: &CreateRunRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        self.create_run_idempotent_impl(auth, idempotency_key, req, &[], now)
+        self.create_run_idempotent_impl(auth, idempotency_key, req, &[], &[], now)
             .await
     }
 
@@ -120,7 +121,32 @@ impl RunStore for PgStore {
         llm_provider_ids: &[uuid::Uuid],
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        self.create_run_idempotent_impl(auth, idempotency_key, req, llm_provider_ids, now)
+        self.create_run_idempotent_impl(auth, idempotency_key, req, llm_provider_ids, &[], now)
+            .await
+    }
+
+    async fn create_run_idempotent_with_attachments(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateRunRequest,
+        llm_provider_ids: &[uuid::Uuid],
+        mcp_server_ids: &[uuid::Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+        self.create_run_idempotent_impl(auth, idempotency_key, req, llm_provider_ids, mcp_server_ids, now)
+            .await
+    }
+
+    async fn record_attempt_mcp_servers(
+        &self,
+        attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        servers: &[factory_core::mcp::ResolvedMcpServerRef],
+    ) -> Result<(), StoreError> {
+        self.record_attempt_mcp_servers_impl(attempt_id, task_id, lease_owner, lease_epoch, servers)
             .await
     }
 

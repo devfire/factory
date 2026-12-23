@@ -178,7 +178,8 @@ pub fn api_state_with_readiness(
         allowlist: test_allowlist(),
         workflow_store: store.clone(),
         skill_store: store.clone(),
-        llm_provider_store: store,
+        llm_provider_store: store.clone(),
+        mcp_store: store,
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new()
                 .register(Arc::new(

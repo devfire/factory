@@ -2,6 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
+pub use crate::mcp::{
+    MAX_MCP_SERVER_NAME_LEN, MAX_MCP_TOOL_NAME_LEN, McpServerRef, McpServerStepConfig,
+    is_valid_mcp_server_name, is_valid_mcp_tool_name, valid_mcp_tool_name,
+    validate_mcp_server_name,
+};
+
 /// Current supported workflow DSL schema version.
 pub const SUPPORTED_VERSION: &str = "1";
 
@@ -197,6 +203,10 @@ pub enum TaskAction {
         /// Skipped when unset so existing workflow canonical hashes remain unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skills: Option<Vec<String>>,
+        /// Explicit opt-in remote MCP servers for this step (default empty).
+        /// Skipped when empty so existing workflow canonical hashes remain unchanged.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mcp_servers: Vec<McpServerRef>,
         #[serde(default)]
         output_schema: Option<String>,
         #[serde(default)]

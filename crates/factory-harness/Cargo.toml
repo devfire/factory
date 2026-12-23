@@ -34,5 +34,9 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[features]
+test-support = []
+
 [dev-dependencies]
 wiremock.workspace = true
+factory-harness = { path = ".", features = ["test-support"] }

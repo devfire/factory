@@ -108,6 +108,7 @@ pub async fn build_task_harness_request(
         publish_revision_ref: prepared.publish_revision_ref,
         change_request: prepared.change_request,
         llm_credentials: Vec::new(),
+        mcp_servers: Vec::new(),
         skills: Vec::new(),
     })
 }
@@ -128,6 +129,7 @@ async fn prepare_omp_yolo_action(
         prompt,
         model,
         llm_provider_ref,
+        mcp_servers,
         skills,
         output_schema,
         workspace,
@@ -170,6 +172,7 @@ async fn prepare_omp_yolo_action(
             prompt: render_prompt_template(prompt, claimed),
             model: model.clone(),
             llm_provider_ref: llm_provider_ref.clone(),
+            mcp_servers: mcp_servers.clone(),
             skills: skills.clone(),
             max_cost_usd: remaining_budget,
             max_time: step_timeout,

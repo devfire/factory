@@ -94,6 +94,7 @@ mod tests {
             publish_revision_ref: None,
             change_request: None,
             llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
             skills: Vec::new(),
         };
         let cmd = build_bwrap_command(
@@ -107,6 +108,8 @@ mod tests {
                 out_dir: Path::new("/tmp/out"),
                 proxy_socket_host_path: Some(Path::new("/tmp/proxy.sock")),
                 models_yml_path: None,
+                mcp_json_path: None,
+                mcp_config_yml_path: None,
             },
         );
         let args: Vec<&str> = cmd

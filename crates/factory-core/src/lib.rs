@@ -54,6 +54,7 @@ macro_rules! db_enum {
 }
 
 pub mod dsl_exec;
+pub mod egress;
 pub mod error;
 pub mod events;
 pub mod forge;
@@ -64,6 +65,8 @@ pub mod llm_bedrock;
 pub mod llm_crypto;
 pub mod llm_enrollment;
 pub mod llm_provider;
+pub mod mcp;
+pub mod mcp_oauth;
 pub mod model;
 pub mod ports;
 pub mod skill;

@@ -2,6 +2,7 @@ mod dispatch;
 mod failure_report;
 mod lease;
 mod llm_credentials;
+mod mcp_credentials;
 mod outcome;
 mod output;
 mod task_exec;
@@ -76,6 +77,7 @@ pub(super) struct WorkerDeps {
     /// worker holds no decryption ring — stored-secret connections then
     /// resolve to nothing and tasks fail closed.
     pub(super) llm: Option<Arc<llm_credentials::LlmExecutionDeps>>,
+    pub(super) mcp: Option<Arc<mcp_credentials::McpExecutionDeps>>,
     /// Tenant skill store for resolving run skill snapshots at task
     /// start; `None` fails closed for tasks that request skills and
     /// mounts nothing for tasks that omit them.
@@ -104,9 +106,25 @@ impl Worker {
                 harness,
                 clock,
                 llm: None,
+                mcp: None,
                 skills: None,
             },
         }
+    }
+
+    /// Enables task-start MCP resolution/refresh (issue #106).
+    #[must_use]
+    pub fn with_mcp_execution(
+        mut self,
+        store: Arc<dyn crate::mcp::McpExecutionStore>,
+        ring: Option<Arc<crate::llm_crypto::SecretDecryptionRing>>,
+        refresher: Option<Arc<dyn crate::mcp_oauth::McpTokenRefresher>>,
+        operator_clients: Arc<crate::mcp_oauth::OperatorOAuthClientRegistry>,
+    ) -> Self {
+        self.deps.mcp = Some(Arc::new(mcp_credentials::McpExecutionDeps::new(
+            store, ring, refresher, operator_clients,
+        )));
+        self
     }
 
     /// Enables tenant skill resolution at task start from the run's
@@ -391,6 +409,12 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::SkillNotFound(_)
         | StoreError::SkillNameConflict { .. }
         | StoreError::InvalidSkill { .. }
+        | StoreError::McpServerNotFound(_)
+        | StoreError::McpServerNameConflict { .. }
+        | StoreError::InvalidMcpServer { .. }
+        | StoreError::McpServerNotConnected(_)
+        | StoreError::McpServerNotBound(_)
+        | StoreError::McpToolOutsideBindingCeiling { .. }
         | StoreError::Decode { .. } => false,
     }
 }

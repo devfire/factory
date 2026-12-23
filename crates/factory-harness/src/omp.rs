@@ -8,6 +8,7 @@ use std::time::Duration;
 /// discovery, followed by one `--skill <path>` per explicitly mounted
 /// tenant skill.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn build_omp_yolo_argv(
     omp_sandbox_path: &str,
     prompt: &str,
@@ -16,6 +17,7 @@ pub fn build_omp_yolo_argv(
     max_time: Duration,
     output_schema: Option<&str>,
     skill_paths: &[String],
+    mcp_server_names: &[String],
 ) -> Vec<String> {
     let mut argv = vec![
         omp_sandbox_path.to_owned(),
@@ -29,7 +31,11 @@ pub fn build_omp_yolo_argv(
         format!("--max-cost={max_cost_usd}"),
         format!("--max-time={}", max_time.as_secs().max(1)),
         format!("--model={model}"),
+        "--config=/home/sandbox/.omp/agent/factory-mcp-config.yml".to_owned(),
     ];
+    if !mcp_server_names.is_empty() {
+        argv.push(format!("--only-mcp={}", mcp_server_names.join(",")));
+    }
     for skill_path in skill_paths {
         argv.push("--skill".to_owned());
         argv.push(skill_path.clone());
@@ -359,6 +365,7 @@ mod tests {
             CostUsd::from_usd_whole(5),
             Duration::from_secs(300),
             None,
+            &[],
             &[],
         );
         let sep_pos = argv.iter().position(|a| a == "--").unwrap();

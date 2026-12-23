@@ -27,12 +27,13 @@ impl PgStore {
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         llm_provider_ids: &[uuid::Uuid],
+        mcp_server_ids: &[uuid::Uuid],
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
         let scope = format!("create_run:{}:{}", auth.tenant_id, auth.user_id);
-        // Include `llm_provider_ids`: reusing a key with different
-        // providers must be a 409 conflict, not a silent replay.
-        let fingerprint = fingerprint_json(&(req, llm_provider_ids))?;
+        // Include both id sets: reusing a key with different
+        // providers/servers must be a 409 conflict, not a silent replay.
+        let fingerprint = fingerprint_json(&(req, llm_provider_ids, mcp_server_ids))?;
         run_idempotent_tx(
             &self.pool,
             &scope,
@@ -152,6 +153,19 @@ impl PgStore {
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
+
+        self.resolve_and_snapshot_run_mcp_servers_tx(
+            tx,
+            &crate::mcp_servers::execution::RunMcpSnapshotParams {
+                auth,
+                workflow_id: workflow_id.map(|id| id.as_uuid()),
+                workflow: &workflow,
+                run_id: run_id.as_uuid(),
+                mcp_server_ids,
+                now,
+            },
+        )
+        .await?;
 
         self.insert_run_llm_providers_tx(
             tx,

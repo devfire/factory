@@ -1,0 +1,17 @@
+      <section class="table-card" aria-label="Add MCP server">
+        <div class="table-toolbar"><div class="detail-sub">Add Remote MCP Server</div></div>
+        <form method="post" action="/ui/mcp-servers" class="mcp-server-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <label>Name <input type="text" name="name" required maxlength="64" placeholder="github-mcp" /></label>
+          <label>Transport
+            <select name="transport"><option value="http">http</option><option value="sse">sse</option></select>
+          </label>
+          <label>Endpoint URL <input type="url" name="endpoint_url" required placeholder="https://example.com/mcp" /></label>
+          <label>Auth
+            <select name="auth_mode"><option value="oauth2">oauth2</option><option value="none">none</option></select>
+          </label>
+          <label>OAuth scopes (optional) <input type="text" name="oauth_scopes" placeholder="read" /></label>
+          <label>Operator profile (optional) <input type="text" name="oauth_client_profile" placeholder="github" /></label>
+          <button class="btn btn-primary" type="submit">Add Server</button>
+        </form>
+      </section>

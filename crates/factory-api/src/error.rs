@@ -260,6 +260,24 @@ impl ApiError {
                 format!("a skill named `{name}` already exists"),
             ),
             StoreError::InvalidSkill { reason } => Self::unprocessable(reason),
+            StoreError::McpServerNotFound(id) => {
+                Self::not_found(format!("MCP server {id} not found"))
+            }
+            StoreError::McpServerNameConflict { name } => Self::conflict(
+                "urn:factory:error:mcp-server-conflict",
+                "MCP Server Conflict",
+                format!("an MCP server named `{name}` already exists"),
+            ),
+            StoreError::InvalidMcpServer { reason } => Self::unprocessable(reason),
+            StoreError::McpServerNotConnected(id) => Self::unprocessable(format!(
+                "MCP server {id} is not connected"
+            )),
+            StoreError::McpServerNotBound(id) => Self::unprocessable(format!(
+                "MCP server {id} is not bound to this workflow"
+            )),
+            StoreError::McpToolOutsideBindingCeiling { tool } => Self::unprocessable(format!(
+                "tool `{tool}` is outside the workflow binding ceiling"
+            )),
             StoreError::Domain(domain_err) => Self::unprocessable(domain_err.to_string()),
             StoreError::Decode {
                 entity,

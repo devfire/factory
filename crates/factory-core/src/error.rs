@@ -100,6 +100,18 @@ pub enum StoreError {
     SkillNameConflict { name: String },
     #[error("invalid skill: {reason}")]
     InvalidSkill { reason: String },
+    #[error("MCP server {0} not found")]
+    McpServerNotFound(Uuid),
+    #[error("MCP server name `{name}` already exists")]
+    McpServerNameConflict { name: String },
+    #[error("invalid MCP server: {reason}")]
+    InvalidMcpServer { reason: String },
+    #[error("MCP server {0} is not connected")]
+    McpServerNotConnected(Uuid),
+    #[error("MCP server {0} is not bound to this workflow")]
+    McpServerNotBound(Uuid),
+    #[error("MCP tool `{tool}` is outside the workflow binding ceiling")]
+    McpToolOutsideBindingCeiling { tool: String },
     #[error("domain validation failed: {0}")]
     Domain(#[from] DomainError),
     #[error("storage row decode failed for {entity}: {message}")]

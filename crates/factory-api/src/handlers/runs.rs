@@ -74,13 +74,17 @@ pub async fn create_run(
     ApiJson(body): ApiJson<CreateRunApiRequest>,
 ) -> Result<Response, ApiError> {
     let llm_provider_ids = body.llm_provider_ids.clone();
+    let mcp_server_ids = body.mcp_server_ids.clone();
+    if mcp_server_ids.len() > 64 {
+        return Err(ApiError::unprocessable("mcp_server_ids exceeds max 64"));
+    }
     let domain_req = body.into_domain(state.config.allow_local_repos)?;
 
-    if !llm_provider_ids.is_empty() {
+    if !llm_provider_ids.is_empty() || !mcp_server_ids.is_empty() {
         use factory_core::model::RunWorkflowSource;
         if matches!(domain_req.workflow, RunWorkflowSource::Saved { .. }) {
             return Err(ApiError::unprocessable(
-                "llm_provider_ids is only valid on inline runs",
+                "llm_provider_ids/mcp_server_ids are only valid on inline runs",
             ));
         }
         // No pre-validation here: the PG store validates same-tenant /
@@ -93,11 +97,12 @@ pub async fn create_run(
 
     let outcome = state
         .run_store
-        .create_run_idempotent_with_llm_providers(
+        .create_run_idempotent_with_attachments(
             &auth,
             &key,
             &domain_req,
             &llm_provider_ids,
+            &mcp_server_ids,
             state.clock.now(),
         )
         .await?;

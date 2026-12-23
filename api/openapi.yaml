@@ -287,6 +287,229 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
       security:
       - bearer: []
+  /v1/mcp-servers:
+    get:
+      tags:
+      - mcp-servers
+      operationId: list_mcp_servers
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerListResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - mcp-servers
+      operationId: create_mcp_server
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMcpServerRequest"
+        required: true
+      responses:
+        "201":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/mcp-servers/{id}":
+    get:
+      tags:
+      - mcp-servers
+      operationId: get_mcp_server
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - mcp-servers
+      operationId: delete_mcp_server
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteMcpServerResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - mcp-servers
+      operationId: patch_mcp_server
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchMcpServerRequest"
+        required: true
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/mcp-servers/{id}/clear-oauth":
+    post:
+      tags:
+      - mcp-servers
+      operationId: clear_mcp_oauth
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClearMcpOAuthResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   /v1/me:
     get:
       tags:
@@ -1769,6 +1992,186 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
       security:
       - bearer: []
+  "/v1/workflows/{workflow_id}/mcp-servers":
+    get:
+      tags:
+      - mcp-servers
+      operationId: list_workflow_mcp_bindings
+      parameters:
+      - name: workflow_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowMcpBindingsResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    put:
+      tags:
+      - mcp-servers
+      operationId: replace_workflow_mcp_bindings
+      parameters:
+      - name: workflow_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplaceWorkflowMcpBindingsRequest"
+        required: true
+      responses:
+        "200":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowMcpBindingsResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/workflows/{workflow_id}/mcp-servers/{mcp_server_id}":
+    post:
+      tags:
+      - mcp-servers
+      operationId: bind_workflow_mcp_server
+      parameters:
+      - name: workflow_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: mcp_server_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BindMcpServerRequest"
+        required: true
+      responses:
+        "201":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpBindingResponse"
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - mcp-servers
+      operationId: unbind_workflow_mcp_server
+      parameters:
+      - name: workflow_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: mcp_server_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Unbound
+        "401":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: ""
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   "/v1/workflows/{workflow_id}/revisions":
     get:
       tags:
@@ -2067,6 +2470,51 @@ components:
         task_id:
           type: string
           format: uuid
+    BindMcpServerRequest:
+      type: object
+      properties:
+        allowed_tools:
+          type:
+          - array
+          - "null"
+          items:
+            type: string
+      additionalProperties: false
+    ClearMcpOAuthResponse:
+      type: object
+      required:
+      - cleared
+      - revoke_instruction
+      properties:
+        cleared:
+          type: boolean
+        revoke_instruction:
+          type: string
+    CreateMcpServerRequest:
+      type: object
+      required:
+      - name
+      - transport
+      - endpoint_url
+      - auth_mode
+      properties:
+        auth_mode:
+          type: string
+        endpoint_url:
+          type: string
+        name:
+          type: string
+        oauth_client_profile:
+          type:
+          - string
+          - "null"
+        oauth_scopes:
+          type:
+          - string
+          - "null"
+        transport:
+          type: string
+      additionalProperties: false
     CreateRunApiRequest:
       type: object
       description: Request body for `POST /v1/runs`.
@@ -2089,6 +2537,12 @@ components:
           description: |-
             Tenant LLM provider connections for an **inline** run (issue #52).
             Rejected on saved-workflow runs; validated same-tenant, ≤1 per kind.
+        mcp_server_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: Tenant MCP servers for an **inline** run (admin-gated in store).
         prompt:
           type: string
         repo_url:
@@ -2198,6 +2652,16 @@ components:
           feedback:
             type: string
       description: Request body for `POST /v1/runs/{run_id}/approvals/decision`.
+    DeleteMcpServerResponse:
+      type: object
+      required:
+      - deleted
+      - revoke_instruction
+      properties:
+        deleted:
+          type: boolean
+        revoke_instruction:
+          type: string
     DisconnectLlmProviderResponse:
       type: object
       description: |-
@@ -2410,6 +2874,171 @@ components:
         updated_at:
           type: string
           format: date-time
+    McpBindingInput:
+      type: object
+      required:
+      - mcp_server_id
+      properties:
+        allowed_tools:
+          type:
+          - array
+          - "null"
+          items:
+            type: string
+        mcp_server_id:
+          type: string
+          format: uuid
+      additionalProperties: false
+    McpBindingResponse:
+      type: object
+      required:
+      - workflow_id
+      - mcp_server_id
+      - name
+      properties:
+        allowed_tools:
+          type:
+          - array
+          - "null"
+          items:
+            type: string
+          description: "`None` = all tools (includes any current and future tools)."
+        mcp_server_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        workflow_id:
+          type: string
+          format: uuid
+    McpOAuthMetadataResponse:
+      type: object
+      properties:
+        authorization_endpoint:
+          type:
+          - string
+          - "null"
+        client_id:
+          type:
+          - string
+          - "null"
+        client_profile:
+          type:
+          - string
+          - "null"
+        issuer:
+          type:
+          - string
+          - "null"
+        registration_endpoint:
+          type:
+          - string
+          - "null"
+        resource:
+          type:
+          - string
+          - "null"
+        scopes_granted:
+          type:
+          - string
+          - "null"
+        scopes_requested:
+          type:
+          - string
+          - "null"
+        token_endpoint:
+          type:
+          - string
+          - "null"
+        token_endpoint_auth_method:
+          type:
+          - string
+          - "null"
+    McpServerListResponse:
+      type: object
+      required:
+      - mcp_servers
+      properties:
+        mcp_servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpServerResponse"
+    McpServerResponse:
+      type: object
+      description: Metadata view of one MCP server. Never carries token material or ciphertext.
+      required:
+      - id
+      - tenant_id
+      - name
+      - transport
+      - endpoint_url
+      - auth_mode
+      - auth_status
+      - has_refresh_token
+      - has_secret
+      - enabled
+      - created_at
+      - updated_at
+      properties:
+        auth_mode:
+          type: string
+        auth_status:
+          type: string
+        connected_by_user_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        created_by_user_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        enabled:
+          type: boolean
+        endpoint_url:
+          type: string
+        has_refresh_token:
+          type: boolean
+        has_secret:
+          type: boolean
+        id:
+          type: string
+          format: uuid
+        last_auth_error:
+          type:
+          - string
+          - "null"
+        name:
+          type: string
+        oauth_client_profile:
+          type:
+          - string
+          - "null"
+        oauth_metadata:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/McpOAuthMetadataResponse"
+        oauth_scopes:
+          type:
+          - string
+          - "null"
+        tenant_id:
+          type: string
+          format: uuid
+        token_expires_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        transport:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
     MeResponse:
       type: object
       description: "`GET /v1/me` response: the authenticated user, active tenant, and role."
@@ -2506,6 +3135,34 @@ components:
           format: int64
           description: Present-with-null clears the spend ceiling.
       additionalProperties: false
+    PatchMcpServerRequest:
+      type: object
+      properties:
+        enabled:
+          type:
+          - boolean
+          - "null"
+        endpoint_url:
+          type:
+          - string
+          - "null"
+        name:
+          type:
+          - string
+          - "null"
+        oauth_client_profile:
+          type:
+          - string
+          - "null"
+        oauth_scopes:
+          type:
+          - string
+          - "null"
+        transport:
+          type:
+          - string
+          - "null"
+      additionalProperties: false
     PatchSkillApiRequest:
       type: object
       description: |-
@@ -2584,6 +3241,16 @@ components:
           description: |-
             At most [`MAX_LLM_PROVIDER_IDS`] ids (unbounded lists are a
             resource-exhaustion vector: one query + row per id).
+      additionalProperties: false
+    ReplaceWorkflowMcpBindingsRequest:
+      type: object
+      required:
+      - bindings
+      properties:
+        bindings:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpBindingInput"
       additionalProperties: false
     RevokeSessionsResponse:
       type: object
@@ -3141,6 +3808,19 @@ components:
         workflow_id:
           type: string
           format: uuid
+    WorkflowMcpBindingsResponse:
+      type: object
+      required:
+      - workflow_id
+      - bindings
+      properties:
+        bindings:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpBindingResponse"
+        workflow_id:
+          type: string
+          format: uuid
     WorkflowResponse:
       type: object
       description: Wire representation of a saved `Workflow`.
@@ -3261,3 +3941,5 @@ tags:
   description: Per-tenant LLM provider connections, enrollment, and workflow bindings
 - name: skills
   description: Tenant-scoped Markdown skills mounted into omp tasks
+- name: mcp-servers
+  description: Per-tenant remote MCP servers, OAuth metadata, and workflow bindings

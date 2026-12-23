@@ -3,7 +3,10 @@ use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
-    CreateRunApiRequest, CreateSkillApiRequest, CreateWorkflowApiRequest,
+    BindMcpServerRequest, ClearMcpOAuthResponse, CreateMcpServerRequest, CreateRunApiRequest,
+    CreateSkillApiRequest, CreateWorkflowApiRequest, DeleteMcpServerResponse, McpBindingInput,
+    McpBindingResponse, McpOAuthMetadataResponse, McpServerListResponse, McpServerResponse,
+    PatchMcpServerRequest, ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
     CreateWorkflowRevisionApiRequest, DecideApprovalApiRequest, DisconnectLlmProviderResponse,
     EnrollLlmProviderRequest, EventListResponse, EventResponse, HealthResponse,
     JsonPreviewResponse, LlmProviderBindingResponse, LlmProviderListResponse, LlmProviderResponse,
@@ -101,6 +104,18 @@ impl Modify for SecurityAddon {
         MeResponse,
         RevokeSessionsResponse,
         MembershipAuditEventResponse,
+        McpServerResponse,
+        McpOAuthMetadataResponse,
+        McpServerListResponse,
+        CreateMcpServerRequest,
+        PatchMcpServerRequest,
+        ClearMcpOAuthResponse,
+        DeleteMcpServerResponse,
+        McpBindingResponse,
+        McpBindingInput,
+        WorkflowMcpBindingsResponse,
+        ReplaceWorkflowMcpBindingsRequest,
+        BindMcpServerRequest,
     )),
     tags(
         (name = "health", description = "Liveness/readiness probes and API specification"),
@@ -111,6 +126,7 @@ impl Modify for SecurityAddon {
         (name = "identity", description = "Authenticated caller identity (user, tenant, role)"),
         (name = "llm-providers", description = "Per-tenant LLM provider connections, enrollment, and workflow bindings"),
         (name = "skills", description = "Tenant-scoped Markdown skills mounted into omp tasks"),
+        (name = "mcp-servers", description = "Per-tenant remote MCP servers, OAuth metadata, and workflow bindings"),
     )
 )]
 pub struct ApiDoc;

@@ -1,5 +1,6 @@
 mod client_cmds;
 mod credentials;
+mod mcp_cmds;
 mod ops;
 mod workflow_cmds;
 
@@ -123,6 +124,25 @@ pub(crate) struct ServeArgs {
     /// Key id paired with `--secret-encryption-pubkey` (e.g. `v1`).
     #[arg(long, env = "FACTORY_SECRET_ENCRYPTION_KEY_ID")]
     pub secret_encryption_key_id: Option<String>,
+    /// Comma-separated private-network MCP hosts (host[:port], `*.suffix`
+    /// wildcards) allowed to resolve to RFC1918/CGNAT/ULA addresses (or
+    /// `FACTORY_MCP_PRIVATE_ALLOWLIST`). Loopback, link-local/cloud
+    /// metadata, unspecified, and multicast remain always blocked.
+    /// Never retire an HPKE private key from
+    /// `FACTORY_SECRET_DECRYPTION_KEYS` while any `mcp_servers` (or
+    /// `llm_providers`) row still references its `key_id`; relogin the
+    /// affected connections under the new serve public key first.
+    #[arg(long, env = "FACTORY_MCP_PRIVATE_ALLOWLIST", hide_env_values = true)]
+    pub mcp_private_allowlist: Option<String>,
+    /// Operator OAuth client profiles for MCP servers as a JSON array
+    /// (or `FACTORY_MCP_OAUTH_CLIENTS`), required for non-DCR providers
+    /// such as GitHub. Register the dedicated MCP OAuth App / GitHub App
+    /// with callback `https://<factory>/auth/mcp/callback` exactly —
+    /// separate from `FACTORY_GITHUB_CLIENT_ID`/`SECRET` identity login
+    /// (`/auth/github/callback`). Client secrets stay in process memory
+    /// only and are never persisted. Set on both `serve` and `worker`.
+    #[arg(long, env = "FACTORY_MCP_OAUTH_CLIENTS", hide = true, hide_env_values = true)]
+    pub mcp_oauth_clients: Option<SecretString>,
 }
 
 #[derive(Debug, Args)]
@@ -173,8 +193,24 @@ pub(crate) struct WorkerArgs {
         hide_env_values = true
     )]
     pub secret_decryption_keys: Option<SecretString>,
+    /// Worker-side copy of `FACTORY_MCP_PRIVATE_ALLOWLIST` (see
+    /// `serve --mcp-private-allowlist`); named with the `worker-` prefix
+    /// so `factory dev` can flatten both arg sets. Never retire an HPKE
+    /// private key from `FACTORY_SECRET_DECRYPTION_KEYS` while any
+    /// `mcp_servers` row still references its `key_id`.
+    #[arg(id = "worker_mcp_private_allowlist", long = "worker-mcp-private-allowlist", env = "FACTORY_MCP_PRIVATE_ALLOWLIST", hide_env_values = true)]
+    pub mcp_private_allowlist: Option<String>,
+    /// Worker-side copy of `FACTORY_MCP_OAUTH_CLIENTS` (see
+    /// `serve --mcp-oauth-clients`, hidden there); supplies confidential
+    /// client secrets for worker token refresh. Secrets stay in process
+    /// memory only. Named with the `worker-` prefix for `factory dev`.
+    #[arg(id = "worker_mcp_oauth_clients", long = "worker-mcp-oauth-clients", env = "FACTORY_MCP_OAUTH_CLIENTS", hide = true, hide_env_values = true)]
+    pub mcp_oauth_clients: Option<SecretString>,
 }
 
+// CLI parsed once at startup; variant size is irrelevant and boxing the
+// flattened clap arg structs would churn every destructuring site.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Run embedded PostgreSQL schema migrations (requires `DATABASE_URL`).
@@ -295,6 +331,16 @@ enum Commands {
         #[command(subcommand)]
         command: workflow_cmds::WorkflowCommand,
     },
+    /// Manage tenant remote MCP servers via the control-plane API
+    /// (tenant admin for mutations). MCP OAuth Apps must register
+    /// `https://<factory>/auth/mcp/callback` exactly — a dedicated app,
+    /// separate from `FACTORY_GITHUB_CLIENT_*` identity login.
+    Mcp {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: mcp_cmds::McpCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -406,6 +452,7 @@ async fn main() -> Result<()> {
         },
         Commands::Validate { file } => client_cmds::cmd_validate(&file),
         Commands::Workflow { api, command } => workflow_cmds::cmd_workflow(&api, command).await,
+        Commands::Mcp { api, command } => mcp_cmds::cmd_mcp(&api, command).await,
     }
 }
 

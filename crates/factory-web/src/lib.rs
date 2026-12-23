@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod llm_auth;
+pub mod mcp_auth;
 mod middleware;
 pub mod oauth;
 pub mod origin;
@@ -55,6 +56,29 @@ pub fn mount_web_and_metrics(
     metrics_handle: Option<PrometheusHandle>,
     cancel: CancellationToken,
 ) -> Router {
+    mount_web_and_metrics_with_mcp_oauth(
+        api_router,
+        api_state,
+        event_bus,
+        metrics_handle,
+        cancel,
+        None,
+    )
+}
+
+/// Like [`mount_web_and_metrics`], but with the tenant OAuth flow store
+/// wired so `/auth/mcp/*` browser connect/callback routes are live instead
+/// of refusing with 503. Composition roots holding a store that implements
+/// both MCP ports (e.g. `PgStore`) must use this variant.
+#[allow(clippy::too_many_lines)]
+pub fn mount_web_and_metrics_with_mcp_oauth(
+    api_router: Router,
+    api_state: ApiState,
+    event_bus: Arc<dyn EventBus>,
+    metrics_handle: Option<PrometheusHandle>,
+    cancel: CancellationToken,
+    mcp_oauth_flow_store: Option<Arc<dyn factory_core::mcp::McpOAuthFlowStore>>,
+) -> Router {
     let auth_state = auth::AuthState {
         identity_store: Arc::clone(&api_state.identity_store),
         identity_provider: Arc::clone(&api_state.identity_provider),
@@ -62,6 +86,10 @@ pub fn mount_web_and_metrics(
         clock: Arc::clone(&api_state.clock),
         llm_provider_store: Some(Arc::clone(&api_state.llm_provider_store)),
         llm_enrollments: Arc::clone(&api_state.llm_enrollments),
+        mcp_admin_store: Some(Arc::clone(&api_state.mcp_store)),
+        mcp_oauth_flow_store,
+        mcp_operator_clients: crate::mcp_auth::registry_from_env(),
+        mcp_oauth_engine: crate::mcp_auth::default_engine(crate::mcp_auth::registry_from_env()),
         secret_sealer: api_state.secret_sealer.clone(),
         trusted_proxy_cidrs: Arc::new(api_state.config.trusted_proxy_cidrs.clone()),
         public_base_url: api_state.config.public_base_url.clone(),
@@ -150,6 +178,8 @@ pub fn mount_web_and_metrics(
                         post(llm_auth::relogin),
                     )
                     .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
+                    .route("/auth/mcp/{id}/connect", post(mcp_auth::connect))
+                    .route("/auth/mcp/callback", get(mcp_auth::callback))
                     .route(
                         "/ui/app.css",
                         css_asset(include_str!("../templates/app.css")),
@@ -218,6 +248,27 @@ pub fn mount_web_and_metrics(
                     post(ui::delete_workflow),
                 )
                 .route("/ui/llm-providers", get(ui::list_llm_providers))
+                .route(
+                    "/ui/mcp-servers",
+                    get(ui::list_mcp_servers).post(ui::create_mcp_server),
+                )
+                .route(
+                    "/ui/mcp-servers/{id}/enabled",
+                    post(ui::set_mcp_server_enabled),
+                )
+                .route(
+                    "/ui/mcp-servers/{id}/clear-oauth",
+                    post(ui::clear_mcp_oauth),
+                )
+                .route("/ui/mcp-servers/{id}/delete", post(ui::delete_mcp_server))
+                .route(
+                    "/ui/workflows/{workflow_id}/mcp-servers/{server_id}/bind",
+                    post(ui::bind_workflow_mcp),
+                )
+                .route(
+                    "/ui/workflows/{workflow_id}/mcp-servers/{server_id}/unbind",
+                    post(ui::unbind_workflow_mcp),
+                )
                 .route(
                     "/ui/llm-providers/{id}/disconnect",
                     post(ui::disconnect_llm_provider),
@@ -430,6 +481,12 @@ mod tests {
             clock,
             llm_provider_store: None,
             llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
+            mcp_admin_store: None,
+            mcp_oauth_flow_store: None,
+            mcp_operator_clients: Arc::new(
+                factory_core::mcp_oauth::OperatorOAuthClientRegistry::empty(),
+            ),
+            mcp_oauth_engine: None,
             secret_sealer: None,
             trusted_proxy_cidrs: Arc::new(Vec::new()),
             public_base_url: None,

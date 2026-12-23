@@ -1,6 +1,7 @@
 use crate::ast::{
-    ChoiceCondition, ChoiceState, FACTORY_MAX_OUTPUT_BYTES, OutputByteLimit, PassState,
-    SUPPORTED_VERSION, StateDef, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
+    ChoiceCondition, ChoiceState, FACTORY_MAX_OUTPUT_BYTES, McpServerRef, NetworkPolicy,
+    OutputByteLimit, PassState, SUPPORTED_VERSION, StateDef, TaskAction, TaskState,
+    WaitForApprovalState, WorkflowDef,
 };
 use crate::error::DslError;
 use std::collections::{BTreeSet, VecDeque};
@@ -24,6 +25,70 @@ pub const MAX_BRANCH_NAME_LEN: usize = 256;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 256;
 /// Maximum number of skill names one `omp_yolo` task may reference.
 pub const MAX_TASK_SKILLS: usize = 64;
+/// Maximum number of MCP servers one `omp_yolo` task may reference.
+pub const MAX_TASK_MCP_SERVERS: usize = 16;
+/// Maximum number of tool names in one MCP server's `allowed_tools`.
+pub const MAX_MCP_ALLOWED_TOOLS: usize = 128;
+
+/// Validates the `mcp_servers` list of an `omp_yolo` step, appending issues.
+pub fn validate_task_mcp_servers(
+    state_name: &str,
+    mcp_servers: &[McpServerRef],
+    network: NetworkPolicy,
+    issues: &mut Vec<String>,
+) {
+    if mcp_servers.len() > MAX_TASK_MCP_SERVERS {
+        issues.push(format!(
+            "state `{state_name}`: omp_yolo.mcp_servers has {} entries (maximum {MAX_TASK_MCP_SERVERS})",
+            mcp_servers.len()
+        ));
+    }
+    if !mcp_servers.is_empty() && network == NetworkPolicy::Disabled {
+        issues.push(format!(
+            "state `{state_name}`: omp_yolo.mcp_servers requires network: enabled (remote MCP servers are unreachable with network: disabled)"
+        ));
+    }
+    let mut seen_servers = BTreeSet::new();
+    for server in mcp_servers {
+        let name = server.name();
+        if !crate::mcp::validate_mcp_server_name(name) {
+            issues.push(format!(
+                "state `{state_name}`: omp_yolo.mcp_servers server name `{name}` is not a valid MCP server name"
+            ));
+        }
+        if !seen_servers.insert(name.to_owned()) {
+            issues.push(format!(
+                "state `{state_name}`: omp_yolo.mcp_servers has duplicate server name `{name}`"
+            ));
+        }
+        if let Some(tools) = server.allowed_tools() {
+            if tools.is_empty() {
+                issues.push(format!(
+                    "state `{state_name}`: omp_yolo.mcp_servers server `{name}` allowed_tools must not be empty (omit it to inherit the binding ceiling)"
+                ));
+            }
+            if tools.len() > MAX_MCP_ALLOWED_TOOLS {
+                issues.push(format!(
+                    "state `{state_name}`: omp_yolo.mcp_servers server `{name}` allowed_tools has {} entries (maximum {MAX_MCP_ALLOWED_TOOLS})",
+                    tools.len()
+                ));
+            }
+            let mut seen_tools = BTreeSet::new();
+            for tool in tools {
+                if !crate::mcp::valid_mcp_tool_name(tool) {
+                    issues.push(format!(
+                        "state `{state_name}`: omp_yolo.mcp_servers server `{name}` allowed_tools entry `{tool}` is not a valid MCP tool name"
+                    ));
+                }
+                if !seen_tools.insert(tool.clone()) {
+                    issues.push(format!(
+                        "state `{state_name}`: omp_yolo.mcp_servers server `{name}` allowed_tools has duplicate tool `{tool}`"
+                    ));
+                }
+            }
+        }
+    }
+}
 
 /// Returns whether `s` is a valid git branch name accepted by both DSL
 /// validation and the runtime forge broker (matching `git check-ref-format`).
@@ -409,11 +474,14 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
             model,
             llm_provider_ref,
             skills,
+            mcp_servers,
+            network,
             output_schema,
             inputs,
             outputs,
             ..
         } => {
+            validate_task_mcp_servers(name, mcp_servers, *network, issues);
             validate_text(name, "omp_yolo.prompt", prompt, issues);
             validate_text(name, "omp_yolo.model", model, issues);
             if explicit_model_provider(model).is_none() {

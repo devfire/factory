@@ -429,6 +429,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         workflow_store: inner.clone(),
         skill_store: inner.clone(),
         llm_provider_store: inner.clone(),
+        mcp_store: inner.clone(),
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new(),
         ),
@@ -482,7 +483,8 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         allowlist: common::test_allowlist(),
         workflow_store: inner.clone(),
         skill_store: inner.clone(),
-        llm_provider_store: inner,
+        llm_provider_store: inner.clone(),
+        mcp_store: inner,
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new(),
         ),
@@ -577,6 +579,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         workflow_name: Some("walking-skeleton".to_owned()),
         workflow_yaml: Some(include_str!("../../../examples/walking-skeleton.yaml").to_owned()),
         llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
         verify_command: vec![],
         limits: None,
     };
@@ -655,6 +658,7 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
         workflow_name: Some("walking-skeleton".to_owned()),
         workflow_yaml: Some(include_str!("../../../examples/walking-skeleton.yaml").to_owned()),
         llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
         verify_command: vec![],
         limits: None,
     };

@@ -1,0 +1,402 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::Extension;
+use axum::http::{Request, StatusCode, header};
+use axum::routing::{get, post};
+use chrono::{DateTime, TimeZone, Utc};
+use factory_api::auth::{LoginAllowlist, hash_session_token};
+use factory_api::github::GithubProvider;
+use factory_api::mcp_oauth_client::ExchangedTokens;
+use factory_api::{ApiConfig, ApiState, ReadinessCheck};
+use factory_core::error::StoreError;
+use factory_core::identity::{
+    AuthContext, AuthenticatedIdentity, ExternalIdentity, IdentityError, IdentityProvider,
+    IdentityStore, NewSession, ProviderKind, SessionKind, TenantRole,
+};
+use factory_core::identity_memory::InMemoryIdentityStore;
+use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
+use factory_core::llm_crypto::{SecretDecryptionRing, SecretEncryption, canonical_mcp_aad, generate_keypair};
+use factory_core::llm_provider::LlmEnrollmentRegistry;
+use factory_core::mcp::{
+    ConsumedMcpOAuthRequest, McpAdminStore, McpAuthMode, McpAuthStatus, McpEndpointUrl,
+    McpOAuthFlowStore, McpOAuthMetadata, McpOAuthSecretBundle, McpServerId, McpServerName,
+    McpServerPatch, McpServerRecord, McpTransport, NewMcpOAuthRequest, NewMcpServer,
+    StoreMcpOAuthTokens, WorkflowMcpBinding,
+};
+use factory_core::mcp_oauth::OperatorOAuthClientRegistry;
+use factory_core::model::{
+    CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
+    UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
+    WorkflowRevisionSummary, WorkflowRun,
+};
+use factory_core::ports::{Clock, WorkflowStore};
+use factory_store_pg::PgStore;
+use secrecy::{ExposeSecret, SecretString};
+use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use url::Url;
+use uuid::Uuid;
+
+use factory_web::auth::{AuthState, CsrfToken, csrf_token_for};
+use factory_web::mcp_auth::{McpOAuthEngine, ResolvedMcpOAuth};
+use factory_web::ui::mcp_servers::auth_status_copy;
+use factory_web::{WebState, mcp_auth, ui};
+
+const BROWSER: &str = "mcp-admin-browser-token-123456";
+const PROFILE_SECRET: &str = "profile-secret-xyz";
+const ACCESS: &str = "access-secret-xyz";
+
+fn now() -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap() }
+struct FixedClock;
+impl Clock for FixedClock { fn now(&self) -> DateTime<Utc> { now() } }
+struct ReadyNow;
+#[async_trait]
+impl ReadinessCheck for ReadyNow { async fn check_ready(&self) -> Result<(), StoreError> { Ok(()) } }
+struct FakeProvider;
+#[async_trait]
+impl IdentityProvider for FakeProvider {
+    fn kind(&self) -> ProviderKind { ProviderKind::Github }
+    fn authorize_url(&self, _s: &str, _c: &str) -> Url { Url::parse("https://github.com/login/oauth/authorize").unwrap() }
+    async fn authenticate(&self, _c: &str, _v: &str) -> Result<AuthenticatedIdentity, IdentityError> { Err(IdentityError::ExchangeFailed) }
+}
+
+#[derive(Default)]
+struct FakeMcp {
+    servers: Mutex<HashMap<Uuid, McpServerRecord>>,
+    bindings: Mutex<Vec<WorkflowMcpBinding>>,
+    requests: Mutex<HashMap<String, NewMcpOAuthRequest>>,
+    admins: Mutex<HashSet<Uuid>>,
+    stored: Mutex<Option<StoreMcpOAuthTokens>>,
+}
+impl FakeMcp {
+    fn insert(&self, r: McpServerRecord) { self.servers.lock().unwrap().insert(r.id.0, r); }
+}
+fn record(auth: &AuthContext, name: &str, has_refresh: bool) -> McpServerRecord {
+    McpServerRecord {
+        id: McpServerId::new(), tenant_id: auth.tenant_id,
+        name: McpServerName::parse(name).unwrap_or_else(|_| McpServerName::parse("github-mcp").unwrap()),
+        transport: McpTransport::Http,
+        endpoint_url: McpEndpointUrl::parse("https://example.com/mcp").unwrap(),
+        auth_mode: McpAuthMode::OAuth2, auth_status: McpAuthStatus::Connected,
+        oauth_metadata: None, oauth_scopes: None, oauth_client_profile: Some("github".to_owned()),
+        secret_encrypted: Some(vec![9]), key_id: Some("v1".to_owned()),
+        token_expires_at: Some(now() + chrono::Duration::hours(8)), has_refresh_token: has_refresh,
+        token_generation: 1, refresh_lease_until: None, last_auth_error: Some("<script>alert(1)</script>".to_owned()),
+        enabled: true, connected_by_user_id: Some(auth.user_id), created_by_user_id: Some(auth.user_id),
+        connected_at: Some(now()), created_at: now(), updated_at: now(),
+    }
+}
+#[async_trait]
+impl McpAdminStore for FakeMcp {
+    async fn create_mcp_server(&self, auth: &AuthContext, new: &NewMcpServer, _n: DateTime<Utc>) -> Result<McpServerRecord, StoreError> {
+        let mut r = record(auth, new.name.as_str(), false);
+        r.id = new.id; r.transport = new.transport; r.endpoint_url = new.endpoint_url.clone();
+        r.auth_mode = new.auth_mode; r.auth_status = McpAuthStatus::PendingAuth;
+        self.insert(r.clone()); Ok(r)
+    }
+    async fn get_mcp_server(&self, auth: &AuthContext, id: McpServerId) -> Result<Option<McpServerRecord>, StoreError> {
+        Ok(self.servers.lock().unwrap().values().find(|r| r.id == id && r.tenant_id == auth.tenant_id).cloned())
+    }
+    async fn get_mcp_server_by_name(&self, auth: &AuthContext, name: &str) -> Result<Option<McpServerRecord>, StoreError> {
+        Ok(self.servers.lock().unwrap().values().find(|r| r.name.as_str() == name && r.tenant_id == auth.tenant_id).cloned())
+    }
+    async fn list_mcp_servers(&self, auth: &AuthContext) -> Result<Vec<McpServerRecord>, StoreError> {
+        let mut v: Vec<_> = self.servers.lock().unwrap().values().filter(|r| r.tenant_id == auth.tenant_id).cloned().collect();
+        v.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str())); Ok(v)
+    }
+    async fn patch_mcp_server(&self, auth: &AuthContext, id: McpServerId, patch: &McpServerPatch, _n: DateTime<Utc>) -> Result<McpServerRecord, StoreError> {
+        let mut g = self.servers.lock().unwrap();
+        let r = g.values_mut().find(|r| r.id == id && r.tenant_id == auth.tenant_id).ok_or(StoreError::McpServerNotFound(id.0))?;
+        if let Some(v) = patch.enabled { r.enabled = v; }
+        Ok(r.clone())
+    }
+    async fn delete_mcp_server(&self, _a: &AuthContext, id: McpServerId, _n: DateTime<Utc>) -> Result<bool, StoreError> { Ok(self.servers.lock().unwrap().remove(&id.0).is_some()) }
+    async fn clear_mcp_oauth_tokens(&self, _a: &AuthContext, id: McpServerId, _n: DateTime<Utc>) -> Result<(), StoreError> {
+        if let Some(r) = self.servers.lock().unwrap().get_mut(&id.0) { r.secret_encrypted = None; r.auth_status = McpAuthStatus::PendingAuth; }
+        Ok(())
+    }
+    async fn list_workflow_mcp_bindings(&self, _a: &AuthContext, wf: Uuid) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+        Ok(self.bindings.lock().unwrap().iter().filter(|b| b.workflow_id == wf).cloned().collect())
+    }
+    async fn bind_workflow_mcp_server(&self, auth: &AuthContext, wf: Uuid, sid: McpServerId, tools: Option<Vec<String>>, _n: DateTime<Utc>) -> Result<WorkflowMcpBinding, StoreError> {
+        factory_core::mcp::validate_binding_ceiling(tools.as_deref())?;
+        let name = self.get_mcp_server(auth, sid).await?.ok_or(StoreError::McpServerNotFound(sid.0))?.name.as_str().to_owned();
+        let b = WorkflowMcpBinding { workflow_id: wf, mcp_server_id: sid, name, allowed_tools: tools };
+        self.bindings.lock().unwrap().push(b.clone()); Ok(b)
+    }
+    async fn unbind_workflow_mcp_server(&self, _a: &AuthContext, wf: Uuid, sid: McpServerId, _n: DateTime<Utc>) -> Result<bool, StoreError> {
+        let mut g = self.bindings.lock().unwrap(); let before = g.len(); g.retain(|b| !(b.workflow_id == wf && b.mcp_server_id == sid)); Ok(g.len() != before)
+    }
+    async fn replace_workflow_mcp_bindings(&self, _a: &AuthContext, wf: Uuid, bindings: &[WorkflowMcpBinding], _n: DateTime<Utc>) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+        let mut g = self.bindings.lock().unwrap(); g.retain(|b| b.workflow_id != wf); g.extend(bindings.iter().cloned()); Ok(bindings.to_vec())
+    }
+}
+#[async_trait]
+impl McpOAuthFlowStore for FakeMcp {
+    async fn create_mcp_oauth_request(&self, req: &NewMcpOAuthRequest) -> Result<(), StoreError> {
+        self.requests.lock().unwrap().insert(req.state_sha256.clone(), req.clone()); Ok(())
+    }
+    async fn consume_mcp_oauth_request(&self, hash: &str, now_: DateTime<Utc>) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError> {
+        let req = self.requests.lock().unwrap().remove(hash);
+        let Some(req) = req.filter(|r| r.expires_at > now_) else { return Ok(None) };
+        if !self.admins.lock().unwrap().contains(&req.user_id) { return Ok(None); }
+        Ok(Some(ConsumedMcpOAuthRequest { tenant_id: req.tenant_id, mcp_server_id: req.mcp_server_id, user_id: req.user_id, code_verifier: req.code_verifier, oauth_metadata: req.oauth_metadata }))
+    }
+    async fn purge_expired_mcp_oauth_requests(&self, _n: DateTime<Utc>, _l: u32) -> Result<u64, StoreError> { Ok(0) }
+    async fn store_mcp_oauth_tokens(&self, auth: &AuthContext, id: McpServerId, tokens: &StoreMcpOAuthTokens, _n: DateTime<Utc>) -> Result<McpServerRecord, StoreError> {
+        *self.stored.lock().unwrap() = Some(tokens.clone());
+        let mut g = self.servers.lock().unwrap();
+        let r = g.values_mut().find(|r| r.id == id && r.tenant_id == auth.tenant_id).ok_or(StoreError::McpServerNotFound(id.0))?;
+        r.secret_encrypted = Some(tokens.secret_encrypted.clone()); r.key_id = Some(tokens.key_id.clone());
+        r.has_refresh_token = tokens.has_refresh_token; r.token_expires_at = tokens.token_expires_at;
+        r.auth_status = McpAuthStatus::Connected; r.connected_by_user_id = Some(tokens.connected_by_user_id);
+        Ok(r.clone())
+    }
+}
+struct FakeEngine {
+    seen_secret: Mutex<Option<String>>,
+    seen_scope_meta: Mutex<Option<McpOAuthMetadata>>,
+}
+#[async_trait]
+impl McpOAuthEngine for FakeEngine {
+    async fn resolve_plan(&self, server: &McpServerRecord, _cb: &str) -> Result<ResolvedMcpOAuth, String> {
+        let meta = McpOAuthMetadata {
+            issuer: Some("https://github.com/login/oauth".to_owned()),
+            resource: Some(server.endpoint_url.to_string()),
+            authorization_endpoint: Some("https://auth.example/authorize".to_owned()),
+            token_endpoint: Some("https://auth.example/token".to_owned()),
+            registration_endpoint: None,
+            client_id: Some("cid".to_owned()),
+            client_profile: Some("github".to_owned()),
+            token_endpoint_auth_method: Some("client_secret_post".to_owned()),
+            // send_scopes=false profile: scope must be omitted entirely.
+            scopes_requested: None,
+            scopes_granted: None,
+        };
+        *self.seen_scope_meta.lock().unwrap() = Some(meta.clone());
+        Ok(ResolvedMcpOAuth { metadata: meta, authorization_endpoint: "https://auth.example/authorize".to_owned() })
+    }
+    async fn exchange(&self, _m: &McpOAuthMetadata, _code: &str, _redir: &str, _ver: &str, secret: Option<&SecretString>) -> Result<ExchangedTokens, String> {
+        *self.seen_secret.lock().unwrap() = secret.map(|s| s.expose_secret().to_owned());
+        Ok(ExchangedTokens {
+            access_token: SecretString::from(ACCESS),
+            refresh_token: None,
+            token_expires_at: Some(now() + chrono::Duration::hours(8)),
+            scopes_granted: None,
+        })
+    }
+}
+
+struct FakeWorkflowStore {
+    detail: WorkflowDetail,
+}
+#[async_trait]
+impl WorkflowStore for FakeWorkflowStore {
+    async fn create_workflow_idempotent(&self, _: &AuthContext, _: &IdempotencyKey, _: &CreateWorkflowRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError> { unimplemented!() }
+    async fn create_workflow_revision_idempotent(&self, _: &AuthContext, _: WorkflowId, _: &IdempotencyKey, _: &CreateWorkflowRevisionRequest, _: DateTime<Utc>) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError> { unimplemented!() }
+    async fn update_workflow_metadata(&self, _: &AuthContext, _: WorkflowId, _: &UpdateWorkflowMetadataRequest, _: DateTime<Utc>) -> Result<Workflow, StoreError> { unimplemented!() }
+    async fn archive_workflow(&self, _: &AuthContext, _: WorkflowId, _: DateTime<Utc>) -> Result<(), StoreError> { unimplemented!() }
+    async fn get_workflow(&self, _: &AuthContext, _: WorkflowId) -> Result<WorkflowDetail, StoreError> { Ok(self.detail.clone()) }
+    async fn list_workflows(&self, _: &AuthContext, _: Option<&str>, _: u32) -> Result<Vec<Workflow>, StoreError> { Ok(vec![self.detail.workflow.clone()]) }
+    async fn list_workflow_revisions(&self, _: &AuthContext, _: WorkflowId, _: u32) -> Result<Vec<WorkflowRevisionSummary>, StoreError> { Ok(Vec::new()) }
+    async fn get_workflow_revision(&self, _: &AuthContext, _: WorkflowId, _: u32) -> Result<WorkflowRevision, StoreError> { Ok(self.detail.revision.clone()) }
+    async fn list_runs_for_workflow(&self, _: &AuthContext, _: WorkflowId, _: u32) -> Result<Vec<WorkflowRun>, StoreError> { Ok(Vec::new()) }
+}
+
+struct Setup {
+    auth_state: AuthState,
+    fake: Arc<FakeMcp>,
+    engine: Arc<FakeEngine>,
+    ctx: AuthContext,
+    server_id: McpServerId,
+    private_key: String,
+}
+
+async fn setup() -> Setup {
+    let identity = Arc::new(InMemoryIdentityStore::new());
+    let outcome = identity.sync_login("github", &ExternalIdentity { subject: "111".to_owned(), login: "alice".to_owned(), email: None }, &[], now()).await.unwrap();
+    identity.create_session(&NewSession {
+        token_sha256: hash_session_token(BROWSER), user_id: outcome.user_id,
+        tenant_id: outcome.personal_tenant_id, kind: SessionKind::Browser,
+        expires_at: now() + chrono::Duration::days(30), created_at: now(),
+    }).await.unwrap();
+    let ctx = AuthContext { user_id: outcome.user_id, tenant_id: outcome.personal_tenant_id, tenant_slug: "github-user-111".to_owned(), role: TenantRole::Owner, login: "alice".to_owned() };
+    let fake = Arc::new(FakeMcp::default());
+    fake.admins.lock().unwrap().insert(ctx.user_id);
+    // XSS name cannot go through McpServerName validation, so insert via a
+    // record whose name is set from a raw-valid name then mutated in the map
+    // is not possible; use error field + endpoint for XSS assertions instead.
+    let mut rec = record(&ctx, "github-mcp", false);
+    rec.auth_status = McpAuthStatus::Connected;
+    let server_id = rec.id;
+    fake.insert(rec);
+    let (pubkey, private_key) = generate_keypair();
+    let sealer = SecretEncryption::from_base64("v1", &pubkey).unwrap();
+    let registry = Arc::new(OperatorOAuthClientRegistry::parse(&serde_json::json!([{
+        "profile": "github", "issuer": "https://github.com/login/oauth",
+        "authorization_endpoint": "https://auth.example/authorize", "token_endpoint": "https://auth.example/token",
+        "client_id": "cid", "client_secret": PROFILE_SECRET, "token_endpoint_auth_method": "client_secret_post", "send_scopes": false
+    }]).to_string()).unwrap());
+    let engine = Arc::new(FakeEngine { seen_secret: Mutex::new(None), seen_scope_meta: Mutex::new(None) });
+    let auth_state = AuthState {
+        identity_store: identity, identity_provider: Arc::new(FakeProvider),
+        allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+        clock: Arc::new(FixedClock), llm_provider_store: None,
+        llm_enrollments: Arc::new(LlmEnrollmentRegistry::new()),
+        mcp_admin_store: Some(fake.clone()), mcp_oauth_flow_store: Some(fake.clone()),
+        mcp_operator_clients: registry, mcp_oauth_engine: Some(engine.clone()),
+        secret_sealer: Some(sealer), trusted_proxy_cidrs: Arc::new(Vec::new()), public_base_url: None,
+    };
+    Setup { auth_state, fake, engine, ctx, server_id, private_key: private_key.expose_secret().to_owned() }
+}
+
+fn csrf() -> String { csrf_token_for(hash_session_token(BROWSER).as_str()) }
+
+async fn req(router: &axum::Router, method: &str, uri: &str, cookie: Option<String>, body: Option<String>) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie { b = b.header(header::COOKIE, c); }
+    let body = match body { Some(v) => { b = b.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"); Body::from(v) } None => Body::empty() };
+    let resp = router.clone().oneshot(b.body(body).unwrap()).await.unwrap();
+    let status = resp.status(); let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn state_cookie(headers: &axum::http::HeaderMap) -> String {
+    let raw = headers.get_all(header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()).find(|v| v.starts_with("factory_oauth_state=")).expect("state cookie");
+    raw.trim_start_matches("factory_oauth_state=").split(';').next().unwrap().to_owned()
+}
+fn auth_router(s: &Setup) -> axum::Router {
+    axum::Router::new()
+        .route("/auth/mcp/{id}/connect", post(mcp_auth::connect))
+        .route("/auth/mcp/callback", get(mcp_auth::callback))
+        .with_state(s.auth_state.clone())
+}
+
+#[tokio::test]
+async fn pkce_flow_csrf_state_admin_and_sealed_bundle() {
+    let s = setup().await;
+    let router = auth_router(&s);
+    let session = format!("factory_session={BROWSER}");
+    let uri = format!("/auth/mcp/{}/connect", s.server_id);
+    // CSRF failure.
+    let (st, _, _) = req(&router, "POST", &uri, Some(session.clone()), Some("csrf_token=wrong".to_owned())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Unauthenticated.
+    let (st, _, _) = req(&router, "POST", &uri, None, Some(format!("csrf_token={}", csrf()))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    // Happy connect: 303 to authorize, no scope param (send_scopes=false), PKCE S256.
+    let (st, headers, _) = req(&router, "POST", &uri, Some(session.clone()), Some(format!("csrf_token={}&next=/ui/mcp-servers", csrf()))).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let loc = headers.get(header::LOCATION).unwrap().to_str().unwrap().to_owned();
+    assert!(loc.starts_with("https://auth.example/authorize?"), "{loc}");
+    assert!(loc.contains("code_challenge_method=S256"), "{loc}");
+    assert!(!loc.contains("scope="), "scope must be omitted: {loc}");
+    assert!(!loc.contains(PROFILE_SECRET), "{loc}");
+    let state = state_cookie(&headers);
+    // State mismatch.
+    let (st, _, _) = req(&router, "GET", &format!("/auth/mcp/callback?code=abc&state={state}"), Some(format!("{session}; factory_oauth_state=wrong")), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Callback succeeds.
+    let cb = format!("/auth/mcp/callback?code=abc&state={state}");
+    let cookie = format!("{session}; factory_oauth_state={state}");
+    let (st, headers, body) = req(&router, "GET", &cb, Some(cookie.clone()), None).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(headers.get(header::LOCATION).unwrap().to_str().unwrap(), "/ui/mcp-servers");
+    assert!(!body.contains(ACCESS) && !body.contains(PROFILE_SECRET));
+    // Profile secret came from memory only.
+    assert_eq!(s.engine.seen_secret.lock().unwrap().as_deref(), Some(PROFILE_SECRET));
+    // Replay fails (atomic consume).
+    let (st, _, _) = req(&router, "GET", &cb, Some(cookie), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Sealed bundle opens under canonical_mcp_aad; secret never in stored metadata.
+    let stored = s.fake.stored.lock().unwrap().clone().unwrap();
+    assert!(!format!("{:?}", stored.oauth_metadata).contains(PROFILE_SECRET));
+    assert!(!format!("{:?}", stored.oauth_metadata).contains(ACCESS));
+    assert!(!stored.has_refresh_token);
+    let mut ring = SecretDecryptionRing::new();
+    ring.insert_base64("v1", &s.private_key).unwrap();
+    let aad = canonical_mcp_aad(s.ctx.tenant_id, s.server_id.0, "oauth2", "v1");
+    let opened = ring.open("v1", &stored.secret_encrypted, &aad).unwrap();
+    let bundle = McpOAuthSecretBundle::from_json_bytes(opened.expose_secret()).unwrap();
+    assert_eq!(bundle.access_token.expose_secret(), ACCESS);
+    assert!(bundle.refresh_token.is_none());
+    // Wrong AAD fails.
+    let bad_aad = canonical_mcp_aad(s.ctx.tenant_id, Uuid::new_v4(), "oauth2", "v1");
+    assert!(ring.open("v1", &stored.secret_encrypted, &bad_aad).is_err());
+}
+
+#[tokio::test]
+async fn callback_after_demotion_persists_nothing() {
+    let s = setup().await;
+    let router = auth_router(&s);
+    let session = format!("factory_session={BROWSER}");
+    let uri = format!("/auth/mcp/{}/connect", s.server_id);
+    let (st, headers, _) = req(&router, "POST", &uri, Some(session.clone()), Some(format!("csrf_token={}", csrf()))).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let state = state_cookie(&headers);
+    s.fake.admins.lock().unwrap().remove(&s.ctx.user_id);
+    let (st, _, _) = req(&router, "GET", &format!("/auth/mcp/callback?code=abc&state={state}"), Some(format!("{session}; factory_oauth_state={state}")), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(s.fake.stored.lock().unwrap().is_none());
+}
+
+fn web_state(s: &Setup) -> WebState {
+    let pool = PgPool::connect_lazy("postgres://factory:factory@127.0.0.1:1/factory").unwrap();
+    let pg = Arc::new(PgStore::new(pool));
+    let wf_id = WorkflowId::from_uuid(Uuid::new_v4());
+    let yaml = "version: \"1\"\nname: wf\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    let detail = WorkflowDetail {
+        workflow: Workflow { id: wf_id, name: "wf".to_owned(), description: String::new(), latest_revision: 1, archived_at: None, created_by: "alice".to_owned(), created_at: now(), updated_at: now() },
+        revision: WorkflowRevision { workflow_id: wf_id, revision: 1, workflow_yaml: yaml.to_owned(), workflow_sha256: Sha256Hex::digest_bytes(yaml.as_bytes()), layout: None, created_by: "alice".to_owned(), created_at: now() },
+    };
+    // Bind with unset ceiling for the ceiling-copy assertion.
+    s.fake.bindings.lock().unwrap().push(WorkflowMcpBinding { workflow_id: wf_id.as_uuid(), mcp_server_id: s.server_id, name: "github-mcp".to_owned(), allowed_tools: None });
+    let api = ApiState {
+        run_store: pg.clone(), artifact_store: pg.clone(), identity_store: s.auth_state.identity_store.clone(),
+        identity_provider: Arc::new(GithubProvider::new("id".to_owned(), SecretString::from("secret")).unwrap()),
+        allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+        workflow_store: Arc::new(FakeWorkflowStore { detail }), skill_store: pg.clone(),
+        llm_provider_store: pg.clone(), mcp_store: s.fake.clone(),
+        llm_enrollments: Arc::new(LlmEnrollmentRegistry::new()), secret_sealer: None,
+        clock: Arc::new(FixedClock), readiness: Arc::new(ReadyNow), config: ApiConfig::default(),
+        draining: Arc::new(AtomicBool::new(false)),
+    };
+    WebState { api, event_bus: Arc::new(factory_core::events::BroadcastEventBus::default()), cancel: CancellationToken::new(), sse_quota: Arc::new(factory_web::sse::SseQuota::new()) }
+}
+
+#[tokio::test]
+async fn ui_pages_status_ceiling_and_xss_escaping() {
+    let s = setup().await;
+    // has_refresh_token=false copy is a unit-level claim too.
+    let rec = s.fake.get_mcp_server(&s.ctx, s.server_id).await.unwrap().unwrap();
+    assert_eq!(auth_status_copy(&rec), "Connected (relogin required upon expiry)");
+    let ws = web_state(&s);
+    let wf_id = ws.api.workflow_store.list_workflows(&s.ctx, None, 10).await.unwrap()[0].id;
+    let router = axum::Router::new()
+        .route("/ui/mcp-servers", get(ui::list_mcp_servers))
+        .route("/ui/workflows/{id}", get(ui::workflow_detail))
+        .layer(Extension(s.ctx.clone()))
+        .layer(Extension(CsrfToken(csrf())))
+        .with_state(ws);
+    let (st, _, body) = req(&router, "GET", "/ui/mcp-servers", None, None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("Connected (relogin required upon expiry)"), "{body}");
+    assert!(body.contains("github-mcp") && body.contains("https://example.com/mcp"), "{body}");
+    assert!(body.contains(&s.ctx.user_id.to_string()), "connected_by transparency: {body}");
+    assert!(body.contains("Connect OAuth") || body.contains("Relogin"), "{body}");
+    // XSS: last_auth_error script must be escaped, never live markup.
+    assert!(!body.contains("<script>alert(1)</script>"), "{body}");
+    assert!(body.contains("&lt;script&gt;") || body.contains("&#60;script&#62;") || body.contains("&#x3c;script"), "{body}");
+    assert!(!body.contains(ACCESS) && !body.contains(PROFILE_SECRET), "{body}");
+    // Workflow detail: unset ceiling verbatim copy.
+    let (st, _, body) = req(&router, "GET", &format!("/ui/workflows/{}", wf_id.as_uuid()), None, None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("All tools (includes any current and future tools exposed by this server)"), "{body}");
+    assert!(body.contains("github-mcp"), "{body}");
+}

@@ -215,11 +215,29 @@ fn build_http_router(
             ))
             .register(Arc::new(factory_core::llm_bedrock::BedrockEnrollment)),
     );
+    // Fail fast on malformed MCP operator config (serve side): the
+    // private allowlist gates OAuth discovery/connect egress and the
+    // OAuth client registry supplies confidential clients at the
+    // dedicated `https://<factory>/auth/mcp/callback` exchange (separate
+    // from FACTORY_GITHUB_CLIENT_* identity login; secrets are process
+    // memory only, never persisted). Worker validates its own copies.
+    if let Some(allowlist) = &opts.mcp_private_allowlist {
+        factory_core::egress::parse_egress_allowlist(allowlist)
+            .context("invalid FACTORY_MCP_PRIVATE_ALLOWLIST")?;
+    }
+    if let Some(clients) = &opts.mcp_oauth_clients {
+        factory_core::mcp_oauth::OperatorOAuthClientRegistry::parse(clients.expose_secret())
+            .context("invalid FACTORY_MCP_OAUTH_CLIENTS")?;
+        info!(
+            "MCP operator OAuth clients configured: register the dedicated MCP OAuth App callback https://<factory>/auth/mcp/callback (separate from the GitHub identity-login app)"
+        );
+    }
     let state = ApiState {
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
         llm_provider_store: store.clone(),
+        mcp_store: store.clone(),
         llm_enrollments,
         secret_sealer,
         identity_provider: Arc::new(GithubProvider::new(github_client_id, github_client_secret)?),
@@ -227,7 +245,7 @@ fn build_http_router(
         workflow_store: store.clone(),
         skill_store: store.clone(),
         clock,
-        readiness: Arc::new(PgStoreReadiness(store)),
+        readiness: Arc::new(PgStoreReadiness(store.clone())),
         config,
         draining,
     };
@@ -241,12 +259,13 @@ fn build_http_router(
         warn!(bind = %opts.bind, "/metrics disabled on non-loopback bind; scrape via a loopback-only endpoint or place it behind auth");
         None
     };
-    Ok(factory_web::mount_web_and_metrics(
+    Ok(factory_web::mount_web_and_metrics_with_mcp_oauth(
         build_router(state.clone()),
         state,
         event_bus,
         metrics_handle,
         cancel,
+        Some(store),
     ))
 }
 
@@ -388,6 +407,35 @@ fn build_worker(
         bwrap_cfg.egress_allowlist = factory_harness::parse_egress_allowlist(allowlist)
             .context("invalid FACTORY_EGRESS_ALLOWLIST")?;
     }
+    // MCP private-network opt-in + operator OAuth clients (worker side):
+    // the egress policy is shared by the sandbox credential proxy and
+    // the OAuth token refresher so both resolve private hosts identically.
+    let mcp_private_allowlist = opts
+        .mcp_private_allowlist
+        .as_deref()
+        .map(factory_core::egress::parse_egress_allowlist)
+        .transpose()
+        .context("invalid FACTORY_MCP_PRIVATE_ALLOWLIST")?
+        .unwrap_or_default();
+    bwrap_cfg.mcp_private_allowlist = mcp_private_allowlist.clone();
+    let mcp_policy = factory_core::egress::EgressNetworkPolicy::new(mcp_private_allowlist);
+    let mcp_operator_clients = Arc::new(
+        opts.mcp_oauth_clients
+            .as_ref()
+            .map(|clients| {
+                factory_core::mcp_oauth::OperatorOAuthClientRegistry::parse(
+                    clients.expose_secret(),
+                )
+                .context("invalid FACTORY_MCP_OAUTH_CLIENTS")
+            })
+            .transpose()?
+            .unwrap_or_else(factory_core::mcp_oauth::OperatorOAuthClientRegistry::empty),
+    );
+    let mcp_refresher: Arc<dyn factory_core::mcp_oauth::McpTokenRefresher> =
+        Arc::new(factory_api::mcp_oauth_client::HttpMcpTokenRefresher::new(
+            factory_api::mcp_oauth_client::McpOAuthHttpClient::new(mcp_policy)
+                .context("invalid MCP OAuth HTTP client configuration")?,
+        ));
     bwrap_cfg.proxy_grant_limits = factory_harness::GrantLimits {
         max_requests: opts.proxy_max_requests.get(),
         max_concurrent: opts.proxy_max_concurrent.get(),
@@ -412,7 +460,17 @@ fn build_worker(
     // wired, a missing source leg fails closed per connection shape
     // (`CompositeCredentialSource`) and pinned tasks fail in
     // `llm_credentials::plan`.
-    worker = worker.with_llm_execution(store.clone(), llm.ring, llm.federated_source);
+    worker = worker.with_llm_execution(store.clone(), llm.ring.clone(), llm.federated_source);
+    // MCP execution uses the same HPKE decryption ring as LLM providers:
+    // never retire a key_id from FACTORY_SECRET_DECRYPTION_KEYS while a
+    // mcp_servers row still references it (relogin under the new
+    // serve public key first).
+    worker = worker.with_mcp_execution(
+        store.clone(),
+        llm.ring,
+        Some(mcp_refresher),
+        mcp_operator_clients,
+    );
     worker = worker.with_skill_store(store);
     Ok((worker, wid))
 }

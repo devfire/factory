@@ -5,6 +5,7 @@
 
 mod common;
 mod llm_providers;
+pub mod mcp_servers;
 mod rows;
 mod run_detail;
 mod runs;
@@ -17,13 +18,18 @@ mod workflows;
 
 pub use common::SanitizedHtml;
 pub use llm_providers::{disconnect_llm_provider, list_llm_providers, set_llm_provider_enabled};
+pub use mcp_servers::{
+    clear_mcp_oauth, create_mcp_server, delete_mcp_server, list_mcp_servers,
+    set_mcp_server_enabled,
+};
 pub use run_detail::{UiDecisionForm, decide_approval, run_detail};
 pub use runs::index;
 pub use skills::{create_skill, delete_skill, list_skills, parse_skill_import, skill_new};
 pub use task_logs::download_task_log;
 pub use workflows::{
-    SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_detail,
-    workflow_edit, workflow_new, workflow_snapshot, workflow_validate, workflows,
+    SafeScriptJson, bind_workflow_mcp, create_workflow, create_workflow_revision, delete_workflow,
+    unbind_workflow_mcp, workflow_detail, workflow_edit, workflow_new, workflow_snapshot,
+    workflow_validate, workflows,
 };
 
 pub(crate) use common::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS};

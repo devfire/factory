@@ -177,6 +177,7 @@ mod tests {
             prompt: "revise plan".to_owned(),
             model: "anthropic/claude-sonnet-4".to_owned(),
             llm_provider_ref: None,
+            mcp_servers: Vec::new(),
             skills: None,
             output_schema: None,
             workspace: WorkspaceAccess::ReadOnly,

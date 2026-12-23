@@ -96,6 +96,36 @@ pub(crate) enum WorkflowCommand {
         /// Workflow UUID or exact active name.
         target: String,
     },
+    /// Bind an MCP server to a workflow (tenant admin), with an optional
+    /// `--allowed-tools` ceiling (comma-separated or repeatable). When
+    /// `--allowed-tools` is omitted, the binding allows all tools
+    /// (includes any current and future tools exposed by this server);
+    /// workflow steps may only narrow this ceiling.
+    BindMcp {
+        /// Workflow UUID or exact active name.
+        target: String,
+        /// MCP server UUID or exact name.
+        #[arg(long = "mcp-server")]
+        server: String,
+        /// Tool ceiling for this binding (comma-separated or repeatable).
+        #[arg(long = "allowed-tools", value_delimiter = ',')]
+        allowed_tools: Vec<String>,
+    },
+    /// Unbind an MCP server from a workflow (tenant admin).
+    UnbindMcp {
+        /// Workflow UUID or exact active name.
+        target: String,
+        /// MCP server UUID or exact name.
+        #[arg(long = "mcp-server")]
+        server: String,
+    },
+    /// List a workflow's bound MCP servers and their tool ceilings.
+    /// A binding without a ceiling allows all tools (includes any
+    /// current and future tools exposed by this server).
+    McpBindings {
+        /// Workflow UUID or exact active name.
+        target: String,
+    },
 }
 
 pub(crate) async fn resolve_workflow_id(client: &FactoryClient, target: &str) -> Result<Uuid> {
@@ -295,6 +325,49 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .await
                 .context("failed to list workflow LLM bindings")?;
             print_json(&resp)?;
+        }
+        WorkflowCommand::BindMcp {
+            target,
+            server,
+            allowed_tools,
+        } => {
+            let workflow_id = resolve_workflow_id(&client, &target).await?;
+            let server_id = crate::mcp_cmds::resolve_mcp_server_id(&client, &server).await?;
+            let ceiling = if allowed_tools.is_empty() {
+                None
+            } else {
+                Some(allowed_tools)
+            };
+            let resp = client
+                .bind_workflow_mcp_server(workflow_id, server_id, ceiling)
+                .await
+                .context("failed to bind MCP server to workflow (tenant admin required)")?;
+            print_json(&resp)?;
+            if resp.allowed_tools.is_none() {
+                println!("{}", crate::mcp_cmds::ALL_TOOLS_NOTICE);
+            }
+        }
+        WorkflowCommand::UnbindMcp { target, server } => {
+            let workflow_id = resolve_workflow_id(&client, &target).await?;
+            let server_id = crate::mcp_cmds::resolve_mcp_server_id(&client, &server).await?;
+            client
+                .unbind_workflow_mcp_server(workflow_id, server_id)
+                .await
+                .context("failed to unbind MCP server from workflow (tenant admin required)")?;
+            println!("unbound MCP server {server_id} from workflow {workflow_id}");
+        }
+        WorkflowCommand::McpBindings { target } => {
+            let id = resolve_workflow_id(&client, &target).await?;
+            let resp = client
+                .list_workflow_mcp_bindings(id)
+                .await
+                .context("failed to list workflow MCP bindings")?;
+            print_json(&resp)?;
+            for binding in &resp.bindings {
+                if binding.allowed_tools.is_none() {
+                    println!("{}: {}", binding.name, crate::mcp_cmds::ALL_TOOLS_NOTICE);
+                }
+            }
         }
     }
     Ok(())

@@ -52,6 +52,12 @@ pub(crate) struct RunCmdArgs {
     /// (repeatable, ≤1 per provider kind; issue #52).
     #[arg(long = "llm-provider-id")]
     pub llm_provider_ids: Vec<Uuid>,
+    /// Tenant MCP server name or UUID for an inline run (repeatable;
+    /// tenant admin required). Only valid with `--workflow-file`
+    /// (inline runs); saved-workflow runs use admin workflow bindings
+    /// (`factory workflow bind-mcp`) instead.
+    #[arg(long = "mcp-server")]
+    pub mcp_servers: Vec<String>,
 }
 
 pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
@@ -167,6 +173,19 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
     let client = build_client(api)?;
     let key = resolve_idempotency_key(args.idempotency_key, "cli")?;
 
+    if !args.mcp_servers.is_empty() && args.workflow_file.is_none() {
+        anyhow::bail!(
+            "--mcp-server is only valid for inline runs (--workflow-file); \
+             saved-workflow runs use `factory workflow bind-mcp` bindings"
+        );
+    }
+    let mut mcp_server_ids = Vec::with_capacity(args.mcp_servers.len());
+    for server in &args.mcp_servers {
+        let id = crate::mcp_cmds::resolve_mcp_server_id(&client, server).await?;
+        if !mcp_server_ids.contains(&id) {
+            mcp_server_ids.push(id);
+        }
+    }
     let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match (
         args.workflow,
         args.workflow_revision,
@@ -198,6 +217,7 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         workflow_name,
         workflow_yaml,
         llm_provider_ids: args.llm_provider_ids,
+        mcp_server_ids,
         verify_command: args.verify,
         limits: Some(RunLimitsApiDto {
             max_cost_micros_usd: Some(max_cost_usd.as_micros()),

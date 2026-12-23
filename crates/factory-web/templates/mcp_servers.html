@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}MCP Servers{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">MCP Servers</h1>
+          <span class="env-badge"><span class="status-dot" style="background: var(--teal-ink);"></span>Production Line</span>
+        </div>
+        <div class="topbar-actions"><a class="btn btn-ghost" href="/ui/mcp-servers">Refresh</a></div>
+      </header>
+      <section class="kpi-grid" aria-label="Summary metrics">
+        <div class="kpi-card"><span class="kpi-label">Servers</span><span class="kpi-value">{{ servers.len() }}</span></div>
+      </section>
+      {% if !is_admin %}
+      <section class="table-card" aria-label="Admin notice"><div class="table-toolbar"><p class="detail-sub">Connecting, enabling, clearing, and deleting MCP servers requires the tenant admin role. A connected server is a pooled tenant integration identity.</p></div></section>
+      {% endif %}
+      {% if is_admin %}
+      {% include "mcp_server_form.html" %}
+      {% endif %}
+      <section class="table-card" aria-label="MCP servers">
+        <div class="table-toolbar"><div class="detail-sub">Remote MCP Servers (shared tenant integration identity)</div></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Transport</th><th>Endpoint</th><th>Connected By</th><th>Auth Status</th><th>Expires</th><th></th></tr></thead>
+            <tbody>
+              {% for s in servers %}
+              <tr>
+                <td class="workflow-cell">{{ s.name }}</td>
+                <td>{{ s.transport }}</td>
+                <td class="font-mono">{{ s.endpoint }}</td>
+                <td class="font-mono">{{ s.connected_by }}</td>
+                <td>{{ s.status }}{% if let Some(err) = s.last_error %}<div class="detail-sub">{{ err }}</div>{% endif %}</td>
+                <td class="created-cell">{{ s.expires }}</td>
+                <td>
+                  {% if is_admin %}
+                  {% if s.is_oauth %}
+                  <form method="post" action="/auth/mcp/{{ s.id }}/connect">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="next" value="/ui/mcp-servers" />
+                    <button class="btn btn-ghost" type="submit">{% if s.connected %}Relogin{% else %}Connect OAuth{% endif %}</button>
+                  </form>
+                  {% endif %}
+                  {% if s.enabled %}
+                  <form method="post" action="/ui/mcp-servers/{{ s.id }}/enabled">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="enabled" value="false" />
+                    <button class="btn btn-ghost" type="submit">Disable</button>
+                  </form>
+                  {% else %}
+                  <form method="post" action="/ui/mcp-servers/{{ s.id }}/enabled">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="enabled" value="true" />
+                    <button class="btn btn-ghost" type="submit">Enable</button>
+                  </form>
+                  {% endif %}
+                  <form method="post" action="/ui/mcp-servers/{{ s.id }}/clear-oauth">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Clear OAuth</button>
+                  </form>
+                  <form method="post" action="/ui/mcp-servers/{{ s.id }}/delete">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Delete</button>
+                  </form>
+                  {% endif %}
+                </td>
+              </tr>
+              {% else %}
+              <tr><td colspan="7" class="empty-state">No MCP servers yet.{% if is_admin %} Use the form above to add one.{% else %} Ask a tenant admin to add one.{% endif %}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% endblock %}

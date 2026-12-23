@@ -25,6 +25,8 @@ pub enum HarnessCommand {
         /// Resolution fails closed if the workflow's current binding for
         /// that kind is a different connection.
         llm_provider_ref: Option<String>,
+        /// Remote MCP servers opted into by this step (default empty).
+        mcp_servers: Vec<factory_dsl::McpServerRef>,
         /// Optional skill-name allowlist from the workflow DSL (`None` = all
         /// snapshotted tenant skills, `Some([])` = none, `Some([...])` =
         /// explicit allowlist resolved at task start).
@@ -76,6 +78,8 @@ pub struct HarnessRequest {
     /// when no connection is bound (the harness then fails closed unless
     /// deployment-global env credentials were explicitly trusted).
     pub llm_credentials: Vec<LlmCredentialOffer>,
+    /// Per-task MCP grant offers resolved at task start (empty by default).
+    pub mcp_servers: Vec<crate::mcp::McpServerGrantOffer>,
     /// Materialized tenant skills resolved from the run's creation-time
     /// snapshot, mounted read-only under `/home/sandbox/.omp/agent/skills/`.
     pub skills: Vec<crate::skill::MaterializedSkill>,

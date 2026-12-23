@@ -13,6 +13,8 @@ use factory_core::identity::{
 use factory_core::ids::Sha256Hex;
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
+use factory_core::mcp::{McpAdminStore, McpOAuthFlowStore};
+use factory_core::mcp_oauth::OperatorOAuthClientRegistry;
 use factory_core::ports::Clock;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -43,6 +45,15 @@ pub struct AuthState {
     pub clock: Arc<dyn Clock>,
     pub llm_provider_store: Option<Arc<dyn LlmProviderStore>>,
     pub llm_enrollments: Arc<LlmEnrollmentRegistry>,
+    /// MCP admin store (from `ApiState::mcp_store`); `None` disables MCP UI actions.
+    pub mcp_admin_store: Option<Arc<dyn McpAdminStore>>,
+    /// MCP OAuth flow store; set only by composition roots that can supply
+    /// the flow port distinct from the admin port. `None` disables connect.
+    pub mcp_oauth_flow_store: Option<Arc<dyn McpOAuthFlowStore>>,
+    /// In-memory operator OAuth client profiles (secrets never persisted).
+    pub mcp_operator_clients: Arc<OperatorOAuthClientRegistry>,
+    /// Discovery/DCR/exchange engine; `None` disables MCP connect.
+    pub mcp_oauth_engine: Option<Arc<dyn crate::mcp_auth::McpOAuthEngine>>,
     /// Serve-side HPKE sealer (public key only); `None` disables the
     /// `/auth/llm/*` routes with 503.
     pub secret_sealer: Option<SecretEncryption>,

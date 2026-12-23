@@ -169,6 +169,8 @@ fn reconcile_never_lets_omp_undercut_proxy() {
         known_cost_by_provider: [CostUsd::ZERO; 5],
         tokens: TokenUsage::default(),
         cost_authoritative: authoritative,
+        mcp_requests: 0,
+        mcp_auth_failures: 0,
     };
     let omp_low = Some(CostUsd::try_from_micros(100_000).expect("cost"));
     let omp_high = Some(CostUsd::try_from_micros(900_000).expect("cost"));

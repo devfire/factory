@@ -34,7 +34,11 @@ utoipa.workspace = true
 utoipa-axum.workspace = true
 uuid.workspace = true
 
+[features]
+test-support = []
+
 [dev-dependencies]
+factory-api = { path = ".", features = ["test-support"] }
 factory-store-pg.workspace = true
 sqlx.workspace = true
 wiremock.workspace = true

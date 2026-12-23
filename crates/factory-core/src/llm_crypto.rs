@@ -61,6 +61,23 @@ pub fn canonical_aad(tenant_id: Uuid, id: Uuid, kind: &str, key_id: &str) -> Vec
     aad
 }
 
+/// Canonical MCP AEAD AAD: domain prefix `factory-mcp-v1`, length-prefixed
+/// fields — domain-separated from [`canonical_aad`].
+#[must_use]
+pub fn canonical_mcp_aad(tenant_id: Uuid, id: Uuid, auth_mode: &str, key_id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(14 + 4 + 16 + 4 + 16 + 4 + auth_mode.len() + 4 + key_id.len());
+    aad.extend_from_slice(b"factory-mcp-v1");
+    for field in [tenant_id.as_bytes().as_slice(), id.as_bytes().as_slice()] {
+        aad.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
+        aad.extend_from_slice(field);
+    }
+    for field in [auth_mode.as_bytes(), key_id.as_bytes()] {
+        aad.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
+        aad.extend_from_slice(field);
+    }
+    aad
+}
+
 fn decode_key(what: &'static str, encoded: &str) -> Result<Zeroizing<Vec<u8>>, LlmCryptoError> {
     BASE64
         .decode(encoded.trim())
@@ -217,6 +234,38 @@ impl SecretDecryptionRing {
         Ok(())
     }
 
+    /// Re-seals under the exact `key_id` the row was opened with: derives the
+    /// X25519 public key from this ring's private key and delegates to
+    /// [`SecretEncryption::seal`]. No key migration / `preferred_key_id`.
+    ///
+    /// # Errors
+    /// [`LlmCryptoError::UnknownKeyId`] if the ring has no such key.
+    pub fn seal_with_key_id(
+        &self,
+        key_id: &str,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, LlmCryptoError> {
+        let private_key = self
+            .keys
+            .get(key_id)
+            .ok_or_else(|| LlmCryptoError::UnknownKeyId(key_id.to_owned()))?;
+        let public_key = <KemImpl as KemTrait>::sk_to_pk(private_key);
+        let sealer = SecretEncryption {
+            key_id: key_id.to_owned(),
+            public_key,
+        };
+        sealer.seal(plaintext, aad)
+    }
+
+    #[cfg(test)]
+    pub fn derived_public_key_bytes(&self, key_id: &str) -> Option<Vec<u8>> {
+        use hpke::Serializable as _;
+        self.keys.get(key_id).map(|sk| {
+            <KemImpl as KemTrait>::sk_to_pk(sk).to_bytes().as_slice().to_vec()
+        })
+    }
+
     /// Opens a sealed credential. The caller supplies the canonical AAD (see
     /// [`canonical_aad`]); a mismatch — swapped ciphertext, wrong row —
     /// fails here, never silently.
@@ -310,6 +359,49 @@ mod tests {
         assert!(matches!(
             ring.open("v1", &ciphertext[..10], &aad()),
             Err(LlmCryptoError::MalformedCiphertext)
+        ));
+    }
+
+    #[test]
+    fn mcp_aad_domain_separated_from_llm_aad() {
+        let tenant = Uuid::from_u128(1);
+        let id = Uuid::from_u128(2);
+        assert_ne!(
+            canonical_mcp_aad(tenant, id, "oauth2", "v1"),
+            canonical_aad(tenant, id, "oauth2", "v1")
+        );
+        // An MCP-sealed ciphertext must not open under the LLM AAD and vice versa.
+        let (public_key, private_key) = generate_keypair();
+        let sealer = SecretEncryption::from_base64("v1", &public_key).expect("sealer");
+        let mut ring = SecretDecryptionRing::new();
+        ring.insert_base64("v1", private_key.expose_secret()).expect("ring");
+        let mcp_aad = canonical_mcp_aad(tenant, id, "oauth2", "v1");
+        let ct = sealer.seal(b"token", &mcp_aad).expect("seal");
+        assert!(ring.open("v1", &ct, &mcp_aad).is_ok());
+        assert!(matches!(
+            ring.open("v1", &ct, &canonical_aad(tenant, id, "oauth2", "v1")),
+            Err(LlmCryptoError::OpenFailed)
+        ));
+    }
+
+    #[test]
+    fn seal_with_key_id_roundtrip_and_derived_pubkey() {
+        let (public_key, private_key) = generate_keypair();
+        let mut ring = SecretDecryptionRing::new();
+        ring.insert_base64("v1", private_key.expose_secret()).expect("ring");
+        // Derived pubkey equals serve-configured pubkey byte-for-byte.
+        let serve_pub = BASE64.decode(&public_key).expect("b64");
+        assert_eq!(ring.derived_public_key_bytes("v1"), Some(serve_pub));
+        let aad = canonical_mcp_aad(Uuid::from_u128(1), Uuid::from_u128(2), "oauth2", "v1");
+        let ct = ring.seal_with_key_id("v1", b"rotated", &aad).expect("seal");
+        assert_eq!(ring.open("v1", &ct, &aad).expect("open").expose_secret(), b"rotated");
+        assert!(matches!(
+            ring.seal_with_key_id("v9", b"x", &aad),
+            Err(LlmCryptoError::UnknownKeyId(_))
+        ));
+        assert!(matches!(
+            ring.open("v9", &ct, &aad),
+            Err(LlmCryptoError::UnknownKeyId(_))
         ));
     }
 

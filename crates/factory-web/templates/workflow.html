@@ -145,6 +145,46 @@
       {% endif %}
       {% endif %}
 
+      <section class="table-card" aria-label="Bound MCP servers">
+        <div class="table-toolbar"><div class="detail-sub">Bound MCP Servers</div></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Server</th><th>Tool Ceiling</th><th></th></tr></thead>
+            <tbody>
+              {% for b in mcp_bindings %}
+              <tr>
+                <td class="workflow-cell">{{ b.name }}</td>
+                <td>{{ b.ceiling }}</td>
+                <td>
+                  {% if is_admin %}
+                  {% if let Some(id) = workflow_id %}
+                  <form method="post" action="/ui/workflows/{{ id }}/mcp-servers/{{ b.server_id }}/unbind">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Unbind</button>
+                  </form>
+                  {% endif %}
+                  {% endif %}
+                </td>
+              </tr>
+              {% else %}
+              <tr><td colspan="3" class="empty-state">No MCP servers bound to this workflow.</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if is_admin %}
+        {% if let Some(id) = workflow_id %}
+        {% for s in mcp_servers %}
+        <form method="post" action="/ui/workflows/{{ id }}/mcp-servers/{{ s.id }}/bind" style="display:flex;gap:6px;align-items:center;padding:6px 12px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <span>{{ s.name }}</span>
+          <input type="text" name="allowed_tools" placeholder="All tools (includes any current and future tools exposed by this server)" aria-label="allowed_tools ceiling (comma-separated, empty for all tools)" />
+          <button class="btn btn-ghost" type="submit">Bind</button>
+        </form>
+        {% endfor %}
+        {% endif %}
+        {% endif %}
+      </section>
       <section class="table-card" aria-label="Workflow states">
         <div class="table-wrap">
           <table>
