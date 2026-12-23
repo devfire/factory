@@ -3,6 +3,7 @@ mod artifacts;
 mod claim;
 mod db;
 mod events;
+mod failures;
 mod identity;
 mod identity_helpers;
 mod leases;
