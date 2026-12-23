@@ -1,3 +1,4 @@
+use super::nul::{strip_nul, strip_nul_json};
 use super::outcome::provider_debits;
 use super::quota::{DiskQuotaDirs, over_disk_quota, workspace_size};
 use super::session::{ProxySession, proxy_known_cost, revoke_and_snapshot};
@@ -96,18 +97,19 @@ pub(super) fn finish_captured_output(
     // UTF-8 lossy replacement (1 -> 3 bytes) or redacting a short secret to
     // `[REDACTED]` can expand a stream that sat near the cap; tail-truncate
     // on a UTF-8 char boundary so artifact persistence always succeeds.
+    // NUL replacement also expands (1 -> 3 bytes), so it precedes truncation.
     let stdout = tail_truncate_str(
-        redact_secrets(
+        strip_nul(redact_secrets(
             &String::from_utf8_lossy(&stdout_capture.tail.bytes),
             redaction_secrets,
-        ),
+        )),
         retained_cap,
     );
     let stderr = tail_truncate_str(
-        redact_secrets(
+        strip_nul(redact_secrets(
             &String::from_utf8_lossy(&stderr_capture.tail.bytes),
             redaction_secrets,
-        ),
+        )),
         retained_cap,
     );
 
@@ -128,6 +130,7 @@ pub(super) fn finish_captured_output(
     };
     if let Some(value) = &mut structured_output {
         redact_json_value(value, redaction_secrets);
+        strip_nul_json(value);
     }
 
     (

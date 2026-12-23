@@ -26,6 +26,10 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
             message: err.to_string(),
             source: Some(Box::new(err)),
         }
+    } else if sqlstate(&err).is_some_and(|code| is_data_exception_sqlstate(&code)) {
+        StoreError::InvalidData {
+            message: format!("postgres error: {err}"),
+        }
     } else {
         StoreError::Backend {
             message: format!("postgres error: {err}"),
@@ -42,10 +46,18 @@ pub(crate) fn is_retryable_sqlstate(code: &str) -> bool {
     matches!(code, "40P01" | "40001")
 }
 
-fn is_retryable_sqlx_err(err: &sqlx::Error) -> bool {
+/// SQLSTATE class 22 (`data_exception`), e.g. a NUL in `jsonb`.
+fn is_data_exception_sqlstate(code: &str) -> bool {
+    code.starts_with("22")
+}
+
+fn sqlstate(err: &sqlx::Error) -> Option<std::borrow::Cow<'_, str>> {
     err.as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
-        .is_some_and(|code| is_retryable_sqlstate(code.as_ref()))
+}
+
+fn is_retryable_sqlx_err(err: &sqlx::Error) -> bool {
+    sqlstate(err).is_some_and(|code| is_retryable_sqlstate(&code))
 }
 
 /// True when `err` is a deadlock/serialization failure that a transaction

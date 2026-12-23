@@ -1,3 +1,4 @@
+mod commit;
 mod dispatch;
 mod failure_report;
 mod lease;
@@ -401,6 +402,7 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::IdempotencyConflict { .. }
         | StoreError::IdempotencyInProgress { .. }
         | StoreError::InvalidTransition { .. }
+        | StoreError::InvalidData { .. }
         | StoreError::BudgetExceeded { .. }
         | StoreError::Domain(_)
         | StoreError::Forbidden { .. }
