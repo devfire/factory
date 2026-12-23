@@ -200,6 +200,10 @@ pub struct ApiConfig {
     /// them. `None` (default): derive from `Host` (plus forwarding headers
     /// from trusted proxies only, see [`Self::trusted_proxy_cidrs`]).
     pub public_base_url: Option<url::Url>,
+    /// Local username/password login is enabled (no GitHub required).
+    pub local_login_enabled: bool,
+    /// GitHub OAuth login is enabled (a real provider is configured).
+    pub github_login_enabled: bool,
 }
 
 impl Default for ApiConfig {
@@ -211,6 +215,8 @@ impl Default for ApiConfig {
             drain_timeout: Duration::from_secs(15),
             trusted_proxy_cidrs: Vec::new(),
             public_base_url: None,
+            local_login_enabled: false,
+            github_login_enabled: true,
         }
     }
 }

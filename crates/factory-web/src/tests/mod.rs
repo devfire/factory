@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use super::*;
 use crate::middleware::{
-    CSP_HEADER, MAX_TRACKED_IPS, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, client_ip,
-    loopback_csp, metric_method,
+    CSP_HEADER, MAX_TRACKED_IPS, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, client_ip, loopback_csp,
+    metric_method,
 };
 use async_trait::async_trait;
 use axum::extract::Request;
@@ -99,10 +99,7 @@ fn markdown_sanitizer_strips_xss_and_javascript_urls() {
     assert!(!html.as_str().contains("onerror"));
 }
 
-fn test_auth_state(
-    store: Arc<InMemoryIdentityStore>,
-    clock: Arc<dyn Clock>,
-) -> auth::AuthState {
+fn test_auth_state(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> auth::AuthState {
     auth::AuthState {
         identity_store: store,
         identity_provider: Arc::new(FakeProvider),
@@ -116,6 +113,8 @@ fn test_auth_state(
             factory_core::mcp_oauth::OperatorOAuthClientRegistry::empty(),
         ),
         mcp_oauth_engine: None,
+        local_login_enabled: true,
+        github_login_enabled: true,
         secret_sealer: None,
         trusted_proxy_cidrs: Arc::new(Vec::new()),
         public_base_url: None,
@@ -127,6 +126,7 @@ fn test_app_with(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> Ro
     let policy = auth_state.origin_policy();
     let login_routes = Router::new()
         .route("/ui/login", get(auth::login_page))
+        .route("/ui/login/local", post(auth::local_login))
         .route("/ui/logout", post(auth::logout))
         .with_state(auth_state.clone())
         .route_layer(axum_mw::from_fn_with_state(
@@ -149,6 +149,82 @@ fn test_app_with(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> Ro
 
 fn test_app() -> Router {
     test_app_with(test_store(), Arc::new(FakeClock::new()))
+}
+
+#[tokio::test]
+async fn local_login_accepts_provisioned_user_and_rejects_wrong_password() {
+    let store = Arc::new(InMemoryIdentityStore::new());
+    let now = Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
+    let hash = factory_core::local_auth::hash_password("correct horse battery").unwrap();
+    store.upsert_local_user("admin", &hash, now).await.unwrap();
+    assert!(store.has_local_user().await.unwrap());
+    let app = test_app_with(store, Arc::new(FakeClock::new()));
+
+    let login = |password: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/ui/login/local")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!(
+                "username=Admin&password={password}&next=%2Fui"
+            )))
+            .unwrap()
+    };
+
+    // Wrong password: 401 login page, no session cookie.
+    let res = app
+        .clone()
+        .oneshot(login("wrong%20password"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert!(res.headers().get(header::SET_COOKIE).is_none());
+
+    // Unknown user gets the identical response (no enumeration).
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/ui/login/local")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from("username=nobody&password=whatever123"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Correct password (username case-insensitive): redirect + cookie,
+    // and the cookie authenticates /ui.
+    let res = app
+        .clone()
+        .oneshot(login("correct%20horse%20battery"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let cookie = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(cookie.starts_with("factory_session="));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -285,15 +361,12 @@ async fn loopback_hosts_get_loopback_csp_public_hosts_stay_strict() {
     // exact port (no `:*` wildcard some engines ignore) plus scheme
     // sources for engines that mishandle IP-literal host sources.
     assert!(
-        loopback_8888
-            .contains("form-action 'self' http://127.0.0.1:8888 http://localhost:8888")
+        loopback_8888.contains("form-action 'self' http://127.0.0.1:8888 http://localhost:8888")
     );
     assert!(loopback_8888.contains("http: https:; frame-ancestors"));
     assert!(!loopback_8888.contains(":*"));
     // No explicit port in the authority: sources carry no port suffix.
-    assert!(
-        loopback_csp(None).contains("form-action 'self' http://127.0.0.1 http://localhost")
-    );
+    assert!(loopback_csp(None).contains("form-action 'self' http://127.0.0.1 http://localhost"));
     // script/connect stay host-exact: no bare scheme sources there.
     assert!(!loopback_8888.contains("script-src 'self' http: https:"));
     assert!(!loopback_8888.contains("connect-src 'self' http: https:"));

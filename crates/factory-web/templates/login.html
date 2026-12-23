@@ -46,11 +46,37 @@
         Sign-in didn&rsquo;t complete. Check your GitHub approval and try again.
       </p>
       {% endif %}
+      {% if local_error %}
+      <p class="login-error" role="alert">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        Wrong username or password. Try again.
+      </p>
+      {% endif %}
 
-      <a class="login-submit" href="/auth/github?next={{ next }}">
+      {% if local_login_enabled %}
+      <form class="login-form" method="post" action="/ui/login/local">
+        <input type="hidden" name="next" value="{{ next }}" />
+        <label class="login-label" for="local-username">Username</label>
+        <div class="login-field">
+          <input class="login-input" id="local-username" name="username" type="text" autocomplete="username" required autofocus placeholder="admin" />
+        </div>
+        <label class="login-label" for="local-password" style="margin-top:14px">Password</label>
+        <div class="login-field">
+          <input class="login-input" id="local-password" name="password" type="password" autocomplete="current-password" required placeholder="Password from startup log" />
+        </div>
+        <button class="login-submit" type="submit" style="margin-top:18px;width:100%">
+          <span class="login-submit-label">Sign in</span>
+          <svg class="login-submit-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </button>
+      </form>
+      {% endif %}
+
+      {% if github_login_enabled %}
+      <a class="login-submit" href="/auth/github?next={{ next }}"{% if local_login_enabled %} style="margin-top:14px"{% endif %}>
         <span class="login-submit-label">Sign in with GitHub</span>
         <svg class="login-submit-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
       </a>
+      {% endif %}
 
       <footer class="login-foot">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>

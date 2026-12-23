@@ -1,3 +1,22 @@
+# Dark Software Factory — one-command local deployment.
+#
+#   docker compose up
+#
+# Then open http://127.0.0.1:8888/ui and sign in with the local account
+# printed once in the logs (`docker compose logs factory`):
+#   username: admin        (override with FACTORY_LOCAL_USERNAME)
+#   password: <generated>  (or set FACTORY_LOCAL_PASSWORD yourself)
+#
+# No GitHub OAuth app, no Rust toolchain, and no host env vars are needed.
+# To use your own LLM key instead of enrolling a provider in the UI, set
+# e.g. OPENROUTER_API_KEY in your shell before `docker compose up`.
+#
+# GitHub login is still available, opt-in: set FACTORY_GITHUB_CLIENT_ID,
+# FACTORY_GITHUB_CLIENT_SECRET and an allowlist (FACTORY_ALLOWED_GITHUB_USER_IDS
+# or FACTORY_ALLOW_ANY_GITHUB_USER=true) in your shell, with the OAuth app's
+# callback URL registered as http://127.0.0.1:8888/auth/github/callback.
+# Both sign-in options then appear on the login page.
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -15,5 +34,55 @@ services:
     volumes:
       - factory_pgdata:/var/lib/postgresql/data
 
+  factory:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://factory:factory_dev_password@postgres:5432/factory
+      FACTORY_BIND: "0.0.0.0:8080"
+      # Local login: account auto-provisioned on first start (password in logs).
+      FACTORY_LOCAL_LOGIN: "true"
+      FACTORY_LOCAL_USERNAME: "${FACTORY_LOCAL_USERNAME:-admin}"
+      FACTORY_LOCAL_PASSWORD: "${FACTORY_LOCAL_PASSWORD:-}"
+      # Optional GitHub OAuth login (unset: local login only).
+      FACTORY_GITHUB_CLIENT_ID: "${FACTORY_GITHUB_CLIENT_ID:-}"
+      FACTORY_GITHUB_CLIENT_SECRET: "${FACTORY_GITHUB_CLIENT_SECRET:-}"
+      FACTORY_ALLOWED_GITHUB_USER_IDS: "${FACTORY_ALLOWED_GITHUB_USER_IDS:-}"
+      FACTORY_ALLOWED_GITHUB_ORG_IDS: "${FACTORY_ALLOWED_GITHUB_ORG_IDS:-}"
+      FACTORY_ALLOW_ANY_GITHUB_USER: "${FACTORY_ALLOW_ANY_GITHUB_USER:-false}"
+      # Single-operator box: trust env-provided LLM/forge keys for all runs.
+      FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED: "true"
+      FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED: "true"
+      # Optional: bring your own keys (or enroll providers in the UI instead).
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      FACTORY_FORGE_TOKEN_GITHUB_COM: "${FACTORY_FORGE_TOKEN_GITHUB_COM:-}"
+      # No systemd user session and no /proc mounting inside a container:
+      # sandbox CPU/memory limits and seccomp hardening are disabled.
+      # Tasks still run under bwrap namespaces; the container itself is
+      # the outer isolation boundary. Do not expose this stack publicly.
+      FACTORY_UNSAFE_DISABLE_SANDBOX_LIMITS: "true"
+      FACTORY_UNSAFE_DISABLE_SANDBOX_HARDENING: "true"
+    ports:
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - factory_data:/data
+    # bwrap needs to create user/mount namespaces for task sandboxes.
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
 volumes:
   factory_pgdata:
+  factory_data:

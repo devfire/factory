@@ -23,11 +23,13 @@ use crate::ids::Sha256Hex;
 pub enum ProviderKind {
     Github,
     Gitlab,
+    Local,
 }
 
 db_enum!(ProviderKind, parse_opt {
     Github => "github",
     Gitlab => "gitlab",
+    Local => "local",
 });
 
 /// Role inside an external group (e.g. a GitHub org), before tenant mapping.
@@ -449,4 +451,26 @@ pub trait IdentityStore: Send + Sync + 'static {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError>;
+
+    /// Creates (or updates) a local username/password account: upserts the
+    /// `provider = "local"` identity + personal tenant (owner) exactly like
+    /// a login sync, and stores `password_hash` (Argon2id PHC) as its
+    /// credential. `username` must already be normalized
+    /// ([`crate::local_auth::normalize_username`]). Used by startup
+    /// provisioning and by password resets via re-provisioning.
+    async fn upsert_local_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<SyncOutcome, StoreError>;
+
+    /// Returns the stored Argon2id PHC hash for a normalized local
+    /// `username`, or `None` if no such local account exists.
+    async fn local_password_hash(&self, username: &str) -> Result<Option<String>, StoreError>;
+
+    /// Whether any local account exists (startup provisioning only
+    /// auto-generates a password when this is `false`, so restarts never
+    /// rotate or re-log the credential).
+    async fn has_local_user(&self) -> Result<bool, StoreError>;
 }

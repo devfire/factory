@@ -56,6 +56,7 @@ pub(crate) struct Inner {
     pub(crate) identities: HashMap<(String, String), Uuid>,
     pub(crate) tenants: HashMap<Uuid, TenantRec>,
     pub(crate) memberships: HashMap<(Uuid, Uuid), TenantRole>,
+    pub(crate) local_credentials: HashMap<String, (Uuid, String)>,
     pub(crate) sessions: HashMap<String, SessionRec>,
     pub(crate) auth_requests: HashMap<String, (NewAuthRequest, DateTime<Utc>)>,
     pub(crate) device_codes: HashMap<String, DeviceRec>,
@@ -623,6 +624,45 @@ impl IdentityStore for InMemoryIdentityStore {
         out.reverse();
         out.truncate(usize::try_from(limit.clamp(1, 200)).unwrap_or(200));
         Ok(out)
+    }
+
+    async fn upsert_local_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<SyncOutcome, StoreError> {
+        let outcome = self
+            .sync_login(
+                "local",
+                &ExternalIdentity {
+                    subject: username.to_owned(),
+                    login: username.to_owned(),
+                    email: None,
+                },
+                &[],
+                now,
+            )
+            .await?;
+        let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
+        inner.local_credentials.insert(
+            username.to_owned(),
+            (outcome.user_id, password_hash.to_owned()),
+        );
+        Ok(outcome)
+    }
+
+    async fn local_password_hash(&self, username: &str) -> Result<Option<String>, StoreError> {
+        let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
+        Ok(inner
+            .local_credentials
+            .get(username)
+            .map(|(_, hash)| hash.clone()))
+    }
+
+    async fn has_local_user(&self) -> Result<bool, StoreError> {
+        let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
+        Ok(!inner.local_credentials.is_empty())
     }
 
     async fn purge_identity_transients(

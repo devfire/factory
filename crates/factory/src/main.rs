@@ -1,8 +1,8 @@
 mod api_args;
 mod client_cmds;
 mod credentials;
-mod login;
 mod git_args;
+mod login;
 mod mcp_cmds;
 mod ops;
 mod sandbox_args;
@@ -64,6 +64,24 @@ pub(crate) struct ServeArgs {
     /// Explicitly admit any GitHub user (open registration; loud at startup).
     #[arg(long, env = "FACTORY_ALLOW_ANY_GITHUB_USER", default_value_t = false)]
     pub allow_any_github_user: bool,
+    /// Enable local username/password login (no GitHub OAuth needed).
+    /// On first startup an account is provisioned for
+    /// `--local-username`: with `--local-password` unset, a random
+    /// password is generated and printed once to stderr.
+    #[arg(long, env = "FACTORY_LOCAL_LOGIN", default_value_t = false)]
+    pub local_login: bool,
+    /// Local-login username (normalized to lowercase).
+    #[arg(long, env = "FACTORY_LOCAL_USERNAME", default_value = "admin")]
+    pub local_username: String,
+    /// Local-login password. Set to choose/reset it; unset to auto-generate
+    /// once on first startup (existing accounts keep their password).
+    #[arg(
+        long,
+        env = "FACTORY_LOCAL_PASSWORD",
+        hide = true,
+        hide_env_values = true
+    )]
+    pub local_password: Option<SecretString>,
     /// Allow local paths and `file://` in `repo_url` (dev/testing only; leading `-` still rejected).
     #[arg(long, default_value_t = false)]
     pub allow_local_repos: bool,
@@ -110,7 +128,12 @@ pub(crate) struct ServeArgs {
     /// separate from `FACTORY_GITHUB_CLIENT_ID`/`SECRET` identity login
     /// (`/auth/github/callback`). Client secrets stay in process memory
     /// only and are never persisted. Set on both `serve` and `worker`.
-    #[arg(long, env = "FACTORY_MCP_OAUTH_CLIENTS", hide = true, hide_env_values = true)]
+    #[arg(
+        long,
+        env = "FACTORY_MCP_OAUTH_CLIENTS",
+        hide = true,
+        hide_env_values = true
+    )]
     pub mcp_oauth_clients: Option<SecretString>,
     #[command(flatten)]
     pub metrics: ops::ServeMetricsArgs,
@@ -179,13 +202,24 @@ pub(crate) struct WorkerArgs {
     /// so `factory dev` can flatten both arg sets. Never retire an HPKE
     /// private key from `FACTORY_SECRET_DECRYPTION_KEYS` while any
     /// `mcp_servers` row still references its `key_id`.
-    #[arg(id = "worker_mcp_private_allowlist", long = "worker-mcp-private-allowlist", env = "FACTORY_MCP_PRIVATE_ALLOWLIST", hide_env_values = true)]
+    #[arg(
+        id = "worker_mcp_private_allowlist",
+        long = "worker-mcp-private-allowlist",
+        env = "FACTORY_MCP_PRIVATE_ALLOWLIST",
+        hide_env_values = true
+    )]
     pub mcp_private_allowlist: Option<String>,
     /// Worker-side copy of `FACTORY_MCP_OAUTH_CLIENTS` (see
     /// `serve --mcp-oauth-clients`, hidden there); supplies confidential
     /// client secrets for worker token refresh. Secrets stay in process
     /// memory only. Named with the `worker-` prefix for `factory dev`.
-    #[arg(id = "worker_mcp_oauth_clients", long = "worker-mcp-oauth-clients", env = "FACTORY_MCP_OAUTH_CLIENTS", hide = true, hide_env_values = true)]
+    #[arg(
+        id = "worker_mcp_oauth_clients",
+        long = "worker-mcp-oauth-clients",
+        env = "FACTORY_MCP_OAUTH_CLIENTS",
+        hide = true,
+        hide_env_values = true
+    )]
     pub mcp_oauth_clients: Option<SecretString>,
     #[command(flatten)]
     pub sandbox: sandbox_args::SandboxArgs,
@@ -430,8 +464,14 @@ async fn main() -> Result<()> {
                 role,
             } => {
                 let auto_migrate = !db.skip_migrations;
-                ops::run_tenant_grant(&db.database_url, auto_migrate, &tenant, &github_user_id, &role)
-                    .await
+                ops::run_tenant_grant(
+                    &db.database_url,
+                    auto_migrate,
+                    &tenant,
+                    &github_user_id,
+                    &role,
+                )
+                .await
             }
             TenantCommand::Use { api, slug } => client_cmds::cmd_tenant_use(&api, &slug).await,
         },
