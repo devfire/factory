@@ -1,16 +1,13 @@
 use super::capture::CapturedOutput;
+use super::publish::{Publication, Published};
 use super::session::ProxySession;
 use super::{cancellable, launch_err};
-use crate::forge::{GitAuth, HttpForgeBroker};
-use crate::git::{self, RemoteGuard};
+use crate::git::RemoteGuard;
 use crate::path::read_bounded_artifact;
 use crate::proxy::{Provider, reconcile_task_cost, redact_bytes};
 use factory_core::error::HarnessError;
-use factory_core::forge::ForgeBroker as _;
-use factory_core::model::PublishedRevision;
-use factory_core::model::{
-    CostUsd, HarnessRequest, MAX_ARTIFACT_BYTES, TaskOutcome, WorkspaceMode,
-};
+use factory_core::forge::ForgeTaskApi;
+use factory_core::model::{CostUsd, HarnessRequest, MAX_ARTIFACT_BYTES, TaskOutcome};
 use std::path::Path;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -21,18 +18,16 @@ pub(super) struct PostCapture<'a> {
     pub(super) req: &'a HarnessRequest,
     pub(super) workspace_dir: &'a Path,
     pub(super) out_dir: &'a Path,
-    pub(super) git_auth: Option<&'a GitAuth>,
     pub(super) remote_guard: &'a RemoteGuard,
     pub(super) deadline: Instant,
     pub(super) cancel: &'a CancellationToken,
-    pub(super) forge: Option<&'a HttpForgeBroker>,
+    pub(super) forge: Option<&'a dyn ForgeTaskApi>,
     pub(super) captured: CapturedOutput,
     pub(super) session: &'a ProxySession,
 }
 
 /// Post-capture finish for `execute_inner`: cost reconciliation,
-/// artifact collection, worktree publication, change-request
-/// creation, and provider-cost attribution. Every post-capture
+/// artifact collection, publication, and provider-cost attribution. Every post-capture
 /// failure path carries the per-connection spend computed here.
 pub(super) async fn finish_after_capture(
     params: PostCapture<'_>,
@@ -41,7 +36,6 @@ pub(super) async fn finish_after_capture(
         req,
         workspace_dir,
         out_dir,
-        git_auth,
         remote_guard,
         deadline,
         cancel,
@@ -71,28 +65,19 @@ pub(super) async fn finish_after_capture(
         Vec::new()
     };
 
-    let published_revision = cancellable(
-        maybe_publish_worktree(
-            workspace_dir,
+    let published = if captured.exit_code == 0 {
+        let publication = Publication {
             req,
-            captured.exit_code,
-            git_auth,
+            workspace_dir,
+            forge,
             remote_guard,
-            captured.proxy_cost,
-        ),
-        deadline,
-        cancel,
-    )
-    .await
-    .map_err(|e| e.with_llm_debits(llm_debits.clone()))?;
-
-    let change_request_url = cancellable(
-        maybe_create_change_request(forge, req, captured.exit_code, captured.proxy_cost),
-        deadline,
-        cancel,
-    )
-    .await
-    .map_err(|e| e.with_llm_debits(llm_debits.clone()))?;
+        };
+        cancellable(publication.run(captured.proxy_cost), deadline, cancel)
+            .await
+            .map_err(|e| e.with_llm_debits(llm_debits.clone()))?
+    } else {
+        Published::default()
+    };
 
     let mut outcome = TaskOutcome {
         exit_code: captured.exit_code,
@@ -101,8 +86,8 @@ pub(super) async fn finish_after_capture(
         cost_usd,
         structured_output: captured.structured_output,
         collected_artifacts,
-        published_revision,
-        change_request_url,
+        published_revision: published.revision,
+        change_request_url: published.change_request_url,
         llm_provider_costs: Vec::new(),
         llm_provider_id: None,
     };
@@ -136,36 +121,6 @@ pub(super) fn reconcile_and_log_cost(
         }
         None => omp_cost,
     }
-}
-
-pub(super) async fn maybe_publish_worktree(
-    workspace_dir: &Path,
-    req: &HarnessRequest,
-    exit_code: i32,
-    git_auth: Option<&GitAuth>,
-    remote_guard: &RemoteGuard,
-    proxy_cost: Option<CostUsd>,
-) -> Result<Option<PublishedRevision>, HarnessError> {
-    if exit_code != 0 || !matches!(req.workspace_mode, WorkspaceMode::WritableWorktree) {
-        return Ok(None);
-    }
-    let Some(target_ref) = &req.publish_revision_ref else {
-        return Ok(None);
-    };
-    let commit = git::publish_revision(
-        workspace_dir,
-        &req.repo_url,
-        target_ref,
-        &format!("factory: run {} task {}", req.run_id, req.task_id),
-        git_auth,
-        remote_guard,
-    )
-    .await
-    .map_err(|e| e.with_observed_cost(proxy_cost))?;
-    Ok(Some(PublishedRevision {
-        revision_ref: target_ref.clone(),
-        commit,
-    }))
 }
 
 /// Per-connection spend attribution (issue #52 Phase 2): env-global
@@ -256,42 +211,6 @@ pub(super) async fn collect_artifacts(
         })?
         .map_err(|e| HarnessError::from(e).with_observed_spend(proxy_cost, llm_debits.clone()))?;
     Ok(artifacts)
-}
-
-pub(super) async fn maybe_create_change_request(
-    forge: Option<&HttpForgeBroker>,
-    req: &HarnessRequest,
-    exit_code: i32,
-    proxy_cost: Option<CostUsd>,
-) -> Result<Option<String>, HarnessError> {
-    if exit_code != 0 {
-        return Ok(None);
-    }
-    let Some(input) = &req.change_request else {
-        return Ok(None);
-    };
-    let Some(broker) = forge else {
-        return Err(launch_err(
-            "change request requested but no forge broker is configured",
-            false,
-        )
-        .with_observed_cost(proxy_cost));
-    };
-    let target = broker.resolve_target(&req.repo_url).map_err(|e| {
-        launch_err(format!("cannot resolve forge for repo_url: {e}"), false)
-            .with_observed_cost(proxy_cost)
-    })?;
-    let created = broker
-        .create_change_request(&target, input)
-        .await
-        .map_err(|e| {
-            launch_err(
-                format!("forge change-request creation failed: {e}"),
-                matches!(e, factory_core::forge::ForgeError::Api),
-            )
-            .with_observed_cost(proxy_cost)
-        })?;
-    Ok(Some(created.url))
 }
 
 #[cfg(test)]

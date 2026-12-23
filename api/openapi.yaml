@@ -59,6 +59,118 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+  /v1/forge/connections:
+    get:
+      tags:
+      - repositories
+      summary: List the tenant's connected GitHub App installations.
+      operationId: list_forge_connections
+      responses:
+        "200":
+          description: Connections
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeConnectionListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  /v1/forge/connections/authorize:
+    post:
+      tags:
+      - repositories
+      summary: |-
+        Start connecting a GitHub App installation (tenant admin only). The
+        browser that opens the returned URL must be signed in to Factory as the
+        same user and tenant.
+      operationId: authorize_forge_connection
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthorizeForgeConnectionRequest"
+        required: true
+      responses:
+        "200":
+          description: Where to authorize
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeAuthorizationResponse"
+        "400":
+          description: Malformed request
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          description: No GitHub App configured
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/forge/connections/{connection_id}":
+    delete:
+      tags:
+      - repositories
+      summary: Disconnect an installation and remove its repositories (tenant admin only).
+      operationId: delete_forge_connection
+      parameters:
+      - name: connection_id
+        in: path
+        description: Connection UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Disconnected
+        "401":
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Connection not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   /v1/llm-providers:
     get:
       tags:
@@ -555,6 +667,242 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
       security:
       - bearer: []
+  /v1/repositories:
+    get:
+      tags:
+      - repositories
+      summary: List the tenant's repositories.
+      operationId: list_repositories
+      parameters:
+      - name: limit
+        in: query
+        description: Maximum number of repositories to return (default 100).
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int32
+          maximum: 500
+          minimum: 1
+      responses:
+        "200":
+          description: Repositories
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid query parameter
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - repositories
+      summary: Register a repository of a connected installation (tenant admin only).
+      operationId: create_repository
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRepositoryRequest"
+        required: true
+      responses:
+        "201":
+          description: Registered repository
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryResponse"
+        "400":
+          description: Malformed request
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Connection or default workflow not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Already registered, access revoked, or workflow archived
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error or repository not accessible
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          description: GitHub unavailable or no App configured
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+  "/v1/repositories/{repository_id}":
+    get:
+      tags:
+      - repositories
+      summary: Fetch one repository.
+      operationId: get_repository
+      parameters:
+      - name: repository_id
+        in: path
+        description: Repository UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Repository
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Repository not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - repositories
+      summary: Remove a repository (tenant admin only). Past runs keep their history.
+      operationId: delete_repository
+      parameters:
+      - name: repository_id
+        in: path
+        description: Repository UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Removed
+        "401":
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Repository not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - repositories
+      summary: Change a repository's settings (tenant admin only).
+      operationId: update_repository
+      parameters:
+      - name: repository_id
+        in: path
+        description: Repository UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateRepositoryRequest"
+        required: true
+      responses:
+        "200":
+          description: Updated repository
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryResponse"
+        "400":
+          description: Malformed request
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Tenant admin role required
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Repository or default workflow not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Default workflow is archived
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - bearer: []
   /v1/runs:
     get:
       tags:
@@ -648,8 +996,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Not permitted to run against this repository
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: Referenced saved workflow or revision not found
+          description: Referenced repository, saved workflow or revision not found
           content:
             application/json:
               schema:
@@ -2510,6 +2864,19 @@ components:
         task_id:
           type: string
           format: uuid
+    AuthorizeForgeConnectionRequest:
+      type: object
+      description: Request body for `POST /v1/forge/connections/authorize`.
+      required:
+      - account
+      properties:
+        account:
+          type: string
+          description: GitHub organization or user whose App installation to connect.
+          maxLength: 100
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+$
+      additionalProperties: false
     BindMcpServerRequest:
       type: object
       properties:
@@ -2555,11 +2922,52 @@ components:
         transport:
           type: string
       additionalProperties: false
+    CreateRepositoryRequest:
+      type: object
+      description: Request body for `POST /v1/repositories`.
+      required:
+      - connection_id
+      - name
+      properties:
+        connection_id:
+          type: string
+          format: uuid
+        default_workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        environment:
+          type: object
+          description: Non-secret environment for `command` steps.
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        limits:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunLimitsApiDto"
+            description: Ceiling on every run's budgets.
+        name:
+          type: string
+          description: Repository name within the connection's account.
+          maxLength: 100
+          minLength: 1
+          pattern: ^[A-Za-z0-9._-]+$
+        run_access:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunAccessDto"
+        workflow_policy:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/WorkflowPolicyDto"
+      additionalProperties: false
     CreateRunApiRequest:
       type: object
       description: Request body for `POST /v1/runs`.
       required:
-      - repo_url
       - base_commit_sha
       - prompt
       properties:
@@ -2586,7 +2994,20 @@ components:
         prompt:
           type: string
         repo_url:
-          type: string
+          type:
+          - string
+          - "null"
+          description: Bare repository URL, reached without any forge credential.
+        repository_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+          description: |-
+            Registered repository to work on. Exactly one of `repository_id` and
+            `repo_url` is required; only a registered repository gets forge
+            credentials, so only it can be pushed to privately or opened a pull
+            request against.
         verify_command:
           type: array
           items:
@@ -2779,6 +3200,63 @@ components:
           - string
           - "null"
           format: uuid
+    ForgeAccountTypeDto:
+      type: string
+      enum:
+      - user
+      - organization
+    ForgeAuthorizationResponse:
+      type: object
+      description: Where to send the person to prove they administer the account.
+      required:
+      - authorize_url
+      - install_url
+      - expires_at
+      properties:
+        authorize_url:
+          type: string
+          description: Open in a browser signed in to Factory as the same user and tenant.
+        expires_at:
+          type: string
+          format: date-time
+        install_url:
+          type: string
+          description: Install the App here first if the account does not have it.
+    ForgeConnectionListResponse:
+      type: object
+      required:
+      - connections
+      properties:
+        connections:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForgeConnectionResponse"
+    ForgeConnectionResponse:
+      type: object
+      description: A connected GitHub App installation.
+      required:
+      - id
+      - host
+      - installation_id
+      - account_login
+      - account_type
+      - created_at
+      properties:
+        account_login:
+          type: string
+        account_type:
+          $ref: "#/components/schemas/ForgeAccountTypeDto"
+        created_at:
+          type: string
+          format: date-time
+        host:
+          type: string
+        id:
+          type: string
+          format: uuid
+        installation_id:
+          type: integer
+          format: int64
     HealthResponse:
       type: object
       description: Health probe response body for `/healthz` and `/readyz`.
@@ -3292,6 +3770,66 @@ components:
           items:
             $ref: "#/components/schemas/McpBindingInput"
       additionalProperties: false
+    RepositoryListResponse:
+      type: object
+      required:
+      - repositories
+      properties:
+        repositories:
+          type: array
+          items:
+            $ref: "#/components/schemas/RepositoryResponse"
+    RepositoryResponse:
+      type: object
+      description: A registered repository.
+      required:
+      - id
+      - connection_id
+      - owner
+      - name
+      - clone_url
+      - environment
+      - limits
+      - run_access
+      - workflow_policy
+      - created_at
+      - updated_at
+      properties:
+        clone_url:
+          type: string
+        connection_id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        default_workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        environment:
+          type: object
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        id:
+          type: string
+          format: uuid
+        limits:
+          $ref: "#/components/schemas/RunLimitsApiDto"
+        name:
+          type: string
+        owner:
+          type: string
+        run_access:
+          $ref: "#/components/schemas/RunAccessDto"
+        updated_at:
+          type: string
+          format: date-time
+        workflow_policy:
+          $ref: "#/components/schemas/WorkflowPolicyDto"
     RevokeSessionsResponse:
       type: object
       description: "`POST .../revoke-sessions` response."
@@ -3302,6 +3840,40 @@ components:
           type: integer
           format: int64
           minimum: 0
+    RunAccessDto:
+      oneOf:
+      - type: object
+        required:
+        - mode
+        properties:
+          mode:
+            type: string
+            enum:
+            - members
+      - type: object
+        required:
+        - mode
+        properties:
+          mode:
+            type: string
+            enum:
+            - admins
+      - type: object
+        required:
+        - user_ids
+        - mode
+        properties:
+          mode:
+            type: string
+            enum:
+            - users
+          user_ids:
+            type: array
+            items:
+              type: string
+              format: uuid
+            uniqueItems: true
+      description: Who may start runs. Tenant admins and owners always may.
     RunDetailResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}`.
@@ -3411,6 +3983,7 @@ components:
       - workflow_name
       - workflow_sha256
       - repo_url
+      - requested_by
       - base_commit_sha
       - prompt
       - verify_command
@@ -3444,6 +4017,14 @@ components:
           type: string
         repo_url:
           type: string
+        repository_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        requested_by:
+          type: string
+          description: Login of the user who started the run.
         status:
           $ref: "#/components/schemas/RunStatusResponse"
         transitions_count:
@@ -3739,6 +4320,40 @@ components:
           type: integer
           format: int32
           minimum: 0
+    UpdateRepositoryRequest:
+      type: object
+      description: |-
+        Request body for `PATCH /v1/repositories/{repository_id}`. Omitted fields
+        are unchanged.
+      properties:
+        default_workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+          description: "`null` removes the default workflow."
+        environment:
+          type:
+          - object
+          - "null"
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        limits:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunLimitsApiDto"
+            description: Replaces the whole ceiling.
+        run_access:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunAccessDto"
+        workflow_policy:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/WorkflowPolicyDto"
+      additionalProperties: false
     UpdateWorkflowMetadataApiRequest:
       type: object
       description: >-
@@ -3861,6 +4476,11 @@ components:
         workflow_id:
           type: string
           format: uuid
+    WorkflowPolicyDto:
+      type: string
+      enum:
+      - any
+      - saved_only
     WorkflowResponse:
       type: object
       description: Wire representation of a saved `Workflow`.
@@ -3969,6 +4589,8 @@ tags:
   description: Liveness/readiness probes and API specification
 - name: runs
   description: Workflow run submission, inspection, and event pagination
+- name: repositories
+  description: GitHub App connections and registered repositories
 - name: approvals
   description: Plan inspection and human-in-the-loop approval decisions
 - name: artifacts

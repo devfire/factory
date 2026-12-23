@@ -178,6 +178,8 @@ pub fn api_state_with_readiness(
         identity_provider: test_provider(),
         allowlist: test_allowlist(),
         workflow_store: store.clone(),
+        repository_store: store.clone(),
+        forge: None,
         skill_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store,
@@ -198,4 +200,24 @@ pub fn api_state_with_readiness(
         },
         draining,
     }
+}
+
+/// The `AuthContext` behind a user already seeded by [`api_state_pg`].
+pub async fn seeded_auth_for(
+    state: &ApiState,
+    subject: &str,
+    login: &str,
+) -> factory_core::identity::AuthContext {
+    let token = if subject == "111" {
+        ALICE_TOKEN
+    } else {
+        BOB_TOKEN
+    };
+    state
+        .identity_store
+        .resolve_session(&hash_session_token(token), fixed_now())
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no session for {login}"))
+        .context()
 }

@@ -1,7 +1,9 @@
 mod harness_error;
+mod repository;
 mod skills;
 
 use self::harness_error::handle_harness_error;
+use self::repository::resolve_repository_grant;
 use self::skills::resolve_and_record_task_skills;
 use super::WorkerDeps;
 use super::commit::{claimed_fence, fail_claimed};
@@ -278,7 +280,10 @@ pub(super) async fn execute_dsl_task_state(
     // attempt is never abandoned on error.
     let preflight_error = match credential_error {
         Some(herr) => Some(herr),
-        None => match resolve_and_record_task_skills(deps, claimed, &attempt, &mut req).await {
+        None => match match resolve_repository_grant(deps, claimed, &mut req).await {
+            Some(herr) => Some(herr),
+            None => resolve_and_record_task_skills(deps, claimed, &attempt, &mut req).await,
+        } {
             Some(herr) => Some(herr),
             None => {
                 super::mcp_credentials::resolve_and_record_task_mcp_servers(

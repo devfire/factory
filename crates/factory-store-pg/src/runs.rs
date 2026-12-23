@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -6,9 +7,10 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{CommitSha, IdempotencyKey, RevisionId, RunId, Sha256Hex, TaskId};
 use factory_core::model::{
-    CostUsd, CreateRunRequest, IdempotentOutcome, RunLimits, RunStatus, RunWorkflowSource,
-    TaskStatus, WorkflowRun,
+    CostUsd, CreateRunRequest, IdempotentOutcome, RunLimits, RunStatus, RunTarget,
+    RunWorkflowSource, TaskStatus, WorkflowRun,
 };
+use factory_core::repository::WorkflowPolicy;
 use serde::Serialize;
 
 use crate::PgStore;
@@ -17,14 +19,14 @@ use crate::db::{
     run_idempotent_tx,
 };
 use crate::llm_providers::parse_llm_kind;
+use crate::repositories::lock_repository_tx;
 use crate::workflow_rows::resolve_saved_workflow_tx;
 
-/// The request body as hashed into the idempotency fingerprint. The layout
-/// must not change: keys already recorded would replay as 409 conflicts.
+/// The request body as hashed into the idempotency fingerprint.
 #[derive(Serialize)]
 struct FingerprintBody<'a> {
     workflow: &'a RunWorkflowSource,
-    repo_url: &'a str,
+    target: &'a RunTarget,
     base_commit_sha: &'a CommitSha,
     prompt: &'a str,
     verify_command: &'a [String],
@@ -36,7 +38,7 @@ struct FingerprintBody<'a> {
 fn run_fingerprint(req: &CreateRunRequest) -> Result<Sha256Hex, StoreError> {
     let CreateRunRequest {
         workflow,
-        repo_url,
+        target,
         base_commit_sha,
         prompt,
         verify_command,
@@ -46,7 +48,7 @@ fn run_fingerprint(req: &CreateRunRequest) -> Result<Sha256Hex, StoreError> {
     } = req;
     let body = FingerprintBody {
         workflow,
-        repo_url,
+        target,
         base_commit_sha,
         prompt,
         verify_command,
@@ -86,7 +88,61 @@ impl PgStore {
             .validate_conn_ids_tx(tx, auth.tenant_id, llm_provider_ids)
             .await?;
 
-        let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match &req.workflow {
+        // Permissions, policy and budgets of a registered repository are
+        // enforced in the same transaction that creates the run.
+        let repository = match &req.target {
+            RunTarget::Url(_) => None,
+            RunTarget::Repository(id) => {
+                Some(lock_repository_tx(tx, auth.tenant_id, *id).await?)
+            }
+        };
+        let (repo_url, environment, limits) = match (&req.target, &repository) {
+            (RunTarget::Url(url), _) => (url.clone(), BTreeMap::new(), req.limits.clone()),
+            (RunTarget::Repository(id), found) => {
+                let Some(found) = found else {
+                    return Err(StoreError::RepositoryNotFound(*id));
+                };
+                let settings = &found.settings;
+                if !settings.run_access.permits(auth) {
+                    return Err(StoreError::Forbidden {
+                        reason: "you may not start runs against this repository".to_owned(),
+                    });
+                }
+                if settings.workflow_policy == WorkflowPolicy::SavedOnly
+                    && matches!(req.workflow, RunWorkflowSource::Inline { .. })
+                {
+                    return Err(StoreError::Forbidden {
+                        reason: "this repository only runs saved workflows".to_owned(),
+                    });
+                }
+                (
+                    found.clone_url.clone(),
+                    settings.environment.clone(),
+                    settings.limits.clamp(&req.limits)?,
+                )
+            }
+        };
+        let default_workflow;
+        let workflow_source = match &req.workflow {
+            RunWorkflowSource::RepositoryDefault => {
+                let workflow_id = repository
+                    .as_ref()
+                    .and_then(|r| r.settings.default_workflow_id)
+                    .ok_or_else(|| StoreError::InvalidRepositoryRequest {
+                        reason: "no workflow given and the repository has no default workflow"
+                            .to_owned(),
+                    })?;
+                default_workflow = RunWorkflowSource::Saved {
+                    workflow_id,
+                    revision: None,
+                };
+                &default_workflow
+            }
+            explicit @ (RunWorkflowSource::Inline { .. } | RunWorkflowSource::Saved { .. }) => {
+                explicit
+            }
+        };
+        let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match workflow_source {
             RunWorkflowSource::Inline {
                 workflow_name,
                 workflow_yaml,
@@ -104,6 +160,12 @@ impl PgStore {
                     resolved.workflow_name,
                     resolved.workflow_yaml,
                 )
+            }
+            // Replaced by a saved workflow above.
+            RunWorkflowSource::RepositoryDefault => {
+                return Err(StoreError::InvalidRepositoryRequest {
+                    reason: "the repository default workflow was not resolved".to_owned(),
+                });
             }
         };
         let workflow_revision_i32 = workflow_revision
@@ -148,10 +210,10 @@ impl PgStore {
         let run_id = RunId::new();
         let wall_clock_deadline_at = checked_deadline(
             now,
-            Duration::from_secs(req.limits.max_wall_clock_seconds()),
+            Duration::from_secs(limits.max_wall_clock_seconds()),
             "wall clock",
         )?;
-        let limits_json = serde_json::to_value(&req.limits).map_err(|e| StoreError::Backend {
+        let limits_json = serde_json::to_value(&limits).map_err(|e| StoreError::Backend {
             message: format!("limits serialize failed: {e}"),
             source: Some(Box::new(e)),
         })?;
@@ -167,8 +229,9 @@ impl PgStore {
                 id, workflow_id, workflow_revision, workflow_name, workflow_yaml, workflow_sha256, \
                 repo_url, base_commit_sha, prompt, verify_command_json, status, status_detail_json, \
                 limits_json, transitions_count, active_seconds, cost_usd, created_at, updated_at, \
-                wall_clock_deadline_at, llm_providers_snapshotted \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', '{}'::jsonb, $13, 0, 0, 0, $14, $14, $15, true)",
+                wall_clock_deadline_at, llm_providers_snapshotted, \
+                repository_id, environment_json, requested_by \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', '{}'::jsonb, $13, 0, 0, 0, $14, $14, $15, true, $16, $17, $18)",
         )
         .bind(auth.tenant_id)
         .bind(auth.user_id)
@@ -178,13 +241,16 @@ impl PgStore {
         .bind(&workflow_name)
         .bind(&workflow_yaml)
         .bind(workflow_sha256.as_str())
-        .bind(&req.repo_url)
+        .bind(&repo_url)
         .bind(req.base_commit_sha.as_str())
         .bind(&req.prompt)
         .bind(verify_json)
         .bind(limits_json)
         .bind(now)
         .bind(wall_clock_deadline_at)
+        .bind(repository.as_ref().map(|r| r.id.as_uuid()))
+        .bind(sqlx::types::Json(&environment))
+        .bind(auth.actor_label())
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -222,7 +288,7 @@ impl PgStore {
         )
         .bind(base_rev_id.as_uuid())
         .bind(run_id.as_uuid())
-        .bind(&req.repo_url)
+        .bind(&repo_url)
         .bind(req.base_commit_sha.as_str())
         .bind(req.base_commit_sha.as_str())
         .bind(now)
@@ -263,12 +329,15 @@ impl PgStore {
             workflow_name,
             workflow_yaml,
             workflow_sha256,
-            repo_url: req.repo_url.clone(),
+            repo_url,
+            repository_id: repository.as_ref().map(|r| r.id),
+            environment,
+            requested_by: auth.actor_label().to_owned(),
             base_commit_sha: req.base_commit_sha.clone(),
             prompt: req.prompt.clone(),
             verify_command: req.verify_command.clone(),
             status: RunStatus::Pending,
-            limits: req.limits.clone(),
+            limits,
             transitions_count: 0,
             active_seconds: 0,
             cost_usd: CostUsd::ZERO,

@@ -117,6 +117,8 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
         ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
+        repository_store: store.clone(),
+        forge: None,
         skill_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),

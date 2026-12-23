@@ -150,6 +150,8 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
+        repository_store: store.clone(),
+        forge: None,
         skill_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),
@@ -238,7 +240,9 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
                     workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
                         .to_owned(),
                 },
-                repo_url: "https://github.com/org/repo.git".to_owned(),
+                target: factory_core::model::RunTarget::Url(
+                    "https://github.com/org/repo.git".to_owned(),
+                ),
                 base_commit_sha: factory_core::ids::CommitSha::parse(
                     "0123456789abcdef0123456789abcdef01234567",
                 )

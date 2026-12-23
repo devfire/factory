@@ -180,6 +180,8 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
+        repository_store: store.clone(),
+        forge: None,
         skill_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),

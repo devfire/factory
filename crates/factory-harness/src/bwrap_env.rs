@@ -80,6 +80,8 @@ mod tests {
             task_id: TaskId::new(),
             external_id: ExternalExecutionId::parse("test-env").unwrap(),
             repo_url: "https://example.com/repo.git".to_owned(),
+            repository: None,
+            requested_by: "alice".to_owned(),
             input_commit: factory_core::ids::CommitSha::parse(&"a".repeat(40)).unwrap(),
             input_ref: None,
             workspace_mode: WorkspaceMode::WritableWorktree,

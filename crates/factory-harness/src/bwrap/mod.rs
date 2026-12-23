@@ -6,6 +6,7 @@ mod limits;
 mod nul;
 mod outcome;
 mod providers;
+mod publish;
 mod quota;
 mod runner;
 mod seccomp;

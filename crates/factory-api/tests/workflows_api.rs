@@ -182,7 +182,8 @@ async fn workflows_end_to_end_via_client(pool: PgPool) {
         .create_run(
             &IdempotencyKey::parse("api-run-saved").unwrap(),
             &CreateRunApiRequest {
-                repo_url: "https://github.com/org/repo.git".to_owned(),
+                repository_id: None,
+                repo_url: Some("https://github.com/org/repo.git".to_owned()),
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "go".to_owned(),
                 workflow_id: Some(wf_id),
@@ -223,7 +224,8 @@ async fn workflows_end_to_end_via_client(pool: PgPool) {
         .create_run(
             &IdempotencyKey::parse("api-run-archived").unwrap(),
             &CreateRunApiRequest {
-                repo_url: "https://github.com/org/repo.git".to_owned(),
+                repository_id: None,
+                repo_url: Some("https://github.com/org/repo.git".to_owned()),
                 base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 prompt: "go".to_owned(),
                 workflow_id: Some(wf_id),

@@ -5,6 +5,7 @@ mod git_args;
 mod login;
 mod mcp_cmds;
 mod ops;
+mod repo_cmds;
 mod sandbox_args;
 mod workflow_cmds;
 
@@ -356,6 +357,20 @@ enum Commands {
         #[command(subcommand)]
         command: workflow_cmds::WorkflowCommand,
     },
+    /// Connect the GitHub App to the active tenant (tenant admin for changes).
+    Forge {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: repo_cmds::ForgeCommand,
+    },
+    /// Manage registered repositories (tenant admin for changes).
+    Repo {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: repo_cmds::RepoCommand,
+    },
     /// Manage tenant remote MCP servers via the control-plane API
     /// (tenant admin for mutations). MCP OAuth Apps must register
     /// `https://<factory>/auth/mcp/callback` exactly — a dedicated app,
@@ -484,6 +499,8 @@ async fn main() -> Result<()> {
         },
         Commands::Validate { file } => client_cmds::cmd_validate(&file),
         Commands::Workflow { api, command } => workflow_cmds::cmd_workflow(&api, command).await,
+        Commands::Forge { api, command } => repo_cmds::cmd_forge(&api, command).await,
+        Commands::Repo { api, command } => repo_cmds::cmd_repo(&api, command).await,
         Commands::Mcp { api, command } => mcp_cmds::cmd_mcp(&api, command).await,
     }
 }

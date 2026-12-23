@@ -91,6 +91,9 @@ pub(super) struct WorkerDeps {
     /// start; `None` fails closed for tasks that request skills and
     /// mounts nothing for tasks that omit them.
     pub(super) skills: Option<Arc<dyn crate::ports::SkillStore>>,
+    /// Resolves the forge grant of a run's repository; `None` fails such
+    /// runs closed.
+    pub(super) repositories: Option<Arc<dyn crate::repository::RepositoryStore>>,
 }
 
 /// Active-active task-claiming worker loop.
@@ -118,6 +121,7 @@ impl Worker {
                 llm: None,
                 mcp: None,
                 skills: None,
+                repositories: None,
             },
         }
     }
@@ -145,6 +149,16 @@ impl Worker {
     #[must_use]
     pub fn with_skill_store(mut self, skills: Arc<dyn crate::ports::SkillStore>) -> Self {
         self.deps.skills = Some(skills);
+        self
+    }
+
+    /// Enables runs on connected repositories (issue #145).
+    #[must_use]
+    pub fn with_repository_store(
+        mut self,
+        repositories: Arc<dyn crate::repository::RepositoryStore>,
+    ) -> Self {
+        self.deps.repositories = Some(repositories);
         self
     }
 
@@ -425,6 +439,10 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::McpServerNotConnected(_)
         | StoreError::McpServerNotBound(_)
         | StoreError::McpToolOutsideBindingCeiling { .. }
+        | StoreError::RepositoryNotFound(_)
+        | StoreError::ForgeConnectionNotFound(_)
+        | StoreError::RepositoryConflict { .. }
+        | StoreError::InvalidRepositoryRequest { .. }
         | StoreError::Decode { .. } => false,
     }
 }

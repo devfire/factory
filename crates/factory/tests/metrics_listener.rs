@@ -151,7 +151,7 @@ async fn create_run(store: &PgStore, repo: &Path, key: &str) {
             workflow_name: "metrics-smoke".to_owned(),
             workflow_yaml: WORKFLOW.to_owned(),
         },
-        repo_url: repo.to_str().unwrap().to_owned(),
+        target: factory_core::model::RunTarget::Url(repo.to_str().unwrap().to_owned()),
         base_commit_sha: CommitSha::parse(&git(repo, &["rev-parse", "HEAD"]).await).unwrap(),
         prompt: "noop".to_owned(),
         verify_command: vec!["true".to_owned()],

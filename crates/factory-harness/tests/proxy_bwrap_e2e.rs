@@ -87,6 +87,8 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
         external_id: ExternalExecutionId::parse("e2e-exec")
             .unwrap_or_else(|e| panic!("external id: {e:?}")),
         repo_url: repo.to_string_lossy().into_owned(),
+        repository: None,
+        requested_by: "alice".to_owned(),
         input_commit: head_commit(repo),
         input_ref: None,
         workspace_mode: WorkspaceMode::ReadOnly,

@@ -113,7 +113,7 @@ async fn seed_workflow(store: &PgStore, auth: &AuthContext, key: &str, yaml: &st
 fn run_req(workflow: RunWorkflowSource) -> CreateRunRequest {
     CreateRunRequest {
         workflow,
-        repo_url: "https://github.com/org/repo.git".into(),
+        target: factory_core::model::RunTarget::Url("https://github.com/org/repo.git".into()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "0123456789abcdef0123456789abcdef01234567",
         )

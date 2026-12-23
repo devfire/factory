@@ -1,203 +1,20 @@
-//! Forge-neutral brokered access (issue #11): the sandboxed agent never sees
-//! a forge token. The worker resolves the forge from `repo_url` against an
-//! operator allowlist (fail-closed on unknown hosts), mints/uses a
-//! repo-scoped token host-side only, and creates PRs (GitHub) / MRs
-//! (GitLab) through this port.
+//! Per-tenant forge identity through a GitHub App (issue #145).
 //!
-//! Token minting itself (GitHub App installation tokens, GitLab project
-//! access tokens) is operator configuration: the worker is given an
-//! already-scoped, short-lived token per host via environment
-//! (`FACTORY_FORGE_TOKEN_<HOST>` only; there is no cross-host fallback,
-//! so one forge token is never sent to another forge). Classic PATs and
-//! broad SSH keys must not be used in production; see README. Tokens are
-//! never placed in URLs, argv, DB rows, events, or artifacts, and are
-//! scrubbed from captured output by [`scrub_secret`].
+//! A tenant connects a GitHub App installation, registers repositories under
+//! it, and runs name a registered repository. The worker mints a short-lived
+//! installation token per task, limited to that one repository and to the
+//! permissions the step needs. No forge token is configured on a worker, and
+//! the sandbox never sees one. A raw `repo_url` run gets no forge credential.
 
+use crate::ids::RunId;
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use std::fmt;
 use thiserror::Error;
+use url::Url;
 
-/// GitHub vs GitLab adapter selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForgeKind {
-    GitHub,
-    GitLab,
-}
-
-/// Operator allowlist entry: one forge host and its API base URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForgeHost {
-    pub host: String,
-    pub kind: ForgeKind,
-    pub api_base: String,
-}
-
-/// Operator forge allowlist. Unknown/unconfigured hosts fail closed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ForgeConfig {
-    hosts: Vec<ForgeHost>,
-}
-
-impl ForgeConfig {
-    /// Hosts are stored lowercased, matching [`ForgeConfig::resolve`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ForgeError::InvalidHost`] when a host is not a bare DNS name
-    /// or IP literal (no scheme, port, path, or userinfo), and
-    /// [`ForgeError::InvalidApiBase`] for a malformed, non-HTTPS, or
-    /// userinfo-bearing API base.
-    pub fn new(mut hosts: Vec<ForgeHost>) -> Result<Self, ForgeError> {
-        for h in &mut hosts {
-            h.host.make_ascii_lowercase();
-            if !url::Host::parse(&h.host).is_ok_and(|parsed| parsed.to_string() == h.host) {
-                return Err(ForgeError::InvalidHost);
-            }
-            let parsed = url::Url::parse(&h.api_base).map_err(|_| ForgeError::InvalidApiBase)?;
-            // Operator-trusted config (env, not user input): https only,
-            // except loopback http for local dev/test servers.
-            let loopback = matches!(
-                parsed.host_str(),
-                Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
-            );
-            let scheme_ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
-            let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
-            if !scheme_ok || has_userinfo || parsed.host_str().is_none() {
-                return Err(ForgeError::InvalidApiBase);
-            }
-        }
-        Ok(Self { hosts })
-    }
-
-    /// Defaults for the public forges only; enterprise/self-managed hosts
-    /// must be added explicitly by the operator.
-    #[must_use]
-    pub fn with_public_defaults() -> Self {
-        let hosts = vec![
-            ForgeHost {
-                host: "github.com".to_owned(),
-                kind: ForgeKind::GitHub,
-                api_base: "https://api.github.com".to_owned(),
-            },
-            ForgeHost {
-                host: "gitlab.com".to_owned(),
-                kind: ForgeKind::GitLab,
-                api_base: "https://gitlab.com/api/v4".to_owned(),
-            },
-        ];
-        // Entries above are valid by construction.
-        Self { hosts }
-    }
-
-    /// Configured hosts, in allowlist order.
-    #[must_use]
-    pub fn hosts(&self) -> &[ForgeHost] {
-        &self.hosts
-    }
-
-    /// Public defaults merged with operator hosts; an operator entry
-    /// replaces a default with the same host.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`ForgeConfig::new`] error when an entry is malformed.
-    pub fn with_defaults_plus(extra: Vec<ForgeHost>) -> Result<Self, ForgeError> {
-        let mut hosts = Self::with_public_defaults().hosts;
-        for mut host in extra {
-            host.host.make_ascii_lowercase();
-            if let Some(slot) = hosts.iter_mut().find(|h| h.host == host.host) {
-                *slot = host;
-            } else {
-                hosts.push(host);
-            }
-        }
-        Self::new(hosts)
-    }
-
-    /// Resolve `repo_url` to a forge target, failing closed on embedded
-    /// credentials, non-HTTPS schemes, and unconfigured hosts.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ForgeError::UnsupportedRepo`] for non-HTTPS remotes,
-    /// [`ForgeError::EmbeddedCredentials`] when userinfo is present,
-    /// [`ForgeError::UnconfiguredHost`] for hosts outside the allowlist,
-    /// and [`ForgeError::InvalidProject`] for malformed project paths.
-    pub fn resolve(&self, repo_url: &str) -> Result<ForgeTarget, ForgeError> {
-        let parsed = url::Url::parse(repo_url).map_err(|_| ForgeError::UnsupportedRepo)?;
-        if parsed.scheme() != "https" {
-            return Err(ForgeError::UnsupportedRepo);
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(ForgeError::EmbeddedCredentials);
-        }
-        let host = parsed
-            .host_str()
-            .ok_or(ForgeError::UnsupportedRepo)?
-            .to_ascii_lowercase();
-        let entry = self
-            .hosts
-            .iter()
-            .find(|h| h.host == host)
-            .ok_or_else(|| ForgeError::UnconfiguredHost { host: host.clone() })?;
-        let mut segments: Vec<&str> = parsed
-            .path_segments()
-            .ok_or(ForgeError::InvalidProject)?
-            .filter(|s| !s.is_empty())
-            .collect();
-        if let Some(last) = segments.last_mut() {
-            *last = last.strip_suffix(".git").unwrap_or(last);
-        }
-        if segments.len() < 2
-            || (entry.kind == ForgeKind::GitHub && segments.len() != 2)
-            || segments.iter().any(|s| !is_valid_project_segment(s))
-        {
-            return Err(ForgeError::InvalidProject);
-        }
-        Ok(ForgeTarget {
-            kind: entry.kind,
-            host,
-            api_base: entry.api_base.trim_end_matches('/').to_owned(),
-            project: segments.join("/"),
-        })
-    }
-}
-
-fn is_valid_project_segment(s: &str) -> bool {
-    // Url::parse normalizes paths, so `...git` arrives here as `..`
-    // after the `.git` strip; `.`/`..` must never be a project segment.
-    !s.is_empty()
-        && s != "."
-        && s != ".."
-        && !s.starts_with('-')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
-/// Resolved forge identity for one repository.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForgeTarget {
-    pub kind: ForgeKind,
-    pub host: String,
-    pub api_base: String,
-    /// `owner/repo` (GitHub) or `group/sub/project` (GitLab).
-    pub project: String,
-}
-
-impl ForgeTarget {
-    /// Username git expects alongside the token for HTTPS auth.
-    #[must_use]
-    pub const fn git_username(&self) -> &'static str {
-        match self.kind {
-            ForgeKind::GitHub => "x-access-token",
-            ForgeKind::GitLab => "oauth2",
-        }
-    }
-}
-
-/// Repo-scoped forge credential. Lives only in the worker process; never
-/// in URLs, argv, DB rows, events, or artifacts.
+/// Short-lived forge credential. Lives only in process memory: never in URLs,
+/// argv, DB rows, events, or artifacts.
 #[derive(Clone)]
 pub struct ForgeToken(SecretString);
 
@@ -219,7 +36,85 @@ impl fmt::Debug for ForgeToken {
     }
 }
 
-/// Bounded inputs for a host-side change-request (PR/MR) creation.
+/// What a minted token may do. Each variant is the least a step needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenScope {
+    /// Clone and fetch.
+    Read,
+    /// Push refs.
+    Push,
+    /// Push refs and open pull requests.
+    ChangeRequest,
+}
+
+/// Whether an installation belongs to a user or an organization account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgeAccountType {
+    User,
+    Organization,
+}
+
+db_enum!(ForgeAccountType, parse_opt {
+    User => "user",
+    Organization => "organization",
+});
+
+/// The one repository a task may reach, resolved tenant-scoped from the
+/// run's repository. Never derived from a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryGrant {
+    pub host: String,
+    pub installation_id: i64,
+    /// The forge's immutable repository id, so a renamed or recreated
+    /// repository cannot be substituted.
+    pub forge_repository_id: i64,
+    pub owner: String,
+    pub name: String,
+}
+
+/// A repository as the forge reports it to an installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeRepository {
+    pub forge_repository_id: i64,
+    pub owner: String,
+    pub name: String,
+    pub clone_url: String,
+}
+
+/// An installation the authorizing person was proven to administer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedInstallation {
+    pub installation_id: i64,
+    pub account_id: i64,
+    pub account_login: String,
+    pub account_type: ForgeAccountType,
+}
+
+/// The App's bot user, used to author commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitAuthor {
+    pub name: String,
+    pub email: String,
+}
+
+impl Default for CommitAuthor {
+    /// Identity for runs without a connected repository.
+    fn default() -> Self {
+        Self {
+            name: "Dark Software Factory".to_owned(),
+            email: "factory@local".to_owned(),
+        }
+    }
+}
+
+/// Appends who asked for the work to a commit message or change-request body.
+#[must_use]
+pub fn attribution_trailer(requested_by: &str, run_id: RunId) -> String {
+    let login: String = requested_by.chars().filter(|c| !c.is_control()).collect();
+    format!("Requested-by: {login}\nFactory-Run: {run_id}")
+}
+
+/// Bounded inputs for a host-side change-request creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeRequestInput {
     head_branch: String,
@@ -287,57 +182,106 @@ impl ChangeRequestInput {
     }
 }
 
-/// Persisted, forge-neutral result of a created/reused change request.
+/// Result of a created or reused change request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeRequestRef {
     pub url: String,
     pub number: u64,
 }
 
-/// Broker errors; never carry token material.
+/// Forge errors; never carry token material.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ForgeError {
-    #[error("forge operations require an https repository URL")]
-    UnsupportedRepo,
-    #[error("repo_url must not embed credentials")]
-    EmbeddedCredentials,
-    #[error("forge host `{host}` is not in the operator allowlist")]
-    UnconfiguredHost { host: String },
-    #[error("malformed forge project path in repo_url")]
-    InvalidProject,
-    #[error("invalid forge API base in operator configuration")]
-    InvalidApiBase,
-    #[error("invalid forge host in operator configuration (expected a bare hostname)")]
-    InvalidHost,
     #[error("invalid branch name for change request")]
     InvalidBranch,
     #[error("invalid change-request title")]
     InvalidTitle,
     #[error("change-request body exceeds size limit")]
     InvalidBody,
-    #[error("no forge token configured for host `{host}`")]
-    MissingToken { host: String },
     #[error("forge API request failed")]
     Api,
+    #[error(
+        "the GitHub App installation was removed, suspended, or lacks access to the repository"
+    )]
+    AccessRevoked,
+    #[error("the GitHub App is not installed on that account")]
+    NotInstalled,
+    #[error("you do not administer that GitHub account")]
+    NotAdministrator,
+    #[error("the installation cannot access that repository")]
+    RepositoryNotAccessible,
+    #[error("GitHub authorization failed")]
+    Authorization,
     #[error("forge API returned an unexpected response")]
     UnexpectedResponse,
-    #[error("forge HTTP client could not be built")]
-    ClientBuild,
+    #[error("invalid GitHub App configuration: {0}")]
+    Configuration(String),
 }
 
-/// Consumer-owned port: host-side PR (GitHub) / MR (GitLab) creation with
-/// duplicate detection. Implementations own auth headers, timeouts, and
-/// response bounds; the token never reaches the sandbox.
+impl ForgeError {
+    /// Whether repeating the same call can succeed.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(self, Self::Api)
+    }
+}
+
+/// Worker-side port: what a task needs from the forge.
 #[async_trait]
-pub trait ForgeBroker: Send + Sync + 'static {
-    /// Returns the existing open change request for `head_branch` if one
-    /// exists, otherwise creates it. Re-running must not duplicate.
+pub trait ForgeTaskApi: fmt::Debug + Send + Sync + 'static {
+    /// Mints a token limited to `grant`'s repository and `scope`.
+    async fn mint_token(
+        &self,
+        grant: &RepositoryGrant,
+        scope: TokenScope,
+    ) -> Result<ForgeToken, ForgeError>;
+
+    /// Revokes a minted token. Best effort: tokens also expire by themselves.
+    async fn revoke_token(&self, token: &ForgeToken);
+
+    /// The bot identity commits are authored as.
+    async fn commit_author(&self) -> Result<CommitAuthor, ForgeError>;
+
+    /// Returns the open change request for the head branch, creating it if
+    /// there is none. `trailer` is appended to a created request's body.
     async fn create_change_request(
         &self,
-        target: &ForgeTarget,
+        token: &ForgeToken,
+        grant: &RepositoryGrant,
         input: &ChangeRequestInput,
+        trailer: &str,
     ) -> Result<ChangeRequestRef, ForgeError>;
+}
+
+/// Server-side port: connecting installations and registering repositories.
+#[async_trait]
+pub trait ForgeConnectApi: fmt::Debug + Send + Sync + 'static {
+    /// Forge host the App lives on (e.g. `github.com`).
+    fn host(&self) -> &str;
+
+    /// Where a person authorizes the App so their rights can be checked.
+    fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url;
+
+    /// Where the App is installed on an account.
+    fn install_url(&self) -> Url;
+
+    /// Exchanges `code` and proves the person administers `account`'s
+    /// installation. The user token is used here and discarded.
+    async fn verify_installation(
+        &self,
+        code: &str,
+        pkce_verifier: &str,
+        account: &str,
+    ) -> Result<VerifiedInstallation, ForgeError>;
+
+    /// Looks up a repository the installation can reach.
+    async fn find_repository(
+        &self,
+        installation_id: i64,
+        owner: &str,
+        name: &str,
+    ) -> Result<ForgeRepository, ForgeError>;
 }
 
 /// Replace every occurrence of `secret` in `text` (git errors notoriously
@@ -355,94 +299,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_public_and_self_managed_forges_and_fails_closed() {
-        let cfg = ForgeConfig::new(vec![
-            ForgeHost {
-                host: "ghes.example.com".to_owned(),
-                kind: ForgeKind::GitHub,
-                api_base: "https://ghes.example.com/api/v3".to_owned(),
-            },
-            ForgeHost {
-                host: "gitlab.example.com".to_owned(),
-                kind: ForgeKind::GitLab,
-                api_base: "https://gitlab.example.com/api/v4".to_owned(),
-            },
-        ])
-        .unwrap();
-        // Operator hosts merge onto the public defaults (never replace
-        // them), so github.com still resolves alongside self-managed ones.
-        let merged = ForgeConfig::with_defaults_plus(vec![ForgeHost {
-            host: "ghes.example.com".to_owned(),
-            kind: ForgeKind::GitHub,
-            api_base: "https://ghes.example.com/api/v3".to_owned(),
-        }])
-        .unwrap();
-        assert!(merged.resolve("https://github.com/o/r.git").is_ok());
-        assert!(merged.resolve("https://ghes.example.com/o/r.git").is_ok());
-        let mut cfg = cfg;
-        cfg.hosts.extend(ForgeConfig::with_public_defaults().hosts);
-        let gh = cfg
-            .resolve("https://ghes.example.com/acme/app.git")
-            .unwrap();
-        assert_eq!(gh.api_base, "https://ghes.example.com/api/v3");
-        assert_eq!(gh.project, "acme/app");
-        let gl = cfg
-            .resolve("https://gitlab.example.com/g/sub/p.git")
-            .unwrap();
-        assert_eq!(gl.project, "g/sub/p");
-        // `...git` strips to `..` after Url::parse normalization; both
-        // dot segments must fail closed, never become the project.
-        assert!(cfg.resolve("https://ghes.example.com/o/...git").is_err());
-        assert!(cfg.resolve("https://ghes.example.com/o/..git").is_err());
-        assert!(cfg.resolve("https://unknown.example.com/o/r.git").is_err());
-        assert!(cfg.resolve("https://oauth2:x@github.com/o/r.git").is_err());
-        assert!(cfg.resolve("ssh://git@github.com/o/r.git").is_err());
-    }
-
-    fn host(name: &str, api_base: &str) -> ForgeHost {
-        ForgeHost {
-            host: name.to_owned(),
-            kind: ForgeKind::GitHub,
-            api_base: api_base.to_owned(),
-        }
-    }
-
-    #[test]
-    fn mixed_case_hosts_resolve_and_replace_defaults() {
-        let cfg = ForgeConfig::new(vec![host("GHES.Example.com", "https://a.test")]).unwrap();
-        assert!(cfg.resolve("https://ghes.example.com/o/r").is_ok());
-        let merged =
-            ForgeConfig::with_defaults_plus(vec![host("GitHub.com", "https://a.test")]).unwrap();
-        let target = merged.resolve("https://github.com/o/r").unwrap();
-        assert_eq!(target.api_base, "https://a.test");
-    }
-
-    #[test]
-    fn rejects_malformed_hosts_and_userinfo_api_bases() {
-        for bad in [
-            "",
-            "h.test:8443",
-            "https://h.test",
-            "u@h.test",
-            "h.test/x",
-            "h test",
-        ] {
-            assert_eq!(
-                ForgeConfig::new(vec![host(bad, "https://a.test")]),
-                Err(ForgeError::InvalidHost),
-                "{bad:?}"
-            );
-        }
-        for bad in ["https://user@a.test", "https://user:pw@a.test"] {
-            assert_eq!(
-                ForgeConfig::new(vec![host("h.test", bad)]),
-                Err(ForgeError::InvalidApiBase),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
     fn scrubs_secrets_and_rejects_bad_branches() {
         assert_eq!(
             scrub_secret("https://oauth2:tok@x", "tok"),
@@ -451,5 +307,12 @@ mod tests {
         assert!(
             ChangeRequestInput::new("-bad".into(), "main".into(), "t".into(), "b".into()).is_err()
         );
+    }
+
+    #[test]
+    fn trailer_cannot_be_split_by_a_login() {
+        let trailer =
+            attribution_trailer("a\nSigned-off-by: b", RunId::from_uuid(uuid::Uuid::nil()));
+        assert_eq!(trailer.lines().count(), 2);
     }
 }

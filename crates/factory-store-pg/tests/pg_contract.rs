@@ -34,7 +34,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
             workflow_name: "walking-skeleton".to_owned(),
             workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         },
-        repo_url: "/tmp/repo".to_owned(),
+        target: factory_core::model::RunTarget::Url("/tmp/repo".to_owned()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "abc1234000000000000000000000000000000000",
         )
@@ -251,7 +251,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
                     workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
                         .to_owned(),
                 },
-                repo_url: "/r".to_owned(),
+                target: factory_core::model::RunTarget::Url("/r".to_owned()),
                 base_commit_sha: factory_core::ids::CommitSha::parse(
                     "abc0000000000000000000000000000000000000",
                 )
@@ -341,7 +341,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
                     workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
                         .to_owned(),
                 },
-                repo_url: "/r".to_owned(),
+                target: factory_core::model::RunTarget::Url("/r".to_owned()),
                 base_commit_sha: factory_core::ids::CommitSha::parse(
                     "abc0000000000000000000000000000000000000",
                 )
@@ -384,7 +384,7 @@ async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool
             workflow_name: "w".to_owned(),
             workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         },
-        repo_url: "/r".to_owned(),
+        target: factory_core::model::RunTarget::Url("/r".to_owned()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "abc0000000000000000000000000000000000000",
         )

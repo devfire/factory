@@ -4,13 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use factory_core::forge::ForgeTaskApi;
 use factory_core::ids::WorkerId;
 use factory_core::llm_crypto::SecretDecryptionRing;
 use factory_core::llm_provider::CredentialSource;
 use factory_core::mcp_oauth::McpOperatorConfig;
 use factory_core::ports::SystemClock;
 use factory_core::worker::{Worker, WorkerConfig};
-use factory_harness::{BubblewrapConfig, BubblewrapRunner, HttpForgeBroker, ProviderConfig};
+use factory_harness::{
+    BubblewrapConfig, BubblewrapRunner, GitHubApp, GitHubAppConfig, ProviderConfig,
+};
 use factory_store_pg::PgStore;
 use secrecy::{ExposeSecret, SecretString};
 use tokio_util::sync::CancellationToken;
@@ -107,24 +110,20 @@ fn configure_llm_providers(opts: &WorkerArgs, dev_loopback: bool) -> Result<LlmP
     })
 }
 
-fn configure_forge_broker() -> Result<Option<Arc<HttpForgeBroker>>> {
-    // Brokered forge access (issue #11): worker-only env tokens; only
-    // constructed when explicitly trusted (single-trusted-tenant mode).
-    if global_forge_tokens_trusted() {
-        warn!(
-            "FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED=true: worker-wide global forge tokens enabled — \
-             any tenant's run can use them; only safe for single-trusted-tenant deployments"
-        );
-        HttpForgeBroker::from_env()
-            .context("invalid forge configuration")
-            .map(|opt| opt.map(Arc::new))
-    } else {
+/// The deployment's GitHub App (issue #145). Workers mint per-task,
+/// single-repository tokens with it; no forge token is configured here.
+pub(super) fn configure_github_app() -> Result<Option<Arc<GitHubApp>>> {
+    let app = GitHubAppConfig::from_env()
+        .context("invalid GitHub App configuration")?
+        .map(|config| GitHubApp::new(config).context("invalid GitHub App configuration"))
+        .transpose()?;
+    if app.is_none() {
         info!(
-            "global forge broker disabled (fail-closed): set \
-             FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED=true only for single-trusted-tenant deployments"
+            "no GitHub App configured (FACTORY_GITHUB_APP_*): runs on connected repositories \
+             fail closed, and no run can use a forge credential"
         );
-        Ok(None)
     }
+    Ok(app.map(Arc::new))
 }
 
 pub(crate) fn parse_provider(kind: &str) -> Result<factory_harness::Provider, String> {
@@ -149,7 +148,7 @@ pub(super) fn build_worker(
     let mut bwrap_cfg = BubblewrapConfig {
         bwrap_bin: opts.bwrap_bin,
         proxy_providers: Some(llm.proxy_providers),
-        forge: configure_forge_broker()?,
+        forge: configure_github_app()?.map(|app| app as Arc<dyn ForgeTaskApi>),
         remote_guard: opts.git_remote.guard()?,
         provider_hosted_tools: opts.provider_hosted_tools,
         resource_limits: sandbox.limits,
@@ -222,6 +221,7 @@ pub(super) fn build_worker(
         Some(mcp_refresher),
         mcp_operator_clients,
     );
+    worker = worker.with_repository_store(store.clone());
     worker = worker.with_skill_store(store);
     Ok((worker, wid))
 }
@@ -268,21 +268,13 @@ fn sts_caller_from_env() -> anyhow::Result<
 /// to trusted only in loopback `factory dev`, fail-closed elsewhere.
 fn resolve_global_llm_trusted(env_value: Option<&str>, dev_loopback: bool) -> bool {
     match env_value {
-        Some(value) => parse_global_forge_trusted(Some(value)),
+        Some(value) => parse_trusted_flag(Some(value)),
         None => dev_loopback,
     }
 }
 
-/// Whether deployment-global forge tokens are explicitly trusted.
-fn global_forge_tokens_trusted() -> bool {
-    parse_global_forge_trusted(
-        std::env::var("FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED")
-            .ok()
-            .as_deref(),
-    )
-}
-
-fn parse_global_forge_trusted(value: Option<&str>) -> bool {
+/// A trust opt-in: only `true`, case-insensitive.
+fn parse_trusted_flag(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
@@ -325,17 +317,17 @@ pub(crate) async fn run_worker(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_global_forge_trusted, resolve_global_llm_trusted};
+    use super::{parse_trusted_flag, resolve_global_llm_trusted};
 
     #[test]
     fn global_forge_trusted_requires_explicit_true() {
-        assert!(!parse_global_forge_trusted(None));
-        assert!(!parse_global_forge_trusted(Some("")));
-        assert!(!parse_global_forge_trusted(Some("false")));
-        assert!(!parse_global_forge_trusted(Some("1")));
-        assert!(!parse_global_forge_trusted(Some("yes")));
-        assert!(parse_global_forge_trusted(Some("true")));
-        assert!(parse_global_forge_trusted(Some(" TRUE ")));
+        assert!(!parse_trusted_flag(None));
+        assert!(!parse_trusted_flag(Some("")));
+        assert!(!parse_trusted_flag(Some("false")));
+        assert!(!parse_trusted_flag(Some("1")));
+        assert!(!parse_trusted_flag(Some("yes")));
+        assert!(parse_trusted_flag(Some("true")));
+        assert!(parse_trusted_flag(Some(" TRUE ")));
     }
 
     #[test]

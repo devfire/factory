@@ -25,19 +25,11 @@ fn host_git_dir_is_outside_worktree() {
 
 #[tokio::test]
 async fn brokered_auth_restricts_git_to_https_only() {
-    use crate::forge::HttpForgeBroker;
-    use factory_core::forge::{ForgeConfig, ForgeToken};
-    use std::collections::HashMap;
+    use factory_core::forge::ForgeToken;
 
     let canary = "canary-broker-token-xyz";
-    let broker = HttpForgeBroker::new(
-        reqwest::Client::new(),
-        ForgeConfig::with_public_defaults(),
-        HashMap::from([("github.com".to_owned(), ForgeToken::new(canary.to_owned()))]),
-    );
-    let auth = broker
-        .git_auth_for("https://github.com/org/repo.git")
-        .unwrap();
+    let auth =
+        crate::forge::GitAuth::installation("github.com", ForgeToken::new(canary.to_owned()));
     let guard = local_http();
     let remote = Remote::parse("http://127.0.0.1:1/org/repo.git", Some(&auth), &guard).unwrap();
     let err = transport::run_git_retrying(None, &["ls-remote", remote.url()], &remote)
@@ -155,6 +147,7 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
         &url,
         "refs/heads/factory/test",
         "msg",
+        &factory_core::forge::CommitAuthor::default(),
         None,
         &RemoteGuard::default(),
     )
@@ -214,6 +207,7 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
         &url,
         "refs/heads/factory/test",
         "msg",
+        &factory_core::forge::CommitAuthor::default(),
         None,
         &RemoteGuard::default(),
     )

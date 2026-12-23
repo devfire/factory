@@ -242,33 +242,36 @@ plane (and future provider decrypt) is tenant-aware.
   per-device_code enforcement via `next_poll_at`/`interval_secs` on the row — early
   polls get `slow_down` and the interval doubles (RFC 8628 §3.5).
 - The GitHub access token is used only inside `authenticate()` and is then
-  **discarded**, never stored or logged. The forge broker keeps its own per-host tokens
-  (issue #11) — a future GitHub-App installation can unify them per tenant.
+  **discarded**, never stored or logged. Forge access is separate: a per-tenant
+  GitHub App installation (issue #145, below).
 - Existing UI protections carry over: per-IP login throttle applies to the device-code
   issuance and browser login initiation (not device polling); session-bound CSRF
   unchanged in shape.
 
-## Shared worker-plane credentials: hard gate
+## Forge identity and shared worker-plane resources
 
-Two deployment-global mechanisms predate tenancy and break it if left as-is:
+Forge credentials are per tenant and per repository (issue #145). There is no
+deployment-wide forge token.
 
-- `HttpForgeBroker::from_env()` (`crates/factory/src/ops/worker.rs`): one worker-wide forge
-  token per host. Tenant A's run could push/open PRs against Tenant B's repos with it.
-- `--allow-local-repos`: a run in tenant A could reference host paths (other tenants'
-  checkouts) on the worker.
+- A tenant admin connects a GitHub App installation. Connecting needs the Factory
+  session that started it and proof, from GitHub, of being the account or an admin
+  of the organization. An installation belongs to at most one tenant.
+- A repository is a tenant resource under a connection: default workflow,
+  environment, budget ceilings, run access and workflow policy.
+- Workers resolve credentials by (tenant, repository) and mint installation tokens
+  limited to that repository: read-only for checkout, write just before publishing,
+  revoked after use and never passed into the sandbox. A bare `repo_url` run gets
+  no forge credential.
+- Uninstalling the App stops GitHub issuing tokens. Disconnecting in Factory stops
+  new tasks and runs; a task already executing can still publish.
+- The worker holds the App private key, so a compromised worker reaches every
+  installation of the App.
+- GitLab is not supported yet.
 
-Phase 2 acceptance gate — before onboarding tenants who do not trust each other, both
-fail closed:
-
-- Forge: change-request/push states fail closed unless the run's tenant has its own
-  forge credentials (future per-tenant broker) **or** the deployment explicitly sets
-  `FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED=true` (single-trusted-tenant deployments keep
-  today's behavior; default false ⇒ no global broker is constructed in `dev` multi-tenant
-  mode). Loud startup log when trusted-global is enabled.
-- Local repos: `--allow-local-repos` remains a deployment-trusted escape hatch only;
-  enabling it while more than one tenant exists logs a startup error-level warning and
-  is documented as incompatible with untrusted multi-tenancy until per-tenant repo
-  allowlists exist.
+`--allow-local-repos` remains a deployment-trusted escape hatch only: a run in one
+tenant could reference other tenants' checkouts on the worker. Enabling it while
+more than one tenant exists logs a startup error-level warning and is incompatible
+with untrusted multi-tenancy until per-tenant repo allowlists exist.
 
 ## Deletions
 
@@ -303,7 +306,7 @@ cookie/device session scheme, README single-tenant section.
    offline grant CLI (`--github-user-id`).
 2. **Data scoping**: `tenant_id` columns + composite tenant FKs, scoped store ports,
    per-tenant workflow names, cross-tenant tests (API + UI + SSE return 404/no-leak for
-   the other tenant's ids), SSE 60 s re-validation, forge/local-repo hard gate above.
+   the other tenant's ids), SSE 60 s re-validation, local-repo gate above.
 3. **Authorization**: tenant roles enforced (admin-only tenant/provider admin later),
    approval rules, membership audit events, admin session revocation (the re-sync lever).
 4. **Per-tenant LLM providers** (separate issue; depends on 1–3).

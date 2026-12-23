@@ -159,6 +159,51 @@ impl Default for RunLimits {
     }
 }
 
+/// A repository's budget ceiling. An unset field imposes nothing.
+#[allow(clippy::struct_field_names)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitCeiling {
+    pub max_transitions: Option<u32>,
+    pub max_agent_invocations: Option<u32>,
+    pub max_repair_iterations: Option<u32>,
+    pub max_cost_usd: Option<CostUsd>,
+    pub max_active_seconds: Option<u64>,
+    pub max_wall_clock_seconds: Option<u64>,
+}
+
+impl LimitCeiling {
+    /// Lowers each of `limits` to this ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidRunLimits` when a ceiling is itself out of
+    /// bounds.
+    pub fn clamp(&self, limits: &RunLimits) -> Result<RunLimits, DomainError> {
+        fn lower<T: Ord>(value: T, ceiling: Option<T>) -> T {
+            match ceiling {
+                Some(ceiling) => value.min(ceiling),
+                None => value,
+            }
+        }
+        let Self {
+            max_transitions,
+            max_agent_invocations,
+            max_repair_iterations,
+            max_cost_usd,
+            max_active_seconds,
+            max_wall_clock_seconds,
+        } = self;
+        RunLimits::new(
+            lower(limits.max_transitions, *max_transitions),
+            lower(limits.max_agent_invocations, *max_agent_invocations),
+            lower(limits.max_repair_iterations, *max_repair_iterations),
+            lower(limits.max_cost_usd, *max_cost_usd),
+            lower(limits.max_active_seconds, *max_active_seconds),
+            lower(limits.max_wall_clock_seconds, *max_wall_clock_seconds),
+        )
+    }
+}
+
 /// Builder for [`RunLimits`] initialized with default budgets; validated on [`Self::build`].
 // Setter/field names mirror the serialized `max_*` limits contract; see `RunLimits`.
 // Deserialized from PostgreSQL `limits_json`; intentionally omits `deny_unknown_fields`

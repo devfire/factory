@@ -17,8 +17,18 @@ use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Args)]
 pub(crate) struct RunCmdArgs {
+    /// Bare repository URL; reached without any forge credential.
+    #[arg(
+        long,
+        required_unless_present = "repository",
+        conflicts_with = "repository"
+    )]
+    pub repo: Option<String>,
+    /// Registered repository UUID (see `factory repo list`); required to
+    /// open pull requests. Without --workflow/--workflow-file its default
+    /// workflow runs.
     #[arg(long)]
-    pub repo: String,
+    pub repository: Option<Uuid>,
     /// Commit SHA, `refs/...` ref, or (for a local --repo) any git revision
     /// such as HEAD, a branch/tag or short SHA — resolved to a full SHA before submitting.
     #[arg(long)]
@@ -155,15 +165,29 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
             let yaml = read_bounded_workflow_file(&file)?;
             (None, None, name, Some(yaml))
         }
+        (None, None, None, None) if args.repository.is_some() => (None, None, None, None),
         _ => anyhow::bail!(
             "provide either --workflow <id|name> (with optional --workflow-revision) or --workflow-file <yaml> (with optional --workflow-name)"
         ),
     };
-    let base_commit_sha = resolve_base_commit(&args.repo, &args.base_commit)?;
+    // Refs are resolved with this machine's own git access.
+    let location = match (&args.repo, args.repository) {
+        (Some(url), _) => url.clone(),
+        (None, Some(id)) => {
+            client
+                .get_repository(id)
+                .await
+                .context("failed to fetch the repository")?
+                .clone_url
+        }
+        (None, None) => anyhow::bail!("provide --repo or --repository"),
+    };
+    let base_commit_sha = resolve_base_commit(&location, &args.base_commit)?;
 
     let max_cost_usd =
         CostUsd::try_from_usd_f64(args.max_cost_usd).context("invalid max_cost_usd")?;
     let req = CreateRunApiRequest {
+        repository_id: args.repository,
         repo_url: args.repo,
         base_commit_sha,
         prompt: args.prompt,

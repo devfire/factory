@@ -143,7 +143,7 @@ pub fn base_req(workflow_name: &str, workflow_yaml: &str) -> CreateRunRequest {
             workflow_name: workflow_name.to_owned(),
             workflow_yaml: workflow_yaml.to_owned(),
         },
-        repo_url: "/tmp/repo".to_owned(),
+        target: factory_core::model::RunTarget::Url("/tmp/repo".to_owned()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "abc1234000000000000000000000000000000000",
         )

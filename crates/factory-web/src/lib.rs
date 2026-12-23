@@ -1,4 +1,5 @@
 pub mod auth;
+mod forge_auth;
 pub mod llm_auth;
 pub mod mcp_auth;
 mod mcp_engine;
@@ -209,6 +210,25 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
     )
     .merge(device_routes)
     .merge(login_submit);
+
+    let forge_callback = with_observability_and_security(
+        with_capacity_limits(
+            Router::new()
+                .route("/auth/forge/github/callback", get(forge_auth::callback))
+                .with_state(forge_auth::ForgeCallbackState {
+                    auth: auth_state.clone(),
+                    api: api_state.clone(),
+                })
+                .layer(axum_mw::from_fn_with_state(
+                    origin_policy.clone(),
+                    origin::canonical_loopback_redirect,
+                )),
+            max_concurrency,
+            Some(request_timeout),
+        ),
+        origin_policy.clone(),
+    );
+    let login_routes = login_routes.merge(forge_callback);
 
     let web_state = WebState {
         api: api_state.clone(),

@@ -120,7 +120,7 @@ async fn skill_crud_rbac_bounds_snapshot_and_prune(pool: PgPool) {
             workflow_name: "walking-skeleton".to_owned(),
             workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         },
-        repo_url: "/tmp/repo".to_owned(),
+        target: factory_core::model::RunTarget::Url("/tmp/repo".to_owned()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "abc1234000000000000000000000000000000000",
         )
@@ -223,7 +223,7 @@ async fn run_creation_snapshots_explicit_skills_and_rejects_unknown(pool: PgPool
             workflow_name: "skilled".to_owned(),
             workflow_yaml: SKILLED_WF.to_owned(),
         },
-        repo_url: "/tmp/repo".to_owned(),
+        target: factory_core::model::RunTarget::Url("/tmp/repo".to_owned()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "abc1234000000000000000000000000000000000",
         )

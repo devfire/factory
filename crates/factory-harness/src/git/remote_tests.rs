@@ -128,6 +128,7 @@ async fn publish_resolves_again_and_refuses_a_rebound_name() {
             remote,
             "refs/heads/factory/t",
             "msg",
+            &factory_core::forge::CommitAuthor::default(),
             None,
             &guard("", &["192.168.0.10"]),
         )

@@ -1,41 +1,35 @@
-mod wire;
+//! GitHub App adapter (issue #145) for [`ForgeTaskApi`] and
+//! [`ForgeConnectApi`]. The App's private key stays in this process; every
+//! repository access uses a freshly minted, narrowed installation token.
 
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use factory_core::forge::{
-    ChangeRequestInput, ChangeRequestRef, ForgeBroker, ForgeConfig, ForgeError, ForgeHost,
-    ForgeKind, ForgeTarget, ForgeToken,
+    ChangeRequestInput, ChangeRequestRef, CommitAuthor, ForgeAccountType, ForgeConnectApi,
+    ForgeError, ForgeRepository, ForgeTaskApi, ForgeToken, RepositoryGrant, TokenScope,
+    VerifiedInstallation,
 };
-use std::collections::HashMap;
-use std::time::Duration;
-use wire::{create_body, create_url, list_existing_url, parse_change_request};
+use reqwest::{Method, RequestBuilder, StatusCode};
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+use rustls_pki_types::PrivateKeyDer;
+use rustls_pki_types::pem::PemObject as _;
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::OnceCell;
+use url::Url;
 
-/// Host-side HTTP adapter for [`ForgeBroker`] (issue #11). Tokens come from
-/// the worker environment only, per host (`FACTORY_FORGE_TOKEN_<HOST>`,
-/// host uppercased with `-`/`.` mapped to `_`); there is deliberately no
-/// cross-host fallback, so one forge token is never sent to another forge.
-/// The allowlist comes from `FACTORY_FORGE_HOSTS`
-/// (`host=github|gitlab[:api_base],...`) merged on top of the public
-/// defaults. Operators mint short-lived, repo-scoped tokens
-/// (GitHub App installation token / GitLab project access token) and
-/// rotate them out-of-band; no token ever enters the sandbox.
-pub struct HttpForgeBroker {
-    client: reqwest::Client,
-    config: ForgeConfig,
-    tokens: HashMap<String, ForgeToken>,
-}
+const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const PUBLIC_HOST: &str = "github.com";
 
-impl std::fmt::Debug for HttpForgeBroker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpForgeBroker")
-            .field("config", &self.config)
-            .field("token_hosts", &self.tokens.keys().collect::<Vec<_>>())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Credentials for host-side git clone/fetch/push over HTTPS. The token
-/// travels only in the host git process environment (`FACTORY_GIT_TOKEN`,
-/// read by a temp `GIT_ASKPASS` script) — never in argv, the remote URL,
-/// or the persisted `.git/config`.
+/// Credentials for host-side git over HTTPS. The token travels only in the
+/// host git process environment (read by a temp `GIT_ASKPASS` script), never
+/// in argv, the remote URL, or the persisted `.git/config`.
 #[derive(Clone)]
 pub struct GitAuth {
     pub username: String,
@@ -43,8 +37,8 @@ pub struct GitAuth {
     token: ForgeToken,
 }
 
-impl std::fmt::Debug for GitAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for GitAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GitAuth")
             .field("username", &self.username)
             .field("host", &self.host)
@@ -54,9 +48,24 @@ impl std::fmt::Debug for GitAuth {
 }
 
 impl GitAuth {
+    /// Auth with an installation token for `host`.
+    #[must_use]
+    pub fn installation(host: &str, token: ForgeToken) -> Self {
+        Self {
+            username: "x-access-token".to_owned(),
+            host: host.to_owned(),
+            token,
+        }
+    }
+
     #[must_use]
     pub fn token(&self) -> &str {
         self.token.expose()
+    }
+
+    #[must_use]
+    pub const fn forge_token(&self) -> &ForgeToken {
+        &self.token
     }
 
     #[must_use]
@@ -65,313 +74,600 @@ impl GitAuth {
     }
 }
 
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// The App's OAuth client, needed only to verify who is connecting.
+#[derive(Clone)]
+pub struct GitHubAppOAuth {
+    pub client_id: String,
+    pub client_secret: SecretString,
+}
 
-impl HttpForgeBroker {
+/// Operator configuration of the deployment's GitHub App.
+#[derive(Clone)]
+pub struct GitHubAppConfig {
+    pub app_id: u64,
+    pub slug: String,
+    pub private_key_pem: SecretString,
+    /// `github.com` or a GitHub Enterprise Server host.
+    pub host: String,
+    /// `None` on a worker, which never connects installations.
+    pub oauth: Option<GitHubAppOAuth>,
+}
+
+impl GitHubAppConfig {
+    /// Reads `FACTORY_GITHUB_APP_*`. `Ok(None)` when no App is configured;
+    /// a partial configuration is an error, never a silently disabled App.
+    ///
     /// # Errors
     ///
-    /// Returns [`ForgeError::InvalidApiBase`] for malformed allowlist
-    /// entries from [`HttpForgeBroker::from_env`].
-    #[must_use]
-    pub fn new(
-        client: reqwest::Client,
-        config: ForgeConfig,
-        tokens: HashMap<String, ForgeToken>,
-    ) -> Self {
-        Self {
-            client,
-            config,
-            tokens,
-        }
+    /// Returns [`ForgeError::Configuration`] for a partial or malformed
+    /// configuration.
+    pub fn from_env() -> Result<Option<Self>, ForgeError> {
+        Self::from_vars(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
     }
 
-    /// Build from worker environment. Returns `None` when no forge token
-    /// is configured at all (brokered operations then fail closed at the
-    /// call site with a clear error).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ForgeError::InvalidHost`] or
-    /// [`ForgeError::InvalidApiBase`] for malformed `FACTORY_FORGE_HOSTS`
-    /// entries, or [`ForgeError::ClientBuild`] if
-    /// the HTTP client cannot be constructed.
-    pub fn from_env() -> Result<Option<Self>, ForgeError> {
-        // Merge custom hosts onto the public defaults (never replace
-        // them), then load a token for every configured host so
-        // self-managed hosts resolve instead of failing MissingToken.
-        let mut config = ForgeConfig::with_public_defaults();
-        if let Ok(raw) = std::env::var("FACTORY_FORGE_HOSTS")
-            && !raw.trim().is_empty()
-        {
-            config = ForgeConfig::with_defaults_plus(parse_forge_hosts(&raw)?)?;
-        }
-        let mut tokens = HashMap::new();
-        for host in config.hosts() {
-            let key = format!(
-                "FACTORY_FORGE_TOKEN_{}",
-                host.host.to_ascii_uppercase().replace(['-', '.'], "_")
-            );
-            if let Ok(tok) = std::env::var(&key)
-                && !tok.is_empty()
-            {
-                tokens.insert(host.host.clone(), ForgeToken::new(tok));
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, ForgeError> {
+        let invalid = |reason: &str| ForgeError::Configuration(reason.to_owned());
+        let key = match (
+            var("FACTORY_GITHUB_APP_PRIVATE_KEY"),
+            var("FACTORY_GITHUB_APP_PRIVATE_KEY_FILE"),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "set only one of FACTORY_GITHUB_APP_PRIVATE_KEY and \
+                     FACTORY_GITHUB_APP_PRIVATE_KEY_FILE",
+                ));
             }
+            (Some(inline), None) => Some(inline),
+            (None, Some(path)) => Some(
+                std::fs::read_to_string(path)
+                    .map_err(|_| invalid("FACTORY_GITHUB_APP_PRIVATE_KEY_FILE cannot be read"))?,
+            ),
+            (None, None) => None,
+        };
+        let (app_id, slug, key) = match (
+            var("FACTORY_GITHUB_APP_ID"),
+            var("FACTORY_GITHUB_APP_SLUG"),
+            key,
+        ) {
+            (None, None, None) => return Ok(None),
+            (Some(app_id), Some(slug), Some(key)) => (app_id, slug, key),
+            _ => {
+                return Err(invalid(
+                    "FACTORY_GITHUB_APP_ID, FACTORY_GITHUB_APP_SLUG and a private key \
+                     must be set together",
+                ));
+            }
+        };
+        let oauth = match (
+            var("FACTORY_GITHUB_APP_CLIENT_ID"),
+            var("FACTORY_GITHUB_APP_CLIENT_SECRET"),
+        ) {
+            (Some(client_id), Some(secret)) => Some(GitHubAppOAuth {
+                client_id,
+                client_secret: SecretString::from(secret),
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(invalid(
+                    "FACTORY_GITHUB_APP_CLIENT_ID and FACTORY_GITHUB_APP_CLIENT_SECRET must be \
+                     set together",
+                ));
+            }
+        };
+        let host = var("FACTORY_GITHUB_APP_HOST")
+            .unwrap_or_else(|| PUBLIC_HOST.to_owned())
+            .to_ascii_lowercase();
+        if !url::Host::parse(&host).is_ok_and(|parsed| parsed.to_string() == host) {
+            return Err(invalid("FACTORY_GITHUB_APP_HOST must be a bare host name"));
         }
-        if tokens.is_empty() {
-            return Ok(None);
+        if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(invalid("FACTORY_GITHUB_APP_SLUG is not a GitHub App slug"));
         }
         Ok(Some(Self {
-            client: default_client()?,
-            config,
-            tokens,
+            app_id: app_id
+                .trim()
+                .parse()
+                .map_err(|_| invalid("FACTORY_GITHUB_APP_ID must be a number"))?,
+            slug,
+            private_key_pem: SecretString::from(key),
+            host,
+            oauth,
         }))
     }
+}
 
-    /// Resolve `repo_url` against the operator allowlist (fail-closed).
-    ///
+/// HTTP client of one GitHub App.
+pub struct GitHubApp {
+    client: reqwest::Client,
+    app_id: u64,
+    slug: String,
+    key: RsaKeyPair,
+    host: String,
+    web_base: String,
+    api_base: String,
+    oauth: Option<GitHubAppOAuth>,
+    author: OnceCell<CommitAuthor>,
+}
+
+impl fmt::Debug for GitHubApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitHubApp")
+            .field("app_id", &self.app_id)
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+struct AccessToken {
+    token: String,
+    #[serde(default)]
+    repositories: Vec<Repo>,
+}
+
+#[derive(Deserialize)]
+struct Repo {
+    id: i64,
+    name: String,
+    owner: Account,
+}
+
+#[derive(Deserialize)]
+struct Account {
+    id: i64,
+    login: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct Installation {
+    id: i64,
+    account: Account,
+    suspended_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Membership {
+    state: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct PullRequest {
+    html_url: String,
+    number: u64,
+}
+
+/// A failed call: the HTTP status when GitHub answered with one.
+struct Failed(Option<StatusCode>);
+
+impl Failed {
+    /// Maps a refusal to `refused`; anything that may pass later stays
+    /// [`ForgeError::Api`].
+    fn into_error(self, refused: ForgeError) -> ForgeError {
+        match self.0 {
+            Some(
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY,
+            ) => refused,
+            Some(StatusCode::UNAUTHORIZED) => ForgeError::Authorization,
+            _ => ForgeError::Api,
+        }
+    }
+}
+
+async fn send(request: RequestBuilder) -> Result<Vec<u8>, Failed> {
+    let mut response = request.send().await.map_err(|_| Failed(None))?;
+    let status = response.status();
+    // A rate limit is a 403 too, and passes.
+    let limited = status == StatusCode::TOO_MANY_REQUESTS
+        || response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v.as_bytes() == b"0");
+    if !status.is_success() {
+        return Err(Failed((!limited).then_some(status)));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Failed(None))? {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(Failed(None));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, ForgeError> {
+    serde_json::from_slice(body).map_err(|_| ForgeError::UnexpectedResponse)
+}
+
+fn permissions(scope: TokenScope) -> Value {
+    match scope {
+        TokenScope::Read => json!({ "contents": "read" }),
+        TokenScope::Push => json!({ "contents": "write" }),
+        TokenScope::ChangeRequest => json!({ "contents": "write", "pull_requests": "write" }),
+    }
+}
+
+fn is_path_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+impl GitHubApp {
     /// # Errors
     ///
-    /// Returns the [`ForgeConfig::resolve`] error for unsupported or
-    /// unconfigured remotes.
-    pub fn resolve_target(&self, repo_url: &str) -> Result<ForgeTarget, ForgeError> {
-        self.config.resolve(repo_url)
-    }
-
-    fn token_for(&self, target: &ForgeTarget) -> Result<&ForgeToken, ForgeError> {
-        self.tokens
-            .get(&target.host)
-            .ok_or_else(|| ForgeError::MissingToken {
-                host: target.host.clone(),
-            })
-    }
-
-    /// Brokered credentials for git clone/fetch/push, if this broker has
-    /// a token for the repo's host. `None` leaves git to host config
-    /// (dev/local remotes).
-    #[must_use]
-    pub fn git_auth_for(&self, repo_url: &str) -> Option<GitAuth> {
-        let target = self.config.resolve(repo_url).ok()?;
-        let token = self.token_for(&target).ok()?;
-        Some(GitAuth {
-            username: target.git_username().to_owned(),
-            host: target.host.clone(),
-            token: token.clone(),
-        })
-    }
-
-    /// Token values for output scrubbing (caller keeps them out of logs).
-    #[must_use]
-    pub fn token_values(&self) -> Vec<String> {
-        self.tokens
-            .values()
-            .map(|t| t.expose().to_owned())
-            .collect()
-    }
-
-    async fn send_bounded(
-        &self,
-        target: &ForgeTarget,
-        req: reqwest::RequestBuilder,
-    ) -> Result<serde_json::Value, ForgeError> {
-        let token = self.token_for(target)?;
-        let req = match target.kind {
-            ForgeKind::GitHub => req
-                .header("Authorization", format!("Bearer {}", token.expose()))
-                .header("Accept", "application/vnd.github+json"),
-            ForgeKind::GitLab => req.header("PRIVATE-TOKEN", token.expose()),
+    /// Returns [`ForgeError::Configuration`] for an unusable private key or
+    /// if the HTTP client cannot be built.
+    pub fn new(config: GitHubAppConfig) -> Result<Self, ForgeError> {
+        let GitHubAppConfig {
+            app_id,
+            slug,
+            private_key_pem,
+            host,
+            oauth,
+        } = config;
+        let api_base = if host == PUBLIC_HOST {
+            "https://api.github.com".to_owned()
+        } else {
+            format!("https://{host}/api/v3")
         };
-        let resp = req.send().await.map_err(|_| ForgeError::Api)?;
-        if !resp.status().is_success() {
-            return Err(ForgeError::Api);
+        let web_base = format!("https://{host}");
+        let bad_key = || ForgeError::Configuration("unusable App private key".to_owned());
+        let der = PrivateKeyDer::from_pem_slice(private_key_pem.expose_secret().as_bytes())
+            .map_err(|_| bad_key())?;
+        let key = match &der {
+            PrivateKeyDer::Pkcs1(der) => RsaKeyPair::from_der(der.secret_pkcs1_der()),
+            PrivateKeyDer::Pkcs8(der) => RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()),
+            PrivateKeyDer::Sec1(_) | _ => return Err(bad_key()),
         }
-        let mut resp = resp;
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| ForgeError::Api)? {
-            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(ForgeError::UnexpectedResponse);
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&buf).map_err(|_| ForgeError::UnexpectedResponse)
-    }
-}
-
-/// Parses `FACTORY_FORGE_HOSTS`. Without an explicit API base, a host gets
-/// its own instance's API, so a self-managed token is never sent to a public
-/// forge.
-fn parse_forge_hosts(raw: &str) -> Result<Vec<ForgeHost>, ForgeError> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            let (host, spec) = entry.split_once('=').ok_or(ForgeError::InvalidApiBase)?;
-            let host = host.trim().to_ascii_lowercase();
-            let (kind, api_base) = if let Some((kind, base)) = spec.split_once(':') {
-                (parse_kind(kind)?, base.trim().to_owned())
-            } else {
-                let kind = parse_kind(spec)?;
-                let api_base = match kind {
-                    ForgeKind::GitHub if host == "github.com" => {
-                        "https://api.github.com".to_owned()
-                    }
-                    ForgeKind::GitHub => format!("https://{host}/api/v3"),
-                    ForgeKind::GitLab => format!("https://{host}/api/v4"),
-                };
-                (kind, api_base)
-            };
-            Ok(ForgeHost {
-                host,
-                kind,
-                api_base,
-            })
+        .map_err(|_| bad_key())?;
+        // No redirects (they could carry a token elsewhere), bounded waits,
+        // and the User-Agent GitHub requires.
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("factory-forge/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| ForgeError::Configuration("HTTP client could not be built".to_owned()))?;
+        Ok(Self {
+            client,
+            app_id,
+            slug,
+            key,
+            host,
+            web_base,
+            api_base,
+            oauth,
+            author: OnceCell::new(),
         })
-        .collect()
-}
+    }
 
-fn parse_kind(s: &str) -> Result<ForgeKind, ForgeError> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "github" => Ok(ForgeKind::GitHub),
-        "gitlab" => Ok(ForgeKind::GitLab),
-        _ => Err(ForgeError::InvalidApiBase),
+    /// Whether this process can verify who connects an installation.
+    #[must_use]
+    pub const fn can_connect(&self) -> bool {
+        self.oauth.is_some()
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.api_base))
+            .header("Accept", "application/vnd.github+json")
+    }
+
+    /// The short-lived RS256 assertion that authenticates the App itself.
+    fn app_jwt(&self) -> Result<String, ForgeError> {
+        let broken = || ForgeError::Configuration("cannot sign with the App key".to_owned());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| broken())?
+            .as_secs();
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        // Backdated to tolerate clock drift; GitHub caps lifetime at 10 min.
+        let claims = json!({
+            "iat": now.saturating_sub(60),
+            "exp": now.saturating_add(540),
+            "iss": self.app_id.to_string(),
+        });
+        let message = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let mut signature = vec![0; self.key.public().modulus_len()];
+        self.key
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                message.as_bytes(),
+                &mut signature,
+            )
+            .map_err(|_| broken())?;
+        Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
+    }
+
+    async fn access_token(
+        &self,
+        installation_id: i64,
+        body: &Value,
+        refused: ForgeError,
+    ) -> Result<AccessToken, ForgeError> {
+        let request = self
+            .request(
+                Method::POST,
+                &format!("/app/installations/{installation_id}/access_tokens"),
+            )
+            .bearer_auth(self.app_jwt()?)
+            .json(body);
+        decode(&send(request).await.map_err(|e| e.into_error(refused))?)
+    }
+
+    async fn installation_of(&self, account: &str) -> Result<Installation, ForgeError> {
+        for kind in ["orgs", "users"] {
+            let request = self
+                .request(Method::GET, &format!("/{kind}/{account}/installation"))
+                .bearer_auth(self.app_jwt()?);
+            match send(request).await {
+                Ok(body) => return decode(&body),
+                Err(Failed(Some(StatusCode::NOT_FOUND))) => {}
+                Err(failed) => return Err(failed.into_error(ForgeError::NotInstalled)),
+            }
+        }
+        Err(ForgeError::NotInstalled)
+    }
+
+    async fn user_token(&self, code: &str, verifier: &str) -> Result<ForgeToken, ForgeError> {
+        let oauth = self.oauth.as_ref().ok_or_else(|| {
+            ForgeError::Configuration("the App's OAuth client is not configured".to_owned())
+        })?;
+        let request = self
+            .client
+            .post(format!("{}/login/oauth/access_token", self.web_base))
+            .header("Accept", "application/json")
+            .form(&[
+                ("client_id", oauth.client_id.as_str()),
+                ("client_secret", oauth.client_secret.expose_secret()),
+                ("code", code),
+                ("code_verifier", verifier),
+            ]);
+        let body: Value = decode(
+            &send(request)
+                .await
+                .map_err(|e| e.into_error(ForgeError::Authorization))?,
+        )?;
+        // OAuth errors arrive as a 200 with no `access_token`.
+        body.get("access_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(|token| ForgeToken::new(token.to_owned()))
+            .ok_or(ForgeError::Authorization)
     }
 }
 
-fn default_client() -> Result<reqwest::Client, ForgeError> {
-    // No silent fallback: a client without the timeout / no-redirect
-    // policy would follow redirects (carrying the token to another
-    // host) and wait unboundedly. GitHub REST also requires a
-    // non-empty User-Agent, so set one explicitly.
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("factory-forge/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| ForgeError::ClientBuild)
-}
+#[async_trait]
+impl ForgeTaskApi for GitHubApp {
+    async fn mint_token(
+        &self,
+        grant: &RepositoryGrant,
+        scope: TokenScope,
+    ) -> Result<ForgeToken, ForgeError> {
+        if grant.host != self.host {
+            return Err(ForgeError::AccessRevoked);
+        }
+        let body = json!({
+            "repository_ids": [grant.forge_repository_id],
+            "permissions": permissions(scope),
+        });
+        self.access_token(grant.installation_id, &body, ForgeError::AccessRevoked)
+            .await
+            .map(|minted| ForgeToken::new(minted.token))
+    }
 
-#[async_trait::async_trait]
-impl ForgeBroker for HttpForgeBroker {
+    async fn revoke_token(&self, token: &ForgeToken) {
+        let request = self
+            .request(Method::DELETE, "/installation/token")
+            .bearer_auth(token.expose());
+        if send(request).await.is_err() {
+            tracing::warn!("could not revoke an installation token; it expires within an hour");
+        }
+    }
+
+    async fn commit_author(&self) -> Result<CommitAuthor, ForgeError> {
+        self.author
+            .get_or_try_init(|| async {
+                let name = format!("{}[bot]", self.slug);
+                let request = self.request(Method::GET, &format!("/users/{}%5Bbot%5D", self.slug));
+                let bot: Account = decode(
+                    &send(request)
+                        .await
+                        .map_err(|e| e.into_error(ForgeError::UnexpectedResponse))?,
+                )?;
+                Ok(CommitAuthor {
+                    email: format!("{}+{name}@users.noreply.{}", bot.id, self.host),
+                    name,
+                })
+            })
+            .await
+            .cloned()
+    }
+
     async fn create_change_request(
         &self,
-        target: &ForgeTarget,
+        token: &ForgeToken,
+        grant: &RepositoryGrant,
         input: &ChangeRequestInput,
+        trailer: &str,
     ) -> Result<ChangeRequestRef, ForgeError> {
-        // Idempotency: reuse an existing open PR/MR for the head branch.
+        let path = format!("/repos/{}/{}/pulls", grant.owner, grant.name);
+        // Idempotency: reuse an open pull request for the head branch.
         let list = self
-            .send_bounded(
-                target,
-                self.client
-                    .get(list_existing_url(target, input.head_branch())),
-            )
-            .await?;
-        if let Some(first) = list.as_array().and_then(|a| a.first())
-            && let Some(existing) = parse_change_request(target.kind, first)
-        {
-            return Ok(existing);
+            .request(Method::GET, &path)
+            .query(&[
+                ("head", format!("{}:{}", grant.owner, input.head_branch())),
+                ("state", "open".to_owned()),
+            ])
+            .bearer_auth(token.expose());
+        let open: Vec<PullRequest> = decode(
+            &send(list)
+                .await
+                .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
+        )?;
+        let pull = if let Some(existing) = open.into_iter().next() {
+            existing
+        } else {
+            let create = self
+                .request(Method::POST, &path)
+                .bearer_auth(token.expose())
+                .json(&json!({
+                    "title": input.title(),
+                    "body": format!("{}\n\n---\n{trailer}", input.body()),
+                    "head": input.head_branch(),
+                    "base": input.base_branch(),
+                }));
+            decode(
+                &send(create)
+                    .await
+                    .map_err(|e| e.into_error(ForgeError::UnexpectedResponse))?,
+            )?
+        };
+        if !Url::parse(&pull.html_url).is_ok_and(|u| u.scheme() == "https") {
+            return Err(ForgeError::UnexpectedResponse);
         }
-        let created = self
-            .send_bounded(
-                target,
-                self.client
-                    .post(create_url(target))
-                    .json(&create_body(target, input)),
-            )
+        Ok(ChangeRequestRef {
+            url: pull.html_url,
+            number: pull.number,
+        })
+    }
+}
+
+#[async_trait]
+impl ForgeConnectApi for GitHubApp {
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url {
+        // The host was validated as a bare host name, so this parses.
+        #[allow(clippy::expect_used)]
+        let mut url = Url::parse(&format!("{}/login/oauth/authorize", self.web_base))
+            .expect("validated host forms a URL");
+        if let Some(oauth) = &self.oauth {
+            url.query_pairs_mut()
+                .append_pair("client_id", &oauth.client_id);
+        }
+        url.query_pairs_mut()
+            .append_pair("state", state)
+            .append_pair("code_challenge", pkce_challenge)
+            .append_pair("code_challenge_method", "S256");
+        url
+    }
+
+    fn install_url(&self) -> Url {
+        let apps = if self.host == PUBLIC_HOST {
+            "apps"
+        } else {
+            "github-apps"
+        };
+        // The host and slug were validated, so this parses.
+        #[allow(clippy::expect_used)]
+        Url::parse(&format!(
+            "{}/{apps}/{}/installations/new",
+            self.web_base, self.slug
+        ))
+        .expect("validated host and slug form a URL")
+    }
+
+    async fn verify_installation(
+        &self,
+        code: &str,
+        pkce_verifier: &str,
+        account: &str,
+    ) -> Result<VerifiedInstallation, ForgeError> {
+        if !is_path_segment(account) {
+            return Err(ForgeError::NotInstalled);
+        }
+        let user_token = self.user_token(code, pkce_verifier).await?;
+        let installation = self.installation_of(account).await?;
+        if installation.suspended_at.is_some() {
+            return Err(ForgeError::AccessRevoked);
+        }
+        let account = installation.account;
+        let as_user = |path: &str| {
+            self.request(Method::GET, path)
+                .bearer_auth(user_token.expose())
+        };
+        // Access to an installation is not enough: GitHub grants it to mere
+        // collaborators. Require administration of the account.
+        let account_type = match account.kind.as_str() {
+            "User" => {
+                let me: Account = decode(
+                    &send(as_user("/user"))
+                        .await
+                        .map_err(|e| e.into_error(ForgeError::Authorization))?,
+                )?;
+                if me.id != account.id {
+                    return Err(ForgeError::NotAdministrator);
+                }
+                ForgeAccountType::User
+            }
+            "Organization" => {
+                let membership: Membership = decode(
+                    &send(as_user(&format!(
+                        "/user/memberships/orgs/{}",
+                        account.login
+                    )))
+                    .await
+                    .map_err(|e| e.into_error(ForgeError::NotAdministrator))?,
+                )?;
+                if membership.state != "active" || membership.role != "admin" {
+                    return Err(ForgeError::NotAdministrator);
+                }
+                ForgeAccountType::Organization
+            }
+            _ => return Err(ForgeError::UnexpectedResponse),
+        };
+        Ok(VerifiedInstallation {
+            installation_id: installation.id,
+            account_id: account.id,
+            account_login: account.login,
+            account_type,
+        })
+    }
+
+    async fn find_repository(
+        &self,
+        installation_id: i64,
+        owner: &str,
+        name: &str,
+    ) -> Result<ForgeRepository, ForgeError> {
+        if !is_path_segment(owner) || !is_path_segment(name) {
+            return Err(ForgeError::RepositoryNotAccessible);
+        }
+        // A token can only be minted for a repository the installation holds.
+        let body = json!({ "repositories": [name], "permissions": { "metadata": "read" } });
+        let minted = self
+            .access_token(installation_id, &body, ForgeError::RepositoryNotAccessible)
             .await?;
-        parse_change_request(target.kind, &created).ok_or(ForgeError::UnexpectedResponse)
+        self.revoke_token(&ForgeToken::new(minted.token)).await;
+        let repo = minted
+            .repositories
+            .into_iter()
+            .find(|r| r.owner.login.eq_ignore_ascii_case(owner))
+            .filter(|r| is_path_segment(&r.name) && is_path_segment(&r.owner.login))
+            .ok_or(ForgeError::RepositoryNotAccessible)?;
+        Ok(ForgeRepository {
+            forge_repository_id: repo.id,
+            clone_url: format!("{}/{}/{}.git", self.web_base, repo.owner.login, repo.name),
+            owner: repo.owner.login,
+            name: repo.name,
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use wiremock::matchers::{method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    fn broker_for(server: &MockServer, kind: ForgeKind) -> HttpForgeBroker {
-        let api_base = if kind == ForgeKind::GitHub {
-            server.uri()
-        } else {
-            format!("{}/api/v4", server.uri())
-        };
-        let config = ForgeConfig::new(vec![ForgeHost {
-            host: "forge.example.com".to_owned(),
-            kind,
-            api_base,
-        }])
-        .unwrap();
-        HttpForgeBroker::new(
-            default_client().unwrap(),
-            config,
-            HashMap::from([(
-                "forge.example.com".to_owned(),
-                ForgeToken::new("canary-token".to_owned()),
-            )]),
-        )
-    }
-
-    #[test]
-    fn self_managed_hosts_default_to_their_own_api() {
-        let hosts = parse_forge_hosts(
-            "GHES.Example.com=github, github.com=github, gl.test=gitlab, \
-             x.test=github:https://api.x.test",
-        )
-        .unwrap();
-        let bases: Vec<_> = hosts
-            .iter()
-            .map(|h| (h.host.as_str(), h.api_base.as_str()))
-            .collect();
-        assert_eq!(
-            bases,
-            [
-                ("ghes.example.com", "https://ghes.example.com/api/v3"),
-                ("github.com", "https://api.github.com"),
-                ("gl.test", "https://gl.test/api/v4"),
-                ("x.test", "https://api.x.test"),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn github_creates_then_reuses_open_pull_request() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/pulls"))
-            .and(query_param("state", "open"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/pulls"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(
-                serde_json::json!({"html_url": "https://github.com/o/r/pull/3", "number": 3}),
-            ))
-            .mount(&server)
-            .await;
-        let broker = broker_for(&server, ForgeKind::GitHub);
-        let target = ForgeTarget {
-            kind: ForgeKind::GitHub,
-            host: "forge.example.com".to_owned(),
-            api_base: server.uri(),
-            project: "o/r".to_owned(),
-        };
-        let input = ChangeRequestInput::new(
-            "factory/run-1".into(),
-            "main".into(),
-            "t".into(),
-            "b".into(),
-        )
-        .unwrap();
-        let created = broker.create_change_request(&target, &input).await.unwrap();
-        assert_eq!(created.number, 3);
-        // Second run: the list now returns the open PR; no duplicate POST.
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/pulls"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!([{"html_url": "https://github.com/o/r/pull/3", "number": 3}]),
-            ))
-            .mount(&server)
-            .await;
-        let reused = broker.create_change_request(&target, &input).await.unwrap();
-        assert_eq!(reused, created);
-    }
-}
+mod tests;

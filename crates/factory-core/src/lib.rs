@@ -71,6 +71,7 @@ pub mod mcp;
 pub mod mcp_oauth;
 pub mod model;
 pub mod ports;
+pub mod repository;
 pub mod skill;
 #[cfg(test)]
 pub(crate) mod test_support;

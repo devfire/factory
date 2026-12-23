@@ -1,10 +1,11 @@
 use crate::ids::CommitSha;
 use crate::ids::{
-    AttemptId, ExternalExecutionId, LeaseEpoch, RevisionId, RunId, Sha256Hex, StateName, TaskId,
-    WorkerId, WorkflowId,
+    AttemptId, ExternalExecutionId, LeaseEpoch, RepositoryId, RevisionId, RunId, Sha256Hex,
+    StateName, TaskId, WorkerId, WorkflowId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use super::{
     AttemptErrorKind, AttemptStatus, CostUsd, IdempotencyPolicy, RunLimits, RunStatus, TaskStatus,
@@ -24,7 +25,16 @@ pub struct WorkflowRun {
     pub workflow_name: String,
     pub workflow_yaml: String,
     pub workflow_sha256: Sha256Hex,
+    /// Clone URL; a snapshot of the repository's when `repository_id` is set.
     pub repo_url: String,
+    /// The registered repository; only such runs get forge credentials.
+    #[serde(default)]
+    pub repository_id: Option<RepositoryId>,
+    /// Repository environment snapshotted at creation.
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    /// Login of the user who started the run.
+    pub requested_by: String,
     pub base_commit_sha: CommitSha,
     pub prompt: String,
     pub verify_command: Vec<String>,
@@ -74,13 +84,24 @@ pub enum RunWorkflowSource {
         workflow_id: WorkflowId,
         revision: Option<u32>,
     },
+    /// The target repository's default workflow.
+    RepositoryDefault,
+}
+
+/// What a new run works on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunTarget {
+    /// A registered repository, reached with its connection's credentials.
+    Repository(RepositoryId),
+    /// A bare URL, reached with no forge credential.
+    Url(String),
 }
 
 /// Request to create a new workflow run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRunRequest {
     pub workflow: RunWorkflowSource,
-    pub repo_url: String,
+    pub target: RunTarget,
     pub base_commit_sha: CommitSha,
     pub prompt: String,
     pub verify_command: Vec<String>,

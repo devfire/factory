@@ -77,6 +77,10 @@ pub struct RunResponse {
     pub workflow_name: String,
     pub workflow_sha256: String,
     pub repo_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<Uuid>,
+    /// Login of the user who started the run.
+    pub requested_by: String,
     pub base_commit_sha: String,
     pub prompt: String,
     pub verify_command: Vec<String>,
@@ -99,6 +103,8 @@ impl From<WorkflowRun> for RunResponse {
             workflow_name: run.workflow_name,
             workflow_sha256: run.workflow_sha256.as_str().to_owned(),
             repo_url: run.repo_url,
+            repository_id: run.repository_id.map(|id| id.as_uuid()),
+            requested_by: run.requested_by,
             base_commit_sha: run.base_commit_sha.to_string(),
             prompt: run.prompt,
             verify_command: run.verify_command,

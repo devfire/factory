@@ -404,7 +404,9 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
                     workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
                         .to_owned(),
                 },
-                repo_url: "https://github.com/org/repo.git".to_owned(),
+                target: factory_core::model::RunTarget::Url(
+                    "https://github.com/org/repo.git".to_owned(),
+                ),
                 base_commit_sha: factory_core::ids::CommitSha::parse(
                     "0123456789abcdef0123456789abcdef01234567",
                 )
@@ -437,6 +439,8 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         identity_provider: common::test_provider(),
         allowlist: common::test_allowlist(),
         workflow_store: inner.clone(),
+        repository_store: inner.clone(),
+        forge: None,
         skill_store: inner.clone(),
         llm_provider_store: inner.clone(),
         mcp_store: inner.clone(),
@@ -493,6 +497,8 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         identity_provider: common::test_provider(),
         allowlist: common::test_allowlist(),
         workflow_store: inner.clone(),
+        repository_store: inner.clone(),
+        forge: None,
         skill_store: inner.clone(),
         llm_provider_store: inner.clone(),
         mcp_store: inner,
@@ -538,6 +544,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
     let run_json = serde_json::json!({
         "id": uuid::Uuid::new_v4(), "workflow_name": "walking-skeleton",
         "workflow_sha256": "0".repeat(64), "repo_url": "https://github.com/org/repo.git",
+        "requested_by": "alice",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "retry test", "verify_command": [],
         "status": { "state": "pending" },
@@ -582,7 +589,8 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
     .unwrap();
 
     let req = CreateRunApiRequest {
-        repo_url: "https://github.com/org/repo.git".to_owned(),
+        repository_id: None,
+        repo_url: Some("https://github.com/org/repo.git".to_owned()),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "retry test".to_owned(),
         workflow_id: None,
@@ -661,7 +669,8 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
     )
     .unwrap();
     let req = CreateRunApiRequest {
-        repo_url: "https://github.com/org/repo.git".to_owned(),
+        repository_id: None,
+        repo_url: Some("https://github.com/org/repo.git".to_owned()),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "foreign 404 test".to_owned(),
         workflow_id: None,

@@ -70,6 +70,9 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
             workflow_yaml: String::new(),
             workflow_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
             repo_url: "https://example.com/repo.git".to_owned(),
+            repository_id: None,
+            environment: std::collections::BTreeMap::new(),
+            requested_by: "alice".to_owned(),
             base_commit_sha: factory_core::ids::CommitSha::parse(
                 "deadbeef00000000000000000000000000000000",
             )
@@ -145,6 +148,8 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: lazy_pg.clone(),
+        repository_store: lazy_pg.clone(),
+        forge: None,
         skill_store: lazy_pg.clone(),
         llm_provider_store: lazy_pg.clone(),
         mcp_store: lazy_pg,
