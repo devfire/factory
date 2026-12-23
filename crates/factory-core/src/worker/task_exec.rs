@@ -1,10 +1,8 @@
 use super::WorkerDeps;
+use super::commit::{claimed_fence, fail_claimed};
 use super::failure_report::{EffectiveCommand, FailureEvidence};
 use super::lease::LeaseHeartbeater;
-use super::outcome::{
-    OutcomeContext, TaskFailure, claimed_fence, fail_claimed, handle_task_outcome,
-    route_task_failure,
-};
+use super::outcome::{OutcomeContext, TaskFailure, handle_task_outcome, route_task_failure};
 use crate::dsl_exec;
 use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::ids::ExternalExecutionId;

@@ -121,6 +121,10 @@ pub enum StoreError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+    /// The database rejected the values themselves (SQLSTATE class 22), so
+    /// retrying the same write can never succeed.
+    #[error("storage rejected invalid data: {message}")]
+    InvalidData { message: String },
     #[error("storage backend error: {message}")]
     Backend {
         message: String,

@@ -237,6 +237,19 @@ impl ApiError {
                 "Invalid State Transition",
                 reason,
             ),
+            StoreError::InvalidData { message } => {
+                error!(
+                    error.message = %message,
+                    request_id = request_id.as_deref().unwrap_or(""),
+                    "storage rejected invalid data"
+                );
+                Self::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "urn:factory:error:invalid-data",
+                    "Invalid Data",
+                    "the request contains values that cannot be stored",
+                )
+            }
             StoreError::StaleLease { .. } => Self::conflict(
                 "urn:factory:error:stale-lease",
                 "Stale Lease",

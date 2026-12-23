@@ -1,6 +1,7 @@
 mod capture;
 mod command;
 mod config;
+mod nul;
 mod outcome;
 mod providers;
 mod quota;

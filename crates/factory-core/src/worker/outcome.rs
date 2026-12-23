@@ -1,4 +1,5 @@
 use super::WorkerDeps;
+use super::commit::{claimed_fence, complete_claimed, fail_claimed, fail_claimed_on_permanent};
 use super::failure_report::{
     EffectiveCommand, FailureEvidence, build_catch_output_payload, build_failure_artifact,
 };
@@ -6,10 +7,7 @@ use super::output::prepare_task_output;
 use crate::dsl_exec;
 use crate::error::StoreError;
 use crate::model::{ClaimedTask, CostUsd, IdempotencyPolicy, RetryPolicy, TaskOutcome, TaskStatus};
-use crate::ports::{
-    CompleteTaskTransition, FailTaskTransition, LeaseFence, NewArtifact, NewWorkspaceRevision,
-    NextRunAction, RunStore, ScheduleRetryTransition,
-};
+use crate::ports::{NewArtifact, NewWorkspaceRevision, NextRunAction, ScheduleRetryTransition};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_dsl::{TaskAction, TaskState, WorkflowDef};
 
@@ -132,62 +130,6 @@ pub(super) struct CatchTransition<'a> {
     pub(super) cost_delta_usd: CostUsd,
     pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
     pub(super) evidence: Option<FailureEvidence<'a>>,
-}
-
-/// Returns `true` for deterministic transition/domain failures that retrying
-/// cannot fix (bad next state, invalid target name, oversize artifact, ...).
-/// These must fail the claimed task via [`fail_claimed`] instead of
-/// propagating `Err`, which left the task stuck `Running` until lease expiry
-/// and re-executed it (even re-running an entire LLM task).
-#[must_use]
-pub(super) fn is_permanent_transition_error(err: &StoreError) -> bool {
-    matches!(
-        err,
-        StoreError::InvalidTransition { .. } | StoreError::Domain(_)
-    )
-}
-
-/// If `err` is permanent, fails the claimed task and returns the outcome;
-/// otherwise propagates `err` untouched.
-///
-/// # Errors
-///
-/// Propagates `err` unchanged when it is not permanent, or the `StoreError`
-/// returned by `fail_task_fenced` when it is.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn fail_claimed_on_permanent(
-    store: &dyn RunStore,
-    claimed: &ClaimedTask,
-    cost_delta_usd: CostUsd,
-    active_seconds_delta: u64,
-    now: DateTime<Utc>,
-    err: StoreError,
-    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
-) -> Result<(), StoreError> {
-    if !is_permanent_transition_error(&err) {
-        return Err(err);
-    }
-    let error_code = if matches!(
-        &err,
-        StoreError::Domain(crate::error::DomainError::ArtifactTooLarge { .. })
-    ) {
-        "ArtifactTooLarge"
-    } else {
-        "InvalidTransition"
-    };
-    let message = err.to_string();
-    fail_claimed(
-        store,
-        claimed,
-        TaskStatus::Failed,
-        error_code,
-        message,
-        cost_delta_usd,
-        active_seconds_delta,
-        now,
-        llm_debits,
-    )
-    .await
 }
 
 /// Processes a completed harness outcome: handles non-zero exit codes, persists artifacts,
@@ -412,89 +354,4 @@ pub(super) async fn transition_to_catch(
         ctx.now,
     )
     .await
-}
-
-pub(super) fn claimed_fence(claimed: &ClaimedTask) -> LeaseFence {
-    LeaseFence {
-        run_id: claimed.run.id,
-        task_id: claimed.task.id,
-        lease_owner: claimed.lease_owner.clone(),
-        lease_epoch: claimed.lease_epoch,
-    }
-}
-
-pub(super) async fn complete_claimed(
-    store: &dyn RunStore,
-    claimed: &ClaimedTask,
-    completion: TaskCompletion,
-    now: DateTime<Utc>,
-) -> Result<(), StoreError> {
-    store
-        .complete_task_fenced(
-            CompleteTaskTransition {
-                fence: claimed_fence(claimed),
-                output_json: completion.output_json,
-                output_revision: completion.output_revision,
-                artifacts: completion.artifacts,
-                cost_delta_usd: completion.cost_delta_usd,
-                active_seconds_delta: completion.active_seconds_delta,
-                next: completion.next,
-                llm_debits: completion.llm_debits,
-            },
-            now,
-        )
-        .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn fail_claimed(
-    store: &dyn RunStore,
-    claimed: &ClaimedTask,
-    task_status: TaskStatus,
-    error_code: &str,
-    message: String,
-    cost_delta_usd: CostUsd,
-    active_seconds_delta: u64,
-    now: DateTime<Utc>,
-    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
-) -> Result<(), StoreError> {
-    store
-        .fail_task_fenced(
-            FailTaskTransition {
-                fence: claimed_fence(claimed),
-                task_status,
-                error_code: error_code.to_owned(),
-                message,
-                cost_delta_usd,
-                active_seconds_delta,
-                llm_debits,
-            },
-            now,
-        )
-        .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_permanent_transition_error;
-    use crate::error::{DomainError, StoreError};
-
-    #[test]
-    fn permanent_errors_cover_transition_and_domain_failures_only() {
-        assert!(is_permanent_transition_error(
-            &StoreError::InvalidTransition {
-                reason: "unknown next state".to_owned(),
-            }
-        ));
-        assert!(is_permanent_transition_error(&StoreError::Domain(
-            DomainError::ArtifactTooLarge {
-                path: "plan.md".to_owned(),
-                max_bytes: 10,
-            },
-        )));
-        assert!(!is_permanent_transition_error(&StoreError::Backend {
-            message: "db blip".to_owned(),
-            source: None,
-        }));
-    }
 }

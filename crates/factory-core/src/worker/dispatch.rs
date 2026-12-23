@@ -1,5 +1,6 @@
 use super::WorkerDeps;
-use super::outcome::{TaskCompletion, complete_claimed, fail_claimed, fail_claimed_on_permanent};
+use super::commit::{complete_claimed, fail_claimed, fail_claimed_on_permanent};
+use super::outcome::TaskCompletion;
 use super::task_exec;
 use crate::dsl_exec;
 use crate::error::StoreError;
