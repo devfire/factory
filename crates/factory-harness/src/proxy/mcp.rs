@@ -276,7 +276,11 @@ pub(crate) async fn handle_mcp_request(
     let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method");
     };
-    let mut rb = state.mcp_client.request(method, upstream_url).headers(headers);
+    let Ok(rb) = state.mcp_client.request(method, upstream_url) else {
+        tracing::warn!(task=%grant.task_label, mcp_server=%name, "MCP upstream refused by egress policy");
+        return error_response(StatusCode::BAD_GATEWAY, "MCP upstream request failed");
+    };
+    let mut rb = rb.headers(headers);
     if let Some(v) = &forward_body {
         rb = rb.body(serde_json::to_vec(v).unwrap_or_default());
     } else if !is_post {

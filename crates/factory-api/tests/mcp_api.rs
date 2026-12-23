@@ -337,3 +337,14 @@ async fn refresher_transient_on_transport_and_redacted_debug() {
     let err = refresher.refresh(&req).await.unwrap_err();
     assert!(matches!(err, McpRefreshError::Transient { .. }), "{err}");
 }
+
+#[tokio::test]
+async fn production_oauth_client_refuses_ip_literals() {
+    let client = McpOAuthHttpClient::new(EgressNetworkPolicy::default()).unwrap();
+    let endpoint = url::Url::parse("https://[::ffff:127.0.0.1]/token").unwrap();
+    let err = factory_api::mcp_oauth_client::exchange_authorization_code(
+        &client, &endpoint, "code", "https://example.com/cb", "verifier", "id", None,
+        factory_core::mcp_oauth::TokenEndpointAuthMethod::None, None,
+    ).await.unwrap_err();
+    assert!(err.to_string().contains("egress blocked"), "{err}");
+}

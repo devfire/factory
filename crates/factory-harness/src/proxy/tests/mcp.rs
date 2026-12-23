@@ -87,7 +87,12 @@ async fn preflight_sends_json_content_type_and_authenticated_delete() {
     Mock::given(method("DELETE")).and(header("mcp-session-id", "s1")).and(auth()).respond_with(ResponseTemplate::new(200)).expect(1).mount(&upstream).await;
     let proxy = CredentialProxy::new().expect("proxy");
     let config = mcp_config(&upstream, McpTransport::Http);
-    crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &tokio_util::sync::CancellationToken::new()).await.expect("preflight");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // An IP literal never reaches the resolver: refused before connect.
+    let refused = crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &cancel).await;
+    assert!(matches!(refused, Err(crate::proxy::PreflightError::NonRetryable(_))), "{refused:?}");
+    proxy.register_mcp_test_override("127.0.0.1", 443, upstream.address().to_owned());
+    crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &cancel).await.expect("preflight");
 }
 
 #[tokio::test]
