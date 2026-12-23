@@ -7,8 +7,8 @@
       el('a', { class: 'btn btn-ghost', href: '/ui/login', target: '_blank', rel: 'noopener noreferrer', text: 'Sign in again' }),
       el('button', { class: 'btn btn-primary', type: 'button', text: 'Retry', onClick: () => refreshCsrf(true) })));
     if (S.statusMsg) b.append(el('div', { class: 'wfe-banner ok', text: S.statusMsg }));
-    $('wfStatusBadge').textContent = S.validErr ? 'Invalid' : isDirty() ? 'Unsaved' : 'Saved';
-    $('wfeYamlErr').hidden = !S.validErr; $('wfeYamlErr').textContent = S.validErr; $('btnSave').disabled = Boolean(init.archived);
+    $('wfStatusBadge').textContent = S.validErr ? 'Invalid' : !isEdit || isDirty() ? 'Unsaved' : 'Saved';
+    $('wfeYamlErr').hidden = !S.validErr; $('wfeYamlErr').textContent = S.validErr; $('btnSave').disabled = !canSave();
   }
 
   async function validateYaml(yaml) {
