@@ -291,7 +291,7 @@ fn upstream_headers_force_identity_and_strip_bedrock_amz() {
     headers.insert("x-amz-date", "20000101T000000Z".parse().expect("header"));
     headers.insert("x-amz-target", "evil".parse().expect("header"));
     headers.insert("x-custom", "kept".parse().expect("header"));
-    let upstream = server::build_upstream_headers(&headers, Provider::Bedrock, &config);
+    let upstream = upstream::build_upstream_headers(&headers, Provider::Bedrock, &config);
     assert_eq!(
         upstream
             .get(axum::http::header::ACCEPT_ENCODING)

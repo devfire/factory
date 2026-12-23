@@ -1,14 +1,16 @@
 use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use axum::http::{Method, Request, Response, StatusCode};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::ProxyState;
 use super::egress::handle_connect;
+use super::hosted;
 use super::grant::{ConnectionPermitSlot, Grant, grant_for};
 use super::usage::{InFlightGuard, try_increment_below};
-use super::provider::{BedrockAuth, Provider, ProviderConfig};
+use super::provider::Provider;
 use super::response::pump_body;
+use super::upstream::{build_upstream_target, connection_header_names, is_hop_by_hop_header};
 
 /// Maximum LLM request body the proxy buffers to inspect the `model` field.
 /// Deliberate hard cap: LLM contexts can be a few MiB, not tens of MiB.
@@ -27,80 +29,6 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response<Body
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap_or_else(|_| Response::new(Body::empty()))
-}
-
-/// RFC 9110 hop-by-hop headers: meaningful only to one transport hop, so
-/// they must never be forwarded to the upstream (or relayed back).
-fn is_hop_by_hop_header(name: &str) -> bool {
-    matches!(
-        name,
-        "host"
-            | "content-length"
-            | "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "te"
-            | "trailer"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-    )
-}
-
-/// Header names listed inside Connection are hop-by-hop too (RFC 9110
-/// section 7.6.1); collect them lowercased so the forward loop strips them.
-fn connection_header_names(headers: &HeaderMap) -> Vec<String> {
-    headers
-        .get_all("connection")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(|name| name.trim().to_ascii_lowercase())
-        .filter(|name| !name.is_empty())
-        .collect()
-}
-
-/// Percent-decodes a query key name for comparison only (never re-encoded
-/// or forwarded), so encoded spellings of key cannot slip through.
-fn decoded_query_key(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let decoded = match (bytes.get(i), bytes.get(i + 1), bytes.get(i + 2)) {
-            (Some(b'%'), Some(&hi), Some(&lo)) => {
-                match ((hi as char).to_digit(16), (lo as char).to_digit(16)) {
-                    (Some(hi), Some(lo)) => u8::try_from(hi * 16 + lo).ok(),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        if let Some(byte) = decoded {
-            out.push(byte);
-            i += 3;
-        } else if let Some(&byte) = bytes.get(i) {
-            out.push(byte);
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Query string with every key parameter removed, case- and
-/// percent-encoding-insensitively (KEY= and %6bey= both strip).
-fn strip_api_key_query(query: Option<&str>) -> Option<String> {
-    let query = query?;
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let raw_key = pair.split('=').next().unwrap_or(pair);
-            !decoded_query_key(raw_key).eq_ignore_ascii_case("key")
-        })
-        .collect();
-    (!kept.is_empty()).then(|| kept.join("&"))
 }
 
 /// Fail-closed model allowlist for POST generation routes on non-Google
@@ -139,82 +67,6 @@ fn allowlist_rejection(body_json: Option<&serde_json::Value>, allowed: &str) -> 
         return Some(StatusCode::BAD_REQUEST);
     }
     (!models.iter().all(|model| *model == allowed)).then_some(StatusCode::FORBIDDEN)
-}
-
-/// Builds upstream request headers: strips credential, hop-by-hop,
-/// `accept-encoding`, and `OpenAI` org/project headers, then injects the
-/// real provider credential.
-pub(crate) fn build_upstream_headers(
-    headers: &HeaderMap,
-    provider: Provider,
-    config: &ProviderConfig,
-) -> HeaderMap {
-    let connection_headers = connection_header_names(headers);
-    let mut upstream_headers = HeaderMap::new();
-    for (name, value) in headers {
-        let lower = name.as_str();
-        if Provider::is_credential_header(lower)
-            || is_hop_by_hop_header(lower)
-            || lower == "accept-encoding"
-            || connection_headers.iter().any(|listed| listed == lower)
-            || matches!(lower, "openai-organization" | "openai-project")
-            // Sandbox-supplied `x-amz-*` must never ride unsigned into a
-            // SigV4-signed Bedrock request: `sigv4_sign_headers` skips
-            // them all, so stripping here is the only thing keeping them
-            // out of the signed request.
-            || (provider == Provider::Bedrock && lower.starts_with("x-amz-"))
-        {
-            continue;
-        }
-        upstream_headers.append(name.clone(), value.clone());
-    }
-    // Explicitly advertise only identity encoding: omitting
-    // `Accept-Encoding` (RFC 9110 12.5.3) would still permit upstream
-    // compressing, which this client cannot decompress or price.
-    upstream_headers.insert(
-        axum::http::header::ACCEPT_ENCODING,
-        axum::http::HeaderValue::from_static("identity"),
-    );
-    provider.inject_auth(&mut upstream_headers, &config.api_key);
-    upstream_headers
-}
-
-/// SigV4-signs a Bedrock request in-place with the grant's federated credentials.
-fn sign_bedrock_request(
-    method: &Method,
-    url: &url::Url,
-    upstream_headers: &mut HeaderMap,
-    body_bytes: &[u8],
-    bedrock: &BedrockAuth,
-) {
-    let header_pairs: Vec<(String, String)> = upstream_headers
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.as_str().to_owned(),
-                value.to_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect();
-    let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
-    let signed = factory_core::llm_bedrock::sigv4_sign_headers(
-        method.as_str(),
-        url,
-        &header_pairs,
-        body_bytes,
-        &bedrock.caller_credentials(),
-        &bedrock.region,
-        "bedrock",
-        now,
-    );
-    for (name, value) in signed {
-        if let (Ok(header_name), Ok(header_value)) = (
-            axum::http::HeaderName::from_bytes(name.as_bytes()),
-            axum::http::HeaderValue::from_str(&value),
-        ) {
-            upstream_headers.insert(header_name, header_value);
-        }
-    }
 }
 
 /// Reads the request body under a 30s slowloris timeout, parses it as
@@ -258,37 +110,6 @@ async fn read_validated_body(
     Ok((body_bytes, body_json))
 }
 
-/// Builds the fixed-origin upstream URL and headers for a provider
-/// route: allowlisted path, real key injected, sandbox credential
-/// headers consumed, hop-by-hop headers cut, and Bedrock requests
-/// SigV4-signed with the grant's federated credentials (the signature
-/// covers method, URL incl. query, headers, and body hash, so it can
-/// only be computed per request).
-fn build_upstream_target(
-    provider: Provider,
-    config: &ProviderConfig,
-    parts: &axum::http::request::Parts,
-    rest: &str,
-    body_bytes: &[u8],
-) -> Result<(url::Url, HeaderMap), Response<Body>> {
-    let mut url = config.upstream_base.clone();
-    url.set_path(&format!("{}/{}", url.path().trim_end_matches('/'), rest));
-    url.set_query(strip_api_key_query(parts.uri.query()).as_deref());
-    let mut upstream_headers = build_upstream_headers(&parts.headers, provider, config);
-    if provider == Provider::Bedrock {
-        let Some(bedrock) = &config.bedrock else {
-            return Err(error_response(StatusCode::BAD_GATEWAY, "provider not configured"));
-        };
-        sign_bedrock_request(
-            &parts.method,
-            &url,
-            &mut upstream_headers,
-            body_bytes,
-            bedrock,
-        );
-    }
-    Ok((url, upstream_headers))
-}
 /// Request path for per-task Unix sockets only. The socket's grant
 /// (`digest`) implicitly authenticates every connection on it; there is no
 /// token-header auth and no shared TCP listener.
@@ -351,6 +172,11 @@ pub(crate) async fn process_request(
         body_json.as_ref(),
         &grant,
     ) {
+        return err_resp;
+    }
+
+    let inspected = parts.method == Method::POST && !state.hosted_tools.contains(&provider);
+    if inspected && let Err(err_resp) = hosted::enforce(provider, body_json.as_ref(), &grant) {
         return err_resp;
     }
 

@@ -56,6 +56,7 @@ impl BubblewrapRunner {
                     &factory_core::egress::EgressNetworkPolicy::new(
                         self.config.mcp_private_allowlist.clone(),
                     ),
+                    self.config.provider_hosted_tools.clone(),
                 )
                 .map(Arc::new)
                 .map_err(|e| launch_err(format!("failed to start LLM credential proxy: {e}"), true))

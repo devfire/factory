@@ -126,6 +126,11 @@ fn configure_forge_broker() -> Result<Option<Arc<HttpForgeBroker>>> {
     }
 }
 
+pub(crate) fn parse_provider(kind: &str) -> Result<factory_harness::Provider, String> {
+    factory_harness::Provider::from_kind_str(kind.trim())
+        .ok_or_else(|| format!("unknown LLM provider {kind:?}"))
+}
+
 pub(super) fn build_worker(
     opts: WorkerArgs,
     store: Arc<PgStore>,
@@ -143,6 +148,7 @@ pub(super) fn build_worker(
         bwrap_bin: opts.bwrap_bin,
         proxy_providers: Some(llm.proxy_providers),
         forge: configure_forge_broker()?,
+        provider_hosted_tools: opts.provider_hosted_tools,
         ..BubblewrapConfig::default()
     };
     if let Some(omp) = opts.omp_bin {
