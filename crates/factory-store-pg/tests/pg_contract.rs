@@ -129,9 +129,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
-                cost_delta_usd: CostUsd::try_from_micros(100_000).unwrap(),
                 active_seconds_delta: 5,
-                llm_debits: Vec::new(),
                 next: NextRunAction::FinishRun {
                     status: RunStatus::Succeeded,
                 },
@@ -155,9 +153,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                 output_json: serde_json::json!({ "exit_code": 0 }),
                 output_revision: None,
                 artifacts: Vec::new(),
-                cost_delta_usd: CostUsd::try_from_micros(100_000).unwrap(),
                 active_seconds_delta: 5,
-                llm_debits: Vec::new(),
                 next: NextRunAction::WaitForApproval {
                     state_name: StateName::parse("WaitForApproval").unwrap(),
                     binding: ApprovalBinding {
@@ -299,7 +295,6 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
             Some(0),
             None,
             None,
-            None,
             t0,
         )
         .await
@@ -311,6 +306,16 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
         .await
         .unwrap();
     assert_eq!(status, "lease_expired");
+
+    // Its spend still counts, exactly once.
+    let spent = CostUsd::try_from_micros(70_000).unwrap();
+    for _ in 0..2 {
+        store
+            .record_attempt_spend(attempt.id, spent, &[], t0)
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.get_run(&auth, run.id).await.unwrap().cost_usd, spent);
 
     // Artifacts cannot be attached under a run that does not own the task.
     let other = store

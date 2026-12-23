@@ -7,7 +7,7 @@ use super::failure_report::{
 use super::output::prepare_task_output;
 use crate::dsl_exec;
 use crate::error::StoreError;
-use crate::model::{ClaimedTask, CostUsd, IdempotencyPolicy, RetryPolicy, TaskOutcome, TaskStatus};
+use crate::model::{ClaimedTask, IdempotencyPolicy, RetryPolicy, TaskOutcome, TaskStatus};
 use crate::ports::{
     FailTaskTransition, FailureMessage, NewArtifact, NewWorkspaceRevision, NextRunAction,
     ScheduleRetryTransition,
@@ -30,12 +30,8 @@ pub(super) struct TaskCompletion {
     pub(super) output_json: serde_json::Value,
     pub(super) output_revision: Option<NewWorkspaceRevision>,
     pub(super) artifacts: Vec<NewArtifact>,
-    pub(super) cost_delta_usd: CostUsd,
     pub(super) active_seconds_delta: u64,
     pub(super) next: NextRunAction,
-    /// Per-connection known spend debited in the completion transaction
-    /// (issue #52 Phase 2); empty for caught-error completions.
-    pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 /// Parameters for routing a task failure through retry → catch → fail.
@@ -44,11 +40,6 @@ pub(super) struct TaskFailure<'a> {
     pub(super) message: FailureMessage,
     /// Full output that `message` could only excerpt.
     pub(super) log: Option<NewArtifact>,
-    pub(super) cost_delta_usd: CostUsd,
-    /// Per-connection spend (issue #83): debited on retry, catch, and
-    /// terminal-fail paths alike, so a failed attempt is never free
-    /// against any connection's spend ceiling.
-    pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
     pub(super) retry_policy: Option<RetryPolicy>,
     pub(super) allow_catch: bool,
     pub(super) terminal_status: TaskStatus,
@@ -86,9 +77,7 @@ pub(super) async fn route_task_failure(
                         error_code: failure.error_code.to_owned(),
                         message: failure.message,
                         artifacts: failure.log.into_iter().collect(),
-                        cost_delta_usd: failure.cost_delta_usd,
                         active_seconds_delta: ctx.active_delta,
-                        llm_debits: failure.llm_debits.clone(),
                     },
                     ctx.now,
                 )
@@ -108,8 +97,6 @@ pub(super) async fn route_task_failure(
                 error_code: failure.error_code,
                 message: failure.message,
                 log: failure.log,
-                cost_delta_usd: failure.cost_delta_usd,
-                llm_debits: failure.llm_debits.clone(),
                 evidence: failure.evidence,
             },
         )
@@ -123,9 +110,7 @@ pub(super) async fn route_task_failure(
                 error_code: failure.error_code.to_owned(),
                 message: failure.message,
                 artifacts: failure.log.into_iter().collect(),
-                cost_delta_usd: failure.cost_delta_usd,
                 active_seconds_delta: ctx.active_delta,
-                llm_debits: failure.llm_debits,
             },
             ctx.now,
         )
@@ -139,8 +124,6 @@ pub(super) struct CatchTransition<'a> {
     pub(super) error_code: &'a str,
     pub(super) message: FailureMessage,
     pub(super) log: Option<NewArtifact>,
-    pub(super) cost_delta_usd: CostUsd,
-    pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
     pub(super) evidence: Option<FailureEvidence<'a>>,
 }
 
@@ -153,7 +136,6 @@ pub(super) async fn handle_task_outcome(
     ctx: OutcomeContext<'_>,
     outcome: TaskOutcome,
 ) -> Result<(), StoreError> {
-    let cost_delta = outcome.cost_usd.unwrap_or(CostUsd::ZERO);
     metrics::histogram!("factory_worker_task_active_seconds").record(f64::from(
         u32::try_from(ctx.active_delta).unwrap_or(u32::MAX),
     ));
@@ -180,11 +162,9 @@ pub(super) async fn handle_task_outcome(
                 return fail_claimed_on_permanent(
                     deps.store.as_ref(),
                     claimed,
-                    cost_delta,
                     ctx.active_delta,
                     ctx.now,
                     err.into(),
-                    outcome.llm_provider_costs,
                 )
                 .await;
             }
@@ -206,8 +186,6 @@ pub(super) async fn handle_task_outcome(
                 error_code,
                 message,
                 log,
-                cost_delta_usd: cost_delta,
-                llm_debits: outcome.llm_provider_costs.clone(),
                 retry_policy: dsl_exec::matching_retry_policy(&ctx.task_state.retry, error_code),
                 allow_catch: true,
                 terminal_status: TaskStatus::Failed,
@@ -229,7 +207,6 @@ pub(super) async fn handle_task_outcome(
                 parent_revision_id: claimed.task.input_revision_id,
             });
     let use_output_revision = output_revision.is_some();
-    let llm_debits = outcome.llm_provider_costs.clone();
 
     let prepared = match prepare_task_output(
         &claimed.task.state_name,
@@ -242,11 +219,9 @@ pub(super) async fn handle_task_outcome(
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
                 claimed,
-                cost_delta,
                 ctx.active_delta,
                 ctx.now,
                 err.into(),
-                llm_debits.clone(),
             )
             .await;
         }
@@ -273,11 +248,9 @@ pub(super) async fn handle_task_outcome(
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
                 claimed,
-                cost_delta,
                 ctx.active_delta,
                 ctx.now,
                 err,
-                llm_debits.clone(),
             )
             .await;
         }
@@ -290,10 +263,8 @@ pub(super) async fn handle_task_outcome(
             output_json,
             output_revision,
             artifacts: pending_artifacts,
-            cost_delta_usd: cost_delta,
             active_seconds_delta: ctx.active_delta,
             next,
-            llm_debits,
         },
         ctx.now,
     )
@@ -322,11 +293,9 @@ pub(super) async fn transition_to_catch(
                 return fail_claimed_on_permanent(
                     deps.store.as_ref(),
                     claimed,
-                    catch.cost_delta_usd,
                     ctx.active_delta,
                     ctx.now,
                     err.into(),
-                    catch.llm_debits.clone(),
                 )
                 .await;
             }
@@ -358,11 +327,9 @@ pub(super) async fn transition_to_catch(
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
                 claimed,
-                catch.cost_delta_usd,
                 ctx.active_delta,
                 ctx.now,
                 err,
-                catch.llm_debits.clone(),
             )
             .await;
         }
@@ -374,10 +341,8 @@ pub(super) async fn transition_to_catch(
             output_json: payload,
             output_revision: None,
             artifacts,
-            cost_delta_usd: catch.cost_delta_usd,
             active_seconds_delta: ctx.active_delta,
             next,
-            llm_debits: catch.llm_debits,
         },
         ctx.now,
     )

@@ -116,6 +116,16 @@ impl RunStore for FakeStore {
     ) -> Result<TaskAttempt, StoreError> {
         unimplemented!()
     }
+    async fn record_attempt_spend(
+        &self,
+        _: AttemptId,
+        _: CostUsd,
+        _: &[(Uuid, CostUsd)],
+        _: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        unimplemented!()
+    }
+
     async fn record_attempt_finished(
         &self,
         _: AttemptId,
@@ -124,7 +134,6 @@ impl RunStore for FakeStore {
         _: LeaseEpoch,
         _: AttemptStatus,
         _: Option<i32>,
-        _: Option<CostUsd>,
         _: Option<AttemptErrorKind>,
         _: Option<Uuid>,
         _: DateTime<Utc>,

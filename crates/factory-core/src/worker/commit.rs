@@ -2,7 +2,7 @@
 
 use super::outcome::TaskCompletion;
 use crate::error::StoreError;
-use crate::model::{ClaimedTask, CostUsd, TaskStatus};
+use crate::model::{ClaimedTask, TaskStatus};
 use crate::ports::{CompleteTaskTransition, FailTaskTransition, LeaseFence, RunStore};
 use chrono::{DateTime, Utc};
 
@@ -16,7 +16,7 @@ pub(super) fn claimed_fence(claimed: &ClaimedTask) -> LeaseFence {
 }
 
 /// Commits a completion. A result the database rejects as invalid can never
-/// be stored, so the task is failed (with its spend debited) rather than left
+/// be stored, so the task is failed rather than left
 /// to be re-executed after lease expiry.
 pub(super) async fn complete_claimed(
     store: &dyn RunStore,
@@ -24,9 +24,7 @@ pub(super) async fn complete_claimed(
     completion: TaskCompletion,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    let cost_delta_usd = completion.cost_delta_usd;
     let active_seconds_delta = completion.active_seconds_delta;
-    let llm_debits = completion.llm_debits.clone();
     let result = store
         .complete_task_fenced(
             CompleteTaskTransition {
@@ -34,10 +32,8 @@ pub(super) async fn complete_claimed(
                 output_json: completion.output_json,
                 output_revision: completion.output_revision,
                 artifacts: completion.artifacts,
-                cost_delta_usd,
                 active_seconds_delta,
                 next: completion.next,
-                llm_debits: completion.llm_debits,
             },
             now,
         )
@@ -50,10 +46,8 @@ pub(super) async fn complete_claimed(
                 TaskStatus::Failed,
                 "InvalidData",
                 err.to_string(),
-                cost_delta_usd,
                 active_seconds_delta,
                 now,
-                llm_debits,
             )
             .await
         }
@@ -68,10 +62,8 @@ pub(super) async fn fail_claimed(
     task_status: TaskStatus,
     error_code: &str,
     message: String,
-    cost_delta_usd: CostUsd,
     active_seconds_delta: u64,
     now: DateTime<Utc>,
-    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 ) -> Result<(), StoreError> {
     store
         .fail_task_fenced(
@@ -81,9 +73,7 @@ pub(super) async fn fail_claimed(
                 error_code: error_code.to_owned(),
                 message: message.into(),
                 artifacts: Vec::new(),
-                cost_delta_usd,
                 active_seconds_delta,
-                llm_debits,
             },
             now,
         )
@@ -116,11 +106,9 @@ pub(super) fn is_permanent_transition_error(err: &StoreError) -> bool {
 pub(super) async fn fail_claimed_on_permanent(
     store: &dyn RunStore,
     claimed: &ClaimedTask,
-    cost_delta_usd: CostUsd,
     active_seconds_delta: u64,
     now: DateTime<Utc>,
     err: StoreError,
-    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 ) -> Result<(), StoreError> {
     if !is_permanent_transition_error(&err) {
         return Err(err);
@@ -140,10 +128,8 @@ pub(super) async fn fail_claimed_on_permanent(
         TaskStatus::Failed,
         error_code,
         message,
-        cost_delta_usd,
         active_seconds_delta,
         now,
-        llm_debits,
     )
     .await
 }

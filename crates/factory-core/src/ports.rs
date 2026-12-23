@@ -165,7 +165,6 @@ pub trait RunStore: Send + Sync + 'static {
         lease_epoch: LeaseEpoch,
         status: AttemptStatus,
         exit_code: Option<i32>,
-        cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
         // Pinned LLM connection for single-provider grants (issue #52
         // Phase 2 spend-ledger attribution); `None` otherwise.
@@ -187,6 +186,17 @@ pub trait RunStore: Send + Sync + 'static {
     ) -> Result<(), StoreError> {
         Ok(())
     }
+
+    /// Adds observed spend to the attempt, its run and each LLM connection in
+    /// one transaction. Not lease-fenced (the money is spent whoever owns the
+    /// task now) and idempotent per attempt: repeat calls change nothing.
+    async fn record_attempt_spend(
+        &self,
+        attempt_id: AttemptId,
+        cost_usd: CostUsd,
+        llm_debits: &[(uuid::Uuid, CostUsd)],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
 
     /// Atomically commits a fenced task completion, optional output revision,
     /// next task / approval gate / run finish, and appends `run_events`.

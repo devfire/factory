@@ -17,7 +17,7 @@ use factory_core::identity::{
 };
 use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkerId};
 use factory_core::model::{
-    CostUsd, CreateRunRequest, CreateWorkflowRequest, RunLimits, RunStatus, RunWorkflowSource,
+    CreateRunRequest, CreateWorkflowRequest, RunLimits, RunStatus, RunWorkflowSource,
 };
 use factory_core::ports::{
     Clock, CompleteTaskTransition, LeaseFence, NextRunAction, RunStore, WorkflowStore,
@@ -311,12 +311,10 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
                 output_json: serde_json::json!({ "ok": true }),
                 output_revision: None,
                 artifacts: vec![],
-                cost_delta_usd: CostUsd::ZERO,
                 active_seconds_delta: 1,
                 next: NextRunAction::FinishRun {
                     status: RunStatus::Succeeded,
                 },
-                llm_debits: vec![],
             },
             FixedClock.now(),
         )

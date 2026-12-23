@@ -4,8 +4,7 @@ use super::WorkerDeps;
 use crate::dsl_exec;
 use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::model::{
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, IdempotencyPolicy, TaskAttempt,
-    TaskStatus,
+    AttemptErrorKind, AttemptStatus, ClaimedTask, IdempotencyPolicy, TaskAttempt, TaskStatus,
 };
 use crate::ports::ScheduleRetryTransition;
 use crate::worker::commit::{claimed_fence, fail_claimed};
@@ -33,9 +32,6 @@ pub(super) async fn handle_harness_error(
         error = %herr,
         "harness execution failed"
     );
-    // Carry proxy-observed spend (Timeout/Cancelled) into the attempt row
-    // and every run-level debit below: failed attempts are not free.
-    let observed_cost = herr.observed_cost_usd();
     let shutdown_cancelled = shutdown_cancelled && matches!(herr.kind, HarnessErrorKind::Cancelled);
     deps.store
         .record_attempt_finished(
@@ -49,7 +45,6 @@ pub(super) async fn handle_harness_error(
                 AttemptStatus::Failed
             },
             None,
-            observed_cost,
             Some(AttemptErrorKind::HarnessError),
             None,
             finished_at,
@@ -57,16 +52,7 @@ pub(super) async fn handle_harness_error(
         .await?;
 
     if shutdown_cancelled
-        && handle_shutdown_cancellation(
-            deps,
-            claimed,
-            &ctx,
-            attempt,
-            observed_cost,
-            herr.observed_llm_debits().to_vec(),
-            finished_at,
-        )
-        .await?
+        && handle_shutdown_cancellation(deps, claimed, &ctx, attempt, finished_at).await?
     {
         return Ok(());
     }
@@ -94,8 +80,6 @@ pub(super) async fn handle_harness_error(
             error_code: "HarnessError",
             message: herr.to_string().into(),
             log: None,
-            cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
-            llm_debits: herr.observed_llm_debits().to_vec(),
             retry_policy,
             allow_catch: safe_to_repeat,
             terminal_status,
@@ -106,16 +90,13 @@ pub(super) async fn handle_harness_error(
 }
 
 /// Worker shutdown cancelled this execution: that is not a task failure.
-/// Requeue `SafeToRepeat` tasks for immediate reclaim (debiting observed spend)
-/// and mark `RequiresReconciliation` tasks `OutcomeUnknown`, which fails the
+/// Requeue `SafeToRepeat` tasks for immediate reclaim /// and mark `RequiresReconciliation` tasks `OutcomeUnknown`, which fails the
 /// run so it cannot sit `running` with nothing left to execute. Returns `Ok(true)` if the cancellation was handled.
 async fn handle_shutdown_cancellation(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
     ctx: &OutcomeContext<'_>,
     attempt: &TaskAttempt,
-    observed_cost: Option<CostUsd>,
-    observed_debits: Vec<(uuid::Uuid, CostUsd)>,
     finished_at: DateTime<Utc>,
 ) -> Result<bool, StoreError> {
     info!(
@@ -137,9 +118,7 @@ async fn handle_shutdown_cancellation(
                         .to_owned()
                         .into(),
                     artifacts: Vec::new(),
-                    cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
                     active_seconds_delta: ctx.active_delta,
-                    llm_debits: observed_debits.clone(),
                 },
                 finished_at,
             )
@@ -153,10 +132,8 @@ async fn handle_shutdown_cancellation(
             TaskStatus::OutcomeUnknown,
             "WorkerShutdown",
             "worker shut down mid-task; outcome unknown".to_owned(),
-            observed_cost.unwrap_or(CostUsd::ZERO),
             ctx.active_delta,
             finished_at,
-            observed_debits,
         )
         .await?;
         return Ok(true);

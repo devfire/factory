@@ -16,6 +16,7 @@ mod mcp_servers;
 mod queries;
 mod runs;
 mod skills;
+mod spend;
 mod transitions;
 mod workflow_rows;
 mod workflows;
@@ -213,7 +214,6 @@ impl RunStore for PgStore {
         lease_epoch: LeaseEpoch,
         status: AttemptStatus,
         exit_code: Option<i32>,
-        cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
         llm_provider_id: Option<uuid::Uuid>,
         now: DateTime<Utc>,
@@ -225,12 +225,22 @@ impl RunStore for PgStore {
             lease_epoch,
             status,
             exit_code,
-            cost_usd,
             error_kind,
             llm_provider_id,
             now,
         )
         .await
+    }
+
+    async fn record_attempt_spend(
+        &self,
+        attempt_id: AttemptId,
+        cost_usd: CostUsd,
+        llm_debits: &[(uuid::Uuid, CostUsd)],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.record_attempt_spend_impl(attempt_id, cost_usd, llm_debits, now)
+            .await
     }
 
     async fn complete_task_fenced(

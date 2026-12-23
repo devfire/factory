@@ -29,7 +29,7 @@ struct FlakyStore {
     attempts_finished_cancelled: AtomicUsize,
     retries_scheduled: AtomicUsize,
     tasks_failed: AtomicUsize,
-    last_retry_cost_micros: Mutex<i64>,
+    last_spend_micros: Mutex<i64>,
     workflow_yaml: String,
     state_name: String,
     cancel: CancellationToken,
@@ -46,7 +46,7 @@ impl FlakyStore {
             attempts_finished_cancelled: AtomicUsize::new(0),
             retries_scheduled: AtomicUsize::new(0),
             tasks_failed: AtomicUsize::new(0),
-            last_retry_cost_micros: Mutex::new(0),
+            last_spend_micros: Mutex::new(0),
             workflow_yaml: SUCCEED_YAML.to_owned(),
             state_name: "Done".to_owned(),
             cancel,
@@ -151,6 +151,17 @@ impl StubRunStore for FlakyStore {
         })
     }
 
+    async fn record_attempt_spend(
+        &self,
+        _: AttemptId,
+        cost: CostUsd,
+        _: &[(uuid::Uuid, CostUsd)],
+        _: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        *self.last_spend_micros.lock().unwrap() = cost.as_micros();
+        Ok(())
+    }
+
     async fn record_attempt_finished(
         &self,
         _: AttemptId,
@@ -159,7 +170,6 @@ impl StubRunStore for FlakyStore {
         _: LeaseEpoch,
         status: AttemptStatus,
         _: Option<i32>,
-        _: Option<CostUsd>,
         _: Option<AttemptErrorKind>,
         _: Option<uuid::Uuid>,
         _: DateTime<Utc>,
@@ -182,11 +192,10 @@ impl StubRunStore for FlakyStore {
 
     async fn schedule_retry_fenced(
         &self,
-        transition: ScheduleRetryTransition,
+        _: ScheduleRetryTransition,
         _: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         self.retries_scheduled.fetch_add(1, Ordering::SeqCst);
-        *self.last_retry_cost_micros.lock().unwrap() = transition.cost_delta_usd.as_micros();
         Ok(())
     }
 }
@@ -313,6 +322,6 @@ async fn shutdown_cancelled_task_is_requeued_not_failed() {
 
     assert_eq!(store.attempts_finished_cancelled.load(Ordering::SeqCst), 1);
     assert_eq!(store.retries_scheduled.load(Ordering::SeqCst), 1);
-    assert_eq!(*store.last_retry_cost_micros.lock().unwrap(), 1_000_000);
+    assert_eq!(*store.last_spend_micros.lock().unwrap(), 1_000_000);
     assert_eq!(store.tasks_failed.load(Ordering::SeqCst), 0);
 }

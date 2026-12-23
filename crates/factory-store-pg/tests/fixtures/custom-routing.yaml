@@ -1,0 +1,37 @@
+version: "1"
+name: custom-routing
+default_max_output_bytes: 4194304
+start_at: Seed
+states:
+  Seed:
+    type: pass
+    result:
+      mode: fast
+    next: Route
+  Route:
+    type: choice
+    choices:
+      - condition:
+          string_equals:
+            variable: $.mode
+            value: fast
+        next: RunCheck
+    default: GiveUp
+  RunCheck:
+    type: task
+    action:
+      kind: command
+      argv: ["false"]
+      workspace: read_only
+      network: disabled
+    catch:
+      - error_equals:
+          - NonZeroExitCode
+        next: Recovered
+    next: GiveUp
+  Recovered:
+    type: succeed
+  GiveUp:
+    type: fail
+    error_code: UnexpectedBranch
+    cause: "should not have reached GiveUp"

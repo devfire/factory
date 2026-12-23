@@ -4,8 +4,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
 use factory_core::model::{
-    AttemptErrorKind, AttemptStatus, CostUsd, RunLimits, RunStatus, TaskAttempt,
-    TaskStatus,
+    AttemptErrorKind, AttemptStatus, RunLimits, RunStatus, TaskAttempt, TaskStatus,
 };
 use uuid::Uuid;
 
@@ -219,7 +218,6 @@ impl PgStore {
         lease_epoch: LeaseEpoch,
         status: AttemptStatus,
         exit_code: Option<i32>,
-        cost_usd: Option<CostUsd>,
         error_kind: Option<AttemptErrorKind>,
         llm_provider_id: Option<Uuid>,
         now: DateTime<Utc>,
@@ -229,16 +227,15 @@ impl PgStore {
         // epoch) must not overwrite the recorded outcome.
         let res = sqlx::query(
             "UPDATE task_attempts a \
-             SET status = $1, exit_code = $2, cost_usd = $3, error_kind = $4, finished_at = $5, \
-                 llm_provider_id = $10 \
+             SET status = $1, exit_code = $2, error_kind = $3, finished_at = $4, \
+                 llm_provider_id = $9 \
              FROM workflow_tasks t \
-             WHERE a.id = $6 AND a.task_id = $7 AND a.status = 'running' \
+             WHERE a.id = $5 AND a.task_id = $6 AND a.status = 'running' \
                AND t.id = a.task_id AND t.status = 'running' \
-               AND t.lease_owner = $8 AND t.lease_epoch = $9",
+               AND t.lease_owner = $7 AND t.lease_epoch = $8",
         )
         .bind(status.as_db_str())
         .bind(exit_code)
-        .bind(cost_usd.map(CostUsd::as_micros))
         .bind(error_kind.map(AttemptErrorKind::as_db_str))
         .bind(now)
         .bind(attempt_id.as_uuid())

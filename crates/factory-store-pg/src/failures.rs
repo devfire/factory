@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::RunId;
-use factory_core::model::{CostUsd, RunStatus};
+use factory_core::model::RunStatus;
 use factory_core::ports::{FailTaskTransition, ScheduleRetryTransition};
 use uuid::Uuid;
 
@@ -47,21 +47,10 @@ impl PgStore {
             insert_artifact_tx(&mut tx, run_id, failure.fence.task_id, artifact, now).await?;
         }
 
-        // Debit spend and active time observed before the failure so a
-        // terminally failed attempt is not free.
-        if failure.cost_delta_usd > CostUsd::ZERO
-            || failure.active_seconds_delta > 0
-            || !failure.llm_debits.is_empty()
-        {
-            let metrics = RunMetricsDelta::try_new(
-                run_id,
-                failure.active_seconds_delta,
-                failure.cost_delta_usd,
-                false,
-                failure.llm_debits.clone(),
-            )?;
-            let _budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
-        }
+        // Active time counts for failed attempts too; spend is already
+        // debited by `record_attempt_spend`.
+        let metrics = RunMetricsDelta::try_new(run_id, failure.active_seconds_delta, false)?;
+        apply_run_metrics_tx(&mut tx, &metrics, now).await?;
 
         // `OutcomeUnknown` fails the run too: no task stays runnable, so
         // leaving it `running` would only stall until the wall-clock deadline.
@@ -140,28 +129,12 @@ impl PgStore {
         )
         .await?;
 
-        // Debit spend and active time observed before the failure (e.g.
-        // proxy-tracked LLM cost on a timed-out attempt) so retries are
-        // not free (issue #83: per-connection debits are now carried on
-        // the transition instead of dropped).
-        if retry.cost_delta_usd > CostUsd::ZERO
-            || retry.active_seconds_delta > 0
-            || !retry.llm_debits.is_empty()
-        {
-            let metrics = RunMetricsDelta::try_new(
-                run_id,
-                retry.active_seconds_delta,
-                retry.cost_delta_usd,
-                false,
-                retry.llm_debits.clone(),
-            )?;
-            let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
-            // A retry that already blew the run budget must fail the run
-            // now (issue #83), not schedule another paid attempt.
-            if let Some(reason) = check_post_step_budgets(&budgets, true) {
-                fail_run_budget_exceeded_tx(&mut tx, run_id, retry.fence.task_id, &reason, now)
-                    .await?;
-            }
+        // A retry that already blew the run budget must fail the run now
+        // (issue #83), not schedule another paid attempt.
+        let metrics = RunMetricsDelta::try_new(run_id, retry.active_seconds_delta, false)?;
+        let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
+        if let Some(reason) = check_post_step_budgets(&budgets, true) {
+            fail_run_budget_exceeded_tx(&mut tx, run_id, retry.fence.task_id, &reason, now).await?;
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;

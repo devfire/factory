@@ -1,0 +1,82 @@
+//! Attempt spend ledger: debits observed spend exactly once per attempt,
+//! independently of the right to transition the task.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::ids::AttemptId;
+use factory_core::model::CostUsd;
+use uuid::Uuid;
+
+use crate::PgStore;
+use crate::db::map_sqlx_err;
+
+impl PgStore {
+    pub(crate) async fn record_attempt_spend_impl(
+        &self,
+        attempt_id: AttemptId,
+        cost_usd: CostUsd,
+        llm_debits: &[(Uuid, CostUsd)],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        // Aggregate per connection; `BTreeMap` order also gives concurrent
+        // debits one lock order over `llm_providers` rows.
+        let mut per_connection: BTreeMap<Uuid, CostUsd> = BTreeMap::new();
+        for &(connection_id, cost) in llm_debits {
+            let total = per_connection.entry(connection_id).or_insert(CostUsd::ZERO);
+            *total = total.checked_add(cost).ok_or_else(|| StoreError::Backend {
+                message: format!("llm debit overflow for connection {connection_id}"),
+                source: None,
+            })?;
+        }
+        per_connection.retain(|_, cost| !cost.is_zero());
+        if cost_usd.is_zero() && per_connection.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Deliberately unfenced: money already spent counts even when the
+        // lease is gone. `cost_usd IS NULL` makes the debit one-shot.
+        let task_id: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE task_attempts SET cost_usd = $1 \
+             WHERE id = $2 AND cost_usd IS NULL \
+             RETURNING task_id",
+        )
+        .bind(cost_usd.as_micros())
+        .bind(attempt_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(task_id) = task_id else {
+            return Ok(());
+        };
+
+        sqlx::query(
+            "UPDATE workflow_runs SET cost_usd = cost_usd + $1, updated_at = $2 \
+             WHERE id = (SELECT run_id FROM workflow_tasks WHERE id = $3)",
+        )
+        .bind(cost_usd.as_micros())
+        .bind(now)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        for (connection_id, cost) in per_connection {
+            sqlx::query(
+                "UPDATE llm_providers \
+                 SET spent_micros_usd = spent_micros_usd + $1, updated_at = $3 \
+                 WHERE id = $2",
+            )
+            .bind(cost.as_micros())
+            .bind(connection_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)
+    }
+}
