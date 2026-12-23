@@ -38,5 +38,6 @@ zeroize.workspace = true
 test-support = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true
 factory-harness = { path = ".", features = ["test-support"] }
