@@ -1,7 +1,9 @@
 //! RFC 9728 PRM + RFC 8414/OIDC discovery with operator-profile short-circuit.
 
 use factory_core::mcp::McpEndpointUrl;
-use factory_core::mcp_oauth::{OperatorOAuthClient, OperatorOAuthClientRegistry, resolve_oauth_scopes};
+use factory_core::mcp_oauth::{
+    OperatorOAuthClient, OperatorOAuthClientRegistry, resolve_oauth_scopes,
+};
 use serde::Deserialize;
 use url::Url;
 
@@ -52,7 +54,10 @@ fn well_known_url(base: &Url, kind: &str) -> Url {
 }
 
 fn extract_resource_metadata(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let value = headers.get(reqwest::header::WWW_AUTHENTICATE)?.to_str().ok()?;
+    let value = headers
+        .get(reqwest::header::WWW_AUTHENTICATE)?
+        .to_str()
+        .ok()?;
     // Bearer ... resource_metadata="<url>"
     let key = "resource_metadata=";
     let idx = value.find(key)?;
@@ -70,7 +75,8 @@ async fn fetch_prm(
     let mut candidates: Vec<Url> = Vec::new();
     if status == reqwest::StatusCode::UNAUTHORIZED
         && let Some(meta) = extract_resource_metadata(&headers)
-        && let Ok(u) = Url::parse(&meta) {
+        && let Ok(u) = Url::parse(&meta)
+    {
         candidates.push(u);
     }
     candidates.push(well_known_url(endpoint, "oauth-protected-resource"));
@@ -78,20 +84,30 @@ async fn fetch_prm(
     let mut root = endpoint.clone();
     root.set_path("/.well-known/oauth-protected-resource");
     root.set_query(None);
-    if !candidates.contains(&root) { candidates.push(root); }
+    if !candidates.contains(&root) {
+        candidates.push(root);
+    }
 
     for url in candidates {
-        if client.check_url(&url).is_err() { continue; }
-        let Ok((st, _, body)) = client.get_raw(&url).await else { continue };
-        if !st.is_success() { continue; }
-        let prm: Prm = serde_json::from_slice(&body)
-            .map_err(|e| McpOAuthError::Discovery(format!("invalid protected resource metadata: {e}")))?;
+        if client.check_url(&url).is_err() {
+            continue;
+        }
+        let Ok((st, _, body)) = client.get_raw(&url).await else {
+            continue;
+        };
+        if !st.is_success() {
+            continue;
+        }
+        let prm: Prm = serde_json::from_slice(&body).map_err(|e| {
+            McpOAuthError::Discovery(format!("invalid protected resource metadata: {e}"))
+        })?;
         // RFC 9728 §3.3: resource must identify this endpoint.
         let want = endpoint.as_str().trim_end_matches('/');
         let got = prm.resource.trim_end_matches('/');
         if got != want {
             return Err(McpOAuthError::Discovery(format!(
-                "protected resource metadata resource `{}` does not match endpoint `{endpoint}`", prm.resource
+                "protected resource metadata resource `{}` does not match endpoint `{endpoint}`",
+                prm.resource
             )));
         }
         return Ok(Some(prm));
@@ -103,20 +119,31 @@ async fn fetch_as_metadata(
     client: &McpOAuthHttpClient,
     issuer: &str,
 ) -> Result<AsMetadata, McpOAuthError> {
-    let issuer_url = Url::parse(issuer).map_err(|_| McpOAuthError::Discovery("invalid issuer".into()))?;
+    let issuer_url =
+        Url::parse(issuer).map_err(|_| McpOAuthError::Discovery("invalid issuer".into()))?;
     for kind in ["oauth-authorization-server", "openid-configuration"] {
         let url = well_known_url(&issuer_url, kind);
-        if client.check_url(&url).is_err() { continue; }
-        let Ok((st, _, body)) = client.get_raw(&url).await else { continue };
-        if !st.is_success() { continue; }
-        let meta: AsMetadata = serde_json::from_slice(&body)
-            .map_err(|e| McpOAuthError::Discovery(format!("invalid authorization server metadata: {e}")))?;
+        if client.check_url(&url).is_err() {
+            continue;
+        }
+        let Ok((st, _, body)) = client.get_raw(&url).await else {
+            continue;
+        };
+        if !st.is_success() {
+            continue;
+        }
+        let meta: AsMetadata = serde_json::from_slice(&body).map_err(|e| {
+            McpOAuthError::Discovery(format!("invalid authorization server metadata: {e}"))
+        })?;
         if meta.issuer != issuer {
             return Err(McpOAuthError::Discovery(format!(
-                "authorization server issuer `{}` does not match expected `{issuer}` (verbatim)", meta.issuer
+                "authorization server issuer `{}` does not match expected `{issuer}` (verbatim)",
+                meta.issuer
             )));
         }
-        let s256 = meta.code_challenge_methods_supported.as_ref()
+        let s256 = meta
+            .code_challenge_methods_supported
+            .as_ref()
             .is_some_and(|m| m.iter().any(|v| v == "S256"));
         if !s256 {
             return Err(McpOAuthError::Discovery(
@@ -124,12 +151,15 @@ async fn fetch_as_metadata(
             ));
         }
         for ep in [&meta.authorization_endpoint, &meta.token_endpoint] {
-            let u = Url::parse(ep).map_err(|_| McpOAuthError::Discovery("invalid AS endpoint".into()))?;
+            let u = Url::parse(ep)
+                .map_err(|_| McpOAuthError::Discovery("invalid AS endpoint".into()))?;
             client.check_url(&u)?;
         }
         return Ok(meta);
     }
-    Err(McpOAuthError::Discovery(format!("no authorization server metadata for issuer `{issuer}`")))
+    Err(McpOAuthError::Discovery(format!(
+        "no authorization server metadata for issuer `{issuer}`"
+    )))
 }
 
 /// Resolve the OAuth plan for an MCP endpoint.
@@ -148,7 +178,14 @@ pub async fn resolve_mcp_oauth_plan(
     explicit_profile: Option<&OperatorOAuthClient>,
     server_scopes: Option<&str>,
 ) -> Result<McpOAuthPlan, McpOAuthError> {
-    resolve_plan_inner(client, registry, endpoint.url(), explicit_profile, server_scopes).await
+    resolve_plan_inner(
+        client,
+        registry,
+        endpoint.url(),
+        explicit_profile,
+        server_scopes,
+    )
+    .await
 }
 
 /// URL variant of [`resolve_mcp_oauth_plan`] for callers that already validated
@@ -176,7 +213,11 @@ pub(crate) async fn resolve_plan_inner(
 
     // Strict issuer binding for explicit profiles when a PRM exists.
     if let (Some(profile), Some(prm_ref)) = (explicit_profile, prm.as_ref())
-        && !prm_ref.authorization_servers.iter().any(|s| s == &profile.issuer) {
+        && !prm_ref
+            .authorization_servers
+            .iter()
+            .any(|s| s == &profile.issuer)
+    {
         return Err(McpOAuthError::Discovery(format!(
             "operator profile `{}` issuer `{}` is not advertised by the protected resource metadata",
             profile.profile, profile.issuer
@@ -185,16 +226,25 @@ pub(crate) async fn resolve_plan_inner(
 
     // Auto-match by verbatim issuer when no explicit profile.
     let auto_profile: Option<&OperatorOAuthClient> = if explicit_profile.is_none() {
-        prm.as_ref().and_then(|p| p.authorization_servers.iter().find_map(|iss| registry.by_issuer(iss)))
-    } else { None };
+        prm.as_ref().and_then(|p| {
+            p.authorization_servers
+                .iter()
+                .find_map(|iss| registry.by_issuer(iss))
+        })
+    } else {
+        None
+    };
     let profile = explicit_profile.or(auto_profile);
 
-    let resource = prm.as_ref().map_or_else(|| endpoint.as_str().to_owned(), |p| p.resource.clone());
+    let resource = prm
+        .as_ref()
+        .map_or_else(|| endpoint.as_str().to_owned(), |p| p.resource.clone());
     let prm_scopes: Option<Vec<String>> = prm.as_ref().and_then(|p| p.scopes_supported.clone());
 
     // Operator-profile short-circuit: explicit endpoints skip RFC 8414 + S256 gate.
     if let Some(p) = profile
-        && let (Some(auth_ep), Some(token_ep)) = (&p.authorization_endpoint, &p.token_endpoint) {
+        && let (Some(auth_ep), Some(token_ep)) = (&p.authorization_endpoint, &p.token_endpoint)
+    {
         let scopes = resolve_oauth_scopes(Some(p), server_scopes, prm_scopes.as_deref())
             .map_err(|e| McpOAuthError::Discovery(e.to_string()))?;
         return Ok(McpOAuthPlan {
@@ -211,9 +261,14 @@ pub(crate) async fn resolve_plan_inner(
 
     let issuer = match profile {
         Some(p) => p.issuer.clone(),
-        None => prm.as_ref()
+        None => prm
+            .as_ref()
             .and_then(|p| p.authorization_servers.first().cloned())
-            .ok_or_else(|| McpOAuthError::Discovery("no protected resource metadata and no operator profile".into()))?,
+            .ok_or_else(|| {
+                McpOAuthError::Discovery(
+                    "no protected resource metadata and no operator profile".into(),
+                )
+            })?,
     };
 
     let meta = fetch_as_metadata(client, &issuer).await?;

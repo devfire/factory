@@ -7,8 +7,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::error::ApiError;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
-use factory_core::model::RunEvent;
 use factory_core::ids::RunId;
+use factory_core::model::RunEvent;
 use serde::Deserialize;
 use uuid::Uuid;
 

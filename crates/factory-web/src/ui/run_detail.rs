@@ -81,7 +81,13 @@ async fn load_plan_render(
     auth: &AuthContext,
     id: RunId,
     approval: Option<&ApprovalRequest>,
-) -> (Option<SanitizedHtml>, bool, Option<String>, Option<ApprovalStatus>, String) {
+) -> (
+    Option<SanitizedHtml>,
+    bool,
+    Option<String>,
+    Option<ApprovalStatus>,
+    String,
+) {
     match approval {
         Some(req) => {
             let artifact_id = req.binding.plan_artifact_id;
@@ -93,10 +99,8 @@ async fn load_plan_render(
             {
                 Ok(art) => {
                     let body = art.body;
-                    match tokio::task::spawn_blocking(move || {
-                        render_bounded_plan_markdown(&body)
-                    })
-                    .await
+                    match tokio::task::spawn_blocking(move || render_bounded_plan_markdown(&body))
+                        .await
                     {
                         Ok((rendered, truncated)) => (Some(rendered), truncated),
                         Err(err) => {

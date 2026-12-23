@@ -5,8 +5,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::usage::{GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating};
 use super::provider::Provider;
+use super::usage::{GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating};
 
 /// Cap on response bytes retained (rolling tail) for usage/cost extraction.
 /// Final SSE usage chunks live at the end; streaming is never buffered whole.

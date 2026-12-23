@@ -72,7 +72,9 @@ pub fn server_row(record: &McpServerRecord) -> McpServerRow {
             .map_or_else(|| "—".to_owned(), |u| u.to_string()),
         status: auth_status_copy(record),
         last_error: record.last_auth_error.clone().filter(|s| !s.is_empty()),
-        expires: record.token_expires_at.map_or_else(|| "—".to_owned(), fmt_ts),
+        expires: record
+            .token_expires_at
+            .map_or_else(|| "—".to_owned(), fmt_ts),
         enabled: record.enabled,
         is_oauth: record.auth_mode == McpAuthMode::OAuth2,
         connected: record.auth_status == McpAuthStatus::Connected,
@@ -108,7 +110,8 @@ pub struct CreateMcpServerForm {
 
 fn admin(csrf: &CsrfToken, form_token: &str, auth: &AuthContext) -> Result<(), ApiError> {
     require_csrf(csrf, Some(form_token))?;
-    auth.require_admin("managing MCP servers").map_err(store_err)
+    auth.require_admin("managing MCP servers")
+        .map_err(store_err)
 }
 
 fn trimmed(v: Option<String>) -> Option<String> {
@@ -132,12 +135,20 @@ pub async fn create_mcp_server(
     let transport = match form.transport.as_str() {
         "http" => McpTransport::Http,
         "sse" => McpTransport::Sse,
-        _ => return Err(ApiError::unprocessable("transport must be http or sse".to_owned())),
+        _ => {
+            return Err(ApiError::unprocessable(
+                "transport must be http or sse".to_owned(),
+            ));
+        }
     };
     let auth_mode = match form.auth_mode.as_str() {
         "oauth2" => McpAuthMode::OAuth2,
         "none" => McpAuthMode::None,
-        _ => return Err(ApiError::unprocessable("auth_mode must be oauth2 or none".to_owned())),
+        _ => {
+            return Err(ApiError::unprocessable(
+                "auth_mode must be oauth2 or none".to_owned(),
+            ));
+        }
     };
     let endpoint_url = McpEndpointUrl::parse(form.endpoint_url.trim())
         .map_err(|e| ApiError::unprocessable(e.to_string()))?;
@@ -178,7 +189,11 @@ pub async fn set_mcp_server_enabled(
     let enabled = match form.enabled.as_str() {
         "true" => true,
         "false" => false,
-        _ => return Err(ApiError::unprocessable("enabled must be \"true\" or \"false\"".to_owned())),
+        _ => {
+            return Err(ApiError::unprocessable(
+                "enabled must be \"true\" or \"false\"".to_owned(),
+            ));
+        }
     };
     let patch = McpServerPatch {
         name: None,
@@ -188,7 +203,12 @@ pub async fn set_mcp_server_enabled(
         oauth_scopes: None,
         enabled: Some(enabled),
     };
-    state.api.mcp_store.patch_mcp_server(&auth, McpServerId(id), &patch, state.api.clock.now()).await.map_err(store_err)?;
+    state
+        .api
+        .mcp_store
+        .patch_mcp_server(&auth, McpServerId(id), &patch, state.api.clock.now())
+        .await
+        .map_err(store_err)?;
     Ok(Redirect::to("/ui/mcp-servers"))
 }
 
@@ -205,7 +225,12 @@ pub async fn clear_mcp_oauth(
     Form(form): Form<CsrfForm>,
 ) -> Result<Redirect, ApiError> {
     admin(&csrf, &form.csrf_token, &auth)?;
-    state.api.mcp_store.clear_mcp_oauth_tokens(&auth, McpServerId(id), state.api.clock.now()).await.map_err(store_err)?;
+    state
+        .api
+        .mcp_store
+        .clear_mcp_oauth_tokens(&auth, McpServerId(id), state.api.clock.now())
+        .await
+        .map_err(store_err)?;
     Ok(Redirect::to("/ui/mcp-servers"))
 }
 
@@ -222,7 +247,12 @@ pub async fn delete_mcp_server(
     Form(form): Form<CsrfForm>,
 ) -> Result<Redirect, ApiError> {
     admin(&csrf, &form.csrf_token, &auth)?;
-    let deleted = state.api.mcp_store.delete_mcp_server(&auth, McpServerId(id), state.api.clock.now()).await.map_err(store_err)?;
+    let deleted = state
+        .api
+        .mcp_store
+        .delete_mcp_server(&auth, McpServerId(id), state.api.clock.now())
+        .await
+        .map_err(store_err)?;
     if !deleted {
         return Err(ApiError::not_found(format!("MCP server {id} not found")));
     }
@@ -239,7 +269,12 @@ pub async fn list_mcp_servers(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let records = state.api.mcp_store.list_mcp_servers(&auth).await.map_err(store_err)?;
+    let records = state
+        .api
+        .mcp_store
+        .list_mcp_servers(&auth)
+        .await
+        .map_err(store_err)?;
     render_html(&McpServersTemplate {
         csrf_token: csrf.0,
         is_admin: auth.role.is_admin(),
@@ -284,6 +319,9 @@ mod tests {
     #[test]
     fn status_copy_distinguishes_refresh() {
         assert_eq!(auth_status_copy(&record(true)), "Connected (auto-refresh)");
-        assert_eq!(auth_status_copy(&record(false)), "Connected (relogin required upon expiry)");
+        assert_eq!(
+            auth_status_copy(&record(false)),
+            "Connected (relogin required upon expiry)"
+        );
     }
 }

@@ -58,7 +58,10 @@ pub(super) fn jsonrpc_error(id: &serde_json::Value, code: i64, message: &str) ->
 #[derive(Debug, PartialEq)]
 pub enum PolicyAction {
     /// Forward these (re-serialized) items upstream; batch flag preserved.
-    Forward { items: Vec<serde_json::Value>, batch: bool },
+    Forward {
+        items: Vec<serde_json::Value>,
+        batch: bool,
+    },
     /// Respond locally: JSON-RPC error values (empty = 202 empty body).
     Local(Vec<serde_json::Value>),
     /// Forward `items`, then merge `local` error values into the response.
@@ -71,6 +74,7 @@ pub enum PolicyAction {
 
 /// Closed client->server method allowlist (B4). Pure and unit-tested.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn evaluate_client_payload(
     value: &serde_json::Value,
     allowed_tools: Option<&HashSet<String>>,
@@ -79,7 +83,11 @@ pub fn evaluate_client_payload(
 ) -> PolicyAction {
     let (items, batch) = match value {
         serde_json::Value::Array(items) => (items.clone(), true),
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Object(_) => (vec![value.clone()], false),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_)
+        | serde_json::Value::Object(_) => (vec![value.clone()], false),
     };
     if items.len() > MAX_BATCH_ITEMS {
         return PolicyAction::Local(vec![jsonrpc_error(
@@ -92,7 +100,11 @@ pub fn evaluate_client_payload(
     let mut local = Vec::new();
     for item in &items {
         let Some(obj) = item.as_object() else {
-            local.push(jsonrpc_error(&serde_json::Value::Null, -32600, "invalid MCP request"));
+            local.push(jsonrpc_error(
+                &serde_json::Value::Null,
+                -32600,
+                "invalid MCP request",
+            ));
             continue;
         };
         let id = obj.get("id").cloned();
@@ -104,7 +116,11 @@ pub fn evaluate_client_payload(
             if obj.contains_key("result") || obj.contains_key("error") {
                 forward.push(item.clone());
             } else if has_id {
-                local.push(jsonrpc_error(&id.unwrap_or_default(), -32600, "invalid MCP request"));
+                local.push(jsonrpc_error(
+                    &id.unwrap_or_default(),
+                    -32600,
+                    "invalid MCP request",
+                ));
             }
             continue;
         };
@@ -126,17 +142,31 @@ pub fn evaluate_client_payload(
             match name {
                 Some(n) if !n.is_empty() => {
                     let allowed = allowed_tools.is_none_or(|s| s.contains(n));
-                    tracing::info!(task, mcp_server = server, tool_name = n, decision = if allowed { "allow" } else { "deny" }, "MCP tools/call policy");
+                    tracing::info!(
+                        task,
+                        mcp_server = server,
+                        tool_name = n,
+                        decision = if allowed { "allow" } else { "deny" },
+                        "MCP tools/call policy"
+                    );
                     if !allowed {
                         if has_id {
-                            local.push(jsonrpc_error(&id.unwrap_or_default(), -32003, "tool not allowed for this MCP server"));
+                            local.push(jsonrpc_error(
+                                &id.unwrap_or_default(),
+                                -32003,
+                                "tool not allowed for this MCP server",
+                            ));
                         }
                         continue;
                     }
                 }
                 _ => {
                     if has_id {
-                        local.push(jsonrpc_error(&id.unwrap_or_default(), -32602, "tools/call requires params.name"));
+                        local.push(jsonrpc_error(
+                            &id.unwrap_or_default(),
+                            -32602,
+                            "tools/call requires params.name",
+                        ));
                     }
                     continue;
                 }
@@ -147,13 +177,32 @@ pub fn evaluate_client_payload(
     match (forward.is_empty(), local.is_empty()) {
         (true, true) => PolicyAction::Local(Vec::new()),
         (true, false) => PolicyAction::Local(local),
-        (false, true) => PolicyAction::Forward { items: forward, batch },
-        (false, false) => PolicyAction::Mixed { items: forward, batch: true, local },
+        (false, true) => PolicyAction::Forward {
+            items: forward,
+            batch,
+        },
+        (false, false) => PolicyAction::Mixed {
+            items: forward,
+            batch: true,
+            local,
+        },
     }
 }
 
 pub(super) fn is_hop(name: &str) -> bool {
-    matches!(name, "host" | "content-length" | "connection" | "keep-alive" | "proxy-connection" | "te" | "trailer" | "trailers" | "transfer-encoding" | "upgrade")
+    matches!(
+        name,
+        "host"
+            | "content-length"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
 }
 
 /// Build upstream headers: strip credentials/hop-by-hop, identity encoding,
@@ -164,22 +213,35 @@ pub fn build_mcp_upstream_headers(headers: &HeaderMap, bearer: Option<&str>) -> 
         .get_all("connection")
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(',').map(|s| s.trim().to_ascii_lowercase()).collect::<Vec<_>>())
+        .flat_map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
         .collect();
     let mut out = HeaderMap::new();
     for (name, value) in headers {
         let lower = name.as_str();
         if is_hop(lower)
             || conn.iter().any(|c| c == lower)
-            || matches!(lower, "authorization" | "proxy-authorization" | "cookie" | "accept-encoding")
+            || matches!(
+                lower,
+                "authorization" | "proxy-authorization" | "cookie" | "accept-encoding"
+            )
         {
             continue;
         }
-        if matches!(lower, "content-type" | "accept" | "mcp-session-id" | "mcp-protocol-version" | "last-event-id") {
+        if matches!(
+            lower,
+            "content-type" | "accept" | "mcp-session-id" | "mcp-protocol-version" | "last-event-id"
+        ) {
             out.append(name.clone(), value.clone());
         }
     }
-    out.insert(axum::http::header::ACCEPT_ENCODING, axum::http::HeaderValue::from_static("identity"));
+    out.insert(
+        axum::http::header::ACCEPT_ENCODING,
+        axum::http::HeaderValue::from_static("identity"),
+    );
     if let Some(token) = bearer
         && let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {token}"))
     {
@@ -203,7 +265,10 @@ fn resolve_upstream(
         McpRoute::Messages { token, .. } => (*method == Method::POST, Some(token)),
     };
     if !allowed {
-        return Err(error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method"));
+        return Err(error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "unsupported method",
+        ));
     }
     let Some(token) = token else {
         return Ok(config.endpoint_url.clone());
@@ -214,6 +279,7 @@ fn resolve_upstream(
         .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "unknown MCP SSE endpoint token"))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_mcp_request(
     state: Arc<ProxyState>,
     digest: [u8; 32],
@@ -261,13 +327,22 @@ pub(crate) async fn handle_mcp_request(
             if let Some(id) = parsed.get("id") {
                 request_id = id.clone();
             }
-            match evaluate_client_payload(&parsed, config.allowed_tools.as_ref(), &grant.task_label, &name) {
+            match evaluate_client_payload(
+                &parsed,
+                config.allowed_tools.as_ref(),
+                &grant.task_label,
+                &name,
+            ) {
                 PolicyAction::Local(local) => {
                     let batch = parsed.is_array();
                     return local_response(local, batch);
                 }
                 PolicyAction::Forward { items, batch } => {
-                    forward_body = Some(if batch { serde_json::Value::Array(items) } else { items.into_iter().next().unwrap_or_default() });
+                    forward_body = Some(if batch {
+                        serde_json::Value::Array(items)
+                    } else {
+                        items.into_iter().next().unwrap_or_default()
+                    });
                 }
                 PolicyAction::Mixed { items, local, .. } => {
                     local_errors = local;
@@ -302,7 +377,12 @@ pub(crate) async fn handle_mcp_request(
             Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "MCP upstream timed out"),
         },
     };
-    let ctx = RelayContext { grant: &grant, config: &config, permit, deadline };
+    let ctx = RelayContext {
+        grant: &grant,
+        config: &config,
+        permit,
+        deadline,
+    };
     build_mcp_response(upstream, ctx, request_id, local_errors).await
 }
 
@@ -318,18 +398,37 @@ mod tests {
     fn policy_disallowed_request_notification_and_tools_call() {
         let allowed_tools = allowed();
         let req = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}});
-        assert_eq!(evaluate_client_payload(&req, Some(&allowed_tools), "t", "s"),
-            PolicyAction::Local(vec![jsonrpc_error(&serde_json::json!(7), -32601, "MCP method not allowed by Factory policy")]));
-        let notif = serde_json::json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"});
-        assert_eq!(evaluate_client_payload(&notif, Some(&allowed_tools), "t", "s"), PolicyAction::Local(Vec::new()));
+        assert_eq!(
+            evaluate_client_payload(&req, Some(&allowed_tools), "t", "s"),
+            PolicyAction::Local(vec![jsonrpc_error(
+                &serde_json::json!(7),
+                -32601,
+                "MCP method not allowed by Factory policy"
+            )])
+        );
+        let notif =
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"});
+        assert_eq!(
+            evaluate_client_payload(&notif, Some(&allowed_tools), "t", "s"),
+            PolicyAction::Local(Vec::new())
+        );
         let denied = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write"}});
-        assert!(matches!(evaluate_client_payload(&denied, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32003));
+        assert!(
+            matches!(evaluate_client_payload(&denied, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32003)
+        );
         let bad = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}});
-        assert!(matches!(evaluate_client_payload(&bad, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32602));
+        assert!(
+            matches!(evaluate_client_payload(&bad, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32602)
+        );
         let ok = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read"}});
-        assert!(matches!(evaluate_client_payload(&ok, Some(&allowed_tools), "t", "s"), PolicyAction::Forward { .. }));
+        assert!(matches!(
+            evaluate_client_payload(&ok, Some(&allowed_tools), "t", "s"),
+            PolicyAction::Forward { .. }
+        ));
         let batch = serde_json::json!([{"jsonrpc":"2.0","method":"notifications/progress"},{"jsonrpc":"2.0","id":2,"method":"prompts/get"}]);
-        assert!(matches!(evaluate_client_payload(&batch, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v.len() == 1));
+        assert!(
+            matches!(evaluate_client_payload(&batch, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v.len() == 1)
+        );
     }
 
     #[test]

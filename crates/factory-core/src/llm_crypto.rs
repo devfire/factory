@@ -141,10 +141,7 @@ impl SecretEncryption {
                     reason: e.to_string(),
                 }
             })?;
-        Ok(Self {
-            key_id,
-            public_key,
-        })
+        Ok(Self { key_id, public_key })
     }
 
     #[must_use]
@@ -277,7 +274,10 @@ impl SecretDecryptionRing {
     pub fn derived_public_key_bytes(&self, key_id: &str) -> Option<Vec<u8>> {
         use hpke::Serializable as _;
         self.keys.get(key_id).map(|sk| {
-            <KemImpl as KemTrait>::sk_to_pk(sk).to_bytes().as_slice().to_vec()
+            <KemImpl as KemTrait>::sk_to_pk(sk)
+                .to_bytes()
+                .as_slice()
+                .to_vec()
         })
     }
 
@@ -389,7 +389,8 @@ mod tests {
         let (public_key, private_key) = generate_keypair();
         let sealer = SecretEncryption::from_base64("v1", &public_key).expect("sealer");
         let mut ring = SecretDecryptionRing::new();
-        ring.insert_base64("v1", private_key.expose_secret()).expect("ring");
+        ring.insert_base64("v1", private_key.expose_secret())
+            .expect("ring");
         let mcp_aad = canonical_mcp_aad(tenant, id, "oauth2", "v1");
         let ct = sealer.seal(b"token", &mcp_aad).expect("seal");
         assert!(ring.open("v1", &ct, &mcp_aad).is_ok());
@@ -403,13 +404,17 @@ mod tests {
     fn seal_with_key_id_roundtrip_and_derived_pubkey() {
         let (public_key, private_key) = generate_keypair();
         let mut ring = SecretDecryptionRing::new();
-        ring.insert_base64("v1", private_key.expose_secret()).expect("ring");
+        ring.insert_base64("v1", private_key.expose_secret())
+            .expect("ring");
         // Derived pubkey equals serve-configured pubkey byte-for-byte.
         let serve_pub = BASE64.decode(&public_key).expect("b64");
         assert_eq!(ring.derived_public_key_bytes("v1"), Some(serve_pub));
         let aad = canonical_mcp_aad(Uuid::from_u128(1), Uuid::from_u128(2), "oauth2", "v1");
         let ct = ring.seal_with_key_id("v1", b"rotated", &aad).expect("seal");
-        assert_eq!(ring.open("v1", &ct, &aad).expect("open").expose_secret(), b"rotated");
+        assert_eq!(
+            ring.open("v1", &ct, &aad).expect("open").expose_secret(),
+            b"rotated"
+        );
         assert!(matches!(
             ring.seal_with_key_id("v9", b"x", &aad),
             Err(LlmCryptoError::UnknownKeyId(_))
@@ -469,7 +474,11 @@ mod tests {
     fn duplicate_ring_key_id_is_rejected() {
         let (_, first) = generate_keypair();
         let (_, second) = generate_keypair();
-        let ring = format!("v1={}, v1 ={}", first.expose_secret(), second.expose_secret());
+        let ring = format!(
+            "v1={}, v1 ={}",
+            first.expose_secret(),
+            second.expose_secret()
+        );
         assert!(matches!(
             SecretDecryptionRing::parse_ring(&ring),
             Err(LlmCryptoError::InvalidKey { reason, .. }) if reason.contains("duplicate")

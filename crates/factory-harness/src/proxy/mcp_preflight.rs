@@ -81,14 +81,15 @@ pub async fn preflight_check_mcp_server(
                 let status = resp.status().as_u16();
                 if let Some(session) = resp.headers().get("mcp-session-id").cloned() {
                     // Best-effort cleanup; stateless servers may 405/404.
-                    let _cleanup_result: Result<_, reqwest::Error> = request(reqwest::Method::DELETE)?
-                        .headers(build_mcp_upstream_headers(
-                            &HeaderMap::new(),
-                            config.bearer_value(),
-                        ))
-                        .header("mcp-session-id", session)
-                        .send()
-                        .await;
+                    let _cleanup_result: Result<_, reqwest::Error> =
+                        request(reqwest::Method::DELETE)?
+                            .headers(build_mcp_upstream_headers(
+                                &HeaderMap::new(),
+                                config.bearer_value(),
+                            ))
+                            .header("mcp-session-id", session)
+                            .send()
+                            .await;
                 }
                 classify_status(status)
             }

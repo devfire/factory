@@ -19,14 +19,16 @@ pub fn validate_mcp_server_name(s: &str) -> bool {
         && s != "."
         && s != ".."
         && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 #[must_use]
 pub fn valid_mcp_tool_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_MCP_TOOL_NAME_LEN
-        && s.bytes().all(|b| b.is_ascii_graphic() && !b.is_ascii_control())
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !b.is_ascii_control())
 }
 
 /// Validates an optional tool ceiling/list: `Some([])` invalid, <=128, valid names, no dups.
@@ -80,11 +82,19 @@ pub struct McpServerId(pub Uuid);
 
 impl McpServerId {
     #[must_use]
-    pub fn new() -> Self { Self(Uuid::new_v4()) }
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
 }
-impl Default for McpServerId { fn default() -> Self { Self::new() } }
+impl Default for McpServerId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl std::fmt::Display for McpServerId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -109,10 +119,14 @@ impl McpServerName {
         }
     }
     #[must_use]
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 impl std::fmt::Display for McpServerName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// HTTPS-only MCP endpoint URL: no userinfo, no fragment, <=2048 bytes.
@@ -143,19 +157,31 @@ impl McpEndpointUrl {
         Ok(Self(url))
     }
     #[must_use]
-    pub fn as_str(&self) -> &str { self.0.as_str() }
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
     #[must_use]
-    pub fn url(&self) -> &url::Url { &self.0 }
+    pub fn url(&self) -> &url::Url {
+        &self.0
+    }
     #[must_use]
-    pub fn host_str(&self) -> Option<&str> { self.0.host_str() }
+    pub fn host_str(&self) -> Option<&str> {
+        self.0.host_str()
+    }
     #[must_use]
-    pub fn port_or_known_default(&self) -> Option<u16> { self.0.port_or_known_default() }
+    pub fn port_or_known_default(&self) -> Option<u16> {
+        self.0.port_or_known_default()
+    }
 }
 impl std::fmt::Display for McpEndpointUrl {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0.as_str()) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_str())
+    }
 }
 impl Serialize for McpEndpointUrl {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.serialize_str(self.0.as_str()) }
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0.as_str())
+    }
 }
 impl<'de> Deserialize<'de> for McpEndpointUrl {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -166,19 +192,31 @@ impl<'de> Deserialize<'de> for McpEndpointUrl {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum McpTransport { Http, Sse }
+pub enum McpTransport {
+    Http,
+    Sse,
+}
 
 db_enum!(McpTransport, kind = "mcp_transport" { Http => "http", Sse => "sse" });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum McpAuthMode { None, OAuth2 }
+pub enum McpAuthMode {
+    None,
+    OAuth2,
+}
 
 db_enum!(McpAuthMode, kind = "mcp_auth_mode" { None => "none", OAuth2 => "oauth2" });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum McpAuthStatus { NotRequired, PendingAuth, Connected, Expired, RefreshFailed }
+pub enum McpAuthStatus {
+    NotRequired,
+    PendingAuth,
+    Connected,
+    Expired,
+    RefreshFailed,
+}
 
 db_enum!(McpAuthStatus, kind = "mcp_auth_status" {
     NotRequired => "not_required", PendingAuth => "pending_auth",
@@ -209,16 +247,24 @@ pub struct McpOAuthSecretBundle {
 
 impl McpOAuthSecretBundle {
     #[must_use]
-    pub fn has_refresh_token(&self) -> bool { self.refresh_token.is_some() }
+    pub fn has_refresh_token(&self) -> bool {
+        self.refresh_token.is_some()
+    }
     /// Serializes to JSON bytes for HPKE sealing (the only serialization of the secrets).
     /// # Errors
     /// Returns `serde_json::Error` if serialization fails.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         #[derive(Serialize)]
-        struct Wire<'a> { access_token: &'a str, refresh_token: Option<&'a str> }
+        struct Wire<'a> {
+            access_token: &'a str,
+            refresh_token: Option<&'a str>,
+        }
         serde_json::to_vec(&Wire {
             access_token: self.access_token.expose_secret(),
-            refresh_token: self.refresh_token.as_ref().map(secrecy::ExposeSecret::expose_secret),
+            refresh_token: self
+                .refresh_token
+                .as_ref()
+                .map(secrecy::ExposeSecret::expose_secret),
         })
     }
     /// # Errors
@@ -226,7 +272,10 @@ impl McpOAuthSecretBundle {
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Wire { access_token: String, refresh_token: Option<String> }
+        struct Wire {
+            access_token: String,
+            refresh_token: Option<String>,
+        }
         let mut wire = serde_json::from_slice::<Wire>(bytes)?;
         let bundle = Self {
             access_token: SecretString::from(std::mem::take(&mut wire.access_token)),
@@ -244,7 +293,10 @@ impl std::fmt::Debug for McpOAuthSecretBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpOAuthSecretBundle")
             .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -338,7 +390,10 @@ impl std::fmt::Debug for McpServerGrantOffer {
             .field("auth_mode", &self.auth_mode)
             .field("connected_by_user_id", &self.connected_by_user_id)
             .field("allowed_tools", &self.allowed_tools)
-            .field("access_token", &self.access_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -386,9 +441,15 @@ mod tests {
     fn effective_tools_narrow_only() {
         let ceil = vec!["read".to_owned(), "list".to_owned()];
         assert_eq!(effective_step_allowed_tools(None, None).unwrap(), None);
-        assert_eq!(effective_step_allowed_tools(Some(&ceil), None).unwrap(), Some(ceil.clone()));
+        assert_eq!(
+            effective_step_allowed_tools(Some(&ceil), None).unwrap(),
+            Some(ceil.clone())
+        );
         let step = vec!["read".to_owned()];
-        assert_eq!(effective_step_allowed_tools(Some(&ceil), Some(&step)).unwrap(), Some(step));
+        assert_eq!(
+            effective_step_allowed_tools(Some(&ceil), Some(&step)).unwrap(),
+            Some(step)
+        );
         let wide = vec!["write".to_owned()];
         assert!(matches!(
             effective_step_allowed_tools(Some(&ceil), Some(&wide)),
@@ -419,6 +480,9 @@ mod tests {
         let bytes = bundle.to_json_bytes().unwrap();
         let back = McpOAuthSecretBundle::from_json_bytes(&bytes).unwrap();
         assert_eq!(back.access_token.expose_secret(), "access-secret-xyz");
-        assert_eq!(back.refresh_token.unwrap().expose_secret(), "refresh-secret-xyz");
+        assert_eq!(
+            back.refresh_token.unwrap().expose_secret(),
+            "refresh-secret-xyz"
+        );
     }
 }

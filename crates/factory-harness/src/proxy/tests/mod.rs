@@ -7,9 +7,9 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 mod cost;
-mod mcp;
 mod http;
 mod limits;
+mod mcp;
 mod streaming;
 mod unit;
 

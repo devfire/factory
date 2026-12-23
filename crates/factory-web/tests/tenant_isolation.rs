@@ -115,12 +115,8 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
     let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
         .await
         .unwrap();
-    let router = factory_web::mount_web_and_metrics(
-        build_router(state.clone()),
-        state,
-        event_bus,
-        cancel,
-    );
+    let router =
+        factory_web::mount_web_and_metrics(build_router(state.clone()), state, event_bus, cancel);
 
     let run = store
         .create_run_idempotent(

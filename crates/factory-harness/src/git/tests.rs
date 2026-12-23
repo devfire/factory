@@ -83,9 +83,16 @@ async fn moved_ref_cannot_change_the_checked_out_commit() {
     let url = src.to_string_lossy().into_owned();
 
     let ws = tmp.path().join("a").join("workspace");
-    checkout_revision(&url, &approved, Some("refs/heads/main"), &ws, None, &RemoteGuard::default())
-        .await
-        .unwrap();
+    checkout_revision(
+        &url,
+        &approved,
+        Some("refs/heads/main"),
+        &ws,
+        None,
+        &RemoteGuard::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         commit(&sh_git(
             &ws.join("."),
@@ -96,9 +103,16 @@ async fn moved_ref_cannot_change_the_checked_out_commit() {
 
     let ws = tmp.path().join("b").join("workspace");
     let unknown = commit(&"0".repeat(40));
-    checkout_revision(&url, &unknown, Some("refs/heads/main"), &ws, None, &RemoteGuard::default())
-        .await
-        .unwrap_err();
+    checkout_revision(
+        &url,
+        &unknown,
+        Some("refs/heads/main"),
+        &ws,
+        None,
+        &RemoteGuard::default(),
+    )
+    .await
+    .unwrap_err();
 }
 
 #[tokio::test]
@@ -116,9 +130,16 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
     let url = src.to_string_lossy().into_owned();
     let ws = tmp.path().join("workspace");
     // SHA checkout (regression: no `--` before the revision).
-    checkout_revision(&url, &commit(&sha), None, &ws, None, &RemoteGuard::default())
-        .await
-        .unwrap();
+    checkout_revision(
+        &url,
+        &commit(&sha),
+        None,
+        &ws,
+        None,
+        &RemoteGuard::default(),
+    )
+    .await
+    .unwrap();
     assert!(host_git_dir(&ws).join("config").is_file());
     // Sandbox plants a malicious `.git` dir + FIFO config; host git
     // must ignore it entirely (pinned host git dir, explicit URL).
@@ -129,9 +150,16 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
         .arg(ws.join(".git/config"))
         .status()
         .unwrap();
-    let sha2 = publish_revision(&ws, &url, "refs/heads/factory/test", "msg", None, &RemoteGuard::default())
-        .await
-        .unwrap();
+    let sha2 = publish_revision(
+        &ws,
+        &url,
+        "refs/heads/factory/test",
+        "msg",
+        None,
+        &RemoteGuard::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(sha2.as_str(), sha.trim());
     assert!(!marker.exists());
     assert_eq!(
@@ -156,9 +184,16 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
     let sha = sh_git(&src, &["rev-parse", "HEAD"]);
     let url = src.to_string_lossy().into_owned();
     let ws = tmp.path().join("workspace");
-    checkout_revision(&url, &commit(&sha), None, &ws, None, &RemoteGuard::default())
-        .await
-        .unwrap();
+    checkout_revision(
+        &url,
+        &commit(&sha),
+        None,
+        &ws,
+        None,
+        &RemoteGuard::default(),
+    )
+    .await
+    .unwrap();
 
     // Sandbox populates the gitlink with a repo whose filter runs a command.
     let nested = ws.join("nested");
@@ -174,7 +209,15 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
     std::fs::write(nested.join(".git/info/attributes"), "f filter=x").unwrap();
     std::fs::write(nested.join("f"), "b").unwrap();
 
-    let res = publish_revision(&ws, &url, "refs/heads/factory/test", "msg", None, &RemoteGuard::default()).await;
+    let res = publish_revision(
+        &ws,
+        &url,
+        "refs/heads/factory/test",
+        "msg",
+        None,
+        &RemoteGuard::default(),
+    )
+    .await;
     assert!(!marker.exists(), "nested repository config was executed");
     let err = res.unwrap_err().to_string();
     assert!(err.contains("nested git repository"), "{err}");
@@ -219,15 +262,29 @@ async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
 
     let ws = tmp.path().join("a").join("workspace");
     std::fs::create_dir_all(ws.parent().unwrap()).unwrap();
-    checkout_revision(&format!("{base}/flaky"), &commit(&sha), None, &ws, None, &local_http())
-        .await
-        .unwrap();
+    checkout_revision(
+        &format!("{base}/flaky"),
+        &commit(&sha),
+        None,
+        &ws,
+        None,
+        &local_http(),
+    )
+    .await
+    .unwrap();
 
     let ws = tmp.path().join("b").join("workspace");
     std::fs::create_dir_all(ws.parent().unwrap()).unwrap();
-    let err = checkout_revision(&format!("{base}/gone"), &commit(&sha), None, &ws, None, &local_http())
-        .await
-        .unwrap_err();
+    let err = checkout_revision(
+        &format!("{base}/gone"),
+        &commit(&sha),
+        None,
+        &ws,
+        None,
+        &local_http(),
+    )
+    .await
+    .unwrap_err();
     assert!(!err.is_retryable(), "{err}");
     assert_eq!(gone.load(Ordering::SeqCst), 1);
 

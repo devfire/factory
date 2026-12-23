@@ -418,17 +418,34 @@ async fn load_mcp_bindings(
         .await
         .unwrap_or_default()
         .iter()
-        .map(|s| McpServerOption { id: s.id.to_string(), name: s.name.as_str().to_owned() })
+        .map(|s| McpServerOption {
+            id: s.id.to_string(),
+            name: s.name.as_str().to_owned(),
+        })
         .collect();
     (bindings, servers)
 }
 
-async fn editor_mcp_payload(state: &WebState, auth: &AuthContext, workflow_id: Option<Uuid>) -> Value {
+async fn editor_mcp_payload(
+    state: &WebState,
+    auth: &AuthContext,
+    workflow_id: Option<Uuid>,
+) -> Value {
     let bindings = match workflow_id {
-        Some(id) => state.api.mcp_store.list_workflow_mcp_bindings(auth, id).await.unwrap_or_default(),
+        Some(id) => state
+            .api
+            .mcp_store
+            .list_workflow_mcp_bindings(auth, id)
+            .await
+            .unwrap_or_default(),
         None => Vec::new(),
     };
-    let servers = state.api.mcp_store.list_mcp_servers(auth).await.unwrap_or_default();
+    let servers = state
+        .api
+        .mcp_store
+        .list_mcp_servers(auth)
+        .await
+        .unwrap_or_default();
     let list: Vec<Value> = servers
         .iter()
         .map(|s| {
@@ -465,7 +482,11 @@ fn parse_allowed_tools(raw: Option<&str>) -> Result<Option<Vec<String>>, ApiErro
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let tools: Vec<String> = raw.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+    let tools: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     if tools.is_empty() {
         return Ok(None);
     }
@@ -486,7 +507,8 @@ pub async fn bind_workflow_mcp(
     Form(form): Form<BindMcpForm>,
 ) -> Result<Redirect, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    auth.require_admin("binding MCP servers to workflows").map_err(store_err)?;
+    auth.require_admin("binding MCP servers to workflows")
+        .map_err(store_err)?;
     let tools = parse_allowed_tools(form.allowed_tools.as_deref())?;
     state
         .api
@@ -516,7 +538,8 @@ pub async fn unbind_workflow_mcp(
     Form(form): Form<UnbindMcpForm>,
 ) -> Result<Redirect, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    auth.require_admin("binding MCP servers to workflows").map_err(store_err)?;
+    auth.require_admin("binding MCP servers to workflows")
+        .map_err(store_err)?;
     state
         .api
         .mcp_store

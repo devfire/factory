@@ -5,12 +5,12 @@ use std::sync::atomic::Ordering;
 
 use super::ProxyState;
 use super::egress::handle_connect;
-use super::hosted;
 use super::grant::{ConnectionPermitSlot, Grant, grant_for};
-use super::usage::{InFlightGuard, try_increment_below};
+use super::hosted;
 use super::provider::Provider;
 use super::response::pump_body;
 use super::upstream::{build_upstream_target, connection_header_names, is_hop_by_hop_header};
+use super::usage::{InFlightGuard, try_increment_below};
 
 /// Maximum LLM request body the proxy buffers to inspect the `model` field.
 /// Deliberate hard cap: LLM contexts can be a few MiB, not tens of MiB.
@@ -88,7 +88,10 @@ async fn read_validated_body(
     )
     .await;
     let Ok(Ok(body_bytes)) = body_result else {
-        return Err(error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+        return Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+        ));
     };
     let body_json: Option<serde_json::Value> = if body_bytes.is_empty() {
         None

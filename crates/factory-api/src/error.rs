@@ -283,12 +283,12 @@ impl ApiError {
                 "MCP Server Conflict",
                 format!("an MCP server named `{name}` already exists"),
             ),
-            StoreError::McpServerNotConnected(id) => Self::unprocessable(format!(
-                "MCP server {id} is not connected"
-            )),
-            StoreError::McpServerNotBound(id) => Self::unprocessable(format!(
-                "MCP server {id} is not bound to this workflow"
-            )),
+            StoreError::McpServerNotConnected(id) => {
+                Self::unprocessable(format!("MCP server {id} is not connected"))
+            }
+            StoreError::McpServerNotBound(id) => {
+                Self::unprocessable(format!("MCP server {id} is not bound to this workflow"))
+            }
             StoreError::McpToolOutsideBindingCeiling { tool } => Self::unprocessable(format!(
                 "tool `{tool}` is outside the workflow binding ceiling"
             )),

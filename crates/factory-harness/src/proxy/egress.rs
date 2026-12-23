@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::grant::{ConnectionPermitSlot, grant_for};
-use super::usage::try_increment_below;
 use super::server::error_response;
+use super::usage::try_increment_below;
 use super::{ProxyError, ProxyState};
 
 pub(crate) type SharedOverrides = Arc<Mutex<HashMap<(String, u16), SocketAddr>>>;
@@ -18,8 +18,7 @@ pub use factory_core::egress::{EgressHost, EgressNetworkPolicy};
 /// # Errors
 /// Returns `ProxyError::InvalidEgress` if any entry fails to parse.
 pub fn parse_egress_allowlist(csv: &str) -> Result<Vec<EgressHost>, ProxyError> {
-    factory_core::egress::parse_egress_allowlist(csv)
-        .map_err(|e| ProxyError::InvalidEgress(e.0))
+    factory_core::egress::parse_egress_allowlist(csv).map_err(|e| ProxyError::InvalidEgress(e.0))
 }
 
 /// `reqwest::dns::Resolve` pinning connections to addresses validated by
@@ -34,7 +33,10 @@ pub struct PinnedEgressResolver {
 impl PinnedEgressResolver {
     #[must_use]
     pub fn new(policy: EgressNetworkPolicy) -> Self {
-        Self { policy, overrides: None }
+        Self {
+            policy,
+            overrides: None,
+        }
     }
 
     /// Exact-host pins for integration tests (dev-only opt-in feature).
@@ -55,7 +57,10 @@ impl PinnedEgressResolver {
         policy: EgressNetworkPolicy,
         overrides: SharedOverrides,
     ) -> Self {
-        Self { policy, overrides: Some(overrides) }
+        Self {
+            policy,
+            overrides: Some(overrides),
+        }
     }
 }
 
@@ -66,7 +71,9 @@ impl reqwest::dns::Resolve for PinnedEgressResolver {
         let overrides = self.overrides.clone();
         Box::pin(async move {
             if let Some(map) = &overrides {
-                let guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let guard = map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let pinned: Vec<SocketAddr> = guard
                     .iter()
                     .filter(|((h, _), _)| h.eq_ignore_ascii_case(&host))
@@ -266,7 +273,10 @@ async fn validated_addrs(
 ) -> Result<Vec<SocketAddr>, ResolveFailure> {
     #[cfg(test)]
     {
-        let map = state.test_egress_dial.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = state
+            .test_egress_dial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(addr) = map.get(&(host.to_ascii_lowercase(), port)) {
             return Ok(vec![*addr]);
         }

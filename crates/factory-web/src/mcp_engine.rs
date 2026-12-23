@@ -36,7 +36,10 @@ impl McpOAuth {
         let client = McpOAuthHttpClient::new(egress_policy)?;
         Ok(Self {
             flow_store,
-            engine: Arc::new(ApiMcpOAuthEngine::with_client(client, Arc::clone(&oauth_clients))),
+            engine: Arc::new(ApiMcpOAuthEngine::with_client(
+                client,
+                Arc::clone(&oauth_clients),
+            )),
             operator_clients: oauth_clients,
         })
     }
@@ -78,7 +81,10 @@ pub struct ApiMcpOAuthEngine {
 
 impl ApiMcpOAuthEngine {
     #[must_use]
-    pub fn with_client(client: McpOAuthHttpClient, registry: Arc<OperatorOAuthClientRegistry>) -> Self {
+    pub fn with_client(
+        client: McpOAuthHttpClient,
+        registry: Arc<OperatorOAuthClientRegistry>,
+    ) -> Self {
         Self { client, registry }
     }
 }
@@ -115,7 +121,8 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
                 .registration_endpoint
                 .as_deref()
                 .ok_or_else(|| "no client_id and no registration endpoint".to_owned())?;
-            let reg_url = Url::parse(reg_url).map_err(|_| "invalid registration endpoint".to_owned())?;
+            let reg_url =
+                Url::parse(reg_url).map_err(|_| "invalid registration endpoint".to_owned())?;
             let registered = register_dynamic_client(
                 &self.client,
                 &reg_url,
@@ -158,7 +165,8 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
             .token_endpoint
             .as_deref()
             .ok_or_else(|| "missing token endpoint".to_owned())?;
-        let token_url = Url::parse(token_endpoint).map_err(|_| "invalid token endpoint".to_owned())?;
+        let token_url =
+            Url::parse(token_endpoint).map_err(|_| "invalid token endpoint".to_owned())?;
         let client_id = metadata
             .client_id
             .as_deref()

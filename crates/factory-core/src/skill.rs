@@ -391,7 +391,10 @@ mod tests {
     fn select_task_skills_none_all_explicit_and_missing() {
         let snapshot = vec![entry("alpha"), entry("beta")];
         assert_eq!(select_task_skills(None, &snapshot).unwrap().len(), 2);
-        assert!(matches!(select_task_skills(Some(&[]), &snapshot).unwrap().as_slice(), []));
+        assert!(matches!(
+            select_task_skills(Some(&[]), &snapshot).unwrap().as_slice(),
+            []
+        ));
         let picked = select_task_skills(Some(&["beta".to_owned()]), &snapshot).unwrap();
         assert_eq!(picked[0].name, "beta");
         let err = select_task_skills(

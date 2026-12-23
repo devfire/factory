@@ -16,7 +16,10 @@ use super::{COLUMNS, McpServerRow, insert_audit_tx, metadata_json};
 
 #[async_trait]
 impl McpOAuthFlowStore for PgStore {
-    async fn create_mcp_oauth_request(&self, request: &NewMcpOAuthRequest) -> Result<(), StoreError> {
+    async fn create_mcp_oauth_request(
+        &self,
+        request: &NewMcpOAuthRequest,
+    ) -> Result<(), StoreError> {
         let m = &request.oauth_metadata;
         sqlx::query(
             "INSERT INTO mcp_oauth_auth_requests (state_sha256, code_verifier, mcp_server_id, tenant_id, user_id, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
@@ -29,13 +32,26 @@ impl McpOAuthFlowStore for PgStore {
         Ok(())
     }
 
-    async fn consume_mcp_oauth_request(&self, state_sha256: &str, now: DateTime<Utc>) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError> {
+    async fn consume_mcp_oauth_request(
+        &self,
+        state_sha256: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError> {
         #[derive(FromRow)]
         struct Row {
-            tenant_id: uuid::Uuid, mcp_server_id: uuid::Uuid, user_id: uuid::Uuid, code_verifier: String,
-            issuer: Option<String>, resource: Option<String>, authorization_endpoint: Option<String>,
-            token_endpoint: Option<String>, registration_endpoint: Option<String>, client_id: Option<String>,
-            client_profile: Option<String>, token_endpoint_auth_method: Option<String>, scopes_requested: Option<String>,
+            tenant_id: uuid::Uuid,
+            mcp_server_id: uuid::Uuid,
+            user_id: uuid::Uuid,
+            code_verifier: String,
+            issuer: Option<String>,
+            resource: Option<String>,
+            authorization_endpoint: Option<String>,
+            token_endpoint: Option<String>,
+            registration_endpoint: Option<String>,
+            client_id: Option<String>,
+            client_profile: Option<String>,
+            token_endpoint_auth_method: Option<String>,
+            scopes_requested: Option<String>,
         }
         let row = sqlx::query_as::<_, Row>(
             "WITH consumed AS (DELETE FROM mcp_oauth_auth_requests WHERE state_sha256=$1 AND expires_at>$2 \
@@ -49,27 +65,58 @@ impl McpOAuthFlowStore for PgStore {
             user_id: r.user_id,
             code_verifier: SecretString::from(r.code_verifier),
             oauth_metadata: factory_core::mcp::McpOAuthMetadata {
-                issuer: r.issuer, resource: r.resource, authorization_endpoint: r.authorization_endpoint,
-                token_endpoint: r.token_endpoint, registration_endpoint: r.registration_endpoint,
-                client_id: r.client_id, client_profile: r.client_profile,
+                issuer: r.issuer,
+                resource: r.resource,
+                authorization_endpoint: r.authorization_endpoint,
+                token_endpoint: r.token_endpoint,
+                registration_endpoint: r.registration_endpoint,
+                client_id: r.client_id,
+                client_profile: r.client_profile,
                 token_endpoint_auth_method: r.token_endpoint_auth_method,
-                scopes_requested: r.scopes_requested, scopes_granted: None,
+                scopes_requested: r.scopes_requested,
+                scopes_granted: None,
             },
         }))
     }
 
-    async fn purge_expired_mcp_oauth_requests(&self, now: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        purge_expired_rows(&self.pool, "mcp_oauth_auth_requests", "state_sha256", now, limit).await
+    async fn purge_expired_mcp_oauth_requests(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        purge_expired_rows(
+            &self.pool,
+            "mcp_oauth_auth_requests",
+            "state_sha256",
+            now,
+            limit,
+        )
+        .await
     }
 
-    async fn store_mcp_oauth_tokens(&self, auth: &AuthContext, id: McpServerId, tokens: &StoreMcpOAuthTokens, now: DateTime<Utc>) -> Result<McpServerRecord, StoreError> {
+    async fn store_mcp_oauth_tokens(
+        &self,
+        auth: &AuthContext,
+        id: McpServerId,
+        tokens: &StoreMcpOAuthTokens,
+        now: DateTime<Utc>,
+    ) -> Result<McpServerRecord, StoreError> {
         auth.require_admin("storing MCP OAuth tokens")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let existing = sqlx::query_as::<_, McpServerRow>(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2 FOR UPDATE"))
-            .bind(auth.tenant_id).bind(id.0).fetch_optional(&mut *tx).await.map_err(map_sqlx_err)?
-            .ok_or(StoreError::McpServerNotFound(id.0))?;
+        let existing = sqlx::query_as::<_, McpServerRow>(&format!(
+            "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2 FOR UPDATE"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::McpServerNotFound(id.0))?;
         let was_connected = existing.secret_encrypted.is_some();
-        let scopes = tokens.oauth_metadata.scopes_requested.clone()
+        let scopes = tokens
+            .oauth_metadata
+            .scopes_requested
+            .clone()
             .or_else(|| tokens.oauth_metadata.scopes_granted.clone());
         let profile = tokens.oauth_metadata.client_profile.clone();
         let row = sqlx::query_as::<_, McpServerRow>(&format!(
@@ -81,7 +128,19 @@ impl McpOAuthFlowStore for PgStore {
             .bind(metadata_json(Some(&tokens.oauth_metadata))?).bind(&scopes).bind(&profile)
             .bind(tokens.token_expires_at).bind(tokens.has_refresh_token).bind(tokens.connected_by_user_id).bind(now)
             .fetch_one(&mut *tx).await.map_err(map_sqlx_err)?;
-        insert_audit_tx(&mut tx, auth.tenant_id, Some(auth.user_id), Some(id.0), if was_connected { "oauth_relogin" } else { "oauth_connected" }, now).await?;
+        insert_audit_tx(
+            &mut tx,
+            auth.tenant_id,
+            Some(auth.user_id),
+            Some(id.0),
+            if was_connected {
+                "oauth_relogin"
+            } else {
+                "oauth_connected"
+            },
+            now,
+        )
+        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         row.into_record()
     }

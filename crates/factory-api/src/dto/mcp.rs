@@ -14,7 +14,10 @@ use crate::error::ApiError;
 // Serde patch pattern: outer `None` = absent, `Some(None)` = explicit null clear.
 #[allow(clippy::option_option)]
 fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
-where D: Deserializer<'de>, T: Deserialize<'de> {
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
     Option::<T>::deserialize(d).map(Some)
 }
 
@@ -25,13 +28,22 @@ fn auth_status_str(s: factory_core::mcp::McpAuthStatus) -> String {
         factory_core::mcp::McpAuthStatus::Connected => "connected",
         factory_core::mcp::McpAuthStatus::Expired => "expired",
         factory_core::mcp::McpAuthStatus::RefreshFailed => "refresh_failed",
-    }.to_owned()
+    }
+    .to_owned()
 }
 fn transport_str(t: McpTransport) -> String {
-    match t { McpTransport::Http => "http", McpTransport::Sse => "sse" }.to_owned()
+    match t {
+        McpTransport::Http => "http",
+        McpTransport::Sse => "sse",
+    }
+    .to_owned()
 }
 fn auth_mode_str(a: McpAuthMode) -> String {
-    match a { McpAuthMode::None => "none", McpAuthMode::OAuth2 => "oauth2" }.to_owned()
+    match a {
+        McpAuthMode::None => "none",
+        McpAuthMode::OAuth2 => "oauth2",
+    }
+    .to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -50,13 +62,16 @@ pub struct McpOAuthMetadataResponse {
 impl From<&McpOAuthMetadata> for McpOAuthMetadataResponse {
     fn from(m: &McpOAuthMetadata) -> Self {
         Self {
-            issuer: m.issuer.clone(), resource: m.resource.clone(),
+            issuer: m.issuer.clone(),
+            resource: m.resource.clone(),
             authorization_endpoint: m.authorization_endpoint.clone(),
             token_endpoint: m.token_endpoint.clone(),
             registration_endpoint: m.registration_endpoint.clone(),
-            client_id: m.client_id.clone(), client_profile: m.client_profile.clone(),
+            client_id: m.client_id.clone(),
+            client_profile: m.client_profile.clone(),
             token_endpoint_auth_method: m.token_endpoint_auth_method.clone(),
-            scopes_requested: m.scopes_requested.clone(), scopes_granted: m.scopes_granted.clone(),
+            scopes_requested: m.scopes_requested.clone(),
+            scopes_granted: m.scopes_granted.clone(),
         }
     }
 }
@@ -87,21 +102,36 @@ pub struct McpServerResponse {
 impl From<&McpServerRecord> for McpServerResponse {
     fn from(r: &McpServerRecord) -> Self {
         Self {
-            id: r.id.0, tenant_id: r.tenant_id, name: r.name.as_str().to_owned(),
-            transport: transport_str(r.transport), endpoint_url: r.endpoint_url.as_str().to_owned(),
-            auth_mode: auth_mode_str(r.auth_mode), auth_status: auth_status_str(r.auth_status),
-            oauth_metadata: r.oauth_metadata.as_ref().map(McpOAuthMetadataResponse::from),
-            oauth_scopes: r.oauth_scopes.clone(), oauth_client_profile: r.oauth_client_profile.clone(),
-            has_refresh_token: r.has_refresh_token, has_secret: r.secret_encrypted.is_some(),
-            token_expires_at: r.token_expires_at, last_auth_error: r.last_auth_error.clone(),
-            enabled: r.enabled, connected_by_user_id: r.connected_by_user_id,
-            created_by_user_id: r.created_by_user_id, created_at: r.created_at, updated_at: r.updated_at,
+            id: r.id.0,
+            tenant_id: r.tenant_id,
+            name: r.name.as_str().to_owned(),
+            transport: transport_str(r.transport),
+            endpoint_url: r.endpoint_url.as_str().to_owned(),
+            auth_mode: auth_mode_str(r.auth_mode),
+            auth_status: auth_status_str(r.auth_status),
+            oauth_metadata: r
+                .oauth_metadata
+                .as_ref()
+                .map(McpOAuthMetadataResponse::from),
+            oauth_scopes: r.oauth_scopes.clone(),
+            oauth_client_profile: r.oauth_client_profile.clone(),
+            has_refresh_token: r.has_refresh_token,
+            has_secret: r.secret_encrypted.is_some(),
+            token_expires_at: r.token_expires_at,
+            last_auth_error: r.last_auth_error.clone(),
+            enabled: r.enabled,
+            connected_by_user_id: r.connected_by_user_id,
+            created_by_user_id: r.created_by_user_id,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct McpServerListResponse { pub mcp_servers: Vec<McpServerResponse> }
+pub struct McpServerListResponse {
+    pub mcp_servers: Vec<McpServerResponse>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -137,14 +167,26 @@ impl CreateMcpServerRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchMcpServerRequest {
-    #[serde(default)] pub name: Option<String>,
-    #[serde(default)] pub endpoint_url: Option<String>,
-    #[serde(default)] pub transport: Option<String>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub oauth_client_profile: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub oauth_scopes: Option<Option<String>>,
-    #[serde(default)] pub enabled: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 impl PatchMcpServerRequest {
     /// Converts this patch request into a validated domain patch.
@@ -154,9 +196,13 @@ impl PatchMcpServerRequest {
     pub fn into_domain(self) -> Result<McpServerPatch, ApiError> {
         Ok(McpServerPatch {
             name: self.name.as_deref().map(parse_name).transpose()?,
-            endpoint_url: self.endpoint_url.as_deref().map(|s| {
-                McpEndpointUrl::parse(s).map_err(|e| ApiError::unprocessable(e.to_string()))
-            }).transpose()?,
+            endpoint_url: self
+                .endpoint_url
+                .as_deref()
+                .map(|s| {
+                    McpEndpointUrl::parse(s).map_err(|e| ApiError::unprocessable(e.to_string()))
+                })
+                .transpose()?,
             transport: self.transport.as_deref().map(parse_transport).transpose()?,
             oauth_client_profile: match self.oauth_client_profile {
                 Some(v) => Some(clean_opt(v, "oauth_client_profile")?),
@@ -175,18 +221,28 @@ fn parse_name(s: &str) -> Result<McpServerName, ApiError> {
     McpServerName::parse(s).map_err(|e| ApiError::unprocessable(e.to_string()))
 }
 fn parse_transport(s: &str) -> Result<McpTransport, ApiError> {
-    match s { "http" => Ok(McpTransport::Http), "sse" => Ok(McpTransport::Sse),
-        _ => Err(ApiError::unprocessable("transport must be `http` or `sse`")) }
+    match s {
+        "http" => Ok(McpTransport::Http),
+        "sse" => Ok(McpTransport::Sse),
+        _ => Err(ApiError::unprocessable("transport must be `http` or `sse`")),
+    }
 }
 fn parse_auth_mode(s: &str) -> Result<McpAuthMode, ApiError> {
-    match s { "none" => Ok(McpAuthMode::None), "oauth2" => Ok(McpAuthMode::OAuth2),
-        _ => Err(ApiError::unprocessable("auth_mode must be `none` or `oauth2`")) }
+    match s {
+        "none" => Ok(McpAuthMode::None),
+        "oauth2" => Ok(McpAuthMode::OAuth2),
+        _ => Err(ApiError::unprocessable(
+            "auth_mode must be `none` or `oauth2`",
+        )),
+    }
 }
 fn clean_opt(v: Option<String>, field: &str) -> Result<Option<String>, ApiError> {
     match v {
         None => Ok(None),
         Some(s) if s.trim().is_empty() => Ok(None),
-        Some(s) if s.contains('\0') || s.len() > 2048 => Err(ApiError::unprocessable(format!("{field} invalid"))),
+        Some(s) if s.contains('\0') || s.len() > 2048 => {
+            Err(ApiError::unprocessable(format!("{field} invalid")))
+        }
         Some(s) => Ok(Some(s)),
     }
 }
@@ -212,7 +268,12 @@ pub struct McpBindingResponse {
 }
 impl From<&WorkflowMcpBinding> for McpBindingResponse {
     fn from(b: &WorkflowMcpBinding) -> Self {
-        Self { workflow_id: b.workflow_id, mcp_server_id: b.mcp_server_id.0, name: b.name.clone(), allowed_tools: b.allowed_tools.clone() }
+        Self {
+            workflow_id: b.workflow_id,
+            mcp_server_id: b.mcp_server_id.0,
+            name: b.name.clone(),
+            allowed_tools: b.allowed_tools.clone(),
+        }
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -263,7 +324,9 @@ impl ReplaceWorkflowMcpBindingsRequest {
         let mut seen = std::collections::HashSet::new();
         for b in &self.bindings {
             if !seen.insert(b.mcp_server_id) {
-                return Err(ApiError::unprocessable("duplicate mcp_server_id in bindings"));
+                return Err(ApiError::unprocessable(
+                    "duplicate mcp_server_id in bindings",
+                ));
             }
             validate_allowed_tools(b.allowed_tools.as_deref())
                 .map_err(|e| ApiError::unprocessable(e.to_string()))?;
@@ -272,9 +335,14 @@ impl ReplaceWorkflowMcpBindingsRequest {
     }
     #[must_use]
     pub fn into_domain(&self, workflow_id: Uuid) -> Vec<WorkflowMcpBinding> {
-        self.bindings.iter().map(|b| WorkflowMcpBinding {
-            workflow_id, mcp_server_id: McpServerId(b.mcp_server_id),
-            name: String::new(), allowed_tools: b.allowed_tools.clone(),
-        }).collect()
+        self.bindings
+            .iter()
+            .map(|b| WorkflowMcpBinding {
+                workflow_id,
+                mcp_server_id: McpServerId(b.mcp_server_id),
+                name: String::new(),
+                allowed_tools: b.allowed_tools.clone(),
+            })
+            .collect()
     }
 }

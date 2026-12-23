@@ -15,11 +15,18 @@ fn mcp_config(upstream: &MockServer, transport: McpTransport) -> McpGrantConfig 
     }
 }
 
-fn start_mcp(upstream: &MockServer, transport: McpTransport) -> (CredentialProxy, TokenGuard, TaskSocket) {
+fn start_mcp(
+    upstream: &MockServer,
+    transport: McpTransport,
+) -> (CredentialProxy, TokenGuard, TaskSocket) {
     start_mcp_with(upstream, transport, GrantLimits::default())
 }
 
-fn start_mcp_with(upstream: &MockServer, transport: McpTransport, limits: GrantLimits) -> (CredentialProxy, TokenGuard, TaskSocket) {
+fn start_mcp_with(
+    upstream: &MockServer,
+    transport: McpTransport,
+    limits: GrantLimits,
+) -> (CredentialProxy, TokenGuard, TaskSocket) {
     let proxy = CredentialProxy::new().expect("proxy");
     let addr: SocketAddr = upstream.address().to_owned();
     proxy.register_mcp_test_override("127.0.0.1", 443, addr);
@@ -42,12 +49,32 @@ fn start_mcp_with(upstream: &MockServer, transport: McpTransport, limits: GrantL
 #[tokio::test]
 async fn disallowed_request_and_notification_never_hit_upstream() {
     let upstream = MockServer::start().await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}}))).mount(&upstream).await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})),
+        )
+        .mount(&upstream)
+        .await;
     let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
-    let (status, body) = socket_request(s.path(), "POST", "/mcp/github", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}}"#, &[]).await;
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}}"#,
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("-32601"), "{body}");
-    let (status, body) = socket_request(s.path(), "POST", "/mcp/github", r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#, &[]).await;
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert!(!body.contains("-32601"), "{body}");
     assert!(upstream.received_requests().await.expect("reqs").is_empty());
@@ -61,25 +88,57 @@ async fn tools_call_allowlist_and_tools_list_filter_and_initialize_sanitize() {
     let (_status, body) = socket_request(s.path(), "POST", "/mcp/github", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write","arguments":{}}}"#, &[]).await;
     assert!(body.contains("-32003"), "{body}");
     assert!(upstream.received_requests().await.expect("reqs").is_empty());
-    let (status, body) = socket_request(s.path(), "POST", "/mcp/github", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#, &[("authorization", "Bearer sandbox-junk")]).await;
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+        &[("authorization", "Bearer sandbox-junk")],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains("instructions") && !body.contains("resources") && !body.contains("write"), "{body}");
+    assert!(
+        !body.contains("instructions") && !body.contains("resources") && !body.contains("write"),
+        "{body}"
+    );
     assert!(body.contains("read"), "{body}");
     let reqs = upstream.received_requests().await.expect("reqs");
     assert_eq!(reqs.len(), 1);
-    let auth = reqs[0].headers.get("authorization").expect("auth").to_str().expect("auth str");
+    let auth = reqs[0]
+        .headers
+        .get("authorization")
+        .expect("auth")
+        .to_str()
+        .expect("auth str");
     assert_eq!(auth, "Bearer mcp-secret-token");
 }
 
 #[tokio::test]
 async fn upstream_401_translated_without_www_authenticate() {
     let upstream = MockServer::start().await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(401).insert_header("www-authenticate", "Bearer realm=secret").set_body_string("no")).mount(&upstream).await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("www-authenticate", "Bearer realm=secret")
+                .set_body_string("no"),
+        )
+        .mount(&upstream)
+        .await;
     let (_p, guard, s) = start_mcp(&upstream, McpTransport::Http);
-    let (status, body) = socket_request(s.path(), "POST", "/mcp/github", r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#, &[]).await;
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(body.contains("-32001"), "{body}");
-    assert!(!body.to_lowercase().contains("www-authenticate") && !body.contains("secret"), "{body}");
+    assert!(
+        !body.to_lowercase().contains("www-authenticate") && !body.contains("secret"),
+        "{body}"
+    );
     assert_eq!(guard.usage_snapshot().mcp_auth_failures, 1);
     assert_eq!(guard.usage_snapshot().mcp_requests, 1);
 }
@@ -88,35 +147,78 @@ async fn upstream_401_translated_without_www_authenticate() {
 async fn preflight_sends_json_content_type_and_authenticated_delete() {
     let upstream = MockServer::start().await;
     let auth = || header("authorization", "Bearer mcp-secret-token");
-    Mock::given(method("POST")).and(header("content-type", "application/json")).and(auth()).respond_with(ResponseTemplate::new(200).insert_header("mcp-session-id", "s1")).expect(1).mount(&upstream).await;
-    Mock::given(method("DELETE")).and(header("mcp-session-id", "s1")).and(auth()).respond_with(ResponseTemplate::new(200)).expect(1).mount(&upstream).await;
+    Mock::given(method("POST"))
+        .and(header("content-type", "application/json"))
+        .and(auth())
+        .respond_with(ResponseTemplate::new(200).insert_header("mcp-session-id", "s1"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(header("mcp-session-id", "s1"))
+        .and(auth())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&upstream)
+        .await;
     let proxy = CredentialProxy::new().expect("proxy");
     let config = mcp_config(&upstream, McpTransport::Http);
     let cancel = tokio_util::sync::CancellationToken::new();
     // An IP literal never reaches the resolver: refused before connect.
-    let refused = crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &cancel).await;
-    assert!(matches!(refused, Err(crate::proxy::PreflightError::NonRetryable(_))), "{refused:?}");
+    let refused =
+        crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &cancel).await;
+    assert!(
+        matches!(refused, Err(crate::proxy::PreflightError::NonRetryable(_))),
+        "{refused:?}"
+    );
     proxy.register_mcp_test_override("127.0.0.1", 443, upstream.address().to_owned());
-    crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &cancel).await.expect("preflight");
+    crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &cancel)
+        .await
+        .expect("preflight");
 }
 
 #[tokio::test]
 async fn legacy_sse_endpoint_rewrite_and_message_forward() {
     let upstream = MockServer::start().await;
     Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_raw("event: endpoint\ndata: /messages?session=abc\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n", "text/event-stream")).mount(&upstream).await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}))).mount(&upstream).await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}})),
+        )
+        .mount(&upstream)
+        .await;
     let (_p, _g, s) = start_mcp(&upstream, McpTransport::Sse);
     let (status, body) = socket_request(s.path(), "GET", "/mcp/github", "", &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("/mcp/github/messages/"), "{body}");
     assert!(!body.contains("sampling"), "{body}");
     // Extract token and POST a tools/list through it.
-    let token = body.split("/mcp/github/messages/").nth(1).and_then(|r| r.split_whitespace().next()).expect("token").trim();
+    let token = body
+        .split("/mcp/github/messages/")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .expect("token")
+        .trim();
     assert_ne!(token, "");
-    let (status, body) = socket_request(s.path(), "POST", &format!("/mcp/github/messages/{token}"), r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &[]).await;
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        &format!("/mcp/github/messages/{token}"),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("\"ok\":true"), "{body}");
-    let (status, _) = socket_request(s.path(), "POST", "/mcp/github/messages/deadbeefdeadbeefdeadbeefdeadbeef", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &[]).await;
+    let (status, _) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github/messages/deadbeefdeadbeefdeadbeefdeadbeef",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -124,7 +226,8 @@ async fn legacy_sse_endpoint_rewrite_and_message_forward() {
 async fn production_resolver_rejects_loopback() {
     use reqwest::dns::Resolve as _;
     use std::str::FromStr as _;
-    let resolver = crate::proxy::PinnedEgressResolver::new(crate::proxy::EgressNetworkPolicy::default());
+    let resolver =
+        crate::proxy::PinnedEgressResolver::new(crate::proxy::EgressNetworkPolicy::default());
     let name = reqwest::dns::Name::from_str("127.0.0.1").expect("name");
     assert!(resolver.resolve(name).await.is_err());
     // test-support overrides pin exact host, production has none (above).
@@ -133,18 +236,38 @@ async fn production_resolver_rejects_loopback() {
 #[tokio::test]
 async fn caps_and_deadline_bound_a_stalled_upstream() {
     let upstream = MockServer::start().await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30))).mount(&upstream).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&upstream)
+        .await;
     let limits = GrantLimits {
-        mcp: McpLimits { max_requests: 1, max_concurrent: 1, response_timeout: Duration::from_millis(500), ..McpLimits::default() },
+        mcp: McpLimits {
+            max_requests: 1,
+            max_concurrent: 1,
+            response_timeout: Duration::from_millis(500),
+            ..McpLimits::default()
+        },
         ..GrantLimits::default()
     };
     let (_p, _g, s) = start_mcp_with(&upstream, McpTransport::Http, limits);
-    let call = || socket_request(s.path(), "POST", "/mcp/github", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, &[]);
+    let call = || {
+        socket_request(
+            s.path(),
+            "POST",
+            "/mcp/github",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            &[],
+        )
+    };
     let (stalled, refused) = tokio::join!(call(), async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         call().await
     });
-    assert!(refused.1.contains("concurrent MCP requests"), "{}", refused.1);
+    assert!(
+        refused.1.contains("concurrent MCP requests"),
+        "{}",
+        refused.1
+    );
     assert_eq!(stalled.0, StatusCode::GATEWAY_TIMEOUT, "{}", stalled.1);
     let (status, body) = call().await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -154,9 +277,18 @@ async fn caps_and_deadline_bound_a_stalled_upstream() {
 #[tokio::test]
 async fn mixed_batch_answered_over_sse_keeps_local_denials() {
     let upstream = MockServer::start().await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_raw("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n", "text/event-stream")).mount(&upstream).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+            "text/event-stream",
+        ))
+        .mount(&upstream)
+        .await;
     let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
     let (status, body) = socket_request(s.path(), "POST", "/mcp/github", r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"prompts/get"}]"#, &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("-32601") && body.contains("\"id\":1"), "{body}");
+    assert!(
+        body.contains("-32601") && body.contains("\"id\":1"),
+        "{body}"
+    );
 }

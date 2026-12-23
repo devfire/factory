@@ -2,10 +2,9 @@ use super::*;
 
 #[tokio::test]
 async fn script_json_escapes_and_csrf_validate_endpoints_work() {
-    let safe = ui::SafeScriptJson::from_value(
-        &serde_json::json!({ "s": "</script>\u{2028}\u{2029}" }),
-    )
-    .unwrap();
+    let safe =
+        ui::SafeScriptJson::from_value(&serde_json::json!({ "s": "</script>\u{2028}\u{2029}" }))
+            .unwrap();
     assert!(
         !safe.as_str().contains("</")
             && !safe.as_str().contains('\u{2028}')
