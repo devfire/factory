@@ -1,3 +1,4 @@
+use super::limits::SandboxLimits;
 use crate::forge::HttpForgeBroker;
 use crate::proxy::{EgressHost, GrantLimits, Provider, ProviderConfig};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,8 @@ pub struct BubblewrapConfig {
     /// discovered or mounted, so host credentials and other tenants'
     /// cached sources cannot leak into a sandbox.
     pub toolchain_dir: Option<PathBuf>,
+    /// Memory, process-count and CPU limits for each sandbox.
+    pub resource_limits: SandboxLimits,
 }
 
 impl Default for BubblewrapConfig {
@@ -63,6 +66,7 @@ impl Default for BubblewrapConfig {
             proxy_grant_limits: GrantLimits::default(),
             forge: None,
             toolchain_dir: None,
+            resource_limits: SandboxLimits::default(),
         }
     }
 }

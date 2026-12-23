@@ -10,7 +10,9 @@ use factory_core::llm_provider::CredentialSource;
 use factory_core::mcp_oauth::McpOperatorConfig;
 use factory_core::ports::SystemClock;
 use factory_core::worker::{Worker, WorkerConfig};
-use factory_harness::{BubblewrapConfig, BubblewrapRunner, HttpForgeBroker, ProviderConfig};
+use factory_harness::{
+    BubblewrapConfig, BubblewrapRunner, HttpForgeBroker, ProviderConfig, SandboxLimits,
+};
 use factory_store_pg::PgStore;
 use secrecy::{ExposeSecret, SecretString};
 use tokio_util::sync::CancellationToken;
@@ -136,6 +138,7 @@ pub(super) fn build_worker(
     store: Arc<PgStore>,
     clock: Arc<SystemClock>,
     dev_loopback: bool,
+    resource_limits: SandboxLimits,
 ) -> Result<(Worker, WorkerId)> {
     let wid_raw = opts
         .worker_id
@@ -149,6 +152,7 @@ pub(super) fn build_worker(
         proxy_providers: Some(llm.proxy_providers),
         forge: configure_forge_broker()?,
         provider_hosted_tools: opts.provider_hosted_tools,
+        resource_limits,
         ..BubblewrapConfig::default()
     };
     if let Some(omp) = opts.omp_bin {
@@ -286,9 +290,10 @@ pub(crate) async fn run_worker(
     auto_migrate: bool,
     opts: WorkerArgs,
 ) -> Result<()> {
+    let limits = opts.sandbox_limits.resolve().await?;
     let store = connect_pg_store(database_url, auto_migrate).await?;
     let drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs.get());
-    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false)?;
+    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, limits)?;
     let cancel = CancellationToken::new();
     spawn_shutdown_signal_listener(cancel.clone());
 

@@ -1,6 +1,7 @@
 mod capture;
 mod command;
 mod config;
+mod limits;
 mod nul;
 mod outcome;
 mod providers;
@@ -9,6 +10,7 @@ mod runner;
 mod session;
 
 pub use config::BubblewrapConfig;
+pub use limits::SandboxLimits;
 pub use runner::BubblewrapRunner;
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 use super::capture::{StdoutMode, run_bwrap_and_capture};
 use super::command::{SandboxPaths, build_bwrap_command, resolve_sandbox_command};
 use super::config::BubblewrapConfig;
-use super::outcome::{PostCapture, finish_after_capture, maybe_create_change_request};
+use super::outcome::{
+    PostCapture, finish_after_capture, maybe_create_change_request, provider_debits,
+};
 use super::providers::push_unique_secrets;
 use super::quota::DiskQuotaDirs;
 use super::{cancellable, launch_err, ws_err};
@@ -161,7 +163,7 @@ impl BubblewrapRunner {
             .setup_proxy_session(&req, &scratch_dir, deadline, &cancel)
             .await?;
         let skills_dir = (!req.skills.is_empty()).then(|| scratch_dir.join("skills"));
-        let mut cmd = build_bwrap_command(
+        let cmd = build_bwrap_command(
             &self.config,
             &req,
             &inner_argv,
@@ -176,6 +178,9 @@ impl BubblewrapRunner {
                 skills_dir: skills_dir.as_deref(),
             },
         );
+        let limits = self.config.resource_limits;
+        let limits_report = scratch_dir.join("limits");
+        let mut cmd = limits.wrap(cmd, &limits_report);
 
         let captured = run_bwrap_and_capture(
             &mut cmd,
@@ -190,6 +195,17 @@ impl BubblewrapRunner {
             },
         )
         .await?;
+        limits
+            .check(&limits_report, captured.exit_code, &captured.stderr)
+            .map_err(|e| {
+                e.with_observed_spend(
+                    captured.proxy_cost,
+                    provider_debits(
+                        captured.usage_snapshot.as_ref(),
+                        &session.scoped_connections,
+                    ),
+                )
+            })?;
         finish_after_capture(PostCapture {
             req: &req,
             workspace_dir: &workspace_dir,

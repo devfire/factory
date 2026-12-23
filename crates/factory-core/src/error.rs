@@ -181,6 +181,8 @@ pub enum HarnessErrorKind {
     ArtifactCollection { source: DomainError },
     #[error("harness output exceeded {max_bytes} bytes")]
     OutputTooLarge { max_bytes: usize },
+    #[error("sandbox exceeded its {resource} limit")]
+    ResourceLimitExceeded { resource: &'static str },
 }
 
 impl From<HarnessErrorKind> for HarnessError {
@@ -217,7 +219,8 @@ impl HarnessError {
             HarnessErrorKind::Timeout => true,
             HarnessErrorKind::Cancelled
             | HarnessErrorKind::ArtifactCollection { .. }
-            | HarnessErrorKind::OutputTooLarge { .. } => false,
+            | HarnessErrorKind::OutputTooLarge { .. }
+            | HarnessErrorKind::ResourceLimitExceeded { .. } => false,
         }
     }
 
