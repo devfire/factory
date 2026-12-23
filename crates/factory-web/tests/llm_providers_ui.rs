@@ -167,6 +167,7 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         OpenRouterEnrollment::new().expect("build enrollment"),
     )));
     let state = ApiState {
+        run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),

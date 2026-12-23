@@ -31,19 +31,19 @@ use factory_core::ids::{
     AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, TaskId, WorkerId,
 };
 use factory_core::model::{
-    ApprovalDecision, ApprovalRequest, AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd,
-    CreateRunRequest, IdempotentOutcome, RunEvent, TaskAttempt, WorkflowRun, WorkflowTask,
-    WorkspaceRevision,
+    ApprovalDecision, ApprovalRequest, ClaimedTask, CostUsd, CreateRunRequest, IdempotentOutcome,
+    RunEvent, TaskAttempt, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::{
-    CompleteTaskTransition, FailTaskTransition, RunStore, ScheduleRetryTransition, SweepReport,
+    CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, RunControlStore,
+    RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
 };
 use sqlx::PgPool;
 
 use crate::db::map_sqlx_err;
 pub use crate::events::{PG_EVENTS_CHANNEL, PgEventBus};
 
-/// PostgreSQL-backed implementation of `RunStore` and `ArtifactStore`.
+/// PostgreSQL-backed implementation of the run ports and `ArtifactStore`.
 #[derive(Debug, Clone)]
 pub struct PgStore {
     pool: PgPool,
@@ -104,7 +104,7 @@ impl PgStore {
 }
 
 #[async_trait]
-impl RunStore for PgStore {
+impl RunControlStore for PgStore {
     async fn create_run_idempotent(
         &self,
         auth: &AuthContext,
@@ -112,166 +112,8 @@ impl RunStore for PgStore {
         req: &CreateRunRequest,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        self.create_run_idempotent_impl(auth, idempotency_key, req, &[], &[], now)
+        self.create_run_idempotent_impl(auth, idempotency_key, req, now)
             .await
-    }
-
-    async fn create_run_idempotent_with_llm_providers(
-        &self,
-        auth: &AuthContext,
-        idempotency_key: &IdempotencyKey,
-        req: &CreateRunRequest,
-        llm_provider_ids: &[uuid::Uuid],
-        now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        self.create_run_idempotent_impl(auth, idempotency_key, req, llm_provider_ids, &[], now)
-            .await
-    }
-
-    async fn create_run_idempotent_with_attachments(
-        &self,
-        auth: &AuthContext,
-        idempotency_key: &IdempotencyKey,
-        req: &CreateRunRequest,
-        llm_provider_ids: &[uuid::Uuid],
-        mcp_server_ids: &[uuid::Uuid],
-        now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        self.create_run_idempotent_impl(
-            auth,
-            idempotency_key,
-            req,
-            llm_provider_ids,
-            mcp_server_ids,
-            now,
-        )
-        .await
-    }
-
-    async fn record_attempt_mcp_servers(
-        &self,
-        attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
-        servers: &[factory_core::mcp::ResolvedMcpServerRef],
-    ) -> Result<(), StoreError> {
-        self.record_attempt_mcp_servers_impl(attempt_id, task_id, lease_owner, lease_epoch, servers)
-            .await
-    }
-
-    async fn claim_next_task(
-        &self,
-        worker_id: &WorkerId,
-        lease_ttl: Duration,
-        now: DateTime<Utc>,
-    ) -> Result<Option<ClaimedTask>, StoreError> {
-        self.claim_next_task_impl(worker_id, lease_ttl, now).await
-    }
-
-    async fn renew_lease(
-        &self,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
-        lease_ttl: Duration,
-    ) -> Result<(), StoreError> {
-        self.renew_lease_impl(task_id, lease_owner, lease_epoch, lease_ttl)
-            .await
-    }
-
-    async fn record_attempt_started(
-        &self,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
-        external_id: &ExternalExecutionId,
-        now: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError> {
-        self.record_attempt_started_impl(task_id, lease_owner, lease_epoch, external_id, now)
-            .await
-    }
-
-    async fn record_attempt_skills(
-        &self,
-        attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
-        skills: &[factory_core::skill::ResolvedSkillRef],
-    ) -> Result<(), StoreError> {
-        self.record_attempt_skills_impl(attempt_id, task_id, lease_owner, lease_epoch, skills)
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn record_attempt_finished(
-        &self,
-        attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
-        status: AttemptStatus,
-        exit_code: Option<i32>,
-        error_kind: Option<AttemptErrorKind>,
-        llm_provider_id: Option<uuid::Uuid>,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        self.record_attempt_finished_impl(
-            attempt_id,
-            task_id,
-            lease_owner,
-            lease_epoch,
-            status,
-            exit_code,
-            error_kind,
-            llm_provider_id,
-            now,
-        )
-        .await
-    }
-
-    async fn record_attempt_spend(
-        &self,
-        attempt_id: AttemptId,
-        cost_usd: CostUsd,
-        llm_debits: &[(uuid::Uuid, CostUsd)],
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        self.record_attempt_spend_impl(attempt_id, cost_usd, llm_debits, now)
-            .await
-    }
-
-    async fn complete_task_fenced(
-        &self,
-        transition: CompleteTaskTransition,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        self.complete_task_fenced_impl(transition, now).await
-    }
-
-    async fn fail_task_fenced(
-        &self,
-        failure: FailTaskTransition,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        self.fail_task_fenced_impl(failure, now).await
-    }
-
-    async fn schedule_retry_fenced(
-        &self,
-        retry: ScheduleRetryTransition,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        self.schedule_retry_fenced_impl(retry, now).await
-    }
-
-    async fn sweep_maintenance(
-        &self,
-        now: DateTime<Utc>,
-        batch_limit: u32,
-    ) -> Result<SweepReport, StoreError> {
-        self.sweep_maintenance_impl(now, batch_limit).await
     }
 
     async fn decide_approval_idempotent(
@@ -285,7 +127,10 @@ impl RunStore for PgStore {
         self.decide_approval_idempotent_impl(auth, idempotency_key, run_id, decision, now)
             .await
     }
+}
 
+#[async_trait]
+impl RunQueryStore for PgStore {
     async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
         self.get_run_impl(auth, run_id).await
     }
@@ -339,5 +184,115 @@ impl RunStore for PgStore {
         revision_id: RevisionId,
     ) -> Result<WorkspaceRevision, StoreError> {
         self.get_revision_impl(auth, revision_id).await
+    }
+}
+
+#[async_trait]
+impl RunWorkerStore for PgStore {
+    async fn claim_next_task(
+        &self,
+        worker_id: &WorkerId,
+        lease_ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ClaimedTask>, StoreError> {
+        self.claim_next_task_impl(worker_id, lease_ttl, now).await
+    }
+
+    async fn renew_lease(
+        &self,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        lease_ttl: Duration,
+    ) -> Result<(), StoreError> {
+        self.renew_lease_impl(task_id, lease_owner, lease_epoch, lease_ttl)
+            .await
+    }
+
+    async fn record_attempt_started(
+        &self,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        external_id: &ExternalExecutionId,
+        now: DateTime<Utc>,
+    ) -> Result<TaskAttempt, StoreError> {
+        self.record_attempt_started_impl(task_id, lease_owner, lease_epoch, external_id, now)
+            .await
+    }
+
+    async fn record_attempt_finished(
+        &self,
+        finish: FinishAttemptRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.record_attempt_finished_impl(finish, now).await
+    }
+
+    async fn record_attempt_skills(
+        &self,
+        attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        skills: &[factory_core::skill::ResolvedSkillRef],
+    ) -> Result<(), StoreError> {
+        self.record_attempt_skills_impl(attempt_id, task_id, lease_owner, lease_epoch, skills)
+            .await
+    }
+
+    async fn record_attempt_mcp_servers(
+        &self,
+        attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        servers: &[factory_core::mcp::ResolvedMcpServerRef],
+    ) -> Result<(), StoreError> {
+        self.record_attempt_mcp_servers_impl(attempt_id, task_id, lease_owner, lease_epoch, servers)
+            .await
+    }
+
+    async fn record_attempt_spend(
+        &self,
+        attempt_id: AttemptId,
+        cost_usd: CostUsd,
+        llm_debits: &[(uuid::Uuid, CostUsd)],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.record_attempt_spend_impl(attempt_id, cost_usd, llm_debits, now)
+            .await
+    }
+
+    async fn complete_task_fenced(
+        &self,
+        transition: CompleteTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.complete_task_fenced_impl(transition, now).await
+    }
+
+    async fn fail_task_fenced(
+        &self,
+        failure: FailTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.fail_task_fenced_impl(failure, now).await
+    }
+
+    async fn schedule_retry_fenced(
+        &self,
+        retry: ScheduleRetryTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.schedule_retry_fenced_impl(retry, now).await
+    }
+
+    async fn sweep_maintenance(
+        &self,
+        now: DateTime<Utc>,
+        batch_limit: u32,
+    ) -> Result<SweepReport, StoreError> {
+        self.sweep_maintenance_impl(now, batch_limit).await
     }
 }

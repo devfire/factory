@@ -440,7 +440,11 @@ impl IdentityStore for InMemoryIdentityStore {
             .values_mut()
             .find(|d| d.user_code == user_code)
         {
-            Some(rec) if rec.consumed_at.is_none() && rec.expires_at > now => {
+            Some(rec)
+                if rec.consumed_at.is_none()
+                    && rec.authorized_at.is_none()
+                    && rec.expires_at > now =>
+            {
                 rec.authorized_at = Some(now);
                 rec.user_id = Some(user_id);
                 rec.tenant_id = Some(tenant_id);
@@ -701,3 +705,6 @@ impl InMemoryIdentityStore {
         user_id
     }
 }
+
+#[cfg(test)]
+mod tests;

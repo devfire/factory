@@ -104,6 +104,7 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
         )),
     );
     let state = ApiState {
+        run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),

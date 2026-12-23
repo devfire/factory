@@ -20,7 +20,8 @@ use factory_core::model::{
     CreateRunRequest, CreateWorkflowRequest, RunLimits, RunStatus, RunWorkflowSource,
 };
 use factory_core::ports::{
-    Clock, CompleteTaskTransition, LeaseFence, NextRunAction, RunStore, WorkflowStore,
+    Clock, CompleteTaskTransition, LeaseFence, NextRunAction, RunControlStore, RunWorkerStore,
+    WorkflowStore,
 };
 use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::SecretString;
@@ -136,6 +137,7 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         .await
         .unwrap();
     let state = ApiState {
+        run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
@@ -245,6 +247,8 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
                 prompt: "live push test".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
             FixedClock.now(),
         )

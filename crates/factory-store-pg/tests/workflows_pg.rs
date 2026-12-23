@@ -8,7 +8,7 @@ use factory_core::model::{
     CreateRunRequest, CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
     NodePosition, RunLimits, RunWorkflowSource, UpdateWorkflowMetadataRequest, WorkflowLayout,
 };
-use factory_core::ports::{RunStore, WorkflowStore};
+use factory_core::ports::{PutArtifactRequest, RunControlStore, RunQueryStore, WorkflowStore};
 use factory_store_pg::PgStore;
 
 /// Seeded legacy-tenant auth: inserts the user row the actor FKs require.
@@ -223,6 +223,8 @@ async fn archive_preserves_lineage_blocks_mutations_and_frees_name(pool: PgPool)
         prompt: "go".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
     let run_key = IdempotencyKey::parse("a-run-1").unwrap();
     let run = store
@@ -400,6 +402,8 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
         prompt: "go".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
     let run = store
         .create_run_idempotent(
@@ -415,11 +419,13 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
     let artifact = store
         .put_artifact(
             &alice,
-            run.id,
-            task_id,
-            RelativeArtifactPath::parse("plan.md").unwrap(),
-            "text/markdown",
-            b"# Plan".to_vec(),
+            PutArtifactRequest {
+                run_id: run.id,
+                task_id,
+                logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
+                content_type: "text/markdown".to_owned(),
+                body: b"# Plan".to_vec(),
+            },
             t0,
         )
         .await
@@ -523,6 +529,8 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
         prompt: "go".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
     assert!(matches!(
         store

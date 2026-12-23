@@ -158,6 +158,7 @@ fn build_http_router(
         );
     }
     let state = ApiState {
+        run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),

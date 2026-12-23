@@ -96,13 +96,13 @@ mod tests {
     use super::*;
     use crate::ids::ExternalExecutionId;
     use crate::model::HarnessCommand;
-    use crate::test_support::{StubArtifactStore, StubRunStore, test_claimed_task};
+    use crate::test_support::{StubArtifactStore, StubRunQueryStore, test_claimed_task};
     use chrono::Utc;
     use std::collections::BTreeMap;
     use std::time::Duration;
 
     struct DummyStore;
-    impl StubRunStore for DummyStore {}
+    impl StubRunQueryStore for DummyStore {}
     impl StubArtifactStore for DummyStore {}
 
     #[tokio::test]

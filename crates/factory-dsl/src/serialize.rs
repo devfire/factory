@@ -2,7 +2,7 @@ use crate::ast::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_PLAN_ARTIFACT, DEFAULT_RETRY_BACKOFF_RATE,
     DEFAULT_RETRY_INITIAL_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_SECS, WorkflowDef,
 };
-use crate::error::DslError;
+use crate::error::{DslError, JsonError};
 use crate::parser::MAX_WORKFLOW_YAML_BYTES;
 use serde_json::{Map, Value};
 
@@ -21,7 +21,8 @@ use serde_json::{Map, Value};
 /// [`DslError::YamlSerialize`] if YAML emission fails, or
 /// [`DslError::InputTooLarge`] if the output exceeds [`MAX_WORKFLOW_YAML_BYTES`].
 pub fn to_yaml(def: &WorkflowDef) -> Result<String, DslError> {
-    let mut value = serde_json::to_value(def)?;
+    let mut value = serde_json::to_value(def)
+        .map_err(|err| DslError::CanonicalSerialize(JsonError::new(err)))?;
     prune_workflow(&mut value);
     let yaml =
         serde_saphyr::to_string(&value).map_err(|err| DslError::YamlSerialize(err.to_string()))?;

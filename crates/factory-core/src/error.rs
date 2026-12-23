@@ -42,7 +42,7 @@ pub struct ParseEnumError {
     pub value: String,
 }
 
-/// Persistence and coordination errors returned by `RunStore` and `ArtifactStore`.
+/// Persistence and coordination errors returned by the run ports and `ArtifactStore`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StoreError {

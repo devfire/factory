@@ -3,7 +3,7 @@
 use chrono::{TimeZone, Utc};
 use factory_core::ids::{IdempotencyKey, WorkerId};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::RunStore;
+use factory_core::ports::{RunControlStore, RunWorkerStore};
 use factory_store_pg::PgStore;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -28,6 +28,8 @@ async fn pg_undecodable_oldest_task_is_quarantined_and_next_is_claimed(pool: PgP
         prompt: "Build feature".to_owned(),
         verify_command: vec!["true".to_owned()],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
     let mut runs = Vec::new();
     for (offset, key) in [(0, "bad"), (1, "good")] {

@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::{DomainError, StoreError};
 use factory_core::identity::AuthContext;
-use factory_core::ids::{ArtifactId, RelativeArtifactPath, RunId, TaskId};
+use factory_core::ids::{ArtifactId, RunId, TaskId};
 use factory_core::model::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES};
-use factory_core::ports::{ArtifactStore, NewArtifact};
+use factory_core::ports::{ArtifactStore, NewArtifact, PutArtifactRequest};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -80,13 +80,16 @@ impl ArtifactStore for PgStore {
     async fn put_artifact(
         &self,
         auth: &AuthContext,
-        run_id: RunId,
-        task_id: TaskId,
-        logical_path: RelativeArtifactPath,
-        content_type: &str,
-        body: Vec<u8>,
+        artifact: PutArtifactRequest,
         now: DateTime<Utc>,
     ) -> Result<Artifact, StoreError> {
+        let PutArtifactRequest {
+            run_id,
+            task_id,
+            logical_path,
+            content_type,
+            body,
+        } = artifact;
         let staged = NewArtifact::new(logical_path, content_type, body)?;
         // The run must belong to the caller's tenant.
         let owned: Option<Uuid> =

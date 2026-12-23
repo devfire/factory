@@ -96,8 +96,10 @@ impl InMemoryLoopStore {
     }
 }
 
+impl StubRunQueryStore for InMemoryLoopStore {}
+
 #[async_trait]
-impl StubRunStore for InMemoryLoopStore {
+impl StubRunWorkerStore for InMemoryLoopStore {
     async fn claim_next_task(
         &self,
         worker_id: &WorkerId,
@@ -167,14 +169,7 @@ impl StubRunStore for InMemoryLoopStore {
 
     async fn record_attempt_finished(
         &self,
-        _: AttemptId,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
-        _: AttemptStatus,
-        _: Option<i32>,
-        _: Option<AttemptErrorKind>,
-        _: Option<uuid::Uuid>,
+        _: FinishAttemptRequest,
         _: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         Ok(())

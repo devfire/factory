@@ -1,17 +1,16 @@
 use crate::error::StoreError;
 use crate::identity::AuthContext;
 use crate::ids::{
-    ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RelativeArtifactPath,
-    RevisionId, RunId, Sha256Hex, StateName, TaskId, WorkerId,
+    ArtifactId, AttemptId, ExternalExecutionId, LeaseEpoch, RevisionId, RunId, Sha256Hex,
+    StateName, TaskId, WorkerId,
 };
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, AttemptErrorKind, AttemptStatus,
-    ClaimedTask, CostUsd, CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, RunEvent,
+    ApprovalRequest, Artifact, ArtifactSummary, ClaimedTask, CostUsd, IdempotencyPolicy, RunEvent,
     RunLimits, RunStatus, TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use crate::ports::{
-    ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, RunStore,
-    ScheduleRetryTransition, SweepReport,
+    ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest,
+    PutArtifactRequest, RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -124,105 +123,9 @@ macro_rules! define_stub_trait {
 }
 
 define_stub_trait! {
-    /// Delegating [`RunStore`] test stub: implement only the methods a test exercises;
+    /// Delegating [`RunQueryStore`] test stub: implement only the methods a test exercises;
     /// every other method panics with `unimplemented!`.
-    pub trait StubRunStore for RunStore {
-        async fn create_run_idempotent(
-            &self,
-            auth: &AuthContext,
-            idempotency_key: &IdempotencyKey,
-            req: &CreateRunRequest,
-            now: DateTime<Utc>,
-        ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError>;
-
-        async fn claim_next_task(
-            &self,
-            worker_id: &WorkerId,
-            lease_ttl: Duration,
-            now: DateTime<Utc>,
-        ) -> Result<Option<ClaimedTask>, StoreError>;
-
-        async fn renew_lease(
-            &self,
-            task_id: TaskId,
-            lease_owner: &WorkerId,
-            lease_epoch: LeaseEpoch,
-            lease_ttl: Duration,
-        ) -> Result<(), StoreError>;
-
-        async fn record_attempt_skills(
-            &self,
-            attempt_id: crate::ids::AttemptId,
-            task_id: TaskId,
-            lease_owner: &WorkerId,
-            lease_epoch: LeaseEpoch,
-            skills: &[crate::skill::ResolvedSkillRef],
-        ) -> Result<(), StoreError>;
-
-        async fn record_attempt_started(
-            &self,
-            task_id: TaskId,
-            lease_owner: &WorkerId,
-            lease_epoch: LeaseEpoch,
-            external_id: &ExternalExecutionId,
-            now: DateTime<Utc>,
-        ) -> Result<TaskAttempt, StoreError>;
-
-        async fn record_attempt_spend(
-            &self,
-            attempt_id: AttemptId,
-            cost_usd: CostUsd,
-            llm_debits: &[(uuid::Uuid, CostUsd)],
-            now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
-
-        #[allow(clippy::too_many_arguments)]
-        async fn record_attempt_finished(
-            &self,
-            attempt_id: AttemptId,
-            task_id: TaskId,
-            lease_owner: &WorkerId,
-            lease_epoch: LeaseEpoch,
-            status: AttemptStatus,
-            exit_code: Option<i32>,
-            error_kind: Option<AttemptErrorKind>,
-            llm_provider_id: Option<uuid::Uuid>,
-            now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
-
-        async fn complete_task_fenced(
-            &self,
-            transition: CompleteTaskTransition,
-            now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
-
-        async fn fail_task_fenced(
-            &self,
-            failure: FailTaskTransition,
-            now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
-
-        async fn schedule_retry_fenced(
-            &self,
-            retry: ScheduleRetryTransition,
-            now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
-
-        async fn sweep_maintenance(
-            &self,
-            now: DateTime<Utc>,
-            batch_limit: u32,
-        ) -> Result<SweepReport, StoreError>;
-
-        async fn decide_approval_idempotent(
-            &self,
-            auth: &AuthContext,
-            idempotency_key: &IdempotencyKey,
-            run_id: RunId,
-            decision: &ApprovalDecision,
-            now: DateTime<Utc>,
-        ) -> Result<ApprovalRequest, StoreError>;
-
+    pub trait StubRunQueryStore for RunQueryStore {
         async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError>;
 
         async fn list_runs(&self, auth: &AuthContext, limit: u32) -> Result<Vec<WorkflowRun>, StoreError>;
@@ -252,18 +155,90 @@ define_stub_trait! {
 }
 
 define_stub_trait! {
+    /// Delegating [`RunWorkerStore`] test stub: implement only the methods a test exercises;
+    /// every other method panics with `unimplemented!`.
+    pub trait StubRunWorkerStore for RunWorkerStore {
+        async fn claim_next_task(
+            &self,
+            worker_id: &WorkerId,
+            lease_ttl: Duration,
+            now: DateTime<Utc>,
+        ) -> Result<Option<ClaimedTask>, StoreError>;
+
+        async fn renew_lease(
+            &self,
+            task_id: TaskId,
+            lease_owner: &WorkerId,
+            lease_epoch: LeaseEpoch,
+            lease_ttl: Duration,
+        ) -> Result<(), StoreError>;
+
+        async fn record_attempt_skills(
+            &self,
+            attempt_id: AttemptId,
+            task_id: TaskId,
+            lease_owner: &WorkerId,
+            lease_epoch: LeaseEpoch,
+            skills: &[crate::skill::ResolvedSkillRef],
+        ) -> Result<(), StoreError>;
+
+        async fn record_attempt_started(
+            &self,
+            task_id: TaskId,
+            lease_owner: &WorkerId,
+            lease_epoch: LeaseEpoch,
+            external_id: &ExternalExecutionId,
+            now: DateTime<Utc>,
+        ) -> Result<TaskAttempt, StoreError>;
+
+        async fn record_attempt_spend(
+            &self,
+            attempt_id: AttemptId,
+            cost_usd: CostUsd,
+            llm_debits: &[(uuid::Uuid, CostUsd)],
+            now: DateTime<Utc>,
+        ) -> Result<(), StoreError>;
+
+        async fn record_attempt_finished(
+            &self,
+            finish: FinishAttemptRequest,
+            now: DateTime<Utc>,
+        ) -> Result<(), StoreError>;
+
+        async fn complete_task_fenced(
+            &self,
+            transition: CompleteTaskTransition,
+            now: DateTime<Utc>,
+        ) -> Result<(), StoreError>;
+
+        async fn fail_task_fenced(
+            &self,
+            failure: FailTaskTransition,
+            now: DateTime<Utc>,
+        ) -> Result<(), StoreError>;
+
+        async fn schedule_retry_fenced(
+            &self,
+            retry: ScheduleRetryTransition,
+            now: DateTime<Utc>,
+        ) -> Result<(), StoreError>;
+
+        async fn sweep_maintenance(
+            &self,
+            now: DateTime<Utc>,
+            batch_limit: u32,
+        ) -> Result<SweepReport, StoreError>;
+    }
+}
+
+define_stub_trait! {
     /// Delegating [`ArtifactStore`] test stub: implement only the methods a test exercises;
     /// every other method panics with `unimplemented!`.
     pub trait StubArtifactStore for ArtifactStore {
-        #[allow(clippy::too_many_arguments)]
         async fn put_artifact(
             &self,
             auth: &AuthContext,
-            run_id: RunId,
-            task_id: TaskId,
-            logical_path: RelativeArtifactPath,
-            content_type: &str,
-            body: Vec<u8>,
+            artifact: PutArtifactRequest,
             now: DateTime<Utc>,
         ) -> Result<Artifact, StoreError>;
 

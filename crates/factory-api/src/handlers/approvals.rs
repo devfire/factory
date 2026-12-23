@@ -108,7 +108,7 @@ pub async fn decide_approval(
     let _ = state.run_store.get_run(&auth, id).await?;
 
     let approval = state
-        .run_store
+        .run_control
         .decide_approval_idempotent(&auth, &key, id, &decision, state.clock.now())
         .await?;
 

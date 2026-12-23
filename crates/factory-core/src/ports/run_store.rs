@@ -1,0 +1,118 @@
+//! Run ports for the request plane: control-plane writes and read queries.
+
+use crate::error::StoreError;
+use crate::identity::AuthContext;
+use crate::ids::{IdempotencyKey, RevisionId, RunId};
+use crate::model::{
+    ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, WorkflowRun,
+    WorkflowTask, WorkspaceRevision,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+/// Maximum number of events returned by a single `RunQueryStore::list_events` query.
+///
+/// Set to `501` so callers with a max public page size of `500` can request `limit + 1`
+/// and accurately determine `has_more` even when `limit == 500`.
+pub const MAX_EVENTS_PAGE_QUERY: u32 = 501;
+
+/// Control-plane port: the user-initiated run writes.
+#[async_trait]
+pub trait RunControlStore: Send + Sync + 'static {
+    /// Atomically creates a workflow run and its initial `DraftPlan` task under
+    /// `(create_run:{tenant_id}:{user_id}, idempotency_key)`.
+    ///
+    /// Inline-run LLM provider and MCP server attachments on `req` are
+    /// persisted in the same transaction; implementations must reject a
+    /// request whose attachments they cannot persist.
+    async fn create_run_idempotent(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        req: &CreateRunRequest,
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError>;
+
+    /// Atomically resolves a pending approval gate under
+    /// `(approval:{tenant_id}:{user_id}:{run_id}, key)` and schedules either
+    /// `Implement` (on approve) or a new `DraftPlan` visit with feedback
+    /// (on reject). A run outside `auth.tenant_id` behaves as if it did
+    /// not exist.
+    async fn decide_approval_idempotent(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        run_id: RunId,
+        decision: &ApprovalDecision,
+        now: DateTime<Utc>,
+    ) -> Result<ApprovalRequest, StoreError>;
+}
+
+/// Tenant-scoped run read port.
+#[async_trait]
+pub trait RunQueryStore: Send + Sync + 'static {
+    async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError>;
+
+    async fn list_runs(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError>;
+
+    /// Counts distinct `workflow_sha256` values among the tenant's newest
+    /// `limit` runs whose `workflow_id IS NULL` (inline snapshots), without
+    /// loading full runs — in particular without `workflow_yaml`/`prompt`.
+    /// This is the lightweight counterpart to scanning [`Self::list_runs`]
+    /// for the workflows-page snapshot count, which SSE polling otherwise
+    /// repeats per tick per connected client.
+    ///
+    /// The default implementation derives the count from `list_runs` for
+    /// stores without a dedicated query; the PostgreSQL store overrides it
+    /// with a `COUNT(DISTINCT ...)` over a bounded subquery.
+    async fn count_distinct_inline_snapshot_shas(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let runs = self.list_runs(auth, limit).await?;
+        let distinct = runs
+            .iter()
+            .filter(|r| r.workflow_id.is_none())
+            .map(|r| r.workflow_sha256.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        Ok(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
+    }
+
+    async fn list_tasks(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<WorkflowTask>, StoreError>;
+
+    async fn get_latest_approval(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Option<ApprovalRequest>, StoreError>;
+
+    /// Lists append-only run events strictly after `after_seq`, bounded to `1..=MAX_EVENTS_PAGE_QUERY`.
+    ///
+    /// `seq` is a per-run counter allocated in commit order (see
+    /// `workflow_runs.next_event_seq` in `factory-store-pg`): a poller that
+    /// advances its cursor to the highest seq it has seen can never skip an
+    /// event that commits later, and a rolled-back writer leaves no gap.
+    async fn list_events(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<RunEvent>, StoreError>;
+
+    /// Fetches a workspace revision owned by a run in `auth.tenant_id`.
+    async fn get_revision(
+        &self,
+        auth: &AuthContext,
+        revision_id: RevisionId,
+    ) -> Result<WorkspaceRevision, StoreError>;
+}

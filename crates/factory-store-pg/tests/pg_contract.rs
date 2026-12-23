@@ -11,7 +11,8 @@ use factory_core::model::{
     RunStatus, RunWorkflowSource,
 };
 use factory_core::ports::{
-    ArtifactStore, CompleteTaskTransition, LeaseFence, NextRunAction, RunStore,
+    ArtifactStore, CompleteTaskTransition, FinishAttemptRequest, LeaseFence, NextRunAction,
+    PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore,
 };
 use factory_store_pg::PgStore;
 
@@ -41,6 +42,8 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
         prompt: "Build feature".to_owned(),
         verify_command: vec!["cargo".to_owned(), "test".to_owned()],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
 
     // Idempotent create returns identical run on retry and conflicts on changed payload.
@@ -104,11 +107,13 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     let artifact = store
         .put_artifact(
             &auth,
-            run.id,
-            claimed.task.id,
-            RelativeArtifactPath::parse("plan.md").unwrap(),
-            "text/markdown",
-            b"# Initial Plan\nStep 1".to_vec(),
+            PutArtifactRequest {
+                run_id: run.id,
+                task_id: claimed.task.id,
+                logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
+                content_type: "text/markdown".to_owned(),
+                body: b"# Initial Plan\nStep 1".to_vec(),
+            },
             now,
         )
         .await
@@ -254,6 +259,8 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
             t0,
         )
@@ -288,14 +295,19 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
     // overwrite the recorded `lease_expired` outcome.
     let stale = store
         .record_attempt_finished(
-            attempt.id,
-            claimed.task.id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
-            factory_core::model::AttemptStatus::Completed,
-            Some(0),
-            None,
-            None,
+            FinishAttemptRequest {
+                attempt_id: attempt.id,
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: claimed.task.id,
+                    lease_owner: claimed.lease_owner.clone(),
+                    lease_epoch: claimed.lease_epoch,
+                },
+                status: factory_core::model::AttemptStatus::Completed,
+                exit_code: Some(0),
+                error_kind: None,
+                llm_provider_id: None,
+            },
             t0,
         )
         .await
@@ -337,6 +349,8 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
             t0,
         )
@@ -346,11 +360,13 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
     let mismatched = store
         .put_artifact(
             &auth,
-            other.id,
-            claimed.task.id,
-            RelativeArtifactPath::parse("x.md").unwrap(),
-            "text/markdown",
-            b"x".to_vec(),
+            PutArtifactRequest {
+                run_id: other.id,
+                task_id: claimed.task.id,
+                logical_path: RelativeArtifactPath::parse("x.md").unwrap(),
+                content_type: "text/markdown".to_owned(),
+                body: b"x".to_vec(),
+            },
             t0,
         )
         .await
@@ -376,6 +392,8 @@ async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool
         prompt: "p".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
     let run1 = store
         .create_run_idempotent(
@@ -421,11 +439,13 @@ async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool
             store
                 .put_artifact(
                     &auth,
-                    run1.id,
-                    claimed.task.id,
-                    RelativeArtifactPath::parse(&format!("a{i}.md")).unwrap(),
-                    "text/markdown",
-                    b"x".to_vec(),
+                    PutArtifactRequest {
+                        run_id: run1.id,
+                        task_id: claimed.task.id,
+                        logical_path: RelativeArtifactPath::parse(&format!("a{i}.md")).unwrap(),
+                        content_type: "text/markdown".to_owned(),
+                        body: b"x".to_vec(),
+                    },
                     t0,
                 )
                 .await

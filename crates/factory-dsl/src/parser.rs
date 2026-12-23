@@ -1,5 +1,5 @@
 use crate::ast::WorkflowDef;
-use crate::error::DslError;
+use crate::error::{DslError, YamlError};
 use crate::validate::validate;
 use serde_saphyr::options::DuplicateKeyPolicy;
 use std::io::Read;
@@ -43,7 +43,8 @@ pub fn parse_str(yaml: &str) -> Result<WorkflowDef, DslError> {
             max_bytes: MAX_WORKFLOW_YAML_BYTES,
         });
     }
-    let def: WorkflowDef = serde_saphyr::from_str_with_options(yaml, workflow_parse_options())?;
+    let def: WorkflowDef = serde_saphyr::from_str_with_options(yaml, workflow_parse_options())
+        .map_err(|err| DslError::YamlParse(YamlError::new(err)))?;
     Ok(def)
 }
 

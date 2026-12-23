@@ -24,7 +24,7 @@ pub use choice::{eval_choice, eval_condition, resolve_path};
 pub use env::{
     MAX_ENV_KEY_LEN, MAX_ENV_VALUE_LEN, MAX_ENV_VARS, is_valid_env_name, is_valid_env_value,
 };
-pub use error::DslError;
+pub use error::{DslError, JsonError, YamlError};
 pub use hash::{canonical_json, canonical_sha256};
 pub use parser::{
     MAX_WORKFLOW_YAML_BYTES, parse_and_validate, parse_and_validate_existing,

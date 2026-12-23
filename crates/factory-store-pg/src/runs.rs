@@ -4,11 +4,12 @@ use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{IdempotencyKey, RevisionId, RunId, TaskId};
+use factory_core::ids::{CommitSha, IdempotencyKey, RevisionId, RunId, Sha256Hex, TaskId};
 use factory_core::model::{
-    CostUsd, CreateRunRequest, IdempotentOutcome, RunStatus, RunWorkflowSource, TaskStatus,
-    WorkflowRun,
+    CostUsd, CreateRunRequest, IdempotentOutcome, RunLimits, RunStatus, RunWorkflowSource,
+    TaskStatus, WorkflowRun,
 };
+use serde::Serialize;
 
 use crate::PgStore;
 use crate::db::{
@@ -18,6 +19,42 @@ use crate::db::{
 use crate::llm_providers::parse_llm_kind;
 use crate::workflow_rows::resolve_saved_workflow_tx;
 
+/// The request body as hashed into the idempotency fingerprint. The layout
+/// must not change: keys already recorded would replay as 409 conflicts.
+#[derive(Serialize)]
+struct FingerprintBody<'a> {
+    workflow: &'a RunWorkflowSource,
+    repo_url: &'a str,
+    base_commit_sha: &'a CommitSha,
+    prompt: &'a str,
+    verify_command: &'a [String],
+    limits: &'a RunLimits,
+}
+
+/// Fingerprints every field of `req`, attachment ids included: reusing a key
+/// with different providers/servers must be a 409 conflict, not a silent replay.
+fn run_fingerprint(req: &CreateRunRequest) -> Result<Sha256Hex, StoreError> {
+    let CreateRunRequest {
+        workflow,
+        repo_url,
+        base_commit_sha,
+        prompt,
+        verify_command,
+        limits,
+        llm_provider_ids,
+        mcp_server_ids,
+    } = req;
+    let body = FingerprintBody {
+        workflow,
+        repo_url,
+        base_commit_sha,
+        prompt,
+        verify_command,
+        limits,
+    };
+    fingerprint_json(&(body, llm_provider_ids, mcp_server_ids))
+}
+
 impl PgStore {
     // Cohesive single-transaction idempotent run creation; splitting it would fragment the atomic SQL flow.
     #[allow(clippy::too_many_lines)]
@@ -26,14 +63,12 @@ impl PgStore {
         auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
-        llm_provider_ids: &[uuid::Uuid],
-        mcp_server_ids: &[uuid::Uuid],
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
         let scope = format!("create_run:{}:{}", auth.tenant_id, auth.user_id);
-        // Include both id sets: reusing a key with different
-        // providers/servers must be a 409 conflict, not a silent replay.
-        let fingerprint = fingerprint_json(&(req, llm_provider_ids, mcp_server_ids))?;
+        let fingerprint = run_fingerprint(req)?;
+        let llm_provider_ids = req.llm_provider_ids.as_slice();
+        let mcp_server_ids = req.mcp_server_ids.as_slice();
         run_idempotent_tx(
             &self.pool,
             &scope,

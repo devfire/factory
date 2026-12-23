@@ -132,6 +132,7 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
             .unwrap(),
     ));
     let state = ApiState {
+        run_control: fixture.clone(),
         run_store: fixture.clone(),
         artifact_store: fixture,
         identity_store,

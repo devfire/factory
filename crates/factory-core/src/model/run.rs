@@ -85,6 +85,10 @@ pub struct CreateRunRequest {
     pub prompt: String,
     pub verify_command: Vec<String>,
     pub limits: RunLimits,
+    /// Tenant LLM connections attached to an inline run.
+    pub llm_provider_ids: Vec<uuid::Uuid>,
+    /// Tenant MCP servers attached to an inline run.
+    pub mcp_server_ids: Vec<uuid::Uuid>,
 }
 
 /// Durable schedulable task belonging to a workflow run.

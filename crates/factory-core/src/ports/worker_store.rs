@@ -1,0 +1,145 @@
+//! Worker-plane run port: task claims, leases, attempts, fenced transitions
+//! and maintenance sweeps.
+
+use super::{
+    CompleteTaskTransition, FailTaskTransition, LeaseFence, ScheduleRetryTransition, SweepReport,
+};
+use crate::error::StoreError;
+use crate::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, TaskId, WorkerId};
+use crate::model::{AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, TaskAttempt};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use std::time::Duration;
+
+/// Outcome of one attempt, fenced by the lease that ran it.
+#[derive(Debug, Clone)]
+pub struct FinishAttemptRequest {
+    pub attempt_id: AttemptId,
+    pub fence: LeaseFence,
+    pub status: AttemptStatus,
+    pub exit_code: Option<i32>,
+    pub error_kind: Option<AttemptErrorKind>,
+    /// Pinned LLM connection for single-provider grants (issue #52
+    /// Phase 2 spend-ledger attribution); `None` otherwise.
+    pub llm_provider_id: Option<uuid::Uuid>,
+}
+
+/// Worker-plane port: everything a worker writes while owning a task lease,
+/// plus the leaderless maintenance sweep.
+#[async_trait]
+pub trait RunWorkerStore: Send + Sync + 'static {
+    /// Atomically claims the next `Ready` task using `FOR UPDATE SKIP LOCKED`,
+    /// incrementing `lease_epoch` and setting `lease_expires_at`. The expiry
+    /// comes from the store's clock, never `now`, so worker skew cannot move it.
+    async fn claim_next_task(
+        &self,
+        worker_id: &WorkerId,
+        lease_ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ClaimedTask>, StoreError>;
+
+    /// Renews a task's lease if `(lease_owner, lease_epoch)` still match.
+    async fn renew_lease(
+        &self,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        lease_ttl: Duration,
+    ) -> Result<(), StoreError>;
+
+    /// Persists execution intent before launching an external harness.
+    ///
+    /// Implementations may commit a run/task failure before returning
+    /// `Err(StoreError::BudgetExceeded)` (the budget check and failure
+    /// commit are one transaction); callers must not retry the call as if
+    /// nothing was recorded.
+    async fn record_attempt_started(
+        &self,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        external_id: &ExternalExecutionId,
+        now: DateTime<Utc>,
+    ) -> Result<TaskAttempt, StoreError>;
+
+    /// Records the completion of a `TaskAttempt` only while the caller's lease
+    /// still holds the task and the attempt is still `running`; otherwise
+    /// returns `StoreError::StaleLease` without touching the attempt row.
+    async fn record_attempt_finished(
+        &self,
+        finish: FinishAttemptRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Records the resolved skills (`[{"name", "sha256"}]`) mounted for a
+    /// running attempt, fenced by `(lease_owner, lease_epoch)`. The
+    /// default implementation drops the audit record; durable stores
+    /// override it (the PG store persists `task_attempts.skills_json`).
+    async fn record_attempt_skills(
+        &self,
+        _attempt_id: AttemptId,
+        _task_id: TaskId,
+        _lease_owner: &WorkerId,
+        _lease_epoch: LeaseEpoch,
+        _skills: &[crate::skill::ResolvedSkillRef],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Records the resolved MCP servers granted to a running attempt,
+    /// fenced by `(lease_owner, lease_epoch)`. Default drops the audit
+    /// record (like [`Self::record_attempt_skills`]); durable stores override.
+    async fn record_attempt_mcp_servers(
+        &self,
+        _attempt_id: AttemptId,
+        _task_id: TaskId,
+        _lease_owner: &WorkerId,
+        _lease_epoch: LeaseEpoch,
+        _servers: &[crate::mcp::ResolvedMcpServerRef],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Adds observed spend to the attempt, its run and each LLM connection in
+    /// one transaction. Not lease-fenced (the money is spent whoever owns the
+    /// task now) and idempotent per attempt: repeat calls change nothing.
+    async fn record_attempt_spend(
+        &self,
+        attempt_id: AttemptId,
+        cost_usd: CostUsd,
+        llm_debits: &[(uuid::Uuid, CostUsd)],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Atomically commits a fenced task completion, optional output revision,
+    /// next task / approval gate / run finish, and appends `run_events`.
+    async fn complete_task_fenced(
+        &self,
+        transition: CompleteTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Atomically fails a fenced task and its run. `OutcomeUnknown` records
+    /// on the task that side effects may have happened; the run still fails,
+    /// as on lease expiry, for an operator to check and resubmit.
+    async fn fail_task_fenced(
+        &self,
+        failure: FailTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Atomically transitions a fenced running task to `RetryScheduled` with `next_run_at`.
+    async fn schedule_retry_fenced(
+        &self,
+        retry: ScheduleRetryTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Runs atomic maintenance sweeps (no leader election): reclaim expired leases, promote
+    /// due retries, expire pending approvals, and enforce `wall_clock_deadline_at`.
+    async fn sweep_maintenance(
+        &self,
+        now: DateTime<Utc>,
+        batch_limit: u32,
+    ) -> Result<SweepReport, StoreError>;
+}

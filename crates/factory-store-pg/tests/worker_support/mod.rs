@@ -7,7 +7,7 @@ use factory_core::model::{
     CostUsd, CreateRunRequest, HarnessCommand, HarnessRequest, RunLimits, RunWorkflowSource,
     TaskOutcome,
 };
-use factory_core::ports::{Clock, HarnessRunner, RunStore};
+use factory_core::ports::{Clock, HarnessRunner, RunWorkerStore};
 use factory_store_pg::PgStore;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -151,5 +151,7 @@ pub fn base_req(workflow_name: &str, workflow_yaml: &str) -> CreateRunRequest {
         prompt: "Add a health endpoint".to_owned(),
         verify_command: vec!["cargo".to_owned(), "test".to_owned()],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     }
 }

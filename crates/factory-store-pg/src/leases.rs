@@ -12,7 +12,7 @@ use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskI
 use factory_core::model::{
     AttemptErrorKind, AttemptStatus, RunLimits, RunStatus, TaskAttempt, TaskStatus,
 };
-use uuid::Uuid;
+use factory_core::ports::FinishAttemptRequest;
 
 use crate::PgStore;
 use crate::db::{
@@ -212,19 +212,19 @@ impl PgStore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn record_attempt_finished_impl(
         &self,
-        attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
-        status: AttemptStatus,
-        exit_code: Option<i32>,
-        error_kind: Option<AttemptErrorKind>,
-        llm_provider_id: Option<Uuid>,
+        finish: FinishAttemptRequest,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        let FinishAttemptRequest {
+            attempt_id,
+            fence,
+            status,
+            exit_code,
+            error_kind,
+            llm_provider_id,
+        } = finish;
         // Fenced on the live lease: a worker whose lease was reclaimed
         // (attempt already `lease_expired`, task re-claimed under a new
         // epoch) must not overwrite the recorded outcome.
@@ -242,17 +242,17 @@ impl PgStore {
         .bind(error_kind.map(AttemptErrorKind::as_db_str))
         .bind(now)
         .bind(attempt_id.as_uuid())
-        .bind(task_id.as_uuid())
-        .bind(lease_owner.as_str())
-        .bind(lease_epoch.as_i64())
+        .bind(fence.task_id.as_uuid())
+        .bind(fence.lease_owner.as_str())
+        .bind(fence.lease_epoch.as_i64())
         .bind(llm_provider_id)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
             return Err(StoreError::StaleLease {
-                task_id,
-                expected: lease_epoch,
+                task_id: fence.task_id,
+                expected: fence.lease_epoch,
             });
         }
         Ok(())

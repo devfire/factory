@@ -59,6 +59,7 @@ pub mod error;
 pub mod events;
 pub mod forge;
 pub mod identity;
+#[cfg(any(test, feature = "test-support"))]
 pub mod identity_memory;
 pub mod ids;
 pub mod llm_bedrock;

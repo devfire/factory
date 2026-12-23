@@ -338,7 +338,7 @@ pub async fn decide_approval(
         .map_err(|_| internal_error("failed to generate idempotency key"))?;
     let _ = state
         .api
-        .run_store
+        .run_control
         .decide_approval_idempotent(
             &auth,
             &key,

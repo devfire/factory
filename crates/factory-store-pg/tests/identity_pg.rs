@@ -7,7 +7,7 @@ use factory_core::identity::{
 use factory_core::ids::IdempotencyKey;
 use factory_core::ids::Sha256Hex;
 use factory_core::model::CreateWorkflowRequest;
-use factory_core::ports::{RunStore, WorkflowStore};
+use factory_core::ports::{RunWorkerStore, WorkflowStore};
 use factory_store_pg::PgStore;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::PgPool;

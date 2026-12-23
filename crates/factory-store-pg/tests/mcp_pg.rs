@@ -9,7 +9,7 @@ use factory_core::mcp::{
     StoreMcpOAuthTokens, WorkflowMcpBinding,
 };
 use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{RunStore, WorkflowStore};
+use factory_core::ports::{RunControlStore, WorkflowStore};
 use factory_store_pg::PgStore;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -50,7 +50,7 @@ async fn seed_workflow(store: &PgStore, auth: &AuthContext, key: &str, yaml: &st
     }, now()).await.unwrap().into_inner().workflow.id.as_uuid()
 }
 fn run_req(workflow: RunWorkflowSource) -> CreateRunRequest {
-    CreateRunRequest { workflow, repo_url: "https://github.com/org/repo.git".into(), base_commit_sha: factory_core::ids::CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(), prompt: "p".into(), verify_command: vec![], limits: RunLimits::default() }
+    CreateRunRequest { workflow, repo_url: "https://github.com/org/repo.git".into(), base_commit_sha: factory_core::ids::CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(), prompt: "p".into(), verify_command: vec![], limits: RunLimits::default(), llm_provider_ids: vec![], mcp_server_ids: vec![] }
 }
 const MCP_WF: &str = "version: \"1\"\nname: mcpwf\ndefault_max_output_bytes: 1048576\nstart_at: A\nstates:\n  A:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"x\", mcp_servers: [\"github\"] }\n    end: true\n";
 const MCP_WF_TOOL: &str = "version: \"1\"\nname: mcpwf2\ndefault_max_output_bytes: 1048576\nstart_at: A\nstates:\n  A:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"x\", mcp_servers: [{name: github, allowed_tools: [write]}] }\n    end: true\n";
@@ -160,11 +160,11 @@ async fn pg_mcp_run_snapshots_inline_gate_and_cascade(pool: PgPool) {
     assert_eq!(snaps[0].oauth_client_id.as_deref(), Some("cid"));
     assert_eq!(snaps[0].binding_allowed_tools.as_deref(), Some(&["read".to_string()][..]));
     // inline non-admin rejected
-    assert!(store.create_run_idempotent_with_attachments(&member(&alice), &IdempotencyKey::parse("mcp-inline-1").unwrap(), &run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: MCP_WF.replace("mcpwf", "inl") }), &[], &[id], now()).await.is_err());
+    assert!(store.create_run_idempotent(&member(&alice), &IdempotencyKey::parse("mcp-inline-1").unwrap(), &CreateRunRequest { mcp_server_ids: vec![id], ..run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: MCP_WF.replace("mcpwf", "inl") }) }, now()).await.is_err());
     // inline admin + fingerprint conflict on different mcp ids
     let inline_yaml = MCP_WF.replace("mcpwf", "inl2");
-    store.create_run_idempotent_with_attachments(&alice, &IdempotencyKey::parse("mcp-inline-2").unwrap(), &run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: inline_yaml.clone() }), &[], &[id], now()).await.unwrap();
-    assert!(matches!(store.create_run_idempotent_with_attachments(&alice, &IdempotencyKey::parse("mcp-inline-2").unwrap(), &run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: inline_yaml }), &[], &[], now()).await.unwrap_err(), StoreError::IdempotencyConflict { .. }));
+    store.create_run_idempotent(&alice, &IdempotencyKey::parse("mcp-inline-2").unwrap(), &CreateRunRequest { mcp_server_ids: vec![id], ..run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: inline_yaml.clone() }) }, now()).await.unwrap();
+    assert!(matches!(store.create_run_idempotent(&alice, &IdempotencyKey::parse("mcp-inline-2").unwrap(), &run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: inline_yaml }), now()).await.unwrap_err(), StoreError::IdempotencyConflict { .. }));
     // delete cascades snapshot
     assert!(store.delete_mcp_server(&alice, McpServerId(id), now()).await.unwrap());
     assert_eq!(store.load_run_mcp_servers(alice.tenant_id, run.id).await.unwrap(), [] as [factory_core::mcp::RunMcpServerSnapshotEntry; 0]);

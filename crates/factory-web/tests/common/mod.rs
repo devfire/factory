@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::ReadinessCheck;
@@ -11,18 +9,13 @@ use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind,
 };
 use factory_core::identity_memory::InMemoryIdentityStore;
-use factory_core::ids::{
-    ArtifactId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RelativeArtifactPath,
-    RevisionId, RunId, TaskId, WorkerId,
-};
+use factory_core::ids::{ArtifactId, IdempotencyKey, RevisionId, RunId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, AttemptErrorKind, AttemptStatus,
-    ClaimedTask, CostUsd, CreateRunRequest, IdempotentOutcome, RunEvent, TaskAttempt, WorkflowRun,
-    WorkflowTask, WorkspaceRevision,
+    ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, CreateRunRequest,
+    IdempotentOutcome, RunEvent, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::{
-    ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, RunStore,
-    ScheduleRetryTransition, SweepReport,
+    ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
 };
 use uuid::Uuid;
 
@@ -60,7 +53,7 @@ impl FixtureStore {
 }
 
 #[async_trait]
-impl RunStore for FixtureStore {
+impl RunControlStore for FixtureStore {
     async fn create_run_idempotent(
         &self,
         _: &AuthContext,
@@ -70,81 +63,7 @@ impl RunStore for FixtureStore {
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
         unimplemented!()
     }
-    async fn claim_next_task(
-        &self,
-        _: &WorkerId,
-        _: Duration,
-        _: DateTime<Utc>,
-    ) -> Result<Option<ClaimedTask>, StoreError> {
-        unimplemented!()
-    }
-    async fn renew_lease(
-        &self,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
-        _: Duration,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn record_attempt_started(
-        &self,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
-        _: &ExternalExecutionId,
-        _: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError> {
-        unimplemented!()
-    }
-    async fn record_attempt_spend(
-        &self,
-        _: AttemptId,
-        _: CostUsd,
-        _: &[(Uuid, CostUsd)],
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
 
-    async fn record_attempt_finished(
-        &self,
-        _: AttemptId,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
-        _: AttemptStatus,
-        _: Option<i32>,
-        _: Option<AttemptErrorKind>,
-        _: Option<Uuid>,
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn complete_task_fenced(
-        &self,
-        _: CompleteTaskTransition,
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn fail_task_fenced(
-        &self,
-        _: FailTaskTransition,
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn schedule_retry_fenced(
-        &self,
-        _: ScheduleRetryTransition,
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn sweep_maintenance(&self, _: DateTime<Utc>, _: u32) -> Result<SweepReport, StoreError> {
-        unimplemented!()
-    }
     async fn decide_approval_idempotent(
         &self,
         _: &AuthContext,
@@ -155,6 +74,10 @@ impl RunStore for FixtureStore {
     ) -> Result<ApprovalRequest, StoreError> {
         unimplemented!()
     }
+}
+
+#[async_trait]
+impl RunQueryStore for FixtureStore {
     async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
         self.check_tenant(auth)?;
         if run_id == self.run.id {
@@ -163,6 +86,7 @@ impl RunStore for FixtureStore {
             Err(StoreError::RunNotFound(run_id))
         }
     }
+
     async fn list_runs(&self, auth: &AuthContext, _: u32) -> Result<Vec<WorkflowRun>, StoreError> {
         Ok(if self.run.tenant_id == auth.tenant_id {
             vec![self.run.clone()]
@@ -170,6 +94,7 @@ impl RunStore for FixtureStore {
             Vec::new()
         })
     }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,
@@ -182,6 +107,7 @@ impl RunStore for FixtureStore {
             Vec::new()
         })
     }
+
     async fn get_latest_approval(
         &self,
         auth: &AuthContext,
@@ -190,6 +116,7 @@ impl RunStore for FixtureStore {
         self.check_tenant(auth)?;
         Ok(None)
     }
+
     async fn list_events(
         &self,
         auth: &AuthContext,
@@ -209,6 +136,7 @@ impl RunStore for FixtureStore {
             .cloned()
             .collect())
     }
+
     async fn get_revision(
         &self,
         _: &AuthContext,
@@ -223,11 +151,7 @@ impl ArtifactStore for FixtureStore {
     async fn put_artifact(
         &self,
         _: &AuthContext,
-        _: RunId,
-        _: TaskId,
-        _: RelativeArtifactPath,
-        _: &str,
-        _: Vec<u8>,
+        _: PutArtifactRequest,
         _: DateTime<Utc>,
     ) -> Result<Artifact, StoreError> {
         unimplemented!()

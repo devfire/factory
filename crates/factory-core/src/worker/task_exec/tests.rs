@@ -5,7 +5,9 @@ use crate::model::{NetworkAccess, OutputByteLimit, WorkspaceMode};
 use crate::ports::{HarnessRunner, SkillStore};
 use crate::skill::ResolvedSkillRef;
 use crate::skill::{Skill, SkillId, SkillSnapshotEntry};
-use crate::test_support::{FixedClock, StubArtifacts, StubRunStore, test_claimed_task};
+use crate::test_support::{
+    FixedClock, StubArtifacts, StubRunQueryStore, StubRunWorkerStore, test_claimed_task,
+};
 use crate::worker::WorkerConfig;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -15,8 +17,10 @@ struct RecordingStore {
     recorded: Mutex<Vec<Vec<ResolvedSkillRef>>>,
 }
 
+impl StubRunQueryStore for RecordingStore {}
+
 #[async_trait]
-impl StubRunStore for RecordingStore {
+impl StubRunWorkerStore for RecordingStore {
     async fn record_attempt_skills(
         &self,
         _: AttemptId,
@@ -159,6 +163,7 @@ fn test_deps(
     };
     let deps = WorkerDeps {
         config: WorkerConfig::default_for(claimed.lease_owner.clone()),
+        queries: store.clone(),
         store,
         artifacts: Arc::new(StubArtifacts),
         harness: Arc::new(StubHarness),

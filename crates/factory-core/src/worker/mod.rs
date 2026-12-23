@@ -18,7 +18,9 @@ pub use output::{MAX_INLINE_STDOUT_BYTES, MAX_INLINE_STRUCTURED_OUTPUT_BYTES};
 use crate::error::StoreError;
 use crate::ids::WorkerId;
 use crate::model::RetryPolicy;
-use crate::ports::{ArtifactStore, Clock, HarnessRunner, RunStore, SweepReport};
+use crate::ports::{
+    ArtifactStore, Clock, HarnessRunner, RunQueryStore, RunWorkerStore, SweepReport,
+};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,7 +76,9 @@ impl WorkerConfig {
 #[derive(Clone)]
 pub(super) struct WorkerDeps {
     pub(super) config: WorkerConfig,
-    pub(super) store: Arc<dyn RunStore>,
+    pub(super) store: Arc<dyn RunWorkerStore>,
+    /// Read side of the same store, for the approval-binding check.
+    pub(super) queries: Arc<dyn RunQueryStore>,
     pub(super) artifacts: Arc<dyn ArtifactStore>,
     pub(super) harness: Arc<dyn HarnessRunner>,
     pub(super) clock: Arc<dyn Clock>,
@@ -96,9 +100,9 @@ pub struct Worker {
 
 impl Worker {
     #[must_use]
-    pub fn new(
+    pub fn new<S: RunWorkerStore + RunQueryStore>(
         config: WorkerConfig,
-        store: Arc<dyn RunStore>,
+        store: Arc<S>,
         artifacts: Arc<dyn ArtifactStore>,
         harness: Arc<dyn HarnessRunner>,
         clock: Arc<dyn Clock>,
@@ -106,6 +110,7 @@ impl Worker {
         Self {
             deps: WorkerDeps {
                 config,
+                queries: store.clone(),
                 store,
                 artifacts,
                 harness,

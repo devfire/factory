@@ -29,5 +29,9 @@ tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[features]
+# In-memory port implementations for tests; never enabled in production builds.
+test-support = []
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

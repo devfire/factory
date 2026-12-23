@@ -1,5 +1,5 @@
 use crate::ast::WorkflowDef;
-use crate::error::DslError;
+use crate::error::{DslError, JsonError};
 use sha2::{Digest, Sha256};
 
 /// Serializes a validated [`WorkflowDef`] into canonical compact JSON.
@@ -14,8 +14,9 @@ pub fn canonical_json(def: &WorkflowDef) -> Result<String, DslError> {
     // Round-trip through `Value` and normalize so the digest does not
     // depend on `serde_json/preserve_order` feature unification or on
     // the sign of zero: object keys are sorted and `-0.0` becomes `0.0`.
-    let value = serde_json::to_value(def)?;
-    Ok(serde_json::to_string(&normalize(value))?)
+    let wrap = |err| DslError::CanonicalSerialize(JsonError::new(err));
+    let value = serde_json::to_value(def).map_err(wrap)?;
+    serde_json::to_string(&normalize(value)).map_err(wrap)
 }
 
 fn normalize(value: serde_json::Value) -> serde_json::Value {

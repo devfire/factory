@@ -145,6 +145,8 @@ impl CreateRunApiRequest {
             prompt: self.prompt,
             verify_command: self.verify_command,
             limits,
+            llm_provider_ids: self.llm_provider_ids,
+            mcp_server_ids: self.mcp_server_ids,
         })
     }
 }

@@ -9,7 +9,7 @@ use factory_core::llm_provider::{
     LlmProviderKind, LlmProviderStore, NewLlmAuthRequest, NewLlmProviderConnection, ReloginSecret,
 };
 use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{RunStore, WorkflowStore};
+use factory_core::ports::{RunControlStore, WorkflowStore};
 use factory_store_pg::PgStore;
 use secrecy::ExposeSecret as _;
 use sqlx::PgPool;
@@ -182,7 +182,7 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
 
     // Inline run attachment inside run creation.
     let run = store
-        .create_run_idempotent_with_llm_providers(
+        .create_run_idempotent(
             &alice,
             &IdempotencyKey::parse("llm-run-1").unwrap(),
             &CreateRunRequest {
@@ -195,8 +195,9 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![conn_id],
+                mcp_server_ids: vec![],
             },
-            &[conn_id],
             now(),
         )
         .await
@@ -212,7 +213,7 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
     // Saved-workflow run creation snapshots bindings: rebinding the
     // workflow afterwards must not change what the run bills.
     let saved_run = store
-        .create_run_idempotent_with_llm_providers(
+        .create_run_idempotent(
             &alice,
             &IdempotencyKey::parse("llm-saved-run-1").unwrap(),
             &CreateRunRequest {
@@ -228,8 +229,9 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
-            &[],
             now(),
         )
         .await
@@ -305,7 +307,7 @@ async fn pg_snapshotted_run_never_falls_back_to_live_bindings(pool: PgPool) {
         .unwrap();
 
     let run = store
-        .create_run_idempotent_with_llm_providers(
+        .create_run_idempotent(
             &alice,
             &IdempotencyKey::parse("llm-snap-run-1").unwrap(),
             &CreateRunRequest {
@@ -321,8 +323,9 @@ async fn pg_snapshotted_run_never_falls_back_to_live_bindings(pool: PgPool) {
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
-            &[],
             now(),
         )
         .await

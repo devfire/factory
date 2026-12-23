@@ -5,7 +5,7 @@ use crate::model::{
     ApprovalBinding, ApprovalStatus, Artifact, ClaimedTask, HarnessCommand, HarnessRequest,
     NetworkAccess, OutputByteLimit, WorkspaceMode,
 };
-use crate::ports::{ArtifactStore, RunStore};
+use crate::ports::{ArtifactStore, RunQueryStore};
 use factory_dsl::{
     CommandAction, FACTORY_MAX_OUTPUT_BYTES, GitPublishAction, NetworkPolicy, OmpYoloAction,
     TaskAction, TaskState, WorkspaceAccess,
@@ -59,7 +59,7 @@ fn resolve_max_output_bytes(
 /// path fails `RelativeArtifactPath` validation.
 pub async fn build_task_harness_request(
     step_timeout: Duration,
-    store: &dyn RunStore,
+    store: &dyn RunQueryStore,
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
     default_max_output_bytes: Option<u64>,
@@ -130,7 +130,7 @@ fn task_publish_ref(claimed: &ClaimedTask, enabled: bool) -> Option<String> {
 
 async fn prepare_omp_yolo_action(
     step_timeout: Duration,
-    store: &dyn RunStore,
+    store: &dyn RunQueryStore,
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
     default_max_output_bytes: Option<u64>,
@@ -294,7 +294,7 @@ fn prepare_git_publish_action(
 }
 
 async fn verify_approval_binding(
-    store: &dyn RunStore,
+    store: &dyn RunQueryStore,
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
 ) -> Result<Artifact, StoreError> {

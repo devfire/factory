@@ -73,14 +73,12 @@ pub async fn create_run(
     IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateRunApiRequest>,
 ) -> Result<Response, ApiError> {
-    let llm_provider_ids = body.llm_provider_ids.clone();
-    let mcp_server_ids = body.mcp_server_ids.clone();
-    if mcp_server_ids.len() > 64 {
+    if body.mcp_server_ids.len() > 64 {
         return Err(ApiError::unprocessable("mcp_server_ids exceeds max 64"));
     }
     let domain_req = body.into_domain(state.config.allow_local_repos)?;
 
-    if !llm_provider_ids.is_empty() || !mcp_server_ids.is_empty() {
+    if !domain_req.llm_provider_ids.is_empty() || !domain_req.mcp_server_ids.is_empty() {
         use factory_core::model::RunWorkflowSource;
         if matches!(domain_req.workflow, RunWorkflowSource::Saved { .. }) {
             return Err(ApiError::unprocessable(
@@ -96,15 +94,8 @@ pub async fn create_run(
     }
 
     let outcome = state
-        .run_store
-        .create_run_idempotent_with_attachments(
-            &auth,
-            &key,
-            &domain_req,
-            &llm_provider_ids,
-            &mcp_server_ids,
-            state.clock.now(),
-        )
+        .run_control
+        .create_run_idempotent(&auth, &key, &domain_req, state.clock.now())
         .await?;
 
     Ok(idempotent_json::<_, RunResponse>(outcome))

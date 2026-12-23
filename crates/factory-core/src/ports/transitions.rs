@@ -1,4 +1,4 @@
-//! Value types carried by `RunStore` state transitions.
+//! Value types carried by `RunWorkerStore` state transitions.
 
 use crate::error::DomainError;
 use crate::ids::{

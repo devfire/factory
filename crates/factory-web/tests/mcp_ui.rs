@@ -358,7 +358,7 @@ fn web_state(s: &Setup) -> WebState {
     // Bind with unset ceiling for the ceiling-copy assertion.
     s.fake.bindings.lock().unwrap().push(WorkflowMcpBinding { workflow_id: wf_id.as_uuid(), mcp_server_id: s.server_id, name: "github-mcp".to_owned(), allowed_tools: None });
     let api = ApiState {
-        run_store: pg.clone(), artifact_store: pg.clone(), identity_store: s.auth_state.identity_store.clone(),
+        run_control: pg.clone(), run_store: pg.clone(), artifact_store: pg.clone(), identity_store: s.auth_state.identity_store.clone(),
         identity_provider: Arc::new(GithubProvider::new("id".to_owned(), SecretString::from("secret")).unwrap()),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: Arc::new(FakeWorkflowStore { detail }), skill_store: pg.clone(),
