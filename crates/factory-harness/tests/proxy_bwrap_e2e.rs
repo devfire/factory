@@ -4,7 +4,7 @@
 //! Ignored by default (requires `bwrap` and an `omp` binary on the host);
 //! run with `cargo test -p factory-harness --test proxy_bwrap_e2e -- --ignored`.
 
-use factory_core::ids::{ExternalExecutionId, RunId, TaskId};
+use factory_core::ids::{CommitSha, ExternalExecutionId, RunId, TaskId};
 use factory_core::model::{CostUsd, HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode};
 use factory_core::ports::HarnessRunner;
 use factory_harness::proxy::{EgressHost, Provider, ProviderConfig};
@@ -52,6 +52,16 @@ fn git(repo: &Path, args: &[&str]) {
     assert!(output.status.success(), "git {args:?} failed");
 }
 
+fn head_commit(repo: &Path) -> CommitSha {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap_or_else(|e| panic!("git command: {e}"));
+    CommitSha::parse(String::from_utf8_lossy(&output.stdout).trim())
+        .unwrap_or_else(|e| panic!("commit id: {e:?}"))
+}
+
 fn make_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("repo dir: {e}"));
     git(dir.path(), &["init", "--quiet"]);
@@ -77,7 +87,8 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
         external_id: ExternalExecutionId::parse("e2e-exec")
             .unwrap_or_else(|e| panic!("external id: {e:?}")),
         repo_url: repo.to_string_lossy().into_owned(),
-        input_commit_or_ref: "HEAD".to_owned(),
+        input_commit: head_commit(repo),
+        input_ref: None,
         workspace_mode: WorkspaceMode::ReadOnly,
         network_access: network,
         command,

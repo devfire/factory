@@ -32,7 +32,10 @@ async fn pg_undecodable_oldest_task_is_quarantined_and_next_is_claimed(pool: PgP
             workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         },
         repo_url: "/tmp/repo".to_owned(),
-        base_commit_sha: "abc1234".to_owned(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "abc1234000000000000000000000000000000000",
+        )
+        .unwrap(),
         prompt: "Build feature".to_owned(),
         verify_command: vec!["true".to_owned()],
         limits: RunLimits::default(),

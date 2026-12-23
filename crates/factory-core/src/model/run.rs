@@ -1,3 +1,4 @@
+use crate::ids::CommitSha;
 use crate::ids::{
     AttemptId, ExternalExecutionId, LeaseEpoch, RevisionId, RunId, Sha256Hex, StateName, TaskId,
     WorkerId, WorkflowId,
@@ -24,7 +25,7 @@ pub struct WorkflowRun {
     pub workflow_yaml: String,
     pub workflow_sha256: Sha256Hex,
     pub repo_url: String,
-    pub base_commit_sha: String,
+    pub base_commit_sha: CommitSha,
     pub prompt: String,
     pub verify_command: Vec<String>,
     pub status: RunStatus,
@@ -80,7 +81,7 @@ pub enum RunWorkflowSource {
 pub struct CreateRunRequest {
     pub workflow: RunWorkflowSource,
     pub repo_url: String,
-    pub base_commit_sha: String,
+    pub base_commit_sha: CommitSha,
     pub prompt: String,
     pub verify_command: Vec<String>,
     pub limits: RunLimits,

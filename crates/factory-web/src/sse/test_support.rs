@@ -347,7 +347,10 @@ pub(crate) fn make_run(tenant_id: Uuid, id: RunId, status: RunStatus) -> Workflo
         workflow_yaml: "version: \"1\"".to_owned(),
         workflow_sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
         repo_url: "https://example.com/repo.git".to_owned(),
-        base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap(),
         prompt: "test".to_owned(),
         verify_command: vec![],
         status,

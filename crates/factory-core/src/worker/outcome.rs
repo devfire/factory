@@ -218,18 +218,16 @@ pub(super) async fn handle_task_outcome(
     }
 
     metrics::counter!("factory_worker_tasks_total", "outcome" => "succeeded").increment(1);
-    let output_revision = outcome
-        .output_revision_ref
-        .clone()
-        .map(|rev_ref| NewWorkspaceRevision {
-            repo_url: claimed.run.repo_url.clone(),
-            base_commit_sha: outcome
-                .output_commit_sha
-                .clone()
-                .unwrap_or_else(|| claimed.run.base_commit_sha.clone()),
-            revision_ref: rev_ref,
-            parent_revision_id: claimed.task.input_revision_id,
-        });
+    let output_revision =
+        outcome
+            .published_revision
+            .clone()
+            .map(|published| NewWorkspaceRevision {
+                repo_url: claimed.run.repo_url.clone(),
+                base_commit_sha: published.commit,
+                revision_ref: published.revision_ref,
+                parent_revision_id: claimed.task.input_revision_id,
+            });
     let use_output_revision = output_revision.is_some();
     let llm_debits = outcome.llm_provider_costs.clone();
 

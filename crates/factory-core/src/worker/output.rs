@@ -106,11 +106,11 @@ pub(super) fn prepare_task_output(
     }
     obj.insert(
         "output_revision_ref".to_owned(),
-        serde_json::json!(outcome.output_revision_ref),
+        serde_json::json!(outcome.published_revision.as_ref().map(|p| &p.revision_ref)),
     );
     obj.insert(
         "output_commit_sha".to_owned(),
-        serde_json::json!(outcome.output_commit_sha),
+        serde_json::json!(outcome.published_revision.as_ref().map(|p| &p.commit)),
     );
     obj.insert(
         "change_request_url".to_owned(),
@@ -161,8 +161,11 @@ mod tests {
             cost_usd: Some(CostUsd::try_from_micros(250_000).unwrap()),
             structured_output,
             collected_artifacts: Vec::new(),
-            output_revision_ref: Some("refs/factory/runs/r1/rev1".to_owned()),
-            output_commit_sha: Some("deadbeef".to_owned()),
+            published_revision: Some(crate::model::PublishedRevision {
+                revision_ref: "refs/factory/runs/r1/rev1".to_owned(),
+                commit: crate::ids::CommitSha::parse("deadbeef00000000000000000000000000000000")
+                    .unwrap(),
+            }),
             change_request_url: None,
             llm_provider_costs: Vec::new(),
             llm_provider_id: None,

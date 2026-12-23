@@ -50,7 +50,7 @@ async fn seed_workflow(store: &PgStore, auth: &AuthContext, key: &str, yaml: &st
     }, now()).await.unwrap().into_inner().workflow.id.as_uuid()
 }
 fn run_req(workflow: RunWorkflowSource) -> CreateRunRequest {
-    CreateRunRequest { workflow, repo_url: "https://github.com/org/repo.git".into(), base_commit_sha: "0123456789abcdef0123456789abcdef01234567".into(), prompt: "p".into(), verify_command: vec![], limits: RunLimits::default() }
+    CreateRunRequest { workflow, repo_url: "https://github.com/org/repo.git".into(), base_commit_sha: factory_core::ids::CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(), prompt: "p".into(), verify_command: vec![], limits: RunLimits::default() }
 }
 const MCP_WF: &str = "version: \"1\"\nname: mcpwf\ndefault_max_output_bytes: 1048576\nstart_at: A\nstates:\n  A:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"x\", mcp_servers: [\"github\"] }\n    end: true\n";
 const MCP_WF_TOOL: &str = "version: \"1\"\nname: mcpwf2\ndefault_max_output_bytes: 1048576\nstart_at: A\nstates:\n  A:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"x\", mcp_servers: [{name: github, allowed_tools: [write]}] }\n    end: true\n";

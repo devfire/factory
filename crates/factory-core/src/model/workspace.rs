@@ -1,6 +1,7 @@
 /// Maximum single artifact size stored in PostgreSQL BYTEA (10 MiB).
 pub const MAX_ARTIFACT_BYTES: usize = 10 * 1024 * 1024;
 
+use crate::ids::CommitSha;
 use crate::ids::{ArtifactId, RelativeArtifactPath, RevisionId, RunId, Sha256Hex, TaskId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ pub struct WorkspaceRevision {
     pub id: RevisionId,
     pub run_id: RunId,
     pub repo_url: String,
-    pub base_commit_sha: String,
+    pub base_commit_sha: CommitSha,
     pub revision_ref: String,
     pub parent_revision_id: Option<RevisionId>,
     pub created_by_task_id: Option<TaskId>,

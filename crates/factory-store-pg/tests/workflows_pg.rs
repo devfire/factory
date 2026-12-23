@@ -216,7 +216,10 @@ async fn archive_preserves_lineage_blocks_mutations_and_frees_name(pool: PgPool)
             revision: None,
         },
         repo_url: "/tmp/repo".to_owned(),
-        base_commit_sha: "abc1234".to_owned(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "abc1234000000000000000000000000000000000",
+        )
+        .unwrap(),
         prompt: "go".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
@@ -390,7 +393,10 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
             revision: None,
         },
         repo_url: "/tmp/repo".to_owned(),
-        base_commit_sha: "abc1234".to_owned(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "abc1234000000000000000000000000000000000",
+        )
+        .unwrap(),
         prompt: "go".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
@@ -510,7 +516,10 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
             revision: None,
         },
         repo_url: "/tmp/repo".to_owned(),
-        base_commit_sha: "abc1234".to_owned(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "abc1234000000000000000000000000000000000",
+        )
+        .unwrap(),
         prompt: "go".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),

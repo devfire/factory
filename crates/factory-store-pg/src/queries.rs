@@ -148,6 +148,6 @@ impl PgStore {
         .ok_or_else(|| StoreError::InvalidTransition {
             reason: format!("revision {revision_id} not found"),
         })?;
-        Ok(row.into_domain())
+        row.into_domain()
     }
 }

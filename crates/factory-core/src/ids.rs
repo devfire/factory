@@ -226,6 +226,19 @@ impl Sha256Hex {
     }
 }
 
+validated_string_newtype! {
+    /// Immutable git object ID: 40 (SHA-1) or 64 (SHA-256) lowercase hex chars.
+    /// Commit fields use this so a mutable ref can never occupy one.
+    pub struct CommitSha {
+        validate: |raw: &str| {
+            if !matches!(raw.len(), 40 | 64) || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(DomainError::InvalidCommitSha);
+            }
+            Ok(())
+        },
+    }
+}
+
 /// Validated relative artifact path containing only `Component::Normal` segments.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]

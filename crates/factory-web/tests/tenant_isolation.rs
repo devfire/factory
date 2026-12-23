@@ -133,7 +133,10 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
                         .to_owned(),
                 },
                 repo_url: "https://github.com/org/repo.git".to_owned(),
-                base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                base_commit_sha: factory_core::ids::CommitSha::parse(
+                    "0123456789abcdef0123456789abcdef01234567",
+                )
+                .unwrap(),
                 prompt: "alice work".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),

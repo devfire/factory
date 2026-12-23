@@ -1,4 +1,5 @@
 use crate::forge::ChangeRequestInput;
+use crate::ids::CommitSha;
 use crate::ids::{ExternalExecutionId, RelativeArtifactPath, RunId, TaskId};
 use crate::llm_enrollment::{CredentialMaterial, LlmProviderKind};
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,10 @@ pub struct HarnessRequest {
     pub task_id: TaskId,
     pub external_id: ExternalExecutionId,
     pub repo_url: String,
-    pub input_commit_or_ref: String,
+    /// Commit the workspace is checked out at.
+    pub input_commit: CommitSha,
+    /// Ref to fetch so `input_commit` is present; never checked out itself.
+    pub input_ref: Option<String>,
     pub workspace_mode: WorkspaceMode,
     pub network_access: NetworkAccess,
     pub command: HarnessCommand,
@@ -104,6 +108,13 @@ impl std::fmt::Debug for LlmCredentialOffer {
     }
 }
 
+/// A ref pushed by a task and the commit it pointed at when pushed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedRevision {
+    pub revision_ref: String,
+    pub commit: CommitSha,
+}
+
 /// Output collected from a completed sandbox invocation (distinguished from `HarnessError`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskOutcome {
@@ -114,8 +125,7 @@ pub struct TaskOutcome {
     pub structured_output: Option<serde_json::Value>,
     pub collected_artifacts: Vec<(RelativeArtifactPath, Vec<u8>)>,
     /// Set when `WritableWorktree` produced a new commit and pushed it to a revision ref.
-    pub output_revision_ref: Option<String>,
-    pub output_commit_sha: Option<String>,
+    pub published_revision: Option<PublishedRevision>,
     /// Forge-neutral change-request URL created/reused host-side, if any.
     pub change_request_url: Option<String>,
     /// Proxy-known cost attributed per tenant LLM connection

@@ -9,6 +9,7 @@ use crate::forge::GitAuth;
 use crate::path::{read_bounded_async, read_bounded_file};
 use askpass::apply_askpass;
 use factory_core::error::{HarnessError, HarnessErrorKind};
+use factory_core::ids::CommitSha;
 use nested::assert_no_nested_repository;
 use redact::{git_config_has_credentialed_remote, git_stderr, url_embeds_credentials};
 use std::path::{Path, PathBuf};
@@ -112,23 +113,26 @@ fn unreadable_git_config() -> HarnessError {
     )
 }
 
-/// Clones `repo_url` into `dest`, checks out SHA or `refs/...`.
+/// Clones `repo_url` into `dest` and checks out exactly `commit`.
+/// `fetch_ref` only brings objects in: a ref that has moved cannot change
+/// what is checked out, and a commit that is gone fails closed.
 ///
 /// # Errors
 ///
 /// `WorkspaceFailed` on `-`-prefixed/credentialed args or git failure.
 pub async fn checkout_revision(
     repo_url: &str,
-    commit_or_ref: &str,
+    commit: &CommitSha,
+    fetch_ref: Option<&str>,
     dest: &Path,
     auth: Option<&GitAuth>,
 ) -> Result<(), HarnessError> {
     if url_embeds_credentials(repo_url) {
         return Err(ws_err("repo_url must not embed credentials", false));
     }
-    if repo_url.starts_with('-') || commit_or_ref.starts_with('-') {
+    if repo_url.starts_with('-') || fetch_ref.is_some_and(|r| !r.starts_with("refs/")) {
         return Err(ws_err(
-            "repo_url or commit_or_ref cannot start with '-'",
+            "repo_url cannot start with '-' and fetch_ref must be under refs/",
             false,
         ));
     }
@@ -153,31 +157,43 @@ pub async fn checkout_revision(
     // Prove host clone config is credential-free pre-bind-mount.
     assert_no_credentialed_remote(dest).await?;
 
-    if commit_or_ref.starts_with("refs/") {
-        let refspec = format!("{commit_or_ref}:FETCH_HEAD");
+    let commit = commit.as_str();
+    let object = format!("{commit}^{{commit}}");
+    // A commit outside the cloned refs (e.g. a pull-request head) is
+    // fetched by ID.
+    let wanted = match fetch_ref {
+        Some(name) => Some(name),
+        None => run_git(Some(dest), &["cat-file", "-e", &object], None)
+            .await
+            .is_err()
+            .then_some(commit),
+    };
+    if let Some(wanted) = wanted {
         // Fetch from the validated URL, never a rewritable remote.
         run_git_retrying(
             Some(dest),
-            &["fetch", "--quiet", repo_url, "--", &refspec],
+            &["fetch", "--quiet", repo_url, "--", wanted],
             auth,
         )
         .await?;
-        run_git(
-            Some(dest),
-            &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
-            None,
-        )
-        .await?;
-    } else {
-        run_git(
-            Some(dest),
-            &["checkout", "--quiet", "--detach", commit_or_ref],
-            None,
-        )
-        .await?;
+    }
+    run_git(
+        Some(dest),
+        &["checkout", "--quiet", "--detach", commit],
+        None,
+    )
+    .await?;
+    // A tag-object ID or a ref named like a SHA would land elsewhere.
+    if head_commit(dest).await? != commit {
+        return Err(ws_err("checked out HEAD does not match the commit", false));
     }
 
     Ok(())
+}
+
+async fn head_commit(worktree: &Path) -> Result<String, HarnessError> {
+    let head = run_git(Some(worktree), &["rev-parse", "HEAD"], None).await?;
+    Ok(head.trim().to_owned())
 }
 
 /// Stages/commits dirty files, pushes `HEAD` to `target_ref` at the
@@ -193,7 +209,7 @@ pub async fn publish_revision(
     target_ref: &str,
     commit_message: &str,
     auth: Option<&GitAuth>,
-) -> Result<String, HarnessError> {
+) -> Result<CommitSha, HarnessError> {
     if target_ref.starts_with('-') || repo_url.starts_with('-') || url_embeds_credentials(repo_url)
     {
         return Err(ws_err("target_ref/repo_url invalid or credentialed", false));
@@ -229,15 +245,14 @@ pub async fn publish_revision(
         .await?;
     }
 
-    let head_sha = run_git(Some(worktree), &["rev-parse", "HEAD"], None)
-        .await?
-        .trim()
-        .to_owned();
+    let head_sha = head_commit(worktree).await?;
+    let commit = CommitSha::parse(&head_sha)
+        .map_err(|_| ws_err("git returned an invalid commit ID", false))?;
 
     // Push target is the validated URL, never `origin`.
     assert_no_credentialed_remote(worktree).await?;
     push_reconciled(worktree, repo_url, target_ref, &head_sha, auth).await?;
-    Ok(head_sha)
+    Ok(commit)
 }
 
 async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(r: R) -> Result<Vec<u8>, ()> {

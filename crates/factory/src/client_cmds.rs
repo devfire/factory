@@ -308,9 +308,9 @@ fn is_full_sha(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The control-plane API only accepts an immutable 40/64-char SHA or a `refs/...`
-/// ref (see `factory_api::dto::validate_base_commit_sha`), so symbolic revisions
-/// like `HEAD`, branch/tag names and short SHAs must be resolved locally first.
+/// The control-plane API only accepts an immutable 40/64-char SHA (see
+/// `factory_api::dto::validate_base_commit_sha`), so refs, `HEAD`, branch/tag
+/// names and short SHAs are resolved here, once, before the run is created.
 fn resolve_base_commit(repo: &str, base_commit: &str) -> Result<String> {
     if is_full_sha(base_commit) {
         return Ok(base_commit.to_owned());
@@ -326,7 +326,7 @@ fn resolve_base_commit(repo: &str, base_commit: &str) -> Result<String> {
     let repo_path = Path::new(repo_str);
     if !repo_path.is_dir() {
         if base_commit.starts_with("refs/") {
-            return Ok(base_commit.to_owned());
+            return resolve_remote_ref(repo, base_commit);
         }
         anyhow::bail!(
             "--base-commit `{base_commit}` is not a full SHA or `refs/...` ref and \
@@ -359,6 +359,34 @@ fn resolve_base_commit(repo: &str, base_commit: &str) -> Result<String> {
     Ok(sha)
 }
 
+/// Asks the remote what `name` points at, preferring the peeled commit of an
+/// annotated tag over the tag object.
+fn resolve_remote_ref(repo: &str, name: &str) -> Result<String> {
+    let peeled = format!("{name}^{{}}");
+    let output = Command::new("git")
+        .args(["ls-remote", "--", repo, name, &peeled])
+        .output()
+        .with_context(|| format!("failed to run `git ls-remote` for `{repo}`"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "could not list refs of `{repo}`: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    // ls-remote matches patterns by suffix, so compare names exactly.
+    let find = |wanted: &str| {
+        listing
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find_map(|(sha, found)| (found == wanted && is_full_sha(sha)).then_some(sha))
+    };
+    find(&peeled)
+        .or_else(|| find(name))
+        .map(str::to_owned)
+        .with_context(|| format!("ref `{name}` not found in `{repo}`"))
+}
+
 pub(crate) fn read_bounded_workflow_file(path: &Path) -> Result<String> {
     let file = File::open(path)
         .with_context(|| format!("failed to open workflow file `{}`", path.display()))?;
@@ -380,7 +408,7 @@ pub(crate) fn read_bounded_workflow_file(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_base_commit;
+    use super::{resolve_base_commit, resolve_remote_ref};
     use std::path::Path;
     use std::process::Command;
 
@@ -396,15 +424,11 @@ mod tests {
     }
 
     #[test]
-    fn full_sha_and_remote_refs_pass_through() {
+    fn full_sha_passes_through_and_symbolic_remote_rev_fails() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             resolve_base_commit("https://example.com/repo.git", sha).unwrap(),
             sha
-        );
-        assert_eq!(
-            resolve_base_commit("https://example.com/repo.git", "refs/heads/main").unwrap(),
-            "refs/heads/main"
         );
         assert!(
             resolve_base_commit("https://example.com/repo.git", "HEAD").is_err(),
@@ -439,5 +463,8 @@ mod tests {
         let file_url = format!("file://{}", dir.path().display());
         let sha = resolve_base_commit(&file_url, "HEAD").unwrap();
         assert_eq!(sha.len(), 40);
+        // An annotated tag resolves to its commit, not the tag object.
+        git(dir.path(), &["tag", "-a", "v1", "-m", "v1"]);
+        assert_eq!(resolve_remote_ref(&file_url, "refs/tags/v1").unwrap(), sha);
     }
 }

@@ -16,6 +16,8 @@ pub enum DomainError {
     InvalidIdentifierChar { kind: &'static str, ch: char },
     #[error("invalid SHA-256 hex digest")]
     InvalidSha256,
+    #[error("invalid commit ID: expected a full 40/64-char hex SHA")]
+    InvalidCommitSha,
     #[error("relative artifact path `{path}` escapes root or is not normalized")]
     InvalidArtifactPath { path: String },
     #[error("artifact `{path}` exceeds max size of {max_bytes} bytes")]

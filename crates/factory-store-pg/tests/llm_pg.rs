@@ -191,7 +191,7 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
                     workflow_yaml: "version: \"1\"\nname: inline\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n".to_owned(),
                 },
                 repo_url: "https://github.com/org/repo.git".to_owned(),
-                base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                base_commit_sha: factory_core::ids::CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
@@ -221,7 +221,10 @@ async fn pg_llm_connections_bindings_and_cascade(pool: PgPool) {
                     revision: None,
                 },
                 repo_url: "https://github.com/org/repo.git".to_owned(),
-                base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                base_commit_sha: factory_core::ids::CommitSha::parse(
+                    "0123456789abcdef0123456789abcdef01234567",
+                )
+                .unwrap(),
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
@@ -311,7 +314,10 @@ async fn pg_snapshotted_run_never_falls_back_to_live_bindings(pool: PgPool) {
                     revision: None,
                 },
                 repo_url: "https://github.com/org/repo.git".to_owned(),
-                base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                base_commit_sha: factory_core::ids::CommitSha::parse(
+                    "0123456789abcdef0123456789abcdef01234567",
+                )
+                .unwrap(),
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),

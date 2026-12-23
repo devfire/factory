@@ -228,6 +228,7 @@ async fn lease_row_tx(
             .await
             .map_err(map_sqlx_err)?
             .map(RevisionRow::into_domain)
+            .transpose()?
     } else {
         None
     };

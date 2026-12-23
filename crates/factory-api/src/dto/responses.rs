@@ -99,7 +99,7 @@ impl From<WorkflowRun> for RunResponse {
             workflow_name: run.workflow_name,
             workflow_sha256: run.workflow_sha256.as_str().to_owned(),
             repo_url: run.repo_url,
-            base_commit_sha: run.base_commit_sha,
+            base_commit_sha: run.base_commit_sha.to_string(),
             prompt: run.prompt,
             verify_command: run.verify_command,
             status: run.status.into(),
@@ -190,7 +190,7 @@ impl From<ApprovalBinding> for ApprovalBindingResponse {
         Self {
             plan_artifact_id: b.plan_artifact_id.as_uuid(),
             plan_sha256: b.plan_sha256.as_str().to_owned(),
-            base_commit_sha: b.base_commit_sha,
+            base_commit_sha: b.base_commit_sha.to_string(),
             workflow_sha256: b.workflow_sha256.as_str().to_owned(),
         }
     }

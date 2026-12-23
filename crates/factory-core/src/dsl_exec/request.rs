@@ -65,10 +65,16 @@ pub async fn build_task_harness_request(
     task_state: &TaskState,
     external_id: &ExternalExecutionId,
 ) -> Result<HarnessRequest, StoreError> {
-    let input_commit_or_ref = claimed.input_revision.as_ref().map_or_else(
-        || claimed.run.base_commit_sha.clone(),
-        |r| r.revision_ref.clone(),
-    );
+    let input_commit = claimed
+        .input_revision
+        .as_ref()
+        .map_or(&claimed.run.base_commit_sha, |r| &r.base_commit_sha)
+        .clone();
+    let input_ref = claimed
+        .input_revision
+        .as_ref()
+        .map(|r| r.revision_ref.clone())
+        .filter(|r| r.starts_with("refs/"));
 
     let prepared = match &task_state.action {
         TaskAction::OmpYolo { .. } => {
@@ -99,7 +105,8 @@ pub async fn build_task_harness_request(
         task_id: claimed.task.id,
         external_id: external_id.clone(),
         repo_url: claimed.run.repo_url.clone(),
-        input_commit_or_ref,
+        input_commit,
+        input_ref,
         workspace_mode: prepared.workspace_mode,
         network_access: prepared.network_access,
         command: prepared.command,
