@@ -116,7 +116,11 @@ impl std::fmt::Debug for ExchangedTokens {
 #[derive(Clone)]
 pub struct McpOAuthHttpClient {
     http: reqwest::Client,
+    policy: EgressNetworkPolicy,
     allow_http_for_tests: bool,
+    /// Test pins: literal `host:port`s listed here stand in for public endpoints.
+    #[cfg(any(test, feature = "test-support"))]
+    test_pins: Vec<(String, u16)>,
 }
 
 impl std::fmt::Debug for McpOAuthHttpClient {
@@ -142,11 +146,15 @@ impl McpOAuthHttpClient {
         policy: EgressNetworkPolicy,
         overrides: HashMap<(String, u16), SocketAddr>,
     ) -> Self {
-        Self::build(PinnedEgressResolver::with_test_overrides(policy, overrides), true)
-            .expect("test http client builds")
+        let test_pins = overrides.keys().cloned().collect();
+        let mut client = Self::build(PinnedEgressResolver::with_test_overrides(policy, overrides), true)
+            .expect("test http client builds");
+        client.test_pins = test_pins;
+        client
     }
 
     fn build(resolver: PinnedEgressResolver, allow_http_for_tests: bool) -> Result<Self, McpOAuthError> {
+        let policy = resolver.policy.clone();
         let http = reqwest::Client::builder()
             .dns_resolver(Arc::new(resolver))
             .redirect(reqwest::redirect::Policy::none())
@@ -155,7 +163,13 @@ impl McpOAuthHttpClient {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| McpOAuthError::Config(e.to_string()))?;
-        Ok(Self { http, allow_http_for_tests })
+        Ok(Self {
+            http,
+            policy,
+            allow_http_for_tests,
+            #[cfg(any(test, feature = "test-support"))]
+            test_pins: Vec::new(),
+        })
     }
 
     pub(crate) fn check_url(&self, url: &url::Url) -> Result<(), McpOAuthError> {
@@ -163,7 +177,16 @@ impl McpOAuthHttpClient {
         if !ok || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
             return Err(McpOAuthError::Discovery(format!("invalid oauth url `{url}`")));
         }
-        Ok(())
+        #[cfg(any(test, feature = "test-support"))]
+        if self.test_pins.iter().any(|(host, port)| {
+            url.host_str() == Some(host.as_str()) && url.port_or_known_default() == Some(*port)
+        }) {
+            return Ok(());
+        }
+        // The pinned resolver never sees IP literals; check them here.
+        self.policy
+            .check_ip_literal(url)
+            .map_err(|e| McpOAuthError::Discovery(format!("oauth url refused: {e}")))
     }
 
     /// GET returning (status, headers, bytes) for PRM probing.

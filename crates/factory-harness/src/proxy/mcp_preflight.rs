@@ -1,11 +1,13 @@
 //! Host-side MCP readiness probe, run before the sandbox starts.
 use axum::http::HeaderMap;
+use factory_core::egress::EgressResolveError;
 use factory_core::mcp::McpTransport;
 use futures_util::StreamExt as _;
 use std::sync::Arc;
 
 use super::grant::McpGrantConfig;
 use super::mcp::build_mcp_upstream_headers;
+use super::mcp_client::McpHttpClient;
 use super::mcp_sse::{SseFrameTransformer, SseTransformConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,16 +41,20 @@ fn classify_status(status: u16) -> Result<(), PreflightError> {
 /// # Errors
 /// Classified [`PreflightError`] (401/403 and protocol 4xx non-retryable).
 pub async fn preflight_check_mcp_server(
-    client: &reqwest::Client,
+    client: &McpHttpClient,
     config: &McpGrantConfig,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), PreflightError> {
+    let request = |method| {
+        client
+            .request(method, config.endpoint_url.clone())
+            .map_err(|e: EgressResolveError| PreflightError::NonRetryable(e.to_string()))
+    };
     let fut = async {
         match config.transport {
             McpTransport::Http => {
                 let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"factory-preflight","version":env!("CARGO_PKG_VERSION")}}});
-                let resp = client
-                    .post(config.endpoint_url.clone())
+                let resp = request(reqwest::Method::POST)?
                     .header(
                         axum::http::header::ACCEPT,
                         "application/json, text/event-stream",
@@ -65,8 +71,7 @@ pub async fn preflight_check_mcp_server(
                 let status = resp.status().as_u16();
                 if let Some(session) = resp.headers().get("mcp-session-id").cloned() {
                     // Best-effort cleanup; stateless servers may 405/404.
-                    let _cleanup_result: Result<_, reqwest::Error> = client
-                        .delete(config.endpoint_url.clone())
+                    let _cleanup_result: Result<_, reqwest::Error> = request(reqwest::Method::DELETE)?
                         .headers(build_mcp_upstream_headers(
                             &HeaderMap::new(),
                             config.bearer_value(),
@@ -78,8 +83,7 @@ pub async fn preflight_check_mcp_server(
                 classify_status(status)
             }
             McpTransport::Sse => {
-                let resp = client
-                    .get(config.endpoint_url.clone())
+                let resp = request(reqwest::Method::GET)?
                     .headers(build_mcp_upstream_headers(
                         &HeaderMap::new(),
                         config.bearer_value(),

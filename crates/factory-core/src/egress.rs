@@ -225,6 +225,26 @@ impl EgressNetworkPolicy {
         }
         true
     }
+
+    /// Applies the policy to a URL whose host is an IP literal. HTTP clients
+    /// never consult their DNS resolver for literals, so call this before
+    /// every request. Hostnames pass: the pinned resolver checks them.
+    /// # Errors
+    /// [`EgressResolveError::Blocked`] for a refused literal,
+    /// [`EgressResolveError::InvalidHost`] for a URL without a host.
+    pub fn check_ip_literal(&self, url: &url::Url) -> Result<(), EgressResolveError> {
+        let ip = match url.host().ok_or(EgressResolveError::InvalidHost)? {
+            url::Host::Ipv4(v4) => IpAddr::V4(v4),
+            url::Host::Ipv6(v6) => IpAddr::V6(v6),
+            url::Host::Domain(_) => return Ok(()),
+        };
+        let port = url.port_or_known_default().unwrap_or(443);
+        if self.allows_ip_for_host(&ip.to_string(), port, ip) {
+            Ok(())
+        } else {
+            Err(EgressResolveError::Blocked)
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -320,6 +340,19 @@ mod tests {
         assert!(matches!(resolve_validated_addrs(&policy, "127.0.0.1", 443).await, Err(EgressResolveError::Blocked)));
         let ok = resolve_validated_addrs(&policy, "93.184.216.34", 443).await.unwrap();
         assert_eq!(ok, vec![SocketAddr::new(ip("93.184.216.34"), 443)]);
+    }
+
+    #[test]
+    fn url_ip_literals_follow_policy() {
+        let policy = EgressNetworkPolicy::new(parse_egress_allowlist("10.0.0.5").unwrap());
+        let check = |u: &str| policy.check_ip_literal(&url::Url::parse(u).unwrap());
+        for u in ["https://127.0.0.1/", "https://[::1]/", "https://[::ffff:127.0.0.1]/", "https://169.254.169.254/",
+            "https://[fe80::1]/", "https://10.0.0.6/", "https://[fd00::1]/", "https://[::ffff:10.0.0.6]/", "https://10.0.0.5:8443/"] {
+            assert!(check(u).is_err(), "{u}");
+        }
+        for u in ["https://93.184.216.34/", "https://10.0.0.5/", "https://example.com/"] {
+            assert!(check(u).is_ok(), "{u}");
+        }
     }
 
     #[test]

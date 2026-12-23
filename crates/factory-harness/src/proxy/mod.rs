@@ -42,6 +42,7 @@
 
 mod egress;
 pub(crate) mod mcp;
+mod mcp_client;
 mod mcp_preflight;
 pub(crate) mod mcp_sse;
 mod grant;
@@ -54,6 +55,7 @@ mod tests;
 
 pub use egress::{EgressHost, EgressNetworkPolicy, PinnedEgressResolver, parse_egress_allowlist};
 pub use grant::{McpGrantConfig, render_mcp_json, render_omp_mcp_config_yml};
+pub use mcp_client::McpHttpClient;
 pub use mcp_preflight::{PreflightError, preflight_check_mcp_server};
 pub use mcp_sse::{MAX_SSE_EVENT_BYTES, SseFrameTransformer, SseTransformConfig, SseTransformError};
 pub use grant::{GrantLimits, GrantUsageSnapshot, TokenGuard, TokenUsage};
@@ -79,7 +81,7 @@ pub const REDACTED: &str = "[REDACTED]";
 pub(crate) struct ProxyState {
     pub(crate) grants: Mutex<HashMap<[u8; 32], Grant>>,
     pub(crate) client: reqwest::Client,
-    pub(crate) mcp_client: reqwest::Client,
+    pub(crate) mcp_client: McpHttpClient,
     // Write-only handle: registrations insert into the shared map the MCP
     // resolver already cloned; kept so late registrations stay visible.
     #[allow(dead_code)]
@@ -148,25 +150,7 @@ impl CredentialProxy {
     fn with_policy(mcp_policy: &EgressNetworkPolicy) -> Result<Self, ProxyError> {
         let mcp_overrides: egress::SharedOverrides =
             Arc::new(Mutex::new(HashMap::new()));
-        let mcp_resolver = {
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                egress::PinnedEgressResolver::with_shared_overrides(
-                    mcp_policy.clone(),
-                    Arc::clone(&mcp_overrides),
-                )
-            }
-            #[cfg(not(any(test, feature = "test-support")))]
-            {
-                egress::PinnedEgressResolver::new(mcp_policy.clone())
-            }
-        };
-        let mcp_client = reqwest::Client::builder()
-            .dns_resolver(Arc::new(mcp_resolver))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
+        let mcp_client = McpHttpClient::new(mcp_policy.clone(), &mcp_overrides)?;
         let state = Arc::new(ProxyState {
             grants: Mutex::new(HashMap::new()),
             mcp_client,
@@ -187,7 +171,7 @@ impl CredentialProxy {
 
     /// Host-side pinned MCP HTTP client (preflight + proxy share it).
     #[must_use]
-    pub fn mcp_client(&self) -> &reqwest::Client { &self.state.mcp_client }
+    pub fn mcp_client(&self) -> &McpHttpClient { &self.state.mcp_client }
 
     /// Registers the loopback listener standing in for an allowlisted
     /// egress host in tests (see `ProxyState::test_egress_dial`).
