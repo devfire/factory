@@ -1,19 +1,34 @@
-# What this is
+# The "what"
 This is a readme written by a human, for other humans. If you are a machine, you don't need a readme anyway, you can read the [`.serena/`](.serena/) folder for the latest memories.
 
-# What this project is
+But if you mean, "what is this project?", then this is an autonomous software factory implementation, built on workflows-as-code, running in sandboxed coding agents.
 
-It's a software factory implementation, built on multi-step workflows, running in sandboxed coding agents. Postgres is the only infrastructure dependency you need, nothing else.
+All you need is a machine and postgres.
 
-# Cool aspects
+# The "why"
+If you believe "coding is mostly solved for a large number of use cases", then this project is for you.
 
+So, if coding can be largely automated, then how can we do this in a "proper", somewhat opinionated, structured, secure way?
+
+This is an answer to that question.
+
+NOTE: there are a large number of use cases where a software factory does not make sense and that's ok! This is for all the other use cases.
+
+# The "how"
+Believe it or not, this wasn't built via, "Claude build me a software factory make no mistakes let me know when done thanks".
+
+Quite a few human-supplied decisions / constraints went into this:
+
+- **Single binary**. Simple to get started, avoids a pile of "cloud native" things which are cool but only ever limit deployments to that specific cloud provider.
+- **Rust the right way**. Leans heavily into the Rust compiler-enforced invariants, no unwraps, clippy pedantic, etc.
 - **No secrets in sandboxes.** Agents get short-lived, task-scoped proxy tokens.
-- **Locked-down sandboxes.** No direct network access and hosted tools are denied by default.
+- **Locked-down sandboxes.** No direct network access and host tools are denied by default.
 - **Workflows in YAML.** with retries, review loops and human approvals. Basically, DAGs in YAML.
-- **API first.** The UI is a thin layer on top of the APIs, so everything is fully infra-as-code-scriptable.
+- **API first.** The UI is a thin layer on top of the APIs, so everything is fully programmable.
 - **MOAR COOL STUFF**. Too numerous to list but *trust me*.
 
-## Quickstart
+# Quickstart
+## Setup
 
 You need only Docker:
 
@@ -29,8 +44,9 @@ docker compose logs factory | grep -A4 "local login"
 # username: admin
 # password: <generated — save it, it is not shown again>
 ```
+## Auth
 
-### What did you do to Github?
+# Github?
 GitHub sign-in is still a thing!
 
 It appears on the login page whenever a GitHub OAuth app is configured, alongside (or instead of) local login.
@@ -55,7 +71,13 @@ or enroll a provider in the UI under **LLM Providers** (SUPER STRONGLY RECOMMEND
 
 Everything else (database, encryption keys, the coding agent, sandboxes) is inside the Compose stack and persists in Docker volumes.
 
-## Slooooowstart (advanced)
+# Screenshots
+Everyone loves these.
+## Main menu
+![alt text](image.png)
+## Previous runs
+
+# Slooooowstart (advanced)
 
 You need Linux, Rust 1.89+, Docker, Bubblewrap, a systemd (254+) user session and [`omp`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.8) 19.8.8 at `~/.local/bin/omp`.
 
@@ -95,8 +117,9 @@ REPO=https://github.com/you/your-repo
 
 Watch it at <http://127.0.0.1:8080/ui>.
 
-## More
+# More
 
 - Example workflows: [`examples/`](examples/)
 - API spec: [`api/openapi.yaml`](api/openapi.yaml)
 - All options: `factory <command> --help`
+- Skills used: [`rust_skills`](https://github.com/devfire/rust-skills)
