@@ -1,16 +1,20 @@
 use super::providers::{push_unique_secrets, resolve_provider_configs};
 use super::runner::BubblewrapRunner;
-use super::{SANDBOX_PROXY_PORT, launch_err, ws_err};
+use super::{SANDBOX_PROXY_PORT, cancellable, launch_err, ws_err};
 use crate::proxy::{
     CredentialProxy, GrantUsageSnapshot, McpGrantConfig, Provider, ProviderConfig, TokenGuard,
     preflight_check_mcp_server, render_mcp_json, render_models_yml, render_omp_mcp_config_yml,
 };
-use factory_core::error::HarnessError;
+use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::model::{CostUsd, HarnessCommand, HarnessRequest, NetworkAccess};
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+/// Upper bound on MCP servers preflighted at once.
+const MCP_PREFLIGHT_CONCURRENCY: usize = 4;
 
 pub(super) struct ProxySession {
     pub(super) token_guard: Option<TokenGuard>,
@@ -33,6 +37,7 @@ impl BubblewrapRunner {
         req: &HarnessRequest,
         scratch_dir: &Path,
         deadline: Instant,
+        cancel: &CancellationToken,
     ) -> Result<ProxySession, HarnessError> {
         let mut token_guard: Option<TokenGuard> = None;
         let mut redaction_secrets: Vec<String> = Vec::new();
@@ -103,8 +108,17 @@ impl BubblewrapRunner {
                         .collect();
                     redaction_secrets.push(guard.token().to_owned());
                 }
-                preflight_mcp_servers(&proxy, &mcp_configs_for_files, &mut redaction_secrets)
-                    .await?;
+                cancellable(
+                    preflight_mcp_servers(
+                        &proxy,
+                        &mcp_configs_for_files,
+                        &mut redaction_secrets,
+                        cancel,
+                    ),
+                    deadline,
+                    cancel,
+                )
+                .await?;
                 if matches!(req.command, HarnessCommand::OmpYolo { .. }) {
                     let (cfg_path, mcp_path) =
                         write_mcp_files(scratch_dir, &mcp_configs_for_files)?;
@@ -157,26 +171,40 @@ pub(super) async fn write_models_yml_file(
     Ok(models_path)
 }
 
-/// Preflights each MCP server host-side before spawning bwrap,
-/// adding any bearer tokens to the redaction set.
+/// Preflights the MCP servers host-side, a few at a time, before
+/// spawning bwrap, adding any bearer tokens to the redaction set.
 pub(super) async fn preflight_mcp_servers(
     proxy: &CredentialProxy,
     configs: &[McpGrantConfig],
     redaction_secrets: &mut Vec<String>,
+    cancel: &CancellationToken,
 ) -> Result<(), HarnessError> {
-    for cfg in configs {
-        preflight_check_mcp_server(proxy.mcp_client(), cfg, &CancellationToken::new())
-            .await
-            .map_err(|e| {
-                launch_err(
-                    format!("MCP preflight failed for {}: {e}", cfg.name),
-                    e.retryable(),
-                )
-            })?;
-        if let Some(tok) = cfg.bearer_value() {
-            push_unique_secrets(redaction_secrets, [tok.to_owned()]);
-        }
-    }
+    let client = proxy.mcp_client();
+    // Collected first: a lazy `map` inside the stream breaks the
+    // `Send` bound on the runner's future.
+    let checks: Vec<_> = configs
+        .iter()
+        .map(|cfg| async move {
+            preflight_check_mcp_server(client, cfg, cancel)
+                .await
+                .map_err(|e| {
+                    if cancel.is_cancelled() {
+                        HarnessError::new(HarnessErrorKind::Cancelled)
+                    } else {
+                        launch_err(
+                            format!("MCP preflight failed for {}: {e}", cfg.name),
+                            e.retryable(),
+                        )
+                    }
+                })
+        })
+        .collect();
+    futures_util::stream::iter(checks)
+        .buffered(MCP_PREFLIGHT_CONCURRENCY)
+        .try_collect::<()>()
+        .await?;
+    let tokens = configs.iter().filter_map(McpGrantConfig::bearer_value);
+    push_unique_secrets(redaction_secrets, tokens.map(str::to_owned));
     Ok(())
 }
 

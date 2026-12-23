@@ -1,5 +1,5 @@
 //! Host-side MCP reverse proxy: closed method policy, 401 translation,
-//! header hygiene, and pre-flight readiness probe.
+//! and header hygiene.
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use factory_core::mcp::McpTransport;
@@ -377,87 +377,6 @@ async fn build_mcp_response(
     builder.body(Body::from(buf)).unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "MCP response build failed"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum PreflightError {
-    #[error("MCP preflight failed (non-retryable): {0}")]
-    NonRetryable(String),
-    #[error("MCP preflight failed (retryable): {0}")]
-    Retryable(String),
-}
-
-impl PreflightError {
-    #[must_use]
-    pub fn retryable(&self) -> bool {
-        matches!(self, Self::Retryable(_))
-    }
-}
-
-fn classify_status(status: u16) -> Result<(), PreflightError> {
-    match status {
-        200..=299 => Ok(()),
-        401 | 403 | 400 | 404 | 405 | 406 | 415 | 422 => {
-            Err(PreflightError::NonRetryable(format!("upstream status {status}")))
-        }
-        429 | 500..=599 => Err(PreflightError::Retryable(format!("upstream status {status}"))),
-        _ => Err(PreflightError::NonRetryable(format!("upstream status {status}"))),
-    }
-}
-
-/// Host-side readiness probe run before `bwrap` (10s, cancellable).
-/// # Errors
-/// Classified [`PreflightError`] (401/403 and protocol 4xx non-retryable).
-pub async fn preflight_check_mcp_server(
-    client: &reqwest::Client,
-    config: &McpGrantConfig,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<(), PreflightError> {
-    let fut = async {
-        match config.transport {
-            McpTransport::Http => {
-                let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"factory-preflight","version":env!("CARGO_PKG_VERSION")}}});
-                let resp = client.post(config.endpoint_url.clone())
-                    .header(axum::http::header::ACCEPT, "application/json, text/event-stream")
-                    .headers(build_mcp_upstream_headers(&HeaderMap::new(), config.bearer_value()))
-                    .body(body.to_string()).send().await
-                    .map_err(|e| PreflightError::Retryable(e.to_string()))?;
-                let status = resp.status().as_u16();
-                if let Some(session) = resp.headers().get("mcp-session-id").cloned() {
-                    // Best-effort cleanup; stateless servers may 405/404.
-                    let _cleanup_result: Result<_, reqwest::Error> = client.delete(config.endpoint_url.clone()).header("mcp-session-id", session).send().await;
-                }
-                classify_status(status)
-            }
-            McpTransport::Sse => {
-                let resp = client.get(config.endpoint_url.clone())
-                    .headers(build_mcp_upstream_headers(&HeaderMap::new(), config.bearer_value()))
-                    .header(axum::http::header::ACCEPT, "text/event-stream").send().await
-                    .map_err(|e| PreflightError::Retryable(e.to_string()))?;
-                classify_status(resp.status().as_u16())?;
-                let ct = resp.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-                if !ct.contains("text/event-stream") {
-                    return Err(PreflightError::NonRetryable("SSE endpoint did not return text/event-stream".to_owned()));
-                }
-                let endpoints = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-                let cfg = SseTransformConfig::new(config.name.clone(), config.transport, config.endpoint_url.clone(), config.allowed_tools.clone(), Arc::clone(&endpoints));
-                let mut t = SseFrameTransformer::new(cfg);
-                let mut s = resp.bytes_stream();
-                while let Some(chunk) = s.next().await {
-                    let chunk = chunk.map_err(|e| PreflightError::Retryable(e.to_string()))?;
-                    t.feed(&chunk).map_err(|e| PreflightError::NonRetryable(e.to_string()))?;
-                    if !endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
-                        return Ok(());
-                    }
-                }
-                Err(PreflightError::NonRetryable("SSE stream ended before endpoint event".to_owned()))
-            }
-        }
-    };
-    tokio::select! {
-        () = cancel.cancelled() => Err(PreflightError::Retryable("cancelled".to_owned())),
-        r = tokio::time::timeout(std::time::Duration::from_secs(10), fut) => r.map_err(|_| PreflightError::Retryable("timeout".to_owned()))?,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,9 +410,5 @@ mod tests {
         for bad in ["/mcp/%2e", "/mcp/../x", "/mcp/a/b/c", "/mcp//", "/mcp/a\\b"] {
             assert!(parse_mcp_route(bad).is_none(), "{bad}");
         }
-        assert!(matches!(classify_status(401), Err(PreflightError::NonRetryable(_))));
-        assert!(matches!(classify_status(400), Err(PreflightError::NonRetryable(_))));
-        assert!(matches!(classify_status(429), Err(PreflightError::Retryable(_))));
-        assert!(matches!(classify_status(503), Err(PreflightError::Retryable(_))));
     }
 }

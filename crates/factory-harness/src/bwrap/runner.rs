@@ -155,7 +155,7 @@ impl BubblewrapRunner {
             return Err(HarnessError::new(HarnessErrorKind::Timeout));
         }
         let mut session = self
-            .setup_proxy_session(&req, &scratch_dir, deadline)
+            .setup_proxy_session(&req, &scratch_dir, deadline, &cancel)
             .await?;
         let skills_dir = (!req.skills.is_empty()).then(|| scratch_dir.join("skills"));
         let mut cmd = build_bwrap_command(
