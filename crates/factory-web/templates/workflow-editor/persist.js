@@ -12,7 +12,7 @@
     || Object.entries(saved.nodes).some(([n, p]) => { const q = S.layout.nodes[n]; return q && (q.x !== p.x || q.y !== p.y); });
   // A new workflow, or an older revision being restored, is publishable as is.
   const canSave = () => !init.archived && (!isEdit || init.editingRevision !== init.latestRevision || isDirty());
-  const snap = () => ({ def: clone(S.def), layout: clone(S.layout), yaml: S.yaml, visualDirty: S.visualDirty, yamlDirty: S.yamlDirty });
+  const snap = () => ({ def: clone(S.def), layout: clone(S.layout), yaml: S.yaml, visualDirty: S.visualDirty, yamlDirty: S.yamlDirty, yamlPending: S.yamlPending });
   // Each older revision opened for editing has its own draft. The latest one is
   // not numbered, so its draft still turns up (as a conflict) after a publish.
   const slot = isEdit && init.editingRevision !== init.latestRevision ? `${draftKey}@r${init.editingRevision}` : draftKey;
@@ -31,10 +31,13 @@
     } catch (_) {}
   };
   // The header inputs mirror S; undo and redo change S underneath them.
+  // Written only when the source changes, so a rejected entry stays visible.
+  const mirrored = new Map();
+  const mirror = (id, value) => { if ($(id) && mirrored.get(id) !== value) { mirrored.set(id, value); $(id).value = value; } };
   const syncHeader = () => {
-    $('wfName').value = isEdit ? init.name : (S.def.name || '');
-    $('wfDesc').value = S.description;
-    if ($('wfMaxOut')) $('wfMaxOut').value = S.def.default_max_output_bytes ?? '';
+    mirror('wfName', isEdit ? init.name : (S.def.name || ''));
+    mirror('wfDesc', S.description);
+    mirror('wfMaxOut', String(S.def.default_max_output_bytes ?? ''));
   };
 
   function restoreDraft() {
@@ -60,8 +63,8 @@
 
   const syncUndo = () => { $('btnUndo').disabled = !S.undo.length; $('btnRedo').disabled = !S.redo.length; };
   const push = () => { S.undo.push(snap()); if (S.undo.length > 50) S.undo.shift(); S.redo = []; syncUndo(); };
-  const markVisual = fn => { push(); fn(); S.visualDirty = true; S.regenNotice = true; S.idemKey = null; saveDraft(); render(); };
-  const markLayout = fn => { push(); fn(); S.layoutDirty = true; S.idemKey = null; saveDraft(); renderCanvas(); renderBanners(); };
+  const markVisual = fn => { if (S.yamlPending) return; push(); fn(); S.visualDirty = true; S.regenNotice = true; S.idemKey = null; saveDraft(); render(); };
+  const markLayout = fn => { if (S.yamlPending) return; push(); fn(); S.layoutDirty = true; S.idemKey = null; saveDraft(); renderCanvas(); renderBanners(); };
 
   async function saveWorkflow() {
     if (!canSave()) return;
@@ -93,9 +96,12 @@
 
   const applyHist = (from, to) => {
     const item = from.pop(); if (!item) return; to.push(snap());
-    Object.assign(S, item, { layoutDirty: true }); $('wfeYaml').value = S.yaml;
-    if ($('wfMaxOut')) $('wfMaxOut').value = S.def.default_max_output_bytes ?? '';
+    clearTimeout(yamlTimer);
+    Object.assign(S, item, { layoutDirty: true, textRev: S.textRev + 1, lastTyped: 0, checkedDef: '', relayout: false });
+    S.validErr = !S.visualDirty && !S.yamlDirty ? init.defError || '' : '';
+    $('wfeYaml').value = S.yaml;
     saveDraft(); render();
+    if (!S.visualDirty && (S.yamlDirty || S.yamlPending)) validateYaml(S.yaml);
   };
   $('btnUndo').addEventListener('click', () => applyHist(S.undo, S.redo));
   $('btnRedo').addEventListener('click', () => applyHist(S.redo, S.undo));
