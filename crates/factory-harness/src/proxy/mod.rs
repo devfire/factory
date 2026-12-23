@@ -162,8 +162,11 @@ impl CredentialProxy {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
+                // Idle bound only (headers and each body chunk). No total
+                // `timeout`: it would cut off an active generation and lose
+                // its final usage event. The grant's `cancel` token (TTL or
+                // revocation) bounds the whole request instead.
                 .read_timeout(Duration::from_secs(60))
-                .timeout(Duration::from_secs(180))
                 .build()?,
         });
         Ok(Self { state })
