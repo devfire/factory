@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+command-fds.workspace = true
 axum.workspace = true
 factory-core.workspace = true
 futures-util.workspace = true
@@ -19,6 +20,7 @@ hex.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
+seccompiler.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

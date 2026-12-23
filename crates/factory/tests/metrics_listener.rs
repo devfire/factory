@@ -262,6 +262,7 @@ async fn taken_metrics_port_stops_worker_startup() {
             "worker",
             &format!("--worker-metrics-bind={address}"),
             "--unsafe-disable-sandbox-limits",
+            "--unsafe-disable-sandbox-hardening",
         ],
         "postgres://nobody@127.0.0.1:1/none",
     );

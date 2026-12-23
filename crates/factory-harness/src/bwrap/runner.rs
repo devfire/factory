@@ -182,6 +182,7 @@ impl BubblewrapRunner {
         let limits = self.config.resource_limits;
         let limits_report = scratch_dir.join("limits");
         let mut cmd = limits.wrap(cmd, &limits_report);
+        self.config.hardening.attach_filter(&mut cmd)?;
 
         let captured = run_bwrap_and_capture(
             &mut cmd,

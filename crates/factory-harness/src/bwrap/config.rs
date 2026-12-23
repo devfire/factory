@@ -1,3 +1,4 @@
+use super::hardening::SandboxHardening;
 use super::limits::SandboxLimits;
 use crate::forge::HttpForgeBroker;
 use crate::git::RemoteGuard;
@@ -50,6 +51,8 @@ pub struct BubblewrapConfig {
     pub toolchain_dir: Option<PathBuf>,
     /// Memory, process-count and CPU limits for each sandbox.
     pub resource_limits: SandboxLimits,
+    /// Seccomp filter and nested user namespace lockdown for each sandbox.
+    pub hardening: SandboxHardening,
 }
 
 impl Default for BubblewrapConfig {
@@ -72,6 +75,7 @@ impl Default for BubblewrapConfig {
             remote_guard: RemoteGuard::default(),
             toolchain_dir: None,
             resource_limits: SandboxLimits::default(),
+            hardening: SandboxHardening::default(),
         }
     }
 }

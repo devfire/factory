@@ -100,12 +100,12 @@ pub(crate) async fn run_dev(
     serve_opts: ServeArgs,
     worker_opts: WorkerArgs,
 ) -> Result<()> {
-    let limits = worker_opts.sandbox_limits.resolve().await?;
+    let sandbox = worker_opts.sandbox.resolve(&worker_opts.bwrap_bin).await?;
     let srv = prepare_http_server(database_url, auto_migrate, &serve_opts).await?;
     let worker_drain_timeout = Duration::from_secs(worker_opts.worker_drain_timeout_secs.get());
     let dev_loopback = serve_opts.bind.ip().is_loopback();
     let metrics_server = srv.metrics.start(srv.store.clone(), srv.clock.clone())?;
-    let (worker, wid) = build_worker(worker_opts, srv.store, srv.clock, dev_loopback, limits)?;
+    let (worker, wid) = build_worker(worker_opts, srv.store, srv.clock, dev_loopback, sandbox)?;
 
     info!(bind = %serve_opts.bind, worker_id = %wid, "starting factory dev (API + Web UI + worker)");
 

@@ -188,7 +188,7 @@ pub(crate) struct WorkerArgs {
     #[arg(id = "worker_mcp_oauth_clients", long = "worker-mcp-oauth-clients", env = "FACTORY_MCP_OAUTH_CLIENTS", hide = true, hide_env_values = true)]
     pub mcp_oauth_clients: Option<SecretString>,
     #[command(flatten)]
-    pub sandbox_limits: sandbox_args::SandboxLimitArgs,
+    pub sandbox: sandbox_args::SandboxArgs,
     #[command(flatten)]
     pub metrics: ops::WorkerMetricsArgs,
     #[command(flatten)]

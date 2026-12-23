@@ -1,4 +1,5 @@
 use super::config::{BubblewrapConfig, toolchain_binds};
+use super::hardening::SandboxHardening;
 use super::{
     BRIDGE_SANDBOX_PATH, OMP_SANDBOX_PATH, PROXY_SOCKET_SANDBOX_PATH, SANDBOX_PROXY_PORT,
     launch_err,
@@ -23,12 +24,13 @@ pub(crate) struct SandboxPaths<'a> {
 }
 
 /// Applies the fixed sandbox base arguments (tmpfs mounts, namespaces,
-/// capability drop, working directory, and `HOME`/`PATH`) plus any
-/// toolchain binds to `cmd`.
+/// capability drop, working directory, and `HOME`/`PATH`), the `hardening`
+/// arguments, plus any toolchain binds to `cmd`.
 pub(super) fn apply_sandbox_base_args(
     cmd: &mut Command,
     path_env: &str,
     toolchain_binds: &[(&'static str, PathBuf, &'static str)],
+    hardening: SandboxHardening,
 ) {
     // bwrap 0.11.1: `--size` takes a plain byte count before the next `--tmpfs`.
     cmd.args([
@@ -47,7 +49,6 @@ pub(super) fn apply_sandbox_base_args(
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
-        "--unshare-user-try",
         "--unshare-cgroup-try",
         "--cap-drop",
         "ALL",
@@ -62,6 +63,7 @@ pub(super) fn apply_sandbox_base_args(
         "PATH",
         path_env,
     ]);
+    hardening.apply_args(cmd);
     if toolchain_binds
         .iter()
         .any(|(_, _, dst)| dst.starts_with("/home/sandbox/.cargo/"))
@@ -114,7 +116,7 @@ pub(crate) fn build_bwrap_command(
         crate::bwrap_env::apply_command_env(&mut cmd, env);
     }
 
-    apply_sandbox_base_args(&mut cmd, path_env, &toolchain_binds);
+    apply_sandbox_base_args(&mut cmd, path_env, &toolchain_binds, config.hardening);
 
     // The sandbox network namespace is always severed.
     cmd.arg("--unshare-net");
