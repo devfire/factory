@@ -182,6 +182,7 @@ test('wheel zoom keeps the point under the pointer still', async t => {
 
 test('the workspace fits in the window', async t => {
   const page = await open(t);
+  await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   // The app stylesheet, absent here, removes the default body margin.
   await page.evaluate("document.body.style.margin = '0'");
   assert.ok(await page.evaluate("document.documentElement.scrollHeight <= innerHeight"));
