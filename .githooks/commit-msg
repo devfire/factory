@@ -1,0 +1,3 @@
+#!/bin/sh
+# Strip AI co-author trailers so they never reach GitHub's contributor list.
+sed -i '/^co-authored-by:.*\(claude\|anthropic\)/Id' "$1"
