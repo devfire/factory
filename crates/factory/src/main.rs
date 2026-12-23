@@ -1,5 +1,6 @@
 mod client_cmds;
 mod credentials;
+mod login;
 mod mcp_cmds;
 mod ops;
 mod sandbox_args;
@@ -7,7 +8,7 @@ mod workflow_cmds;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
@@ -244,7 +245,7 @@ enum Commands {
     /// Prints the serve/worker env lines; keep the private key worker-only.
     SecretKeygen {
         /// Key id embedded in the printed env lines.
-        #[arg(long, default_value = "v1")]
+        #[arg(long, default_value = "v1", value_parser = factory_core::llm_crypto::parse_key_id)]
         key_id: String,
     },
     /// Log in via the OAuth device flow and store the CLI session token.
@@ -396,13 +397,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Migrate { db } => ops::run_migrate(&db.database_url).await,
         Commands::SecretKeygen { key_id } => {
-            let (public_key, private_key) = factory_core::llm_crypto::generate_keypair();
-            println!("FACTORY_SECRET_ENCRYPTION_PUBKEY={public_key}");
-            println!("FACTORY_SECRET_ENCRYPTION_KEY_ID={key_id}");
-            println!(
-                "FACTORY_SECRET_DECRYPTION_KEYS={key_id}={}",
-                private_key.expose_secret()
-            );
+            client_cmds::cmd_secret_keygen(&key_id);
             Ok(())
         }
         Commands::Dev { db, serve, worker } => {
@@ -451,7 +446,7 @@ async fn main() -> Result<()> {
             after_seq,
             limit,
         } => client_cmds::cmd_events(&api, run_id, after_seq, limit).await,
-        Commands::Login { api } => client_cmds::cmd_login(&api).await,
+        Commands::Login { api } => login::cmd_login(&api).await,
         Commands::Logout { api } => client_cmds::cmd_logout(&api).await,
         Commands::Whoami { api } => client_cmds::cmd_whoami(&api).await,
         Commands::Tenant { command } => match command {
@@ -460,7 +455,11 @@ async fn main() -> Result<()> {
                 tenant,
                 github_user_id,
                 role,
-            } => ops::run_tenant_grant(&db.database_url, &tenant, &github_user_id, &role).await,
+            } => {
+                let auto_migrate = !db.skip_migrations;
+                ops::run_tenant_grant(&db.database_url, auto_migrate, &tenant, &github_user_id, &role)
+                    .await
+            }
             TenantCommand::Use { api, slug } => client_cmds::cmd_tenant_use(&api, &slug).await,
         },
         Commands::Validate { file } => client_cmds::cmd_validate(&file),

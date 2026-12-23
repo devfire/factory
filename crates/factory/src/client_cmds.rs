@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Args;
-use factory_api::client::{DeviceTokenOutcome, FactoryClient};
+use factory_api::client::FactoryClient;
 use factory_api::dto::{CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto};
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::CostUsd;
@@ -77,60 +77,15 @@ pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
         .context("failed to initialize control-plane API client")
 }
 
-/// Device-flow poll interval: server-supplied seconds (i64) clamped to >= 1s;
-/// non-positive/unrepresentable values fall back to 1s rather than wrapping.
-fn poll_interval(secs: i64) -> std::time::Duration {
-    std::time::Duration::from_secs(u64::try_from(secs).unwrap_or(1).max(1))
-}
-
-/// `factory login` — OAuth device flow: request a code, print the
-/// verification URL + user code, poll until approved, store the token.
-pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
-    let client = FactoryClient::anonymous(&api.resolved_api_url())
-        .context("failed to initialize control-plane API client")?;
-    let code = client
-        .device_code()
-        .await
-        .context("failed to request device code")?;
-    let api_url = api.resolved_api_url();
-    let base = api_url.trim_end_matches('/');
+/// `factory secret-keygen` — print the serve/worker env lines for a new pair.
+pub(crate) fn cmd_secret_keygen(key_id: &str) {
+    let (public_key, private_key) = factory_core::llm_crypto::generate_keypair();
+    println!("FACTORY_SECRET_ENCRYPTION_PUBKEY={public_key}");
+    println!("FACTORY_SECRET_ENCRYPTION_KEY_ID={key_id}");
     println!(
-        "Open this URL in your browser to approve:\n  {base}{}",
-        code.verification_uri
+        "FACTORY_SECRET_DECRYPTION_KEYS={key_id}={}",
+        private_key.expose_secret()
     );
-    println!("Enter this user code:              {}", code.user_code);
-    let mut interval = poll_interval(code.interval);
-    let deadline = std::time::Instant::now() + poll_interval(code.expires_in);
-    loop {
-        if std::time::Instant::now() >= deadline {
-            anyhow::bail!("device code expired before approval; run `factory login` again");
-        }
-        tokio::time::sleep(interval).await;
-        match client
-            .device_token_poll(code.device_code.expose_secret())
-            .await
-            .context("device token poll failed")?
-        {
-            DeviceTokenOutcome::Authorized { access_token } => {
-                crate::credentials::save(&access_token).context("failed to store credentials")?;
-                println!("Logged in.");
-                return Ok(());
-            }
-            DeviceTokenOutcome::Pending => {}
-            DeviceTokenOutcome::SlowDown { interval_secs } => {
-                interval = poll_interval(interval_secs);
-            }
-            DeviceTokenOutcome::Expired => {
-                anyhow::bail!("device code expired before approval; run `factory login` again");
-            }
-            DeviceTokenOutcome::Consumed => {
-                anyhow::bail!("device code already used; run `factory login` again");
-            }
-            DeviceTokenOutcome::InvalidGrant => {
-                anyhow::bail!("device code rejected; run `factory login` again");
-            }
-        }
-    }
 }
 
 /// `factory logout` — revoke the CLI session server-side, drop the file.
