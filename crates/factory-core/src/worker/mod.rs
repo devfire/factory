@@ -186,6 +186,9 @@ impl Worker {
         let sweep_clock = Arc::clone(&self.deps.clock);
         let sweep_cancel = cancel.child_token();
         let sweep_cancel_loop = sweep_cancel.clone();
+        // Exposed from the start, so the first failure shows as an increase.
+        let sweep_failures = metrics::counter!("factory_worker_sweep_failures_total");
+        sweep_failures.increment(0);
         let mut sweep_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(sweep_interval);
             loop {
@@ -194,6 +197,7 @@ impl Worker {
                     () = sweep_cancel_loop.cancelled() => break,
                     _ = ticker.tick() => {
                         if let Err(err) = sweep_store.sweep_maintenance(sweep_clock.now(), 50).await {
+                            sweep_failures.increment(1);
                             warn!(error = %err, "maintenance sweep failed");
                         }
                     }

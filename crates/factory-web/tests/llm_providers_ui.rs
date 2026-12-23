@@ -194,7 +194,6 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         build_router(state.clone()),
         state,
         Arc::new(factory_core::events::BroadcastEventBus::default()),
-        None,
         CancellationToken::new(),
     );
 

@@ -131,7 +131,6 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
         build_router(state.clone()),
         state,
         Arc::new(factory_core::events::BroadcastEventBus::default()),
-        None,
         CancellationToken::new(),
     );
     (store, router, alice, private_key.expose_secret().to_owned())

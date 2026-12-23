@@ -425,7 +425,7 @@ async fn injected_clients_and_private_allowlist_reach_the_oauth_engine() {
         api.secret_sealer.clone_from(&s.auth_state.secret_sealer);
         let config = McpOperatorConfig::parse(allowlist.as_deref(), Some(&clients)).unwrap();
         let router = factory_web::mount_web_and_metrics_with_mcp_oauth(
-            axum::Router::new(), api, Arc::new(factory_core::events::BroadcastEventBus::default()), None,
+            axum::Router::new(), api, Arc::new(factory_core::events::BroadcastEventBus::default()),
             CancellationToken::new(), Some(McpOAuth::new(s.fake.clone(), config).unwrap()),
         );
         let uri = format!("/auth/mcp/{}/connect", s.server_id);

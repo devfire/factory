@@ -7,10 +7,12 @@ use crate::model::{
     WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary, WorkflowRun,
 };
 use crate::skill::{CreateSkillRequest, PatchSkillRequest, Skill, SkillId};
+mod queue;
 mod run_store;
 mod transitions;
 mod worker_store;
 
+pub use self::queue::{QueueStats, QueueStatsStore};
 pub use self::run_store::{MAX_EVENTS_PAGE_QUERY, RunControlStore, RunQueryStore};
 pub use self::transitions::{
     CompleteTaskTransition, FailTaskTransition, FailureMessage, LeaseFence, NewArtifact,

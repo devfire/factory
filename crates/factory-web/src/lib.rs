@@ -47,24 +47,24 @@ pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
     PrometheusBuilder::new().install_recorder()
 }
 
+/// Router exposing only `GET /metrics`. It is unauthenticated: serve it on a
+/// private listener, never merged into the application router.
+pub fn metrics_router(handle: PrometheusHandle) -> Router {
+    Router::new()
+        .route("/metrics", get(prometheus_metrics))
+        .with_state(handle)
+}
+
 /// Mounts the embedded Web UI, SSE event stream, `/health/live`, `/health/ready`,
-/// optional `/metrics`, and low-cardinality RED metrics middleware onto `api_router`.
+/// and low-cardinality RED metrics middleware onto `api_router`.
 #[allow(clippy::too_many_lines)]
 pub fn mount_web_and_metrics(
     api_router: Router,
     api_state: ApiState,
     event_bus: Arc<dyn EventBus>,
-    metrics_handle: Option<PrometheusHandle>,
     cancel: CancellationToken,
 ) -> Router {
-    mount_web_and_metrics_with_mcp_oauth(
-        api_router,
-        api_state,
-        event_bus,
-        metrics_handle,
-        cancel,
-        None,
-    )
+    mount_web_and_metrics_with_mcp_oauth(api_router, api_state, event_bus, cancel, None)
 }
 
 /// Like [`mount_web_and_metrics`], but with [`mcp_auth::McpOAuth`] wired so
@@ -76,7 +76,6 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
     api_router: Router,
     api_state: ApiState,
     event_bus: Arc<dyn EventBus>,
-    metrics_handle: Option<PrometheusHandle>,
     cancel: CancellationToken,
     mcp_oauth: Option<mcp_auth::McpOAuth>,
 ) -> Router {
@@ -352,13 +351,10 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
         auth::require_ui_auth,
     ));
 
-    let mut misc_routes = Router::new()
+    let misc_routes = Router::new()
         .route("/", get(|| async { Redirect::to("/ui") }))
         .route("/health/live", get(health::healthz))
         .route("/health/ready", get(health::readyz).with_state(api_state));
-    if let Some(handle) = metrics_handle {
-        misc_routes = misc_routes.route("/metrics", get(prometheus_metrics).with_state(handle));
-    }
     let misc_routes = with_observability_and_security(misc_routes, origin_policy);
 
     api_router

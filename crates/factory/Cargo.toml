@@ -16,6 +16,7 @@ workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
 factory-api.workspace = true
 factory-core.workspace = true
@@ -23,6 +24,8 @@ factory-dsl.workspace = true
 factory-harness.workspace = true
 factory-store-pg.workspace = true
 factory-web.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,5 +37,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 [dev-dependencies]
+nix.workspace = true
+reqwest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

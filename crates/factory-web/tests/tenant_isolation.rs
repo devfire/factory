@@ -119,7 +119,6 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         build_router(state.clone()),
         state,
         event_bus,
-        None,
         cancel,
     );
 

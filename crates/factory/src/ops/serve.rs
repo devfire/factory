@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::{connect_pg_store, spawn_shutdown_signal_listener};
+use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener};
 use crate::ServeArgs;
 
 struct PgStoreReadiness(Arc<PgStore>);
@@ -175,23 +175,12 @@ fn build_http_router(
         config,
         draining,
     };
-    // /metrics is unauthenticated, so it is only served on a loopback bind.
-    let metrics_handle = if opts.bind.ip().is_loopback() {
-        Some(
-            factory_web::install_prometheus_recorder()
-                .context("failed to install Prometheus metrics recorder")?,
-        )
-    } else {
-        warn!(bind = %opts.bind, "/metrics disabled on non-loopback bind; scrape via a loopback-only endpoint or place it behind auth");
-        None
-    };
     let mcp_oauth = McpOAuth::new(store, mcp_config)
         .context("invalid MCP OAuth HTTP client configuration")?;
     Ok(factory_web::mount_web_and_metrics_with_mcp_oauth(
         build_router(state.clone()),
         state,
         event_bus,
-        metrics_handle,
         cancel,
         Some(mcp_oauth),
     ))
@@ -228,6 +217,7 @@ pub(super) struct PreparedHttpServer {
     pub(super) cancel: CancellationToken,
     pub(super) router: axum::Router,
     pub(super) listener: TcpListener,
+    pub(super) metrics: MetricsListener,
 }
 
 pub(super) async fn prepare_http_server(
@@ -235,6 +225,12 @@ pub(super) async fn prepare_http_server(
     auto_migrate: bool,
     opts: &ServeArgs,
 ) -> Result<PreparedHttpServer> {
+    // Before the store, so that nothing it records is lost.
+    let metrics = MetricsListener::bind(
+        opts.metrics.metrics_bind,
+        "--metrics-bind / FACTORY_METRICS_BIND",
+    )
+    .await?;
     let store = connect_pg_store(database_url, auto_migrate).await?;
     warn_if_local_repos_multi_tenant(&store, opts.allow_local_repos).await;
     let clock = Arc::new(SystemClock);
@@ -264,6 +260,7 @@ pub(super) async fn prepare_http_server(
         cancel,
         router,
         listener,
+        metrics,
     })
 }
 
@@ -273,14 +270,20 @@ pub(crate) async fn run_serve(
     opts: ServeArgs,
 ) -> Result<()> {
     let srv = prepare_http_server(database_url, auto_migrate, &opts).await?;
-    info!(bind = %opts.bind, "starting factory control-plane HTTP API & Web UI server");
-    serve_with_graceful_shutdown(
+    let bind = srv
+        .listener
+        .local_addr()
+        .context("failed to read the server address")?;
+    let metrics_server = srv.metrics.start(srv.store, srv.clock)?;
+    info!(%bind, "starting factory control-plane HTTP API & Web UI server");
+    let served = serve_with_graceful_shutdown(
         srv.listener,
         srv.router,
         srv.draining,
         srv.drain_timeout,
         srv.cancel,
     )
-    .await
-    .context("control-plane HTTP server exited with error")
+    .await;
+    metrics_server.shutdown().await;
+    served.context("control-plane HTTP server exited with error")
 }

@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::{connect_pg_store, spawn_shutdown_signal_listener};
+use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener};
 use crate::WorkerArgs;
 
 struct LlmProviderSetup {
@@ -291,7 +291,14 @@ pub(crate) async fn run_worker(
     opts: WorkerArgs,
 ) -> Result<()> {
     let limits = opts.sandbox_limits.resolve().await?;
+    // Before the store, so that nothing it records is lost.
+    let metrics = MetricsListener::bind(
+        opts.metrics.worker_metrics_bind,
+        "--worker-metrics-bind / FACTORY_WORKER_METRICS_BIND",
+    )
+    .await?;
     let store = connect_pg_store(database_url, auto_migrate).await?;
+    let metrics_server = metrics.start(store.clone(), Arc::new(SystemClock))?;
     let drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs.get());
     let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, limits)?;
     let cancel = CancellationToken::new();
@@ -309,6 +316,7 @@ pub(crate) async fn run_worker(
         .context("worker drain deadline expired")?
         .context("worker loop failed during drain"),
     };
+    metrics_server.shutdown().await;
     res?;
     info!("worker drained cleanly");
     Ok(())

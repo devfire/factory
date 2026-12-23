@@ -1,5 +1,6 @@
 //! Operational subcommands: database admin, `serve`, `worker` and `dev`.
 
+mod metrics;
 mod serve;
 mod worker;
 
@@ -18,9 +19,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::{ServeArgs, WorkerArgs};
+use metrics::MetricsListener;
 use serve::prepare_http_server;
 use worker::build_worker;
 
+pub(crate) use metrics::{ServeMetricsArgs, WorkerMetricsArgs};
 pub(crate) use serve::run_serve;
 pub(crate) use worker::{parse_provider, run_worker};
 
@@ -101,6 +104,7 @@ pub(crate) async fn run_dev(
     let srv = prepare_http_server(database_url, auto_migrate, &serve_opts).await?;
     let worker_drain_timeout = Duration::from_secs(worker_opts.worker_drain_timeout_secs.get());
     let dev_loopback = serve_opts.bind.ip().is_loopback();
+    let metrics_server = srv.metrics.start(srv.store.clone(), srv.clock.clone())?;
     let (worker, wid) = build_worker(worker_opts, srv.store, srv.clock, dev_loopback, limits)?;
 
     info!(bind = %serve_opts.bind, worker_id = %wid, "starting factory dev (API + Web UI + worker)");
@@ -139,6 +143,7 @@ pub(crate) async fn run_dev(
     };
 
     let (srv_res, wrk_res) = tokio::join!(srv_fut, wrk_fut);
+    metrics_server.shutdown().await;
     srv_res?;
     wrk_res?;
     info!("factory dev drained cleanly");

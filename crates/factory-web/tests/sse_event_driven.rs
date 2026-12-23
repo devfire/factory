@@ -164,7 +164,6 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         build_router(state.clone()),
         state,
         event_bus,
-        None,
         cancel.clone(),
     );
 

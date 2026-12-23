@@ -7,7 +7,7 @@
 - `cargo run -p factory -- migrate` — apply embedded migrations; requires `DATABASE_URL`.
 - `factory dev`/`serve` require `FACTORY_GITHUB_CLIENT_ID`, `FACTORY_GITHUB_CLIENT_SECRET`, and a fail-closed allowlist: `FACTORY_ALLOWED_GITHUB_USER_IDS`, `FACTORY_ALLOWED_GITHUB_ORG_IDS`, or explicit `FACTORY_ALLOW_ANY_GITHUB_USER=true`. Local OAuth callback: `http://127.0.0.1:8080/auth/github/callback`.
 - `cargo run -p factory -- dev --bind 127.0.0.1:8080` — API + Web UI + worker. Add `--allow-local-repos` only for a trusted local deployment.
-- `cargo run -p factory -- serve` and `cargo run -p factory -- worker --concurrency 4 --bwrap-bin /usr/bin/bwrap` — separate active-active roles. Workers need task/LLM/forge credentials; `serve` must not hold forge tokens.
+- `cargo run -p factory -- serve` and `cargo run -p factory -- worker --concurrency 4 --bwrap-bin /usr/bin/bwrap` — separate active-active roles. Workers need task/LLM/forge credentials; `serve` must not hold forge tokens. Metrics: `curl 127.0.0.1:9464/metrics` (serve/dev), `curl 127.0.0.1:9465/metrics` (worker); a second worker on one host needs its own `--worker-metrics-bind`.
 - `cargo run -p factory -- secret-keygen --key-id v1` — print HPKE env lines for LLM provider secret sealing; keep the private key worker-only.
 
 ## Client
