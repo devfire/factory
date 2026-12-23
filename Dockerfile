@@ -45,9 +45,13 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
 
 USER factory
 WORKDIR /home/factory
+# Standalone image default; Compose overrides the derived settings at runtime.
+ARG FACTORY_PORT=8888
 ENV HOME=/home/factory \
-    FACTORY_BIND=0.0.0.0:8080 \
+    FACTORY_BIND=0.0.0.0:${FACTORY_PORT} \
+    FACTORY_API_URL=http://127.0.0.1:${FACTORY_PORT} \
+    FACTORY_PUBLIC_BASE_URL=http://127.0.0.1:${FACTORY_PORT} \
     FACTORY_TOOLCHAIN_DIR=/usr/local
-EXPOSE 8080
+EXPOSE ${FACTORY_PORT}
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["dev"]
