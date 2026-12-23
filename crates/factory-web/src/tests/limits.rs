@@ -234,6 +234,23 @@ fn client_ip_resolves_forwarded_for_behind_trusted_proxy() {
 }
 
 #[test]
+fn client_ip_buckets_ipv6_by_prefix_and_unmaps_ipv4() {
+    let key = |ip: &str| {
+        let req = Request::builder()
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                ip.parse().unwrap(),
+                40_000,
+            )))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        client_ip(&req, &[])
+    };
+    assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+    assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+    assert_eq!(key("::ffff:203.0.113.7"), key("203.0.113.7"));
+}
+
+#[test]
 fn metric_method_normalizes_unknown_methods() {
     assert_eq!(metric_method(&axum::http::Method::GET), "GET");
     assert_eq!(metric_method(&axum::http::Method::POST), "POST");
