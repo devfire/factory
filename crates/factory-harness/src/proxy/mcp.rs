@@ -2,19 +2,16 @@
 //! and header hygiene.
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
-use factory_core::mcp::McpTransport;
-use futures_util::StreamExt as _;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use tokio::time::Instant;
 
 use super::ProxyState;
 use super::grant::{Grant, McpGrantConfig, grant_for};
-use super::mcp_sse::{SseFrameTransformer, SseTransformConfig, transform_jsonrpc_value};
+use super::mcp_relay::{RelayContext, admit, build_mcp_response, local_response};
 use super::server::error_response;
 
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_MCP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BATCH_ITEMS: usize = 64;
 const ALLOWED_METHODS: [&str; 6] = [
     "initialize",
@@ -54,7 +51,7 @@ pub fn parse_mcp_route(path: &str) -> Option<McpRoute> {
     }
 }
 
-fn jsonrpc_error(id: &serde_json::Value, code: i64, message: &str) -> serde_json::Value {
+pub(super) fn jsonrpc_error(id: &serde_json::Value, code: i64, message: &str) -> serde_json::Value {
     serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
@@ -155,7 +152,7 @@ pub fn evaluate_client_payload(
     }
 }
 
-fn is_hop(name: &str) -> bool {
+pub(super) fn is_hop(name: &str) -> bool {
     matches!(name, "host" | "content-length" | "connection" | "keep-alive" | "proxy-connection" | "te" | "trailer" | "trailers" | "transfer-encoding" | "upgrade")
 }
 
@@ -191,19 +188,30 @@ pub fn build_mcp_upstream_headers(headers: &HeaderMap, bearer: Option<&str>) -> 
     out
 }
 
-fn local_response(local: Vec<serde_json::Value>, batch: bool) -> Response<Body> {
-    if local.is_empty() {
-        return Response::builder().status(StatusCode::ACCEPTED).body(Body::empty())
-            .unwrap_or_else(|_| Response::new(Body::empty()));
-    }
-    let body = if batch || local.len() > 1 {
-        serde_json::Value::Array(local).to_string()
-    } else {
-        local.into_iter().next().map_or_else(String::new, |v| v.to_string())
+/// Rejects HTTP methods the route does not serve, then picks the upstream URL.
+fn resolve_upstream(
+    grant: &Grant,
+    config: &McpGrantConfig,
+    route: &McpRoute,
+    method: &Method,
+) -> Result<url::Url, Response<Body>> {
+    let (allowed, token) = match route {
+        McpRoute::Server { .. } => (
+            matches!(*method, Method::GET | Method::POST | Method::DELETE),
+            None,
+        ),
+        McpRoute::Messages { token, .. } => (*method == Method::POST, Some(token)),
     };
-    Response::builder().status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body)).unwrap_or_else(|_| Response::new(Body::empty()))
+    if !allowed {
+        return Err(error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method"));
+    }
+    let Some(token) = token else {
+        return Ok(config.endpoint_url.clone());
+    };
+    let map = grant.sse_endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(token)
+        .cloned()
+        .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "unknown MCP SSE endpoint token"))
 }
 
 pub(crate) async fn handle_mcp_request(
@@ -218,23 +226,19 @@ pub(crate) async fn handle_mcp_request(
         Ok(g) => g,
         Err(r) => return r,
     };
-    let (name, token) = match &route {
-        McpRoute::Server { name } => (name.clone(), None),
-        McpRoute::Messages { name, token } => (name.clone(), Some(token.clone())),
-    };
+    let (McpRoute::Server { name } | McpRoute::Messages { name, .. }) = &route;
+    let name = name.clone();
     let Some(config) = grant.mcp_servers.get(&name).cloned() else {
         return error_response(StatusCode::NOT_FOUND, "MCP server not found");
     };
-    let upstream_url = if let Some(tok) = &token {
-        let map = grant.sse_endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match map.get(tok) {
-            Some(u) => u.clone(),
-            None => return error_response(StatusCode::NOT_FOUND, "unknown MCP SSE endpoint token"),
-        }
-    } else {
-        config.endpoint_url.clone()
+    let upstream_url = match resolve_upstream(&grant, &config, &route, req.method()) {
+        Ok(url) => url,
+        Err(r) => return r,
     };
-    grant.usage.mcp_requests.fetch_add(1, Ordering::SeqCst);
+    let permit = match admit(&grant) {
+        Ok(permit) => permit,
+        Err(r) => return r,
+    };
     let (parts, body) = req.into_parts();
     let is_post = parts.method == Method::POST;
     let mut forward_body: Option<serde_json::Value> = None;
@@ -286,99 +290,20 @@ pub(crate) async fn handle_mcp_request(
     } else if !is_post {
         rb = rb.header(axum::http::header::ACCEPT, "text/event-stream");
     }
+    let deadline = Instant::now() + grant.limits.mcp.response_timeout;
     let upstream = tokio::select! {
         () = grant.usage.cancel.cancelled() => return error_response(StatusCode::BAD_GATEWAY, "request cancelled"),
-        r = rb.send() => match r { Ok(r) => r, Err(e) => {
-            tracing::warn!(task=%grant.task_label, mcp_server=%name, is_connect=e.is_connect(), "MCP upstream request failed");
-            return error_response(StatusCode::BAD_GATEWAY, "MCP upstream request failed");
-        }},
+        r = tokio::time::timeout_at(deadline, rb.send()) => match r {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::warn!(task=%grant.task_label, mcp_server=%name, is_connect=e.is_connect(), "MCP upstream request failed");
+                return error_response(StatusCode::BAD_GATEWAY, "MCP upstream request failed");
+            }
+            Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "MCP upstream timed out"),
+        },
     };
-    build_mcp_response(upstream, &grant, &config, request_id, local_errors).await
-}
-
-async fn build_mcp_response(
-    upstream: reqwest::Response,
-    grant: &Grant,
-    config: &McpGrantConfig,
-    request_id: serde_json::Value,
-    local_errors: Vec<serde_json::Value>,
-) -> Response<Body> {
-    if upstream.status().as_u16() == 401 {
-        grant.usage.mcp_auth_failures.fetch_add(1, Ordering::SeqCst);
-        let body = jsonrpc_error(&request_id, -32001, "MCP upstream authentication failed").to_string();
-        return Response::builder().status(StatusCode::BAD_GATEWAY)
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body)).unwrap_or_else(|_| Response::new(Body::empty()));
-    }
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = upstream.headers().get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-    let mut builder = Response::builder().status(status);
-    for (n, v) in upstream.headers() {
-        let lower = n.as_str();
-        if is_hop(lower) || lower == "www-authenticate" || lower == "content-length" {
-            continue;
-        }
-        builder = builder.header(n, v);
-    }
-    if content_type.contains("text/event-stream") {
-        let cfg = SseTransformConfig::new(config.name.clone(), config.transport, config.endpoint_url.clone(), config.allowed_tools.clone(), Arc::clone(&grant.sse_endpoints));
-        let cancel = grant.usage.cancel.clone();
-        let stream = futures_util::stream::unfold((upstream.bytes_stream(), SseFrameTransformer::new(cfg), cancel), |(mut s, mut t, c)| async move {
-            tokio::select! {
-                () = c.cancelled() => None,
-                item = s.next() => match item {
-                    Some(Ok(chunk)) => match t.feed(&chunk) {
-                        Ok(out) => Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(out)), (s, t, c))),
-                        Err(_) => None,
-                    },
-                    Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), (s, t, c))),
-                    None => match t.finish() {
-                        Ok(out) if !out.is_empty() => Some((Ok(axum::body::Bytes::from(out)), (s, SseFrameTransformer::new(SseTransformConfig::new(String::new(), McpTransport::Http, url::Url::parse("https://invalid.invalid/").unwrap_or_else(|_| unreachable!()), None, Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())))), c))),
-                        _ => None,
-                    },
-                },
-            }
-        });
-        return builder.body(Body::from_stream(stream)).unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "MCP response build failed"));
-    }
-    // Bounded JSON (or other) response.
-    let mut stream = upstream.bytes_stream();
-    let mut buf = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else { return error_response(StatusCode::BAD_GATEWAY, "MCP upstream read failed"); };
-        if buf.len() + chunk.len() > MAX_MCP_RESPONSE_BYTES {
-            return error_response(StatusCode::BAD_GATEWAY, "MCP upstream response too large");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    if (content_type.contains("json") || !buf.is_empty())
-        && let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&buf)
-    {
-        let transformed = match &mut v {
-            serde_json::Value::Array(items) => {
-                let mut out = Vec::new();
-                for i in items.drain(..) {
-                    if let Some(t) = transform_jsonrpc_value(&i, config.allowed_tools.as_ref()) { out.push(t); }
-                }
-                serde_json::Value::Array(out)
-            }
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Object(_) => transform_jsonrpc_value(&v, config.allowed_tools.as_ref()).unwrap_or(serde_json::Value::Null),
-        };
-        let mut v = transformed;
-        if !local_errors.is_empty() {
-            let mut arr = match v {
-                serde_json::Value::Array(a) => a,
-                serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Object(_) => vec![v],
-            };
-            arr.extend(local_errors);
-            v = serde_json::Value::Array(arr);
-        }
-        return builder
-            .body(Body::from(serde_json::to_vec(&v).unwrap_or_default()))
-            .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "MCP response build failed"));
-    }
-    builder.body(Body::from(buf)).unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "MCP response build failed"))
+    let ctx = RelayContext { grant: &grant, config: &config, permit, deadline };
+    build_mcp_response(upstream, ctx, request_id, local_errors).await
 }
 
 #[cfg(test)]

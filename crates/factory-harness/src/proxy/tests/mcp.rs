@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::McpLimits;
 use crate::proxy::grant::McpGrantConfig;
 use factory_core::mcp::McpTransport;
 use std::collections::HashSet;
@@ -15,6 +16,10 @@ fn mcp_config(upstream: &MockServer, transport: McpTransport) -> McpGrantConfig 
 }
 
 fn start_mcp(upstream: &MockServer, transport: McpTransport) -> (CredentialProxy, TokenGuard, TaskSocket) {
+    start_mcp_with(upstream, transport, GrantLimits::default())
+}
+
+fn start_mcp_with(upstream: &MockServer, transport: McpTransport, limits: GrantLimits) -> (CredentialProxy, TokenGuard, TaskSocket) {
     let proxy = CredentialProxy::new().expect("proxy");
     let addr: SocketAddr = upstream.address().to_owned();
     proxy.register_mcp_test_override("127.0.0.1", 443, addr);
@@ -24,7 +29,7 @@ fn start_mcp(upstream: &MockServer, transport: McpTransport) -> (CredentialProxy
             None,
             CostUsd::from_usd_whole(5),
             Vec::new(),
-            GrantLimits::default(),
+            limits,
             Duration::from_secs(60),
             "run/task".to_owned(),
             vec![mcp_config(upstream, transport)],
@@ -123,4 +128,35 @@ async fn production_resolver_rejects_loopback() {
     let name = reqwest::dns::Name::from_str("127.0.0.1").expect("name");
     assert!(resolver.resolve(name).await.is_err());
     // test-support overrides pin exact host, production has none (above).
+}
+
+#[tokio::test]
+async fn caps_and_deadline_bound_a_stalled_upstream() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30))).mount(&upstream).await;
+    let limits = GrantLimits {
+        mcp: McpLimits { max_requests: 1, max_concurrent: 1, response_timeout: Duration::from_millis(500), ..McpLimits::default() },
+        ..GrantLimits::default()
+    };
+    let (_p, _g, s) = start_mcp_with(&upstream, McpTransport::Http, limits);
+    let call = || socket_request(s.path(), "POST", "/mcp/github", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, &[]);
+    let (stalled, refused) = tokio::join!(call(), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        call().await
+    });
+    assert!(refused.1.contains("concurrent MCP requests"), "{}", refused.1);
+    assert_eq!(stalled.0, StatusCode::GATEWAY_TIMEOUT, "{}", stalled.1);
+    let (status, body) = call().await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(body.contains("MCP request limit"), "{body}");
+}
+
+#[tokio::test]
+async fn mixed_batch_answered_over_sse_keeps_local_denials() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_raw("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n", "text/event-stream")).mount(&upstream).await;
+    let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
+    let (status, body) = socket_request(s.path(), "POST", "/mcp/github", r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"prompts/get"}]"#, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("-32601") && body.contains("\"id\":1"), "{body}");
 }

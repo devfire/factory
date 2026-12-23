@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 
 use super::ProxyState;
 use super::egress::handle_connect;
-use super::grant::{ConnectionPermitSlot, Grant, InFlightGuard, grant_for, try_increment_below};
+use super::grant::{ConnectionPermitSlot, Grant, grant_for};
+use super::usage::{InFlightGuard, try_increment_below};
 use super::provider::{BedrockAuth, Provider, ProviderConfig};
 use super::response::pump_body;
 
@@ -568,7 +569,7 @@ fn enforce_model_allowlist(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::grant::{GrantLimits, GrantUsage};
+    use crate::proxy::usage::{GrantLimits, GrantUsage, McpLimits};
     use factory_core::model::CostUsd;
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -583,7 +584,7 @@ mod tests {
             mcp_servers: HashMap::new(),
             sse_endpoints: Arc::new(std::sync::Mutex::new(HashMap::new())),
             limits,
-            usage: Arc::new(GrantUsage::new(limits.max_connections)),
+            usage: Arc::new(GrantUsage::new(&limits)),
             expires_at: Instant::now() + Duration::from_secs(60),
             task_label: "test-task".to_owned(),
         }
@@ -595,6 +596,7 @@ mod tests {
             max_requests: 2,
             max_concurrent: 1,
             max_connections: 4,
+            mcp: McpLimits::default(),
         });
 
         let guard1 = acquire_grant_slot(&grant).expect("first slot succeeds");
@@ -626,6 +628,7 @@ mod tests {
             max_requests: u64::MAX,
             max_concurrent: 2,
             max_connections: 4,
+            mcp: McpLimits::default(),
         });
         max_grant.usage.requests.store(u64::MAX, Ordering::SeqCst);
         let err = acquire_grant_slot(&max_grant)

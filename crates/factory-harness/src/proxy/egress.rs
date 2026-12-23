@@ -5,7 +5,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::grant::{ConnectionPermitSlot, grant_for, try_increment_below};
+use super::grant::{ConnectionPermitSlot, grant_for};
+use super::usage::try_increment_below;
 use super::server::error_response;
 use super::{ProxyError, ProxyState};
 
