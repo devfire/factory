@@ -2,6 +2,9 @@
 #
 #   docker compose up
 #
+# Optional: set FACTORY_PORT in your shell or .env to change the default
+# port (8888) for the server, published port, healthcheck, and CLI login.
+#
 # Then open http://127.0.0.1:8888/ui and sign in with the local account
 # printed once in the logs (`docker compose logs factory`):
 #   username: admin        (override with FACTORY_LOCAL_USERNAME)
@@ -35,13 +38,19 @@ services:
       - factory_pgdata:/var/lib/postgresql/data
 
   factory:
-    build: .
+    build:
+      context: .
+      args:
+        FACTORY_PORT: "${FACTORY_PORT:-8888}"
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       DATABASE_URL: postgres://factory:factory_dev_password@postgres:5432/factory
-      FACTORY_BIND: "0.0.0.0:8080"
+      FACTORY_BIND: "0.0.0.0:${FACTORY_PORT:-8888}"
+      FACTORY_API_URL: "http://127.0.0.1:${FACTORY_PORT:-8888}"
+      # Browser-facing origin, including for `factory login` inside the container.
+      FACTORY_PUBLIC_BASE_URL: "${FACTORY_PUBLIC_BASE_URL:-http://127.0.0.1:${FACTORY_PORT:-8888}}"
       # Local login: account auto-provisioned on first start (password in logs).
       FACTORY_LOCAL_LOGIN: "true"
       FACTORY_LOCAL_USERNAME: "${FACTORY_LOCAL_USERNAME:-admin}"
@@ -67,7 +76,7 @@ services:
       FACTORY_UNSAFE_DISABLE_SANDBOX_LIMITS: "true"
       FACTORY_UNSAFE_DISABLE_SANDBOX_HARDENING: "true"
     ports:
-      - "127.0.0.1:8888:8080"
+      - "127.0.0.1:${FACTORY_PORT:-8888}:${FACTORY_PORT:-8888}"
     volumes:
       - factory_data:/data
     # bwrap needs to create user/mount namespaces for task sandboxes.
@@ -77,7 +86,7 @@ services:
       - seccomp=unconfined
       - apparmor=unconfined
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${FACTORY_PORT:-8888}/health/live"]
       interval: 5s
       timeout: 5s
       retries: 12
