@@ -1,7 +1,6 @@
 //! Bounded retry for git operations that talk to a remote (issue #127).
 
-use super::{GitFailure, attempt_git, ws_err};
-use crate::forge::GitAuth;
+use super::{GitFailure, Remote, attempt_git, ws_err};
 use factory_core::error::HarnessError;
 use std::path::Path;
 use std::time::Duration;
@@ -49,11 +48,11 @@ async fn back_off(delay: Duration, error: &HarnessError) {
 pub(super) async fn run_git_retrying(
     cwd: Option<&Path>,
     args: &[&str],
-    auth: Option<&GitAuth>,
+    remote: &Remote<'_>,
 ) -> Result<String, HarnessError> {
     let mut delays = BACKOFF.into_iter();
     loop {
-        match attempt_git(cwd, args, auth).await {
+        match attempt_git(cwd, args, Some(remote)).await {
             Ok(out) => return Ok(out),
             Err(GitFailure { error, transient }) => match delays.next() {
                 Some(delay) if transient => back_off(delay, &error).await,
@@ -72,16 +71,15 @@ pub(super) async fn run_git_retrying(
 /// an unverifiable outcome is permanent.
 pub(super) async fn push_reconciled(
     worktree: &Path,
-    repo_url: &str,
+    remote: &Remote<'_>,
     target_ref: &str,
     head_sha: &str,
-    auth: Option<&GitAuth>,
 ) -> Result<(), HarnessError> {
     let push_spec = format!("HEAD:{target_ref}");
-    let push = ["push", "--quiet", repo_url, "--", &push_spec];
+    let push = ["push", "--quiet", remote.url(), "--", &push_spec];
     let mut delays = BACKOFF.into_iter();
     loop {
-        let Err(GitFailure { error, transient }) = attempt_git(Some(worktree), &push, auth).await
+        let Err(GitFailure { error, transient }) = attempt_git(Some(worktree), &push, Some(remote)).await
         else {
             return Ok(());
         };
@@ -89,8 +87,8 @@ pub(super) async fn push_reconciled(
         if !transient && !error.is_retryable() {
             return Err(error);
         }
-        let ls_remote = ["ls-remote", "--", repo_url, target_ref];
-        let refs = run_git_retrying(Some(worktree), &ls_remote, auth)
+        let ls_remote = ["ls-remote", "--", remote.url(), target_ref];
+        let refs = run_git_retrying(Some(worktree), &ls_remote, remote)
             .await
             .map_err(|check| {
                 ws_err(

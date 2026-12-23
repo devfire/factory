@@ -8,7 +8,7 @@ use super::providers::push_unique_secrets;
 use super::quota::DiskQuotaDirs;
 use super::{cancellable, launch_err, ws_err};
 use crate::forge::GitAuth;
-use crate::git;
+use crate::git::{self, RemoteGuard};
 use crate::path::write_input_file;
 use crate::proxy::{CredentialProxy, Provider};
 use async_trait::async_trait;
@@ -138,6 +138,7 @@ impl BubblewrapRunner {
                 &in_dir,
                 &out_dir,
                 git_auth.as_ref(),
+                &self.config.remote_guard,
             ),
             deadline,
             &cancel,
@@ -211,6 +212,7 @@ impl BubblewrapRunner {
             workspace_dir: &workspace_dir,
             out_dir: &out_dir,
             git_auth: git_auth.as_ref(),
+            remote_guard: &self.config.remote_guard,
             deadline,
             cancel: &cancel,
             forge: self.config.forge.as_deref(),
@@ -244,6 +246,7 @@ impl BubblewrapRunner {
                 target_ref,
                 &commit_msg,
                 git_auth,
+                &self.config.remote_guard,
             )
             .await?;
             let change_request_url =
@@ -301,6 +304,7 @@ async fn prepare_sandbox_dirs_and_checkout(
     in_dir: &Path,
     out_dir: &Path,
     git_auth: Option<&GitAuth>,
+    remote_guard: &RemoteGuard,
 ) -> Result<(), HarnessError> {
     // Directory creation + input-file writes are blocking FS I/O: run them
     // on the blocking pool, not a Tokio worker.
@@ -322,6 +326,7 @@ async fn prepare_sandbox_dirs_and_checkout(
         req.input_ref.as_deref(),
         workspace_dir,
         git_auth,
+        remote_guard,
     )
     .await?;
     if !req.input_files.is_empty() {

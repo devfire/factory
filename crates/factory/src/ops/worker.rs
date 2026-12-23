@@ -151,6 +151,7 @@ pub(super) fn build_worker(
         bwrap_bin: opts.bwrap_bin,
         proxy_providers: Some(llm.proxy_providers),
         forge: configure_forge_broker()?,
+        remote_guard: opts.git_remote.guard()?,
         provider_hosted_tools: opts.provider_hosted_tools,
         resource_limits,
         ..BubblewrapConfig::default()

@@ -1,6 +1,7 @@
 mod askpass;
 mod nested;
 mod redact;
+mod remote;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -12,6 +13,8 @@ use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::ids::CommitSha;
 use nested::assert_no_nested_repository;
 use redact::{git_config_has_credentialed_remote, git_stderr, url_embeds_credentials};
+pub use remote::{HostResolver, RemoteGuard, SystemResolver};
+use remote::{PinError, Pinned, Remote};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -30,16 +33,17 @@ fn ws_err(message: impl Into<String>, retryable: bool) -> HarnessError {
 /// pins `GIT_DIR`/`GIT_WORK_TREE`, so sandbox-writable `.git` is never
 /// read — `filter.*`/`gpg.program`/`receivepack`/`askPass`/`helper`/
 /// `include.path` in it cannot execute. Env cleared, no redirects. Nested
-/// repositories are refused before publish (see [`nested`]).
+/// repositories are refused before publish (see [`nested`]). Network access
+/// is off by default (`file` transport, no ssh) and granted per invocation
+/// by [`remote`] after the destination address has been checked.
 const GIT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const GIT_ALLOW_PROTOCOL: &str = "file:https:http:ssh";
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_GIT_OUTPUT: usize = 4 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const GIT_ISOLATION: &[&str] = &[
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
-    "core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+    "core.sshCommand=/bin/false",
     "credential.helper=",
     "protocol.ext.allow=never",
     "commit.gpgsign=false",
@@ -58,14 +62,14 @@ fn host_git_dir(worktree: &Path) -> PathBuf {
     base.join(".factory-git")
 }
 
-fn git_command(cwd: Option<&Path>, args: &[&str]) -> Command {
+fn git_command(cwd: Option<&Path>, args: &[&str], pinned: Option<&Pinned>) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear()
         .env("PATH", GIT_PATH)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
+        .env("GIT_ALLOW_PROTOCOL", pinned.map_or("file", |p| p.protocol))
         .env("GIT_TERMINAL_PROMPT", "0")
         // Env beats `core.askPass`; default fails closed.
         .env("GIT_ASKPASS", "/bin/false")
@@ -79,6 +83,10 @@ fn git_command(cwd: Option<&Path>, args: &[&str]) -> Command {
             .env("GIT_WORK_TREE", dir);
     }
     for cfg in GIT_ISOLATION {
+        cmd.arg("-c").arg(cfg);
+    }
+    // Later settings win over the fail-closed defaults above.
+    for cfg in pinned.iter().flat_map(|p| &p.config) {
         cmd.arg("-c").arg(cfg);
     }
     cmd.args(args);
@@ -119,13 +127,15 @@ fn unreadable_git_config() -> HarnessError {
 ///
 /// # Errors
 ///
-/// `WorkspaceFailed` on `-`-prefixed/credentialed args or git failure.
+/// `WorkspaceFailed` on `-`-prefixed/credentialed args, a `repo_url` host
+/// that `guard` refuses, or git failure.
 pub async fn checkout_revision(
     repo_url: &str,
     commit: &CommitSha,
     fetch_ref: Option<&str>,
     dest: &Path,
     auth: Option<&GitAuth>,
+    guard: &RemoteGuard,
 ) -> Result<(), HarnessError> {
     if url_embeds_credentials(repo_url) {
         return Err(ws_err("repo_url must not embed credentials", false));
@@ -136,6 +146,8 @@ pub async fn checkout_revision(
             false,
         ));
     }
+
+    let remote = Remote::parse(repo_url, auth, guard)?;
 
     let git_dir_arg = format!(
         "--separate-git-dir={}",
@@ -148,10 +160,10 @@ pub async fn checkout_revision(
             "--quiet",
             &git_dir_arg,
             "--",
-            repo_url,
+            remote.url(),
             &dest.to_string_lossy(),
         ],
-        auth,
+        &remote,
     )
     .await?;
     // Prove host clone config is credential-free pre-bind-mount.
@@ -163,7 +175,7 @@ pub async fn checkout_revision(
     // fetched by ID.
     let wanted = match fetch_ref {
         Some(name) => Some(name),
-        None => run_git(Some(dest), &["cat-file", "-e", &object], None)
+        None => run_git(Some(dest), &["cat-file", "-e", &object])
             .await
             .is_err()
             .then_some(commit),
@@ -172,17 +184,12 @@ pub async fn checkout_revision(
         // Fetch from the validated URL, never a rewritable remote.
         run_git_retrying(
             Some(dest),
-            &["fetch", "--quiet", repo_url, "--", wanted],
-            auth,
+            &["fetch", "--quiet", remote.url(), "--", wanted],
+            &remote,
         )
         .await?;
     }
-    run_git(
-        Some(dest),
-        &["checkout", "--quiet", "--detach", commit],
-        None,
-    )
-    .await?;
+    run_git(Some(dest), &["checkout", "--quiet", "--detach", commit]).await?;
     // A tag-object ID or a ref named like a SHA would land elsewhere.
     if head_commit(dest).await? != commit {
         return Err(ws_err("checked out HEAD does not match the commit", false));
@@ -192,7 +199,7 @@ pub async fn checkout_revision(
 }
 
 async fn head_commit(worktree: &Path) -> Result<String, HarnessError> {
-    let head = run_git(Some(worktree), &["rev-parse", "HEAD"], None).await?;
+    let head = run_git(Some(worktree), &["rev-parse", "HEAD"]).await?;
     Ok(head.trim().to_owned())
 }
 
@@ -201,19 +208,21 @@ async fn head_commit(worktree: &Path) -> Result<String, HarnessError> {
 ///
 /// # Errors
 ///
-/// `WorkspaceFailed` on invalid/credentialed args, a nested repository in
-/// the worktree, or git failure.
+/// `WorkspaceFailed` on invalid/credentialed args, a `repo_url` host that
+/// `guard` refuses, a nested repository in the worktree, or git failure.
 pub async fn publish_revision(
     worktree: &Path,
     repo_url: &str,
     target_ref: &str,
     commit_message: &str,
     auth: Option<&GitAuth>,
+    guard: &RemoteGuard,
 ) -> Result<CommitSha, HarnessError> {
     if target_ref.starts_with('-') || repo_url.starts_with('-') || url_embeds_credentials(repo_url)
     {
         return Err(ws_err("target_ref/repo_url invalid or credentialed", false));
     }
+    let remote = Remote::parse(repo_url, auth, guard)?;
 
     // Before any host git command inspects the sandbox-written tree.
     assert_no_nested_repository(worktree).await?;
@@ -222,11 +231,10 @@ pub async fn publish_revision(
     let status = run_git(
         Some(worktree),
         &["status", "--porcelain", "--ignore-submodules=all"],
-        None,
     )
     .await?;
     if !status.trim().is_empty() {
-        run_git(Some(worktree), &["add", "-A"], None).await?;
+        run_git(Some(worktree), &["add", "-A"]).await?;
         run_git(
             Some(worktree),
             &[
@@ -240,7 +248,6 @@ pub async fn publish_revision(
                 "-m",
                 commit_message,
             ],
-            None,
         )
         .await?;
     }
@@ -251,7 +258,7 @@ pub async fn publish_revision(
 
     // Push target is the validated URL, never `origin`.
     assert_no_credentialed_remote(worktree).await?;
-    push_reconciled(worktree, repo_url, target_ref, &head_sha, auth).await?;
+    push_reconciled(worktree, &remote, target_ref, &head_sha).await?;
     Ok(commit)
 }
 
@@ -274,24 +281,32 @@ impl From<HarnessError> for GitFailure {
     }
 }
 
-/// Single git run for local operations (no transport retry).
-async fn run_git(
-    cwd: Option<&Path>,
-    args: &[&str],
-    auth: Option<&GitAuth>,
-) -> Result<String, HarnessError> {
-    attempt_git(cwd, args, auth)
+/// Single git run for local operations (no network, no transport retry).
+async fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String, HarnessError> {
+    attempt_git(cwd, args, None)
         .await
         .map_err(|failure| failure.error)
 }
 
-/// Spawned git: deadline + `kill_on_drop` + bounded output capture.
+/// Spawned git: deadline + `kill_on_drop` + bounded output capture. A
+/// `remote` is resolved and pinned here, immediately before git connects.
 async fn attempt_git(
     cwd: Option<&Path>,
     args: &[&str],
-    auth: Option<&GitAuth>,
+    remote: Option<&Remote<'_>>,
 ) -> Result<String, GitFailure> {
-    let mut cmd = git_command(cwd, args);
+    let pinned = match remote {
+        Some(remote) => Some(remote.pin().await.map_err(|refusal| match refusal {
+            PinError::Refused(message) => GitFailure::from(ws_err(message, false)),
+            PinError::Unresolved(message) => GitFailure {
+                error: ws_err(message, true),
+                transient: true,
+            },
+        })?),
+        None => None,
+    };
+    let auth = remote.and_then(Remote::auth);
+    let mut cmd = git_command(cwd, args, pinned.as_ref());
     // The tempdir lives until the child exits; dropping it deletes the
     // askpass script (and with it, any reference to the token file).
     let _askpass_dir = match auth {

@@ -1,15 +1,16 @@
 use super::*;
 use std::path::Path;
+use std::sync::Arc;
+
+/// Allows the loopback servers used below.
+fn local_http() -> RemoteGuard {
+    RemoteGuard::unrestricted(Arc::new(SystemResolver))
+}
 
 #[test]
 fn git_isolation_pins_dangerous_settings() {
     assert!(GIT_ISOLATION.contains(&"core.hooksPath=/dev/null"));
     assert!(GIT_ISOLATION.contains(&"credential.helper="));
-    assert!(
-        GIT_ALLOW_PROTOCOL
-            .split(':')
-            .all(|p| p == "file" || p == "https" || p == "http" || p == "ssh")
-    );
     assert!(GIT_ISOLATION.contains(&"http.followRedirects=false"));
     assert!(GIT_ISOLATION.contains(&"commit.gpgsign=false"));
 }
@@ -37,13 +38,11 @@ async fn brokered_auth_restricts_git_to_https_only() {
     let auth = broker
         .git_auth_for("https://github.com/org/repo.git")
         .unwrap();
-    let err = run_git(
-        None,
-        &["ls-remote", "http://127.0.0.1:1/org/repo.git"],
-        Some(&auth),
-    )
-    .await
-    .unwrap_err();
+    let guard = local_http();
+    let remote = Remote::parse("http://127.0.0.1:1/org/repo.git", Some(&auth), &guard).unwrap();
+    let err = transport::run_git_retrying(None, &["ls-remote", remote.url()], &remote)
+        .await
+        .unwrap_err();
     let msg = err.to_string();
     assert!(!msg.contains(canary), "{msg}");
     assert!(
@@ -84,7 +83,7 @@ async fn moved_ref_cannot_change_the_checked_out_commit() {
     let url = src.to_string_lossy().into_owned();
 
     let ws = tmp.path().join("a").join("workspace");
-    checkout_revision(&url, &approved, Some("refs/heads/main"), &ws, None)
+    checkout_revision(&url, &approved, Some("refs/heads/main"), &ws, None, &RemoteGuard::default())
         .await
         .unwrap();
     assert_eq!(
@@ -97,7 +96,7 @@ async fn moved_ref_cannot_change_the_checked_out_commit() {
 
     let ws = tmp.path().join("b").join("workspace");
     let unknown = commit(&"0".repeat(40));
-    checkout_revision(&url, &unknown, Some("refs/heads/main"), &ws, None)
+    checkout_revision(&url, &unknown, Some("refs/heads/main"), &ws, None, &RemoteGuard::default())
         .await
         .unwrap_err();
 }
@@ -117,7 +116,7 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
     let url = src.to_string_lossy().into_owned();
     let ws = tmp.path().join("workspace");
     // SHA checkout (regression: no `--` before the revision).
-    checkout_revision(&url, &commit(&sha), None, &ws, None)
+    checkout_revision(&url, &commit(&sha), None, &ws, None, &RemoteGuard::default())
         .await
         .unwrap();
     assert!(host_git_dir(&ws).join("config").is_file());
@@ -130,7 +129,7 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
         .arg(ws.join(".git/config"))
         .status()
         .unwrap();
-    let sha2 = publish_revision(&ws, &url, "refs/heads/factory/test", "msg", None)
+    let sha2 = publish_revision(&ws, &url, "refs/heads/factory/test", "msg", None, &RemoteGuard::default())
         .await
         .unwrap();
     assert_eq!(sha2.as_str(), sha.trim());
@@ -157,7 +156,7 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
     let sha = sh_git(&src, &["rev-parse", "HEAD"]);
     let url = src.to_string_lossy().into_owned();
     let ws = tmp.path().join("workspace");
-    checkout_revision(&url, &commit(&sha), None, &ws, None)
+    checkout_revision(&url, &commit(&sha), None, &ws, None, &RemoteGuard::default())
         .await
         .unwrap();
 
@@ -175,7 +174,7 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
     std::fs::write(nested.join(".git/info/attributes"), "f filter=x").unwrap();
     std::fs::write(nested.join("f"), "b").unwrap();
 
-    let res = publish_revision(&ws, &url, "refs/heads/factory/test", "msg", None).await;
+    let res = publish_revision(&ws, &url, "refs/heads/factory/test", "msg", None, &RemoteGuard::default()).await;
     assert!(!marker.exists(), "nested repository config was executed");
     let err = res.unwrap_err().to_string();
     assert!(err.contains("nested git repository"), "{err}");
@@ -185,7 +184,6 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
 async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
     use axum::extract::Request;
     use axum::http::StatusCode;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -221,13 +219,13 @@ async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
 
     let ws = tmp.path().join("a").join("workspace");
     std::fs::create_dir_all(ws.parent().unwrap()).unwrap();
-    checkout_revision(&format!("{base}/flaky"), &commit(&sha), None, &ws, None)
+    checkout_revision(&format!("{base}/flaky"), &commit(&sha), None, &ws, None, &local_http())
         .await
         .unwrap();
 
     let ws = tmp.path().join("b").join("workspace");
     std::fs::create_dir_all(ws.parent().unwrap()).unwrap();
-    let err = checkout_revision(&format!("{base}/gone"), &commit(&sha), None, &ws, None)
+    let err = checkout_revision(&format!("{base}/gone"), &commit(&sha), None, &ws, None, &local_http())
         .await
         .unwrap_err();
     assert!(!err.is_retryable(), "{err}");

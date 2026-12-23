@@ -2,6 +2,7 @@ mod api_args;
 mod client_cmds;
 mod credentials;
 mod login;
+mod git_args;
 mod mcp_cmds;
 mod ops;
 mod sandbox_args;
@@ -190,6 +191,8 @@ pub(crate) struct WorkerArgs {
     pub sandbox_limits: sandbox_args::SandboxLimitArgs,
     #[command(flatten)]
     pub metrics: ops::WorkerMetricsArgs,
+    #[command(flatten)]
+    pub git_remote: git_args::GitRemoteArgs,
 }
 
 // CLI parsed once at startup; variant size is irrelevant and boxing the
