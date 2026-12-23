@@ -3,6 +3,7 @@ mod command;
 mod config;
 mod outcome;
 mod providers;
+mod quota;
 mod runner;
 mod session;
 

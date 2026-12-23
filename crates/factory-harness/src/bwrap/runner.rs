@@ -1,8 +1,9 @@
-use super::capture::{DiskQuotaDirs, StdoutMode, run_bwrap_and_capture};
+use super::capture::{StdoutMode, run_bwrap_and_capture};
 use super::command::{SandboxPaths, build_bwrap_command, resolve_sandbox_command};
 use super::config::BubblewrapConfig;
 use super::outcome::{PostCapture, finish_after_capture, maybe_create_change_request};
 use super::providers::push_unique_secrets;
+use super::quota::DiskQuotaDirs;
 use super::{cancellable, launch_err, ws_err};
 use crate::forge::GitAuth;
 use crate::git;
