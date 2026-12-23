@@ -1,11 +1,13 @@
 use super::*;
 use crate::error::{HarnessError, HarnessErrorKind};
 use crate::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, Sha256Hex, StateName, TaskId};
-use crate::model::{
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessRequest, TaskAttempt, TaskOutcome,
+use crate::model::{AttemptStatus, ClaimedTask, CostUsd, HarnessRequest, TaskAttempt, TaskOutcome};
+use crate::ports::{
+    CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, ScheduleRetryTransition,
 };
-use crate::ports::{CompleteTaskTransition, FailTaskTransition, ScheduleRetryTransition};
-use crate::test_support::{FixedClock, StubArtifacts, StubRunStore, test_claimed_task};
+use crate::test_support::{
+    FixedClock, StubArtifacts, StubRunQueryStore, StubRunWorkerStore, test_claimed_task,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
@@ -69,8 +71,10 @@ impl FlakyStore {
     }
 }
 
+impl StubRunQueryStore for FlakyStore {}
+
 #[async_trait]
-impl StubRunStore for FlakyStore {
+impl StubRunWorkerStore for FlakyStore {
     async fn claim_next_task(
         &self,
         worker_id: &WorkerId,
@@ -163,17 +167,10 @@ impl StubRunStore for FlakyStore {
 
     async fn record_attempt_finished(
         &self,
-        _: AttemptId,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
-        status: AttemptStatus,
-        _: Option<i32>,
-        _: Option<AttemptErrorKind>,
-        _: Option<uuid::Uuid>,
+        finish: FinishAttemptRequest,
         _: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        if status == AttemptStatus::Cancelled {
+        if finish.status == AttemptStatus::Cancelled {
             self.attempts_finished_cancelled
                 .fetch_add(1, Ordering::SeqCst);
         }

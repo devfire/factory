@@ -6,7 +6,7 @@ use factory_core::ids::{IdempotencyKey, WorkerId};
 use factory_core::model::{
     ApprovalDecision, ApprovalStatus, CostUsd, RetryPolicy, RunLimits, RunStatus, TaskStatus,
 };
-use factory_core::ports::{ArtifactStore, Clock, RunStore};
+use factory_core::ports::{ArtifactStore, Clock, RunControlStore, RunQueryStore};
 use factory_core::worker::{Worker, WorkerConfig};
 use factory_store_pg::PgStore;
 

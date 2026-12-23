@@ -31,7 +31,9 @@ use factory_core::error::StoreError;
 use factory_core::identity::{IdentityProvider, IdentityStore};
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
-use factory_core::ports::{ArtifactStore, Clock, RunStore, SkillStore, WorkflowStore};
+use factory_core::ports::{
+    ArtifactStore, Clock, RunControlStore, RunQueryStore, SkillStore, WorkflowStore,
+};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -216,7 +218,10 @@ impl Default for ApiConfig {
 /// Shared state injected into Axum handlers.
 #[derive(Clone)]
 pub struct ApiState {
-    pub run_store: Arc<dyn RunStore>,
+    /// Run creation and approval decisions.
+    pub run_control: Arc<dyn RunControlStore>,
+    /// Tenant-scoped run reads.
+    pub run_store: Arc<dyn RunQueryStore>,
     pub artifact_store: Arc<dyn ArtifactStore>,
     pub identity_store: Arc<dyn IdentityStore>,
     pub identity_provider: Arc<dyn IdentityProvider>,

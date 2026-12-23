@@ -4,7 +4,7 @@ mod skills;
 use self::harness_error::handle_harness_error;
 use self::skills::resolve_and_record_task_skills;
 use super::WorkerDeps;
-use super::commit::fail_claimed;
+use super::commit::{claimed_fence, fail_claimed};
 use super::failure_report::EffectiveCommand;
 use super::lease::LeaseHeartbeater;
 use super::outcome::{OutcomeContext, handle_task_outcome};
@@ -15,6 +15,7 @@ use crate::model::{
     AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand, TaskAttempt,
     TaskOutcome, TaskStatus,
 };
+use crate::ports::FinishAttemptRequest;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_dsl::{TaskState, WorkflowDef};
 use std::sync::Arc;
@@ -81,14 +82,14 @@ pub(super) async fn execute_dsl_task_state(
         match deps
             .store
             .record_attempt_finished(
-                attempt.id,
-                claimed.task.id,
-                &claimed.lease_owner,
-                claimed.lease_epoch,
-                AttemptStatus::Failed,
-                None,
-                Some(AttemptErrorKind::BudgetExceeded),
-                None,
+                FinishAttemptRequest {
+                    attempt_id: attempt.id,
+                    fence: claimed_fence(claimed),
+                    status: AttemptStatus::Failed,
+                    exit_code: None,
+                    error_kind: Some(AttemptErrorKind::BudgetExceeded),
+                    llm_provider_id: None,
+                },
                 deps.clock.now(),
             )
             .await
@@ -122,7 +123,7 @@ pub(super) async fn execute_dsl_task_state(
 
     let req = match dsl_exec::build_task_harness_request(
         step_timeout,
-        deps.store.as_ref(),
+        deps.queries.as_ref(),
         deps.artifacts.as_ref(),
         claimed,
         workflow.default_max_output_bytes,
@@ -148,14 +149,14 @@ pub(super) async fn execute_dsl_task_state(
             match deps
                 .store
                 .record_attempt_finished(
-                    attempt.id,
-                    claimed.task.id,
-                    &claimed.lease_owner,
-                    claimed.lease_epoch,
-                    AttemptStatus::Failed,
-                    None,
-                    Some(error_kind),
-                    None,
+                    FinishAttemptRequest {
+                        attempt_id: attempt.id,
+                        fence: claimed_fence(claimed),
+                        status: AttemptStatus::Failed,
+                        exit_code: None,
+                        error_kind: Some(error_kind),
+                        llm_provider_id: None,
+                    },
                     deps.clock.now(),
                 )
                 .await
@@ -323,14 +324,14 @@ pub(super) async fn execute_dsl_task_state(
         Ok(outcome) => {
             deps.store
                 .record_attempt_finished(
-                    attempt.id,
-                    claimed.task.id,
-                    &claimed.lease_owner,
-                    claimed.lease_epoch,
-                    AttemptStatus::Completed,
-                    Some(outcome.exit_code),
-                    None,
-                    outcome.llm_provider_id,
+                    FinishAttemptRequest {
+                        attempt_id: attempt.id,
+                        fence: claimed_fence(claimed),
+                        status: AttemptStatus::Completed,
+                        exit_code: Some(outcome.exit_code),
+                        error_kind: None,
+                        llm_provider_id: outcome.llm_provider_id,
+                    },
                     finished_at,
                 )
                 .await?;

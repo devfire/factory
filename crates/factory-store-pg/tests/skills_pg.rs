@@ -5,7 +5,7 @@ use factory_core::error::StoreError;
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{RunStore, SkillStore};
+use factory_core::ports::{RunControlStore, SkillStore};
 use factory_core::skill::{
     CreateSkillRequest, MAX_SNAPSHOT_SKILLS, PatchSkillRequest, SkillSnapshotEntry,
 };
@@ -128,6 +128,8 @@ async fn skill_crud_rbac_bounds_snapshot_and_prune(pool: PgPool) {
         prompt: "Use the skill".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
     let run = store
         .create_run_idempotent(&admin, &key, &req, now)
@@ -229,6 +231,8 @@ async fn run_creation_snapshots_explicit_skills_and_rejects_unknown(pool: PgPool
         prompt: "Use the skill".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
     let run = store
         .create_run_idempotent(

@@ -6,7 +6,7 @@ use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::model::{
     AttemptErrorKind, AttemptStatus, ClaimedTask, IdempotencyPolicy, TaskAttempt, TaskStatus,
 };
-use crate::ports::ScheduleRetryTransition;
+use crate::ports::{FinishAttemptRequest, ScheduleRetryTransition};
 use crate::worker::commit::{claimed_fence, fail_claimed};
 use crate::worker::failure_report::FailureEvidence;
 use crate::worker::outcome::{OutcomeContext, TaskFailure, route_task_failure};
@@ -35,18 +35,18 @@ pub(super) async fn handle_harness_error(
     let shutdown_cancelled = shutdown_cancelled && matches!(herr.kind, HarnessErrorKind::Cancelled);
     deps.store
         .record_attempt_finished(
-            attempt.id,
-            claimed.task.id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
-            if shutdown_cancelled {
-                AttemptStatus::Cancelled
-            } else {
-                AttemptStatus::Failed
+            FinishAttemptRequest {
+                attempt_id: attempt.id,
+                fence: claimed_fence(claimed),
+                status: if shutdown_cancelled {
+                    AttemptStatus::Cancelled
+                } else {
+                    AttemptStatus::Failed
+                },
+                exit_code: None,
+                error_kind: Some(AttemptErrorKind::HarnessError),
+                llm_provider_id: None,
             },
-            None,
-            Some(AttemptErrorKind::HarnessError),
-            None,
             finished_at,
         )
         .await?;

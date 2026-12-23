@@ -189,7 +189,7 @@ Store ports take a typed context instead of bare `principal: &str`:
 pub struct AuthContext { pub user_id: UserId, pub tenant_id: TenantId, pub role: TenantRole }
 ```
 
-`RunStore` read paths (`get_run`, `list_runs`, artifacts, approvals, events) and all
+`RunQueryStore` read paths (`get_run`, `list_runs`, artifacts, approvals, events) and all
 `WorkflowPort` methods are tenant-scoped; cross-tenant ids return `NotFound`, never
 `Forbidden` (no existence oracle). Worker-internal fenced transitions and sweeps stay
 system-scoped (lease-fenced by task id); `ClaimedTask` gains `tenant_id` so the worker

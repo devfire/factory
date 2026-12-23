@@ -94,6 +94,7 @@ pub struct AuthenticatedIdentity {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum IdentityError {
     #[error("OAuth code exchange failed")]
     ExchangeFailed,
@@ -386,7 +387,8 @@ pub trait IdentityStore: Send + Sync + 'static {
     ) -> Result<Option<DeviceCodeInfo>, StoreError>;
 
     /// Marks a device code authorized by (user, tenant). False if the code is
-    /// unknown, expired, or already consumed.
+    /// unknown, expired, already authorized, or already consumed: the first
+    /// approval wins.
     async fn authorize_device_code(
         &self,
         user_code: &str,

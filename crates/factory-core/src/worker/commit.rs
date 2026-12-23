@@ -3,7 +3,7 @@
 use super::outcome::TaskCompletion;
 use crate::error::StoreError;
 use crate::model::{ClaimedTask, TaskStatus};
-use crate::ports::{CompleteTaskTransition, FailTaskTransition, LeaseFence, RunStore};
+use crate::ports::{CompleteTaskTransition, FailTaskTransition, LeaseFence, RunWorkerStore};
 use chrono::{DateTime, Utc};
 
 pub(super) fn claimed_fence(claimed: &ClaimedTask) -> LeaseFence {
@@ -19,7 +19,7 @@ pub(super) fn claimed_fence(claimed: &ClaimedTask) -> LeaseFence {
 /// be stored, so the task is failed rather than left
 /// to be re-executed after lease expiry.
 pub(super) async fn complete_claimed(
-    store: &dyn RunStore,
+    store: &dyn RunWorkerStore,
     claimed: &ClaimedTask,
     completion: TaskCompletion,
     now: DateTime<Utc>,
@@ -57,7 +57,7 @@ pub(super) async fn complete_claimed(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed(
-    store: &dyn RunStore,
+    store: &dyn RunWorkerStore,
     claimed: &ClaimedTask,
     task_status: TaskStatus,
     error_code: &str,
@@ -104,7 +104,7 @@ pub(super) fn is_permanent_transition_error(err: &StoreError) -> bool {
 /// returned by `fail_task_fenced` when it is.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed_on_permanent(
-    store: &dyn RunStore,
+    store: &dyn RunWorkerStore,
     claimed: &ClaimedTask,
     active_seconds_delta: u64,
     now: DateTime<Utc>,

@@ -1,7 +1,7 @@
 use super::*;
 use crate::ids::{ApprovalId, ArtifactId, RelativeArtifactPath, RunId, Sha256Hex, StateName};
 use crate::model::ApprovalRequest;
-use crate::test_support::{StubArtifactStore, StubRunStore, test_claimed_task};
+use crate::test_support::{StubArtifactStore, StubRunQueryStore, test_claimed_task};
 use async_trait::async_trait;
 use chrono::Utc;
 
@@ -10,7 +10,7 @@ struct FakeStore {
 }
 
 #[async_trait]
-impl StubRunStore for FakeStore {
+impl StubRunQueryStore for FakeStore {
     async fn get_latest_approval(
         &self,
         _: &crate::identity::AuthContext,

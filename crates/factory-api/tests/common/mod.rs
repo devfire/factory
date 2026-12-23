@@ -171,6 +171,7 @@ pub fn api_state_with_readiness(
     draining: Arc<AtomicBool>,
 ) -> ApiState {
     ApiState {
+        run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: seeded_memory_identity(),

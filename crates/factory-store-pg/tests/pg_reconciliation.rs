@@ -10,8 +10,8 @@ use factory_core::model::{
     RunWorkflowSource, TaskStatus,
 };
 use factory_core::ports::{
-    ArtifactStore, CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction, RunStore,
-    ScheduleRetryTransition,
+    ArtifactStore, CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction,
+    PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore, ScheduleRetryTransition,
 };
 use factory_store_pg::PgStore;
 
@@ -44,6 +44,8 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
             t0,
         )
@@ -103,11 +105,13 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
     let art = store
         .put_artifact(
             &auth,
-            run.id,
-            c2.task.id,
-            RelativeArtifactPath::parse("plan.md").unwrap(),
-            "text/markdown",
-            b"# Plan".to_vec(),
+            PutArtifactRequest {
+                run_id: run.id,
+                task_id: c2.task.id,
+                logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
+                content_type: "text/markdown".to_owned(),
+                body: b"# Plan".to_vec(),
+            },
             t1,
         )
         .await
@@ -180,6 +184,8 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
             t1,
         )
@@ -251,6 +257,8 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
         prompt: "p".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
     };
     let cost = CostUsd::try_from_micros(100_000).unwrap();
     let w1 = WorkerId::parse("w1").unwrap();

@@ -16,7 +16,7 @@ use factory_core::identity::{
 };
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{Clock, RunStore, WorkflowStore};
+use factory_core::ports::{Clock, RunControlStore, WorkflowStore};
 use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::SecretString;
 use sqlx::PgPool;
@@ -86,6 +86,7 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
     let _bob = seed_browser(&store, "222", "bob", BOB_BROWSER).await;
 
     let state = ApiState {
+        run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
@@ -140,6 +141,8 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
                 prompt: "alice work".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
             FixedClock.now(),
         )

@@ -16,7 +16,9 @@ use factory_api::middleware::{handle_tower_error, request_id_middleware};
 use factory_api::{ApiConfig, ApiState, ServeError, build_router, serve_with_graceful_shutdown};
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, RunId};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{ArtifactStore, Clock, RunStore};
+use factory_core::ports::{
+    ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
+};
 use secrecy::SecretString;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
@@ -304,11 +306,13 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
         store
             .put_artifact(
                 &auth,
-                run_id,
-                task_id,
-                RelativeArtifactPath::parse(&format!("a/{i}.txt")).unwrap(),
-                "text/plain",
-                b"x".to_vec(),
+                PutArtifactRequest {
+                    run_id,
+                    task_id,
+                    logical_path: RelativeArtifactPath::parse(&format!("a/{i}.txt")).unwrap(),
+                    content_type: "text/plain".to_owned(),
+                    body: b"x".to_vec(),
+                },
                 now,
             )
             .await
@@ -408,6 +412,8 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
             },
             common::FixedClock.now(),
         )
@@ -420,6 +426,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
     let release = Arc::new(Notify::new());
     let draining = Arc::new(AtomicBool::new(false));
     let router = build_router(ApiState {
+        run_control: inner.clone(),
         run_store: Arc::new(DelayStore {
             inner: inner.clone(),
             entered: Arc::clone(&entered),
@@ -475,6 +482,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
     let release2 = Arc::new(Notify::new());
     let draining2 = Arc::new(AtomicBool::new(false));
     let router2 = build_router(ApiState {
+        run_control: inner.clone(),
         run_store: Arc::new(DelayStore {
             inner: inner.clone(),
             entered: Arc::clone(&entered2),

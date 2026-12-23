@@ -10,7 +10,7 @@ use factory_api::error::ApiError;
 use factory_core::events::{ChangeEvent, ChangeSubscription, TryRecvEvent};
 use factory_core::identity::{AuthContext, IdentityStore};
 use factory_core::ids::{RunId, Sha256Hex};
-use factory_core::ports::{Clock, RunStore, WorkflowStore};
+use factory_core::ports::{Clock, RunQueryStore, WorkflowStore};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -220,7 +220,7 @@ async fn stream_still_authorized(
     session_token_sha256: Option<&Sha256Hex>,
     auth: &AuthContext,
     clock: &dyn Clock,
-    run_store: &dyn RunStore,
+    run_store: &dyn RunQueryStore,
     run_id: Option<RunId>,
 ) -> bool {
     let session_ok = match session_token_sha256 {
@@ -251,7 +251,7 @@ pub(crate) struct SseLoop {
     pub(crate) sub: ChangeSubscription,
     pub(crate) cancel: CancellationToken,
     pub(crate) identity_store: Arc<dyn IdentityStore>,
-    pub(crate) run_store: Arc<dyn RunStore>,
+    pub(crate) run_store: Arc<dyn RunQueryStore>,
     pub(crate) workflow_store: Arc<dyn WorkflowStore>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) auth: AuthContext,

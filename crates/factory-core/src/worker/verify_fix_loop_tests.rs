@@ -9,14 +9,15 @@ use crate::ids::{
     RunId, Sha256Hex, StateName, TaskId, WorkerId,
 };
 use crate::model::{
-    Artifact, ArtifactSummary, AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd,
-    HarnessCommand, HarnessRequest, IdempotencyPolicy, RunLimits, RunStatus, TaskAttempt,
-    TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    Artifact, ArtifactSummary, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand, HarnessRequest,
+    IdempotencyPolicy, RunLimits, RunStatus, TaskAttempt, TaskOutcome, TaskStatus, WorkflowRun,
+    WorkflowTask, WorkspaceRevision,
 };
 use crate::ports::{
-    CompleteTaskTransition, FailTaskTransition, FailureMessage, HarnessRunner, NextRunAction,
+    CompleteTaskTransition, FailTaskTransition, FailureMessage, FinishAttemptRequest,
+    HarnessRunner, NextRunAction,
 };
-use crate::test_support::{FixedClock, StubArtifactStore, StubRunStore};
+use crate::test_support::{FixedClock, StubArtifactStore, StubRunQueryStore, StubRunWorkerStore};
 use crate::worker::{Worker, WorkerConfig};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

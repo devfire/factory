@@ -1,7 +1,7 @@
 use crate::error::StoreError;
 use crate::ids::{LeaseEpoch, TaskId, WorkerId};
 use crate::model::ClaimedTask;
-use crate::ports::RunStore;
+use crate::ports::RunWorkerStore;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,7 +27,7 @@ pub(super) struct LeaseHeartbeater {
 
 impl LeaseHeartbeater {
     pub(super) fn spawn(
-        store: Arc<dyn RunStore>,
+        store: Arc<dyn RunWorkerStore>,
         claimed: &ClaimedTask,
         lease_ttl: Duration,
         exec_cancel: CancellationToken,
@@ -43,7 +43,7 @@ impl LeaseHeartbeater {
     }
 
     fn spawn_inner(
-        store: Arc<dyn RunStore>,
+        store: Arc<dyn RunWorkerStore>,
         task_id: TaskId,
         owner: WorkerId,
         epoch: LeaseEpoch,
@@ -143,12 +143,12 @@ impl Drop for LeaseHeartbeater {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::StubRunStore;
+    use crate::test_support::StubRunWorkerStore;
     use async_trait::async_trait;
 
     struct TransientStore;
     #[async_trait]
-    impl StubRunStore for TransientStore {
+    impl StubRunWorkerStore for TransientStore {
         async fn renew_lease(
             &self,
             _: TaskId,

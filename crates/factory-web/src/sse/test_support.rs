@@ -15,21 +15,14 @@ use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
 use factory_core::identity_memory::InMemoryIdentityStore;
-use factory_core::ids::{
-    AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, Sha256Hex,
-    TaskId, WorkerId, WorkflowId,
-};
+use factory_core::ids::{IdempotencyKey, RevisionId, RunId, Sha256Hex, WorkflowId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalRequest, AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd,
-    CreateRunRequest, CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
-    RunEvent, RunLimits, RunStatus, TaskAttempt, UpdateWorkflowMetadataRequest, Workflow,
+    ApprovalRequest, CostUsd, CreateWorkflowRequest, CreateWorkflowRevisionRequest,
+    IdempotentOutcome, RunEvent, RunLimits, RunStatus, UpdateWorkflowMetadataRequest, Workflow,
     WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, WorkflowTask,
     WorkspaceRevision,
 };
-use factory_core::ports::{
-    Clock, CompleteTaskTransition, FailTaskTransition, RunStore, ScheduleRetryTransition,
-    SweepReport, WorkflowStore,
-};
+use factory_core::ports::{Clock, RunQueryStore, WorkflowStore};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -78,101 +71,7 @@ impl FakeStore {
 }
 
 #[async_trait]
-impl RunStore for FakeStore {
-    async fn create_run_idempotent(
-        &self,
-        _: &AuthContext,
-        _: &IdempotencyKey,
-        _: &CreateRunRequest,
-        _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        unimplemented!()
-    }
-    async fn claim_next_task(
-        &self,
-        _: &WorkerId,
-        _: Duration,
-        _: DateTime<Utc>,
-    ) -> Result<Option<ClaimedTask>, StoreError> {
-        unimplemented!()
-    }
-    async fn renew_lease(
-        &self,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
-        _: Duration,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn record_attempt_started(
-        &self,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
-        _: &ExternalExecutionId,
-        _: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError> {
-        unimplemented!()
-    }
-    async fn record_attempt_spend(
-        &self,
-        _: AttemptId,
-        _: CostUsd,
-        _: &[(Uuid, CostUsd)],
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-
-    async fn record_attempt_finished(
-        &self,
-        _: AttemptId,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
-        _: AttemptStatus,
-        _: Option<i32>,
-        _: Option<AttemptErrorKind>,
-        _: Option<Uuid>,
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn complete_task_fenced(
-        &self,
-        _: CompleteTaskTransition,
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn fail_task_fenced(
-        &self,
-        _: FailTaskTransition,
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn schedule_retry_fenced(
-        &self,
-        _: ScheduleRetryTransition,
-        _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        unimplemented!()
-    }
-    async fn sweep_maintenance(&self, _: DateTime<Utc>, _: u32) -> Result<SweepReport, StoreError> {
-        unimplemented!()
-    }
-    async fn decide_approval_idempotent(
-        &self,
-        _: &AuthContext,
-        _: &IdempotencyKey,
-        _: RunId,
-        _: &ApprovalDecision,
-        _: DateTime<Utc>,
-    ) -> Result<ApprovalRequest, StoreError> {
-        unimplemented!()
-    }
+impl RunQueryStore for FakeStore {
     async fn get_run(&self, _auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
         let mut state = self.state.lock().unwrap();
         if state.fail_get_run_times > 0 {
@@ -189,6 +88,7 @@ impl RunStore for FakeStore {
             .cloned()
             .ok_or(StoreError::RunNotFound(run_id))
     }
+
     async fn list_runs(
         &self,
         _auth: &AuthContext,
@@ -199,6 +99,7 @@ impl RunStore for FakeStore {
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(state.runs.iter().take(limit).cloned().collect())
     }
+
     async fn count_distinct_inline_snapshot_shas(
         &self,
         _auth: &AuthContext,
@@ -217,9 +118,11 @@ impl RunStore for FakeStore {
             .collect::<std::collections::HashSet<_>>();
         Ok(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
     }
+
     async fn list_tasks(&self, _: &AuthContext, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> {
         unimplemented!()
     }
+
     async fn get_latest_approval(
         &self,
         _: &AuthContext,
@@ -227,6 +130,7 @@ impl RunStore for FakeStore {
     ) -> Result<Option<ApprovalRequest>, StoreError> {
         unimplemented!()
     }
+
     async fn list_events(
         &self,
         _auth: &AuthContext,
@@ -253,6 +157,7 @@ impl RunStore for FakeStore {
         }
         Ok(batch)
     }
+
     async fn get_revision(
         &self,
         _: &AuthContext,
