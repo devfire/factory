@@ -1,0 +1,75 @@
+// Real-browser tests of the dashboard's live updates.
+// Run: node --test 'crates/factory-web/tests/browser/*.test.mjs'
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { launchBrowser } from './browser.mjs';
+import { run, startFixtureServer } from './fixture-server.mjs';
+
+const FIRST = '11111111-1111-4111-8111-111111111111';
+const SECOND = '22222222-2222-4222-8222-222222222222';
+const NEWEST = '33333333-3333-4333-8333-333333333333';
+
+let browser;
+before(async () => { browser = await launchBrowser(); });
+after(async () => { await browser?.close(); });
+
+async function open(t, path, runs) {
+  const server = await startFixtureServer(runs);
+  t.after(() => server.close());
+  const page = await browser.newPage(`${server.url}${path}`);
+  t.after(() => page.close());
+  return { server, page };
+}
+
+async function subscribed(server, path) {
+  const deadline = Date.now() + 5000;
+  while (!server.subscribers(path)) {
+    assert.ok(Date.now() < deadline, `nothing subscribed to ${path}`);
+    await sleep(20);
+  }
+}
+
+test('an expired session offers sign-in instead of reconnecting forever', async t => {
+  const { server, page } = await open(t, '/ui', [run(FIRST, 'running')]);
+  await subscribed(server, '/ui/events');
+  await page.waitFor("document.getElementById('liveLabel').textContent === 'Live'");
+
+  server.expireSession();
+
+  await page.waitFor("document.querySelector('#liveStatus button')");
+  assert.doesNotMatch(
+    await page.evaluate("document.getElementById('liveStatus').textContent"), /Reconnecting/);
+  await page.evaluate("document.querySelector('#liveStatus button').click()");
+  await page.waitFor("document.querySelector('.login-card')");
+});
+
+test('a failed final refresh is retried until the finished run is shown', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+
+  server.state.runs = [run(FIRST, 'completed')];
+  server.state.failRunFetches = 1;
+  server.send(`/ui/runs/${FIRST}/events`, 'done', {});
+
+  await page.waitFor("document.querySelector('#workflow .status-pill.status-completed')");
+  assert.equal(server.state.failRunFetches, 0, 'the first refresh must have failed');
+});
+
+test('keyboard focus stays on a run link across a live list update', async t => {
+  const { server, page } = await open(t, '/ui', [run(FIRST, 'running'), run(SECOND, 'running')]);
+  await subscribed(server, '/ui/events');
+  const link = `document.querySelector('tr[data-run-id="${SECOND}"] [data-workflow-link]')`;
+  await page.evaluate(`${link}.focus()`);
+
+  const runs = [run(NEWEST, 'pending'), run(FIRST, 'running'), run(SECOND, 'completed')];
+  server.send('/ui/events', 'runs', {
+    total: 3, success_rate: '100%', total_cost: '0.00', running: 1, runs,
+  });
+  await page.waitFor(`document.querySelector('tr[data-run-id="${SECOND}"][data-status="completed"]')`);
+
+  assert.equal(await page.evaluate(`document.activeElement === ${link}`), true);
+  assert.deepEqual(
+    await page.evaluate("[...document.querySelectorAll('tr[data-run-id]')].map(row => row.dataset.runId)"),
+    [NEWEST, FIRST, SECOND]);
+});

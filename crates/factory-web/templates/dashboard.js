@@ -633,16 +633,31 @@
 
   const onIndex = Boolean(document.getElementById('runsTableBody'));
 
+  // States: live, down (the browser is retrying), off (the run finished) and
+  // stopped (nothing will retry; only a reload, which shows sign-in when the
+  // session has expired, gets fresh data).
   function updateLiveIndicator(state) {
     const el = document.getElementById('liveStatus');
-    if (!el) return;
+    // Unchanged states are left alone so a focused reload button survives.
+    if (!el || el.dataset.state === state) return;
+    el.dataset.state = state;
     el.classList.toggle('is-live', state === 'live');
     el.classList.toggle('is-down', state !== 'live');
     const label = document.getElementById('liveLabel');
-    if (label) {
+    if (!label) return;
+    if (state === 'stopped') {
+      const reload = element('button', 'btn btn-ghost', 'Reload or sign in');
+      reload.type = 'button';
+      reload.addEventListener('click', () => location.reload());
+      label.replaceChildren('Updates stopped ', reload);
+    } else {
       label.textContent = state === 'live' ? 'Live' : state === 'down' ? 'Reconnecting…' : 'Live updates off';
     }
   }
+
+  // EventSource gives up for good (CLOSED) on a non-200 response, such as an
+  // expired session; after any other error it reconnects by itself.
+  const errorState = source => source.readyState === EventSource.CLOSED ? 'stopped' : 'down';
 
   function stopWatching() {
     runSource?.close();
@@ -651,15 +666,19 @@
   }
 
   function watchRun(runId) {
-    if (!runId || watchedRunId === runId) return;
+    if (!runId || (watchedRunId === runId && runSource?.readyState !== EventSource.CLOSED)) return;
     runSource?.close();
+    cancelRefresh();
     watchedRunId = runId;
     const source = new EventSource(`/ui/runs/${runId}/events`);
     runSource = source;
     // On the index the indicator tracks the list stream (never closes);
     // standalone, it tracks this per-run stream.
     source.onopen = () => { if (!onIndex) updateLiveIndicator('live'); };
-    source.onerror = () => { if (!onIndex) updateLiveIndicator('down'); };
+    source.onerror = () => {
+      const state = errorState(source);
+      if (!onIndex || state === 'stopped') updateLiveIndicator(state);
+    };
     source.addEventListener('change', () => scheduleRefresh(runId));
     source.addEventListener('done', () => {
       scheduleRefresh(runId);
@@ -672,24 +691,49 @@
     });
   }
 
-  function scheduleRefresh(runId) {
+  // Backoff for a failed refresh. After `done` no further `change` arrives,
+  // so these retries are what gets the final state onto the page.
+  const REFRESH_RETRY_MS = [500, 1000, 2000, 4000, 8000];
+
+  function scheduleRefresh(runId, delay = 200, attempt = 0) {
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => refreshRun(runId), 200);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      refreshRun(runId, attempt);
+    }, delay);
   }
 
-  async function refreshRun(runId) {
+  function cancelRefresh() {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+    refreshAbort?.abort();
+    refreshSeq++;
+  }
+
+  async function refreshRun(runId, attempt) {
     const mine = ++refreshSeq;
     refreshAbort?.abort();
     const controller = new AbortController();
     refreshAbort = controller;
     try {
       const response = await fetch(`/ui/runs/${runId}`, { signal: controller.signal });
-      if (!response.ok || mine !== refreshSeq) return;
+      if (mine !== refreshSeq) return;
+      if (response.status === 401) {
+        updateLiveIndicator('stopped');
+        return;
+      }
+      if (!response.ok) throw new Error(response.statusText);
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
       if (mine !== refreshSeq) return;
       applyRunPage(page, runId);
     } catch {
-      // Aborted, or a transient failure: the next `change` retries.
+      // Superseded, or a newer refresh is already queued: leave it to that one.
+      if (mine !== refreshSeq || refreshTimer !== null) return;
+      if (attempt < REFRESH_RETRY_MS.length) {
+        scheduleRefresh(runId, REFRESH_RETRY_MS[attempt], attempt + 1);
+      } else if (!runSource) {
+        updateLiveIndicator('stopped');
+      }
     }
   }
 
@@ -737,7 +781,9 @@
     const pill = newLine.querySelector('.pipeline-header .status-pill');
     if (pill && TERMINAL_PILLS.some(cls => pill.classList.contains(cls))) stopWatching();
     // The swap reset the indicator to its SSR state; reflect the stream.
-    if (!onIndex) updateLiveIndicator(runSource ? 'live' : 'off');
+    if (!onIndex) {
+      updateLiveIndicator(!runSource ? 'off' : runSource.readyState === EventSource.OPEN ? 'live' : errorState(runSource));
+    }
   }
 
   // ---------- Workflows index live updates ----------
@@ -795,7 +841,7 @@
   if (document.getElementById('savedWorkflowsBody')) {
     const workflowsSource = new EventSource('/ui/workflows/events');
     workflowsSource.onopen = () => updateLiveIndicator('live');
-    workflowsSource.onerror = () => updateLiveIndicator('down');
+    workflowsSource.onerror = () => updateLiveIndicator(errorState(workflowsSource));
     workflowsSource.addEventListener('workflows', event => {
       try {
         renderWorkflows(JSON.parse(event.data));
@@ -855,11 +901,55 @@
     }
   });
 
-  // Render one pushed snapshot: rebuild rows from text nodes only (snapshot
-  // strings are data, never markup), restore selection, re-apply the
-  // active search/filter, and refresh the watched run's pipeline when its
-  // row actually changed.
+  // Render one pushed snapshot: reconcile rows by run ID, writing snapshot
+  // strings as text only (they are data, never markup), restore selection,
+  // re-apply the active search/filter, and refresh the watched run's pipeline
+  // when its row actually changed. Rows that stay are updated in place and
+  // never moved past each other, so keyboard focus (and the inspector's
+  // return-focus target) survives the update.
   const INSPECT_ARROW = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>';
+
+  function createRunRow(run) {
+    const tr = document.createElement('tr');
+    tr.dataset.runId = run.id;
+
+    const idCell = document.createElement('td');
+    const inspect = element('a', 'run-id-link');
+    inspect.href = `/ui/runs/${run.id}`;
+    inspect.title = run.id;
+    inspect.setAttribute('data-inspect', '');
+    inspect.append(`${run.display_id} `);
+    inspect.insertAdjacentHTML('beforeend', INSPECT_ARROW);
+    idCell.append(inspect);
+
+    const nameCell = element('td', 'workflow-cell');
+    const workflowLink = document.createElement('a');
+    workflowLink.title = 'Open workflow';
+    workflowLink.setAttribute('data-workflow-link', '');
+    nameCell.append(workflowLink);
+
+    const statusCell = document.createElement('td');
+    const pill = element('span', 'status-pill');
+    pill.append(element('span', 'status-dot'), '');
+    statusCell.append(pill);
+
+    tr.append(idCell, nameCell, statusCell, element('td', 'cost-cell'), element('td', 'created-cell'));
+    return tr;
+  }
+
+  function updateRunRow(tr, run) {
+    tr.dataset.status = run.status_class;
+    const [, nameCell, statusCell, costCell, createdCell] = tr.cells;
+    const workflowLink = nameCell.querySelector('a');
+    workflowLink.setAttribute('href', run.workflow_href);
+    workflowLink.textContent = run.workflow_name;
+    const pill = statusCell.querySelector('.status-pill');
+    pill.className = `status-pill status-${run.status_class}`;
+    pill.replaceChildren(pill.querySelector('.status-dot'), run.status_label);
+    costCell.textContent = `$${run.cost_usd}`;
+    createdCell.textContent = run.created;
+  }
+
   function renderRuns(snapshot) {
     const tbody = document.getElementById('runsTableBody');
     if (!tbody) return;
@@ -878,59 +968,22 @@
     const prevWatched = lastSnapshotRuns?.find(run => run.id === watchedRunId);
     const nextWatched = snapshot.runs.find(run => run.id === watchedRunId);
 
+    const stale = new Map(Array.from(tbody.querySelectorAll('tr[data-run-id]'), tr => [tr.dataset.runId, tr]));
     const rows = snapshot.runs.map(run => {
-      const tr = document.createElement('tr');
-      tr.dataset.runId = run.id;
-      tr.dataset.status = run.status_class;
-      if (run.id === chosenId) tr.className = 'is-selected';
-
-      const idCell = document.createElement('td');
-      const inspect = document.createElement('a');
-      inspect.className = 'run-id-link';
-      inspect.href = `/ui/runs/${run.id}`;
-      inspect.title = run.id;
-      inspect.setAttribute('data-inspect', '');
-      inspect.append(document.createTextNode(`${run.display_id} `));
-      inspect.insertAdjacentHTML('beforeend', INSPECT_ARROW);
-      idCell.append(inspect);
-
-      const nameCell = document.createElement('td');
-      nameCell.className = 'workflow-cell';
-      const select = document.createElement('a');
-      select.href = run.workflow_href;
-      select.title = 'Open workflow';
-      select.setAttribute('data-workflow-link', '');
-      select.textContent = run.workflow_name;
-      nameCell.append(select);
-
-      const statusCell = document.createElement('td');
-      const pill = document.createElement('span');
-      pill.className = `status-pill status-${run.status_class}`;
-      const dot = document.createElement('span');
-      dot.className = 'status-dot';
-      pill.append(dot, document.createTextNode(run.status_label));
-      statusCell.append(pill);
-
-      const costCell = document.createElement('td');
-      costCell.className = 'cost-cell';
-      costCell.textContent = `$${run.cost_usd}`;
-
-      const createdCell = document.createElement('td');
-      createdCell.className = 'created-cell';
-      createdCell.textContent = run.created;
-
-      tr.append(idCell, nameCell, statusCell, costCell, createdCell);
+      const tr = stale.get(run.id) ?? createRunRow(run);
+      stale.delete(run.id);
+      updateRunRow(tr, run);
+      tr.classList.toggle('is-selected', run.id === chosenId);
       return tr;
     });
-    const emptyRow = document.createElement('tr');
-    emptyRow.id = 'emptyRow';
-    const emptyCell = document.createElement('td');
-    emptyCell.colSpan = 5;
-    emptyCell.className = 'empty-state';
-    emptyCell.textContent = 'No workflow runs match your filter.';
-    emptyRow.append(emptyCell);
-
-    tbody.replaceChildren(...rows, emptyRow);
+    // Drop departed rows first so the survivors are already in position; the
+    // server-rendered `#emptyRow` stays last.
+    for (const tr of stale.values()) tr.remove();
+    let next = tbody.firstElementChild;
+    for (const tr of rows) {
+      if (tr === next) next = next.nextElementSibling;
+      else tbody.insertBefore(tr, next);
+    }
     lastSnapshotRuns = snapshot.runs;
     filterRows();
     if (watchedRunId && nextWatched &&
@@ -942,7 +995,7 @@
 
   const listSource = new EventSource('/ui/events');
   listSource.onopen = () => updateLiveIndicator('live');
-  listSource.onerror = () => updateLiveIndicator('down');
+  listSource.onerror = () => updateLiveIndicator(errorState(listSource));
   listSource.addEventListener('runs', event => {
     try {
       renderRuns(JSON.parse(event.data));

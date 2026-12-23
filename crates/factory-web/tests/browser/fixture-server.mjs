@@ -1,0 +1,115 @@
+// Stand-in for factory-web: serves the real templates/dashboard.js under the
+// production CSP, with page markup mirroring index.html / run.html and SSE
+// streams and failures that each test drives.
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+
+const DASHBOARD_JS = new URL('../../templates/dashboard.js', import.meta.url);
+const CSP = "default-src 'none'; script-src 'self'; connect-src 'self'";
+
+const titleCase = word => word.charAt(0).toUpperCase() + word.slice(1);
+const pill = status =>
+  `<span class="status-pill status-${status}"><span class="status-dot"></span>${titleCase(status)}</span>`;
+
+export const run = (id, status) => ({
+  id,
+  display_id: id.slice(0, 8),
+  status_class: status,
+  status_label: titleCase(status),
+  workflow_name: `workflow ${id.slice(0, 8)}`,
+  workflow_href: `/ui/workflows/${id}`,
+  cost_usd: '0.00',
+  created: 'today',
+});
+
+const liveIndicator =
+  '<span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>';
+
+const pipeline = item =>
+  `<div data-line="${item.id}"><div class="pipeline-header">${pill(item.status_class)}</div></div>`;
+
+const layout = main => `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<script defer src="/ui/dashboard.js"></script></head><body><main>${main}</main>
+<dialog id="artifactDialog"><h2 id="artifactTitle">Artifact</h2><div id="artifactBody"></div></dialog>
+</body></html>`;
+
+const indexPage = runs => layout(`${liveIndicator}
+<div id="workflow">${pipeline(runs[0])}</div>
+<input type="search" id="searchInput">
+<table><tbody id="runsTableBody">${runs.map((item, index) => `
+  <tr data-run-id="${item.id}" data-status="${item.status_class}"${index ? '' : ' class="is-selected"'}>
+    <td><a class="run-id-link" href="/ui/runs/${item.id}" data-inspect>${item.display_id}</a></td>
+    <td class="workflow-cell"><a href="${item.workflow_href}" data-workflow-link>${item.workflow_name}</a></td>
+    <td>${pill(item.status_class)}</td>
+    <td class="cost-cell">$${item.cost_usd}</td>
+    <td class="created-cell">${item.created}</td>
+  </tr>`).join('')}
+  <tr id="emptyRow" hidden><td colspan="5">No workflow runs match your filter.</td></tr>
+</tbody></table>
+<dialog class="detail-screen"></dialog>`);
+
+const runPage = item => layout(`<div id="workflow">${pipeline(item)}</div>
+<section id="details" data-run-id="${item.id}">
+  <div class="detail-header">${liveIndicator}</div>
+  <nav class="detail-tabs"><a class="detail-tab" href="#plan">Plan</a></nav>
+  <div class="detail-body"><section id="plan">Plan</section></div>
+</section>`);
+
+export async function startFixtureServer(runs) {
+  const script = await readFile(DASHBOARD_JS);
+  const streams = new Map(); // SSE path -> set of open responses
+  const state = { runs, sessionExpired: false, failRunFetches: 0 };
+
+  const server = createServer((request, response) => {
+    const { pathname } = new URL(request.url, 'http://fixture');
+    const reply = (status, type, body) => {
+      response.writeHead(status, { 'content-type': type, 'content-security-policy': CSP });
+      response.end(body);
+    };
+    if (pathname === '/ui/dashboard.js') return reply(200, 'text/javascript', script);
+    if (state.sessionExpired) {
+      return reply(401, 'text/html', '<!DOCTYPE html><div class="login-card">Sign in</div>');
+    }
+    if (pathname.endsWith('/events')) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write('retry: 50\n\n');
+      const open = streams.get(pathname) ?? new Set();
+      streams.set(pathname, open.add(response));
+      response.on('close', () => open.delete(response));
+      return undefined;
+    }
+    if (pathname === '/ui') return reply(200, 'text/html', indexPage(state.runs));
+    const item = state.runs.find(candidate => pathname === `/ui/runs/${candidate.id}`);
+    if (!item) return reply(404, 'text/plain', 'Not found');
+    if (state.failRunFetches > 0) {
+      state.failRunFetches -= 1;
+      return reply(503, 'text/plain', 'Unavailable');
+    }
+    return reply(200, 'text/html', runPage(item));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  return {
+    state,
+    url: `http://127.0.0.1:${server.address().port}`,
+    subscribers: path => streams.get(path)?.size ?? 0,
+    send(path, event, data) {
+      for (const response of streams.get(path) ?? []) {
+        response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    },
+    // What an expiring session looks like to the client: the server ends the
+    // open streams and answers every later request 401.
+    expireSession() {
+      state.sessionExpired = true;
+      for (const open of streams.values()) for (const response of open) response.end();
+    },
+    async close() {
+      server.closeAllConnections();
+      server.close();
+      await once(server, 'close');
+    },
+  };
+}
