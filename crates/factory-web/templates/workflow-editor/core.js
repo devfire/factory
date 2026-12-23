@@ -23,7 +23,7 @@
   const S = {
     mode: 'visual', yaml: init.yaml || '', def: init.def || { version: '1', name: init.name || '', start_at: '', states: {} },
     layout: init.layout || { nodes: {}, viewport: { x: 40, y: 40, zoom: 1 } }, description: init.description || '',
-    selected: null, visualDirty: false, layoutDirty: false, yamlDirty: false, regenNotice: false,
+    selected: null, selEdge: null, visualDirty: false, layoutDirty: false, yamlDirty: false, regenNotice: false,
     validErr: '', conflict: '', authExpired: false, statusMsg: '', pendingSave: false, undo: [], redo: [], idemKey: null,
   };
   S.layout.nodes ||= {}; S.layout.viewport ||= { x: 40, y: 40, zoom: 1 };

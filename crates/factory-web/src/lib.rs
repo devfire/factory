@@ -294,6 +294,8 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
                         "(() => {\n'use strict';\n",
                         include_str!("../templates/workflow-editor/core.js"),
                         include_str!("../templates/workflow-editor/persist.js"),
+                        include_str!("../templates/workflow-editor/edges.js"),
+                        include_str!("../templates/workflow-editor/navigation.js"),
                         include_str!("../templates/workflow-editor/canvas.js"),
                         include_str!("../templates/workflow-editor/inspector.js"),
                         include_str!("../templates/workflow-editor/source.js"),
