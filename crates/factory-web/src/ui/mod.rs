@@ -14,6 +14,7 @@ mod snapshot;
 mod states;
 mod task_logs;
 mod workflow;
+mod workflow_validate;
 mod workflows;
 
 pub use common::SanitizedHtml;
@@ -25,10 +26,11 @@ pub use run_detail::{UiDecisionForm, decide_approval, run_detail};
 pub use runs::index;
 pub use skills::{create_skill, delete_skill, list_skills, parse_skill_import, skill_new};
 pub use task_logs::download_task_log;
+pub use workflow_validate::workflow_validate;
 pub use workflows::{
     SafeScriptJson, bind_workflow_mcp, create_workflow, create_workflow_revision, delete_workflow,
     unbind_workflow_mcp, workflow_detail, workflow_edit, workflow_new, workflow_snapshot,
-    workflow_validate, workflows,
+    workflows,
 };
 
 pub(crate) use common::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS};

@@ -1,4 +1,4 @@
-.wfe-meta,.wfe-modes,.wfe-add{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.wfe-meta{margin-bottom:10px}.wfe-modes{margin-left:auto}
+.wfe-meta,.wfe-modes,.wfe-files,.wfe-add{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.wfe-meta{margin-bottom:10px}.wfe-modes{margin-left:auto}
 .wfe-meta label{display:flex;align-items:center;gap:6px;font-weight:500;color:var(--ink-secondary)}
 .wfe-meta input,.wfe-meta select,.wfe-inspector input,.wfe-inspector select,.wfe-inspector textarea{border:1px solid var(--border-strong);border-radius:var(--r-sm);padding:5px 8px;background:var(--bg-surface);color:var(--ink-primary);font:inherit}
 .wfe-meta input[readonly]{background:var(--bg-bay);color:var(--ink-muted)}
@@ -9,7 +9,7 @@
 /* The page is one window tall so the workspace takes exactly what is left. */
 main:has(>.wfe-workspace){box-sizing:border-box;display:flex;flex-direction:column;height:100vh;height:100dvh;padding-bottom:16px;overflow-y:auto}
 .wfe-workspace[data-view="visual"] .wfe-yaml-pane,.wfe-workspace[data-view="yaml"] .wfe-canvas,.wfe-workspace[data-view="yaml"] .wfe-inspector{display:none}
-.wfe-workspace[data-view="yaml"]{grid-template-columns:1fr}.wfe-workspace[data-view="split"]{grid-template-columns:1.2fr 290px 1fr}
+.wfe-workspace[data-view="yaml"]{grid-template-columns:1fr}
 .wfe-canvas{position:relative;overflow:hidden;border:1px solid var(--border);border-radius:var(--r-md);background:radial-gradient(circle,var(--rail) 1px,transparent 1px) 0 0/20px 20px,var(--bg-surface);cursor:grab;user-select:none}.wfe-canvas:active{cursor:grabbing}
 /* Wires sit above the cards so no arrangement of states can hide one. */
 .wfe-stage,.wfe-edges{position:absolute;inset:0;transform-origin:0 0}.wfe-edges{width:100%;height:100%;overflow:visible;pointer-events:none;z-index:1}
@@ -31,4 +31,4 @@ main:has(>.wfe-workspace){box-sizing:border-box;display:flex;flex-direction:colu
 .wfe-group{border:1px solid var(--border);padding:6px;border-radius:6px;display:flex;flex-direction:column;gap:4px}.wfe-row{display:flex;gap:6px}
 .wfe-inspector>*{flex-shrink:0}.wfe-inspector input[type=checkbox]{align-self:flex-start}.wfe-error,.wfe-warn{font-size:12px}.wfe-error{color:var(--rose-ink)}.wfe-warn{color:var(--amber-ink)}.wfe-inspector [aria-invalid],.wfe-meta [aria-invalid]{border-color:var(--rose)}
 .wfe-yaml-pane{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--bg-surface)}.wfe-yaml{flex:1;border:0;padding:10px;font-family:'JetBrains Mono',monospace;font-size:12.5px;resize:none;outline:none}
-.wfe-yaml-err{padding:8px 10px;background:var(--rose-bg);color:var(--rose-ink);font-size:12px;border-top:1px solid var(--rose-border)}
+.wfe-problems{white-space:pre-wrap;overflow-wrap:anywhere;max-height:8em;overflow-y:auto}.wfe-meta [inert],#btnLayout[inert],.wfe-canvas[inert],.wfe-inspector[inert]{opacity:.5}
