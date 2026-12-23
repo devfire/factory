@@ -98,7 +98,14 @@ impl PgStore {
         loop {
             let snapshot = *report;
             match self.reclaim_expired_leases_once(now, limit, report).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // Counted at commit: a later sweep step may still fail.
+                    metrics::counter!("factory_leases_reclaimed_total", "action" => "requeued")
+                        .increment(report.reclaimed_ready - snapshot.reclaimed_ready);
+                    metrics::counter!("factory_leases_reclaimed_total", "action" => "outcome_unknown")
+                        .increment(report.marked_outcome_unknown - snapshot.marked_outcome_unknown);
+                    return Ok(());
+                }
                 Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
                     *report = snapshot;
                     attempt += 1;

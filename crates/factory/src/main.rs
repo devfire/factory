@@ -1,3 +1,4 @@
+mod api_args;
 mod client_cmds;
 mod credentials;
 mod login;
@@ -7,6 +8,7 @@ mod sandbox_args;
 mod workflow_cmds;
 
 use anyhow::Result;
+use api_args::ApiClientArgs;
 use clap::{Args, Parser, Subcommand};
 use secrecy::SecretString;
 use std::net::SocketAddr;
@@ -34,42 +36,6 @@ pub(crate) struct DbArgs {
     /// privileges; run `migrate` separately).
     #[arg(long, env = "FACTORY_SKIP_MIGRATIONS", default_value_t = false)]
     pub skip_migrations: bool,
-}
-
-pub(crate) const DEFAULT_API_URL: &str = "http://127.0.0.1:8080";
-
-#[derive(Debug, Args)]
-pub(crate) struct ApiClientArgs {
-    /// Control-plane HTTP API base URL. Overrides `FACTORY_API_URL`;
-    /// resolved explicitly in `resolved_api_url` (not via clap `env=`,
-    /// whose handling for args flattened onto parent commands such as
-    /// `workflow` proved build-dependent — env was silently ignored).
-    #[arg(long)]
-    pub api_url: Option<String>,
-    // Session token is loaded from the device-flow credentials file; see
-    // `factory login` (no api-key flag or env var anymore).
-}
-
-impl ApiClientArgs {
-    /// Effective API base URL: `--api-url` flag, then `FACTORY_API_URL`,
-    /// then [`DEFAULT_API_URL`]. Empty/blank values count as unset.
-    pub(crate) fn resolved_api_url(&self) -> String {
-        resolve_api_url(
-            self.api_url.as_deref(),
-            std::env::var("FACTORY_API_URL").ok().as_deref(),
-        )
-    }
-}
-
-/// Pure precedence for [`ApiClientArgs::resolved_api_url`]: flag > env >
-/// default, ignoring blank values.
-fn resolve_api_url(flag: Option<&str>, env: Option<&str>) -> String {
-    for candidate in [flag, env] {
-        if let Some(value) = candidate.map(str::trim).filter(|v| !v.is_empty()) {
-            return value.to_owned();
-        }
-    }
-    DEFAULT_API_URL.to_owned()
 }
 
 #[derive(Debug, Args)]
@@ -145,6 +111,8 @@ pub(crate) struct ServeArgs {
     /// only and are never persisted. Set on both `serve` and `worker`.
     #[arg(long, env = "FACTORY_MCP_OAUTH_CLIENTS", hide = true, hide_env_values = true)]
     pub mcp_oauth_clients: Option<SecretString>,
+    #[command(flatten)]
+    pub metrics: ops::ServeMetricsArgs,
 }
 
 #[derive(Debug, Args)]
@@ -220,6 +188,8 @@ pub(crate) struct WorkerArgs {
     pub mcp_oauth_clients: Option<SecretString>,
     #[command(flatten)]
     pub sandbox_limits: sandbox_args::SandboxLimitArgs,
+    #[command(flatten)]
+    pub metrics: ops::WorkerMetricsArgs,
 }
 
 // CLI parsed once at startup; variant size is irrelevant and boxing the
@@ -465,31 +435,5 @@ async fn main() -> Result<()> {
         Commands::Validate { file } => client_cmds::cmd_validate(&file),
         Commands::Workflow { api, command } => workflow_cmds::cmd_workflow(&api, command).await,
         Commands::Mcp { api, command } => mcp_cmds::cmd_mcp(&api, command).await,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{DEFAULT_API_URL, resolve_api_url};
-
-    #[test]
-    fn api_url_precedence_flag_then_env_then_default() {
-        // Regression: `FACTORY_API_URL` was silently ignored (clap `env=`
-        // on parent-flattened args), so `factory workflow …` hit the
-        // default 127.0.0.1:8080 on a dev server bound elsewhere.
-        assert_eq!(
-            resolve_api_url(None, Some("http://localhost:8888")),
-            "http://localhost:8888"
-        );
-        assert_eq!(
-            resolve_api_url(Some("http://localhost:9999"), Some("http://localhost:8888")),
-            "http://localhost:9999"
-        );
-        assert_eq!(resolve_api_url(None, None), DEFAULT_API_URL);
-        assert_eq!(
-            resolve_api_url(Some("  "), Some("http://localhost:8888")),
-            "http://localhost:8888"
-        );
-        assert_eq!(resolve_api_url(None, Some("")), DEFAULT_API_URL);
     }
 }

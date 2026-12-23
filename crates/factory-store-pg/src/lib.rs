@@ -14,6 +14,7 @@ mod maintenance;
 mod mapping;
 mod mcp_servers;
 mod queries;
+mod queue_stats;
 mod runs;
 mod skills;
 mod spend;
