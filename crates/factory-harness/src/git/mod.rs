@@ -3,6 +3,7 @@ mod nested;
 mod redact;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 use crate::forge::GitAuth;
 use crate::path::{read_bounded_async, read_bounded_file};
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+use transport::{is_transient, push_reconciled, run_git_retrying};
 
 fn ws_err(message: impl Into<String>, retryable: bool) -> HarnessError {
     HarnessError::new(HarnessErrorKind::WorkspaceFailed {
@@ -135,7 +137,7 @@ pub async fn checkout_revision(
         "--separate-git-dir={}",
         host_git_dir(dest).to_string_lossy()
     );
-    run_git(
+    run_git_retrying(
         None,
         &[
             "clone",
@@ -154,7 +156,7 @@ pub async fn checkout_revision(
     if commit_or_ref.starts_with("refs/") {
         let refspec = format!("{commit_or_ref}:FETCH_HEAD");
         // Fetch from the validated URL, never a rewritable remote.
-        run_git(
+        run_git_retrying(
             Some(dest),
             &["fetch", "--quiet", repo_url, "--", &refspec],
             auth,
@@ -234,13 +236,7 @@ pub async fn publish_revision(
 
     // Push target is the validated URL, never `origin`.
     assert_no_credentialed_remote(worktree).await?;
-    let push_spec = format!("HEAD:{target_ref}");
-    run_git(
-        Some(worktree),
-        &["push", "--quiet", repo_url, "--", &push_spec],
-        auth,
-    )
-    .await?;
+    push_reconciled(worktree, repo_url, target_ref, &head_sha, auth).await?;
     Ok(head_sha)
 }
 
@@ -248,12 +244,38 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(r: R) -> Result<Vec<u8>, 
     read_bounded_async(r, MAX_GIT_OUTPUT).await.map_err(|_| ())
 }
 
-/// Spawned git: deadline + `kill_on_drop` + bounded output capture.
+/// A failed git run; `transient` marks a transport error worth repeating.
+struct GitFailure {
+    error: HarnessError,
+    transient: bool,
+}
+
+impl From<HarnessError> for GitFailure {
+    fn from(error: HarnessError) -> Self {
+        Self {
+            error,
+            transient: false,
+        }
+    }
+}
+
+/// Single git run for local operations (no transport retry).
 async fn run_git(
     cwd: Option<&Path>,
     args: &[&str],
     auth: Option<&GitAuth>,
 ) -> Result<String, HarnessError> {
+    attempt_git(cwd, args, auth)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// Spawned git: deadline + `kill_on_drop` + bounded output capture.
+async fn attempt_git(
+    cwd: Option<&Path>,
+    args: &[&str],
+    auth: Option<&GitAuth>,
+) -> Result<String, GitFailure> {
     let mut cmd = git_command(cwd, args);
     // The tempdir lives until the child exits; dropping it deletes the
     // askpass script (and with it, any reference to the token file).
@@ -282,8 +304,15 @@ async fn run_git(
         .await
         .map_err(|_| fail("git timed out".to_owned(), true))??;
     if !status.success() {
-        let stderr = git_stderr(&String::from_utf8_lossy(&err), auth.map(GitAuth::token));
-        return Err(fail(format!("git {args:?} failed: {stderr}"), false));
+        // Classify the full text; only the reported copy is truncated.
+        let raw = String::from_utf8_lossy(&err);
+        let transient = is_transient(&raw);
+        let stderr = git_stderr(&raw, auth.map(GitAuth::token));
+        return Err(GitFailure {
+            // Retryable at task level too, once in-place retries run out.
+            error: fail(format!("git {args:?} failed: {stderr}"), transient),
+            transient,
+        });
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
 }

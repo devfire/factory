@@ -144,3 +144,64 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
     let err = res.unwrap_err().to_string();
     assert!(err.contains("nested git repository"), "{err}");
 }
+
+#[tokio::test]
+async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    sh_git(&src, &["init", "-q", "-b", "main", "."]);
+    sh_git(&src, &["config", "user.email", "a@b"]);
+    sh_git(&src, &["config", "user.name", "t"]);
+    sh_git(&src, &["commit", "-qm", "init", "--allow-empty"]);
+    sh_git(&src, &["update-server-info"]);
+    let sha = sh_git(&src, &["rev-parse", "HEAD"]);
+
+    // Dumb-HTTP server: `/flaky` fails once with 503, `/gone` is always 404.
+    let flaky = Arc::new(AtomicUsize::new(0));
+    let gone = Arc::new(AtomicUsize::new(0));
+    let (flaky_hits, gone_hits) = (Arc::clone(&flaky), Arc::clone(&gone));
+    let root = src.join(".git");
+    let app = axum::Router::new().fallback(move |req: Request| async move {
+        let path = req.uri().path();
+        if path.starts_with("/gone/") {
+            gone_hits.fetch_add(1, Ordering::SeqCst);
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if flaky_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let file = path.trim_start_matches("/flaky/");
+        std::fs::read(root.join(file)).map_err(|_| StatusCode::NOT_FOUND)
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let ws = tmp.path().join("a").join("workspace");
+    std::fs::create_dir_all(ws.parent().unwrap()).unwrap();
+    checkout_revision(&format!("{base}/flaky"), sha.trim(), &ws, None)
+        .await
+        .unwrap();
+
+    let ws = tmp.path().join("b").join("workspace");
+    std::fs::create_dir_all(ws.parent().unwrap()).unwrap();
+    let err = checkout_revision(&format!("{base}/gone"), sha.trim(), &ws, None)
+        .await
+        .unwrap_err();
+    assert!(!err.is_retryable(), "{err}");
+    assert_eq!(gone.load(Ordering::SeqCst), 1);
+
+    for stderr in [
+        "fatal: Authentication failed for 'https://example.com/r.git/'",
+        "fatal: couldn't find remote ref refs/heads/nope",
+        "git@host: Permission denied (publickey).",
+    ] {
+        assert!(!transport::is_transient(stderr), "{stderr}");
+    }
+}
