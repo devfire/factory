@@ -36,6 +36,10 @@ You need only Docker:
 docker compose up
 ```
 
+The default port is 8888. Set `FACTORY_PORT` in your shell or `.env` before
+running Compose to change the bind address, published port, healthcheck, and
+CLI API/browser URLs together.
+
 Open <http://127.0.0.1:8888/ui> and sign in with the local account that is
 created on first start. Its generated password is printed once in the logs:
 
@@ -62,6 +66,20 @@ Worried about a quantum AI computer and prefer your own password (or a different
 Set `FACTORY_LOCAL_PASSWORD` / `FACTORY_LOCAL_USERNAME` in your shell before `docker compose up`.
 
 NOTE: changing the password later resets it.
+
+To authenticate the CLI from inside the container:
+
+```sh
+docker compose exec factory factory login
+```
+
+Open the printed `http://127.0.0.1:8888/auth/device` URL, sign in, and enter
+its user code. The CLI polls the container's internal API address while
+`FACTORY_PUBLIC_BASE_URL` supplies the browser-facing origin. Set
+`FACTORY_PORT` to change both consistently, or override
+`FACTORY_PUBLIC_BASE_URL` for a separate external origin. The session is
+stored inside the container, so run subsequent CLI commands with
+`docker compose exec factory factory …`.
 
 You obviously (duh) need an LLM key.
 

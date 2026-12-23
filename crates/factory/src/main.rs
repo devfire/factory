@@ -259,6 +259,10 @@ enum Commands {
     Login {
         #[command(flatten)]
         api: ApiClientArgs,
+        /// Canonical public origin for the browser verification URL (or
+        /// `FACTORY_PUBLIC_BASE_URL`). Defaults to the API URL.
+        #[arg(long, env = "FACTORY_PUBLIC_BASE_URL")]
+        public_base_url: Option<String>,
     },
     /// Revoke the stored CLI session and delete the credentials file.
     Logout {
@@ -453,7 +457,10 @@ async fn main() -> Result<()> {
             after_seq,
             limit,
         } => client_cmds::cmd_events(&api, run_id, after_seq, limit).await,
-        Commands::Login { api } => login::cmd_login(&api).await,
+        Commands::Login {
+            api,
+            public_base_url,
+        } => login::cmd_login(&api, public_base_url.as_deref()).await,
         Commands::Logout { api } => client_cmds::cmd_logout(&api).await,
         Commands::Whoami { api } => client_cmds::cmd_whoami(&api).await,
         Commands::Tenant { command } => match command {
