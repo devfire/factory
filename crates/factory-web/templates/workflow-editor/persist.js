@@ -1,5 +1,5 @@
   const isDirty = () => S.visualDirty || S.layoutDirty || S.yamlDirty;
-  const snap = () => ({ def: clone(S.def), layout: clone(S.layout), yaml: S.yaml, visualDirty: S.visualDirty, yamlDirty: S.yamlDirty });
+  const snap = () => ({ def: clone(S.def), layout: clone(S.layout), yaml: S.yaml, visualDirty: S.visualDirty, yamlDirty: S.yamlDirty, yamlPending: S.yamlPending });
   const saveDraft = () => {
     try {
       sessionStorage.setItem(draftKey, JSON.stringify({
@@ -59,9 +59,13 @@
 
   const applyHist = (from, to) => {
     const item = from.pop(); if (!item) return; to.push(snap());
-    Object.assign(S, item, { layoutDirty: true }); $('wfeYaml').value = S.yaml;
+    clearTimeout(yamlTimer);
+    Object.assign(S, item, { layoutDirty: true, textRev: S.textRev + 1, lastTyped: 0, checkedDef: '', relayout: false });
+    S.validErr = !S.visualDirty && !S.yamlDirty ? init.defError || '' : '';
+    $('wfeYaml').value = S.yaml;
     if ($('wfMaxOut')) $('wfMaxOut').value = S.def.default_max_output_bytes ?? '';
     saveDraft(); render();
+    if (!S.visualDirty && (S.yamlDirty || S.yamlPending)) validateYaml(S.yaml);
   };
   $('btnUndo').addEventListener('click', () => applyHist(S.undo, S.redo));
   $('btnRedo').addEventListener('click', () => applyHist(S.redo, S.undo));

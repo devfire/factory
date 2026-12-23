@@ -19,7 +19,6 @@
   <label>Max output (bytes) <input id="wfMaxOut" type="number" min="1" max="10485760" placeholder="4194304" /></label>
   <div class="wfe-modes" role="tablist" aria-label="Editor mode">
     <button class="btn btn-primary" data-mode="visual" type="button">Visual</button>
-    <button class="btn btn-ghost" data-mode="split" type="button">Split</button>
     <button class="btn btn-ghost" data-mode="yaml" type="button">YAML</button>
   </div>
   <div class="wfe-add">
@@ -31,7 +30,7 @@
 <div id="wfeWorkspace" class="wfe-workspace" data-view="visual">
   <div id="wfeCanvas" class="wfe-canvas" tabindex="0" aria-label="Workflow canvas"><div id="wfeStage" class="wfe-stage"><svg id="wfeEdges" class="wfe-edges" aria-hidden="true"></svg><div id="wfeNodes" class="wfe-nodes"></div></div></div>
   <aside id="wfeInspector" class="wfe-inspector" aria-label="State inspector"></aside>
-  <div id="wfeYamlPane" class="wfe-yaml-pane"><textarea id="wfeYaml" class="wfe-yaml" spellcheck="false" aria-label="Workflow YAML"></textarea><div id="wfeYamlErr" class="wfe-yaml-err" hidden></div></div>
+  <div id="wfeYamlPane" class="wfe-yaml-pane"><textarea id="wfeYaml" class="wfe-yaml" spellcheck="false" aria-label="Workflow YAML"></textarea></div>
 </div>
 <script type="application/json" id="workflow-initial-data">{{ initial_json.as_str()|safe }}</script>
 {% endblock %}
