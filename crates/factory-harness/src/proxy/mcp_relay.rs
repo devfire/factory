@@ -52,7 +52,10 @@ pub(super) fn local_response(local: Vec<serde_json::Value>, batch: bool) -> Resp
     let body = if batch || local.len() > 1 {
         serde_json::Value::Array(local).to_string()
     } else {
-        local.into_iter().next().map_or_else(String::new, |v| v.to_string())
+        local
+            .into_iter()
+            .next()
+            .map_or_else(String::new, |v| v.to_string())
     };
     json_response(StatusCode::OK, body)
 }
@@ -72,13 +75,19 @@ pub(super) async fn build_mcp_response(
     request_id: serde_json::Value,
     local_errors: Vec<serde_json::Value>,
 ) -> Response<Body> {
-    let RelayContext { grant, config, permit, deadline } = ctx;
+    let RelayContext {
+        grant,
+        config,
+        permit,
+        deadline,
+    } = ctx;
     if upstream.status().as_u16() == 401 {
         grant.usage.mcp_auth_failures.fetch_add(1, Ordering::SeqCst);
         let body = jsonrpc_error(&request_id, -32001, "MCP upstream authentication failed");
         return json_response(StatusCode::BAD_GATEWAY, body.to_string());
     }
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = upstream
         .headers()
         .get(CONTENT_TYPE)
@@ -130,10 +139,16 @@ async fn read_bounded(upstream: reqwest::Response) -> Result<Vec<u8>, Response<B
     let mut buf = Vec::new();
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else {
-            return Err(error_response(StatusCode::BAD_GATEWAY, "MCP upstream read failed"));
+            return Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "MCP upstream read failed",
+            ));
         };
         if buf.len() + chunk.len() > MAX_MCP_RESPONSE_BYTES {
-            return Err(error_response(StatusCode::BAD_GATEWAY, "MCP upstream response too large"));
+            return Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "MCP upstream response too large",
+            ));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -149,7 +164,10 @@ fn merge_json(
     let allowed = config.allowed_tools.as_ref();
     let sanitized = if let serde_json::Value::Array(items) = &mut value {
         serde_json::Value::Array(
-            items.iter().filter_map(|i| transform_jsonrpc_value(i, allowed)).collect(),
+            items
+                .iter()
+                .filter_map(|i| transform_jsonrpc_value(i, allowed))
+                .collect(),
         )
     } else {
         transform_jsonrpc_value(&value, allowed).unwrap_or_default()
@@ -206,7 +224,11 @@ fn sse_body(
             }
             Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), None)),
             Ok(None) => {
-                let out = t.finish().inspect_err(warn).ok().filter(|out| !out.is_empty())?;
+                let out = t
+                    .finish()
+                    .inspect_err(warn)
+                    .ok()
+                    .filter(|out| !out.is_empty())?;
                 Some((Ok(Bytes::from(out)), None))
             }
             Err(_) => Some((Err(std::io::ErrorKind::TimedOut.into()), None)),

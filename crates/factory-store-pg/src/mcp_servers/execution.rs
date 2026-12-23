@@ -18,36 +18,73 @@ use super::{COLUMNS, McpServerRow};
 
 #[async_trait]
 impl McpExecutionStore for PgStore {
-    async fn load_run_mcp_servers(&self, tenant_id: Uuid, run_id: RunId) -> Result<Vec<RunMcpServerSnapshotEntry>, StoreError> {
+    async fn load_run_mcp_servers(
+        &self,
+        tenant_id: Uuid,
+        run_id: RunId,
+    ) -> Result<Vec<RunMcpServerSnapshotEntry>, StoreError> {
         #[derive(FromRow)]
         struct Row {
-            mcp_server_id: Uuid, name: String, transport: String, endpoint_url: String, auth_mode: String,
-            connected_by_user_id: Option<Uuid>, oauth_client_id: Option<String>, oauth_resource: Option<String>,
+            mcp_server_id: Uuid,
+            name: String,
+            transport: String,
+            endpoint_url: String,
+            auth_mode: String,
+            connected_by_user_id: Option<Uuid>,
+            oauth_client_id: Option<String>,
+            oauth_resource: Option<String>,
             binding_allowed_tools_json: Option<serde_json::Value>,
         }
         let rows = sqlx::query_as::<_, Row>(
             "SELECT mcp_server_id, name, transport, endpoint_url, auth_mode, connected_by_user_id, oauth_client_id, oauth_resource, binding_allowed_tools_json FROM run_mcp_servers WHERE tenant_id=$1 AND run_id=$2 ORDER BY name")
             .bind(tenant_id).bind(run_id.as_uuid()).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
-        rows.into_iter().map(|r| Ok(RunMcpServerSnapshotEntry {
-            mcp_server_id: McpServerId(r.mcp_server_id),
-            name: r.name,
-            transport: factory_core::mcp::McpTransport::try_from(r.transport.as_str()).map_err(StoreError::from)?,
-            endpoint_url: factory_core::mcp::McpEndpointUrl::parse(&r.endpoint_url).map_err(|e| StoreError::InvalidMcpServer { reason: e.to_string() })?,
-            auth_mode: McpAuthMode::try_from(r.auth_mode.as_str()).map_err(StoreError::from)?,
-            connected_by_user_id: r.connected_by_user_id,
-            oauth_client_id: r.oauth_client_id,
-            oauth_resource: r.oauth_resource,
-            binding_allowed_tools: super::parse_tools_opt(r.binding_allowed_tools_json.as_ref())?,
-        })).collect()
+        rows.into_iter()
+            .map(|r| {
+                Ok(RunMcpServerSnapshotEntry {
+                    mcp_server_id: McpServerId(r.mcp_server_id),
+                    name: r.name,
+                    transport: factory_core::mcp::McpTransport::try_from(r.transport.as_str())
+                        .map_err(StoreError::from)?,
+                    endpoint_url: factory_core::mcp::McpEndpointUrl::parse(&r.endpoint_url)
+                        .map_err(|e| StoreError::InvalidMcpServer {
+                            reason: e.to_string(),
+                        })?,
+                    auth_mode: McpAuthMode::try_from(r.auth_mode.as_str())
+                        .map_err(StoreError::from)?,
+                    connected_by_user_id: r.connected_by_user_id,
+                    oauth_client_id: r.oauth_client_id,
+                    oauth_resource: r.oauth_resource,
+                    binding_allowed_tools: super::parse_tools_opt(
+                        r.binding_allowed_tools_json.as_ref(),
+                    )?,
+                })
+            })
+            .collect()
     }
 
-    async fn load_execution_mcp_server(&self, tenant_id: Uuid, mcp_server_id: McpServerId) -> Result<Option<McpServerRecord>, StoreError> {
-        let row = sqlx::query_as::<_, McpServerRow>(&format!("SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2"))
-            .bind(tenant_id).bind(mcp_server_id.0).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
+    async fn load_execution_mcp_server(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+    ) -> Result<Option<McpServerRecord>, StoreError> {
+        let row = sqlx::query_as::<_, McpServerRow>(&format!(
+            "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2"
+        ))
+        .bind(tenant_id)
+        .bind(mcp_server_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         row.map(McpServerRow::into_record).transpose()
     }
 
-    async fn try_claim_oauth_refresh_lease(&self, tenant_id: Uuid, mcp_server_id: McpServerId, expected_generation: i64, lease_ttl_secs: i64) -> Result<Option<DateTime<Utc>>, StoreError> {
+    async fn try_claim_oauth_refresh_lease(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+        expected_generation: i64,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<DateTime<Utc>>, StoreError> {
         let lease: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE mcp_servers SET refresh_lease_until = NOW() + ($4 * INTERVAL '1 second') \
              WHERE tenant_id=$1 AND id=$2 AND enabled=true AND secret_encrypted IS NOT NULL \
@@ -59,7 +96,17 @@ impl McpExecutionStore for PgStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn commit_refreshed_oauth_tokens(&self, tenant_id: Uuid, mcp_server_id: McpServerId, expected_generation: i64, expected_lease_until: DateTime<Utc>, secret_encrypted: Vec<u8>, key_id: String, token_expires_at: Option<DateTime<Utc>>, has_refresh_token: bool) -> Result<bool, StoreError> {
+    async fn commit_refreshed_oauth_tokens(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+        expected_generation: i64,
+        expected_lease_until: DateTime<Utc>,
+        secret_encrypted: Vec<u8>,
+        key_id: String,
+        token_expires_at: Option<DateTime<Utc>>,
+        has_refresh_token: bool,
+    ) -> Result<bool, StoreError> {
         let res = sqlx::query(
             "UPDATE mcp_servers SET secret_encrypted=$5, key_id=$6, token_expires_at=$7, has_refresh_token=$8, \
              last_auth_error=NULL, refresh_lease_until=NULL, token_generation=token_generation+1, auth_status='connected', updated_at=NOW() \
@@ -70,7 +117,14 @@ impl McpExecutionStore for PgStore {
         Ok(res.rows_affected() == 1)
     }
 
-    async fn record_oauth_refresh_failure(&self, tenant_id: Uuid, mcp_server_id: McpServerId, expected_generation: i64, expected_lease_until: DateTime<Utc>, error_summary: String) -> Result<bool, StoreError> {
+    async fn record_oauth_refresh_failure(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+        expected_generation: i64,
+        expected_lease_until: DateTime<Utc>,
+        error_summary: String,
+    ) -> Result<bool, StoreError> {
         let res = sqlx::query(
             "UPDATE mcp_servers SET last_auth_error=$5, auth_status='refresh_failed', refresh_lease_until=NULL, updated_at=NOW() \
              WHERE tenant_id=$1 AND id=$2 AND token_generation=$3 AND refresh_lease_until=$4")
@@ -82,25 +136,54 @@ impl McpExecutionStore for PgStore {
 
 #[derive(FromRow)]
 struct BoundRow {
-    mcp_server_id: Uuid, name: String, transport: String, endpoint_url: String, auth_mode: String,
-    has_secret: bool, enabled: bool, connected_by_user_id: Option<Uuid>,
-    oauth_config_json: serde_json::Value, allowed_tools_json: Option<serde_json::Value>,
+    mcp_server_id: Uuid,
+    name: String,
+    transport: String,
+    endpoint_url: String,
+    auth_mode: String,
+    has_secret: bool,
+    enabled: bool,
+    connected_by_user_id: Option<Uuid>,
+    oauth_config_json: serde_json::Value,
+    allowed_tools_json: Option<serde_json::Value>,
 }
 
 impl BoundRow {
     fn check_connected(&self) -> Result<(), StoreError> {
         if !self.enabled {
-            return Err(StoreError::InvalidMcpServer { reason: format!("MCP server `{}` is disabled", self.name) });
+            return Err(StoreError::InvalidMcpServer {
+                reason: format!("MCP server `{}` is disabled", self.name),
+            });
         }
         if self.auth_mode == "oauth2" && !self.has_secret {
             return Err(StoreError::McpServerNotConnected(self.mcp_server_id));
         }
         Ok(())
     }
-    async fn insert_snapshot(&self, tx: &mut Transaction<'_, Postgres>, tenant_id: Uuid, run_id: Uuid, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let meta: Option<factory_core::mcp::McpOAuthMetadata> =
-            if self.oauth_config_json.as_object().is_some_and(serde_json::Map::is_empty) { None }
-            else { Some(serde_json::from_value(self.oauth_config_json.clone()).map_err(|e| StoreError::Decode { entity: "mcp_servers", message: e.to_string(), source: Some(Box::new(e)) })?) };
+    async fn insert_snapshot(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: Uuid,
+        run_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let meta: Option<factory_core::mcp::McpOAuthMetadata> = if self
+            .oauth_config_json
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            None
+        } else {
+            Some(
+                serde_json::from_value(self.oauth_config_json.clone()).map_err(|e| {
+                    StoreError::Decode {
+                        entity: "mcp_servers",
+                        message: e.to_string(),
+                        source: Some(Box::new(e)),
+                    }
+                })?,
+            )
+        };
         sqlx::query("INSERT INTO run_mcp_servers (tenant_id, run_id, mcp_server_id, name, transport, endpoint_url, auth_mode, connected_by_user_id, oauth_client_id, oauth_resource, binding_allowed_tools_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (tenant_id, run_id, mcp_server_id) DO NOTHING")
             .bind(tenant_id).bind(run_id).bind(self.mcp_server_id).bind(&self.name).bind(&self.transport)
             .bind(&self.endpoint_url).bind(&self.auth_mode).bind(self.connected_by_user_id)
@@ -114,10 +197,17 @@ impl BoundRow {
 fn collect_refs(workflow: &WorkflowDef) -> Vec<(String, Option<Vec<String>>)> {
     let mut out = Vec::new();
     for state in workflow.states.values() {
-        let StateDef::Task(task) = state else { continue };
-        let TaskAction::OmpYolo(OmpYoloAction { mcp_servers, .. }) = &task.action else { continue };
+        let StateDef::Task(task) = state else {
+            continue;
+        };
+        let TaskAction::OmpYolo(OmpYoloAction { mcp_servers, .. }) = &task.action else {
+            continue;
+        };
         for r in mcp_servers {
-            out.push((r.name().to_owned(), r.allowed_tools().map(<[String]>::to_vec)));
+            out.push((
+                r.name().to_owned(),
+                r.allowed_tools().map(<[String]>::to_vec),
+            ));
         }
     }
     out
@@ -139,7 +229,14 @@ impl PgStore {
         tx: &mut Transaction<'_, Postgres>,
         params: &RunMcpSnapshotParams<'_>,
     ) -> Result<(), StoreError> {
-        let RunMcpSnapshotParams { auth, workflow_id, workflow, run_id, mcp_server_ids, now } = *params;
+        let RunMcpSnapshotParams {
+            auth,
+            workflow_id,
+            workflow,
+            run_id,
+            mcp_server_ids,
+            now,
+        } = *params;
         let refs = collect_refs(workflow);
         let is_saved = workflow_id.is_some();
         if refs.is_empty() && mcp_server_ids.is_empty() {
@@ -163,21 +260,31 @@ impl PgStore {
         if is_saved {
             for (name, step_tools) in &refs {
                 let Some(bound) = bound_rows.iter().find(|r| &r.name == name) else {
-                    return Err(StoreError::InvalidMcpServer { reason: format!("MCP server `{name}` is not bound to this workflow") });
+                    return Err(StoreError::InvalidMcpServer {
+                        reason: format!("MCP server `{name}` is not bound to this workflow"),
+                    });
                 };
                 bound.check_connected()?;
                 let ceiling = super::parse_tools_opt(bound.allowed_tools_json.as_ref())?;
-                effective_step_allowed_tools(ceiling.as_deref(), step_tools.as_deref())
-                    .map_err(|e| {
+                effective_step_allowed_tools(ceiling.as_deref(), step_tools.as_deref()).map_err(
+                    |e| {
                         // Foreign `#[non_exhaustive]` enum: single-variant
                         // extraction instead of a wildcard match arm.
-                        if let factory_core::mcp::McpValidationError::ToolOutsideBindingCeiling(t) = &e {
+                        if let factory_core::mcp::McpValidationError::ToolOutsideBindingCeiling(t) =
+                            &e
+                        {
                             StoreError::McpToolOutsideBindingCeiling { tool: t.clone() }
                         } else {
-                            StoreError::InvalidMcpServer { reason: e.to_string() }
+                            StoreError::InvalidMcpServer {
+                                reason: e.to_string(),
+                            }
                         }
-                    })?;
-                if !snapshots.iter().any(|s| s.mcp_server_id == bound.mcp_server_id) {
+                    },
+                )?;
+                if !snapshots
+                    .iter()
+                    .any(|s| s.mcp_server_id == bound.mcp_server_id)
+                {
                     snapshots.push(bound);
                 }
             }
@@ -202,9 +309,13 @@ impl PgStore {
         }
         // Inline runs have no bindings: every referenced name must be attached.
         if !is_saved
-            && let Some((name, _)) = refs.iter().find(|(name, _)| !attached_rows.iter().any(|r| &r.name == name))
+            && let Some((name, _)) = refs
+                .iter()
+                .find(|(name, _)| !attached_rows.iter().any(|r| &r.name == name))
         {
-            return Err(StoreError::InvalidMcpServer { reason: format!("MCP server `{name}` is not in mcp_server_ids for this inline run") });
+            return Err(StoreError::InvalidMcpServer {
+                reason: format!("MCP server `{name}` is not in mcp_server_ids for this inline run"),
+            });
         }
         for s in &snapshots {
             s.insert_snapshot(tx, auth.tenant_id, run_id, now).await?;
@@ -214,11 +325,15 @@ impl PgStore {
 
     pub(crate) async fn record_attempt_mcp_servers_impl(
         &self,
-        attempt_id: AttemptId, task_id: TaskId, lease_owner: &WorkerId, lease_epoch: LeaseEpoch,
+        attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
         servers: &[ResolvedMcpServerRef],
     ) -> Result<(), StoreError> {
         let json = serde_json::to_value(servers).map_err(|e| StoreError::Backend {
-            message: format!("attempt mcp servers serialize failed: {e}"), source: Some(Box::new(e)),
+            message: format!("attempt mcp servers serialize failed: {e}"),
+            source: Some(Box::new(e)),
         })?;
         let res = sqlx::query(
             "UPDATE task_attempts a SET mcp_servers_json=$1 FROM workflow_tasks t \
@@ -226,7 +341,10 @@ impl PgStore {
             .bind(json).bind(attempt_id.as_uuid()).bind(task_id.as_uuid()).bind(lease_owner.as_str()).bind(lease_epoch.as_i64())
             .execute(&self.pool).await.map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(StoreError::StaleLease { task_id, expected: lease_epoch });
+            return Err(StoreError::StaleLease {
+                task_id,
+                expected: lease_epoch,
+            });
         }
         Ok(())
     }

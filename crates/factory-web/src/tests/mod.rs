@@ -188,7 +188,9 @@ async fn local_login_accepts_provisioned_user_and_rejects_wrong_password() {
                 .method("POST")
                 .uri("/ui/login/local")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(axum::body::Body::from("username=nobody&password=whatever123"))
+                .body(axum::body::Body::from(
+                    "username=nobody&password=whatever123",
+                ))
                 .unwrap(),
         )
         .await

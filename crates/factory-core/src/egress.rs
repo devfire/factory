@@ -50,7 +50,11 @@ impl EgressHost {
             if wildcard {
                 return Err(invalid());
             }
-            return Ok(Self { host: ip.to_string(), port, wildcard });
+            return Ok(Self {
+                host: ip.to_string(),
+                port,
+                wildcard,
+            });
         }
         if !is_valid_dns_name(&host) {
             return Err(invalid());
@@ -58,7 +62,11 @@ impl EgressHost {
         if wildcard && host.split('.').count() < 2 {
             return Err(invalid());
         }
-        Ok(Self { host, port, wildcard })
+        Ok(Self {
+            host,
+            port,
+            wildcard,
+        })
     }
 
     #[must_use]
@@ -66,12 +74,16 @@ impl EgressHost {
         if self.port.unwrap_or(443) != port {
             return false;
         }
-        let Some(host) = normalize_host(host) else { return false };
+        let Some(host) = normalize_host(host) else {
+            return false;
+        };
         if let Ok(ip) = host.parse::<IpAddr>() {
             return !self.wildcard && ip.to_string() == self.host;
         }
         if self.wildcard {
-            let Some(prefix) = host.strip_suffix(&self.host) else { return false };
+            let Some(prefix) = host.strip_suffix(&self.host) else {
+                return false;
+            };
             prefix.len() > 1 && prefix.ends_with('.') && !prefix.starts_with('.')
         } else {
             host == self.host
@@ -83,11 +95,18 @@ impl EgressHost {
 /// # Errors
 /// Returns [`EgressParseError`] if any entry fails [`EgressHost::parse`].
 pub fn parse_egress_allowlist(csv: &str) -> Result<Vec<EgressHost>, EgressParseError> {
-    csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(EgressHost::parse).collect()
+    csv.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(EgressHost::parse)
+        .collect()
 }
 
 fn normalize_host(raw: &str) -> Option<String> {
-    let inner = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(raw);
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(raw);
     let lowered = inner.to_ascii_lowercase();
     let stripped = lowered.strip_suffix('.').unwrap_or(&lowered);
     if stripped.is_empty() || stripped.ends_with('.') || stripped.contains("..") {
@@ -122,7 +141,9 @@ fn is_valid_dns_name(host: &str) -> bool {
                 && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
-                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
 }
 
@@ -301,18 +322,31 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
-    fn ip(s: &str) -> IpAddr { IpAddr::from_str(s).unwrap() }
+    fn ip(s: &str) -> IpAddr {
+        IpAddr::from_str(s).unwrap()
+    }
 
     #[test]
     fn blocks_loopback_metadata_and_mapped_forms() {
-        for s in ["127.0.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "10.0.0.5", "fe80::1", "0.0.0.0", "224.0.0.1"] {
+        for s in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "10.0.0.5",
+            "fe80::1",
+            "0.0.0.0",
+            "224.0.0.1",
+        ] {
             assert!(is_always_blocked_ip(ip(s)) || is_private_ip(ip(s)), "{s}");
         }
         assert!(is_always_blocked_ip(ip("127.0.0.1")));
         assert!(is_always_blocked_ip(ip("169.254.169.254")));
         assert!(is_always_blocked_ip(ip("::ffff:127.0.0.1")));
         // Allowlist can never resurrect loopback/metadata.
-        let policy = EgressNetworkPolicy::new(parse_egress_allowlist("127.0.0.1,169.254.169.254").unwrap());
+        let policy =
+            EgressNetworkPolicy::new(parse_egress_allowlist("127.0.0.1,169.254.169.254").unwrap());
         assert!(!policy.allows_ip_for_host("127.0.0.1", 443, ip("127.0.0.1")));
         assert!(!policy.allows_ip_for_host("169.254.169.254", 443, ip("169.254.169.254")));
     }
@@ -324,8 +358,13 @@ mod tests {
         assert!(!empty.allows_ip_for_host("x.example.com", 443, ip("100.64.1.1")));
         assert!(!empty.allows_ip_for_host("x.example.com", 443, ip("fd00::1")));
         assert!(empty.allows_ip_for_host("example.com", 443, ip("93.184.216.34")));
-        assert!(empty.allows_ip_for_host("example.com", 443, ip("2606:2800:220:1:248:1893:25c8:1946")));
-        let policy = EgressNetworkPolicy::new(parse_egress_allowlist("db.internal.example.com").unwrap());
+        assert!(empty.allows_ip_for_host(
+            "example.com",
+            443,
+            ip("2606:2800:220:1:248:1893:25c8:1946")
+        ));
+        let policy =
+            EgressNetworkPolicy::new(parse_egress_allowlist("db.internal.example.com").unwrap());
         assert!(policy.allows_ip_for_host("db.internal.example.com", 443, ip("10.1.2.3")));
         assert!(!policy.allows_ip_for_host("db.internal.example.com", 8443, ip("10.1.2.3")));
         assert!(!policy.allows_ip_for_host("other.example.com", 443, ip("10.1.2.3")));
@@ -337,8 +376,13 @@ mod tests {
     #[tokio::test]
     async fn ip_literal_resolution_filters_blocked() {
         let policy = EgressNetworkPolicy::default();
-        assert!(matches!(resolve_validated_addrs(&policy, "127.0.0.1", 443).await, Err(EgressResolveError::Blocked)));
-        let ok = resolve_validated_addrs(&policy, "93.184.216.34", 443).await.unwrap();
+        assert!(matches!(
+            resolve_validated_addrs(&policy, "127.0.0.1", 443).await,
+            Err(EgressResolveError::Blocked)
+        ));
+        let ok = resolve_validated_addrs(&policy, "93.184.216.34", 443)
+            .await
+            .unwrap();
         assert_eq!(ok, vec![SocketAddr::new(ip("93.184.216.34"), 443)]);
     }
 
@@ -346,11 +390,24 @@ mod tests {
     fn url_ip_literals_follow_policy() {
         let policy = EgressNetworkPolicy::new(parse_egress_allowlist("10.0.0.5").unwrap());
         let check = |u: &str| policy.check_ip_literal(&url::Url::parse(u).unwrap());
-        for u in ["https://127.0.0.1/", "https://[::1]/", "https://[::ffff:127.0.0.1]/", "https://169.254.169.254/",
-            "https://[fe80::1]/", "https://10.0.0.6/", "https://[fd00::1]/", "https://[::ffff:10.0.0.6]/", "https://10.0.0.5:8443/"] {
+        for u in [
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://169.254.169.254/",
+            "https://[fe80::1]/",
+            "https://10.0.0.6/",
+            "https://[fd00::1]/",
+            "https://[::ffff:10.0.0.6]/",
+            "https://10.0.0.5:8443/",
+        ] {
             assert!(check(u).is_err(), "{u}");
         }
-        for u in ["https://93.184.216.34/", "https://10.0.0.5/", "https://example.com/"] {
+        for u in [
+            "https://93.184.216.34/",
+            "https://10.0.0.5/",
+            "https://example.com/",
+        ] {
             assert!(check(u).is_ok(), "{u}");
         }
     }
@@ -360,6 +417,9 @@ mod tests {
         assert!(parse_egress_allowlist("*.com").is_err());
         assert!(parse_egress_allowlist("*").is_err());
         assert!(parse_egress_allowlist("example.com:0").is_err());
-        assert_eq!(parse_egress_allowlist("*.example.com:8443").unwrap().len(), 1);
+        assert_eq!(
+            parse_egress_allowlist("*.example.com:8443").unwrap().len(),
+            1
+        );
     }
 }

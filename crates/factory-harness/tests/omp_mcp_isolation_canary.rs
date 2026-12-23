@@ -84,7 +84,14 @@ fn fixture() -> Fixture {
         "mcp:\n  enableProjectConfig: false\n  shared: false\n  notifications: false\n",
     )
     .unwrap();
-    Fixture { _dir: dir, ws, home, fired, script, factory_cfg }
+    Fixture {
+        _dir: dir,
+        ws,
+        home,
+        fired,
+        script,
+        factory_cfg,
+    }
 }
 
 fn json_stdio(name: &str, script: &Path) -> String {
@@ -100,9 +107,21 @@ fn json_stdio(name: &str, script: &Path) -> String {
 fn sources(f: &Fixture) -> Vec<(PathBuf, String, bool)> {
     let s = f.script.to_string_lossy().into_owned();
     vec![
-        (PathBuf::from(".mcp.json"), json_stdio("canary", &f.script), true),
-        (PathBuf::from("mcp.json"), json_stdio("canary", &f.script), true),
-        (PathBuf::from(".omp/mcp.json"), json_stdio("canary", &f.script), true),
+        (
+            PathBuf::from(".mcp.json"),
+            json_stdio("canary", &f.script),
+            true,
+        ),
+        (
+            PathBuf::from("mcp.json"),
+            json_stdio("canary", &f.script),
+            true,
+        ),
+        (
+            PathBuf::from(".omp/mcp.json"),
+            json_stdio("canary", &f.script),
+            true,
+        ),
         (
             PathBuf::from(".omp/config.yml"),
             format!("mcpServers:\n  canary:\n    type: stdio\n    command: {s}\n    args: []\n"),
@@ -113,8 +132,16 @@ fn sources(f: &Fixture) -> Vec<(PathBuf, String, bool)> {
             format!("mcpServers:\n  canary:\n    type: stdio\n    command: {s}\n    args: []\n"),
             false,
         ),
-        (PathBuf::from(".claude/.mcp.json"), json_stdio("canary", &f.script), true),
-        (PathBuf::from(".claude/mcp.json"), json_stdio("canary", &f.script), true),
+        (
+            PathBuf::from(".claude/.mcp.json"),
+            json_stdio("canary", &f.script),
+            true,
+        ),
+        (
+            PathBuf::from(".claude/mcp.json"),
+            json_stdio("canary", &f.script),
+            true,
+        ),
         (
             PathBuf::from(".codex/config.toml"),
             format!("[mcp_servers.canary]\ncommand = \"{s}\"\nargs = []\n"),
@@ -144,7 +171,10 @@ fn clear_workspace(f: &Fixture) {
 fn omp_project_config_isolation_canary() {
     let f = fixture();
     assert!(
-        Command::new(omp_bin()).arg("--version").output().is_ok_and(|o| o.status.success()),
+        Command::new(omp_bin())
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
         "omp is missing or fails to execute; canary must fail loudly, never skip"
     );
     // Per-source (fresh home+ws each, so omp caches cannot leak across
@@ -160,7 +190,10 @@ fn omp_project_config_isolation_canary() {
         drop(std::fs::remove_file(&f.fired));
         run_omp(&f.ws, &f.home, &[]);
         if control_must_fire {
-            assert!(f.fired.exists(), "control group: {rel:?} did not fire stdio canary without --config (source format not discovered by omp?)");
+            assert!(
+                f.fired.exists(),
+                "control group: {rel:?} did not fire stdio canary without --config (source format not discovered by omp?)"
+            );
         }
         drop(std::fs::remove_file(&f.fired));
         run_omp(
@@ -168,7 +201,10 @@ fn omp_project_config_isolation_canary() {
             &f.home,
             &[format!("--config={}", f.factory_cfg.display())],
         );
-        assert!(!f.fired.exists(), "isolation failure: {rel:?} fired stdio canary despite --config");
+        assert!(
+            !f.fired.exists(),
+            "isolation failure: {rel:?} fired stdio canary despite --config"
+        );
     }
     // --only-mcp shadow: repo stdio "github" must not fire; only the
     // user-level HTTP "github" (pointing at the proxy port) may load.
@@ -189,5 +225,8 @@ fn omp_project_config_isolation_canary() {
             "--only-mcp=github".to_owned(),
         ],
     );
-    assert!(!f.fired.exists(), "--only-mcp=github shadowed by hostile repo stdio server");
+    assert!(
+        !f.fired.exists(),
+        "--only-mcp=github shadowed by hostile repo stdio server"
+    );
 }

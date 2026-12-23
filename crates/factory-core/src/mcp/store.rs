@@ -44,7 +44,9 @@ pub struct McpServerPatch {
 impl McpServerPatch {
     #[must_use]
     pub fn resets_oauth(&self) -> bool {
-        self.endpoint_url.is_some() || self.transport.is_some() || self.oauth_client_profile.is_some()
+        self.endpoint_url.is_some()
+            || self.transport.is_some()
+            || self.oauth_client_profile.is_some()
     }
 }
 
@@ -82,53 +84,157 @@ pub struct StoreMcpOAuthTokens {
 /// # Errors
 /// Returns [`StoreError::InvalidMcpServer`] on violation.
 pub fn validate_binding_ceiling(tools: Option<&[String]>) -> Result<(), StoreError> {
-    validate_allowed_tools(tools)
-        .map_err(|e| StoreError::InvalidMcpServer { reason: e.to_string() })
+    validate_allowed_tools(tools).map_err(|e| StoreError::InvalidMcpServer {
+        reason: e.to_string(),
+    })
 }
 
 #[async_trait]
 pub trait McpAdminStore: Send + Sync + 'static {
-    async fn create_mcp_server(&self, auth: &AuthContext, new: &NewMcpServer, now: DateTime<Utc>) -> Result<McpServerRecord, StoreError>;
-    async fn get_mcp_server(&self, auth: &AuthContext, id: McpServerId) -> Result<Option<McpServerRecord>, StoreError>;
-    async fn get_mcp_server_by_name(&self, auth: &AuthContext, name: &str) -> Result<Option<McpServerRecord>, StoreError>;
-    async fn list_mcp_servers(&self, auth: &AuthContext) -> Result<Vec<McpServerRecord>, StoreError>;
+    async fn create_mcp_server(
+        &self,
+        auth: &AuthContext,
+        new: &NewMcpServer,
+        now: DateTime<Utc>,
+    ) -> Result<McpServerRecord, StoreError>;
+    async fn get_mcp_server(
+        &self,
+        auth: &AuthContext,
+        id: McpServerId,
+    ) -> Result<Option<McpServerRecord>, StoreError>;
+    async fn get_mcp_server_by_name(
+        &self,
+        auth: &AuthContext,
+        name: &str,
+    ) -> Result<Option<McpServerRecord>, StoreError>;
+    async fn list_mcp_servers(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<Vec<McpServerRecord>, StoreError>;
     /// See [`McpServerPatch`] for the token-clearing / generation-bump contract.
-    async fn patch_mcp_server(&self, auth: &AuthContext, id: McpServerId, patch: &McpServerPatch, now: DateTime<Utc>) -> Result<McpServerRecord, StoreError>;
-    async fn delete_mcp_server(&self, auth: &AuthContext, id: McpServerId, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn patch_mcp_server(
+        &self,
+        auth: &AuthContext,
+        id: McpServerId,
+        patch: &McpServerPatch,
+        now: DateTime<Utc>,
+    ) -> Result<McpServerRecord, StoreError>;
+    async fn delete_mcp_server(
+        &self,
+        auth: &AuthContext,
+        id: McpServerId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
     /// Clears secret/key/expiry/lease, bumps `token_generation`.
-    async fn clear_mcp_oauth_tokens(&self, auth: &AuthContext, id: McpServerId, now: DateTime<Utc>) -> Result<(), StoreError>;
-    async fn list_workflow_mcp_bindings(&self, auth: &AuthContext, workflow_id: Uuid) -> Result<Vec<WorkflowMcpBinding>, StoreError>;
+    async fn clear_mcp_oauth_tokens(
+        &self,
+        auth: &AuthContext,
+        id: McpServerId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+    async fn list_workflow_mcp_bindings(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+    ) -> Result<Vec<WorkflowMcpBinding>, StoreError>;
     /// Implementations must call [`validate_binding_ceiling`] on `allowed_tools`.
-    async fn bind_workflow_mcp_server(&self, auth: &AuthContext, workflow_id: Uuid, mcp_server_id: McpServerId, allowed_tools: Option<Vec<String>>, now: DateTime<Utc>) -> Result<WorkflowMcpBinding, StoreError>;
-    async fn unbind_workflow_mcp_server(&self, auth: &AuthContext, workflow_id: Uuid, mcp_server_id: McpServerId, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn bind_workflow_mcp_server(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        mcp_server_id: McpServerId,
+        allowed_tools: Option<Vec<String>>,
+        now: DateTime<Utc>,
+    ) -> Result<WorkflowMcpBinding, StoreError>;
+    async fn unbind_workflow_mcp_server(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        mcp_server_id: McpServerId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
     /// Implementations must call [`validate_binding_ceiling`] on each binding.
-    async fn replace_workflow_mcp_bindings(&self, auth: &AuthContext, workflow_id: Uuid, bindings: &[WorkflowMcpBinding], now: DateTime<Utc>) -> Result<Vec<WorkflowMcpBinding>, StoreError>;
+    async fn replace_workflow_mcp_bindings(
+        &self,
+        auth: &AuthContext,
+        workflow_id: Uuid,
+        bindings: &[WorkflowMcpBinding],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<WorkflowMcpBinding>, StoreError>;
 }
 
 #[async_trait]
 pub trait McpOAuthFlowStore: Send + Sync + 'static {
-    async fn create_mcp_oauth_request(&self, request: &NewMcpOAuthRequest) -> Result<(), StoreError>;
+    async fn create_mcp_oauth_request(
+        &self,
+        request: &NewMcpOAuthRequest,
+    ) -> Result<(), StoreError>;
     /// Atomic consume: unexpired and `user_id` still tenant admin.
-    async fn consume_mcp_oauth_request(&self, state_sha256: &str, now: DateTime<Utc>) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError>;
-    async fn purge_expired_mcp_oauth_requests(&self, now: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+    async fn consume_mcp_oauth_request(
+        &self,
+        state_sha256: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError>;
+    async fn purge_expired_mcp_oauth_requests(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
     /// Persists sealed bundle + metadata, sets `connected_by_user_id`,
     /// nulls lease, bumps `token_generation`.
-    async fn store_mcp_oauth_tokens(&self, auth: &AuthContext, id: McpServerId, tokens: &StoreMcpOAuthTokens, now: DateTime<Utc>) -> Result<McpServerRecord, StoreError>;
+    async fn store_mcp_oauth_tokens(
+        &self,
+        auth: &AuthContext,
+        id: McpServerId,
+        tokens: &StoreMcpOAuthTokens,
+        now: DateTime<Utc>,
+    ) -> Result<McpServerRecord, StoreError>;
 }
 
 #[async_trait]
 pub trait McpExecutionStore: Send + Sync + 'static {
-    async fn load_run_mcp_servers(&self, tenant_id: Uuid, run_id: RunId) -> Result<Vec<RunMcpServerSnapshotEntry>, StoreError>;
-    async fn load_execution_mcp_server(&self, tenant_id: Uuid, mcp_server_id: McpServerId) -> Result<Option<McpServerRecord>, StoreError>;
+    async fn load_run_mcp_servers(
+        &self,
+        tenant_id: Uuid,
+        run_id: RunId,
+    ) -> Result<Vec<RunMcpServerSnapshotEntry>, StoreError>;
+    async fn load_execution_mcp_server(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+    ) -> Result<Option<McpServerRecord>, StoreError>;
     /// Atomic lease claim: only when `enabled = true AND secret_encrypted IS NOT NULL
     /// AND token_generation = expected_generation AND (refresh_lease_until IS NULL
     /// OR refresh_lease_until <= NOW())`; returns the exact stamped lease instant.
-    async fn try_claim_oauth_refresh_lease(&self, tenant_id: Uuid, mcp_server_id: McpServerId, expected_generation: i64, lease_ttl_secs: i64) -> Result<Option<DateTime<Utc>>, StoreError>;
+    async fn try_claim_oauth_refresh_lease(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+        expected_generation: i64,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<DateTime<Utc>>, StoreError>;
     /// Fenced on `(token_generation = expected_generation, refresh_lease_until = expected_lease_until)`.
     #[allow(clippy::too_many_arguments)]
-    async fn commit_refreshed_oauth_tokens(&self, tenant_id: Uuid, mcp_server_id: McpServerId, expected_generation: i64, expected_lease_until: DateTime<Utc>, secret_encrypted: Vec<u8>, key_id: String, token_expires_at: Option<DateTime<Utc>>, has_refresh_token: bool) -> Result<bool, StoreError>;
+    async fn commit_refreshed_oauth_tokens(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+        expected_generation: i64,
+        expected_lease_until: DateTime<Utc>,
+        secret_encrypted: Vec<u8>,
+        key_id: String,
+        token_expires_at: Option<DateTime<Utc>>,
+        has_refresh_token: bool,
+    ) -> Result<bool, StoreError>;
     /// Fenced on `(token_generation, refresh_lease_until)` like commit.
-    async fn record_oauth_refresh_failure(&self, tenant_id: Uuid, mcp_server_id: McpServerId, expected_generation: i64, expected_lease_until: DateTime<Utc>, error_summary: String) -> Result<bool, StoreError>;
+    async fn record_oauth_refresh_failure(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+        expected_generation: i64,
+        expected_lease_until: DateTime<Utc>,
+        error_summary: String,
+    ) -> Result<bool, StoreError>;
 }
 
 #[cfg(test)]

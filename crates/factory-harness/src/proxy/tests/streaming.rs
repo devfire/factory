@@ -51,7 +51,9 @@ async fn skip(seconds: u64) {
 async fn assert_closed(client: &mut UnixStream) {
     let mut rest = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest));
-    read.await.expect("stream must terminate").expect("read rest");
+    read.await
+        .expect("stream must terminate")
+        .expect("read rest");
 }
 
 #[tokio::test]

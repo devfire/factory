@@ -52,8 +52,14 @@ impl std::fmt::Debug for OperatorOAuthClient {
             .field("authorization_endpoint", &self.authorization_endpoint)
             .field("token_endpoint", &self.token_endpoint)
             .field("client_id", &self.client_id)
-            .field("client_secret", &self.client_secret.as_ref().map(|_| "[REDACTED]"))
-            .field("token_endpoint_auth_method", &self.token_endpoint_auth_method)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
             .field("send_scopes", &self.send_scopes)
             .field("default_scopes", &self.default_scopes)
             .finish()
@@ -76,7 +82,11 @@ pub struct OperatorOAuthClientRegistry {
 
 impl OperatorOAuthClientRegistry {
     #[must_use]
-    pub fn empty() -> Self { Self { clients: Vec::new() } }
+    pub fn empty() -> Self {
+        Self {
+            clients: Vec::new(),
+        }
+    }
 
     /// Parses `FACTORY_MCP_OAUTH_CLIENTS` (JSON array).
     /// # Errors
@@ -97,7 +107,9 @@ impl OperatorOAuthClientRegistry {
             send_scopes: bool,
             default_scopes: Option<String>,
         }
-        fn default_true() -> bool { true }
+        fn default_true() -> bool {
+            true
+        }
 
         if json.trim().is_empty() {
             return Ok(Self::empty());
@@ -105,29 +117,57 @@ impl OperatorOAuthClientRegistry {
         let wires: Vec<Wire> = serde_json::from_str(json)
             .map_err(|e| OperatorRegistryError::InvalidJson(e.to_string()))?;
         if wires.len() > 64 {
-            return Err(OperatorRegistryError::InvalidProfile("too many profiles".to_owned()));
+            return Err(OperatorRegistryError::InvalidProfile(
+                "too many profiles".to_owned(),
+            ));
         }
         let mut clients = Vec::with_capacity(wires.len());
         for wire in wires {
             if wire.profile.trim().is_empty() || wire.profile.contains(char::is_whitespace) {
-                return Err(OperatorRegistryError::InvalidProfile("profile must be non-empty without whitespace".to_owned()));
+                return Err(OperatorRegistryError::InvalidProfile(
+                    "profile must be non-empty without whitespace".to_owned(),
+                ));
             }
             if wire.issuer.trim().is_empty() || wire.client_id.trim().is_empty() {
-                return Err(OperatorRegistryError::InvalidProfile("issuer and client_id must be non-empty".to_owned()));
+                return Err(OperatorRegistryError::InvalidProfile(
+                    "issuer and client_id must be non-empty".to_owned(),
+                ));
             }
-            if clients.iter().any(|c: &OperatorOAuthClient| c.profile == wire.profile) {
-                return Err(OperatorRegistryError::InvalidProfile(format!("duplicate profile `{}`", wire.profile)));
+            if clients
+                .iter()
+                .any(|c: &OperatorOAuthClient| c.profile == wire.profile)
+            {
+                return Err(OperatorRegistryError::InvalidProfile(format!(
+                    "duplicate profile `{}`",
+                    wire.profile
+                )));
             }
-            if clients.iter().any(|c: &OperatorOAuthClient| c.issuer == wire.issuer) {
-                return Err(OperatorRegistryError::InvalidProfile(format!("duplicate issuer `{}`", wire.issuer)));
+            if clients
+                .iter()
+                .any(|c: &OperatorOAuthClient| c.issuer == wire.issuer)
+            {
+                return Err(OperatorRegistryError::InvalidProfile(format!(
+                    "duplicate issuer `{}`",
+                    wire.issuer
+                )));
             }
-            let parse_ep = |raw: &Option<String>| -> Result<Option<McpEndpointUrl>, OperatorRegistryError> {
-                raw.as_deref().map(|s| McpEndpointUrl::parse(s).map_err(|e: McpValidationError| OperatorRegistryError::InvalidProfile(e.to_string()))).transpose()
-            };
+            let parse_ep =
+                |raw: &Option<String>| -> Result<Option<McpEndpointUrl>, OperatorRegistryError> {
+                    raw.as_deref()
+                        .map(|s| {
+                            McpEndpointUrl::parse(s).map_err(|e: McpValidationError| {
+                                OperatorRegistryError::InvalidProfile(e.to_string())
+                            })
+                        })
+                        .transpose()
+                };
             let authorization_endpoint = parse_ep(&wire.authorization_endpoint)?;
             let token_endpoint = parse_ep(&wire.token_endpoint)?;
             if authorization_endpoint.is_some() != token_endpoint.is_some() {
-                return Err(OperatorRegistryError::InvalidProfile(format!("profile `{}`: authorization_endpoint and token_endpoint must be set together", wire.profile)));
+                return Err(OperatorRegistryError::InvalidProfile(format!(
+                    "profile `{}`: authorization_endpoint and token_endpoint must be set together",
+                    wire.profile
+                )));
             }
             clients.push(OperatorOAuthClient {
                 profile: wire.profile,
@@ -136,7 +176,9 @@ impl OperatorOAuthClientRegistry {
                 token_endpoint,
                 client_id: wire.client_id,
                 client_secret: wire.client_secret.map(SecretString::from),
-                token_endpoint_auth_method: wire.token_endpoint_auth_method.unwrap_or(TokenEndpointAuthMethod::None),
+                token_endpoint_auth_method: wire
+                    .token_endpoint_auth_method
+                    .unwrap_or(TokenEndpointAuthMethod::None),
                 send_scopes: wire.send_scopes,
                 default_scopes: wire.default_scopes.filter(|s| !s.trim().is_empty()),
             });
@@ -156,7 +198,9 @@ impl OperatorOAuthClientRegistry {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool { self.clients.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.clients.is_empty()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -179,7 +223,9 @@ pub fn resolve_oauth_scopes(
         && !p.send_scopes
     {
         return match server {
-            Some(_) => Err(McpScopeError::ScopesSentButDisabled { profile: p.profile.clone() }),
+            Some(_) => Err(McpScopeError::ScopesSentButDisabled {
+                profile: p.profile.clone(),
+            }),
             None => Ok(None),
         };
     }
@@ -187,7 +233,11 @@ pub fn resolve_oauth_scopes(
         return Ok(Some(s.to_owned()));
     }
     if let Some(p) = profile
-        && let Some(d) = p.default_scopes.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(d) = p
+            .default_scopes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         return Ok(Some(d.to_owned()));
     }
@@ -255,8 +305,14 @@ impl std::fmt::Debug for McpTokenRefreshRequest {
         f.debug_struct("McpTokenRefreshRequest")
             .field("token_endpoint", &self.token_endpoint)
             .field("client_id", &self.client_id)
-            .field("client_secret", &self.client_secret.as_ref().map(|_| "[REDACTED]"))
-            .field("token_endpoint_auth_method", &self.token_endpoint_auth_method)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
             .field("refresh_token", &"[REDACTED]")
             .field("resource", &self.resource)
             .finish()
@@ -273,7 +329,10 @@ impl std::fmt::Debug for McpRefreshedTokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpRefreshedTokens")
             .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("token_expires_at", &self.token_expires_at)
             .finish()
     }
@@ -292,7 +351,10 @@ pub enum McpRefreshError {
 
 #[async_trait]
 pub trait McpTokenRefresher: Send + Sync + 'static {
-    async fn refresh(&self, req: &McpTokenRefreshRequest) -> Result<McpRefreshedTokens, McpRefreshError>;
+    async fn refresh(
+        &self,
+        req: &McpTokenRefreshRequest,
+    ) -> Result<McpRefreshedTokens, McpRefreshError>;
 }
 
 #[cfg(test)]
@@ -325,16 +387,28 @@ mod tests {
         let reg = OperatorOAuthClientRegistry::parse(JSON).unwrap();
         let gh = reg.by_profile("github").unwrap();
         // server scopes win over profile defaults
-        assert_eq!(resolve_oauth_scopes(Some(gh), Some("read"), None).unwrap(), Some("read".to_owned()));
-        assert_eq!(resolve_oauth_scopes(Some(gh), None, None).unwrap(), Some("repo".to_owned()));
+        assert_eq!(
+            resolve_oauth_scopes(Some(gh), Some("read"), None).unwrap(),
+            Some("read".to_owned())
+        );
+        assert_eq!(
+            resolve_oauth_scopes(Some(gh), None, None).unwrap(),
+            Some("repo".to_owned())
+        );
         let prm = vec!["a".to_owned(), "b".to_owned()];
-        assert_eq!(resolve_oauth_scopes(None, None, Some(&prm)).unwrap(), Some("a b".to_owned()));
+        assert_eq!(
+            resolve_oauth_scopes(None, None, Some(&prm)).unwrap(),
+            Some("a b".to_owned())
+        );
         assert_eq!(resolve_oauth_scopes(None, None, None).unwrap(), None);
         // send_scopes=false
         let no_scopes = r#"[{"profile":"app","issuer":"https://app.example.com","client_id":"1","send_scopes":false}]"#;
         let reg2 = OperatorOAuthClientRegistry::parse(no_scopes).unwrap();
         let app = reg2.by_profile("app").unwrap();
-        assert_eq!(resolve_oauth_scopes(Some(app), None, Some(&prm)).unwrap(), None);
+        assert_eq!(
+            resolve_oauth_scopes(Some(app), None, Some(&prm)).unwrap(),
+            None
+        );
         assert!(resolve_oauth_scopes(Some(app), Some("read"), None).is_err());
     }
 }

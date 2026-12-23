@@ -79,11 +79,21 @@ fn authorize_url(resolved: &ResolvedMcpOAuth, callback: &Url, pkce: &OAuthPkce) 
         q.append_pair("state", &pkce.state);
         q.append_pair("code_challenge", &pkce.challenge);
         q.append_pair("code_challenge_method", "S256");
-        if let Some(resource) = resolved.metadata.resource.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(resource) = resolved
+            .metadata
+            .resource
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             q.append_pair("resource", resource);
         }
         // `scopes_requested` already omitted upstream when send_scopes=false.
-        if let Some(scope) = resolved.metadata.scopes_requested.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(scope) = resolved
+            .metadata
+            .scopes_requested
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             q.append_pair("scope", scope);
         }
     }
@@ -115,8 +125,14 @@ pub async fn connect(
     Path(id): Path<Uuid>,
     Form(form): Form<McpConnectForm>,
 ) -> Response {
-    if auth.secret_sealer.is_none() || auth.mcp_oauth_engine.is_none() || auth.mcp_oauth_flow_store.is_none() {
-        return text(StatusCode::SERVICE_UNAVAILABLE, "MCP OAuth login is not configured.");
+    if auth.secret_sealer.is_none()
+        || auth.mcp_oauth_engine.is_none()
+        || auth.mcp_oauth_flow_store.is_none()
+    {
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MCP OAuth login is not configured.",
+        );
     }
     let context = match require_admin_session(&auth, &headers, &form).await {
         Ok(c) => c,
@@ -134,7 +150,10 @@ pub async fn connect(
         }
     };
     if server.auth_mode != McpAuthMode::OAuth2 {
-        return text(StatusCode::BAD_REQUEST, "This MCP server does not use OAuth.");
+        return text(
+            StatusCode::BAD_REQUEST,
+            "This MCP server does not use OAuth.",
+        );
     }
     let policy = auth.origin_policy();
     let peer_ip = connect_peer(peer);
@@ -142,7 +161,10 @@ pub async fn connect(
         return text(StatusCode::BAD_REQUEST, "Cannot determine callback URL.");
     };
     let Some(engine) = &auth.mcp_oauth_engine else {
-        return text(StatusCode::SERVICE_UNAVAILABLE, "MCP OAuth login is not configured.");
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MCP OAuth login is not configured.",
+        );
     };
     let resolved = match engine.resolve_plan(&server, callback.as_str()).await {
         Ok(r) => r,
@@ -156,8 +178,12 @@ pub async fn connect(
         return text(StatusCode::BAD_GATEWAY, "Invalid authorization endpoint.");
     };
     let now = auth.clock.now();
-    let Some(expires_at) = now.checked_add_signed(chrono::Duration::seconds(AUTH_REQUEST_TTL_SECS)) else {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, "Session expiry out of range.");
+    let Some(expires_at) = now.checked_add_signed(chrono::Duration::seconds(AUTH_REQUEST_TTL_SECS))
+    else {
+        return text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Session expiry out of range.",
+        );
     };
     let request = NewMcpOAuthRequest {
         state_sha256: pkce.state_sha256.as_str().to_owned(),
@@ -169,11 +195,17 @@ pub async fn connect(
         expires_at,
     };
     let Some(flow) = &auth.mcp_oauth_flow_store else {
-        return text(StatusCode::SERVICE_UNAVAILABLE, "MCP OAuth login is not configured.");
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MCP OAuth login is not configured.",
+        );
     };
     if let Err(err) = flow.create_mcp_oauth_request(&request).await {
         tracing::error!(error = %err, "failed to persist mcp oauth request");
-        return text(StatusCode::SERVICE_UNAVAILABLE, "Unable to start MCP login; try again.");
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Unable to start MCP login; try again.",
+        );
     }
     let secure = policy.request_is_https(&headers, peer_ip);
     let mut res = if wants_json(&headers) {
@@ -190,6 +222,7 @@ pub async fn connect(
 }
 
 /// `GET /auth/mcp/callback?code&state`
+#[allow(clippy::too_many_lines)]
 pub async fn callback(
     State(auth): State<AuthState>,
     peer: MaybeConnectInfo,
@@ -208,7 +241,10 @@ pub async fn callback(
         &auth.mcp_oauth_flow_store,
         &auth.mcp_oauth_engine,
     ) else {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "MCP OAuth login is not configured.");
+        return fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MCP OAuth login is not configured.",
+        );
     };
     let (code, query_state) = match verify_state_cookie(&headers, query.code, query.state) {
         Ok(pair) => pair,
@@ -216,10 +252,16 @@ pub async fn callback(
     };
     let now = auth.clock.now();
     let state_hash = hash_session_token(&query_state);
-    let consumed = match flow.consume_mcp_oauth_request(state_hash.as_str(), now).await {
+    let consumed = match flow
+        .consume_mcp_oauth_request(state_hash.as_str(), now)
+        .await
+    {
         Ok(Some(c)) => c,
         Ok(None) => {
-            return fail(StatusCode::BAD_REQUEST, "Login session expired, already used, or no longer authorized.");
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "Login session expired, already used, or no longer authorized.",
+            );
         }
         Err(err) => {
             tracing::error!(error = %err, "failed to consume mcp oauth request");
@@ -227,8 +269,17 @@ pub async fn callback(
         }
     };
     let context = match authenticate_request(&headers, &auth).await {
-        Some((ctx, _)) if ctx.user_id == consumed.user_id && ctx.tenant_id == consumed.tenant_id => ctx,
-        _ => return fail(StatusCode::UNAUTHORIZED, "Login session expired or no longer authorized."),
+        Some((ctx, _))
+            if ctx.user_id == consumed.user_id && ctx.tenant_id == consumed.tenant_id =>
+        {
+            ctx
+        }
+        _ => {
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                "Login session expired or no longer authorized.",
+            );
+        }
     };
     // Redirect URI must match the one sent at authorize time.
     let policy = auth.origin_policy();
@@ -241,11 +292,20 @@ pub async fn callback(
         .as_deref()
         .and_then(|p| auth.mcp_operator_clients.by_profile(p));
     if consumed.oauth_metadata.client_profile.is_some() && profile.is_none() {
-        return fail(StatusCode::BAD_GATEWAY, "Operator OAuth profile unavailable.");
+        return fail(
+            StatusCode::BAD_GATEWAY,
+            "Operator OAuth profile unavailable.",
+        );
     }
     let profile_secret: Option<&SecretString> = profile.and_then(|p| p.client_secret.as_ref());
     let exchanged = match engine
-        .exchange(&consumed.oauth_metadata, &code, callback.as_str(), consumed.code_verifier.expose_secret(), profile_secret)
+        .exchange(
+            &consumed.oauth_metadata,
+            &code,
+            callback.as_str(),
+            consumed.code_verifier.expose_secret(),
+            profile_secret,
+        )
         .await
     {
         Ok(t) => t,
@@ -260,11 +320,22 @@ pub async fn callback(
         refresh_token: exchanged.refresh_token,
     };
     let Ok(plaintext) = bundle.to_json_bytes() else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save MCP connection.");
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save MCP connection.",
+        );
     };
-    let aad = canonical_mcp_aad(consumed.tenant_id, consumed.mcp_server_id.0, "oauth2", sealer.key_id());
+    let aad = canonical_mcp_aad(
+        consumed.tenant_id,
+        consumed.mcp_server_id.0,
+        "oauth2",
+        sealer.key_id(),
+    );
     let Ok(ciphertext) = sealer.seal(&plaintext, &aad) else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save MCP connection.");
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save MCP connection.",
+        );
     };
     let mut metadata = consumed.oauth_metadata.clone();
     metadata.scopes_granted = exchanged.scopes_granted.clone();
@@ -276,9 +347,15 @@ pub async fn callback(
         has_refresh_token: has_refresh,
         connected_by_user_id: context.user_id,
     };
-    if let Err(err) = flow.store_mcp_oauth_tokens(&context, consumed.mcp_server_id, &tokens, now).await {
+    if let Err(err) = flow
+        .store_mcp_oauth_tokens(&context, consumed.mcp_server_id, &tokens, now)
+        .await
+    {
         tracing::error!(error = %err, "failed to store mcp oauth tokens");
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save MCP connection.");
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save MCP connection.",
+        );
     }
     let mut res = Redirect::to("/ui/mcp-servers").into_response();
     append_cookie(&mut res, &clear_state_cookie_value(secure));

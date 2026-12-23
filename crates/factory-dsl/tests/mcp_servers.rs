@@ -1,6 +1,7 @@
 use factory_dsl::{
-    McpServerRef, McpServerStepConfig, OmpYoloAction, StateDef, TaskAction, canonical_json, canonical_sha256,
-    parse_and_validate, parse_str, to_yaml, valid_mcp_tool_name, validate_mcp_server_name,
+    McpServerRef, McpServerStepConfig, OmpYoloAction, StateDef, TaskAction, canonical_json,
+    canonical_sha256, parse_and_validate, parse_str, to_yaml, valid_mcp_tool_name,
+    validate_mcp_server_name,
 };
 
 fn workflow(mcp: &str, network: &str) -> String {
@@ -58,7 +59,12 @@ fn shorthand_and_detailed_parse_and_round_trip() {
     // Round-trip through canonical JSON preserves both forms.
     let def = parse_and_validate(&yaml).unwrap();
     let json = canonical_json(&def).unwrap();
-    assert!(json.contains("\"mcp_servers\":[\"github\",{\"allowed_tools\":[\"get_issue\"],\"name\":\"linear\"}]"), "{json}");
+    assert!(
+        json.contains(
+            "\"mcp_servers\":[\"github\",{\"allowed_tools\":[\"get_issue\"],\"name\":\"linear\"}]"
+        ),
+        "{json}"
+    );
     let reparsed = parse_and_validate(&to_yaml(&def).unwrap()).unwrap();
     assert_eq!(canonical_json(&reparsed).unwrap(), json);
     // Detailed without allowed_tools omits the key.
@@ -70,7 +76,11 @@ fn shorthand_and_detailed_parse_and_round_trip() {
             allowed_tools: None
         })]
     );
-    assert!(!canonical_json(&parse_and_validate(&yaml2).unwrap()).unwrap().contains("allowed_tools"));
+    assert!(
+        !canonical_json(&parse_and_validate(&yaml2).unwrap())
+            .unwrap()
+            .contains("allowed_tools")
+    );
 }
 
 #[test]
@@ -111,25 +121,71 @@ fn detailed_rejects_unknown_and_duplicate_fields() {
 #[test]
 fn validation_rejects_bad_mcp_servers() {
     let cases: Vec<(String, &str)> = vec![
-        (workflow("      mcp_servers: [github, github]", "enabled"), "duplicate"),
-        (workflow("      mcp_servers: [{name: github, allowed_tools: []}]", "enabled"), "must not be empty"),
-        (workflow("      mcp_servers: [{name: github, allowed_tools: [a, a]}]", "enabled"), "duplicate"),
-        (workflow("      mcp_servers: [\"../foo\"]", "enabled"), "not a valid"),
-        (workflow("      mcp_servers: [\"-bad\"]", "enabled"), "not a valid"),
-        (workflow("      mcp_servers: [\"has space\"]", "enabled"), "not a valid"),
-        (workflow("      mcp_servers: [{name: github, allowed_tools: [\"bad tool\"]}]", "enabled"), "not a valid"),
-        (workflow("      mcp_servers: [github]", "disabled"), "network"),
+        (
+            workflow("      mcp_servers: [github, github]", "enabled"),
+            "duplicate",
+        ),
+        (
+            workflow(
+                "      mcp_servers: [{name: github, allowed_tools: []}]",
+                "enabled",
+            ),
+            "must not be empty",
+        ),
+        (
+            workflow(
+                "      mcp_servers: [{name: github, allowed_tools: [a, a]}]",
+                "enabled",
+            ),
+            "duplicate",
+        ),
+        (
+            workflow("      mcp_servers: [\"../foo\"]", "enabled"),
+            "not a valid",
+        ),
+        (
+            workflow("      mcp_servers: [\"-bad\"]", "enabled"),
+            "not a valid",
+        ),
+        (
+            workflow("      mcp_servers: [\"has space\"]", "enabled"),
+            "not a valid",
+        ),
+        (
+            workflow(
+                "      mcp_servers: [{name: github, allowed_tools: [\"bad tool\"]}]",
+                "enabled",
+            ),
+            "not a valid",
+        ),
+        (
+            workflow("      mcp_servers: [github]", "disabled"),
+            "network",
+        ),
     ];
     for (yaml, needle) in cases {
         let err = parse_and_validate(&yaml).unwrap_err();
-        assert!(err.to_string().contains(needle), "expected {needle:?} in {err}");
+        assert!(
+            err.to_string().contains(needle),
+            "expected {needle:?} in {err}"
+        );
     }
     // >16 servers
-    let many = (0..17).map(|i| format!("s{i}")).collect::<Vec<_>>().join(", ");
-    let err = parse_and_validate(&workflow(&format!("      mcp_servers: [{many}]"), "enabled")).unwrap_err();
+    let many = (0..17)
+        .map(|i| format!("s{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let err = parse_and_validate(&workflow(
+        &format!("      mcp_servers: [{many}]"),
+        "enabled",
+    ))
+    .unwrap_err();
     assert!(err.to_string().contains("maximum 16"), "{err}");
     // >128 tools
-    let tools = (0..129).map(|i| format!("t{i}")).collect::<Vec<_>>().join(", ");
+    let tools = (0..129)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let err = parse_and_validate(&workflow(
         &format!("      mcp_servers: [{{name: github, allowed_tools: [{tools}]}}]"),
         "enabled",

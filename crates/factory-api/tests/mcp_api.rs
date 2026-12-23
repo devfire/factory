@@ -40,71 +40,196 @@ struct FakeMcp {
 }
 fn record(auth: &AuthContext, new: &NewMcpServer) -> McpServerRecord {
     McpServerRecord {
-        id: new.id, tenant_id: auth.tenant_id, name: new.name.clone(), transport: new.transport,
-        endpoint_url: new.endpoint_url.clone(), auth_mode: new.auth_mode,
-        auth_status: match new.auth_mode { McpAuthMode::None => McpAuthStatus::NotRequired, McpAuthMode::OAuth2 => McpAuthStatus::PendingAuth },
-        oauth_metadata: None, oauth_scopes: new.oauth_scopes.clone(),
-        oauth_client_profile: new.oauth_client_profile.clone(), secret_encrypted: Some(vec![1, 2, 3]),
-        key_id: Some("k1".into()), token_expires_at: None, has_refresh_token: true,
-        token_generation: 3, refresh_lease_until: None, last_auth_error: None, enabled: true,
-        connected_by_user_id: Some(auth.user_id), created_by_user_id: Some(auth.user_id),
-        connected_at: None, created_at: common::fixed_now(), updated_at: common::fixed_now(),
+        id: new.id,
+        tenant_id: auth.tenant_id,
+        name: new.name.clone(),
+        transport: new.transport,
+        endpoint_url: new.endpoint_url.clone(),
+        auth_mode: new.auth_mode,
+        auth_status: match new.auth_mode {
+            McpAuthMode::None => McpAuthStatus::NotRequired,
+            McpAuthMode::OAuth2 => McpAuthStatus::PendingAuth,
+        },
+        oauth_metadata: None,
+        oauth_scopes: new.oauth_scopes.clone(),
+        oauth_client_profile: new.oauth_client_profile.clone(),
+        secret_encrypted: Some(vec![1, 2, 3]),
+        key_id: Some("k1".into()),
+        token_expires_at: None,
+        has_refresh_token: true,
+        token_generation: 3,
+        refresh_lease_until: None,
+        last_auth_error: None,
+        enabled: true,
+        connected_by_user_id: Some(auth.user_id),
+        created_by_user_id: Some(auth.user_id),
+        connected_at: None,
+        created_at: common::fixed_now(),
+        updated_at: common::fixed_now(),
     }
 }
 #[async_trait]
 impl McpAdminStore for FakeMcp {
-    async fn create_mcp_server(&self, auth: &AuthContext, new: &NewMcpServer, _now: DateTime<Utc>) -> Result<McpServerRecord, StoreError> {
+    async fn create_mcp_server(
+        &self,
+        auth: &AuthContext,
+        new: &NewMcpServer,
+        _now: DateTime<Utc>,
+    ) -> Result<McpServerRecord, StoreError> {
         let r = record(auth, new);
         self.servers.lock().unwrap().insert(r.id.0, r.clone());
         Ok(r)
     }
-    async fn get_mcp_server(&self, auth: &AuthContext, id: McpServerId) -> Result<Option<McpServerRecord>, StoreError> {
-        Ok(self.servers.lock().unwrap().values().find(|r| r.id == id && r.tenant_id == auth.tenant_id).cloned())
+    async fn get_mcp_server(
+        &self,
+        auth: &AuthContext,
+        id: McpServerId,
+    ) -> Result<Option<McpServerRecord>, StoreError> {
+        Ok(self
+            .servers
+            .lock()
+            .unwrap()
+            .values()
+            .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
+            .cloned())
     }
-    async fn get_mcp_server_by_name(&self, auth: &AuthContext, name: &str) -> Result<Option<McpServerRecord>, StoreError> {
-        Ok(self.servers.lock().unwrap().values().find(|r| r.name.as_str() == name && r.tenant_id == auth.tenant_id).cloned())
+    async fn get_mcp_server_by_name(
+        &self,
+        auth: &AuthContext,
+        name: &str,
+    ) -> Result<Option<McpServerRecord>, StoreError> {
+        Ok(self
+            .servers
+            .lock()
+            .unwrap()
+            .values()
+            .find(|r| r.name.as_str() == name && r.tenant_id == auth.tenant_id)
+            .cloned())
     }
-    async fn list_mcp_servers(&self, auth: &AuthContext) -> Result<Vec<McpServerRecord>, StoreError> {
-        Ok(self.servers.lock().unwrap().values().filter(|r| r.tenant_id == auth.tenant_id).cloned().collect())
+    async fn list_mcp_servers(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<Vec<McpServerRecord>, StoreError> {
+        Ok(self
+            .servers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.tenant_id == auth.tenant_id)
+            .cloned()
+            .collect())
     }
-    async fn patch_mcp_server(&self, auth: &AuthContext, id: McpServerId, patch: &McpServerPatch, _now: DateTime<Utc>) -> Result<McpServerRecord, StoreError> {
+    async fn patch_mcp_server(
+        &self,
+        auth: &AuthContext,
+        id: McpServerId,
+        patch: &McpServerPatch,
+        _now: DateTime<Utc>,
+    ) -> Result<McpServerRecord, StoreError> {
         *self.last_patch_resets.lock().unwrap() = Some(patch.resets_oauth());
         let mut g = self.servers.lock().unwrap();
-        let r = g.values_mut().find(|r| r.id == id && r.tenant_id == auth.tenant_id)
+        let r = g
+            .values_mut()
+            .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
             .ok_or(StoreError::McpServerNotFound(id.0))?;
-        if let Some(v) = &patch.name { r.name = v.clone(); }
-        if let Some(v) = &patch.endpoint_url { r.endpoint_url = v.clone(); }
-        if let Some(v) = patch.transport { r.transport = v; }
-        if let Some(v) = &patch.oauth_client_profile { r.oauth_client_profile.clone_from(v); }
-        if let Some(v) = &patch.oauth_scopes { r.oauth_scopes.clone_from(v); }
-        if let Some(v) = patch.enabled { r.enabled = v; }
+        if let Some(v) = &patch.name {
+            r.name = v.clone();
+        }
+        if let Some(v) = &patch.endpoint_url {
+            r.endpoint_url = v.clone();
+        }
+        if let Some(v) = patch.transport {
+            r.transport = v;
+        }
+        if let Some(v) = &patch.oauth_client_profile {
+            r.oauth_client_profile.clone_from(v);
+        }
+        if let Some(v) = &patch.oauth_scopes {
+            r.oauth_scopes.clone_from(v);
+        }
+        if let Some(v) = patch.enabled {
+            r.enabled = v;
+        }
         Ok(r.clone())
     }
-    async fn delete_mcp_server(&self, _auth: &AuthContext, id: McpServerId, _now: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn delete_mcp_server(
+        &self,
+        _auth: &AuthContext,
+        id: McpServerId,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
         Ok(self.servers.lock().unwrap().remove(&id.0).is_some())
     }
-    async fn clear_mcp_oauth_tokens(&self, _auth: &AuthContext, _id: McpServerId, _now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn clear_mcp_oauth_tokens(
+        &self,
+        _auth: &AuthContext,
+        _id: McpServerId,
+        _now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
         *self.clear_calls.lock().unwrap() += 1;
         Ok(())
     }
-    async fn list_workflow_mcp_bindings(&self, _auth: &AuthContext, wf: Uuid) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
-        Ok(self.bindings.lock().unwrap().iter().filter(|b| b.workflow_id == wf).cloned().collect())
+    async fn list_workflow_mcp_bindings(
+        &self,
+        _auth: &AuthContext,
+        wf: Uuid,
+    ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+        Ok(self
+            .bindings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.workflow_id == wf)
+            .cloned()
+            .collect())
     }
-    async fn bind_workflow_mcp_server(&self, auth: &AuthContext, wf: Uuid, sid: McpServerId, tools: Option<Vec<String>>, _now: DateTime<Utc>) -> Result<WorkflowMcpBinding, StoreError> {
+    async fn bind_workflow_mcp_server(
+        &self,
+        auth: &AuthContext,
+        wf: Uuid,
+        sid: McpServerId,
+        tools: Option<Vec<String>>,
+        _now: DateTime<Utc>,
+    ) -> Result<WorkflowMcpBinding, StoreError> {
         factory_core::mcp::validate_binding_ceiling(tools.as_deref())?;
-        let name = self.get_mcp_server(auth, sid).await?.ok_or(StoreError::McpServerNotFound(sid.0))?.name.as_str().to_owned();
-        let b = WorkflowMcpBinding { workflow_id: wf, mcp_server_id: sid, name, allowed_tools: tools };
+        let name = self
+            .get_mcp_server(auth, sid)
+            .await?
+            .ok_or(StoreError::McpServerNotFound(sid.0))?
+            .name
+            .as_str()
+            .to_owned();
+        let b = WorkflowMcpBinding {
+            workflow_id: wf,
+            mcp_server_id: sid,
+            name,
+            allowed_tools: tools,
+        };
         self.bindings.lock().unwrap().push(b.clone());
         Ok(b)
     }
-    async fn unbind_workflow_mcp_server(&self, _auth: &AuthContext, wf: Uuid, sid: McpServerId, _now: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn unbind_workflow_mcp_server(
+        &self,
+        _auth: &AuthContext,
+        wf: Uuid,
+        sid: McpServerId,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
         let mut g = self.bindings.lock().unwrap();
         let before = g.len();
         g.retain(|b| !(b.workflow_id == wf && b.mcp_server_id == sid));
         Ok(g.len() != before)
     }
-    async fn replace_workflow_mcp_bindings(&self, _auth: &AuthContext, wf: Uuid, bindings: &[WorkflowMcpBinding], _now: DateTime<Utc>) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
-        for b in bindings { factory_core::mcp::validate_binding_ceiling(b.allowed_tools.as_deref())?; }
+    async fn replace_workflow_mcp_bindings(
+        &self,
+        _auth: &AuthContext,
+        wf: Uuid,
+        bindings: &[WorkflowMcpBinding],
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+        for b in bindings {
+            factory_core::mcp::validate_binding_ceiling(b.allowed_tools.as_deref())?;
+        }
         let mut g = self.bindings.lock().unwrap();
         g.retain(|b| b.workflow_id != wf);
         g.extend(bindings.iter().cloned());
@@ -119,13 +244,36 @@ fn state(fake: Arc<FakeMcp>) -> factory_api::ApiState {
     s
 }
 
-async fn req(app: &axum::Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
-    let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", common::ALICE_TOKEN));
-    let body = match body { Some(v) => { b = b.header(header::CONTENT_TYPE, "application/json"); Body::from(v.to_string()) } None => Body::empty() };
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut b = Request::builder().method(method).uri(uri).header(
+        header::AUTHORIZATION,
+        format!("Bearer {}", common::ALICE_TOKEN),
+    );
+    let body = match body {
+        Some(v) => {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
     let resp = app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
     let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    (status, if bytes.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null) })
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        },
+    )
 }
 
 fn create_body() -> serde_json::Value {
@@ -142,14 +290,30 @@ async fn mcp_crud_clear_and_redaction() {
     assert_eq!(v["auth_status"], "pending_auth");
     assert_eq!(v["has_secret"], true);
     let text = v.to_string();
-    assert!(!text.contains("secret_encrypted") && !text.contains("token_generation") && !text.contains("key_id"), "{text}");
+    assert!(
+        !text.contains("secret_encrypted")
+            && !text.contains("token_generation")
+            && !text.contains("key_id"),
+        "{text}"
+    );
     let (st, v) = req(&app, "GET", "/v1/mcp-servers", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["mcp_servers"].as_array().unwrap().len(), 1);
-    let (st, v) = req(&app, "POST", &format!("/v1/mcp-servers/{id}/clear-oauth"), Some(serde_json::json!({}))).await;
+    let (st, v) = req(
+        &app,
+        "POST",
+        &format!("/v1/mcp-servers/{id}/clear-oauth"),
+        Some(serde_json::json!({})),
+    )
+    .await;
     // POST with empty json body: handler takes no body, axum ignores? body unused.
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(v["revoke_instruction"].as_str().unwrap().contains("did not call provider revocation"));
+    assert!(
+        v["revoke_instruction"]
+            .as_str()
+            .unwrap()
+            .contains("did not call provider revocation")
+    );
     assert_eq!(*fake.clear_calls.lock().unwrap(), 1);
     let (st, _) = req(&app, "DELETE", &format!("/v1/mcp-servers/{id}"), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -167,7 +331,10 @@ async fn mcp_create_validation_422_and_unknown_field() {
     let (st, _) = req(&app, "POST", "/v1/mcp-servers", Some(serde_json::json!({"name":"ok","transport":"http","endpoint_url":"http://example.com/mcp","auth_mode":"none"}))).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     let (st, _) = req(&app, "POST", "/v1/mcp-servers", Some(serde_json::json!({"name":"ok","transport":"http","endpoint_url":"https://example.com/mcp","auth_mode":"none","bogus":1}))).await;
-    assert!(st == StatusCode::BAD_REQUEST || st == StatusCode::UNPROCESSABLE_ENTITY, "{st}");
+    assert!(
+        st == StatusCode::BAD_REQUEST || st == StatusCode::UNPROCESSABLE_ENTITY,
+        "{st}"
+    );
 }
 
 #[tokio::test]
@@ -176,10 +343,22 @@ async fn patch_scopes_only_does_not_reset_but_endpoint_does() {
     let app = build_router(state(fake.clone()));
     let (_, v) = req(&app, "POST", "/v1/mcp-servers", Some(create_body())).await;
     let id = v["id"].as_str().unwrap().to_owned();
-    let (st, v) = req(&app, "PATCH", &format!("/v1/mcp-servers/{id}"), Some(serde_json::json!({"oauth_scopes":"repo"}))).await;
+    let (st, v) = req(
+        &app,
+        "PATCH",
+        &format!("/v1/mcp-servers/{id}"),
+        Some(serde_json::json!({"oauth_scopes":"repo"})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(*fake.last_patch_resets.lock().unwrap(), Some(false));
-    let (st, _) = req(&app, "PATCH", &format!("/v1/mcp-servers/{id}"), Some(serde_json::json!({"endpoint_url":"https://other.example/mcp"}))).await;
+    let (st, _) = req(
+        &app,
+        "PATCH",
+        &format!("/v1/mcp-servers/{id}"),
+        Some(serde_json::json!({"endpoint_url":"https://other.example/mcp"})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(*fake.last_patch_resets.lock().unwrap(), Some(true));
 }
@@ -191,17 +370,47 @@ async fn binding_ceiling_422_and_bind_flow() {
     let (_, v) = req(&app, "POST", "/v1/mcp-servers", Some(create_body())).await;
     let id = v["id"].as_str().unwrap().to_owned();
     let wf = Uuid::new_v4();
-    let (st, v) = req(&app, "POST", &format!("/v1/workflows/{wf}/mcp-servers/{id}"), Some(serde_json::json!({"allowed_tools":[]}))).await;
+    let (st, v) = req(
+        &app,
+        "POST",
+        &format!("/v1/workflows/{wf}/mcp-servers/{id}"),
+        Some(serde_json::json!({"allowed_tools":[]})),
+    )
+    .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
-    let (st, _) = req(&app, "POST", &format!("/v1/workflows/{wf}/mcp-servers/{id}"), Some(serde_json::json!({"allowed_tools":["bad tool!"]}))).await;
+    let (st, _) = req(
+        &app,
+        "POST",
+        &format!("/v1/workflows/{wf}/mcp-servers/{id}"),
+        Some(serde_json::json!({"allowed_tools":["bad tool!"]})),
+    )
+    .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
-    let (st, v) = req(&app, "POST", &format!("/v1/workflows/{wf}/mcp-servers/{id}"), Some(serde_json::json!({"allowed_tools":["get_issue"]}))).await;
+    let (st, v) = req(
+        &app,
+        "POST",
+        &format!("/v1/workflows/{wf}/mcp-servers/{id}"),
+        Some(serde_json::json!({"allowed_tools":["get_issue"]})),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     assert_eq!(v["allowed_tools"][0], "get_issue");
-    let (st, v) = req(&app, "GET", &format!("/v1/workflows/{wf}/mcp-servers"), None).await;
+    let (st, v) = req(
+        &app,
+        "GET",
+        &format!("/v1/workflows/{wf}/mcp-servers"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["bindings"].as_array().unwrap().len(), 1);
-    let (st, _) = req(&app, "DELETE", &format!("/v1/workflows/{wf}/mcp-servers/{id}"), None).await;
+    let (st, _) = req(
+        &app,
+        "DELETE",
+        &format!("/v1/workflows/{wf}/mcp-servers/{id}"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
 
@@ -221,22 +430,48 @@ async fn dcr_rejects_secret_and_non_none_and_accepts_public() {
         .mount(&server).await;
     let client = test_client(&server);
     let url = url::Url::parse(&format!("{}/register", server.uri())).unwrap();
-    let err = register_dynamic_client(&client, &url, "https://factory.example/auth/mcp/callback", None).await.unwrap_err();
+    let err = register_dynamic_client(
+        &client,
+        &url,
+        "https://factory.example/auth/mcp/callback",
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("client_secret"), "{err}");
 
     let server2 = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/register"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"client_id":"c1"})))
-        .mount(&server2).await;
+    Mock::given(method("POST"))
+        .and(path("/register"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"client_id":"c1"})),
+        )
+        .mount(&server2)
+        .await;
     let client2 = test_client(&server2);
     let url2 = url::Url::parse(&format!("{}/register", server2.uri())).unwrap();
-    assert!(register_dynamic_client(&client2, &url2, "https://x/cb", None).await.is_err());
+    assert!(
+        register_dynamic_client(&client2, &url2, "https://x/cb", None)
+            .await
+            .is_err()
+    );
 
     let server3 = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/register"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"client_id":"c1","token_endpoint_auth_method":"none"})))
-        .mount(&server3).await;
-    let ok = register_dynamic_client(&test_client(&server3), &url::Url::parse(&format!("{}/register", server3.uri())).unwrap(), "https://x/cb", None).await.unwrap();
+    Mock::given(method("POST"))
+        .and(path("/register"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(
+            serde_json::json!({"client_id":"c1","token_endpoint_auth_method":"none"}),
+        ))
+        .mount(&server3)
+        .await;
+    let ok = register_dynamic_client(
+        &test_client(&server3),
+        &url::Url::parse(&format!("{}/register", server3.uri())).unwrap(),
+        "https://x/cb",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(ok.client_id, "c1");
 }
 
@@ -244,9 +479,13 @@ async fn dcr_rejects_secret_and_non_none_and_accepts_public() {
 async fn github_profile_short_circuit_and_exchange_200_error() {
     let server = MockServer::start().await;
     // No PRM/AS metadata mounted: profile endpoints must short-circuit discovery.
-    Mock::given(method("POST")).and(path("/token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"error":"bad_verification_code","error_description":"expired"})))
-        .mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"error":"bad_verification_code","error_description":"expired"}),
+        ))
+        .mount(&server)
+        .await;
     let registry = OperatorOAuthClientRegistry::parse(&serde_json::json!([{
         "profile":"github","issuer":"https://github.com/login/oauth",
         "authorization_endpoint":"https://github.com/login/oauth/authorize",
@@ -256,15 +495,45 @@ async fn github_profile_short_circuit_and_exchange_200_error() {
     let profile = registry.by_profile("github").unwrap();
     // Short-circuit: no PRM/AS on the wiremock server, yet plan succeeds from profile endpoints.
     let endpoint = url::Url::parse(&format!("{}/mcp", server.uri())).unwrap();
-    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(&test_client(&server), &registry, &endpoint, Some(profile), None).await.unwrap();
-    assert_eq!(plan.authorization_endpoint, "https://github.com/login/oauth/authorize");
+    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
+        &test_client(&server),
+        &registry,
+        &endpoint,
+        Some(profile),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        plan.authorization_endpoint,
+        "https://github.com/login/oauth/authorize"
+    );
     assert_eq!(plan.issuer, "https://github.com/login/oauth");
-    assert!(plan.scopes.is_none(), "send_scopes=false must omit scopes: {plan:?}");
+    assert!(
+        plan.scopes.is_none(),
+        "send_scopes=false must omit scopes: {plan:?}"
+    );
     // Endpoint on wiremock host; use inner resolver via plan through a fake https endpoint is
     // not possible, so assert profile exchange directly + scope rule.
-    assert!(factory_core::mcp_oauth::resolve_oauth_scopes(Some(profile), None, None).unwrap().is_none());
+    assert!(
+        factory_core::mcp_oauth::resolve_oauth_scopes(Some(profile), None, None)
+            .unwrap()
+            .is_none()
+    );
     let token_url = url::Url::parse(&format!("{}/token", server.uri())).unwrap();
-    let err = exchange_authorization_code(&test_client(&server), &token_url, "code", "https://x/cb", "verifier", "cid", profile.client_secret.as_ref(), TokenEndpointAuthMethod::ClientSecretPost, None).await.unwrap_err();
+    let err = exchange_authorization_code(
+        &test_client(&server),
+        &token_url,
+        "code",
+        "https://x/cb",
+        "verifier",
+        "cid",
+        profile.client_secret.as_ref(),
+        TokenEndpointAuthMethod::ClientSecretPost,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("bad_verification_code"), "{err}");
     // Silence unused: profile endpoints are https in prod; here http test URL proves short-circuit data.
     assert_eq!(profile.issuer, "https://github.com/login/oauth");
@@ -275,9 +544,14 @@ async fn github_profile_short_circuit_and_exchange_200_error() {
 async fn discovery_prm_as_metadata_and_strict_profile_binding() {
     let server = MockServer::start().await;
     let base = server.uri();
-    Mock::given(method("GET")).and(path("/mcp"))
-        .respond_with(ResponseTemplate::new(401).insert_header("www-authenticate", format!("Bearer resource_metadata=\"{base}/prm\"")))
-        .mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "www-authenticate",
+            format!("Bearer resource_metadata=\"{base}/prm\""),
+        ))
+        .mount(&server)
+        .await;
     Mock::given(method("GET")).and(path("/prm"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"resource": format!("{base}/mcp"), "authorization_servers":[format!("{base}/as")], "scopes_supported":["read"]})))
         .mount(&server).await;
@@ -286,7 +560,15 @@ async fn discovery_prm_as_metadata_and_strict_profile_binding() {
         .mount(&server).await;
     let client = test_client(&server);
     let endpoint = url::Url::parse(&format!("{base}/mcp")).unwrap();
-    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(&client, &OperatorOAuthClientRegistry::empty(), &endpoint, None, None).await.unwrap();
+    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
+        &client,
+        &OperatorOAuthClientRegistry::empty(),
+        &endpoint,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(plan.issuer, format!("{base}/as"));
     assert_eq!(plan.token_endpoint, format!("{base}/token"));
     assert_eq!(plan.scopes.as_deref(), Some("read"));
@@ -297,18 +579,42 @@ async fn discovery_prm_as_metadata_and_strict_profile_binding() {
         "token_endpoint":"https://github.com/login/oauth/access_token",
         "client_id":"cid","client_secret":"shh","token_endpoint_auth_method":"client_secret_post"
     }]).to_string()).unwrap();
-    let err = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(&client, &registry, &endpoint, registry.by_profile("github"), None).await.unwrap_err();
+    let err = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
+        &client,
+        &registry,
+        &endpoint,
+        registry.by_profile("github"),
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("not advertised"), "{err}");
 }
 
 #[tokio::test]
 async fn exchange_success_preserves_has_refresh_token() {
     let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"access_token":"super-secret-access","expires_in":3600})))
-        .mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"access_token":"super-secret-access","expires_in":3600}),
+        ))
+        .mount(&server)
+        .await;
     let url = url::Url::parse(&format!("{}/token", server.uri())).unwrap();
-    let tok = exchange_authorization_code(&test_client(&server), &url, "code", "https://x/cb", "v", "cid", None, TokenEndpointAuthMethod::None, None).await.unwrap();
+    let tok = exchange_authorization_code(
+        &test_client(&server),
+        &url,
+        "code",
+        "https://x/cb",
+        "v",
+        "cid",
+        None,
+        TokenEndpointAuthMethod::None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(!tok.has_refresh_token());
     assert!(tok.token_expires_at.is_some());
     assert!(!format!("{tok:?}").contains("super-secret-access"));
@@ -317,8 +623,11 @@ async fn exchange_success_preserves_has_refresh_token() {
 #[tokio::test]
 async fn refresher_transient_on_transport_and_redacted_debug() {
     let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/token"))
-        .respond_with(ResponseTemplate::new(500)).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
     // Pin https://example.com to the wiremock socket: TLS to a plain HTTP server
     // fails at transport level, which must classify Transient, never Rejected.
     let addr = server.address();
@@ -328,7 +637,8 @@ async fn refresher_transient_on_transport_and_redacted_debug() {
     let refresher = HttpMcpTokenRefresher::new(client);
     let req = McpTokenRefreshRequest {
         token_endpoint: McpEndpointUrl::parse("https://example.com/token").unwrap(),
-        client_id: "cid".into(), client_secret: None,
+        client_id: "cid".into(),
+        client_secret: None,
         token_endpoint_auth_method: TokenEndpointAuthMethod::None,
         refresh_token: SecretString::from("refresh-secret".to_owned()),
         resource: "https://example.com/mcp".into(),
@@ -343,8 +653,17 @@ async fn production_oauth_client_refuses_ip_literals() {
     let client = McpOAuthHttpClient::new(EgressNetworkPolicy::default()).unwrap();
     let endpoint = url::Url::parse("https://[::ffff:127.0.0.1]/token").unwrap();
     let err = factory_api::mcp_oauth_client::exchange_authorization_code(
-        &client, &endpoint, "code", "https://example.com/cb", "verifier", "id", None,
-        factory_core::mcp_oauth::TokenEndpointAuthMethod::None, None,
-    ).await.unwrap_err();
+        &client,
+        &endpoint,
+        "code",
+        "https://example.com/cb",
+        "verifier",
+        "id",
+        None,
+        factory_core::mcp_oauth::TokenEndpointAuthMethod::None,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("egress blocked"), "{err}");
 }

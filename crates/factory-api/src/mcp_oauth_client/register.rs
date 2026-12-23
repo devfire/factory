@@ -55,23 +55,34 @@ pub async fn register_dynamic_client(
     let resp = client.http_post_json(registration_endpoint, &body).await?;
     let (status, bytes) = resp;
     if !status.is_success() {
-        return Err(McpOAuthError::Registration(format!("registration endpoint returned {status}")));
+        return Err(McpOAuthError::Registration(format!(
+            "registration endpoint returned {status}"
+        )));
     }
     let parsed: RegistrationResponse = serde_json::from_slice(&bytes)
         .map_err(|e| McpOAuthError::Registration(format!("invalid registration response: {e}")))?;
     if parsed.client_secret.is_some() {
         return Err(McpOAuthError::Registration(
-            "dynamic registration returned a client_secret; configure an operator profile instead".into(),
+            "dynamic registration returned a client_secret; configure an operator profile instead"
+                .into(),
         ));
     }
-    let method = parsed.token_endpoint_auth_method.as_deref().unwrap_or("client_secret_basic");
+    let method = parsed
+        .token_endpoint_auth_method
+        .as_deref()
+        .unwrap_or("client_secret_basic");
     if method != "none" {
         return Err(McpOAuthError::Registration(format!(
             "dynamic registration returned token_endpoint_auth_method `{method}`; only public `none` clients are supported — configure an operator profile instead"
         )));
     }
     if parsed.client_id.is_empty() {
-        return Err(McpOAuthError::Registration("registration response missing client_id".into()));
+        return Err(McpOAuthError::Registration(
+            "registration response missing client_id".into(),
+        ));
     }
-    Ok(RegisteredMcpClient { client_id: parsed.client_id, token_endpoint_auth_method: method.to_owned() })
+    Ok(RegisteredMcpClient {
+        client_id: parsed.client_id,
+        token_endpoint_auth_method: method.to_owned(),
+    })
 }

@@ -36,7 +36,10 @@ impl std::fmt::Debug for McpGrantConfig {
             .field("transport", &self.transport)
             .field("endpoint_url", &self.endpoint_url)
             .field("allowed_tools", &self.allowed_tools)
-            .field("bearer_token", &self.bearer_token.as_ref().map(|_| REDACTED))
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| REDACTED),
+            )
             .finish()
     }
 }
@@ -44,7 +47,9 @@ impl std::fmt::Debug for McpGrantConfig {
 impl McpGrantConfig {
     #[must_use]
     pub fn bearer_value(&self) -> Option<&str> {
-        self.bearer_token.as_ref().map(secrecy::ExposeSecret::expose_secret)
+        self.bearer_token
+            .as_ref()
+            .map(secrecy::ExposeSecret::expose_secret)
     }
 }
 
@@ -313,7 +318,11 @@ impl Drop for TokenGuard {
             drop(std::fs::remove_file(path));
         }
         // Recover from poisoning on cleanup: revocation must still happen.
-        let mut grants = self.state.grants.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut grants = self
+            .state
+            .grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         grants.remove(&self.digest);
     }
 }

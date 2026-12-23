@@ -4,9 +4,9 @@ use factory_core::error::StoreError;
 use factory_core::identity::{AuthContext, ExternalIdentity, IdentityStore, TenantRole};
 use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
 use factory_core::mcp::{
-    McpAdminStore, McpAuthMode, McpAuthStatus, McpEndpointUrl, McpExecutionStore, McpOAuthFlowStore,
-    McpOAuthMetadata, McpServerId, McpServerName, McpServerPatch, McpTransport, NewMcpServer,
-    StoreMcpOAuthTokens, WorkflowMcpBinding,
+    McpAdminStore, McpAuthMode, McpAuthStatus, McpEndpointUrl, McpExecutionStore,
+    McpOAuthFlowStore, McpOAuthMetadata, McpServerId, McpServerName, McpServerPatch, McpTransport,
+    NewMcpServer, StoreMcpOAuthTokens, WorkflowMcpBinding,
 };
 use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{RunControlStore, WorkflowStore};
@@ -14,13 +14,37 @@ use factory_store_pg::PgStore;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-fn now() -> chrono::DateTime<Utc> { Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap() }
+fn now() -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap()
+}
 
 async fn seed_owner(store: &PgStore, subject: &str, login: &str) -> AuthContext {
-    let o = store.sync_login("github", &ExternalIdentity { subject: subject.to_owned(), login: login.to_owned(), email: None }, &[], now()).await.unwrap();
-    AuthContext { user_id: o.user_id, tenant_id: o.personal_tenant_id, tenant_slug: format!("github-user-{subject}"), role: TenantRole::Owner, login: login.to_owned() }
+    let o = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: subject.to_owned(),
+                login: login.to_owned(),
+                email: None,
+            },
+            &[],
+            now(),
+        )
+        .await
+        .unwrap();
+    AuthContext {
+        user_id: o.user_id,
+        tenant_id: o.personal_tenant_id,
+        tenant_slug: format!("github-user-{subject}"),
+        role: TenantRole::Owner,
+        login: login.to_owned(),
+    }
 }
-fn member(auth: &AuthContext) -> AuthContext { let mut a = auth.clone(); a.role = TenantRole::Member; a }
+fn member(auth: &AuthContext) -> AuthContext {
+    let mut a = auth.clone();
+    a.role = TenantRole::Member;
+    a
+}
 
 fn new_server(name: &str, auth_mode: McpAuthMode) -> NewMcpServer {
     NewMcpServer {
@@ -37,20 +61,69 @@ async fn create(store: &PgStore, auth: &AuthContext, s: &NewMcpServer) -> Uuid {
     store.create_mcp_server(auth, s, now()).await.unwrap().id.0
 }
 async fn connect(store: &PgStore, auth: &AuthContext, id: Uuid) {
-    store.store_mcp_oauth_tokens(auth, McpServerId(id), &StoreMcpOAuthTokens {
-        secret_encrypted: b"cipher".to_vec(), key_id: "v1".to_owned(),
-        oauth_metadata: McpOAuthMetadata { issuer: Some("https://issuer.example".into()), resource: Some("https://example.com/mcp".into()), authorization_endpoint: None, token_endpoint: None, registration_endpoint: None, client_id: Some("cid".into()), client_profile: Some("github".into()), token_endpoint_auth_method: Some("none".into()), scopes_requested: Some("read".into()), scopes_granted: Some("read".into()) },
-        token_expires_at: None, has_refresh_token: true, connected_by_user_id: auth.user_id,
-    }, now()).await.unwrap();
+    store
+        .store_mcp_oauth_tokens(
+            auth,
+            McpServerId(id),
+            &StoreMcpOAuthTokens {
+                secret_encrypted: b"cipher".to_vec(),
+                key_id: "v1".to_owned(),
+                oauth_metadata: McpOAuthMetadata {
+                    issuer: Some("https://issuer.example".into()),
+                    resource: Some("https://example.com/mcp".into()),
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                    registration_endpoint: None,
+                    client_id: Some("cid".into()),
+                    client_profile: Some("github".into()),
+                    token_endpoint_auth_method: Some("none".into()),
+                    scopes_requested: Some("read".into()),
+                    scopes_granted: Some("read".into()),
+                },
+                token_expires_at: None,
+                has_refresh_token: true,
+                connected_by_user_id: auth.user_id,
+            },
+            now(),
+        )
+        .await
+        .unwrap();
 }
 async fn seed_workflow(store: &PgStore, auth: &AuthContext, key: &str, yaml: &str) -> Uuid {
-    store.create_workflow_idempotent(auth, &IdempotencyKey::parse(key).unwrap(), &CreateWorkflowRequest {
-        name: format!("wf-{key}"), description: String::new(), workflow_yaml: yaml.to_owned(),
-        workflow_sha256: Sha256Hex::digest_bytes(key.as_bytes()), layout: None,
-    }, now()).await.unwrap().into_inner().workflow.id.as_uuid()
+    store
+        .create_workflow_idempotent(
+            auth,
+            &IdempotencyKey::parse(key).unwrap(),
+            &CreateWorkflowRequest {
+                name: format!("wf-{key}"),
+                description: String::new(),
+                workflow_yaml: yaml.to_owned(),
+                workflow_sha256: Sha256Hex::digest_bytes(key.as_bytes()),
+                layout: None,
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .workflow
+        .id
+        .as_uuid()
 }
 fn run_req(workflow: RunWorkflowSource) -> CreateRunRequest {
-    CreateRunRequest { workflow, repo_url: "https://github.com/org/repo.git".into(), base_commit_sha: factory_core::ids::CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(), prompt: "p".into(), verify_command: vec![], limits: RunLimits::default(), llm_provider_ids: vec![], mcp_server_ids: vec![] }
+    CreateRunRequest {
+        workflow,
+        repo_url: "https://github.com/org/repo.git".into(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap(),
+        prompt: "p".into(),
+        verify_command: vec![],
+        limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
+    }
 }
 const MCP_WF: &str = "version: \"1\"\nname: mcpwf\ndefault_max_output_bytes: 1048576\nstart_at: A\nstates:\n  A:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"x\", mcp_servers: [\"github\"] }\n    end: true\n";
 const MCP_WF_TOOL: &str = "version: \"1\"\nname: mcpwf2\ndefault_max_output_bytes: 1048576\nstart_at: A\nstates:\n  A:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"x\", mcp_servers: [{name: github, allowed_tools: [write]}] }\n    end: true\n";
@@ -62,21 +135,60 @@ async fn pg_mcp_tenant_isolation_patch_and_scopes(pool: PgPool) {
     let bob = seed_owner(&store, "mcp2", "bob").await;
     let s = new_server("github", McpAuthMode::OAuth2);
     let id = create(&store, &alice, &s).await;
-    assert!(store.get_mcp_server(&bob, McpServerId(id)).await.unwrap().is_none());
+    assert!(
+        store
+            .get_mcp_server(&bob, McpServerId(id))
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(store.list_mcp_servers(&bob).await.unwrap().is_empty());
     // Non-admin cannot create.
-    assert!(store.create_mcp_server(&member(&alice), &new_server("other", McpAuthMode::None), now()).await.is_err());
+    assert!(
+        store
+            .create_mcp_server(
+                &member(&alice),
+                &new_server("other", McpAuthMode::None),
+                now()
+            )
+            .await
+            .is_err()
+    );
     connect(&store, &alice, id).await;
-    let before = store.get_mcp_server(&alice, McpServerId(id)).await.unwrap().unwrap();
+    let before = store
+        .get_mcp_server(&alice, McpServerId(id))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(before.auth_status, McpAuthStatus::Connected);
     // scopes-only patch leaves tokens/generation
-    let p = McpServerPatch { name: None, endpoint_url: None, transport: None, oauth_client_profile: None, oauth_scopes: Some(Some("write".into())), enabled: None };
-    let after = store.patch_mcp_server(&alice, McpServerId(id), &p, now()).await.unwrap();
+    let p = McpServerPatch {
+        name: None,
+        endpoint_url: None,
+        transport: None,
+        oauth_client_profile: None,
+        oauth_scopes: Some(Some("write".into())),
+        enabled: None,
+    };
+    let after = store
+        .patch_mcp_server(&alice, McpServerId(id), &p, now())
+        .await
+        .unwrap();
     assert_eq!(after.token_generation, before.token_generation);
     assert!(after.secret_encrypted.is_some());
     // profile patch clears + bumps + pending
-    let p2 = McpServerPatch { name: None, endpoint_url: None, transport: None, oauth_client_profile: Some(Some("other-profile".into())), oauth_scopes: None, enabled: None };
-    let after2 = store.patch_mcp_server(&alice, McpServerId(id), &p2, now()).await.unwrap();
+    let p2 = McpServerPatch {
+        name: None,
+        endpoint_url: None,
+        transport: None,
+        oauth_client_profile: Some(Some("other-profile".into())),
+        oauth_scopes: None,
+        enabled: None,
+    };
+    let after2 = store
+        .patch_mcp_server(&alice, McpServerId(id), &p2, now())
+        .await
+        .unwrap();
     assert_eq!(after2.token_generation, before.token_generation + 1);
     assert!(after2.secret_encrypted.is_none());
     assert_eq!(after2.auth_status, McpAuthStatus::PendingAuth);
@@ -87,17 +199,67 @@ async fn pg_mcp_binding_ceiling_validation_no_partial(pool: PgPool) {
     let store = PgStore::new(pool.clone());
     let alice = seed_owner(&store, "mcp3", "alice").await;
     let id = create(&store, &alice, &new_server("github", McpAuthMode::None)).await;
-    let wf = seed_workflow(&store, &alice, "mcp-wf-bind", "version: \"1\"\nname: x\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n").await;
-    for bad in [vec![], vec!["a".to_string(), "a".to_string()], (0..129).map(|i| format!("t{i}")).collect::<Vec<_>>(), vec!["bad tool".to_string()]] {
-        assert!(store.bind_workflow_mcp_server(&alice, wf, McpServerId(id), Some(bad), now()).await.is_err(), "bad ceiling accepted");
+    let wf = seed_workflow(
+        &store,
+        &alice,
+        "mcp-wf-bind",
+        "version: \"1\"\nname: x\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n",
+    )
+    .await;
+    for bad in [
+        vec![],
+        vec!["a".to_string(), "a".to_string()],
+        (0..129).map(|i| format!("t{i}")).collect::<Vec<_>>(),
+        vec!["bad tool".to_string()],
+    ] {
+        assert!(
+            store
+                .bind_workflow_mcp_server(&alice, wf, McpServerId(id), Some(bad), now())
+                .await
+                .is_err(),
+            "bad ceiling accepted"
+        );
     }
-    assert_eq!(store.list_workflow_mcp_bindings(&alice, wf).await.unwrap(), [] as [factory_core::mcp::WorkflowMcpBinding; 0]);
-    store.bind_workflow_mcp_server(&alice, wf, McpServerId(id), Some(vec!["read".into()]), now()).await.unwrap();
+    assert_eq!(
+        store.list_workflow_mcp_bindings(&alice, wf).await.unwrap(),
+        [] as [factory_core::mcp::WorkflowMcpBinding; 0]
+    );
+    store
+        .bind_workflow_mcp_server(
+            &alice,
+            wf,
+            McpServerId(id),
+            Some(vec!["read".into()]),
+            now(),
+        )
+        .await
+        .unwrap();
     // replace with invalid must not clear existing
-    let bad_replace = vec![WorkflowMcpBinding { workflow_id: wf, mcp_server_id: McpServerId(id), name: "github".into(), allowed_tools: Some(vec![]) }];
-    assert!(store.replace_workflow_mcp_bindings(&alice, wf, &bad_replace, now()).await.is_err());
-    assert_eq!(store.list_workflow_mcp_bindings(&alice, wf).await.unwrap().len(), 1);
-    let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_server_audit_events WHERE action='bound'").fetch_one(&pool).await.unwrap();
+    let bad_replace = vec![WorkflowMcpBinding {
+        workflow_id: wf,
+        mcp_server_id: McpServerId(id),
+        name: "github".into(),
+        allowed_tools: Some(vec![]),
+    }];
+    assert!(
+        store
+            .replace_workflow_mcp_bindings(&alice, wf, &bad_replace, now())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .list_workflow_mcp_bindings(&alice, wf)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM mcp_server_audit_events WHERE action='bound'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(cnt, 1);
 }
 
@@ -108,37 +270,162 @@ async fn pg_mcp_lease_races(pool: PgPool) {
     // (a) disconnect-before-claim
     let id_a = create(&store, &alice, &new_server("a-srv", McpAuthMode::OAuth2)).await;
     connect(&store, &alice, id_a).await;
-    let loaded = store.load_execution_mcp_server(alice.tenant_id, McpServerId(id_a)).await.unwrap().unwrap();
-    store.clear_mcp_oauth_tokens(&alice, McpServerId(id_a), now()).await.unwrap();
-    assert!(store.try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_a), loaded.token_generation, 30).await.unwrap().is_none());
+    let loaded = store
+        .load_execution_mcp_server(alice.tenant_id, McpServerId(id_a))
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .clear_mcp_oauth_tokens(&alice, McpServerId(id_a), now())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .try_claim_oauth_refresh_lease(
+                alice.tenant_id,
+                McpServerId(id_a),
+                loaded.token_generation,
+                30
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     // (b) disable-before-claim
     let id_b = create(&store, &alice, &new_server("b-srv", McpAuthMode::OAuth2)).await;
     connect(&store, &alice, id_b).await;
-    let loaded_b = store.load_execution_mcp_server(alice.tenant_id, McpServerId(id_b)).await.unwrap().unwrap();
-    let dis = McpServerPatch { name: None, endpoint_url: None, transport: None, oauth_client_profile: None, oauth_scopes: None, enabled: Some(false) };
-    store.patch_mcp_server(&alice, McpServerId(id_b), &dis, now()).await.unwrap();
-    assert!(store.try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_b), loaded_b.token_generation, 30).await.unwrap().is_none());
+    let loaded_b = store
+        .load_execution_mcp_server(alice.tenant_id, McpServerId(id_b))
+        .await
+        .unwrap()
+        .unwrap();
+    let dis = McpServerPatch {
+        name: None,
+        endpoint_url: None,
+        transport: None,
+        oauth_client_profile: None,
+        oauth_scopes: None,
+        enabled: Some(false),
+    };
+    store
+        .patch_mcp_server(&alice, McpServerId(id_b), &dis, now())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .try_claim_oauth_refresh_lease(
+                alice.tenant_id,
+                McpServerId(id_b),
+                loaded_b.token_generation,
+                30
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     // (c) relogin-before-claim + fenced failure cannot stamp healed row
     let id_c = create(&store, &alice, &new_server("c-srv", McpAuthMode::OAuth2)).await;
     connect(&store, &alice, id_c).await;
-    let loaded_c = store.load_execution_mcp_server(alice.tenant_id, McpServerId(id_c)).await.unwrap().unwrap();
+    let loaded_c = store
+        .load_execution_mcp_server(alice.tenant_id, McpServerId(id_c))
+        .await
+        .unwrap()
+        .unwrap();
     // claim then relogin, then failure with old fence fails
-    let lease = store.try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), loaded_c.token_generation, 30).await.unwrap().unwrap();
+    let lease = store
+        .try_claim_oauth_refresh_lease(
+            alice.tenant_id,
+            McpServerId(id_c),
+            loaded_c.token_generation,
+            30,
+        )
+        .await
+        .unwrap()
+        .unwrap();
     connect(&store, &alice, id_c).await; // bumps generation, nulls lease
-    assert!(!store.record_oauth_refresh_failure(alice.tenant_id, McpServerId(id_c), loaded_c.token_generation, lease, "boom".into()).await.unwrap());
-    let healed = store.load_execution_mcp_server(alice.tenant_id, McpServerId(id_c)).await.unwrap().unwrap();
+    assert!(
+        !store
+            .record_oauth_refresh_failure(
+                alice.tenant_id,
+                McpServerId(id_c),
+                loaded_c.token_generation,
+                lease,
+                "boom".into()
+            )
+            .await
+            .unwrap()
+    );
+    let healed = store
+        .load_execution_mcp_server(alice.tenant_id, McpServerId(id_c))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(healed.last_auth_error.is_none());
     // a fresh claim with old generation now fails
-    assert!(store.try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), loaded_c.token_generation, 30).await.unwrap().is_none());
+    assert!(
+        store
+            .try_claim_oauth_refresh_lease(
+                alice.tenant_id,
+                McpServerId(id_c),
+                loaded_c.token_generation,
+                30
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     // double-claim: first succeeds, second None
     let cur = healed.token_generation;
-    assert!(store.try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, 30).await.unwrap().is_some());
-    assert!(store.try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, 30).await.unwrap().is_none());
+    assert!(
+        store
+            .try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, 30)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, 30)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // disconnect-during-refresh: commit fenced out
-    let lease2 = store.load_execution_mcp_server(alice.tenant_id, McpServerId(id_c)).await.unwrap().unwrap().refresh_lease_until.unwrap();
-    store.clear_mcp_oauth_tokens(&alice, McpServerId(id_c), now()).await.unwrap();
-    assert!(!store.commit_refreshed_oauth_tokens(alice.tenant_id, McpServerId(id_c), cur, lease2, b"x".to_vec(), "v1".into(), None, true).await.unwrap());
-    assert!(store.load_execution_mcp_server(alice.tenant_id, McpServerId(id_c)).await.unwrap().unwrap().secret_encrypted.is_none());
+    let lease2 = store
+        .load_execution_mcp_server(alice.tenant_id, McpServerId(id_c))
+        .await
+        .unwrap()
+        .unwrap()
+        .refresh_lease_until
+        .unwrap();
+    store
+        .clear_mcp_oauth_tokens(&alice, McpServerId(id_c), now())
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .commit_refreshed_oauth_tokens(
+                alice.tenant_id,
+                McpServerId(id_c),
+                cur,
+                lease2,
+                b"x".to_vec(),
+                "v1".into(),
+                None,
+                true
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .load_execution_mcp_server(alice.tenant_id, McpServerId(id_c))
+            .await
+            .unwrap()
+            .unwrap()
+            .secret_encrypted
+            .is_none()
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -148,25 +435,130 @@ async fn pg_mcp_run_snapshots_inline_gate_and_cascade(pool: PgPool) {
     let id = create(&store, &alice, &new_server("github", McpAuthMode::OAuth2)).await;
     connect(&store, &alice, id).await;
     let wf = seed_workflow(&store, &alice, "mcp-wf-run", MCP_WF).await;
-    store.bind_workflow_mcp_server(&alice, wf, McpServerId(id), Some(vec!["read".into()]), now()).await.unwrap();
+    store
+        .bind_workflow_mcp_server(
+            &alice,
+            wf,
+            McpServerId(id),
+            Some(vec!["read".into()]),
+            now(),
+        )
+        .await
+        .unwrap();
     // step tool outside ceiling fails
     let wf_tool = seed_workflow(&store, &alice, "mcp-wf-tool", MCP_WF_TOOL).await;
-    store.bind_workflow_mcp_server(&alice, wf_tool, McpServerId(id), Some(vec!["read".into()]), now()).await.unwrap();
-    assert!(matches!(store.create_run_idempotent(&alice, &IdempotencyKey::parse("mcp-run-badtool").unwrap(), &run_req(RunWorkflowSource::Saved { workflow_id: WorkflowId::from_uuid(wf_tool), revision: None }), now()).await.unwrap_err(), StoreError::McpToolOutsideBindingCeiling { .. }));
+    store
+        .bind_workflow_mcp_server(
+            &alice,
+            wf_tool,
+            McpServerId(id),
+            Some(vec!["read".into()]),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .create_run_idempotent(
+                &alice,
+                &IdempotencyKey::parse("mcp-run-badtool").unwrap(),
+                &run_req(RunWorkflowSource::Saved {
+                    workflow_id: WorkflowId::from_uuid(wf_tool),
+                    revision: None
+                }),
+                now()
+            )
+            .await
+            .unwrap_err(),
+        StoreError::McpToolOutsideBindingCeiling { .. }
+    ));
     // saved snapshot
-    let run = store.create_run_idempotent(&alice, &IdempotencyKey::parse("mcp-run-1").unwrap(), &run_req(RunWorkflowSource::Saved { workflow_id: WorkflowId::from_uuid(wf), revision: None }), now()).await.unwrap().into_inner();
-    let snaps = store.load_run_mcp_servers(alice.tenant_id, run.id).await.unwrap();
+    let run = store
+        .create_run_idempotent(
+            &alice,
+            &IdempotencyKey::parse("mcp-run-1").unwrap(),
+            &run_req(RunWorkflowSource::Saved {
+                workflow_id: WorkflowId::from_uuid(wf),
+                revision: None,
+            }),
+            now(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let snaps = store
+        .load_run_mcp_servers(alice.tenant_id, run.id)
+        .await
+        .unwrap();
     assert_eq!(snaps.len(), 1);
     assert_eq!(snaps[0].oauth_client_id.as_deref(), Some("cid"));
-    assert_eq!(snaps[0].binding_allowed_tools.as_deref(), Some(&["read".to_string()][..]));
+    assert_eq!(
+        snaps[0].binding_allowed_tools.as_deref(),
+        Some(&["read".to_string()][..])
+    );
     // inline non-admin rejected
-    assert!(store.create_run_idempotent(&member(&alice), &IdempotencyKey::parse("mcp-inline-1").unwrap(), &CreateRunRequest { mcp_server_ids: vec![id], ..run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: MCP_WF.replace("mcpwf", "inl") }) }, now()).await.is_err());
+    assert!(
+        store
+            .create_run_idempotent(
+                &member(&alice),
+                &IdempotencyKey::parse("mcp-inline-1").unwrap(),
+                &CreateRunRequest {
+                    mcp_server_ids: vec![id],
+                    ..run_req(RunWorkflowSource::Inline {
+                        workflow_name: "in".into(),
+                        workflow_yaml: MCP_WF.replace("mcpwf", "inl")
+                    })
+                },
+                now()
+            )
+            .await
+            .is_err()
+    );
     // inline admin + fingerprint conflict on different mcp ids
     let inline_yaml = MCP_WF.replace("mcpwf", "inl2");
-    store.create_run_idempotent(&alice, &IdempotencyKey::parse("mcp-inline-2").unwrap(), &CreateRunRequest { mcp_server_ids: vec![id], ..run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: inline_yaml.clone() }) }, now()).await.unwrap();
-    assert!(matches!(store.create_run_idempotent(&alice, &IdempotencyKey::parse("mcp-inline-2").unwrap(), &run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: inline_yaml }), now()).await.unwrap_err(), StoreError::IdempotencyConflict { .. }));
+    store
+        .create_run_idempotent(
+            &alice,
+            &IdempotencyKey::parse("mcp-inline-2").unwrap(),
+            &CreateRunRequest {
+                mcp_server_ids: vec![id],
+                ..run_req(RunWorkflowSource::Inline {
+                    workflow_name: "in".into(),
+                    workflow_yaml: inline_yaml.clone(),
+                })
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .create_run_idempotent(
+                &alice,
+                &IdempotencyKey::parse("mcp-inline-2").unwrap(),
+                &run_req(RunWorkflowSource::Inline {
+                    workflow_name: "in".into(),
+                    workflow_yaml: inline_yaml
+                }),
+                now()
+            )
+            .await
+            .unwrap_err(),
+        StoreError::IdempotencyConflict { .. }
+    ));
     // delete cascades snapshot
-    assert!(store.delete_mcp_server(&alice, McpServerId(id), now()).await.unwrap());
-    assert_eq!(store.load_run_mcp_servers(alice.tenant_id, run.id).await.unwrap(), [] as [factory_core::mcp::RunMcpServerSnapshotEntry; 0]);
+    assert!(
+        store
+            .delete_mcp_server(&alice, McpServerId(id), now())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .load_run_mcp_servers(alice.tenant_id, run.id)
+            .await
+            .unwrap(),
+        [] as [factory_core::mcp::RunMcpServerSnapshotEntry; 0]
+    );
     let _ = pool;
 }

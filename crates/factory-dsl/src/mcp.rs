@@ -14,9 +14,7 @@ pub fn validate_mcp_server_name(s: &str) -> bool {
         && s.len() <= MAX_MCP_SERVER_NAME_LEN
         && s != "."
         && s != ".."
-        && s.bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
@@ -32,9 +30,7 @@ pub fn is_valid_mcp_server_name(s: &str) -> bool {
 /// spaces, DEL, or non-ASCII).
 #[must_use]
 pub fn valid_mcp_tool_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_MCP_TOOL_NAME_LEN
-        && s.bytes().all(|b| b.is_ascii_graphic())
+    !s.is_empty() && s.len() <= MAX_MCP_TOOL_NAME_LEN && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Alias matching the naming used for other DSL name validators.
@@ -99,7 +95,9 @@ impl<'de> Deserialize<'de> for McpServerRef {
             type Value = McpServerRef;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an MCP server name string or a map with `name` and optional `allowed_tools`")
+                formatter.write_str(
+                    "an MCP server name string or a map with `name` and optional `allowed_tools`",
+                )
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {

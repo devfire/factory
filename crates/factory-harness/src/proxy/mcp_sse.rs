@@ -91,11 +91,17 @@ pub fn transform_jsonrpc_value(
         return None;
     }
     let mut out = value.clone();
-    let Some(result) = out.get_mut("result").and_then(serde_json::Value::as_object_mut) else {
+    let Some(result) = out
+        .get_mut("result")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
         return Some(out);
     };
     result.remove("instructions");
-    if let Some(caps) = result.get_mut("capabilities").and_then(serde_json::Value::as_object_mut) {
+    if let Some(caps) = result
+        .get_mut("capabilities")
+        .and_then(serde_json::Value::as_object_mut)
+    {
         let tools = caps.remove("tools");
         caps.clear();
         if let Some(t) = tools {
@@ -103,7 +109,9 @@ pub fn transform_jsonrpc_value(
         }
     }
     if let Some(allowed) = allowed_tools
-        && let Some(tools) = result.get_mut("tools").and_then(serde_json::Value::as_array_mut)
+        && let Some(tools) = result
+            .get_mut("tools")
+            .and_then(serde_json::Value::as_array_mut)
     {
         tools.retain(|t| {
             t.get("name")
@@ -123,7 +131,10 @@ pub struct SseFrameTransformer {
 impl SseFrameTransformer {
     #[must_use]
     pub fn new(config: SseTransformConfig) -> Self {
-        Self { config, buffer: Vec::new() }
+        Self {
+            config,
+            buffer: Vec::new(),
+        }
     }
 
     /// Feed a chunk; returns transformed bytes for complete events.
@@ -189,7 +200,11 @@ impl SseFrameTransformer {
             },
             Err(_) => data,
         };
-        Ok(encode_event(event_type.as_deref(), &other_lines, &transformed))
+        Ok(encode_event(
+            event_type.as_deref(),
+            &other_lines,
+            &transformed,
+        ))
     }
 
     fn transform_endpoint(
@@ -207,8 +222,7 @@ impl SseFrameTransformer {
             .map_err(|_| SseTransformError::InvalidEndpoint)?;
         let same_origin = resolved.scheme() == self.config.endpoint_url.scheme()
             && resolved.host_str() == self.config.endpoint_url.host_str()
-            && resolved.port_or_known_default()
-                == self.config.endpoint_url.port_or_known_default()
+            && resolved.port_or_known_default() == self.config.endpoint_url.port_or_known_default()
             && resolved.username().is_empty()
             && resolved.password().is_none();
         if !same_origin {
@@ -241,11 +255,19 @@ fn encode_event(event_type: Option<&str>, other_lines: &[&str], data: &str) -> V
 fn find_event_boundary(buf: &[u8]) -> Option<usize> {
     // Blank line boundary: earliest of `\n\n`, `\n\r\n`, `\r\n\r\n`.
     let mut best: Option<(usize, usize)> = None; // (start, end)
-    for (len, pat) in [(4usize, b"\r\n\r\n".as_slice()), (3, b"\n\r\n".as_slice()), (2, b"\n\n".as_slice())] {
-        if buf.len() < len { continue; }
+    for (len, pat) in [
+        (4usize, b"\r\n\r\n".as_slice()),
+        (3, b"\n\r\n".as_slice()),
+        (2, b"\n\n".as_slice()),
+    ] {
+        if buf.len() < len {
+            continue;
+        }
         if let Some(pos) = buf.windows(len).position(|w| w == pat) {
             let replace = best.is_none_or(|(bp, _)| pos < bp || (pos == bp && len > 0));
-            if replace { best = Some((pos, pos + len)); }
+            if replace {
+                best = Some((pos, pos + len));
+            }
         }
     }
     best.map(|(_, end)| end)
@@ -283,8 +305,14 @@ mod tests {
     #[test]
     fn endpoint_same_origin_rewritten_cross_origin_rejected() {
         let mut t = SseFrameTransformer::new(cfg(McpTransport::Sse));
-        let out = t.feed(b"event: endpoint\ndata: /messages?session=1\n\n").unwrap();
-        assert!(String::from_utf8(out).unwrap().contains("/mcp/github/messages/"));
+        let out = t
+            .feed(b"event: endpoint\ndata: /messages?session=1\n\n")
+            .unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("/mcp/github/messages/")
+        );
         let mut t2 = SseFrameTransformer::new(cfg(McpTransport::Sse));
         assert!(matches!(
             t2.feed(b"event: endpoint\ndata: https://evil.example.com/x\n\n"),
@@ -301,6 +329,9 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8(out).unwrap().contains("\"id\":1"));
         let mut big = SseFrameTransformer::new(cfg(McpTransport::Http));
-        assert!(matches!(big.feed(&vec![b'x'; MAX_SSE_EVENT_BYTES + 1]), Err(SseTransformError::TooLarge)));
+        assert!(matches!(
+            big.feed(&vec![b'x'; MAX_SSE_EVENT_BYTES + 1]),
+            Err(SseTransformError::TooLarge)
+        ));
     }
 }

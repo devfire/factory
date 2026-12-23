@@ -41,13 +41,13 @@
 //! requests are rejected outright.
 
 mod egress;
+mod grant;
 mod hosted;
 pub(crate) mod mcp;
 mod mcp_client;
 mod mcp_preflight;
 mod mcp_relay;
 pub(crate) mod mcp_sse;
-mod grant;
 mod provider;
 mod response;
 mod server;
@@ -58,19 +58,19 @@ mod usage;
 mod tests;
 
 pub use egress::{EgressHost, EgressNetworkPolicy, PinnedEgressResolver, parse_egress_allowlist};
+pub use grant::TokenGuard;
 pub use grant::{McpGrantConfig, render_mcp_json, render_omp_mcp_config_yml};
 pub use mcp_client::McpHttpClient;
 pub use mcp_preflight::{PreflightError, preflight_check_mcp_server};
 pub use mcp_sse::{
     MAX_SSE_EVENT_BYTES, SseEndpoints, SseFrameTransformer, SseTransformConfig, SseTransformError,
 };
-pub use grant::TokenGuard;
-pub use usage::{GrantLimits, GrantUsageSnapshot, McpLimits, TokenUsage};
 pub use provider::{
     BedrockAuth, GrantScopeError, Provider, ProviderConfig, redact_bytes, redact_json_value,
     redact_secrets, render_models_yml, resolve_grant_scope,
 };
 pub use response::reconcile_task_cost;
+pub use usage::{GrantLimits, GrantUsageSnapshot, McpLimits, TokenUsage};
 
 use factory_core::model::CostUsd;
 use std::collections::HashMap;
@@ -164,8 +164,7 @@ impl CredentialProxy {
         mcp_policy: &EgressNetworkPolicy,
         hosted_tools: Vec<Provider>,
     ) -> Result<Self, ProxyError> {
-        let mcp_overrides: egress::SharedOverrides =
-            Arc::new(Mutex::new(HashMap::new()));
+        let mcp_overrides: egress::SharedOverrides = Arc::new(Mutex::new(HashMap::new()));
         let mcp_client = McpHttpClient::new(mcp_policy.clone(), &mcp_overrides)?;
         let state = Arc::new(ProxyState {
             grants: Mutex::new(HashMap::new()),
@@ -191,7 +190,9 @@ impl CredentialProxy {
 
     /// Host-side pinned MCP HTTP client (preflight + proxy share it).
     #[must_use]
-    pub fn mcp_client(&self) -> &McpHttpClient { &self.state.mcp_client }
+    pub fn mcp_client(&self) -> &McpHttpClient {
+        &self.state.mcp_client
+    }
 
     /// Registers the loopback listener standing in for an allowlisted
     /// egress host in tests (see `ProxyState::test_egress_dial`).
@@ -213,7 +214,11 @@ impl CredentialProxy {
     /// Register loopback override for MCP upstream resolution (tests only).
     #[cfg(any(test, feature = "test-support"))]
     pub fn register_mcp_test_override(&self, host: &str, port: u16, addr: std::net::SocketAddr) {
-        self.state.mcp_overrides.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((host.to_ascii_lowercase(), port), addr);
+        self.state
+            .mcp_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((host.to_ascii_lowercase(), port), addr);
     }
 
     /// Mints a per-task token valid for `ttl` (callers pass the remaining
@@ -236,7 +241,16 @@ impl CredentialProxy {
         ttl: Duration,
         task_label: String,
     ) -> Result<TokenGuard, ProxyError> {
-        self.mint_with_mcp(provider_configs, allowed_model, budget_usd, egress_hosts, limits, ttl, task_label, Vec::new())
+        self.mint_with_mcp(
+            provider_configs,
+            allowed_model,
+            budget_usd,
+            egress_hosts,
+            limits,
+            ttl,
+            task_label,
+            Vec::new(),
+        )
     }
 
     /// Mint with per-task MCP server grants.
@@ -275,7 +289,10 @@ impl CredentialProxy {
             allowed_model,
             budget_usd,
             egress_hosts,
-            mcp_servers: mcp_servers.into_iter().map(|c| (c.name.clone(), c)).collect(),
+            mcp_servers: mcp_servers
+                .into_iter()
+                .map(|c| (c.name.clone(), c))
+                .collect(),
             sse_endpoints: SseEndpoints::default(),
             limits,
             usage: Arc::clone(&usage),

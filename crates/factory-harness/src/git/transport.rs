@@ -79,7 +79,8 @@ pub(super) async fn push_reconciled(
     let push = ["push", "--quiet", remote.url(), "--", &push_spec];
     let mut delays = BACKOFF.into_iter();
     loop {
-        let Err(GitFailure { error, transient }) = attempt_git(Some(worktree), &push, Some(remote)).await
+        let Err(GitFailure { error, transient }) =
+            attempt_git(Some(worktree), &push, Some(remote)).await
         else {
             return Ok(());
         };

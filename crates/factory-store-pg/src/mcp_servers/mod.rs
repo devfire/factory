@@ -47,25 +47,48 @@ pub(crate) struct McpServerRow {
     pub updated_at: DateTime<Utc>,
 }
 
-fn decode<T>(entity: &'static str, r: Result<T, impl std::error::Error + Send + Sync + 'static>) -> Result<T, StoreError> {
-    r.map_err(|e| StoreError::Decode { entity, message: e.to_string(), source: Some(Box::new(e)) })
+fn decode<T>(
+    entity: &'static str,
+    r: Result<T, impl std::error::Error + Send + Sync + 'static>,
+) -> Result<T, StoreError> {
+    r.map_err(|e| StoreError::Decode {
+        entity,
+        message: e.to_string(),
+        source: Some(Box::new(e)),
+    })
 }
 
 impl McpServerRow {
     pub(crate) fn into_record(self) -> Result<McpServerRecord, StoreError> {
-        let oauth_metadata = if self.oauth_config_json.as_object().is_some_and(serde_json::Map::is_empty) {
+        let oauth_metadata = if self
+            .oauth_config_json
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        {
             None
         } else {
-            Some(decode("mcp_servers", serde_json::from_value::<McpOAuthMetadata>(self.oauth_config_json.clone()))?)
+            Some(decode(
+                "mcp_servers",
+                serde_json::from_value::<McpOAuthMetadata>(self.oauth_config_json.clone()),
+            )?)
         };
         Ok(McpServerRecord {
             id: McpServerId(self.id),
             tenant_id: self.tenant_id,
             name: decode("mcp_servers", McpServerName::parse(&self.name))?,
-            transport: decode("mcp_servers", McpTransport::try_from(self.transport.as_str()))?,
+            transport: decode(
+                "mcp_servers",
+                McpTransport::try_from(self.transport.as_str()),
+            )?,
             endpoint_url: decode("mcp_servers", McpEndpointUrl::parse(&self.endpoint_url))?,
-            auth_mode: decode("mcp_servers", McpAuthMode::try_from(self.auth_mode.as_str()))?,
-            auth_status: decode("mcp_servers", McpAuthStatus::try_from(self.auth_status.as_str()))?,
+            auth_mode: decode(
+                "mcp_servers",
+                McpAuthMode::try_from(self.auth_mode.as_str()),
+            )?,
+            auth_status: decode(
+                "mcp_servers",
+                McpAuthStatus::try_from(self.auth_status.as_str()),
+            )?,
             oauth_metadata,
             oauth_scopes: self.oauth_scopes,
             oauth_client_profile: self.oauth_client_profile,
@@ -106,16 +129,20 @@ pub(crate) fn tools_json(tools: Option<&[String]>) -> Result<serde_json::Value, 
     }
 }
 
-pub(crate) fn parse_tools_opt(v: Option<&serde_json::Value>) -> Result<Option<Vec<String>>, StoreError> {
+pub(crate) fn parse_tools_opt(
+    v: Option<&serde_json::Value>,
+) -> Result<Option<Vec<String>>, StoreError> {
     let Some(v) = v else { return Ok(None) };
     if v.is_null() {
         return Ok(None);
     }
-    serde_json::from_value(v.clone()).map(Some).map_err(|e| StoreError::Decode {
-        entity: "workflow_mcp_servers",
-        message: format!("invalid allowed_tools_json: {e}"),
-        source: Some(Box::new(e)),
-    })
+    serde_json::from_value(v.clone())
+        .map(Some)
+        .map_err(|e| StoreError::Decode {
+            entity: "workflow_mcp_servers",
+            message: format!("invalid allowed_tools_json: {e}"),
+            source: Some(Box::new(e)),
+        })
 }
 
 pub(crate) async fn insert_audit_tx(
