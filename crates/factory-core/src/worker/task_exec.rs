@@ -12,7 +12,8 @@ use crate::dsl_exec;
 use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::ids::ExternalExecutionId;
 use crate::model::{
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand, TaskStatus,
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand, TaskAttempt,
+    TaskOutcome, TaskStatus,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_dsl::{TaskState, WorkflowDef};
@@ -87,7 +88,6 @@ pub(super) async fn execute_dsl_task_state(
                 claimed.lease_epoch,
                 AttemptStatus::Failed,
                 None,
-                None,
                 Some(AttemptErrorKind::BudgetExceeded),
                 None,
                 deps.clock.now(),
@@ -115,10 +115,8 @@ pub(super) async fn execute_dsl_task_state(
             TaskStatus::Failed,
             AttemptErrorKind::BudgetExceeded.as_db_str(),
             "no remaining wall-clock or active-seconds budget for task execution".to_owned(),
-            CostUsd::ZERO,
             0,
             deps.clock.now(),
-            Vec::new(),
         )
         .await;
     }
@@ -157,7 +155,6 @@ pub(super) async fn execute_dsl_task_state(
                     claimed.lease_epoch,
                     AttemptStatus::Failed,
                     None,
-                    None,
                     Some(error_kind),
                     None,
                     deps.clock.now(),
@@ -190,10 +187,8 @@ pub(super) async fn execute_dsl_task_state(
                 TaskStatus::Failed,
                 error_kind.as_db_str(),
                 message,
-                CostUsd::ZERO,
                 0,
                 deps.clock.now(),
-                Vec::new(),
             )
             .await;
         }
@@ -302,6 +297,9 @@ pub(super) async fn execute_dsl_task_state(
         Some(herr) => Err(herr),
         None => deps.harness.execute(req, deadline, exec_cancel).await,
     };
+    // Debit before the lease check: spend counts even if this worker lost
+    // the right to commit the outcome.
+    let spend = record_spend(deps, &attempt, &outcome_res).await;
     if heartbeater.stop_and_check_lost().await {
         warn!(
             run_id = %run_id,
@@ -310,6 +308,8 @@ pub(super) async fn execute_dsl_task_state(
         );
         return Ok(());
     }
+
+    spend?;
 
     let finished_at = deps.clock.now();
     // Round up so sub-second executions still consume active time; the
@@ -330,7 +330,6 @@ pub(super) async fn execute_dsl_task_state(
                     claimed.lease_epoch,
                     AttemptStatus::Completed,
                     Some(outcome.exit_code),
-                    outcome.cost_usd,
                     None,
                     outcome.llm_provider_id,
                     finished_at,
@@ -371,6 +370,26 @@ pub(super) async fn execute_dsl_task_state(
         }
     }
 }
+/// Persists whatever spend the harness observed, on success or failure.
+async fn record_spend(
+    deps: &WorkerDeps,
+    attempt: &TaskAttempt,
+    outcome: &Result<TaskOutcome, HarnessError>,
+) -> Result<(), StoreError> {
+    let (cost_usd, llm_debits) = match outcome {
+        Ok(outcome) => (outcome.cost_usd, outcome.llm_provider_costs.as_slice()),
+        Err(herr) => (herr.observed_cost_usd(), herr.observed_llm_debits()),
+    };
+    deps.store
+        .record_attempt_spend(
+            attempt.id,
+            cost_usd.unwrap_or(CostUsd::ZERO),
+            llm_debits,
+            deps.clock.now(),
+        )
+        .await
+}
+
 /// Clamps the configured step timeout to the remaining wall-clock and
 /// active-seconds budgets so one task cannot overshoot its run by up to
 /// the full step timeout.

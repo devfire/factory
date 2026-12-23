@@ -2,7 +2,9 @@
 
 use chrono::{TimeZone, Utc};
 use factory_core::error::StoreError;
-use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, StateName, WorkerId};
+use factory_core::ids::{
+    ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
+};
 use factory_core::model::{
     ApprovalBinding, ApprovalDecision, CostUsd, CreateRunRequest, RunLimits, RunStatus,
     RunWorkflowSource, TaskStatus,
@@ -79,9 +81,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
-                cost_delta_usd: CostUsd::ZERO,
                 active_seconds_delta: 1,
-                llm_debits: Vec::new(),
                 next: NextRunAction::FinishRun {
                     status: RunStatus::Succeeded,
                 },
@@ -123,9 +123,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
-                cost_delta_usd: CostUsd::ZERO,
                 active_seconds_delta: 1,
-                llm_debits: Vec::new(),
                 next: NextRunAction::WaitForApproval {
                     state_name: StateName::parse("WaitForApproval").unwrap(),
                     binding: ApprovalBinding {
@@ -204,9 +202,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 output_json: serde_json::json!({}),
                 output_revision: None,
                 artifacts: Vec::new(),
-                cost_delta_usd: CostUsd::ZERO,
                 active_seconds_delta: 1,
-                llm_debits: Vec::new(),
                 next: NextRunAction::ScheduleTask {
                     state_name: StateName::parse("Publish").unwrap(),
                     idempotency_policy:
@@ -273,6 +269,20 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
         .await
         .unwrap()
         .unwrap();
+    let attempt = store
+        .record_attempt_started(
+            c1.task.id,
+            &w1,
+            c1.lease_epoch,
+            &ExternalExecutionId::fresh(),
+            t0,
+        )
+        .await
+        .unwrap();
+    store
+        .record_attempt_spend(attempt.id, cost, &[], t0)
+        .await
+        .unwrap();
     store
         .schedule_retry_fenced(
             ScheduleRetryTransition {
@@ -286,9 +296,7 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
                 error_code: "HarnessError".to_owned(),
                 message: "boom".to_owned().into(),
                 artifacts: Vec::new(),
-                cost_delta_usd: cost,
                 active_seconds_delta: 5,
-                llm_debits: Vec::new(),
             },
             t0,
         )
@@ -316,6 +324,20 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
         .unwrap()
         .unwrap();
     assert_eq!(c2.task.run_id, run2.id);
+    let attempt = store
+        .record_attempt_started(
+            c2.task.id,
+            &w1,
+            c2.lease_epoch,
+            &ExternalExecutionId::fresh(),
+            t0,
+        )
+        .await
+        .unwrap();
+    store
+        .record_attempt_spend(attempt.id, cost, &[], t0)
+        .await
+        .unwrap();
     store
         .fail_task_fenced(
             FailTaskTransition {
@@ -329,9 +351,7 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
                 error_code: "WorkerShutdown".to_owned(),
                 message: "shut down mid-task".to_owned().into(),
                 artifacts: Vec::new(),
-                cost_delta_usd: cost,
                 active_seconds_delta: 7,
-                llm_debits: Vec::new(),
             },
             t0,
         )
@@ -343,6 +363,7 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
     );
     assert_eq!(after_ou.transitions_count, 0);
     assert_eq!(after_ou.active_seconds, 7);
+    assert_eq!(after_ou.cost_usd, cost);
     let tasks2 = store.list_tasks(&auth, run2.id).await.unwrap();
     assert!(
         tasks2

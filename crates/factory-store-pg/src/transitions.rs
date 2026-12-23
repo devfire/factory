@@ -21,23 +21,17 @@ use crate::mapping::{RunBudgetsRow, encode_run_status};
 pub(crate) struct RunMetricsDelta {
     pub(crate) run_id: RunId,
     pub(crate) active_seconds_delta: i64,
-    pub(crate) cost_delta_usd: CostUsd,
     /// Whether this delta is a budgeted state transition (`complete_task`).
     /// Fail/retry debits spend and active time without consuming the
     /// `max_transitions` budget or inflating `transitions_count`.
     pub(crate) count_transition: bool,
-    /// Per-connection known spend debited to `llm_providers` in this
-    /// same transaction (issue #52 Phase 2).
-    pub(crate) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 impl RunMetricsDelta {
     pub(crate) fn try_new(
         run_id: RunId,
         active_seconds_delta: u64,
-        cost_delta_usd: CostUsd,
         count_transition: bool,
-        llm_debits: Vec<(uuid::Uuid, CostUsd)>,
     ) -> Result<Self, StoreError> {
         let active_seconds_delta =
             i64::try_from(active_seconds_delta).map_err(|_| StoreError::InvalidTransition {
@@ -46,9 +40,7 @@ impl RunMetricsDelta {
         Ok(Self {
             run_id,
             active_seconds_delta,
-            cost_delta_usd,
             count_transition,
-            llm_debits,
         })
     }
 }
@@ -136,13 +128,7 @@ impl PgStore {
         )
         .await?;
 
-        let metrics = RunMetricsDelta::try_new(
-            run_id,
-            transition.active_seconds_delta,
-            transition.cost_delta_usd,
-            true,
-            transition.llm_debits.clone(),
-        )?;
+        let metrics = RunMetricsDelta::try_new(run_id, transition.active_seconds_delta, true)?;
         let budgets = apply_run_metrics_tx(&mut tx, &metrics, now).await?;
         let has_more_work = matches!(
             transition.next,
@@ -254,60 +240,19 @@ pub(crate) async fn apply_run_metrics_tx(
 ) -> Result<UpdatedRunBudgets, StoreError> {
     let row = sqlx::query_as::<_, RunBudgetsRow>(
         "UPDATE workflow_runs \
-         SET transitions_count = transitions_count + (CASE WHEN $4 THEN 1 ELSE 0 END), \
+         SET transitions_count = transitions_count + (CASE WHEN $3 THEN 1 ELSE 0 END), \
              active_seconds = active_seconds + $1, \
-             cost_usd = cost_usd + $2, updated_at = $3 \
-         WHERE id = $5 \
+             updated_at = $2 \
+         WHERE id = $4 \
          RETURNING limits_json, active_seconds, cost_usd",
     )
     .bind(metrics.active_seconds_delta)
-    .bind(metrics.cost_delta_usd.as_micros())
     .bind(now)
     .bind(metrics.count_transition)
     .bind(metrics.run_id.as_uuid())
     .fetch_one(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-
-    // Spend-ceiling ledger (issue #52 Phase 2): debit each pinned
-    // connection's known cost atomically with the run debit above.
-    // Sort by `connection_id` and aggregate duplicates first, so
-    // concurrent completions cannot deadlock on `(A, B)` vs `(B, A)`
-    // `llm_providers` row locks (and a repeated connection is debited
-    // in a single UPDATE).
-    let mut debits: Vec<(uuid::Uuid, CostUsd)> = metrics
-        .llm_debits
-        .iter()
-        .copied()
-        .filter(|(_, cost)| !cost.is_zero())
-        .collect();
-    debits.sort_by_key(|(connection_id, _)| *connection_id);
-    let mut aggregated: Vec<(uuid::Uuid, CostUsd)> = Vec::with_capacity(debits.len());
-    for (connection_id, cost) in debits {
-        if let Some((last_id, total)) = aggregated.last_mut()
-            && *last_id == connection_id
-        {
-            *total = total.checked_add(cost).ok_or_else(|| StoreError::Backend {
-                message: format!("llm debit overflow for connection {connection_id}"),
-                source: None,
-            })?;
-        } else {
-            aggregated.push((connection_id, cost));
-        }
-    }
-    for (connection_id, cost) in &aggregated {
-        sqlx::query(
-            "UPDATE llm_providers \
-             SET spent_micros_usd = spent_micros_usd + $1, updated_at = $3 \
-             WHERE id = $2",
-        )
-        .bind(cost.as_micros())
-        .bind(connection_id)
-        .bind(now)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
-    }
 
     let limits: RunLimits =
         serde_json::from_value(row.limits_json).map_err(|e| StoreError::Decode {

@@ -1,177 +1,25 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
-use factory_core::error::{HarnessError, HarnessErrorKind, StoreError};
+use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+use factory_core::error::StoreError;
 use factory_core::ids::{IdempotencyKey, WorkerId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, HarnessCommand, HarnessRequest,
-    RetryPolicy, RunLimits, RunStatus, RunWorkflowSource, TaskOutcome, TaskStatus,
+    ApprovalDecision, ApprovalStatus, CostUsd, RetryPolicy, RunLimits, RunStatus, TaskStatus,
 };
-use factory_core::ports::{ArtifactStore, Clock, HarnessRunner, RunStore};
+use factory_core::ports::{ArtifactStore, Clock, RunStore};
 use factory_core::worker::{Worker, WorkerConfig};
 use factory_store_pg::PgStore;
 
-/// Seeded legacy-tenant auth: inserts the user row the actor FKs require.
-async fn test_auth(store: &PgStore) -> factory_core::identity::AuthContext {
-    let user_id = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO users (id, created_at) VALUES ($1, now())")
-        .bind(user_id)
-        .execute(store.pool())
-        .await
-        .unwrap();
-    factory_core::identity::AuthContext {
-        user_id,
-        tenant_id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
-        tenant_slug: "legacy".to_owned(),
-        role: factory_core::identity::TenantRole::Owner,
-        login: "alice".to_owned(),
-    }
-}
+mod common;
+mod worker_support;
+
+use common::test_auth;
+use worker_support::{MovableClock, StubHarness, StubMode, base_req};
+
 use sqlx::PgPool;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio_util::sync::CancellationToken;
-
-struct MovableClock(Arc<Mutex<DateTime<Utc>>>);
-impl MovableClock {
-    fn at(ts: DateTime<Utc>) -> (Arc<Self>, Arc<Mutex<DateTime<Utc>>>) {
-        let cell = Arc::new(Mutex::new(ts));
-        (Arc::new(Self(Arc::clone(&cell))), cell)
-    }
-}
-impl Clock for MovableClock {
-    fn now(&self) -> DateTime<Utc> {
-        *self.0.lock().unwrap()
-    }
-}
-
-enum StubMode {
-    Succeed,
-    FailOnceTimeout(AtomicBool),
-    ExitCode(i32),
-    ExpireLeaseOnce {
-        fired: AtomicBool,
-        store: Arc<PgStore>,
-        clock_cell: Arc<Mutex<DateTime<Utc>>>,
-    },
-    Budgeted {
-        cost_usd: CostUsd,
-        advance_secs: i64,
-        clock_cell: Arc<Mutex<DateTime<Utc>>>,
-    },
-}
-
-struct StubHarness {
-    mode: StubMode,
-    seen_prompts: Mutex<Vec<String>>,
-}
-
-impl StubHarness {
-    fn new(mode: StubMode) -> Self {
-        Self {
-            mode,
-            seen_prompts: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-#[async_trait]
-impl HarnessRunner for StubHarness {
-    async fn execute(
-        &self,
-        req: HarnessRequest,
-        _deadline: Instant,
-        _cancel: CancellationToken,
-    ) -> Result<TaskOutcome, HarnessError> {
-        if let HarnessCommand::OmpYolo { ref prompt, .. } = req.command {
-            self.seen_prompts.lock().unwrap().push(prompt.clone());
-        }
-        let mut cost_usd = CostUsd::try_from_micros(100_000).unwrap();
-        let exit_code = match &self.mode {
-            StubMode::Succeed => 0,
-            StubMode::FailOnceTimeout(failed) => {
-                if !failed.swap(true, Ordering::SeqCst) {
-                    return Err(HarnessError::new(HarnessErrorKind::Timeout)
-                        .with_observed_cost(Some(CostUsd::try_from_micros(40_000).unwrap())));
-                }
-                0
-            }
-            StubMode::ExitCode(code) => *code,
-            StubMode::ExpireLeaseOnce {
-                fired,
-                store,
-                clock_cell,
-            } => {
-                if !fired.swap(true, Ordering::SeqCst) {
-                    let expired_at = {
-                        let mut ts = clock_cell.lock().unwrap();
-                        *ts += ChronoDuration::seconds(120);
-                        *ts
-                    };
-                    let report = store.sweep_maintenance(expired_at, 50).await.unwrap();
-                    assert_eq!(report.reclaimed_ready, 1);
-                }
-                0
-            }
-            StubMode::Budgeted {
-                cost_usd: c,
-                advance_secs,
-                clock_cell,
-            } => {
-                cost_usd = *c;
-                if *advance_secs > 0 {
-                    *clock_cell.lock().unwrap() += ChronoDuration::seconds(*advance_secs);
-                }
-                0
-            }
-        };
-        let collected_artifacts = req
-            .expected_output_artifacts
-            .into_iter()
-            .map(|p| (p, b"# Plan v1\nDo the work".to_vec()))
-            .collect();
-        Ok(TaskOutcome {
-            exit_code,
-            stdout: "ok".to_owned(),
-            stderr: if exit_code == 0 {
-                String::new()
-            } else {
-                "failed".to_owned()
-            },
-            cost_usd: Some(cost_usd),
-            structured_output: None,
-            collected_artifacts,
-            change_request_url: None,
-            published_revision: req.publish_revision_ref.map(|revision_ref| {
-                factory_core::model::PublishedRevision {
-                    revision_ref,
-                    commit: factory_core::ids::CommitSha::parse(&"d".repeat(40)).unwrap(),
-                }
-            }),
-            llm_provider_costs: Vec::new(),
-            llm_provider_id: None,
-        })
-    }
-}
-
-fn base_req(workflow_name: &str, workflow_yaml: &str) -> CreateRunRequest {
-    CreateRunRequest {
-        workflow: RunWorkflowSource::Inline {
-            workflow_name: workflow_name.to_owned(),
-            workflow_yaml: workflow_yaml.to_owned(),
-        },
-        repo_url: "/tmp/repo".to_owned(),
-        base_commit_sha: factory_core::ids::CommitSha::parse(
-            "abc1234000000000000000000000000000000000",
-        )
-        .unwrap(),
-        prompt: "Add a health endpoint".to_owned(),
-        verify_command: vec!["cargo".to_owned(), "test".to_owned()],
-        limits: RunLimits::default(),
-    }
-}
 
 #[sqlx::test(migrations = "./migrations")]
 async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
@@ -311,45 +159,7 @@ async fn transient_timeout_retries_and_sweep_promotes(pool: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn custom_dsl_pass_choice_catch_and_succeed(pool: PgPool) {
-    let yaml = r#"
-version: "1"
-name: custom-routing
-default_max_output_bytes: 4194304
-start_at: Seed
-states:
-  Seed:
-    type: pass
-    result:
-      mode: fast
-    next: Route
-  Route:
-    type: choice
-    choices:
-      - condition:
-          string_equals:
-            variable: $.mode
-            value: fast
-        next: RunCheck
-    default: GiveUp
-  RunCheck:
-    type: task
-    action:
-      kind: command
-      argv: ["false"]
-      workspace: read_only
-      network: disabled
-    catch:
-      - error_equals:
-          - NonZeroExitCode
-        next: Recovered
-    next: GiveUp
-  Recovered:
-    type: succeed
-  GiveUp:
-    type: fail
-    error_code: UnexpectedBranch
-    cause: "should not have reached GiveUp"
-"#;
+    let yaml = include_str!("fixtures/custom-routing.yaml");
 
     let store = Arc::new(PgStore::new(pool));
     let auth = test_auth(&store).await;
@@ -456,6 +266,11 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
         .unwrap();
     assert_eq!(approval.binding.plan_artifact_id, plan.id);
     assert_eq!(approval.binding.plan_sha256, plan.sha256);
+    // The attempt that lost its lease is billed alongside the retry.
+    assert_eq!(
+        store.get_run(&auth, run.id).await.unwrap().cost_usd,
+        CostUsd::try_from_micros(200_000).unwrap()
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

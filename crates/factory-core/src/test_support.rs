@@ -169,6 +169,14 @@ define_stub_trait! {
             now: DateTime<Utc>,
         ) -> Result<TaskAttempt, StoreError>;
 
+        async fn record_attempt_spend(
+            &self,
+            attempt_id: AttemptId,
+            cost_usd: CostUsd,
+            llm_debits: &[(uuid::Uuid, CostUsd)],
+            now: DateTime<Utc>,
+        ) -> Result<(), StoreError>;
+
         #[allow(clippy::too_many_arguments)]
         async fn record_attempt_finished(
             &self,
@@ -178,7 +186,6 @@ define_stub_trait! {
             lease_epoch: LeaseEpoch,
             status: AttemptStatus,
             exit_code: Option<i32>,
-            cost_usd: Option<CostUsd>,
             error_kind: Option<AttemptErrorKind>,
             llm_provider_id: Option<uuid::Uuid>,
             now: DateTime<Utc>,

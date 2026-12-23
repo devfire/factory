@@ -4,7 +4,7 @@ use super::outcome::TaskCompletion;
 use super::task_exec;
 use crate::dsl_exec;
 use crate::error::StoreError;
-use crate::model::{ClaimedTask, CostUsd, RunStatus, TaskStatus};
+use crate::model::{ClaimedTask, RunStatus, TaskStatus};
 use crate::ports::NextRunAction;
 use chrono::{DateTime, Utc};
 use factory_dsl::{ChoiceState, PassState, StateDef, WaitForApprovalState, WorkflowDef};
@@ -26,10 +26,8 @@ pub(super) async fn execute_claimed_task(
             TaskStatus::Failed,
             "BudgetExceeded",
             reason,
-            CostUsd::ZERO,
             0,
             deps.clock.now(),
-            Vec::new(),
         )
         .await;
     }
@@ -43,10 +41,8 @@ pub(super) async fn execute_claimed_task(
                 TaskStatus::Failed,
                 "InvalidWorkflow",
                 err.to_string(),
-                CostUsd::ZERO,
                 0,
                 deps.clock.now(),
-                Vec::new(),
             )
             .await;
         }
@@ -59,10 +55,8 @@ pub(super) async fn execute_claimed_task(
             TaskStatus::Failed,
             "UnknownState",
             format!("unsupported state `{state_name}`"),
-            CostUsd::ZERO,
             0,
             deps.clock.now(),
-            Vec::new(),
         )
         .await;
     };
@@ -84,9 +78,7 @@ pub(super) async fn execute_claimed_task(
                     output_json: claimed.task.input_json.clone(),
                     output_revision: None,
                     artifacts: Vec::new(),
-                    cost_delta_usd: CostUsd::ZERO,
                     active_seconds_delta: 0,
-                    llm_debits: Vec::new(),
                     next: NextRunAction::FinishRun {
                         status: RunStatus::Succeeded,
                     },
@@ -102,10 +94,8 @@ pub(super) async fn execute_claimed_task(
                 TaskStatus::Failed,
                 &fail.error_code,
                 fail.cause.clone(),
-                CostUsd::ZERO,
                 0,
                 deps.clock.now(),
-                Vec::new(),
             )
             .await
         }
@@ -178,11 +168,9 @@ async fn execute_pass_state(
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
                 claimed,
-                CostUsd::ZERO,
                 0,
                 deps.clock.now(),
                 err,
-                Vec::new(),
             )
             .await;
         }
@@ -194,9 +182,7 @@ async fn execute_pass_state(
             output_json,
             output_revision: None,
             artifacts: Vec::new(),
-            cost_delta_usd: CostUsd::ZERO,
             active_seconds_delta: 0,
-            llm_debits: Vec::new(),
             next,
         },
         deps.clock.now(),
@@ -241,11 +227,9 @@ async fn execute_choice_state(
                     return fail_claimed_on_permanent(
                         deps.store.as_ref(),
                         claimed,
-                        CostUsd::ZERO,
                         0,
                         deps.clock.now(),
                         err,
-                        Vec::new(),
                     )
                     .await;
                 }
@@ -257,9 +241,7 @@ async fn execute_choice_state(
                     output_json: serde_json::json!({ "chosen": target }),
                     output_revision: None,
                     artifacts: Vec::new(),
-                    cost_delta_usd: CostUsd::ZERO,
                     active_seconds_delta: 0,
-                    llm_debits: Vec::new(),
                     next,
                 },
                 deps.clock.now(),
@@ -273,10 +255,8 @@ async fn execute_choice_state(
                 TaskStatus::Failed,
                 "NoMatchingChoice",
                 err.to_string(),
-                CostUsd::ZERO,
                 0,
                 deps.clock.now(),
-                Vec::new(),
             )
             .await
         }
@@ -302,11 +282,9 @@ async fn execute_wait_for_approval_state(
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
                 claimed,
-                CostUsd::ZERO,
                 0,
                 deps.clock.now(),
                 err,
-                Vec::new(),
             )
             .await;
         }
@@ -318,9 +296,7 @@ async fn execute_wait_for_approval_state(
             output_json: serde_json::json!({}),
             output_revision: None,
             artifacts: Vec::new(),
-            cost_delta_usd: CostUsd::ZERO,
             active_seconds_delta: 0,
-            llm_debits: Vec::new(),
             next,
         },
         deps.clock.now(),
@@ -331,7 +307,7 @@ async fn execute_wait_for_approval_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::RunLimits;
+    use crate::model::{CostUsd, RunLimits};
     use crate::test_support::test_claimed_task;
     use chrono::Utc;
 

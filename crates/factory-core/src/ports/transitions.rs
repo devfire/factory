@@ -5,7 +5,7 @@ use crate::ids::{
     ArtifactId, LeaseEpoch, RelativeArtifactPath, RevisionId, RunId, Sha256Hex, StateName, TaskId,
     WorkerId,
 };
-use crate::model::{ApprovalBinding, Artifact, CostUsd, MAX_ARTIFACT_BYTES, RunStatus, TaskStatus};
+use crate::model::{ApprovalBinding, Artifact, MAX_ARTIFACT_BYTES, RunStatus, TaskStatus};
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
@@ -53,13 +53,8 @@ pub struct CompleteTaskTransition {
     pub output_json: serde_json::Value,
     pub output_revision: Option<NewWorkspaceRevision>,
     pub artifacts: Vec<NewArtifact>,
-    pub cost_delta_usd: CostUsd,
     pub active_seconds_delta: u64,
     pub next: NextRunAction,
-    /// Per-connection known spend (issue #52 Phase 2) debited to
-    /// `llm_providers.spent_micros_usd` in the same transaction as the
-    /// run-cost debit. Empty for non-LLM tasks and env-global spend.
-    pub llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 /// Validated, pre-hashed artifact staged for atomic persistence during task completion.
@@ -167,14 +162,9 @@ pub struct FailTaskTransition {
     pub artifacts: Vec<NewArtifact>,
     /// Spend observed before the failure; debited from the run so a
     /// failed attempt is not free.
-    pub cost_delta_usd: CostUsd,
     /// Active harness time before the failure, in whole seconds (rounded
     /// up); charged against the run so it cannot be evaded by failing.
     pub active_seconds_delta: u64,
-    /// Per-connection known spend debited alongside the run debit
-    /// (issue #52 Phase 2); empty on the harness-error path, whose
-    /// observed cost carries no per-provider breakdown.
-    pub llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 /// Parameters for atomically scheduling a fenced retry with persisted `next_run_at`.
@@ -188,13 +178,9 @@ pub struct ScheduleRetryTransition {
     pub artifacts: Vec<NewArtifact>,
     /// Spend observed before the failure; debited from the run so a
     /// retried attempt is not free.
-    pub cost_delta_usd: CostUsd,
     /// Active harness time before the failure, in whole seconds (rounded
     /// up); charged against the run so retries consume `max_active_seconds`.
     pub active_seconds_delta: u64,
-    /// Per-connection known spend debited alongside the run debit
-    /// (issue #83); empty for env-global spend and pre-proxy failures.
-    pub llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 }
 
 /// Counts of state transitions performed during a lock-free maintenance sweep.
