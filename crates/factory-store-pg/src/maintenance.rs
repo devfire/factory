@@ -81,6 +81,8 @@ impl PgStore {
 
     /// 1. Reclaim expired running leases (`SKIP LOCKED` across active-active replicas).
     ///
+    /// Expiry is judged by the database clock; `now` only stamps the records.
+    ///
     /// Rows are re-ordered by `(run_id, id)` before acquiring
     /// `workflow_runs` locks (via `push_event_tx` / `set_run_status_tx`),
     /// so concurrent sweeps cannot deadlock on run locks in timestamp
@@ -115,10 +117,9 @@ impl PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut expired = sqlx::query_as::<_, ExpiredLeaseRow>(
             "SELECT id, run_id, idempotency_policy FROM workflow_tasks \
-             WHERE status = 'running' AND lease_expires_at <= $1 \
-             ORDER BY lease_expires_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
+             WHERE status = 'running' AND lease_expires_at <= NOW() \
+             ORDER BY lease_expires_at ASC FOR UPDATE SKIP LOCKED LIMIT $1",
         )
-        .bind(now)
         .bind(limit)
         .fetch_all(&mut *tx)
         .await

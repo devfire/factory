@@ -129,7 +129,6 @@ impl StubRunStore for InMemoryLoopStore {
         _: &WorkerId,
         _: LeaseEpoch,
         _: Duration,
-        _: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         Ok(())
     }

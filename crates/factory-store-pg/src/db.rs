@@ -100,6 +100,14 @@ pub(crate) fn checked_deadline(
         })
 }
 
+/// `ttl` for `NOW() + $n * INTERVAL '1 microsecond'`. Lease expiry is written
+/// and judged on the database clock only.
+pub(crate) fn lease_ttl_micros(ttl: std::time::Duration) -> Result<i64, StoreError> {
+    i64::try_from(ttl.as_micros()).map_err(|_| StoreError::InvalidTransition {
+        reason: format!("lease duration out of range: {ttl:?}"),
+    })
+}
+
 pub(crate) fn fingerprint_json<T: Serialize>(value: &T) -> Result<Sha256Hex, StoreError> {
     let bytes = serde_json::to_vec(value).map_err(|e| StoreError::Backend {
         message: format!("fingerprint serialization failed: {e}"),

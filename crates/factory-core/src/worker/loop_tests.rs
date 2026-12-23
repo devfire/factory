@@ -124,7 +124,6 @@ impl StubRunStore for FlakyStore {
         _: &WorkerId,
         _: LeaseEpoch,
         _: Duration,
-        _: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         Ok(())
     }

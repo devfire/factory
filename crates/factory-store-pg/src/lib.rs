@@ -175,9 +175,8 @@ impl RunStore for PgStore {
         lease_owner: &WorkerId,
         lease_epoch: LeaseEpoch,
         lease_ttl: Duration,
-        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.renew_lease_impl(task_id, lease_owner, lease_epoch, lease_ttl, now)
+        self.renew_lease_impl(task_id, lease_owner, lease_epoch, lease_ttl)
             .await
     }
 

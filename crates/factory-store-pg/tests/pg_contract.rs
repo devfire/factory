@@ -17,7 +17,7 @@ use factory_store_pg::PgStore;
 
 mod common;
 
-use common::test_auth;
+use common::{expire_leases, test_auth};
 use sqlx::PgPool;
 use std::time::Duration;
 
@@ -278,6 +278,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
         .unwrap();
 
     // Lease expires and is reclaimed: attempt flips to `lease_expired`.
+    expire_leases(&store).await;
     store
         .sweep_maintenance(t0 + chrono::Duration::seconds(31), 50)
         .await

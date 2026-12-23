@@ -17,7 +17,7 @@ use factory_store_pg::PgStore;
 
 mod common;
 
-use common::test_auth;
+use common::{expire_leases, test_auth};
 use sqlx::PgPool;
 use std::time::Duration;
 
@@ -60,6 +60,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
         .unwrap()
         .unwrap();
     let t1 = t0 + chrono::Duration::seconds(31);
+    expire_leases(&store).await;
     assert_eq!(
         store
             .sweep_maintenance(t1, 50)
@@ -220,6 +221,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
         .await
         .unwrap()
         .unwrap();
+    expire_leases(&store).await;
     let report = store
         .sweep_maintenance(t1 + chrono::Duration::seconds(31), 50)
         .await

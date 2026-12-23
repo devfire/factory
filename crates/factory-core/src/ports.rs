@@ -120,7 +120,8 @@ pub trait RunStore: Send + Sync + 'static {
     }
 
     /// Atomically claims the next `Ready` task using `FOR UPDATE SKIP LOCKED`,
-    /// incrementing `lease_epoch` and setting `lease_expires_at`.
+    /// incrementing `lease_epoch` and setting `lease_expires_at`. The expiry
+    /// comes from the store's clock, never `now`, so worker skew cannot move it.
     async fn claim_next_task(
         &self,
         worker_id: &WorkerId,
@@ -135,7 +136,6 @@ pub trait RunStore: Send + Sync + 'static {
         lease_owner: &WorkerId,
         lease_epoch: LeaseEpoch,
         lease_ttl: Duration,
-        now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
     /// Persists execution intent before launching an external harness.

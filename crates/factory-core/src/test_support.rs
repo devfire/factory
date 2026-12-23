@@ -148,7 +148,6 @@ define_stub_trait! {
             lease_owner: &WorkerId,
             lease_epoch: LeaseEpoch,
             lease_ttl: Duration,
-            now: DateTime<Utc>,
         ) -> Result<(), StoreError>;
 
         async fn record_attempt_skills(

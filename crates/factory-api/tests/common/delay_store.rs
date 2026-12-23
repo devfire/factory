@@ -55,10 +55,9 @@ impl RunStore for DelayStore {
         lease_owner: &WorkerId,
         lease_epoch: LeaseEpoch,
         lease_ttl: Duration,
-        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         self.inner
-            .renew_lease(task_id, lease_owner, lease_epoch, lease_ttl, now)
+            .renew_lease(task_id, lease_owner, lease_epoch, lease_ttl)
             .await
     }
     async fn record_attempt_started(
