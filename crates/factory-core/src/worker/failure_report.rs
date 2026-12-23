@@ -1,14 +1,13 @@
 use crate::error::DomainError;
 use crate::ids::RelativeArtifactPath;
 use crate::model::{ClaimedTask, HarnessCommand};
-use crate::ports::NewArtifact;
+use crate::ports::{FailureMessage, NewArtifact};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
 /// Maximum byte length of `stdout_excerpt` or `stderr_excerpt` stored inside a
 /// structured catch failure report artifact (8 KiB each).
 pub const MAX_FAILURE_EXCERPT_BYTES: usize = 8 * 1024;
-const MAX_FAILURE_MESSAGE_BYTES: usize = 2 * 1024;
 
 /// Effective command argv and environment executed by a `Command` task,
 /// captured before handing the [`crate::model::HarnessRequest`] to the harness.
@@ -81,8 +80,6 @@ pub(super) fn build_failure_artifact(
     let (stderr_excerpt, stderr_truncated) = evidence.map_or(("", false), |e| {
         tail_utf8_excerpt(e.stderr, MAX_FAILURE_EXCERPT_BYTES)
     });
-    let bounded_message = head_utf8_excerpt(message, MAX_FAILURE_MESSAGE_BYTES);
-
     let report = FailureReport {
         state_name: claimed.task.state_name.as_str(),
         task_id: claimed.task.id.to_string(),
@@ -95,7 +92,7 @@ pub(super) fn build_failure_artifact(
         stdout_truncated,
         stderr_excerpt,
         stderr_truncated,
-        message: bounded_message,
+        message,
     };
 
     let body = serde_json::to_vec_pretty(&report).map_err(|err| DomainError::InvalidWorkflow {
@@ -113,10 +110,7 @@ pub(super) fn build_catch_output_payload(
 ) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert("error_code".to_owned(), serde_json::json!(error_code));
-    obj.insert(
-        "message".to_owned(),
-        serde_json::json!(head_utf8_excerpt(message, MAX_FAILURE_MESSAGE_BYTES)),
-    );
+    obj.insert("message".to_owned(), serde_json::json!(message));
     obj.insert("caught_from".to_owned(), serde_json::json!(state_name));
     if !artifacts.is_empty() {
         let refs = artifacts
@@ -136,6 +130,41 @@ pub(super) fn build_catch_output_payload(
     serde_json::Value::Object(obj)
 }
 
+/// Builds the failure message for a non-zero exit, keeping the tail of
+/// `stderr` (where the error usually is). When `stderr` does not fit, the whole
+/// stream is also returned as a downloadable log artifact.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] if the log exceeds [`crate::model::MAX_ARTIFACT_BYTES`].
+pub(super) fn exit_failure(
+    claimed: &ClaimedTask,
+    attempt_number: u32,
+    exit_code: i32,
+    stderr: &str,
+) -> Result<(FailureMessage, Option<NewArtifact>), DomainError> {
+    let header = format!(
+        "step `{}` exited with code {exit_code}: ",
+        claimed.task.state_name
+    );
+    let budget = FailureMessage::MAX_BYTES.saturating_sub(header.len());
+    let (tail, truncated) = tail_utf8_excerpt(stderr, budget);
+    let log = if truncated {
+        let path = format!(
+            "logs/{}-attempt-{attempt_number}.stderr.log",
+            claimed.task.id
+        );
+        Some(NewArtifact::new(
+            RelativeArtifactPath::parse(&path)?,
+            "text/plain; charset=utf-8",
+            stderr.as_bytes().to_vec(),
+        )?)
+    } else {
+        None
+    };
+    Ok((format!("{header}{tail}").into(), log))
+}
+
 /// Returns the tail of `s` fitting within `max_bytes` on a UTF-8 char boundary,
 /// plus a flag indicating whether leading bytes were omitted.
 fn tail_utf8_excerpt(s: &str, max_bytes: usize) -> (&str, bool) {
@@ -147,17 +176,6 @@ fn tail_utf8_excerpt(s: &str, max_bytes: usize) -> (&str, bool) {
         start += 1;
     }
     (s.get(start..).unwrap_or_default(), true)
-}
-
-fn head_utf8_excerpt(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.get(..end).unwrap_or_default()
 }
 
 #[cfg(test)]

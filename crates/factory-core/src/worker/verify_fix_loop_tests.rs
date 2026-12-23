@@ -9,7 +9,9 @@ use crate::model::{
     HarnessCommand, HarnessRequest, IdempotencyPolicy, RunLimits, RunStatus, TaskAttempt,
     TaskOutcome, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
-use crate::ports::{CompleteTaskTransition, FailTaskTransition, HarnessRunner, NextRunAction};
+use crate::ports::{
+    CompleteTaskTransition, FailTaskTransition, FailureMessage, HarnessRunner, NextRunAction,
+};
 use crate::test_support::{FixedClock, StubArtifactStore, StubRunStore};
 use crate::worker::{Worker, WorkerConfig};
 use async_trait::async_trait;
@@ -274,9 +276,12 @@ impl StubRunStore for InMemoryLoopStore {
         let mut s = self.state.lock().unwrap();
         s.run.status = RunStatus::Failed {
             error_code: transition.error_code.clone(),
-            message: transition.message.clone(),
+            message: transition.message.as_str().to_owned(),
         };
-        s.failed_error = Some((transition.error_code, transition.message));
+        s.failed_error = Some((
+            transition.error_code,
+            transition.message.as_str().to_owned(),
+        ));
         Ok(())
     }
 }
@@ -337,7 +342,7 @@ impl HarnessRunner for VerifyFixHarness {
                     return Ok(TaskOutcome {
                         exit_code: 1,
                         stdout: "test_foo ... FAIL\n".to_owned(),
-                        stderr: "AssertionError: expected 42, got 0\n".to_owned(),
+                        stderr: "noise\n".repeat(1_000) + "AssertionError: expected 42, got 0\n",
                         cost_usd: None,
                         structured_output: None,
                         collected_artifacts: Vec::new(),
@@ -442,6 +447,13 @@ async fn verify_failure_routes_to_implement_fix_then_passes_and_publishes() {
             .as_str()
             .unwrap()
             .contains("AssertionError: expected 42, got 0")
+    );
+    // The message is bounded; the whole stderr stays downloadable.
+    assert!(seen[0].1["message"].as_str().unwrap().len() <= FailureMessage::MAX_BYTES);
+    assert!(
+        s.artifacts
+            .iter()
+            .any(|a| { a.logical_path.as_str().ends_with(".stderr.log") && a.body.len() > 6_000 })
     );
 }
 
