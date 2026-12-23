@@ -2,7 +2,7 @@ use super::capture::CapturedOutput;
 use super::session::ProxySession;
 use super::{cancellable, launch_err};
 use crate::forge::{GitAuth, HttpForgeBroker};
-use crate::git;
+use crate::git::{self, RemoteGuard};
 use crate::path::read_bounded_artifact;
 use crate::proxy::{Provider, reconcile_task_cost, redact_bytes};
 use factory_core::error::HarnessError;
@@ -22,6 +22,7 @@ pub(super) struct PostCapture<'a> {
     pub(super) workspace_dir: &'a Path,
     pub(super) out_dir: &'a Path,
     pub(super) git_auth: Option<&'a GitAuth>,
+    pub(super) remote_guard: &'a RemoteGuard,
     pub(super) deadline: Instant,
     pub(super) cancel: &'a CancellationToken,
     pub(super) forge: Option<&'a HttpForgeBroker>,
@@ -41,6 +42,7 @@ pub(super) async fn finish_after_capture(
         workspace_dir,
         out_dir,
         git_auth,
+        remote_guard,
         deadline,
         cancel,
         forge,
@@ -75,6 +77,7 @@ pub(super) async fn finish_after_capture(
             req,
             captured.exit_code,
             git_auth,
+            remote_guard,
             captured.proxy_cost,
         ),
         deadline,
@@ -140,6 +143,7 @@ pub(super) async fn maybe_publish_worktree(
     req: &HarnessRequest,
     exit_code: i32,
     git_auth: Option<&GitAuth>,
+    remote_guard: &RemoteGuard,
     proxy_cost: Option<CostUsd>,
 ) -> Result<Option<PublishedRevision>, HarnessError> {
     if exit_code != 0 || !matches!(req.workspace_mode, WorkspaceMode::WritableWorktree) {
@@ -154,6 +158,7 @@ pub(super) async fn maybe_publish_worktree(
         target_ref,
         &format!("factory: run {} task {}", req.run_id, req.task_id),
         git_auth,
+        remote_guard,
     )
     .await
     .map_err(|e| e.with_observed_cost(proxy_cost))?;

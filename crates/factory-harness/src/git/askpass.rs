@@ -107,7 +107,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("askpass.sh");
         write_executable_script(&script, ASKPASS_SCRIPT).unwrap();
-        let out = std::process::Command::new(&script)
+        // Run through `sh`: exec'ing a just-written file fails with ETXTBSY
+        // while a parallel test's forked child still holds the write handle.
+        let out = std::process::Command::new("/bin/sh")
+            .arg(&script)
             .args(args)
             .env("FACTORY_GIT_HOST", host)
             .env("FACTORY_GIT_USERNAME", "git-user")

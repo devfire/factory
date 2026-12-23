@@ -1,5 +1,6 @@
 use super::limits::SandboxLimits;
 use crate::forge::HttpForgeBroker;
+use crate::git::RemoteGuard;
 use crate::proxy::{EgressHost, GrantLimits, Provider, ProviderConfig};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +38,9 @@ pub struct BubblewrapConfig {
     /// credentials and change-request creation; workflows requesting a
     /// change request then fail closed.
     pub forge: Option<Arc<HttpForgeBroker>>,
+    /// Which addresses host git may reach for a tenant's `repo_url`. The
+    /// default allows public addresses only.
+    pub remote_guard: RemoteGuard,
     /// Explicit opt-in root of a dedicated, sanitized toolchain/cache tree
     /// bound read-only into `Command` sandboxes (see `toolchain_binds` for
     /// the layout). `None` (the default) binds no host toolchain/cache at
@@ -65,6 +69,7 @@ impl Default for BubblewrapConfig {
             mcp_private_allowlist: Vec::new(),
             proxy_grant_limits: GrantLimits::default(),
             forge: None,
+            remote_guard: RemoteGuard::default(),
             toolchain_dir: None,
             resource_limits: SandboxLimits::default(),
         }
