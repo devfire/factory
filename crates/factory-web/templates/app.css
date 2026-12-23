@@ -1755,3 +1755,26 @@ body:has(dialog[open]) { overflow: hidden; }
 .llm-fact strong { color: var(--ink-secondary); text-transform: capitalize; }
 .llm-fact span { white-space: pre-wrap; overflow-wrap: anywhere; }
 .decision-summary { margin: 0 12px 12px; padding: 12px 14px; border-left: 3px solid var(--cobalt); border-radius: var(--r-sm); background: var(--blue-bg); color: var(--blue-ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* MCP server form */
+.mcp-form-head { padding: 20px 26px 0; display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.mcp-form-title { font-size: 14px; font-weight: 600; color: var(--ink-primary); letter-spacing: -0.01em; }
+.mcp-form-sub { font-size: 12px; color: var(--ink-muted); }
+.mcp-form-body { padding: 18px 26px 22px; display: flex; flex-direction: column; gap: 16px; }
+.mcp-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.mcp-form-row-full { grid-template-columns: 1fr; }
+.mcp-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mcp-field-label { font-size: 12px; font-weight: 500; color: var(--ink-muted); display: flex; align-items: center; gap: 5px; }
+.mcp-field-optional { color: var(--ink-faint); font-size: 11px; font-weight: 400; }
+.mcp-input { width: 100%; height: 36px; background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: var(--r-sm); padding: 0 11px; color: var(--ink-primary); font-family: inherit; font-size: 13px; transition: border-color 150ms ease, box-shadow 150ms ease; }
+.mcp-input::placeholder { color: var(--ink-faint); }
+.mcp-input:hover { border-color: var(--rail); }
+.mcp-input:focus { outline: none; border-color: var(--cobalt); box-shadow: 0 0 0 3px rgba(91, 124, 255, 0.18); }
+.mcp-select-wrap { position: relative; display: flex; align-items: center; }
+.mcp-select { appearance: none; -webkit-appearance: none; padding-right: 32px; cursor: pointer; }
+.mcp-select-chevron { position: absolute; right: 10px; width: 14px; height: 14px; color: var(--ink-muted); pointer-events: none; }
+.mcp-form-foot { padding: 14px 26px; border-top: 1px solid var(--border); background: var(--bg-subtle); display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.mcp-security-note { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 500; color: var(--ink-muted); }
+.mcp-security-note svg { width: 14px; height: 14px; color: var(--teal-ink); flex-shrink: 0; }
+.mcp-submit svg { width: 14px; height: 14px; flex-shrink: 0; }
+@media (max-width: 640px) { .mcp-form-row { grid-template-columns: 1fr; } }

@@ -1,17 +1,65 @@
-      <section class="table-card" aria-label="Add MCP server">
-        <div class="table-toolbar"><div class="detail-sub">Add Remote MCP Server</div></div>
+      <section class="table-card mcp-form-card" aria-label="Add MCP server">
+        <div class="mcp-form-head">
+          <h2 class="mcp-form-title">Add Remote MCP Server</h2>
+          <span class="mcp-form-sub">Remote only — Streamable HTTP or SSE over HTTPS, never local stdio.</span>
+        </div>
         <form method="post" action="/ui/mcp-servers" class="mcp-server-form">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-          <label>Name <input type="text" name="name" required maxlength="64" placeholder="github-mcp" /></label>
-          <label>Transport
-            <select name="transport"><option value="http">http</option><option value="sse">sse</option></select>
-          </label>
-          <label>Endpoint URL <input type="url" name="endpoint_url" required placeholder="https://example.com/mcp" /></label>
-          <label>Auth
-            <select name="auth_mode"><option value="oauth2">oauth2</option><option value="none">none</option></select>
-          </label>
-          <label>OAuth scopes (optional) <input type="text" name="oauth_scopes" placeholder="read" /></label>
-          <label>Operator profile (optional) <input type="text" name="oauth_client_profile" placeholder="github" /></label>
-          <button class="btn btn-primary" type="submit">Add Server</button>
+          <div class="mcp-form-body">
+            <div class="mcp-form-row">
+              <div class="mcp-field">
+                <label class="mcp-field-label" for="mcp-name">Name</label>
+                <input class="mcp-input" id="mcp-name" type="text" name="name" required maxlength="64" placeholder="github-mcp" autocomplete="off" />
+              </div>
+              <div class="mcp-field">
+                <label class="mcp-field-label" for="mcp-transport">Transport</label>
+                <span class="mcp-select-wrap">
+                  <select class="mcp-input mcp-select" id="mcp-transport" name="transport">
+                    <option value="http">http</option>
+                    <option value="sse">sse</option>
+                  </select>
+                  <svg class="mcp-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                </span>
+              </div>
+            </div>
+            <div class="mcp-form-row mcp-form-row-full">
+              <div class="mcp-field">
+                <label class="mcp-field-label" for="mcp-endpoint">Endpoint URL</label>
+                <input class="mcp-input" id="mcp-endpoint" type="url" name="endpoint_url" required placeholder="https://example.com/mcp" autocomplete="off" />
+              </div>
+            </div>
+            <div class="mcp-form-row">
+              <div class="mcp-field">
+                <label class="mcp-field-label" for="mcp-auth">Auth</label>
+                <span class="mcp-select-wrap">
+                  <select class="mcp-input mcp-select" id="mcp-auth" name="auth_mode">
+                    <option value="oauth2">oauth2</option>
+                    <option value="none">none</option>
+                  </select>
+                  <svg class="mcp-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                </span>
+              </div>
+              <div class="mcp-field">
+                <label class="mcp-field-label" for="mcp-scopes">OAuth scopes <span class="mcp-field-optional">(optional)</span></label>
+                <input class="mcp-input" id="mcp-scopes" type="text" name="oauth_scopes" placeholder="read" autocomplete="off" />
+              </div>
+            </div>
+            <div class="mcp-form-row mcp-form-row-full">
+              <div class="mcp-field">
+                <label class="mcp-field-label" for="mcp-profile">Operator profile <span class="mcp-field-optional">(optional)</span></label>
+                <input class="mcp-input" id="mcp-profile" type="text" name="oauth_client_profile" placeholder="github" autocomplete="off" />
+              </div>
+            </div>
+          </div>
+          <div class="mcp-form-foot">
+            <span class="mcp-security-note">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              Credentials are sealed before storage and never enter the sandbox.
+            </span>
+            <button class="btn btn-primary mcp-submit" type="submit">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              Add Server
+            </button>
+          </div>
         </form>
       </section>
