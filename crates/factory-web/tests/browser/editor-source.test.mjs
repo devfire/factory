@@ -1,4 +1,4 @@
-// Mode switching, the YAML pane, and validation feedback.
+// Mode switching, the YAML pane, validation feedback, import and download.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { launchBrowser } from './browser.mjs';
@@ -48,6 +48,18 @@ const positions = "[...document.querySelectorAll('.wfe-node')].map(n => n.style.
 const offCanvas = `(() => { const c = document.getElementById('wfeCanvas').getBoundingClientRect();
   return [...document.querySelectorAll('.wfe-node')].filter(n => { const r = n.getBoundingClientRect();
     return r.left < c.left || r.right > c.right || r.top < c.top || r.bottom > c.bottom; }).length; })()`;
+const chooseFile = (text, how = 'input') => `(() => {
+  const data = new DataTransfer();
+  data.items.add(new File([${JSON.stringify(text)}], 'flow.yaml'));
+  if (${JSON.stringify(how)} === 'drop') {
+    document.getElementById('wfeCanvas').dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));
+  } else {
+    const input = document.getElementById('wfeFile');
+    input.files = data.files;
+    input.dispatchEvent(new Event('change'));
+  }
+})()`;
+
 test('#164: an invalid graph shows its errors and never blocks YAML or Save', async t => {
   const { server, page } = await open(t);
   await page.evaluate(click('btnAdd'));
@@ -135,4 +147,45 @@ test('#167: a restored draft with unreadable text stays protected', async t => {
 test('#168: there is no Split view', async t => {
   const { page } = await open(t);
   assert.deepEqual(await page.evaluate("[...document.querySelectorAll('[data-mode]')].map(b => b.dataset.mode)"), ['visual', 'yaml']);
+});
+
+test('#169: a chosen file replaces the graph, lays it out and can be undone', async t => {
+  const { page } = await open(t);
+  await page.evaluate("window.confirm = () => true");
+  await page.evaluate(chooseFile(JSON.stringify(chain('A', 'B', 'Done'))));
+  await page.waitFor(`${names}.join() === 'A,B,Done'`);
+  assert.equal(await page.evaluate(`new Set(${positions}).size`), 3);
+  await page.evaluate(click('btnUndo'));
+  await page.waitFor(`${names}.join() === 'Done'`);
+});
+
+test('#169: replacing unsaved work needs confirmation, and dropping a file works', async t => {
+  const { page } = await open(t);
+  await page.evaluate(click('btnAdd'));
+  await page.evaluate("window.asked = 0; window.confirm = () => { window.asked += 1; return false; }");
+  await page.evaluate(chooseFile(JSON.stringify(chain('A', 'B')), 'drop'));
+  await page.waitFor('window.asked === 1');
+  assert.deepEqual(await page.evaluate(names), ['Done', 'State1']);
+  await page.evaluate('window.confirm = () => true');
+  await page.evaluate(chooseFile(JSON.stringify(chain('A', 'B')), 'drop'));
+  await page.waitFor(`${names}.join() === 'A,B'`);
+});
+
+test('#169: an unreadable file is shown with its error', async t => {
+  const { page } = await open(t);
+  await page.evaluate(chooseFile('nope: ['));
+  await page.waitFor("document.getElementById('wfeWorkspace').dataset.view === 'yaml'");
+  assert.equal(await page.evaluate(yaml), 'nope: [');
+  assert.ok(await page.evaluate("document.querySelector('.wfe-problems')?.textContent"));
+});
+
+test('#169: Download saves the current graph, even while it is invalid', async t => {
+  const { page } = await open(t);
+  await page.evaluate(`URL.createObjectURL = blob => { blob.text().then(text => { window.saved = text; }); return 'blob:x'; };
+    HTMLAnchorElement.prototype.click = function () { window.savedAs = this.download; };`);
+  await page.evaluate(click('btnAdd'));
+  await page.evaluate(click('btnDownload'));
+  await page.waitFor('window.savedAs && window.saved');
+  assert.equal(await page.evaluate('window.savedAs'), 'demo.yaml');
+  assert.match(await page.evaluate('window.saved'), /State1/);
 });
