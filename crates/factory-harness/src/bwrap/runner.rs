@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::model::{HarnessCommand, HarnessRequest, TaskOutcome};
 use factory_core::ports::HarnessRunner;
+use secrecy::{ExposeSecret as _, SecretString};
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -31,7 +32,7 @@ pub struct BubblewrapRunner {
     /// Real provider key values present in the worker environment, loaded
     /// once at runner construction (for output redaction only — never
     /// placed in a sandbox, argv, or log).
-    pub(super) env_secret_values: Vec<String>,
+    pub(super) env_secret_values: Vec<SecretString>,
 }
 
 impl BubblewrapRunner {
@@ -41,6 +42,7 @@ impl BubblewrapRunner {
             .iter()
             .filter_map(|p| std::env::var(p.env_var()).ok())
             .filter(|v| !v.is_empty())
+            .map(SecretString::from)
             .collect();
         Self {
             config,
@@ -266,7 +268,11 @@ impl BubblewrapRunner {
                 push_unique_secrets(redaction_secrets, provider.secret_values());
             }
         }
-        push_unique_secrets(redaction_secrets, self.env_secret_values.iter().cloned());
+        let env_secrets = self.env_secret_values.iter();
+        push_unique_secrets(
+            redaction_secrets,
+            env_secrets.map(|v| v.expose_secret().to_owned()),
+        );
         if let Some(broker) = &self.config.forge {
             push_unique_secrets(redaction_secrets, broker.token_values());
         }
@@ -422,5 +428,12 @@ mod tests {
         assert_eq!(published.revision_ref, target_ref);
         assert_eq!(published.commit.as_str(), head_sha);
         assert_eq!(sh_git(&["rev-parse", &target_ref]).trim(), head_sha);
+    }
+
+    #[test]
+    fn debug_redacts_env_provider_keys() {
+        let mut runner = super::BubblewrapRunner::new(BubblewrapConfig::default());
+        runner.env_secret_values = vec!["canary-provider-key".into()];
+        assert!(!format!("{runner:?}").contains("canary-provider-key"));
     }
 }

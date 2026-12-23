@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::error::StoreError;
@@ -53,7 +54,7 @@ pub struct NewMcpOAuthRequest {
     pub tenant_id: Uuid,
     pub mcp_server_id: McpServerId,
     pub user_id: Uuid,
-    pub code_verifier: String,
+    pub code_verifier: SecretString,
     pub oauth_metadata: McpOAuthMetadata,
     pub expires_at: DateTime<Utc>,
 }
@@ -63,7 +64,7 @@ pub struct ConsumedMcpOAuthRequest {
     pub tenant_id: Uuid,
     pub mcp_server_id: McpServerId,
     pub user_id: Uuid,
-    pub code_verifier: String,
+    pub code_verifier: SecretString,
     pub oauth_metadata: McpOAuthMetadata,
 }
 
@@ -140,6 +141,18 @@ mod tests {
         assert!(validate_binding_ceiling(Some(&["read".to_owned()])).is_ok());
         assert!(validate_binding_ceiling(Some(&[])).is_err());
         assert!(validate_binding_ceiling(Some(&["a".to_owned(), "a".to_owned()])).is_err());
+    }
+
+    #[test]
+    fn oauth_request_debug_redacts_pkce_verifier() {
+        let consumed = ConsumedMcpOAuthRequest {
+            tenant_id: Uuid::nil(),
+            mcp_server_id: McpServerId(Uuid::nil()),
+            user_id: Uuid::nil(),
+            code_verifier: SecretString::from("canary-verifier"),
+            oauth_metadata: serde_json::from_str("{}").unwrap(),
+        };
+        assert!(!format!("{consumed:?}").contains("canary-verifier"));
     }
 
     #[test]
