@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -205,8 +205,9 @@ pub(crate) const MAX_TRACKED_IPS: usize = 4096;
 const CLEANUP_INTERVAL: u64 = 256;
 
 /// Fixed-window, **per-pod** login throttle: at most `limit` submits per
-/// client key per minute. The key is the client IP (see [`client_ip`]:
-/// `unknown` when the connection has no peer info, e.g. in-process tests).
+/// client key per minute. The key is derived from the client IP (see
+/// [`client_ip`]: `unknown` when the connection has no peer info, e.g.
+/// in-process tests).
 /// State is in-memory per process/router (not shared across replicas behind
 /// a load balancer), hard-capped at [`MAX_TRACKED_IPS`] entries.
 #[derive(Clone)]
@@ -261,7 +262,22 @@ impl LoginRateLimiter {
     }
 }
 
-/// Resolves the client IP for rate limiting. The TCP peer is authoritative:
+/// Maps a client address to its rate-limit bucket. One IPv6 client commonly
+/// controls a whole /64 and can rotate through it, so IPv6 is keyed by that
+/// prefix. IPv4-mapped addresses are keyed as their IPv4 form, both so they
+/// share the native bucket and so they do not all collapse into `::/64`.
+fn bucket_key(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let prefix = Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64));
+            format!("{prefix}/64")
+        }
+    }
+}
+
+/// Resolves the client's rate-limit key (see [`bucket_key`]). The TCP peer is
+/// authoritative:
 /// `X-Forwarded-For` is only consulted when the peer is inside a configured
 /// trusted-proxy CIDR (otherwise any client could spoof its identity, or —
 /// behind a proxy — every client would collapse into the proxy's single
@@ -279,7 +295,7 @@ pub(crate) fn client_ip(req: &Request, trusted_proxy_cidrs: &[IpCidr]) -> String
     if trusted_proxy_cidrs.is_empty()
         || !trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(&peer))
     {
-        return peer.to_string();
+        return bucket_key(peer);
     }
     let forwarded: Vec<IpAddr> = req
         .headers()
@@ -291,12 +307,10 @@ pub(crate) fn client_ip(req: &Request, trusted_proxy_cidrs: &[IpCidr]) -> String
         .collect();
     for ip in forwarded.iter().rev() {
         if !trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(ip)) {
-            return ip.to_string();
+            return bucket_key(*ip);
         }
     }
-    forwarded
-        .first()
-        .map_or_else(|| peer.to_string(), ToString::to_string)
+    bucket_key(forwarded.first().copied().unwrap_or(peer))
 }
 
 pub(crate) async fn login_rate_limit(
@@ -304,7 +318,7 @@ pub(crate) async fn login_rate_limit(
     req: Request,
     next: Next,
 ) -> Response {
-    // Key by IP only: `SocketAddr::to_string()` includes the ephemeral
+    // Key by address only: `SocketAddr::to_string()` includes the ephemeral
     // source port, which would give every connection its own bucket.
     let key = client_ip(&req, &limiter.trusted_proxy_cidrs);
     if limiter.allowed(&key) {
