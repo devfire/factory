@@ -80,6 +80,17 @@ async fn upstream_401_translated_without_www_authenticate() {
 }
 
 #[tokio::test]
+async fn preflight_sends_json_content_type_and_authenticated_delete() {
+    let upstream = MockServer::start().await;
+    let auth = || header("authorization", "Bearer mcp-secret-token");
+    Mock::given(method("POST")).and(header("content-type", "application/json")).and(auth()).respond_with(ResponseTemplate::new(200).insert_header("mcp-session-id", "s1")).expect(1).mount(&upstream).await;
+    Mock::given(method("DELETE")).and(header("mcp-session-id", "s1")).and(auth()).respond_with(ResponseTemplate::new(200)).expect(1).mount(&upstream).await;
+    let proxy = CredentialProxy::new().expect("proxy");
+    let config = mcp_config(&upstream, McpTransport::Http);
+    crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &tokio_util::sync::CancellationToken::new()).await.expect("preflight");
+}
+
+#[tokio::test]
 async fn legacy_sse_endpoint_rewrite_and_message_forward() {
     let upstream = MockServer::start().await;
     Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_raw("event: endpoint\ndata: /messages?session=abc\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n", "text/event-stream")).mount(&upstream).await;

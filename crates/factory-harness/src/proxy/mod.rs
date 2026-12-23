@@ -42,6 +42,7 @@
 
 mod egress;
 pub(crate) mod mcp;
+mod mcp_preflight;
 pub(crate) mod mcp_sse;
 mod grant;
 mod provider;
@@ -53,7 +54,7 @@ mod tests;
 
 pub use egress::{EgressHost, EgressNetworkPolicy, PinnedEgressResolver, parse_egress_allowlist};
 pub use grant::{McpGrantConfig, render_mcp_json, render_omp_mcp_config_yml};
-pub use mcp::{PreflightError, preflight_check_mcp_server};
+pub use mcp_preflight::{PreflightError, preflight_check_mcp_server};
 pub use mcp_sse::{MAX_SSE_EVENT_BYTES, SseFrameTransformer, SseTransformConfig, SseTransformError};
 pub use grant::{GrantLimits, GrantUsageSnapshot, TokenGuard, TokenUsage};
 pub use provider::{
