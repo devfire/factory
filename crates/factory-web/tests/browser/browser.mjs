@@ -85,7 +85,9 @@ export async function launchBrowser() {
     };
     await send('Page.navigate', { url }, sessionId);
     await waitFor("document.readyState === 'complete'");
-    return { evaluate, waitFor, close: () => send('Target.closeTarget', { targetId }) };
+    // Raw DevTools commands, for real keyboard and mouse input.
+    const cdp = (method, params) => send(method, params, sessionId);
+    return { evaluate, waitFor, cdp, close: () => send('Target.closeTarget', { targetId }) };
   }
 
   async function close() {

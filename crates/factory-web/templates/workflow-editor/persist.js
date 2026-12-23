@@ -35,6 +35,8 @@
 
   async function saveWorkflow() {
     S.pendingSave = true; S.conflict = ''; S.statusMsg = '';
+    const problem = inputProblem();
+    if (problem) { S.conflict = problem; S.pendingSave = false; renderBanners(); return; }
     if (S.visualDirty && !(await syncAstToYaml())) return;
     if (!S.visualDirty && S.yamlDirty && !(await validateYaml(S.yaml))) return;
     pruneLayout();
