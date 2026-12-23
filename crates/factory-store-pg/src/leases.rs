@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
 use factory_core::model::{
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, RunLimits, RunStatus, TaskAttempt,
+    AttemptErrorKind, AttemptStatus, CostUsd, RunLimits, RunStatus, TaskAttempt,
     TaskStatus,
 };
 use uuid::Uuid;
@@ -13,112 +13,8 @@ use crate::PgStore;
 use crate::db::{
     checked_deadline, lock_fenced_task_tx, map_sqlx_err, push_event_tx, set_run_status_tx,
 };
-use crate::mapping::{RevisionRow, RunRow, TaskRow};
 
 impl PgStore {
-    pub(crate) async fn claim_next_task_impl(
-        &self,
-        worker_id: &WorkerId,
-        lease_ttl: Duration,
-        now: DateTime<Utc>,
-    ) -> Result<Option<ClaimedTask>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-
-        let maybe_row = sqlx::query_as::<_, TaskRow>(
-            "SELECT * FROM workflow_tasks \
-             WHERE status = 'ready' \
-             ORDER BY created_at ASC, id ASC \
-             FOR UPDATE SKIP LOCKED \
-             LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let Some(row) = maybe_row else {
-            tx.rollback().await.map_err(map_sqlx_err)?;
-            return Ok(None);
-        };
-
-        let mut task = row.into_domain()?;
-        let new_epoch = task.lease_epoch.next();
-        let lease_expires_at = checked_deadline(now, lease_ttl, "lease")?;
-
-        sqlx::query(
-            "UPDATE workflow_tasks \
-             SET status = 'running', lease_owner = $1, lease_epoch = $2, \
-                 lease_expires_at = $3, last_heartbeat_at = $4, updated_at = $4 \
-             WHERE id = $5",
-        )
-        .bind(worker_id.as_str())
-        .bind(new_epoch.as_i64())
-        .bind(lease_expires_at)
-        .bind(now)
-        .bind(task.id.as_uuid())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        task.status = TaskStatus::Running;
-        task.lease_owner = Some(worker_id.clone());
-        task.lease_epoch = new_epoch;
-        task.lease_expires_at = Some(lease_expires_at);
-        task.updated_at = now;
-
-        sqlx::query(
-            "UPDATE workflow_runs SET status = 'running', updated_at = $1 \
-             WHERE id = $2 AND status = 'pending'",
-        )
-        .bind(now)
-        .bind(task.run_id.as_uuid())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let run_row = sqlx::query_as::<_, RunRow>("SELECT * FROM workflow_runs WHERE id = $1")
-            .bind(task.run_id.as_uuid())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-        let run = run_row.into_domain()?;
-
-        let input_revision = if let Some(rev_id) = task.input_revision_id {
-            let rev_row =
-                sqlx::query_as::<_, RevisionRow>("SELECT * FROM workspace_revisions WHERE id = $1")
-                    .bind(rev_id.as_uuid())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(map_sqlx_err)?;
-            rev_row.map(RevisionRow::into_domain)
-        } else {
-            None
-        };
-
-        push_event_tx(
-            &mut tx,
-            task.run_id,
-            Some(task.id),
-            "TaskClaimed",
-            serde_json::json!({
-                "worker_id": worker_id.as_str(),
-                "lease_epoch": new_epoch.as_i64(),
-                "state_name": task.state_name.as_str(),
-            }),
-            now,
-        )
-        .await?;
-
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(Some(ClaimedTask {
-            tenant_id: run.tenant_id,
-            run,
-            task,
-            input_revision,
-            lease_owner: worker_id.clone(),
-            lease_epoch: new_epoch,
-        }))
-    }
-
     pub(crate) async fn renew_lease_impl(
         &self,
         task_id: TaskId,

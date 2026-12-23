@@ -1,5 +1,6 @@
 mod approvals;
 mod artifacts;
+mod claim;
 mod db;
 mod events;
 mod identity;
@@ -9,8 +10,8 @@ mod llm_bindings;
 mod llm_oauth;
 mod llm_providers;
 mod maintenance;
-mod mcp_servers;
 mod mapping;
+mod mcp_servers;
 mod queries;
 mod runs;
 mod skills;
@@ -134,8 +135,15 @@ impl RunStore for PgStore {
         mcp_server_ids: &[uuid::Uuid],
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
-        self.create_run_idempotent_impl(auth, idempotency_key, req, llm_provider_ids, mcp_server_ids, now)
-            .await
+        self.create_run_idempotent_impl(
+            auth,
+            idempotency_key,
+            req,
+            llm_provider_ids,
+            mcp_server_ids,
+            now,
+        )
+        .await
     }
 
     async fn record_attempt_mcp_servers(
