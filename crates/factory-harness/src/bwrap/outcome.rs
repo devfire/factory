@@ -7,6 +7,7 @@ use crate::path::read_bounded_artifact;
 use crate::proxy::{Provider, reconcile_task_cost, redact_bytes};
 use factory_core::error::HarnessError;
 use factory_core::forge::ForgeBroker as _;
+use factory_core::model::PublishedRevision;
 use factory_core::model::{
     CostUsd, HarnessRequest, MAX_ARTIFACT_BYTES, TaskOutcome, WorkspaceMode,
 };
@@ -68,7 +69,7 @@ pub(super) async fn finish_after_capture(
         Vec::new()
     };
 
-    let (output_revision_ref, output_commit_sha) = cancellable(
+    let published_revision = cancellable(
         maybe_publish_worktree(
             workspace_dir,
             req,
@@ -97,8 +98,7 @@ pub(super) async fn finish_after_capture(
         cost_usd,
         structured_output: captured.structured_output,
         collected_artifacts,
-        output_revision_ref,
-        output_commit_sha,
+        published_revision,
         change_request_url,
         llm_provider_costs: Vec::new(),
         llm_provider_id: None,
@@ -141,14 +141,14 @@ pub(super) async fn maybe_publish_worktree(
     exit_code: i32,
     git_auth: Option<&GitAuth>,
     proxy_cost: Option<CostUsd>,
-) -> Result<(Option<String>, Option<String>), HarnessError> {
+) -> Result<Option<PublishedRevision>, HarnessError> {
     if exit_code != 0 || !matches!(req.workspace_mode, WorkspaceMode::WritableWorktree) {
-        return Ok((None, None));
+        return Ok(None);
     }
     let Some(target_ref) = &req.publish_revision_ref else {
-        return Ok((None, None));
+        return Ok(None);
     };
-    let sha = git::publish_revision(
+    let commit = git::publish_revision(
         workspace_dir,
         &req.repo_url,
         target_ref,
@@ -157,7 +157,10 @@ pub(super) async fn maybe_publish_worktree(
     )
     .await
     .map_err(|e| e.with_observed_cost(proxy_cost))?;
-    Ok((Some(target_ref.clone()), Some(sha)))
+    Ok(Some(PublishedRevision {
+        revision_ref: target_ref.clone(),
+        commit,
+    }))
 }
 
 /// Per-connection spend attribution (issue #52 Phase 2): env-global

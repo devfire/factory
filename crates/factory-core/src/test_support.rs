@@ -44,7 +44,8 @@ pub fn test_claimed_task(now: DateTime<Utc>) -> ClaimedTask {
         workflow_yaml,
         workflow_sha256,
         repo_url: "https://example.invalid/repo.git".to_owned(),
-        base_commit_sha: "deadbeef".to_owned(),
+        base_commit_sha: crate::ids::CommitSha::parse("deadbeef00000000000000000000000000000000")
+            .unwrap(),
         prompt: "noop".to_owned(),
         verify_command: Vec::new(),
         status: RunStatus::Running,

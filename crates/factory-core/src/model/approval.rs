@@ -1,3 +1,4 @@
+use crate::ids::CommitSha;
 use crate::ids::{ApprovalId, ArtifactId, RunId, Sha256Hex, TaskId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct ApprovalBinding {
     pub plan_artifact_id: ArtifactId,
     pub plan_sha256: Sha256Hex,
-    pub base_commit_sha: String,
+    pub base_commit_sha: CommitSha,
     pub workflow_sha256: Sha256Hex,
 }
 

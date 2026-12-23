@@ -22,6 +22,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+fn sha(digit: char) -> crate::ids::CommitSha {
+    crate::ids::CommitSha::parse(&digit.to_string().repeat(40)).unwrap()
+}
 const PLAN_REVIEW_LOOP_YAML: &str = include_str!("../../../../examples/plan-review-loop.yaml");
 
 struct LoopState {
@@ -56,7 +59,7 @@ impl InMemoryLoopStore {
             id: RevisionId::new(),
             run_id,
             repo_url: "https://example.com/repo.git".to_owned(),
-            base_commit_sha: "e88ac8b179f40b7ab2a85849cbe690ce0dfdd259".to_owned(),
+            base_commit_sha: sha('e'),
             revision_ref: "refs/factory/runs/r/implement".to_owned(),
             parent_revision_id: None,
             created_by_task_id: Some(TaskId::new()),
@@ -71,7 +74,7 @@ impl InMemoryLoopStore {
             workflow_yaml: PLAN_REVIEW_LOOP_YAML.to_owned(),
             workflow_sha256: Sha256Hex::digest_bytes(PLAN_REVIEW_LOOP_YAML.as_bytes()),
             repo_url: impl_rev.repo_url.clone(),
-            base_commit_sha: "0000000000000000000000000000000000000000".to_owned(),
+            base_commit_sha: sha('0'),
             prompt: "Add feature X".to_owned(),
             verify_command: Vec::new(),
             status: RunStatus::Running,
@@ -346,8 +349,7 @@ impl HarnessRunner for VerifyFixHarness {
                         cost_usd: None,
                         structured_output: None,
                         collected_artifacts: Vec::new(),
-                        output_revision_ref: None,
-                        output_commit_sha: None,
+                        published_revision: None,
                         change_request_url: None,
                         llm_provider_costs: Vec::new(),
                         llm_provider_id: None,
@@ -360,8 +362,7 @@ impl HarnessRunner for VerifyFixHarness {
                     cost_usd: None,
                     structured_output: None,
                     collected_artifacts: Vec::new(),
-                    output_revision_ref: None,
-                    output_commit_sha: None,
+                    published_revision: None,
                     change_request_url: None,
                     llm_provider_costs: Vec::new(),
                     llm_provider_id: None,
@@ -377,7 +378,7 @@ impl HarnessRunner for VerifyFixHarness {
                 self.fix_inputs_seen
                     .lock()
                     .unwrap()
-                    .push((req.input_commit_or_ref.clone(), report));
+                    .push((req.input_ref.clone().unwrap_or_default(), report));
                 Ok(TaskOutcome {
                     exit_code: 0,
                     stdout: "fixed".to_owned(),
@@ -385,8 +386,12 @@ impl HarnessRunner for VerifyFixHarness {
                     cost_usd: Some(CostUsd::try_from_micros(10_000).unwrap()),
                     structured_output: None,
                     collected_artifacts: Vec::new(),
-                    output_revision_ref: req.publish_revision_ref,
-                    output_commit_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+                    published_revision: req.publish_revision_ref.map(|revision_ref| {
+                        crate::model::PublishedRevision {
+                            revision_ref,
+                            commit: sha('1'),
+                        }
+                    }),
                     change_request_url: None,
                     llm_provider_costs: Vec::new(),
                     llm_provider_id: None,
@@ -399,8 +404,12 @@ impl HarnessRunner for VerifyFixHarness {
                 cost_usd: None,
                 structured_output: None,
                 collected_artifacts: Vec::new(),
-                output_revision_ref: req.publish_revision_ref,
-                output_commit_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+                published_revision: req.publish_revision_ref.map(|revision_ref| {
+                    crate::model::PublishedRevision {
+                        revision_ref,
+                        commit: sha('1'),
+                    }
+                }),
                 change_request_url: None,
                 llm_provider_costs: Vec::new(),
                 llm_provider_id: None,

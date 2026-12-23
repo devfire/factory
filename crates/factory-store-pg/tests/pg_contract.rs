@@ -34,7 +34,10 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
             workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         },
         repo_url: "/tmp/repo".to_owned(),
-        base_commit_sha: "abc1234".to_owned(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "abc1234000000000000000000000000000000000",
+        )
+        .unwrap(),
         prompt: "Build feature".to_owned(),
         verify_command: vec!["cargo".to_owned(), "test".to_owned()],
         limits: RunLimits::default(),
@@ -248,7 +251,10 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
                         .to_owned(),
                 },
                 repo_url: "/r".to_owned(),
-                base_commit_sha: "abc".to_owned(),
+                base_commit_sha: factory_core::ids::CommitSha::parse(
+                    "abc0000000000000000000000000000000000000",
+                )
+                .unwrap(),
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
@@ -318,7 +324,10 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
                         .to_owned(),
                 },
                 repo_url: "/r".to_owned(),
-                base_commit_sha: "abc".to_owned(),
+                base_commit_sha: factory_core::ids::CommitSha::parse(
+                    "abc0000000000000000000000000000000000000",
+                )
+                .unwrap(),
                 prompt: "p".to_owned(),
                 verify_command: vec![],
                 limits: RunLimits::default(),
@@ -354,7 +363,10 @@ async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool
             workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
         },
         repo_url: "/r".to_owned(),
-        base_commit_sha: "abc".to_owned(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "abc0000000000000000000000000000000000000",
+        )
+        .unwrap(),
         prompt: "p".to_owned(),
         verify_command: vec![],
         limits: RunLimits::default(),

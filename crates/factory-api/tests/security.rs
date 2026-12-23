@@ -61,7 +61,7 @@ fn repo_url_and_base_commit_validation_enforces_trust_boundary() {
     assert!(validate_repo_url("https://token@github.com/org/repo.git", true).is_err());
 
     assert!(validate_base_commit_sha("0123456789abcdef0123456789abcdef01234567").is_ok());
-    assert!(validate_base_commit_sha("refs/heads/main").is_ok());
+    assert!(validate_base_commit_sha("refs/heads/main").is_err());
     assert!(validate_base_commit_sha("-flag").is_err());
     assert!(validate_base_commit_sha("refs/heads/a..b").is_err());
     assert!(validate_base_commit_sha("not-a-sha").is_err());

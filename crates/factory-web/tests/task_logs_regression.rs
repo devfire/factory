@@ -70,7 +70,10 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
             workflow_yaml: String::new(),
             workflow_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
             repo_url: "https://example.com/repo.git".to_owned(),
-            base_commit_sha: "deadbeef".to_owned(),
+            base_commit_sha: factory_core::ids::CommitSha::parse(
+                "deadbeef00000000000000000000000000000000",
+            )
+            .unwrap(),
             prompt: "implement feature".to_owned(),
             verify_command: vec!["cargo".to_owned(), "test".to_owned()],
             status: RunStatus::Succeeded,

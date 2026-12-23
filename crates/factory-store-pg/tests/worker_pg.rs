@@ -143,9 +143,13 @@ impl HarnessRunner for StubHarness {
             cost_usd: Some(cost_usd),
             structured_output: None,
             collected_artifacts,
-            output_revision_ref: req.publish_revision_ref,
             change_request_url: None,
-            output_commit_sha: Some("deadbeef".to_owned()),
+            published_revision: req.publish_revision_ref.map(|revision_ref| {
+                factory_core::model::PublishedRevision {
+                    revision_ref,
+                    commit: factory_core::ids::CommitSha::parse(&"d".repeat(40)).unwrap(),
+                }
+            }),
             llm_provider_costs: Vec::new(),
             llm_provider_id: None,
         })
@@ -159,7 +163,10 @@ fn base_req(workflow_name: &str, workflow_yaml: &str) -> CreateRunRequest {
             workflow_yaml: workflow_yaml.to_owned(),
         },
         repo_url: "/tmp/repo".to_owned(),
-        base_commit_sha: "abc1234".to_owned(),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "abc1234000000000000000000000000000000000",
+        )
+        .unwrap(),
         prompt: "Add a health endpoint".to_owned(),
         verify_command: vec!["cargo".to_owned(), "test".to_owned()],
         limits: RunLimits::default(),

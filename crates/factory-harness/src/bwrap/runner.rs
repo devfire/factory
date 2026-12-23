@@ -247,8 +247,10 @@ impl BubblewrapRunner {
             cost_usd: None,
             structured_output: None,
             collected_artifacts: Vec::new(),
-            output_revision_ref: Some(target_ref.clone()),
-            output_commit_sha: Some(sha),
+            published_revision: Some(factory_core::model::PublishedRevision {
+                revision_ref: target_ref.clone(),
+                commit: sha,
+            }),
             change_request_url,
             llm_provider_costs: Vec::new(),
             llm_provider_id: None,
@@ -293,7 +295,8 @@ async fn prepare_sandbox_dirs_and_checkout(
     .map_err(|e| ws_err(format!("failed to create sandbox dirs: {e}"), true))??;
     git::checkout_revision(
         &req.repo_url,
-        &req.input_commit_or_ref,
+        &req.input_commit,
+        req.input_ref.as_deref(),
         workspace_dir,
         git_auth,
     )
@@ -351,6 +354,7 @@ async fn prepare_sandbox_dirs_and_checkout(
 #[cfg(test)]
 mod tests {
     use crate::BubblewrapConfig;
+    use factory_core::ids::CommitSha;
     use factory_core::model::{HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode};
     use std::fs;
     use std::path::PathBuf;
@@ -394,7 +398,8 @@ mod tests {
             task_id: factory_core::ids::TaskId::new(),
             external_id: factory_core::ids::ExternalExecutionId::parse("publish-test").unwrap(),
             repo_url: src.to_string_lossy().into_owned(),
-            input_commit_or_ref: head_sha.clone(),
+            input_commit: CommitSha::parse(&head_sha).unwrap(),
+            input_ref: None,
             workspace_mode: WorkspaceMode::WritableWorktree,
             network_access: NetworkAccess::Enabled,
             command: HarnessCommand::GitPublish,
@@ -412,14 +417,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, 0);
-        assert_eq!(
-            outcome.output_revision_ref.as_deref(),
-            Some(target_ref.as_str())
-        );
-        assert_eq!(
-            outcome.output_commit_sha.as_deref(),
-            Some(head_sha.as_str())
-        );
+        let published = outcome.published_revision.unwrap();
+        assert_eq!(published.revision_ref, target_ref);
+        assert_eq!(published.commit.as_str(), head_sha);
         assert_eq!(sh_git(&["rev-parse", &target_ref]).trim(), head_sha);
     }
 }

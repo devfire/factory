@@ -66,6 +66,42 @@ fn sh_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+fn commit(rev_parse_output: &str) -> CommitSha {
+    CommitSha::parse(rev_parse_output.trim()).unwrap()
+}
+
+#[tokio::test]
+async fn moved_ref_cannot_change_the_checked_out_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    sh_git(&src, &["init", "-q", "-b", "main", "."]);
+    sh_git(&src, &["config", "user.email", "a@b"]);
+    sh_git(&src, &["config", "user.name", "t"]);
+    sh_git(&src, &["commit", "-qm", "approved", "--allow-empty"]);
+    let approved = commit(&sh_git(&src, &["rev-parse", "HEAD"]));
+    sh_git(&src, &["commit", "-qm", "later", "--allow-empty"]);
+    let url = src.to_string_lossy().into_owned();
+
+    let ws = tmp.path().join("a").join("workspace");
+    checkout_revision(&url, &approved, Some("refs/heads/main"), &ws, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        commit(&sh_git(
+            &ws.join("."),
+            &["--git-dir", "../.factory-git", "rev-parse", "HEAD"]
+        )),
+        approved
+    );
+
+    let ws = tmp.path().join("b").join("workspace");
+    let unknown = commit(&"0".repeat(40));
+    checkout_revision(&url, &unknown, Some("refs/heads/main"), &ws, None)
+        .await
+        .unwrap_err();
+}
+
 #[tokio::test]
 async fn tampered_worktree_git_cannot_hijack_publish() {
     let tmp = tempfile::tempdir().unwrap();
@@ -81,7 +117,7 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
     let url = src.to_string_lossy().into_owned();
     let ws = tmp.path().join("workspace");
     // SHA checkout (regression: no `--` before the revision).
-    checkout_revision(&url, sha.trim(), &ws, None)
+    checkout_revision(&url, &commit(&sha), None, &ws, None)
         .await
         .unwrap();
     assert!(host_git_dir(&ws).join("config").is_file());
@@ -97,11 +133,11 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
     let sha2 = publish_revision(&ws, &url, "refs/heads/factory/test", "msg", None)
         .await
         .unwrap();
-    assert_eq!(sha2, sha.trim());
+    assert_eq!(sha2.as_str(), sha.trim());
     assert!(!marker.exists());
     assert_eq!(
         sh_git(&src, &["rev-parse", "refs/heads/factory/test"]).trim(),
-        sha2
+        sha2.as_str()
     );
 }
 
@@ -121,7 +157,7 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
     let sha = sh_git(&src, &["rev-parse", "HEAD"]);
     let url = src.to_string_lossy().into_owned();
     let ws = tmp.path().join("workspace");
-    checkout_revision(&url, sha.trim(), &ws, None)
+    checkout_revision(&url, &commit(&sha), None, &ws, None)
         .await
         .unwrap();
 
@@ -185,13 +221,13 @@ async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
 
     let ws = tmp.path().join("a").join("workspace");
     std::fs::create_dir_all(ws.parent().unwrap()).unwrap();
-    checkout_revision(&format!("{base}/flaky"), sha.trim(), &ws, None)
+    checkout_revision(&format!("{base}/flaky"), &commit(&sha), None, &ws, None)
         .await
         .unwrap();
 
     let ws = tmp.path().join("b").join("workspace");
     std::fs::create_dir_all(ws.parent().unwrap()).unwrap();
-    let err = checkout_revision(&format!("{base}/gone"), sha.trim(), &ws, None)
+    let err = checkout_revision(&format!("{base}/gone"), &commit(&sha), None, &ws, None)
         .await
         .unwrap_err();
     assert!(!err.is_retryable(), "{err}");

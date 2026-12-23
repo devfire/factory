@@ -151,7 +151,7 @@ impl NewArtifact {
 #[derive(Debug, Clone)]
 pub struct NewWorkspaceRevision {
     pub repo_url: String,
-    pub base_commit_sha: String,
+    pub base_commit_sha: crate::ids::CommitSha,
     pub revision_ref: String,
     pub parent_revision_id: Option<RevisionId>,
 }

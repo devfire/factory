@@ -217,7 +217,7 @@ pub async fn run_detail(
         created: fmt_ts(run.created_at),
         transitions_count: run.transitions_count,
         repo_url: run.repo_url,
-        base_commit_sha: run.base_commit_sha,
+        base_commit_sha: run.base_commit_sha.to_string(),
         plan_html,
         plan_truncated,
         plan_artifact_id,
