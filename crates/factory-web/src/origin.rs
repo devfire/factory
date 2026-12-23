@@ -243,6 +243,7 @@ pub(crate) fn peer_ip(req: &Request) -> Option<IpAddr> {
 /// an extractor (its rejection is not infallible), so handlers that need the
 /// TCP peer take this instead. Missing connect info (in-process tests)
 /// yields `None`, which [`OriginPolicy`] always treats as untrusted.
+#[derive(Clone, Copy)]
 pub struct MaybeConnectInfo(pub Option<SocketAddr>);
 
 impl<S> FromRequestParts<S> for MaybeConnectInfo
@@ -252,12 +253,17 @@ where
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|info| info.0),
-        ))
+        // The trait signature requires an async fn (RPITIT future); this
+        // extractor itself has nothing to await.
+        async move {
+            Ok(Self(
+                parts
+                    .extensions
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|info| info.0),
+            ))
+        }
+        .await
     }
 }
 

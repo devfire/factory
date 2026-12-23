@@ -256,6 +256,48 @@ pub(crate) async fn insert_session(
 pub(crate) const MEMBERSHIP_ORDER: &str =
     "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, slug ASC";
 
+/// Revokes live sessions on group tenants the user is leaving, then
+/// deletes those stale memberships. Sessions are revoked first so
+/// re-adding the user cannot resurrect previously orphaned tokens.
+pub(crate) async fn revoke_and_prune_stale_group_memberships(
+    tx: &mut Transaction<'_, Postgres>,
+    provider: &str,
+    user_id: Uuid,
+    wanted: &[&str],
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = $4 \
+             WHERE user_id = $1 AND revoked_at IS NULL AND tenant_id IN ( \
+                 SELECT id FROM tenants \
+                 WHERE kind = 'group' AND source_provider = $2 \
+                   AND NOT (source_external_group_id = ANY($3::text[])) \
+             )",
+    )
+    .bind(user_id)
+    .bind(provider)
+    .bind(wanted)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    sqlx::query(
+        "DELETE FROM tenant_memberships \
+             WHERE user_id = $1 AND tenant_id IN ( \
+                 SELECT id FROM tenants \
+                 WHERE kind = 'group' AND source_provider = $2 \
+                   AND NOT (source_external_group_id = ANY($3::text[])) \
+             )",
+    )
+    .bind(user_id)
+    .bind(provider)
+    .bind(wanted)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

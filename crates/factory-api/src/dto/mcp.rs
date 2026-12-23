@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 
+// Serde patch pattern: outer `None` = absent, `Some(None)` = explicit null clear.
+#[allow(clippy::option_option)]
 fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where D: Deserializer<'de>, T: Deserialize<'de> {
     Option::<T>::deserialize(d).map(Some)
@@ -114,6 +116,10 @@ pub struct CreateMcpServerRequest {
     pub oauth_client_profile: Option<String>,
 }
 impl CreateMcpServerRequest {
+    /// Converts this request into a validated domain value.
+    ///
+    /// # Errors
+    /// Returns [`ApiError`] (`422`) when any field fails validation.
     pub fn into_domain(self) -> Result<NewMcpServer, ApiError> {
         Ok(NewMcpServer {
             id: McpServerId::new(),
@@ -141,6 +147,10 @@ pub struct PatchMcpServerRequest {
     #[serde(default)] pub enabled: Option<bool>,
 }
 impl PatchMcpServerRequest {
+    /// Converts this patch request into a validated domain patch.
+    ///
+    /// # Errors
+    /// Returns [`ApiError`] (`422`) when any present field fails validation.
     pub fn into_domain(self) -> Result<McpServerPatch, ApiError> {
         Ok(McpServerPatch {
             name: self.name.as_deref().map(parse_name).transpose()?,
@@ -218,6 +228,10 @@ pub struct BindMcpServerRequest {
     pub allowed_tools: Option<Vec<String>>,
 }
 impl BindMcpServerRequest {
+    /// Validates the `allowed_tools` ceiling for this binding.
+    ///
+    /// # Errors
+    /// Returns [`ApiError`] (`422`) when `allowed_tools` is invalid.
     pub fn validate(&self) -> Result<(), ApiError> {
         validate_allowed_tools(self.allowed_tools.as_deref())
             .map_err(|e| ApiError::unprocessable(e.to_string()))
@@ -237,6 +251,11 @@ pub struct ReplaceWorkflowMcpBindingsRequest {
     pub bindings: Vec<McpBindingInput>,
 }
 impl ReplaceWorkflowMcpBindingsRequest {
+    /// Validates binding count, uniqueness, and `allowed_tools` ceilings.
+    ///
+    /// # Errors
+    /// Returns [`ApiError`] (`422`) when there are too many bindings, a
+    /// duplicate `mcp_server_id`, or an invalid `allowed_tools` value.
     pub fn validate(&self) -> Result<(), ApiError> {
         if self.bindings.len() > 64 {
             return Err(ApiError::unprocessable("too many MCP bindings"));
@@ -251,6 +270,7 @@ impl ReplaceWorkflowMcpBindingsRequest {
         }
         Ok(())
     }
+    #[must_use]
     pub fn into_domain(&self, workflow_id: Uuid) -> Vec<WorkflowMcpBinding> {
         self.bindings.iter().map(|b| WorkflowMcpBinding {
             workflow_id, mcp_server_id: McpServerId(b.mcp_server_id),

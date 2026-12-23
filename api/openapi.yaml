@@ -291,6 +291,10 @@ paths:
     get:
       tags:
       - mcp-servers
+      summary: Lists MCP servers visible to the authenticated caller.
+      description: |-
+        # Errors
+        Returns [`ApiError`] on authentication or store failure.
       operationId: list_mcp_servers
       responses:
         "200":
@@ -310,6 +314,10 @@ paths:
     post:
       tags:
       - mcp-servers
+      summary: Creates an MCP server (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] on authorization, validation, conflict, or store failure.
       operationId: create_mcp_server
       requestBody:
         content:
@@ -354,6 +362,10 @@ paths:
     get:
       tags:
       - mcp-servers
+      summary: Gets one MCP server by id.
+      description: |-
+        # Errors
+        Returns [`ApiError`] when unauthenticated, not found, or the store fails.
       operationId: get_mcp_server
       parameters:
       - name: id
@@ -386,6 +398,10 @@ paths:
     delete:
       tags:
       - mcp-servers
+      summary: Deletes one MCP server (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] on authorization, not-found, or store failure.
       operationId: delete_mcp_server
       parameters:
       - name: id
@@ -424,6 +440,10 @@ paths:
     patch:
       tags:
       - mcp-servers
+      summary: Patches one MCP server (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] on authorization, validation, not-found, or store failure.
       operationId: patch_mcp_server
       parameters:
       - name: id
@@ -475,6 +495,10 @@ paths:
     post:
       tags:
       - mcp-servers
+      summary: Clears stored OAuth tokens for one MCP server (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] on authorization, not-found, or store failure.
       operationId: clear_mcp_oauth
       parameters:
       - name: id
@@ -1996,6 +2020,10 @@ paths:
     get:
       tags:
       - mcp-servers
+      summary: Lists MCP servers bound to a workflow.
+      description: |-
+        # Errors
+        Returns [`ApiError`] when unauthenticated, not found, or the store fails.
       operationId: list_workflow_mcp_bindings
       parameters:
       - name: workflow_id
@@ -2028,6 +2056,10 @@ paths:
     put:
       tags:
       - mcp-servers
+      summary: Replaces all MCP bindings for a workflow (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] on authorization, validation, not-found, or store failure.
       operationId: replace_workflow_mcp_bindings
       parameters:
       - name: workflow_id
@@ -2079,6 +2111,10 @@ paths:
     post:
       tags:
       - mcp-servers
+      summary: Binds one MCP server to a workflow (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] on authorization, validation, not-found, or store failure.
       operationId: bind_workflow_mcp_server
       parameters:
       - name: workflow_id
@@ -2135,6 +2171,10 @@ paths:
     delete:
       tags:
       - mcp-servers
+      summary: Unbinds one MCP server from a workflow (admin only).
+      description: |-
+        # Errors
+        Returns [`ApiError`] on authorization, not-found, or store failure.
       operationId: unbind_workflow_mcp_server
       parameters:
       - name: workflow_id

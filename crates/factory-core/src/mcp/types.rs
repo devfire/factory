@@ -218,7 +218,7 @@ impl McpOAuthSecretBundle {
         struct Wire<'a> { access_token: &'a str, refresh_token: Option<&'a str> }
         serde_json::to_vec(&Wire {
             access_token: self.access_token.expose_secret(),
-            refresh_token: self.refresh_token.as_ref().map(|t| t.expose_secret()),
+            refresh_token: self.refresh_token.as_ref().map(secrecy::ExposeSecret::expose_secret),
         })
     }
     /// # Errors

@@ -867,7 +867,7 @@ mod tests {
             .await
             .expect("missing skill must fail");
         assert!(err.to_string().contains("nope"), "{err}");
-        assert!(req.skills.is_empty());
+        assert!(matches!(req.skills.as_slice(), []));
         assert!(store.recorded.lock().unwrap().is_empty());
     }
 
@@ -880,7 +880,7 @@ mod tests {
         let mut req = omp_request(Some(Vec::new()));
         let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req).await;
         assert!(err.is_none());
-        assert!(req.skills.is_empty());
+        assert!(matches!(req.skills.as_slice(), []));
     }
 
     #[tokio::test]

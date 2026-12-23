@@ -116,6 +116,10 @@ fn trimmed(v: Option<String>) -> Option<String> {
 }
 
 /// `POST /ui/mcp-servers` — create a remote MCP server (admin).
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF/admin failure, invalid input, or store failure.
 pub async fn create_mcp_server(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -159,6 +163,10 @@ pub async fn create_mcp_server(
 }
 
 /// `POST /ui/mcp-servers/{id}/enabled`
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF/admin failure, invalid input, or store failure.
 pub async fn set_mcp_server_enabled(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -185,6 +193,10 @@ pub async fn set_mcp_server_enabled(
 }
 
 /// `POST /ui/mcp-servers/{id}/clear-oauth`
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF/admin failure or store failure.
 pub async fn clear_mcp_oauth(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -198,6 +210,10 @@ pub async fn clear_mcp_oauth(
 }
 
 /// `POST /ui/mcp-servers/{id}/delete`
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF/admin failure, unknown server, or store failure.
 pub async fn delete_mcp_server(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -214,6 +230,10 @@ pub async fn delete_mcp_server(
 }
 
 /// `GET /ui/mcp-servers`
+///
+/// # Errors
+///
+/// Returns `ApiError` on store failure.
 pub async fn list_mcp_servers(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,

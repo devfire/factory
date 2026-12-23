@@ -75,8 +75,8 @@ impl McpAdminStore for FakeMcp {
         if let Some(v) = &patch.name { r.name = v.clone(); }
         if let Some(v) = &patch.endpoint_url { r.endpoint_url = v.clone(); }
         if let Some(v) = patch.transport { r.transport = v; }
-        if let Some(v) = &patch.oauth_client_profile { r.oauth_client_profile = v.clone(); }
-        if let Some(v) = &patch.oauth_scopes { r.oauth_scopes = v.clone(); }
+        if let Some(v) = &patch.oauth_client_profile { r.oauth_client_profile.clone_from(v); }
+        if let Some(v) = &patch.oauth_scopes { r.oauth_scopes.clone_from(v); }
         if let Some(v) = patch.enabled { r.enabled = v; }
         Ok(r.clone())
     }

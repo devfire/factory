@@ -7,6 +7,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::error::ApiError;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
+use factory_core::model::RunEvent;
 use factory_core::ids::RunId;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -74,6 +75,109 @@ pub async fn stream_run_events(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+enum ChangeSend {
+    Sent,
+    Break,
+    Return,
+}
+
+/// Sends one batch of domain events, advancing the cursor per event.
+/// None means the sink closed (caller returns); Some(last) carries
+/// the batch tail for the normalized change event.
+async fn send_domain_events(
+    sse: &mut SseLoop,
+    id: RunId,
+    my_tenant: Uuid,
+    events: Vec<RunEvent>,
+    cursor: &mut i64,
+) -> Option<Option<(i64, String)>> {
+    let mut last_event: Option<(i64, String)> = None;
+    for ev in events {
+        *cursor = ev.seq;
+        last_event = Some((ev.seq, ev.event_type.clone()));
+        let sse_ev = match Event::default()
+            .id(ev.seq.to_string())
+            .event(ev.event_type)
+            .json_data(ev.payload_json)
+        {
+            Ok(sse_ev) => sse_ev,
+            Err(err) => {
+                tracing::warn!(
+                    tenant_id = %my_tenant,
+                    run_id = %id,
+                    seq = ev.seq,
+                    error = %err,
+                    "sse run events stream failed to serialize event payload"
+                );
+                continue;
+            }
+        };
+        if !sse.send(sse_ev).await {
+            return None;
+        }
+    }
+    Some(last_event)
+}
+
+/// Sends the normalized per-batch change wake-up event.
+async fn send_change_event(
+    sse: &mut SseLoop,
+    id: RunId,
+    my_tenant: Uuid,
+    seq: i64,
+    event_type: &str,
+) -> ChangeSend {
+    let change_ev = match Event::default()
+        .id(seq.to_string())
+        .event("change")
+        .json_data(serde_json::json!({
+            "seq": seq,
+            "event_type": event_type,
+            "run_id": id.as_uuid(),
+        })) {
+        Ok(change_ev) => change_ev,
+        Err(err) => {
+            tracing::warn!(
+                tenant_id = %my_tenant,
+                run_id = %id,
+                seq,
+                error = %err,
+                "sse run events stream failed to serialize change event"
+            );
+            return ChangeSend::Break;
+        }
+    };
+    if sse.send(change_ev).await {
+        ChangeSend::Sent
+    } else {
+        ChangeSend::Return
+    }
+}
+
+/// Sends the terminal done event (serialize failures only log).
+async fn send_done_event(sse: &mut SseLoop, id: RunId, my_tenant: Uuid, cursor: i64) {
+    match Event::default()
+        .id(cursor.to_string())
+        .event("done")
+        .json_data(serde_json::json!({
+            "seq": cursor,
+            "run_id": id.as_uuid(),
+        })) {
+        Ok(done_ev) => {
+            sse.send(done_ev).await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                tenant_id = %my_tenant,
+                run_id = %id,
+                seq = cursor,
+                error = %err,
+                "sse run events stream failed to serialize done event"
+            );
+        }
+    }
+}
+
 async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
     let my_tenant = sse.auth.tenant_id;
     loop {
@@ -124,58 +228,20 @@ async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
         };
         sse.reset_backoff();
         let full_batch = events.len() >= usize::try_from(SSE_BATCH_LIMIT).unwrap_or(usize::MAX);
-        let mut last_event: Option<(i64, String)> = None;
-        for ev in events {
-            cursor = ev.seq;
-            last_event = Some((ev.seq, ev.event_type.clone()));
-            let sse_ev = match Event::default()
-                .id(ev.seq.to_string())
-                .event(ev.event_type)
-                .json_data(ev.payload_json)
-            {
-                Ok(sse_ev) => sse_ev,
-                Err(err) => {
-                    tracing::warn!(
-                        tenant_id = %my_tenant,
-                        run_id = %id,
-                        seq = ev.seq,
-                        error = %err,
-                        "sse run events stream failed to serialize event payload"
-                    );
-                    continue;
-                }
-            };
-            if !sse.send(sse_ev).await {
-                return;
-            }
-        }
+        let Some(last_event) =
+            send_domain_events(&mut sse, id, my_tenant, events, &mut cursor).await
+        else {
+            return;
+        };
         // Normalized wake-up for UI clients: named domain events cannot
         // be wildcard-listened to from `EventSource`, so one `change`
         // per batch tells the page to refetch the run fragment. Raw
         // domain events above stay for existing stream consumers.
         if let Some((seq, event_type)) = last_event {
-            let change_ev = match Event::default()
-                .id(seq.to_string())
-                .event("change")
-                .json_data(serde_json::json!({
-                    "seq": seq,
-                    "event_type": event_type,
-                    "run_id": id.as_uuid(),
-                })) {
-                Ok(change_ev) => change_ev,
-                Err(err) => {
-                    tracing::warn!(
-                        tenant_id = %my_tenant,
-                        run_id = %id,
-                        seq,
-                        error = %err,
-                        "sse run events stream failed to serialize change event"
-                    );
-                    break;
-                }
-            };
-            if !sse.send(change_ev).await {
-                return;
+            match send_change_event(&mut sse, id, my_tenant, seq, &event_type).await {
+                ChangeSend::Sent => {}
+                ChangeSend::Break => break,
+                ChangeSend::Return => return,
             }
         }
         if full_batch {
@@ -188,26 +254,7 @@ async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
             // Terminal + drained: tell the client to close instead
             // of auto-reconnecting into an immediately-closing
             // stream.
-            match Event::default()
-                .id(cursor.to_string())
-                .event("done")
-                .json_data(serde_json::json!({
-                    "seq": cursor,
-                    "run_id": id.as_uuid(),
-                })) {
-                Ok(done_ev) => {
-                    sse.send(done_ev).await;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        tenant_id = %my_tenant,
-                        run_id = %id,
-                        seq = cursor,
-                        error = %err,
-                        "sse run events stream failed to serialize done event"
-                    );
-                }
-            }
+            send_done_event(&mut sse, id, my_tenant, cursor).await;
             break;
         }
         let current_cursor = cursor;

@@ -55,7 +55,7 @@ impl GithubProvider {
     /// Builds the provider with a 10-second-timeout HTTP client.
     ///
     /// Redirects are disabled so a 307/308 cannot forward the bearer
-    /// token or the token-exchange body (client_secret/code/verifier)
+    /// token or the token-exchange body (`client_secret/code/verifier`)
     /// to another host.
     ///
     /// # Errors

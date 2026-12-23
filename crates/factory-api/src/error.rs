@@ -259,7 +259,9 @@ impl ApiError {
                 "Skill Name Conflict",
                 format!("a skill named `{name}` already exists"),
             ),
-            StoreError::InvalidSkill { reason } => Self::unprocessable(reason),
+            StoreError::InvalidSkill { reason } | StoreError::InvalidMcpServer { reason } => {
+                Self::unprocessable(reason)
+            }
             StoreError::McpServerNotFound(id) => {
                 Self::not_found(format!("MCP server {id} not found"))
             }
@@ -268,7 +270,6 @@ impl ApiError {
                 "MCP Server Conflict",
                 format!("an MCP server named `{name}` already exists"),
             ),
-            StoreError::InvalidMcpServer { reason } => Self::unprocessable(reason),
             StoreError::McpServerNotConnected(id) => Self::unprocessable(format!(
                 "MCP server {id} is not connected"
             )),

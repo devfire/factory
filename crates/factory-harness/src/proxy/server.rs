@@ -216,6 +216,78 @@ fn sign_bedrock_request(
     }
 }
 
+/// Reads the request body under a 30s slowloris timeout, parses it as
+/// JSON when possible, and forwards exactly what was validated:
+/// re-serializing the parsed body collapses duplicate JSON keys
+/// (last-key-wins in the parser) so a first-key-wins upstream cannot see
+/// a different `model` than the allowlist checked. Non-JSON bodies are
+/// forwarded raw (and are rejected by `enforce_model_allowlist` on
+/// allowlisted POST routes).
+async fn read_validated_body(
+    body: Body,
+) -> Result<(axum::body::Bytes, Option<serde_json::Value>), Response<Body>> {
+    // Slowloris body trickle: bound the buffered body read (30s) in
+    // addition to the byte cap; `to_bytes` alone waits indefinitely for a
+    // client that never finishes its body.
+    let body_result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        to_bytes(body, MAX_REQUEST_BODY_BYTES),
+    )
+    .await;
+    let Ok(Ok(body_bytes)) = body_result else {
+        return Err(error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+    };
+    let body_json: Option<serde_json::Value> = if body_bytes.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&body_bytes).ok()
+    };
+    let body_bytes: axum::body::Bytes = match &body_json {
+        Some(json) => match serde_json::to_vec(json) {
+            Ok(serialized) => axum::body::Bytes::from(serialized),
+            Err(_) => {
+                return Err(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to serialize validated request body",
+                ));
+            }
+        },
+        None => body_bytes,
+    };
+    Ok((body_bytes, body_json))
+}
+
+/// Builds the fixed-origin upstream URL and headers for a provider
+/// route: allowlisted path, real key injected, sandbox credential
+/// headers consumed, hop-by-hop headers cut, and Bedrock requests
+/// SigV4-signed with the grant's federated credentials (the signature
+/// covers method, URL incl. query, headers, and body hash, so it can
+/// only be computed per request).
+fn build_upstream_target(
+    provider: Provider,
+    config: &ProviderConfig,
+    parts: &axum::http::request::Parts,
+    rest: &str,
+    body_bytes: &[u8],
+) -> Result<(url::Url, HeaderMap), Response<Body>> {
+    let mut url = config.upstream_base.clone();
+    url.set_path(&format!("{}/{}", url.path().trim_end_matches('/'), rest));
+    url.set_query(strip_api_key_query(parts.uri.query()).as_deref());
+    let mut upstream_headers = build_upstream_headers(&parts.headers, provider, config);
+    if provider == Provider::Bedrock {
+        let Some(bedrock) = &config.bedrock else {
+            return Err(error_response(StatusCode::BAD_GATEWAY, "provider not configured"));
+        };
+        sign_bedrock_request(
+            &parts.method,
+            &url,
+            &mut upstream_headers,
+            body_bytes,
+            bedrock,
+        );
+    }
+    Ok((url, upstream_headers))
+}
 /// Request path for per-task Unix sockets only. The socket's grant
 /// (`digest`) implicitly authenticates every connection on it; there is no
 /// token-header auth and no shared TCP listener.
@@ -266,38 +338,9 @@ pub(crate) async fn process_request(
         Err(err_resp) => return err_resp,
     };
 
-    // Slowloris body trickle: bound the buffered body read (30s) in
-    // addition to the byte cap; `to_bytes` alone waits indefinitely for a
-    // client that never finishes its body.
-    let body_result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        to_bytes(body, MAX_REQUEST_BODY_BYTES),
-    )
-    .await;
-    let Ok(Ok(body_bytes)) = body_result else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
-    };
-    let body_json: Option<serde_json::Value> = if body_bytes.is_empty() {
-        None
-    } else {
-        serde_json::from_slice(&body_bytes).ok()
-    };
-    // Forward exactly what was validated: re-serializing the parsed
-    // body collapses duplicate JSON keys (last-key-wins in the parser)
-    // so a first-key-wins upstream cannot see a different `model` than
-    // the allowlist checked. Non-JSON bodies are forwarded raw (and are
-    // rejected by `enforce_model_allowlist` on allowlisted POST routes).
-    let body_bytes: axum::body::Bytes = match &body_json {
-        Some(json) => match serde_json::to_vec(json) {
-            Ok(serialized) => axum::body::Bytes::from(serialized),
-            Err(_) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to serialize validated request body",
-                );
-            }
-        },
-        None => body_bytes,
+    let (body_bytes, body_json) = match read_validated_body(body).await {
+        Ok(parsed) => parsed,
+        Err(err_resp) => return err_resp,
     };
     let request_model = provider.request_model(&rest, body_json.as_ref());
     if let Err(err_resp) = enforce_model_allowlist(
@@ -310,28 +353,11 @@ pub(crate) async fn process_request(
         return err_resp;
     }
 
-    // Build the upstream request: fixed origin + allowlisted path, real key
-    // injected, sandbox credential headers consumed, hop-by-hop headers cut.
-    let mut url = config.upstream_base.clone();
-    url.set_path(&format!("{}/{}", url.path().trim_end_matches('/'), rest));
-    url.set_query(strip_api_key_query(parts.uri.query()).as_deref());
-
-    let mut upstream_headers = build_upstream_headers(&parts.headers, provider, config);
-    // Bedrock (Phase 3): SigV4-sign with this grant's federated
-    // credentials — the signature covers method, URL (incl. query),
-    // headers, and body hash, so it can only be computed per request.
-    if provider == Provider::Bedrock {
-        let Some(bedrock) = &config.bedrock else {
-            return error_response(StatusCode::BAD_GATEWAY, "provider not configured");
+    let (url, upstream_headers) =
+        match build_upstream_target(provider, config, &parts, &rest, &body_bytes) {
+            Ok(target) => target,
+            Err(err_resp) => return err_resp,
         };
-        sign_bedrock_request(
-            &parts.method,
-            &url,
-            &mut upstream_headers,
-            &body_bytes,
-            bedrock,
-        );
-    }
 
     let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method");

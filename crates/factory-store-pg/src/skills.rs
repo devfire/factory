@@ -122,7 +122,7 @@ impl SkillStore for PgStore {
         .map_err(|err| {
             let is_unique_violation = err
                 .as_database_error()
-                .and_then(|e| e.code())
+                .and_then(sqlx::error::DatabaseError::code)
                 .is_some_and(|code| code.as_ref() == "23505");
             if is_unique_violation {
                 StoreError::SkillNameConflict {

@@ -78,7 +78,7 @@ impl OperatorOAuthClientRegistry {
     /// Parses `FACTORY_MCP_OAUTH_CLIENTS` (JSON array).
     /// # Errors
     /// Rejects malformed JSON, duplicate profiles/issuers, empty profile or
-    /// client_id, non-HTTPS endpoints, and half-specified endpoint pairs.
+    /// `client_id`, non-HTTPS endpoints, and half-specified endpoint pairs.
     pub fn parse(json: &str) -> Result<Self, OperatorRegistryError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

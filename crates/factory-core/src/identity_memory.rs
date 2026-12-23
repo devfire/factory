@@ -474,7 +474,7 @@ impl IdentityStore for InMemoryIdentityStore {
                 return Err(StoreError::Forbidden {
                     reason: "device code approver is not a tenant member".to_owned(),
                 });
-            };
+            }
         }
         let Some(rec) = inner.device_codes.get_mut(&key) else {
             return Ok(DevicePoll::Unknown);

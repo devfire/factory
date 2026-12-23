@@ -132,6 +132,7 @@ pub async fn download_artifact(
 
 /// Extracts the final path component and strips quotes, backslashes, CR/LF, and non-ASCII/control
 /// bytes so `Content-Disposition: attachment; filename="..."` cannot be injected.
+#[must_use]
 pub fn sanitize_disposition_filename(logical_path: &str) -> String {
     let base = logical_path
         .rsplit(['/', '\\'])

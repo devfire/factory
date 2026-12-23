@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ArtifactId, IdempotencyKey, RunId};
-use factory_core::model::{ApprovalDecision, ApprovalStatus};
+use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -75,6 +75,63 @@ pub struct UiDecisionForm {
     pub csrf_token: String,
 }
 
+/// Loads and renders the approval-bound plan artifact, if any.
+async fn load_plan_render(
+    state: &WebState,
+    auth: &AuthContext,
+    id: RunId,
+    approval: Option<&ApprovalRequest>,
+) -> (Option<SanitizedHtml>, bool, Option<String>, Option<ApprovalStatus>, String) {
+    match approval {
+        Some(req) => {
+            let artifact_id = req.binding.plan_artifact_id;
+            let (html, truncated) = match state
+                .api
+                .artifact_store
+                .get_artifact(auth, artifact_id)
+                .await
+            {
+                Ok(art) => {
+                    let body = art.body;
+                    match tokio::task::spawn_blocking(move || {
+                        render_bounded_plan_markdown(&body)
+                    })
+                    .await
+                    {
+                        Ok((rendered, truncated)) => (Some(rendered), truncated),
+                        Err(err) => {
+                            tracing::warn!(
+                                run_id = %id,
+                                artifact_id = %artifact_id,
+                                error = %err,
+                                "plan markdown render task failed"
+                            );
+                            (None, false)
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %id,
+                        artifact_id = %artifact_id,
+                        error = %err,
+                        "failed to load plan artifact for run detail"
+                    );
+                    (None, false)
+                }
+            };
+            (
+                html,
+                truncated,
+                Some(artifact_id.to_string()),
+                Some(req.status),
+                req.binding.plan_sha256.as_str().to_owned(),
+            )
+        }
+        None => (None, false, None, None, String::new()),
+    }
+}
+
 /// # Errors
 ///
 /// Returns the store-derived `ApiError` when loading the run, its tasks,
@@ -113,54 +170,7 @@ pub async fn run_detail(
         .map_err(|e| ApiError::from_store(e, None))?;
 
     let (plan_html, plan_truncated, plan_artifact_id, approval_status, approval_plan_sha256) =
-        match approval {
-            Some(ref req) => {
-                let artifact_id = req.binding.plan_artifact_id;
-                let (html, truncated) = match state
-                    .api
-                    .artifact_store
-                    .get_artifact(&auth, artifact_id)
-                    .await
-                {
-                    Ok(art) => {
-                        let body = art.body;
-                        match tokio::task::spawn_blocking(move || {
-                            render_bounded_plan_markdown(&body)
-                        })
-                        .await
-                        {
-                            Ok((rendered, truncated)) => (Some(rendered), truncated),
-                            Err(err) => {
-                                tracing::warn!(
-                                    run_id = %id,
-                                    artifact_id = %artifact_id,
-                                    error = %err,
-                                    "plan markdown render task failed"
-                                );
-                                (None, false)
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            run_id = %id,
-                            artifact_id = %artifact_id,
-                            error = %err,
-                            "failed to load plan artifact for run detail"
-                        );
-                        (None, false)
-                    }
-                };
-                (
-                    html,
-                    truncated,
-                    Some(artifact_id.to_string()),
-                    Some(req.status),
-                    req.binding.plan_sha256.as_str().to_owned(),
-                )
-            }
-            None => (None, false, None, None, String::new()),
-        };
+        load_plan_render(&state, &auth, id, approval.as_ref()).await;
 
     let pipeline = Pipeline::new(&run, &tasks, &events);
     let definition = match factory_dsl::parse_and_validate_existing(&run.workflow_yaml) {

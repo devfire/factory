@@ -70,7 +70,7 @@ impl AwsRegion {
 
     /// AWS DNS suffix for this region's partition: `cn-` regions are
     /// `aws-cn` (`amazonaws.com.cn`), everything else is `aws`
-    /// (`amazonaws.com`). GovCloud (`us-gov-*`) uses the standard suffix.
+    /// (`amazonaws.com`). `GovCloud` (`us-gov-*`) uses the standard suffix.
     #[must_use]
     pub fn dns_suffix(&self) -> &'static str {
         if self.0.starts_with("cn-") {
@@ -462,7 +462,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 /// Percent-decodes valid `%XX` sequences into raw bytes without turning `+`
-/// into space (RFC 3986 / SigV4 semantics). Malformed `%` escapes pass through
+/// into space (RFC 3986 / `SigV4` semantics). Malformed `%` escapes pass through
 /// as literal `%` bytes so the subsequent encoder emits `%25`.
 fn percent_decode_bytes(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
@@ -539,7 +539,7 @@ fn canonical_query(query: &str) -> String {
 }
 
 /// Trims leading/trailing whitespace and collapses interior runs of
-/// ASCII whitespace to a single space (`trimall` in SigV4 terms).
+/// ASCII whitespace to a single space (`trimall` in `SigV4` terms).
 fn collapse_header_whitespace(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut pending_space = false;

@@ -111,7 +111,7 @@ async fn skills_api_crud_and_tenant_isolation(pool: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, body) = request(&app, "GET", "/v1/skills", common::BOB_TOKEN, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body["skills"].as_array().unwrap().is_empty());
+    assert_eq!(body["skills"].as_array().unwrap().len(), 0);
 
     // Patch description, then delete.
     let (status, body) = request(

@@ -19,6 +19,10 @@ use crate::handlers::ApiJson;
 
 const REVOKE: &str = "Factory cleared its stored copy only and did not call provider revocation; revoke the OAuth grant in the provider account if needed";
 
+/// Lists MCP servers visible to the authenticated caller.
+///
+/// # Errors
+/// Returns [`ApiError`] on authentication or store failure.
 #[utoipa::path(get, path = "/v1/mcp-servers", tag = "mcp-servers", security(("bearer" = [])),
     responses((status = 200, body = McpServerListResponse), (status = 401, body = ProblemDetails)))]
 pub async fn list_mcp_servers(State(state): State<ApiState>, Extension(auth): Extension<AuthContext>) -> Result<Json<McpServerListResponse>, ApiError> {
@@ -26,6 +30,10 @@ pub async fn list_mcp_servers(State(state): State<ApiState>, Extension(auth): Ex
     Ok(Json(McpServerListResponse { mcp_servers: rows.iter().map(McpServerResponse::from).collect() }))
 }
 
+/// Creates an MCP server (admin only).
+///
+/// # Errors
+/// Returns [`ApiError`] on authorization, validation, conflict, or store failure.
 #[utoipa::path(post, path = "/v1/mcp-servers", tag = "mcp-servers", security(("bearer" = [])),
     request_body = CreateMcpServerRequest,
     responses((status = 201, body = McpServerResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 409, body = ProblemDetails), (status = 422, body = ProblemDetails)))]
@@ -36,6 +44,10 @@ pub async fn create_mcp_server(State(state): State<ApiState>, Extension(auth): E
     Ok((StatusCode::CREATED, Json(McpServerResponse::from(&row))).into_response())
 }
 
+/// Gets one MCP server by id.
+///
+/// # Errors
+/// Returns [`ApiError`] when unauthenticated, not found, or the store fails.
 #[utoipa::path(get, path = "/v1/mcp-servers/{id}", tag = "mcp-servers", security(("bearer" = [])),
     params(("id" = Uuid, Path)), responses((status = 200, body = McpServerResponse), (status = 401, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
 pub async fn get_mcp_server(State(state): State<ApiState>, Extension(auth): Extension<AuthContext>, Path(id): Path<Uuid>) -> Result<Json<McpServerResponse>, ApiError> {
@@ -44,6 +56,10 @@ pub async fn get_mcp_server(State(state): State<ApiState>, Extension(auth): Exte
     Ok(Json(McpServerResponse::from(&row)))
 }
 
+/// Patches one MCP server (admin only).
+///
+/// # Errors
+/// Returns [`ApiError`] on authorization, validation, not-found, or store failure.
 #[utoipa::path(patch, path = "/v1/mcp-servers/{id}", tag = "mcp-servers", security(("bearer" = [])),
     params(("id" = Uuid, Path)), request_body = PatchMcpServerRequest,
     responses((status = 200, body = McpServerResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails), (status = 422, body = ProblemDetails)))]
@@ -54,6 +70,10 @@ pub async fn patch_mcp_server(State(state): State<ApiState>, Extension(auth): Ex
     Ok(Json(McpServerResponse::from(&row)))
 }
 
+/// Deletes one MCP server (admin only).
+///
+/// # Errors
+/// Returns [`ApiError`] on authorization, not-found, or store failure.
 #[utoipa::path(delete, path = "/v1/mcp-servers/{id}", tag = "mcp-servers", security(("bearer" = [])),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = DeleteMcpServerResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
@@ -66,6 +86,10 @@ pub async fn delete_mcp_server(State(state): State<ApiState>, Extension(auth): E
     Ok(Json(DeleteMcpServerResponse { deleted, revoke_instruction: REVOKE.to_owned() }))
 }
 
+/// Clears stored OAuth tokens for one MCP server (admin only).
+///
+/// # Errors
+/// Returns [`ApiError`] on authorization, not-found, or store failure.
 #[utoipa::path(post, path = "/v1/mcp-servers/{id}/clear-oauth", tag = "mcp-servers", security(("bearer" = [])),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = ClearMcpOAuthResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
@@ -77,6 +101,10 @@ pub async fn clear_mcp_oauth(State(state): State<ApiState>, Extension(auth): Ext
     Ok(Json(ClearMcpOAuthResponse { cleared: true, revoke_instruction: REVOKE.to_owned() }))
 }
 
+/// Lists MCP servers bound to a workflow.
+///
+/// # Errors
+/// Returns [`ApiError`] when unauthenticated, not found, or the store fails.
 #[utoipa::path(get, path = "/v1/workflows/{workflow_id}/mcp-servers", tag = "mcp-servers", security(("bearer" = [])),
     params(("workflow_id" = Uuid, Path)), responses((status = 200, body = WorkflowMcpBindingsResponse), (status = 401, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
 pub async fn list_workflow_mcp_bindings(State(state): State<ApiState>, Extension(auth): Extension<AuthContext>, Path(workflow_id): Path<Uuid>) -> Result<Json<WorkflowMcpBindingsResponse>, ApiError> {
@@ -84,6 +112,10 @@ pub async fn list_workflow_mcp_bindings(State(state): State<ApiState>, Extension
     Ok(Json(WorkflowMcpBindingsResponse { workflow_id, bindings: bindings.iter().map(McpBindingResponse::from).collect() }))
 }
 
+/// Replaces all MCP bindings for a workflow (admin only).
+///
+/// # Errors
+/// Returns [`ApiError`] on authorization, validation, not-found, or store failure.
 #[utoipa::path(put, path = "/v1/workflows/{workflow_id}/mcp-servers", tag = "mcp-servers", security(("bearer" = [])),
     params(("workflow_id" = Uuid, Path)), request_body = ReplaceWorkflowMcpBindingsRequest,
     responses((status = 200, body = WorkflowMcpBindingsResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails), (status = 422, body = ProblemDetails)))]
@@ -95,6 +127,10 @@ pub async fn replace_workflow_mcp_bindings(State(state): State<ApiState>, Extens
     Ok(Json(WorkflowMcpBindingsResponse { workflow_id, bindings: bindings.iter().map(McpBindingResponse::from).collect() }))
 }
 
+/// Binds one MCP server to a workflow (admin only).
+///
+/// # Errors
+/// Returns [`ApiError`] on authorization, validation, not-found, or store failure.
 #[utoipa::path(post, path = "/v1/workflows/{workflow_id}/mcp-servers/{mcp_server_id}", tag = "mcp-servers", security(("bearer" = [])),
     params(("workflow_id" = Uuid, Path), ("mcp_server_id" = Uuid, Path)), request_body = BindMcpServerRequest,
     responses((status = 201, body = McpBindingResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails), (status = 422, body = ProblemDetails)))]
@@ -106,6 +142,10 @@ pub async fn bind_workflow_mcp_server(State(state): State<ApiState>, Extension(a
     Ok((StatusCode::CREATED, Json(McpBindingResponse::from(&binding))).into_response())
 }
 
+/// Unbinds one MCP server from a workflow (admin only).
+///
+/// # Errors
+/// Returns [`ApiError`] on authorization, not-found, or store failure.
 #[utoipa::path(delete, path = "/v1/workflows/{workflow_id}/mcp-servers/{mcp_server_id}", tag = "mcp-servers", security(("bearer" = [])),
     params(("workflow_id" = Uuid, Path), ("mcp_server_id" = Uuid, Path)),
     responses((status = 204, description = "Unbound"), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails)))]

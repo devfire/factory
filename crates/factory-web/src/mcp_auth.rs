@@ -109,30 +109,27 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
         .await
         .map_err(|e| e.to_string())?;
         // Public-only DCR when discovery gave no client identity.
-        let (client_id, auth_method) = match plan.client_id.clone() {
-            Some(id) => {
-                let method = profile.map_or("none", |p| p.token_endpoint_auth_method.as_str());
-                (Some(id), Some(method.to_owned()))
-            }
-            None => {
-                let reg_url = plan
-                    .registration_endpoint
-                    .as_deref()
-                    .ok_or_else(|| "no client_id and no registration endpoint".to_owned())?;
-                let reg_url = Url::parse(reg_url).map_err(|_| "invalid registration endpoint".to_owned())?;
-                let registered = register_dynamic_client(
-                    &self.client,
-                    &reg_url,
-                    callback_url,
-                    plan.scopes.as_deref(),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                (
-                    Some(registered.client_id),
-                    Some(registered.token_endpoint_auth_method),
-                )
-            }
+        let (client_id, auth_method) = if let Some(id) = plan.client_id.clone() {
+            let method = profile.map_or("none", |p| p.token_endpoint_auth_method.as_str());
+            (Some(id), Some(method.to_owned()))
+        } else {
+            let reg_url = plan
+                .registration_endpoint
+                .as_deref()
+                .ok_or_else(|| "no client_id and no registration endpoint".to_owned())?;
+            let reg_url = Url::parse(reg_url).map_err(|_| "invalid registration endpoint".to_owned())?;
+            let registered = register_dynamic_client(
+                &self.client,
+                &reg_url,
+                callback_url,
+                plan.scopes.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            (
+                Some(registered.client_id),
+                Some(registered.token_endpoint_auth_method),
+            )
         };
         Ok(ResolvedMcpOAuth {
             authorization_endpoint: plan.authorization_endpoint.clone(),
@@ -423,14 +420,12 @@ pub async fn callback(
         access_token: exchanged.access_token,
         refresh_token: exchanged.refresh_token,
     };
-    let plaintext = match bundle.to_json_bytes() {
-        Ok(b) => b,
-        Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save MCP connection."),
+    let Ok(plaintext) = bundle.to_json_bytes() else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save MCP connection.");
     };
     let aad = canonical_mcp_aad(consumed.tenant_id, consumed.mcp_server_id.0, "oauth2", sealer.key_id());
-    let ciphertext = match sealer.seal(&plaintext, &aad) {
-        Ok(c) => c,
-        Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save MCP connection."),
+    let Ok(ciphertext) = sealer.seal(&plaintext, &aad) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save MCP connection.");
     };
     let mut metadata = consumed.oauth_metadata.clone();
     metadata.scopes_granted = exchanged.scopes_granted.clone();

@@ -19,7 +19,7 @@ use crate::db::{map_sqlx_err, purge_expired_rows};
 use crate::identity_helpers::{
     DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, ResolvedRow, backend, ensure_identity,
     ensure_tenant, insert_membership_audit, insert_session, parse_kind, parse_role,
-    upsert_membership,
+    revoke_and_prune_stale_group_memberships, upsert_membership,
 };
 
 #[async_trait]
@@ -72,38 +72,7 @@ impl IdentityStore for PgStore {
             .iter()
             .map(|g| g.external_group_id.as_str())
             .collect();
-        // Revoke live sessions for tenants about to be removed, before the
-        // membership delete, so re-adding the user cannot resurrect
-        // previously orphaned (but unexpired) tokens.
-        sqlx::query(
-            "UPDATE sessions SET revoked_at = $4 \
-             WHERE user_id = $1 AND revoked_at IS NULL AND tenant_id IN ( \
-                 SELECT id FROM tenants \
-                 WHERE kind = 'group' AND source_provider = $2 \
-                   AND NOT (source_external_group_id = ANY($3::text[])) \
-             )",
-        )
-        .bind(user_id)
-        .bind(provider)
-        .bind(&wanted)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        sqlx::query(
-            "DELETE FROM tenant_memberships \
-             WHERE user_id = $1 AND tenant_id IN ( \
-                 SELECT id FROM tenants \
-                 WHERE kind = 'group' AND source_provider = $2 \
-                   AND NOT (source_external_group_id = ANY($3::text[])) \
-             )",
-        )
-        .bind(user_id)
-        .bind(provider)
-        .bind(&wanted)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        revoke_and_prune_stale_group_memberships(&mut tx, provider, user_id, &wanted, now).await?;
 
         for group in groups {
             let slug = format!("{provider}-org-{}", group.external_group_id);

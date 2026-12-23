@@ -131,7 +131,7 @@ impl IpCidr {
 fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        v4 => v4,
+        v4 @ IpAddr::V4(_) => v4,
     }
 }
 
@@ -248,8 +248,6 @@ pub enum ServeError {
 /// Builds the Axum router and the generated `OpenAPI` 3.1.0 specification atomically via `utoipa-axum`.
 pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::OpenApi) {
     let auth_state = state.clone();
-    let max_concurrency = state.config.max_concurrency.max(1);
-    let request_timeout = state.config.request_timeout;
 
     let (v1_router, mut openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(runs::create_run, runs::list_runs))
@@ -329,16 +327,31 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
 
     openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;
 
+    let router = assemble_router(state, auth_state, v1_router, health_router, &openapi);
+    (router, openapi)
+}
+
+/// Applies auth, load-shedding, and shared outer layers to the split routers.
+fn assemble_router(
+    state: ApiState,
+    auth_state: ApiState,
+    v1_router: Router<ApiState>,
+    health_router: Router<ApiState>,
+    openapi: &utoipa::openapi::OpenApi,
+) -> Router {
+    let max_concurrency = state.config.max_concurrency.max(1);
+    let request_timeout = state.config.request_timeout;
+
     let v1_protected = v1_router
         .with_state(state.clone())
         .route_layer(axum_mw::from_fn_with_state(auth_state, require_bearer_auth));
 
     let spec_yaml = Arc::new(
-        serde_saphyr::to_string(&openapi)
+        serde_saphyr::to_string(openapi)
             .unwrap_or_else(|e| format!("# OpenAPI YAML serialization failed: {e}\n")),
     );
     let spec_json =
-        Arc::new(serde_json::to_string_pretty(&openapi).unwrap_or_else(|e| {
+        Arc::new(serde_json::to_string_pretty(openapi).unwrap_or_else(|e| {
             format!("{{\"error\":\"OpenAPI JSON serialization failed: {e}\"}}")
         }));
 
@@ -361,16 +374,14 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
     );
 
-    let router = api_router
+    api_router
         .merge(health_router)
         .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
         .layer(SetSensitiveRequestHeadersLayer::new([
             header::AUTHORIZATION,
             header::COOKIE,
         ]))
-        .layer(axum_mw::from_fn(request_id_middleware));
-
-    (router, openapi)
+        .layer(axum_mw::from_fn(request_id_middleware))
 }
 
 /// Fallback for unmatched routes: a bare Axum 404 names neither the route

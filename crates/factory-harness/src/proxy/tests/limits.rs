@@ -699,7 +699,6 @@ async fn connect_with_single_connection_slot_succeeds_via_handoff() {
     });
     let upstream = MockServer::start().await;
     let (proxy, _guard, _socket) = start_proxy(&upstream);
-    let _ = &_socket;
     proxy.register_test_egress_dial(
         "tunnel.example.test",
         egress_port,
@@ -748,9 +747,24 @@ async fn connect_with_single_connection_slot_succeeds_via_handoff() {
     drop(guard);
 }
 
+/// Sends one raw CONNECT and returns the proxy's first response chunk.
+async fn attempt(addr: &std::path::Path) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut s = tokio::net::UnixStream::connect(addr)
+        .await
+        .expect("connect");
+    s.write_all(
+        b"CONNECT tunnel.example.test:443 HTTP/1.1\r\nhost: tunnel.example.test:443\r\n\r\n",
+    )
+    .await
+    .expect("write");
+    let mut buf = Vec::new();
+    s.read_buf(&mut buf).await.expect("read");
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 #[tokio::test]
 async fn connect_counts_against_max_requests() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let upstream = MockServer::start().await;
     let (proxy, _guard, _socket) = start_proxy(&upstream);
     let mut guard = proxy
@@ -770,19 +784,6 @@ async fn connect_counts_against_max_requests() {
         .expect("mint capped grant");
     let socket = serve_task_socket(&mut guard);
     let proxy_addr = socket.path().to_path_buf();
-    async fn attempt(addr: &std::path::Path) -> String {
-        let mut s = tokio::net::UnixStream::connect(addr)
-            .await
-            .expect("connect");
-        s.write_all(
-            b"CONNECT tunnel.example.test:443 HTTP/1.1\r\nhost: tunnel.example.test:443\r\n\r\n",
-        )
-        .await
-        .expect("write");
-        let mut buf = Vec::new();
-        s.read_buf(&mut buf).await.expect("read");
-        String::from_utf8_lossy(&buf).into_owned()
-    }
     // First CONNECT consumes the single request slot (then fails DNS in
     // this environment or is refused non-public; either way it counted).
     let _first = attempt(proxy_addr.as_path()).await;

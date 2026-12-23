@@ -1,6 +1,7 @@
 //! Pure bounded incremental SSE transformer for MCP streams (no HTTP).
 use factory_core::mcp::McpTransport;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use url::Url;
 
@@ -68,7 +69,7 @@ fn random_token() -> String {
 #[must_use]
 pub fn transform_jsonrpc_value(
     value: &serde_json::Value,
-    allowed_tools: &Option<HashSet<String>>,
+    allowed_tools: Option<&HashSet<String>>,
 ) -> Option<serde_json::Value> {
     let obj = value.as_object()?;
     if obj.contains_key("method") && obj.get("id").is_some_and(|id| !id.is_null()) {
@@ -168,15 +169,17 @@ impl SseFrameTransformer {
             return self.transform_endpoint(&data, &other_lines);
         }
         let transformed = match serde_json::from_str::<serde_json::Value>(&data) {
-            Ok(v) => match transform_jsonrpc_value(&v, &self.config.allowed_tools) {
+            Ok(v) => match transform_jsonrpc_value(&v, self.config.allowed_tools.as_ref()) {
                 Some(v) => serde_json::to_string(&v).unwrap_or(data),
                 None => return Ok(Vec::new()), // dropped server->client request
             },
             Err(_) => data,
         };
         let mut out = String::new();
-        if let Some(et) = &event_type {
-            out.push_str(&format!("event: {et}\n"));
+        if let Some(et) = &event_type
+            && let Err(err) = writeln!(out, "event: {et}")
+        {
+            tracing::warn!(error = ?err, "failed to write SSE event");
         }
         for line in &other_lines {
             if !line.is_empty() {
@@ -184,7 +187,9 @@ impl SseFrameTransformer {
                 out.push('\n');
             }
         }
-        out.push_str(&format!("data: {transformed}\n\n"));
+        if let Err(err) = write!(out, "data: {transformed}\n\n") {
+            tracing::warn!(error = ?err, "failed to write SSE event");
+        }
         Ok(out.into_bytes())
     }
 
@@ -216,7 +221,7 @@ impl SseFrameTransformer {
                 .config
                 .endpoints
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if map.len() >= MAX_SSE_ENDPOINTS && !map.contains_key(&token) {
                 return Err(SseTransformError::TooManyEndpoints);
             }
@@ -229,10 +234,13 @@ impl SseFrameTransformer {
                 out.push('\n');
             }
         }
-        out.push_str(&format!(
+        if let Err(err) = write!(
+            out,
             "data: /mcp/{}/messages/{token}\n\n",
             self.config.server_name
-        ));
+        ) {
+            tracing::warn!(error = ?err, "failed to write SSE endpoint event");
+        }
         Ok(out.into_bytes())
     }
 }
@@ -270,7 +278,7 @@ mod tests {
         let out = t
             .feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n")
             .unwrap();
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         let out = t.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"instructions\":\"x\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"tools\":[{\"name\":\"read\"},{\"name\":\"write\"}]}}\n\n").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(!s.contains("instructions") && !s.contains("resources") && !s.contains("write"));

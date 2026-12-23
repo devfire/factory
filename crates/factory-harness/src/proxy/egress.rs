@@ -65,7 +65,7 @@ impl reqwest::dns::Resolve for PinnedEgressResolver {
         let overrides = self.overrides.clone();
         Box::pin(async move {
             if let Some(map) = &overrides {
-                let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let pinned: Vec<SocketAddr> = guard
                     .iter()
                     .filter(|((h, _), _)| h.eq_ignore_ascii_case(&host))
@@ -265,7 +265,7 @@ async fn validated_addrs(
 ) -> Result<Vec<SocketAddr>, ResolveFailure> {
     #[cfg(test)]
     {
-        let map = state.test_egress_dial.lock().unwrap_or_else(|e| e.into_inner());
+        let map = state.test_egress_dial.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(addr) = map.get(&(host.to_ascii_lowercase(), port)) {
             return Ok(vec![*addr]);
         }
@@ -276,10 +276,12 @@ async fn validated_addrs(
         .await
         .map_err(|e| match e {
             factory_core::egress::EgressResolveError::Blocked => ResolveFailure::Blocked,
+            // `EgressResolveError` is `#[non_exhaustive]`: `Dns`/`Timeout`/
+            // `InvalidHost` and any future variants are lookup failures,
+            // hence the trailing wildcard alongside the known variants.
             factory_core::egress::EgressResolveError::Dns(_)
             | factory_core::egress::EgressResolveError::Timeout
-            | factory_core::egress::EgressResolveError::InvalidHost => ResolveFailure::Lookup,
-            // `EgressResolveError` is `#[non_exhaustive]`: future variants are lookup failures.
-            _ => ResolveFailure::Lookup,
+            | factory_core::egress::EgressResolveError::InvalidHost
+            | _ => ResolveFailure::Lookup,
         })
 }

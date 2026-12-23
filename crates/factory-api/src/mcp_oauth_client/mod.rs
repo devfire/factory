@@ -136,6 +136,8 @@ impl McpOAuthHttpClient {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[allow(clippy::expect_used)]
+    /// # Panics
+    /// Panics if the test HTTP client cannot be built.
     pub fn with_test_overrides(
         policy: EgressNetworkPolicy,
         overrides: HashMap<(String, u16), SocketAddr>,
@@ -213,7 +215,7 @@ impl McpOAuthHttpClient {
                 // client_id is in the form; reqwest basic auth needs it separately — caller
                 // duplicates it into the form, so pull it back out here.
                 let client_id = form.iter().find(|(k, _)| *k == "client_id").map(|(_, v)| *v).unwrap_or_default().to_owned();
-                req.basic_auth(client_id, client_secret.map(|s| s.expose_secret()))
+                req.basic_auth(client_id, client_secret.map(secrecy::ExposeSecret::expose_secret))
             }
         };
         let resp = req.send().await.map_err(|e| TokenCallError::Transient(e.without_url().to_string()))?;
@@ -250,24 +252,21 @@ pub(crate) fn parse_token_response(
     bytes: &[u8],
 ) -> Result<TokenResponse, TokenCallError> {
     // GitHub may return form-encoded on some paths; support it as fallback.
-    let wire: TokenWire = match serde_json::from_slice::<TokenWire>(bytes) {
-        Ok(w) => w,
-        Err(_) => {
-            let text = String::from_utf8_lossy(bytes);
-            let mut map = HashMap::new();
-            for pair in text.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    map.insert(k.to_owned(), urlencoding_decode(v));
-                }
+    let wire: TokenWire = if let Ok(w) = serde_json::from_slice::<TokenWire>(bytes) { w } else {
+        let text = String::from_utf8_lossy(bytes);
+        let mut map = HashMap::new();
+        for pair in text.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                map.insert(k.to_owned(), urlencoding_decode(v));
             }
-            TokenWire {
-                access_token: map.get("access_token").cloned(),
-                refresh_token: map.get("refresh_token").cloned(),
-                expires_in: map.get("expires_in").and_then(|v| v.parse().ok()),
-                scope: map.get("scope").cloned(),
-                error: map.get("error").cloned(),
-                error_description: map.get("error_description").cloned(),
-            }
+        }
+        TokenWire {
+            access_token: map.get("access_token").cloned(),
+            refresh_token: map.get("refresh_token").cloned(),
+            expires_in: map.get("expires_in").and_then(|v| v.parse().ok()),
+            scope: map.get("scope").cloned(),
+            error: map.get("error").cloned(),
+            error_description: map.get("error_description").cloned(),
         }
     };
     if let Some(err) = wire.error.as_deref().filter(|e| !e.is_empty()) {

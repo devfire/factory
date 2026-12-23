@@ -417,7 +417,7 @@ fn build_worker(
         .transpose()
         .context("invalid FACTORY_MCP_PRIVATE_ALLOWLIST")?
         .unwrap_or_default();
-    bwrap_cfg.mcp_private_allowlist = mcp_private_allowlist.clone();
+    bwrap_cfg.mcp_private_allowlist.clone_from(&mcp_private_allowlist);
     let mcp_policy = factory_core::egress::EgressNetworkPolicy::new(mcp_private_allowlist);
     let mcp_operator_clients = Arc::new(
         opts.mcp_oauth_clients

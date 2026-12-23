@@ -474,6 +474,10 @@ fn parse_allowed_tools(raw: Option<&str>) -> Result<Option<Vec<String>>, ApiErro
 }
 
 /// `POST /ui/workflows/{workflow_id}/mcp-servers/{server_id}/bind` (admin)
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF/admin failure, invalid tool names, or store failure.
 pub async fn bind_workflow_mcp(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -500,6 +504,10 @@ pub async fn bind_workflow_mcp(
 }
 
 /// `POST /ui/workflows/{workflow_id}/mcp-servers/{server_id}/unbind` (admin)
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF/admin failure or store failure.
 pub async fn unbind_workflow_mcp(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,

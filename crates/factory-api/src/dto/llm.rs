@@ -13,6 +13,8 @@ use crate::error::ApiError;
 /// Deserializes `Option<Option<T>>` patch fields so that an explicit JSON
 /// `null` means "clear" (`Some(None)`) instead of collapsing to the
 /// absent-field outer `None` (the stock derive behavior).
+// Serde patch pattern: outer `None` = absent, `Some(None)` = explicit null clear.
+#[allow(clippy::option_option)]
 fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,

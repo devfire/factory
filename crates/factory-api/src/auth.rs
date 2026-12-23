@@ -154,6 +154,9 @@ pub fn hash_session_token(raw: &str) -> Sha256Hex {
 /// browser-kind sessions (those authenticate via cookie only).
 /// Storage failures propagate as [`StoreError`] so callers can return
 /// `503 Service Unavailable` instead of masking an outage as `401`.
+///
+/// # Errors
+/// Propagates [`StoreError`] from session resolution.
 pub async fn resolve_bearer_session(
     store: &dyn IdentityStore,
     raw_token: &str,

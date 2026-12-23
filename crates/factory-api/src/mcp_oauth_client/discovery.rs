@@ -42,13 +42,13 @@ struct AsMetadata {
     scopes_supported: Option<Vec<String>>,
 }
 
-fn well_known_url(base: &Url, kind: &str) -> Option<Url> {
+fn well_known_url(base: &Url, kind: &str) -> Url {
     // Insert `/.well-known/<kind>` between origin and the base path (RFC 8414 §3).
     let mut u = base.clone();
     let path = base.path().trim_end_matches('/');
     u.set_path(&format!("/.well-known/{kind}{path}"));
     u.set_query(None);
-    Some(u)
+    u
 }
 
 fn extract_resource_metadata(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -73,7 +73,7 @@ async fn fetch_prm(
         && let Ok(u) = Url::parse(&meta) {
         candidates.push(u);
     }
-    if let Some(u) = well_known_url(endpoint, "oauth-protected-resource") { candidates.push(u); }
+    candidates.push(well_known_url(endpoint, "oauth-protected-resource"));
     // Root fallback: origin + /.well-known/oauth-protected-resource
     let mut root = endpoint.clone();
     root.set_path("/.well-known/oauth-protected-resource");
@@ -82,10 +82,7 @@ async fn fetch_prm(
 
     for url in candidates {
         if client.check_url(&url).is_err() { continue; }
-        let (st, _, body) = match client.get_raw(&url).await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+        let Ok((st, _, body)) = client.get_raw(&url).await else { continue };
         if !st.is_success() { continue; }
         let prm: Prm = serde_json::from_slice(&body)
             .map_err(|e| McpOAuthError::Discovery(format!("invalid protected resource metadata: {e}")))?;
@@ -108,7 +105,7 @@ async fn fetch_as_metadata(
 ) -> Result<AsMetadata, McpOAuthError> {
     let issuer_url = Url::parse(issuer).map_err(|_| McpOAuthError::Discovery("invalid issuer".into()))?;
     for kind in ["oauth-authorization-server", "openid-configuration"] {
-        let Some(url) = well_known_url(&issuer_url, kind) else { continue };
+        let url = well_known_url(&issuer_url, kind);
         if client.check_url(&url).is_err() { continue; }
         let Ok((st, _, body)) = client.get_raw(&url).await else { continue };
         if !st.is_success() { continue; }

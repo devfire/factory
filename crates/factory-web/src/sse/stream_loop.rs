@@ -104,6 +104,7 @@ pub struct SseQuota {
 }
 
 impl SseQuota {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             global: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
@@ -115,6 +116,10 @@ impl SseQuota {
     /// Non-blocking admission: `503` when any of global / tenant /
     /// session caps is reached. The returned permit releases all three
     /// quotas on drop, including early stream termination.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ApiError` (503) when any cap is reached.
     pub fn try_acquire(
         self: &Arc<Self>,
         auth: &AuthContext,

@@ -1,5 +1,5 @@
 //! Split MCP persistence ports: admin, OAuth flow, and worker execution.
-//! ApiState holds only the first two; the worker holds only execution.
+//! `ApiState` holds only the first two; the worker holds only execution.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

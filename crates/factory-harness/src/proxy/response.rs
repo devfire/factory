@@ -309,8 +309,27 @@ struct ResponsePump {
     accumulated: ResponseUsage,
     finished: bool,
     expect_usage: bool,
-    saw_truncated_line: bool,
-    in_truncated_line: bool,
+    truncation: TruncationState,
+}
+
+/// Combined state of the former `saw_truncated_line` and
+/// `in_truncated_line` bools: being inside a truncated line implies one
+/// was seen, so the illegal `in && !saw` combination is unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TruncationState {
+    Clean,
+    SawTruncated,
+    InTruncatedLine,
+}
+
+impl TruncationState {
+    fn saw_truncated(self) -> bool {
+        self != Self::Clean
+    }
+
+    fn in_truncated_line(self) -> bool {
+        self == Self::InTruncatedLine
+    }
 }
 
 impl ResponsePump {
@@ -319,8 +338,7 @@ impl ResponsePump {
     /// (so cost is never marked authoritative), and retains a small overlap
     /// tail so a usage object straddling `MAX_SSE_LINE_BYTES` stays intact.
     fn truncate_line_buffer(&mut self) {
-        self.saw_truncated_line = true;
-        self.in_truncated_line = true;
+        self.truncation = TruncationState::InTruncatedLine;
         self.accumulated.merge(&usage_from_fragment(&self.line));
         let drain = self.line.len().saturating_sub(TRUNCATED_LINE_OVERLAP_BYTES);
         self.line.drain(..drain);
@@ -361,8 +379,8 @@ impl ResponsePump {
             }
 
             if saw_newline {
-                if self.in_truncated_line {
-                    self.in_truncated_line = false;
+                if self.truncation.in_truncated_line() {
+                    self.truncation = TruncationState::SawTruncated;
                     self.accumulated.merge(&usage_from_fragment(&self.line));
                 } else {
                     self.accumulated.merge(&usage_from_data_line(&self.line));
@@ -377,7 +395,7 @@ impl ResponsePump {
             return;
         }
         self.finished = true;
-        if self.in_truncated_line && !self.line.is_empty() {
+        if self.truncation.in_truncated_line() && !self.line.is_empty() {
             self.accumulated.merge(&usage_from_fragment(&self.line));
         }
         // Incremental usage first, then the tail scan as a fallback for
@@ -388,7 +406,7 @@ impl ResponsePump {
         if !response.has_usage {
             // A truncated line or a 2xx generation response with no
             // recoverable usage must not record authoritative $0.
-            if self.saw_truncated_line || self.expect_usage {
+            if self.truncation.saw_truncated() || self.expect_usage {
                 self.usage.cost_unknown.store(true, Ordering::SeqCst);
             }
             return;
@@ -441,7 +459,7 @@ impl ResponsePump {
         // Even with salvaged usage, a dropped over-long line means the
         // recovered figure may be incomplete: keep it as a floor, but
         // never claim the total is authoritative.
-        if self.saw_truncated_line {
+        if self.truncation.saw_truncated() {
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
         }
     }
@@ -466,8 +484,7 @@ pub(crate) fn pump_body(
         accumulated: ResponseUsage::default(),
         finished: false,
         expect_usage,
-        saw_truncated_line: false,
-        in_truncated_line: false,
+        truncation: TruncationState::Clean,
     };
     let stream = futures_util::stream::unfold(initial, |mut pump| async move {
         if pump.finished {

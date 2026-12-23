@@ -160,7 +160,7 @@ pub async fn patch_llm_provider(
                 }
                 enrollment
                     .validate_config(&config)
-                    .map_err(|e| ApiError::unprocessable(e.to_string()))?
+                    .map_err(|e| ApiError::unprocessable(e.to_string()))?;
             }
             None => {
                 return Err(ApiError::unprocessable(format!(

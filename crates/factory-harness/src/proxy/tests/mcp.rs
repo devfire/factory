@@ -91,7 +91,7 @@ async fn legacy_sse_endpoint_rewrite_and_message_forward() {
     assert!(!body.contains("sampling"), "{body}");
     // Extract token and POST a tools/list through it.
     let token = body.split("/mcp/github/messages/").nth(1).and_then(|r| r.split_whitespace().next()).expect("token").trim();
-    assert!(!token.is_empty());
+    assert_ne!(token, "");
     let (status, body) = socket_request(s.path(), "POST", &format!("/mcp/github/messages/{token}"), r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("\"ok\":true"), "{body}");

@@ -99,7 +99,7 @@ impl BoundRow {
     }
     async fn insert_snapshot(&self, tx: &mut Transaction<'_, Postgres>, tenant_id: Uuid, run_id: Uuid, now: DateTime<Utc>) -> Result<(), StoreError> {
         let meta: Option<factory_core::mcp::McpOAuthMetadata> =
-            if self.oauth_config_json.as_object().is_some_and(|o| o.is_empty()) { None }
+            if self.oauth_config_json.as_object().is_some_and(serde_json::Map::is_empty) { None }
             else { Some(serde_json::from_value(self.oauth_config_json.clone()).map_err(|e| StoreError::Decode { entity: "mcp_servers", message: e.to_string(), source: Some(Box::new(e)) })?) };
         sqlx::query("INSERT INTO run_mcp_servers (tenant_id, run_id, mcp_server_id, name, transport, endpoint_url, auth_mode, connected_by_user_id, oauth_client_id, oauth_resource, binding_allowed_tools_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (tenant_id, run_id, mcp_server_id) DO NOTHING")
             .bind(tenant_id).bind(run_id).bind(self.mcp_server_id).bind(&self.name).bind(&self.transport)

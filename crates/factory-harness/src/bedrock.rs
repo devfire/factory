@@ -312,9 +312,7 @@ impl CredentialSource for BedrockFederatedSource {
         if !status.is_success() {
             // Surface only the sanitized AWS error code (no body echo: it can
             // carry request ids / account hints we do not need).
-            let code = xml_tag(&xml, "Code")
-                .map(|raw| sanitize_error_code(&raw))
-                .unwrap_or_else(|| "unknown".to_owned());
+            let code = xml_tag(&xml, "Code").map_or_else(|| "unknown".to_owned(), |raw| sanitize_error_code(&raw));
             let (map, code_label) = if status.as_u16() == 429 || status.is_server_error() {
                 (transient as fn(String) -> CredentialResolveError, code)
             } else {
@@ -442,7 +440,7 @@ mod tests {
         assert_eq!(federated.access_key_id, "ASIATEST123");
         assert_eq!(federated.secret_access_key.expose_secret(), "minted-secret");
         assert_eq!(
-            federated.session_token.as_ref().map(|s| s.expose_secret()),
+            federated.session_token.as_ref().map(secrecy::ExposeSecret::expose_secret),
             Some("minted-token")
         );
         assert_eq!(federated.region.as_str(), "eu-west-1");

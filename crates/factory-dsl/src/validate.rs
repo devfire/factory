@@ -104,8 +104,13 @@ pub fn is_valid_branch(s: &str) -> bool {
         && !s.contains("..")
         && !s.contains("//")
         && !s.contains("@{")
-        && s.split('/')
-            .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
+        && s.split('/').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with('.')
+                && !std::path::Path::new(seg)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        })
         && s.chars().all(|c| {
             !c.is_control()
                 && !c.is_whitespace()
@@ -467,44 +472,50 @@ fn validate_llm_provider_ref(name: &str, model: &str, pin: &str, issues: &mut Ve
     }
 }
 
+fn validate_omp_yolo_action(name: &str, action: &TaskAction, issues: &mut Vec<String>) {
+    let TaskAction::OmpYolo {
+        prompt,
+        model,
+        llm_provider_ref,
+        skills,
+        mcp_servers,
+        network,
+        output_schema,
+        inputs,
+        outputs,
+        ..
+    } = action
+    else {
+        return;
+    };
+    validate_task_mcp_servers(name, mcp_servers, *network, issues);
+    validate_text(name, "omp_yolo.prompt", prompt, issues);
+    validate_text(name, "omp_yolo.model", model, issues);
+    if explicit_model_provider(model).is_none() {
+        issues.push(format!(
+            "state `{name}`: omp_yolo.model `{model}` must name an explicit \
+                 provider as `<provider>/<model>` (anthropic, openai, openrouter, \
+                 google/gemini, or bedrock), e.g. `openrouter/meta/muse-ember-1.1`; \
+                 bare or fuzzy selectors would bill whichever LLM provider \
+                 connection is bound at dispatch"
+        ));
+    }
+    if let Some(pin) = llm_provider_ref {
+        validate_llm_provider_ref(name, model, pin, issues);
+    }
+    if let Some(skill_names) = skills {
+        validate_task_skills(name, skill_names, issues);
+    }
+    if let Some(schema) = output_schema {
+        validate_text(name, "omp_yolo.output_schema", schema, issues);
+    }
+    validate_artifact_paths(name, "inputs", inputs, issues);
+    validate_artifact_paths(name, "outputs", outputs, issues);
+}
+
 fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String>) {
     match action {
-        TaskAction::OmpYolo {
-            prompt,
-            model,
-            llm_provider_ref,
-            skills,
-            mcp_servers,
-            network,
-            output_schema,
-            inputs,
-            outputs,
-            ..
-        } => {
-            validate_task_mcp_servers(name, mcp_servers, *network, issues);
-            validate_text(name, "omp_yolo.prompt", prompt, issues);
-            validate_text(name, "omp_yolo.model", model, issues);
-            if explicit_model_provider(model).is_none() {
-                issues.push(format!(
-                    "state `{name}`: omp_yolo.model `{model}` must name an explicit \
-                     provider as `<provider>/<model>` (anthropic, openai, openrouter, \
-                     google/gemini, or bedrock), e.g. `openrouter/meta/muse-ember-1.1`; \
-                     bare or fuzzy selectors would bill whichever LLM provider \
-                     connection is bound at dispatch"
-                ));
-            }
-            if let Some(pin) = llm_provider_ref {
-                validate_llm_provider_ref(name, model, pin, issues);
-            }
-            if let Some(skill_names) = skills {
-                validate_task_skills(name, skill_names, issues);
-            }
-            if let Some(schema) = output_schema {
-                validate_text(name, "omp_yolo.output_schema", schema, issues);
-            }
-            validate_artifact_paths(name, "inputs", inputs, issues);
-            validate_artifact_paths(name, "outputs", outputs, issues);
-        }
+        TaskAction::OmpYolo { .. } => validate_omp_yolo_action(name, action, issues),
         TaskAction::Command {
             argv,
             env,

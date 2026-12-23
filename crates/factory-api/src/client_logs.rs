@@ -48,7 +48,7 @@ impl FactoryClient {
         }
         let mut url = self.join_url(&format!("v1/runs/{run_id}/tasks/{task_id}/logs"))?;
         url.path_segments_mut()
-            .map_err(|_| ClientError::InvalidUrl("base URL cannot have path segments".to_owned()))?
+            .map_err(|()| ClientError::InvalidUrl("base URL cannot have path segments".to_owned()))?
             .push(log_id);
         {
             let mut pairs = url.query_pairs_mut();

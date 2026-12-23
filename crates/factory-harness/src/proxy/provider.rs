@@ -564,7 +564,7 @@ pub fn redact_bytes(bytes: &[u8], secrets: &[String]) -> Vec<u8> {
     }
     let mut sorted: Vec<&[u8]> = secrets
         .iter()
-        .map(|s| s.as_bytes())
+        .map(std::string::String::as_bytes)
         .filter(|s| s.len() >= 4)
         .collect();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));

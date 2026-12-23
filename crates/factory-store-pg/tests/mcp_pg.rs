@@ -91,7 +91,7 @@ async fn pg_mcp_binding_ceiling_validation_no_partial(pool: PgPool) {
     for bad in [vec![], vec!["a".to_string(), "a".to_string()], (0..129).map(|i| format!("t{i}")).collect::<Vec<_>>(), vec!["bad tool".to_string()]] {
         assert!(store.bind_workflow_mcp_server(&alice, wf, McpServerId(id), Some(bad), now()).await.is_err(), "bad ceiling accepted");
     }
-    assert!(store.list_workflow_mcp_bindings(&alice, wf).await.unwrap().is_empty());
+    assert_eq!(store.list_workflow_mcp_bindings(&alice, wf).await.unwrap(), [] as [factory_core::mcp::WorkflowMcpBinding; 0]);
     store.bind_workflow_mcp_server(&alice, wf, McpServerId(id), Some(vec!["read".into()]), now()).await.unwrap();
     // replace with invalid must not clear existing
     let bad_replace = vec![WorkflowMcpBinding { workflow_id: wf, mcp_server_id: McpServerId(id), name: "github".into(), allowed_tools: Some(vec![]) }];
@@ -167,6 +167,6 @@ async fn pg_mcp_run_snapshots_inline_gate_and_cascade(pool: PgPool) {
     assert!(matches!(store.create_run_idempotent_with_attachments(&alice, &IdempotencyKey::parse("mcp-inline-2").unwrap(), &run_req(RunWorkflowSource::Inline { workflow_name: "in".into(), workflow_yaml: inline_yaml }), &[], &[], now()).await.unwrap_err(), StoreError::IdempotencyConflict { .. }));
     // delete cascades snapshot
     assert!(store.delete_mcp_server(&alice, McpServerId(id), now()).await.unwrap());
-    assert!(store.load_run_mcp_servers(alice.tenant_id, run.id).await.unwrap().is_empty());
+    assert_eq!(store.load_run_mcp_servers(alice.tenant_id, run.id).await.unwrap(), [] as [factory_core::mcp::RunMcpServerSnapshotEntry; 0]);
     let _ = pool;
 }

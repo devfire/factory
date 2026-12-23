@@ -53,7 +53,7 @@ fn decode<T>(entity: &'static str, r: Result<T, impl std::error::Error + Send + 
 
 impl McpServerRow {
     pub(crate) fn into_record(self) -> Result<McpServerRecord, StoreError> {
-        let oauth_metadata = if self.oauth_config_json.as_object().is_some_and(|o| o.is_empty()) {
+        let oauth_metadata = if self.oauth_config_json.as_object().is_some_and(serde_json::Map::is_empty) {
             None
         } else {
             Some(decode("mcp_servers", serde_json::from_value::<McpOAuthMetadata>(self.oauth_config_json.clone()))?)

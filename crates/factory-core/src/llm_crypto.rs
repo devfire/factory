@@ -259,6 +259,7 @@ impl SecretDecryptionRing {
     }
 
     #[cfg(test)]
+    #[must_use]
     pub fn derived_public_key_bytes(&self, key_id: &str) -> Option<Vec<u8>> {
         use hpke::Serializable as _;
         self.keys.get(key_id).map(|sk| {

@@ -53,7 +53,7 @@ fn non_retryable(message: String) -> HarnessError {
 fn retryable(message: String) -> HarnessError {
     HarnessError::new(HarnessErrorKind::LaunchFailed { message, retryable: true })
 }
-fn store_err(err: StoreError, ctx: &str) -> HarnessError {
+fn store_err(err: &StoreError, ctx: &str) -> HarnessError {
     if matches!(err, StoreError::Backend { .. }) {
         retryable(format!("{ctx}: {err}"))
     } else {
@@ -166,7 +166,7 @@ async fn contender_wait(deps: &McpExecutionDeps, tenant_id: Uuid, snap: &RunMcpS
     let mut tick: u64 = 0;
     loop {
         let row = deps.store.load_execution_mcp_server(tenant_id, snap.mcp_server_id).await
-            .map_err(|e| store_err(e, "failed to re-read MCP server"))?
+            .map_err(|e| store_err(&e, "failed to re-read MCP server"))?
             .ok_or_else(|| non_retryable(format!("MCP server `{}` was deleted", snap.name)))?;
         verify_identity(&row, snap)?;
         if is_fresh(&row, now) {
@@ -185,7 +185,7 @@ async fn contender_wait(deps: &McpExecutionDeps, tenant_id: Uuid, snap: &RunMcpS
 
 async fn resolve_one(deps: &McpExecutionDeps, tenant_id: Uuid, snap: &RunMcpServerSnapshotEntry, allowed: Option<Vec<String>>, now: DateTime<Utc>, step_timeout: Duration) -> Result<McpServerGrantOffer, HarnessError> {
     let row = deps.store.load_execution_mcp_server(tenant_id, snap.mcp_server_id).await
-        .map_err(|e| store_err(e, "failed to load MCP server"))?
+        .map_err(|e| store_err(&e, "failed to load MCP server"))?
         .ok_or_else(|| non_retryable(format!("MCP server `{}` is missing or deleted", snap.name)))?;
     verify_identity(&row, snap)?;
     match row.auth_mode {
@@ -200,7 +200,7 @@ async fn resolve_one(deps: &McpExecutionDeps, tenant_id: Uuid, snap: &RunMcpServ
                 return Err(non_retryable(format!("MCP server `{}` token expired with no refresh token; relogin required", snap.name)));
             }
             let lease = deps.store.try_claim_oauth_refresh_lease(tenant_id, row.id, row.token_generation, LEASE_TTL_SECS).await
-                .map_err(|e| store_err(e, "failed to claim MCP refresh lease"))?;
+                .map_err(|e| store_err(&e, "failed to claim MCP refresh lease"))?;
             let Some(lease_until) = lease else {
                 return contender_wait(deps, tenant_id, snap, allowed, now, step_timeout).await;
             };
@@ -208,14 +208,14 @@ async fn resolve_one(deps: &McpExecutionDeps, tenant_id: Uuid, snap: &RunMcpServ
                 return Err(non_retryable(format!("MCP server `{}` requires token refresh but worker has no refresher", snap.name)));
             };
             let req = build_refresh_request(deps, &row, &bundle)?;
-            let refreshed: McpRefreshedTokens = match refresher.refresh(&req).await {
+            let new_tokens: McpRefreshedTokens = match refresher.refresh(&req).await {
                 Ok(t) => t,
                 Err(McpRefreshError::Rejected { reason }) => {
                     let summary = format!("oauth refresh rejected: {reason}");
                     // Fenced failure record; a false result means we were fenced out, not a new error.
                     match deps.store.record_oauth_refresh_failure(tenant_id, row.id, row.token_generation, lease_until, summary.clone()).await {
                         Ok(_) => {}
-                        Err(e) => return Err(store_err(e, "failed to record MCP refresh failure")),
+                        Err(e) => return Err(store_err(&e, "failed to record MCP refresh failure")),
                     }
                     return Err(non_retryable(format!("MCP server `{}` {summary}", snap.name)));
                 }
@@ -224,8 +224,8 @@ async fn resolve_one(deps: &McpExecutionDeps, tenant_id: Uuid, snap: &RunMcpServ
                 }
             };
             let new_bundle = McpOAuthSecretBundle {
-                access_token: refreshed.access_token,
-                refresh_token: refreshed.refresh_token.or(bundle.refresh_token.clone()),
+                access_token: new_tokens.access_token,
+                refresh_token: new_tokens.refresh_token.or(bundle.refresh_token.clone()),
             };
             let has_refresh = new_bundle.has_refresh_token();
             let bytes = new_bundle.to_json_bytes()
@@ -238,13 +238,13 @@ async fn resolve_one(deps: &McpExecutionDeps, tenant_id: Uuid, snap: &RunMcpServ
             let sealed = ring.seal_with_key_id(&key_id, &bytes, &aad)
                 .map_err(|e| non_retryable(format!("failed to reseal refreshed MCP tokens for `{}`: {e}", snap.name)))?;
             let access = SecretString::from(new_bundle.access_token.expose_secret());
-            let committed = deps.store.commit_refreshed_oauth_tokens(tenant_id, row.id, row.token_generation, lease_until, sealed, key_id, refreshed.token_expires_at, has_refresh).await
-                .map_err(|e| store_err(e, "failed to commit refreshed MCP tokens"))?;
+            let committed = deps.store.commit_refreshed_oauth_tokens(tenant_id, row.id, row.token_generation, lease_until, sealed, key_id, new_tokens.token_expires_at, has_refresh).await
+                .map_err(|e| store_err(&e, "failed to commit refreshed MCP tokens"))?;
             if !committed {
                 return contender_wait(deps, tenant_id, snap, allowed, now, step_timeout).await;
             }
             let mut updated = row.clone();
-            updated.token_expires_at = refreshed.token_expires_at;
+            updated.token_expires_at = new_tokens.token_expires_at;
             warn_ttl(&updated, now, step_timeout);
             Ok(offer(&row, allowed, Some(access)))
         }
@@ -253,7 +253,7 @@ async fn resolve_one(deps: &McpExecutionDeps, tenant_id: Uuid, snap: &RunMcpServ
 
 pub(super) async fn resolve_mcp_offers(deps: &McpExecutionDeps, tenant_id: Uuid, run_id: crate::ids::RunId, step_refs: &[factory_dsl::McpServerRef], now: DateTime<Utc>, step_timeout: Duration) -> Result<Vec<McpServerGrantOffer>, HarnessError> {
     let snapshot = deps.store.load_run_mcp_servers(tenant_id, run_id).await
-        .map_err(|e| store_err(e, "failed to load run MCP snapshot"))?;
+        .map_err(|e| store_err(&e, "failed to load run MCP snapshot"))?;
     let mut offers = Vec::with_capacity(step_refs.len());
     for step in step_refs {
         let snap = snapshot.iter().find(|s| s.name == step.name())
@@ -285,7 +285,7 @@ pub(super) async fn resolve_and_record_task_mcp_servers(deps: &WorkerDeps, claim
         allowed_tools: o.allowed_tools.clone(),
     }).collect();
     if let Err(e) = deps.store.record_attempt_mcp_servers(attempt.id, claimed.task.id, &claimed.lease_owner, claimed.lease_epoch, &refs).await {
-        return Some(store_err(e, "failed to record attempt MCP servers"));
+        return Some(store_err(&e, "failed to record attempt MCP servers"));
     }
     req.mcp_servers = offers;
     None

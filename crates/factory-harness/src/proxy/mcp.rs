@@ -76,7 +76,7 @@ pub enum PolicyAction {
 #[must_use]
 pub fn evaluate_client_payload(
     value: &serde_json::Value,
-    allowed_tools: &Option<HashSet<String>>,
+    allowed_tools: Option<&HashSet<String>>,
     task: &str,
     server: &str,
 ) -> PolicyAction {
@@ -128,7 +128,7 @@ pub fn evaluate_client_payload(
                 .and_then(serde_json::Value::as_str);
             match name {
                 Some(n) if !n.is_empty() => {
-                    let allowed = allowed_tools.as_ref().is_none_or(|s| s.contains(n));
+                    let allowed = allowed_tools.is_none_or(|s| s.contains(n));
                     tracing::info!(task, mcp_server = server, tool_name = n, decision = if allowed { "allow" } else { "deny" }, "MCP tools/call policy");
                     if !allowed {
                         if has_id {
@@ -226,7 +226,7 @@ pub(crate) async fn handle_mcp_request(
         return error_response(StatusCode::NOT_FOUND, "MCP server not found");
     };
     let upstream_url = if let Some(tok) = &token {
-        let map = grant.sse_endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let map = grant.sse_endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match map.get(tok) {
             Some(u) => u.clone(),
             None => return error_response(StatusCode::NOT_FOUND, "unknown MCP SSE endpoint token"),
@@ -257,7 +257,7 @@ pub(crate) async fn handle_mcp_request(
             if let Some(id) = parsed.get("id") {
                 request_id = id.clone();
             }
-            match evaluate_client_payload(&parsed, &config.allowed_tools, &grant.task_label, &name) {
+            match evaluate_client_payload(&parsed, config.allowed_tools.as_ref(), &grant.task_label, &name) {
                 PolicyAction::Local(local) => {
                     let batch = parsed.is_array();
                     return local_response(local, batch);
@@ -355,11 +355,11 @@ async fn build_mcp_response(
             serde_json::Value::Array(items) => {
                 let mut out = Vec::new();
                 for i in items.drain(..) {
-                    if let Some(t) = transform_jsonrpc_value(&i, &config.allowed_tools) { out.push(t); }
+                    if let Some(t) = transform_jsonrpc_value(&i, config.allowed_tools.as_ref()) { out.push(t); }
                 }
                 serde_json::Value::Array(out)
             }
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Object(_) => transform_jsonrpc_value(&v, &config.allowed_tools).unwrap_or(serde_json::Value::Null),
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Object(_) => transform_jsonrpc_value(&v, config.allowed_tools.as_ref()).unwrap_or(serde_json::Value::Null),
         };
         let mut v = transformed;
         if !local_errors.is_empty() {
@@ -444,7 +444,7 @@ pub async fn preflight_check_mcp_server(
                 while let Some(chunk) = s.next().await {
                     let chunk = chunk.map_err(|e| PreflightError::Retryable(e.to_string()))?;
                     t.feed(&chunk).map_err(|e| PreflightError::NonRetryable(e.to_string()))?;
-                    if !endpoints.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    if !endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
                         return Ok(());
                     }
                 }
@@ -462,25 +462,26 @@ pub async fn preflight_check_mcp_server(
 mod tests {
     use super::*;
 
-    fn allowed() -> Option<HashSet<String>> {
-        Some(["read".to_owned()].into_iter().collect())
+    fn allowed() -> HashSet<String> {
+        ["read".to_owned()].into_iter().collect()
     }
 
     #[test]
     fn policy_disallowed_request_notification_and_tools_call() {
+        let allowed_tools = allowed();
         let req = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}});
-        assert_eq!(evaluate_client_payload(&req, &allowed(), "t", "s"),
+        assert_eq!(evaluate_client_payload(&req, Some(&allowed_tools), "t", "s"),
             PolicyAction::Local(vec![jsonrpc_error(&serde_json::json!(7), -32601, "MCP method not allowed by Factory policy")]));
         let notif = serde_json::json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"});
-        assert_eq!(evaluate_client_payload(&notif, &allowed(), "t", "s"), PolicyAction::Local(Vec::new()));
+        assert_eq!(evaluate_client_payload(&notif, Some(&allowed_tools), "t", "s"), PolicyAction::Local(Vec::new()));
         let denied = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write"}});
-        assert!(matches!(evaluate_client_payload(&denied, &allowed(), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32003));
+        assert!(matches!(evaluate_client_payload(&denied, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32003));
         let bad = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}});
-        assert!(matches!(evaluate_client_payload(&bad, &allowed(), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32602));
+        assert!(matches!(evaluate_client_payload(&bad, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32602));
         let ok = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read"}});
-        assert!(matches!(evaluate_client_payload(&ok, &allowed(), "t", "s"), PolicyAction::Forward { .. }));
+        assert!(matches!(evaluate_client_payload(&ok, Some(&allowed_tools), "t", "s"), PolicyAction::Forward { .. }));
         let batch = serde_json::json!([{"jsonrpc":"2.0","method":"notifications/progress"},{"jsonrpc":"2.0","id":2,"method":"prompts/get"}]);
-        assert!(matches!(evaluate_client_payload(&batch, &allowed(), "t", "s"), PolicyAction::Local(v) if v.len() == 1));
+        assert!(matches!(evaluate_client_payload(&batch, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v.len() == 1));
     }
 
     #[test]

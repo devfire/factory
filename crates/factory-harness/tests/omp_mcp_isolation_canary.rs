@@ -93,7 +93,7 @@ fn json_stdio(name: &str, script: &Path) -> String {
 }
 
 /// (relative path, content) for every documented omp project discovery source.
-/// (path, content, control_must_fire). YAML settings files carry no
+/// (path, content, `control_must_fire`). YAML settings files carry no
 /// server-definition schema in omp 19.8.8 (verified by probing), so their
 /// hostile payload is asserted zero-fire with `--config` but the control
 /// fire is not required for them; every JSON/TOML source must fire.

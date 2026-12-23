@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq as _;
 use tokio_util::sync::CancellationToken;
 
 use factory_core::mcp::McpTransport;
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::SecretString;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -45,7 +45,7 @@ impl std::fmt::Debug for McpGrantConfig {
 impl McpGrantConfig {
     #[must_use]
     pub fn bearer_value(&self) -> Option<&str> {
-        self.bearer_token.as_ref().map(|s| s.expose_secret())
+        self.bearer_token.as_ref().map(secrecy::ExposeSecret::expose_secret)
     }
 }
 
@@ -314,7 +314,7 @@ impl Drop for TokenGuard {
             drop(std::fs::remove_file(path));
         }
         // Recover from poisoning on cleanup: revocation must still happen.
-        let mut grants = self.state.grants.lock().unwrap_or_else(|e| e.into_inner());
+        let mut grants = self.state.grants.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         grants.remove(&self.digest);
     }
 }

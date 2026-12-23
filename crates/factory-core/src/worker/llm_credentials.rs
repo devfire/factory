@@ -393,7 +393,7 @@ mod tests {
         // open (explicit operator opt-in), so this is not an error.
         let rows = vec![conn("anthropic", None, 0, true)];
         let (scoped, _) = plan(&rows, Some("openrouter/vendor/model"), None, now()).unwrap();
-        assert!(scoped.is_empty());
+        assert!(matches!(scoped.as_slice(), []));
     }
 
     #[test]

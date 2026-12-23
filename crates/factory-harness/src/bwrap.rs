@@ -183,7 +183,7 @@ impl BubblewrapRunner {
     async fn credential_proxy(&self) -> Result<Arc<CredentialProxy>, HarnessError> {
         self.proxy
             .get_or_try_init(|| async {
-                CredentialProxy::with_mcp_egress_policy(factory_core::egress::EgressNetworkPolicy::new(self.config.mcp_private_allowlist.clone())).map(Arc::new).map_err(|e| {
+                CredentialProxy::with_mcp_egress_policy(&factory_core::egress::EgressNetworkPolicy::new(self.config.mcp_private_allowlist.clone())).map(Arc::new).map_err(|e| {
                     launch_err(format!("failed to start LLM credential proxy: {e}"), true)
                 })
             })
@@ -314,79 +314,118 @@ impl BubblewrapRunner {
             },
         )
         .await?;
-        let cost_usd =
-            reconcile_and_log_cost(&req, captured.usage_snapshot.as_ref(), captured.omp_cost);
-        // Per-connection spend for every post-capture failure path
-        // (issue #83): computed once from the final snapshot and the
-        // grant-bound connections, then attached to any error below.
-        let llm_debits = provider_debits(
-            captured.usage_snapshot.as_ref(),
-            &session.scoped_connections,
-        );
-
-        let collected_artifacts = if captured.exit_code == 0 {
-            collect_artifacts(
-                &out_dir,
-                &req.expected_output_artifacts,
-                &session.redaction_secrets,
-                captured.proxy_cost,
-                llm_debits.clone(),
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-
-        let (output_revision_ref, output_commit_sha) = cancellable(
-            maybe_publish_worktree(
-                &workspace_dir,
-                &req,
-                captured.exit_code,
-                git_auth.as_ref(),
-                captured.proxy_cost,
-            ),
+        finish_after_capture(PostCapture {
+            req: &req,
+            workspace_dir: &workspace_dir,
+            out_dir: &out_dir,
+            git_auth: git_auth.as_ref(),
             deadline,
-            &cancel,
-        )
+            cancel: &cancel,
+            forge: self.config.forge.as_deref(),
+            captured,
+            session: &session,
+        })
         .await
-        .map_err(|e| e.with_llm_debits(llm_debits.clone()))?;
-
-        let change_request_url = cancellable(
-            maybe_create_change_request(
-                self.config.forge.as_deref(),
-                &req,
-                captured.exit_code,
-                captured.proxy_cost,
-            ),
-            deadline,
-            &cancel,
-        )
-        .await
-        .map_err(|e| e.with_llm_debits(llm_debits.clone()))?;
-
-        let mut outcome = TaskOutcome {
-            exit_code: captured.exit_code,
-            stdout: captured.stdout,
-            stderr: captured.stderr,
-            cost_usd,
-            structured_output: captured.structured_output,
-            collected_artifacts,
-            output_revision_ref,
-            output_commit_sha,
-            change_request_url,
-            llm_provider_costs: Vec::new(),
-            llm_provider_id: None,
-        };
-        attribute_provider_costs(
-            captured.usage_snapshot.as_ref(),
-            &session.scoped_providers,
-            &session.scoped_connections,
-            &mut outcome,
-        );
-        Ok(outcome)
     }
 }
 
+
+/// Inputs for [`finish_after_capture`], grouped so the post-capture
+/// helper does not exceed the argument-count lint.
+struct PostCapture<'a> {
+    req: &'a HarnessRequest,
+    workspace_dir: &'a Path,
+    out_dir: &'a Path,
+    git_auth: Option<&'a GitAuth>,
+    deadline: Instant,
+    cancel: &'a CancellationToken,
+    forge: Option<&'a HttpForgeBroker>,
+    captured: CapturedOutput,
+    session: &'a ProxySession,
+}
+
+/// Post-capture finish for `execute_inner`: cost reconciliation,
+/// artifact collection, worktree publication, change-request
+/// creation, and provider-cost attribution. Every post-capture
+/// failure path carries the per-connection spend computed here.
+async fn finish_after_capture(params: PostCapture<'_>) -> Result<TaskOutcome, HarnessError> {
+    let PostCapture {
+        req,
+        workspace_dir,
+        out_dir,
+        git_auth,
+        deadline,
+        cancel,
+        forge,
+        captured,
+        session,
+    } = params;
+    let cost_usd =
+        reconcile_and_log_cost(req, captured.usage_snapshot.as_ref(), captured.omp_cost);
+    // Per-connection spend for every post-capture failure path
+    // (issue #83): computed once from the final snapshot and the
+    // grant-bound connections, then attached to any error below.
+    let llm_debits = provider_debits(
+        captured.usage_snapshot.as_ref(),
+        &session.scoped_connections,
+    );
+
+    let collected_artifacts = if captured.exit_code == 0 {
+        collect_artifacts(
+            out_dir,
+            &req.expected_output_artifacts,
+            &session.redaction_secrets,
+            captured.proxy_cost,
+            llm_debits.clone(),
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    let (output_revision_ref, output_commit_sha) = cancellable(
+        maybe_publish_worktree(
+            workspace_dir,
+            req,
+            captured.exit_code,
+            git_auth,
+            captured.proxy_cost,
+        ),
+        deadline,
+        cancel,
+    )
+    .await
+    .map_err(|e| e.with_llm_debits(llm_debits.clone()))?;
+
+    let change_request_url = cancellable(
+        maybe_create_change_request(forge, req, captured.exit_code, captured.proxy_cost),
+        deadline,
+        cancel,
+    )
+    .await
+    .map_err(|e| e.with_llm_debits(llm_debits.clone()))?;
+
+    let mut outcome = TaskOutcome {
+        exit_code: captured.exit_code,
+        stdout: captured.stdout,
+        stderr: captured.stderr,
+        cost_usd,
+        structured_output: captured.structured_output,
+        collected_artifacts,
+        output_revision_ref,
+        output_commit_sha,
+        change_request_url,
+        llm_provider_costs: Vec::new(),
+        llm_provider_id: None,
+    };
+    attribute_provider_costs(
+        captured.usage_snapshot.as_ref(),
+        &session.scoped_providers,
+        &session.scoped_connections,
+        &mut outcome,
+    );
+    Ok(outcome)
+}
 struct ProxySession {
     token_guard: Option<TokenGuard>,
     redaction_secrets: Vec<String>,
@@ -430,6 +469,88 @@ fn push_unique_secrets(target: &mut Vec<String>, values: impl IntoIterator<Item 
     }
 }
 
+
+/// Appends a federated (Bedrock) tenant credential to `merged`, unless
+/// a config for Bedrock is already present (first offer wins).
+fn push_federated_offer(
+    merged: &mut Vec<(ProviderConfig, Option<uuid::Uuid>)>,
+    offer: &factory_core::model::LlmCredentialOffer,
+    federated: &factory_core::llm_bedrock::FederatedCredential,
+) {
+    let provider = Provider::Bedrock;
+    if merged.iter().any(|(c, _)| c.provider == provider) {
+        tracing::warn!(
+            provider = %provider,
+            "duplicate tenant credential for provider; keeping the first"
+        );
+        return;
+    }
+    // `federated.region` is a validated `AwsRegion`; construct and
+    // verify the exact partition-matched Bedrock Runtime HTTPS URL
+    // before minting signed credentials into the proxy grant.
+    match federated.region.bedrock_runtime_url() {
+        Ok(upstream_base) => merged.push((
+            ProviderConfig {
+                provider,
+                upstream_base,
+                api_key: secrecy::SecretString::from(String::new()),
+                bedrock: Some(crate::proxy::BedrockAuth {
+                    access_key_id: federated.access_key_id.clone(),
+                    secret_access_key: federated.secret_access_key.clone(),
+                    session_token: federated.session_token.clone(),
+                    region: federated.region.clone(),
+                }),
+            },
+            Some(offer.connection_id),
+        )),
+        Err(err) => tracing::warn!(
+            provider = %provider,
+            error = %err,
+            "skipping tenant credential with invalid bedrock upstream"
+        ),
+    }
+}
+
+/// Appends an API-key tenant credential to `merged`, unless a config
+/// for its provider is already present (first offer wins).
+fn push_api_key_offer(
+    merged: &mut Vec<(ProviderConfig, Option<uuid::Uuid>)>,
+    offer: &factory_core::model::LlmCredentialOffer,
+    secret: &secrecy::SecretString,
+) {
+    match Provider::from_kind_str(offer.kind.as_str()) {
+        Some(Provider::Bedrock) => tracing::warn!(
+            kind = offer.kind.as_str(),
+            "skipping non-federated credential for bedrock provider"
+        ),
+        Some(provider) if !merged.iter().any(|(c, _)| c.provider == provider) => {
+            match url::Url::parse(provider.default_upstream()) {
+                Ok(upstream_base) => merged.push((
+                    ProviderConfig {
+                        provider,
+                        upstream_base,
+                        api_key: secret.clone(),
+                        bedrock: None,
+                    },
+                    Some(offer.connection_id),
+                )),
+                Err(err) => tracing::warn!(
+                    provider = %provider,
+                    error = %err,
+                    "skipping tenant credential with invalid default upstream"
+                ),
+            }
+        }
+        Some(provider) => tracing::warn!(
+            provider = %provider,
+            "duplicate tenant credential for provider; keeping the first"
+        ),
+        None => tracing::warn!(
+            kind = offer.kind.as_str(),
+            "tenant credential kind has no proxy provider (Phase 3)"
+        ),
+    }
+}
 fn resolve_provider_configs(
     req: &HarnessRequest,
     proxy_providers: Option<&[ProviderConfig]>,
@@ -460,72 +581,10 @@ fn resolve_provider_configs(
     for offer in &req.llm_credentials {
         match &offer.material {
             factory_core::llm_provider::CredentialMaterial::Federated(federated) => {
-                let provider = Provider::Bedrock;
-                if merged.iter().any(|(c, _)| c.provider == provider) {
-                    tracing::warn!(
-                        provider = %provider,
-                        "duplicate tenant credential for provider; keeping the first"
-                    );
-                    continue;
-                }
-                // `federated.region` is a validated `AwsRegion`; construct and
-                // verify the exact partition-matched Bedrock Runtime HTTPS URL
-                // before minting signed credentials into the proxy grant.
-                match federated.region.bedrock_runtime_url() {
-                    Ok(upstream_base) => merged.push((
-                        ProviderConfig {
-                            provider,
-                            upstream_base,
-                            api_key: secrecy::SecretString::from(String::new()),
-                            bedrock: Some(crate::proxy::BedrockAuth {
-                                access_key_id: federated.access_key_id.clone(),
-                                secret_access_key: federated.secret_access_key.clone(),
-                                session_token: federated.session_token.clone(),
-                                region: federated.region.clone(),
-                            }),
-                        },
-                        Some(offer.connection_id),
-                    )),
-                    Err(err) => tracing::warn!(
-                        provider = %provider,
-                        error = %err,
-                        "skipping tenant credential with invalid bedrock upstream"
-                    ),
-                }
+                push_federated_offer(&mut merged, offer, federated);
             }
             factory_core::llm_provider::CredentialMaterial::ApiKey(secret) => {
-                match Provider::from_kind_str(offer.kind.as_str()) {
-                    Some(Provider::Bedrock) => tracing::warn!(
-                        kind = offer.kind.as_str(),
-                        "skipping non-federated credential for bedrock provider"
-                    ),
-                    Some(provider) if !merged.iter().any(|(c, _)| c.provider == provider) => {
-                        match url::Url::parse(provider.default_upstream()) {
-                            Ok(upstream_base) => merged.push((
-                                ProviderConfig {
-                                    provider,
-                                    upstream_base,
-                                    api_key: secret.clone(),
-                                    bedrock: None,
-                                },
-                                Some(offer.connection_id),
-                            )),
-                            Err(err) => tracing::warn!(
-                                provider = %provider,
-                                error = %err,
-                                "skipping tenant credential with invalid default upstream"
-                            ),
-                        }
-                    }
-                    Some(provider) => tracing::warn!(
-                        provider = %provider,
-                        "duplicate tenant credential for provider; keeping the first"
-                    ),
-                    None => tracing::warn!(
-                        kind = offer.kind.as_str(),
-                        "tenant credential kind has no proxy provider (Phase 3)"
-                    ),
-                }
+                push_api_key_offer(&mut merged, offer, secret);
             }
         }
     }
@@ -617,6 +676,23 @@ impl BubblewrapRunner {
         })
     }
 
+    /// Defence in depth: also scrub configured/env provider keys and
+    /// forge tokens from captured output.
+    fn add_own_redaction_secrets(&self, redaction_secrets: &mut Vec<String>) {
+        if let Some(providers) = &self.config.proxy_providers {
+            for provider in providers {
+                push_unique_secrets(redaction_secrets, provider.secret_values());
+            }
+        }
+        push_unique_secrets(
+            redaction_secrets,
+            self.env_secret_values.iter().cloned(),
+        );
+        if let Some(broker) = &self.config.forge {
+            push_unique_secrets(redaction_secrets, broker.token_values());
+        }
+    }
+
     async fn setup_proxy_session(
         &self,
         req: &HarnessRequest,
@@ -679,74 +755,33 @@ impl BubblewrapRunner {
                 if matches!(req.command, HarnessCommand::OmpYolo { .. })
                     && !grant_providers.is_empty()
                 {
-                    let agent_dir = scratch_dir.join("omp_agent");
-                    let models_content = render_models_yml(
-                        &format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}"),
-                        guard.token(),
-                        &grant_providers,
+                    models_yml_path = Some(
+                        write_models_yml_file(scratch_dir, &grant_providers, guard.token()).await?,
                     );
-                    let models_path = tokio::task::spawn_blocking(move || {
-                        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-                            ws_err(format!("failed to create omp agent dir: {e}"), true)
-                        })?;
-                        let models_path = agent_dir.join("models.yml");
-                        std::fs::write(&models_path, &models_content).map_err(|e| {
-                            ws_err(format!("failed to write omp models.yml: {e}"), true)
-                        })?;
-                        Ok::<_, HarnessError>(models_path)
-                    })
-                    .await
-                    .map_err(|e| ws_err(format!("failed to write omp models.yml: {e}"), true))??;
                     redaction_secrets = resolved
                         .grant_configs
                         .iter()
                         .flat_map(ProviderConfig::secret_values)
                         .collect();
                     redaction_secrets.push(guard.token().to_owned());
-                    models_yml_path = Some(models_path);
                 }
-                // Preflight each MCP server host-side before spawning bwrap.
-                for cfg in &mcp_configs_for_files {
-                    preflight_check_mcp_server(proxy.mcp_client(), cfg, &CancellationToken::new())
-                        .await
-                        .map_err(|e| launch_err(format!("MCP preflight failed for {}: {e}", cfg.name), e.retryable()))?;
-                    if let Some(tok) = cfg.bearer_value() {
-                        push_unique_secrets(&mut redaction_secrets, [tok.to_owned()]);
-                    }
-                }
+                preflight_mcp_servers(
+                    &proxy,
+                    &mcp_configs_for_files,
+                    &mut redaction_secrets,
+                )
+                .await?;
                 if matches!(req.command, HarnessCommand::OmpYolo { .. }) {
-                    let agent_dir = scratch_dir.join("omp_agent");
-                    std::fs::create_dir_all(&agent_dir)
-                        .map_err(|e| ws_err(format!("failed to create omp agent dir: {e}"), true))?;
-                    let cfg_path = agent_dir.join("factory-mcp-config.yml");
-                    std::fs::write(&cfg_path, render_omp_mcp_config_yml())
-                        .map_err(|e| ws_err(format!("failed to write factory-mcp-config.yml: {e}"), true))?;
+                    let (cfg_path, mcp_path) =
+                        write_mcp_files(scratch_dir, &mcp_configs_for_files)?;
                     mcp_config_yml_path = Some(cfg_path);
-                    if !mcp_configs_for_files.is_empty() {
-                        let mcp_path = agent_dir.join("mcp.json");
-                        let base = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
-                        std::fs::write(&mcp_path, render_mcp_json(&base, &mcp_configs_for_files))
-                            .map_err(|e| ws_err(format!("failed to write mcp.json: {e}"), true))?;
-                        mcp_json_path = Some(mcp_path);
-                    }
+                    mcp_json_path = mcp_path;
                 }
                 token_guard = Some(guard);
             }
         }
 
-        // Defence in depth: also scrub configured/env provider keys and forge tokens.
-        if let Some(providers) = &self.config.proxy_providers {
-            for provider in providers {
-                push_unique_secrets(&mut redaction_secrets, provider.secret_values());
-            }
-        }
-        push_unique_secrets(
-            &mut redaction_secrets,
-            self.env_secret_values.iter().cloned(),
-        );
-        if let Some(broker) = &self.config.forge {
-            push_unique_secrets(&mut redaction_secrets, broker.token_values());
-        }
+        self.add_own_redaction_secrets(&mut redaction_secrets);
 
         Ok(ProxySession {
             token_guard,
@@ -761,6 +796,129 @@ impl BubblewrapRunner {
     }
 }
 
+
+/// Writes the sandbox `models.yml` (proxy base URL, grant token, and
+/// scoped providers) under the scratch `omp_agent` dir on the
+/// blocking pool, returning its host path.
+async fn write_models_yml_file(
+    scratch_dir: &Path,
+    grant_providers: &[Provider],
+    token: &str,
+) -> Result<PathBuf, HarnessError> {
+    let agent_dir = scratch_dir.join("omp_agent");
+    let models_content = render_models_yml(
+        &format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}"),
+        token,
+        grant_providers,
+    );
+    let models_path = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&agent_dir).map_err(|e| {
+            ws_err(format!("failed to create omp agent dir: {e}"), true)
+        })?;
+        let models_path = agent_dir.join("models.yml");
+        std::fs::write(&models_path, &models_content).map_err(|e| {
+            ws_err(format!("failed to write omp models.yml: {e}"), true)
+        })?;
+        Ok::<_, HarnessError>(models_path)
+    })
+    .await
+    .map_err(|e| ws_err(format!("failed to write omp models.yml: {e}"), true))??;
+    Ok(models_path)
+}
+
+/// Preflights each MCP server host-side before spawning bwrap,
+/// adding any bearer tokens to the redaction set.
+async fn preflight_mcp_servers(
+    proxy: &CredentialProxy,
+    configs: &[McpGrantConfig],
+    redaction_secrets: &mut Vec<String>,
+) -> Result<(), HarnessError> {
+    for cfg in configs {
+        preflight_check_mcp_server(proxy.mcp_client(), cfg, &CancellationToken::new())
+            .await
+            .map_err(|e| launch_err(format!("MCP preflight failed for {}: {e}", cfg.name), e.retryable()))?;
+        if let Some(tok) = cfg.bearer_value() {
+            push_unique_secrets(redaction_secrets, [tok.to_owned()]);
+        }
+    }
+    Ok(())
+}
+
+/// Writes the sandbox MCP config files (`factory-mcp-config.yml`,
+/// plus `mcp.json` when any MCP server is granted) under the
+/// scratch `omp_agent` dir, returning their host paths.
+fn write_mcp_files(
+    scratch_dir: &Path,
+    mcp_configs: &[McpGrantConfig],
+) -> Result<(PathBuf, Option<PathBuf>), HarnessError> {
+    let agent_dir = scratch_dir.join("omp_agent");
+    std::fs::create_dir_all(&agent_dir)
+        .map_err(|e| ws_err(format!("failed to create omp agent dir: {e}"), true))?;
+    let cfg_path = agent_dir.join("factory-mcp-config.yml");
+    std::fs::write(&cfg_path, render_omp_mcp_config_yml())
+        .map_err(|e| ws_err(format!("failed to write factory-mcp-config.yml: {e}"), true))?;
+    let mcp_json_path = if mcp_configs.is_empty() {
+        None
+    } else {
+        let mcp_path = agent_dir.join("mcp.json");
+        let base = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
+        std::fs::write(&mcp_path, render_mcp_json(&base, mcp_configs))
+            .map_err(|e| ws_err(format!("failed to write mcp.json: {e}"), true))?;
+        Some(mcp_path)
+    };
+    Ok((cfg_path, mcp_json_path))
+}
+
+/// Applies the fixed sandbox base arguments (tmpfs mounts, namespaces,
+/// capability drop, working directory, and `HOME`/`PATH`) plus any
+/// toolchain binds to `cmd`.
+fn apply_sandbox_base_args(
+    cmd: &mut Command,
+    path_env: &str,
+    toolchain_binds: &[(&'static str, PathBuf, &'static str)],
+) {
+    // bwrap 0.11.1: `--size` takes a plain byte count before the next `--tmpfs`.
+    cmd.args([
+        "--size",
+        "268435456", // 256 MiB
+        "--tmpfs",
+        "/tmp",
+        "--size",
+        "1073741824", // 1 GiB
+        "--tmpfs",
+        "/home/sandbox",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-user-try",
+        "--unshare-cgroup-try",
+        "--cap-drop",
+        "ALL",
+        "--die-with-parent",
+        "--new-session",
+        "--chdir",
+        "/workspace",
+        "--setenv",
+        "HOME",
+        "/home/sandbox",
+        "--setenv",
+        "PATH",
+        path_env,
+    ]);
+    if toolchain_binds
+        .iter()
+        .any(|(_, _, dst)| dst.starts_with("/home/sandbox/.cargo/"))
+    {
+        cmd.arg("--dir").arg("/home/sandbox/.cargo");
+    }
+    for (flag, src, dst) in toolchain_binds {
+        cmd.arg(flag).arg(src).arg(dst);
+    }
+}
 pub(crate) fn build_bwrap_command(
     config: &BubblewrapConfig,
     req: &HarnessRequest,
@@ -802,47 +960,7 @@ pub(crate) fn build_bwrap_command(
         crate::bwrap_env::apply_command_env(&mut cmd, env);
     }
 
-    // bwrap 0.11.1: `--size` takes a plain byte count before the next `--tmpfs`.
-    cmd.args([
-        "--size",
-        "268435456", // 256 MiB
-        "--tmpfs",
-        "/tmp",
-        "--size",
-        "1073741824", // 1 GiB
-        "--tmpfs",
-        "/home/sandbox",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--unshare-user-try",
-        "--unshare-cgroup-try",
-        "--cap-drop",
-        "ALL",
-        "--die-with-parent",
-        "--new-session",
-        "--chdir",
-        "/workspace",
-        "--setenv",
-        "HOME",
-        "/home/sandbox",
-        "--setenv",
-        "PATH",
-        path_env,
-    ]);
-    if toolchain_binds
-        .iter()
-        .any(|(_, _, dst)| dst.starts_with("/home/sandbox/.cargo/"))
-    {
-        cmd.arg("--dir").arg("/home/sandbox/.cargo");
-    }
-    for (flag, src, dst) in &toolchain_binds {
-        cmd.arg(flag).arg(src).arg(dst);
-    }
+    apply_sandbox_base_args(&mut cmd, path_env, &toolchain_binds);
 
     // The sandbox network namespace is always severed.
     cmd.arg("--unshare-net");
@@ -915,7 +1033,7 @@ async fn prepare_sandbox_dirs_and_checkout(
     )
     .await?;
     if !req.input_files.is_empty() {
-        let in_dir = in_dir.to_path_buf();
+        let in_dir = in_dir.clone();
         let files = req
             .input_files
             .iter()
@@ -1073,158 +1191,73 @@ struct DiskQuotaDirs<'a> {
     out_dir: &'a Path,
 }
 
-async fn run_bwrap_and_capture(
-    cmd: &mut Command,
+
+/// Revokes the session grant and attaches the proxy-observed spend
+/// (aggregate and per-connection) to `error`, for every failure path
+/// of `run_bwrap_and_capture` (issue #83).
+async fn revoked_spend_error(session: &mut ProxySession, error: HarnessError) -> HarnessError {
+    let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+    error.with_observed_spend(
+        proxy_known_cost(snapshot.as_ref()),
+        provider_debits(snapshot.as_ref(), &session.scoped_connections),
+    )
+}
+
+/// Total size of the workspace tree before the run (full walk, no
+/// cap: the checkout itself may exceed the quota). Measured on the
+/// blocking pool: the walk is filesystem I/O.
+async fn workspace_size(workspace_dir: &Path) -> u64 {
+    let workspace_dir = workspace_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || dir_size_capped(&workspace_dir, u64::MAX))
+        .await
+        .unwrap_or(0)
+}
+
+/// Whether `/workspace` grew past the writable quota above its
+/// baseline, or `/out` exceeds the quota outright. Measured on the
+/// blocking pool; the walk early-exits once the quota is exceeded.
+async fn over_disk_quota(workspace_dir: &Path, out_dir: &Path, workspace_baseline: u64) -> bool {
+    let workspace_dir = workspace_dir.to_path_buf();
+    let out_dir = out_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        dir_size_capped(
+            &workspace_dir,
+            workspace_baseline.saturating_add(SANDBOX_WRITABLE_QUOTA_BYTES),
+        ) > workspace_baseline.saturating_add(SANDBOX_WRITABLE_QUOTA_BYTES)
+            || dir_size_capped(&out_dir, SANDBOX_WRITABLE_QUOTA_BYTES)
+                > SANDBOX_WRITABLE_QUOTA_BYTES
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn warn_if_truncated(stream: &str, capture: &StreamCapture, max_output_bytes: usize) {
+    if capture.tail.truncated {
+        tracing::warn!(
+            stream = %stream,
+            total_bytes = capture.tail.total_bytes,
+            retained_bytes = capture.tail.bytes.len(),
+            max_output_bytes,
+            "harness output exceeded limit; retained bounded tail"
+        );
+    }
+}
+
+/// Builds the `CapturedOutput` fields from the joined stream
+/// captures: truncation warnings, secret redaction with tail
+/// truncation on a UTF-8 char boundary, and `omp` JSON-stream
+/// cost/structured-output extraction (with the pretty-printed
+/// single-JSON fallback).
+fn finish_captured_output(
+    status: std::process::ExitStatus,
+    stdout_capture: StreamCapture,
+    stderr_capture: &StreamCapture,
     max_output_bytes: factory_core::model::OutputByteLimit,
     stdout_mode: StdoutMode,
-    session: &mut ProxySession,
-    deadline: Instant,
-    cancel: CancellationToken,
-    quota_dirs: DiskQuotaDirs<'_>,
-) -> Result<CapturedOutput, HarnessError> {
-    let workspace_dir = quota_dirs.workspace_dir;
-    let out_dir = quota_dirs.out_dir;
-    // Fail fast: never spawn `bwrap` if already cancelled/past deadline.
-    // Every error below carries both aggregate and per-connection spend
-    // (issue #83) so retries/catches/failures debit the ceiling ledger.
-    if cancel.is_cancelled() {
-        let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-        return Err(
-            HarnessError::new(HarnessErrorKind::Cancelled).with_observed_spend(
-                proxy_known_cost(snapshot.as_ref()),
-                provider_debits(snapshot.as_ref(), &session.scoped_connections),
-            ),
-        );
-    }
-    if Instant::now() >= deadline {
-        let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-        return Err(
-            HarnessError::new(HarnessErrorKind::Timeout).with_observed_spend(
-                proxy_known_cost(snapshot.as_ref()),
-                provider_debits(snapshot.as_ref(), &session.scoped_connections),
-            ),
-        );
-    }
-    // Writable-disk quota baseline: `/workspace` growth is measured above
-    // its pre-run checkout size; `/out` starts empty (quota = its total).
-    // Measured on the blocking pool: the walk is filesystem I/O.
-    let workspace_baseline = {
-        let workspace_dir = workspace_dir.to_path_buf();
-        // Full walk (no cap): the checkout itself may exceed the quota.
-        tokio::task::spawn_blocking(move || dir_size_capped(&workspace_dir, u64::MAX))
-            .await
-            .unwrap_or(0)
-    };
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
-    let stdout_task = spawn_tail_reader(child.stdout.take(), max_output_bytes.get(), stdout_mode);
-    let stderr_task =
-        spawn_tail_reader(child.stderr.take(), max_output_bytes.get(), StdoutMode::Raw);
-
-    // Proxy-observed spend is carried on every failure path too, so a
-    // timed-out/cancelled attempt still debits the run. The snapshot is
-    // taken *after* revoking the grant (see `revoke_and_snapshot`).
-    let mut quota_tick = tokio::time::interval(SANDBOX_QUOTA_CHECK_INTERVAL);
-    quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let status = loop {
-        tokio::select! {
-            () = cancel.cancelled() => {
-                kill_and_reap(&mut child).await;
-                stdout_task.abort();
-                stderr_task.abort();
-                let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                return Err(HarnessError::new(HarnessErrorKind::Cancelled).with_observed_spend(
-                    proxy_known_cost(snapshot.as_ref()),
-                    provider_debits(snapshot.as_ref(), &session.scoped_connections),
-                ));
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                kill_and_reap(&mut child).await;
-                stdout_task.abort();
-                stderr_task.abort();
-                let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                return Err(HarnessError::new(HarnessErrorKind::Timeout).with_observed_spend(
-                    proxy_known_cost(snapshot.as_ref()),
-                    provider_debits(snapshot.as_ref(), &session.scoped_connections),
-                ));
-            }
-            _ = quota_tick.tick() => {
-                // Quota check on the blocking pool; awaiting it delays
-                // cancel/deadline handling by at most one walk, which
-                // early-exits as soon as the quota is exceeded.
-                let workspace_dir = workspace_dir.to_path_buf();
-                let out_dir = out_dir.to_path_buf();
-                let over_quota = tokio::task::spawn_blocking(move || {
-                    dir_size_capped(&workspace_dir, workspace_baseline.saturating_add(SANDBOX_WRITABLE_QUOTA_BYTES))
-                        > workspace_baseline.saturating_add(SANDBOX_WRITABLE_QUOTA_BYTES)
-                        || dir_size_capped(&out_dir, SANDBOX_WRITABLE_QUOTA_BYTES)
-                            > SANDBOX_WRITABLE_QUOTA_BYTES
-                })
-                .await
-                .unwrap_or(false);
-                if over_quota {
-                    kill_and_reap(&mut child).await;
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-                    return Err(HarnessError::new(HarnessErrorKind::WorkspaceFailed {
-                        message: format!(
-                            "sandbox exceeded writable disk quota of {SANDBOX_WRITABLE_QUOTA_BYTES} bytes on /workspace or /out"
-                        ),
-                        retryable: false,
-                    })
-                    .with_observed_spend(
-                        proxy_known_cost(snapshot.as_ref()),
-                        provider_debits(snapshot.as_ref(), &session.scoped_connections),
-                    ));
-                }
-            }
-            wait_res = child.wait() => break wait_res,
-        }
-    };
-    let status = match status {
-        Ok(status) => status,
-        Err(e) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-            return Err(
-                launch_err(format!("failed waiting for bwrap child: {e}"), true)
-                    .with_observed_spend(
-                        proxy_known_cost(snapshot.as_ref()),
-                        provider_debits(snapshot.as_ref(), &session.scoped_connections),
-                    ),
-            );
-        }
-    };
-
-    let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-    let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
-    let llm_debits = provider_debits(usage_snapshot.as_ref(), &session.scoped_connections);
-
-    let stdout_capture =
-        join_tail_reader(stdout_task, "stdout", proxy_cost, llm_debits.clone()).await?;
-    let stderr_capture = join_tail_reader(stderr_task, "stderr", proxy_cost, llm_debits).await?;
-
-    if stdout_capture.tail.truncated {
-        tracing::warn!(
-            stream = "stdout",
-            total_bytes = stdout_capture.tail.total_bytes,
-            retained_bytes = stdout_capture.tail.bytes.len(),
-            max_output_bytes = max_output_bytes.get(),
-            "harness output exceeded limit; retained bounded tail"
-        );
-    }
-    if stderr_capture.tail.truncated {
-        tracing::warn!(
-            stream = "stderr",
-            total_bytes = stderr_capture.tail.total_bytes,
-            retained_bytes = stderr_capture.tail.bytes.len(),
-            max_output_bytes = max_output_bytes.get(),
-            "harness output exceeded limit; retained bounded tail"
-        );
-    }
+    redaction_secrets: &[String],
+) -> (i32, String, String, Option<CostUsd>, Option<serde_json::Value>) {
+    warn_if_truncated("stdout", &stdout_capture, max_output_bytes.get());
+    warn_if_truncated("stderr", stderr_capture, max_output_bytes.get());
 
     let retained_cap = max_output_bytes.get().min(MAX_ARTIFACT_BYTES);
     // UTF-8 lossy replacement (1 -> 3 bytes) or redacting a short secret to
@@ -1233,14 +1266,14 @@ async fn run_bwrap_and_capture(
     let stdout = tail_truncate_str(
         redact_secrets(
             &String::from_utf8_lossy(&stdout_capture.tail.bytes),
-            &session.redaction_secrets,
+            redaction_secrets,
         ),
         retained_cap,
     );
     let stderr = tail_truncate_str(
         redact_secrets(
             &String::from_utf8_lossy(&stderr_capture.tail.bytes),
-            &session.redaction_secrets,
+            redaction_secrets,
         ),
         retained_cap,
     );
@@ -1261,11 +1294,123 @@ async fn run_bwrap_and_capture(
         StdoutMode::Raw => (None, None),
     };
     if let Some(value) = &mut structured_output {
-        redact_json_value(value, &session.redaction_secrets);
+        redact_json_value(value, redaction_secrets);
     }
 
+    (
+        status.code().unwrap_or(1),
+        stdout,
+        stderr,
+        omp_cost,
+        structured_output,
+    )
+}
+async fn run_bwrap_and_capture(
+    cmd: &mut Command,
+    max_output_bytes: factory_core::model::OutputByteLimit,
+    stdout_mode: StdoutMode,
+    session: &mut ProxySession,
+    deadline: Instant,
+    cancel: CancellationToken,
+    quota_dirs: DiskQuotaDirs<'_>,
+) -> Result<CapturedOutput, HarnessError> {
+    let workspace_dir = quota_dirs.workspace_dir;
+    let out_dir = quota_dirs.out_dir;
+    // Fail fast: never spawn `bwrap` if already cancelled/past deadline.
+    // Every error below carries both aggregate and per-connection spend
+    // (issue #83) so retries/catches/failures debit the ceiling ledger.
+    if cancel.is_cancelled() {
+        return Err(
+            revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Cancelled)).await,
+        );
+    }
+    if Instant::now() >= deadline {
+        return Err(
+            revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Timeout)).await,
+        );
+    }
+    // Writable-disk quota baseline: `/workspace` growth is measured above
+    // its pre-run checkout size; `/out` starts empty (quota = its total).
+    // Measured on the blocking pool: the walk is filesystem I/O.
+    let workspace_baseline = workspace_size(workspace_dir).await;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
+    let stdout_task = spawn_tail_reader(child.stdout.take(), max_output_bytes.get(), stdout_mode);
+    let stderr_task =
+        spawn_tail_reader(child.stderr.take(), max_output_bytes.get(), StdoutMode::Raw);
+
+    // Proxy-observed spend is carried on every failure path too, so a
+    // timed-out/cancelled attempt still debits the run. The snapshot is
+    // taken *after* revoking the grant (see `revoke_and_snapshot`).
+    let mut quota_tick = tokio::time::interval(SANDBOX_QUOTA_CHECK_INTERVAL);
+    quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let status = loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                kill_and_reap(&mut child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(
+                    revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Cancelled)).await,
+                );
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                kill_and_reap(&mut child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(
+                    revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Timeout)).await,
+                );
+            }
+            _ = quota_tick.tick() => {
+                // Quota check on the blocking pool; awaiting it delays
+                // cancel/deadline handling by at most one walk, which
+                // early-exits as soon as the quota is exceeded.
+                if over_disk_quota(workspace_dir, out_dir, workspace_baseline).await {
+                    kill_and_reap(&mut child).await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    let quota_error = HarnessError::new(HarnessErrorKind::WorkspaceFailed {
+                        message: format!(
+                            "sandbox exceeded writable disk quota of {SANDBOX_WRITABLE_QUOTA_BYTES} bytes on /workspace or /out"
+                        ),
+                        retryable: false,
+                    });
+                    return Err(revoked_spend_error(session, quota_error).await);
+                }
+            }
+            wait_res = child.wait() => break wait_res,
+        }
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(e) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let wait_error = launch_err(format!("failed waiting for bwrap child: {e}"), true);
+            return Err(revoked_spend_error(session, wait_error).await);
+        }
+    };
+    let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+    let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
+    let llm_debits = provider_debits(usage_snapshot.as_ref(), &session.scoped_connections);
+
+    let stdout_capture =
+        join_tail_reader(stdout_task, "stdout", proxy_cost, llm_debits.clone()).await?;
+    let stderr_capture = join_tail_reader(stderr_task, "stderr", proxy_cost, llm_debits).await?;
+
+    let (exit_code, stdout, stderr, omp_cost, structured_output) = finish_captured_output(
+        status,
+        stdout_capture,
+        &stderr_capture,
+        max_output_bytes,
+        stdout_mode,
+        &session.redaction_secrets,
+    );
+
     Ok(CapturedOutput {
-        exit_code: status.code().unwrap_or(1),
+        exit_code,
         stdout,
         stderr,
         omp_cost,
@@ -1466,7 +1611,7 @@ async fn collect_artifacts(
             // the cap post-redaction instead of persisting oversize bytes.
             if redacted.len() > MAX_ARTIFACT_BYTES {
                 return Err(factory_core::error::DomainError::ArtifactTooLarge {
-                    path: rel.as_str().to_owned(),
+                    path: rel.as_str().clone(),
                     max_bytes: MAX_ARTIFACT_BYTES,
                 });
             }
@@ -1716,9 +1861,9 @@ mod tests {
         assert_ne!(debits.first().map(|(id, _)| *id), Some(duplicate));
         // Env-global grant entries (no connection) are never debited.
         let debits = provider_debits(Some(&snapshot), &[(Provider::Anthropic, None)]);
-        assert!(debits.is_empty());
+        assert_eq!(debits, [] as [(uuid::Uuid, factory_core::model::CostUsd); 0]);
         // No snapshot: no debits.
-        assert!(provider_debits(None, &[(Provider::Anthropic, Some(first))]).is_empty());
+        assert_eq!(provider_debits(None, &[(Provider::Anthropic, Some(first))]), [] as [(uuid::Uuid, factory_core::model::CostUsd); 0]);
     }
 
     #[test]

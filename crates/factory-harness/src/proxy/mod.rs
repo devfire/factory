@@ -130,15 +130,21 @@ impl CredentialProxy {
     /// Create with an MCP egress policy (private-network opt-in hosts).
     /// # Errors
     /// Returns `ProxyError::Client` if an HTTP client cannot be built.
-    pub fn with_mcp_egress_policy(policy: EgressNetworkPolicy) -> Result<Self, ProxyError> {
+    pub fn with_mcp_egress_policy(policy: &EgressNetworkPolicy) -> Result<Self, ProxyError> {
         Self::with_policy(policy)
     }
 
+    /// Creates the proxy with the default MCP egress policy. Nothing is
+    /// bound; call [`TokenGuard::serve_task_socket`] per task.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::Client` if an internal HTTP client cannot be built.
     pub fn new() -> Result<Self, ProxyError> {
-        Self::with_policy(EgressNetworkPolicy::default())
+        Self::with_policy(&EgressNetworkPolicy::default())
     }
 
-    fn with_policy(mcp_policy: EgressNetworkPolicy) -> Result<Self, ProxyError> {
+    fn with_policy(mcp_policy: &EgressNetworkPolicy) -> Result<Self, ProxyError> {
         let mcp_overrides: egress::SharedOverrides =
             Arc::new(Mutex::new(HashMap::new()));
         let mcp_resolver = {
@@ -195,14 +201,14 @@ impl CredentialProxy {
             .state
             .test_egress_dial
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.insert((host.to_ascii_lowercase(), port), addr);
     }
 
     /// Register loopback override for MCP upstream resolution (tests only).
     #[cfg(any(test, feature = "test-support"))]
     pub fn register_mcp_test_override(&self, host: &str, port: u16, addr: std::net::SocketAddr) {
-        self.state.mcp_overrides.lock().unwrap_or_else(|e| e.into_inner()).insert((host.to_ascii_lowercase(), port), addr);
+        self.state.mcp_overrides.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((host.to_ascii_lowercase(), port), addr);
     }
 
     /// Mints a per-task token valid for `ttl` (callers pass the remaining
@@ -229,6 +235,12 @@ impl CredentialProxy {
     }
 
     /// Mint with per-task MCP server grants.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::Random` if 32 random bytes for the token cannot
+    /// be read from `/dev/urandom`, or `ProxyError::Poisoned` if the grants
+    /// mutex is poisoned.
     #[allow(clippy::too_many_arguments)]
     pub fn mint_with_mcp(
         &self,

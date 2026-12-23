@@ -257,7 +257,11 @@ fn is_blocked_hostname(host: &str) -> bool {
         || normalized == "internal"
         || normalized == "localdomain"
         || normalized.ends_with(".localhost")
-        || normalized.ends_with(".local")
+        || (normalized.contains('.')
+            && normalized
+                .rsplit('.')
+                .next()
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case("local")))
         || normalized.ends_with(".internal")
         || normalized.ends_with(".localdomain")
 }
