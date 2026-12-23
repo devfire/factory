@@ -20,7 +20,7 @@ fn wait_duration(secs: i64) -> Duration {
 
 /// Request a code, print the verification URL + user code, poll until
 /// approved, store the token.
-pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
+pub(crate) async fn cmd_login(api: &ApiClientArgs, public_base_url: Option<&str>) -> Result<()> {
     let api_url = api.resolved_api_url();
     let client = FactoryClient::anonymous(&api_url)
         .context("failed to initialize control-plane API client")?;
@@ -29,9 +29,8 @@ pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
         .await
         .context("failed to request device code")?;
     println!(
-        "Open this URL in your browser to approve:\n  {}{}",
-        api_url.trim_end_matches('/'),
-        code.verification_uri
+        "Open this URL in your browser to approve:\n  {}",
+        browser_verification_url(&api_url, public_base_url, &code.verification_uri)
     );
     println!("Enter this user code:              {}", code.user_code);
     let access_token = poll_for_token(code.expires_in, code.interval, async || {
@@ -44,6 +43,18 @@ pub(crate) async fn cmd_login(api: &ApiClientArgs) -> Result<()> {
     crate::credentials::save(&access_token).context("failed to store credentials")?;
     println!("Logged in.");
     Ok(())
+}
+
+fn browser_verification_url(
+    api_url: &str,
+    public_base_url: Option<&str>,
+    verification_uri: &str,
+) -> String {
+    let base_url = public_base_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(api_url);
+    format!("{}{}", base_url.trim_end_matches('/'), verification_uri)
 }
 
 /// Poll until authorized or a terminal outcome; no sleep outlasts the device
@@ -82,6 +93,23 @@ async fn poll_for_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_verification_url_uses_public_base_url_when_present() {
+        let api_url = "http://127.0.0.1:8080";
+        assert_eq!(
+            browser_verification_url(api_url, Some("http://127.0.0.1:8888/"), "/auth/device"),
+            "http://127.0.0.1:8888/auth/device"
+        );
+        assert_eq!(
+            browser_verification_url(api_url, None, "/auth/device"),
+            "http://127.0.0.1:8080/auth/device"
+        );
+        assert_eq!(
+            browser_verification_url(api_url, Some("  "), "/auth/device"),
+            "http://127.0.0.1:8080/auth/device"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn huge_server_durations_do_not_panic() {
