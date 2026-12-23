@@ -61,7 +61,7 @@
       const pos = S.layout.nodes[name] ||= { x: 20, y: 20 };
       const sub = st.type === 'task' ? (st.action?.kind || 'task') : st.type === 'fail' ? st.error_code : st.type;
       const card = el('div', {
-        class: `wfe-node${S.selected === name ? ' selected' : ''}${S.validErr?.includes(name) ? ' invalid' : ''}`,
+        class: `wfe-node${S.selected === name ? ' selected' : ''}${S.validErr?.includes(`\`${name}\``) ? ' invalid' : ''}`,
         'data-kind': st.type, 'data-name': name, style: `left:${pos.x}px;top:${pos.y}px`,
       },
         el('div', { class: 'wfe-node-head' }, el('span', { text: `${ICONS[st.type] || '•'} ${name}` }), S.def.start_at === name ? el('span', { class: 'wfe-badge', text: 'START' }) : null),
