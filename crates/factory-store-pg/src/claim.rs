@@ -11,7 +11,7 @@ use sqlx::{FromRow, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{checked_deadline, map_sqlx_err, push_event_tx};
+use crate::db::{checked_deadline, lease_ttl_micros, map_sqlx_err, push_event_tx};
 use crate::mapping::{RevisionRow, RunRow, TaskRow};
 
 /// How long an undecodable task is skipped before a replica tries it again.
@@ -180,21 +180,21 @@ async fn lease_row_tx(
         .map_err(map_sqlx_err)?
         .into_domain()?;
     let new_epoch = task.lease_epoch.next();
-    let lease_expires_at = checked_deadline(now, lease_ttl, "lease")?;
 
-    sqlx::query(
+    let lease_expires_at: DateTime<Utc> = sqlx::query_scalar(
         "UPDATE workflow_tasks \
          SET status = 'running', lease_owner = $1, lease_epoch = $2, \
-             lease_expires_at = $3, last_heartbeat_at = $4, updated_at = $4, \
+             lease_expires_at = NOW() + $3 * INTERVAL '1 microsecond', \
+             last_heartbeat_at = NOW(), updated_at = $4, \
              quarantined_until = NULL, quarantine_error = NULL \
-         WHERE id = $5",
+         WHERE id = $5 RETURNING lease_expires_at",
     )
     .bind(worker_id.as_str())
     .bind(new_epoch.as_i64())
-    .bind(lease_expires_at)
+    .bind(lease_ttl_micros(lease_ttl)?)
     .bind(now)
     .bind(task.id.as_uuid())
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
 

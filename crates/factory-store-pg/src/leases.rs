@@ -1,3 +1,9 @@
+//! Lease renewal and attempt records.
+//!
+//! Lease claim, renewal and reclaim use PostgreSQL `NOW()`, because they are
+//! compared across workers whose clocks may disagree. Other deadlines (retry,
+//! approval, wall clock, quarantine) still use the caller's `now`.
+
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -10,7 +16,7 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{
-    checked_deadline, lock_fenced_task_tx, map_sqlx_err, push_event_tx, set_run_status_tx,
+    lease_ttl_micros, lock_fenced_task_tx, map_sqlx_err, push_event_tx, set_run_status_tx,
 };
 
 impl PgStore {
@@ -20,17 +26,14 @@ impl PgStore {
         lease_owner: &WorkerId,
         lease_epoch: LeaseEpoch,
         lease_ttl: Duration,
-        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let lease_expires_at = checked_deadline(now, lease_ttl, "lease")?;
-
         let res = sqlx::query(
             "UPDATE workflow_tasks \
-             SET lease_expires_at = $1, last_heartbeat_at = $2, updated_at = $2 \
-             WHERE id = $3 AND status = 'running' AND lease_owner = $4 AND lease_epoch = $5",
+             SET lease_expires_at = NOW() + $1 * INTERVAL '1 microsecond', \
+                 last_heartbeat_at = NOW(), updated_at = NOW() \
+             WHERE id = $2 AND status = 'running' AND lease_owner = $3 AND lease_epoch = $4",
         )
-        .bind(lease_expires_at)
-        .bind(now)
+        .bind(lease_ttl_micros(lease_ttl)?)
         .bind(task_id.as_uuid())
         .bind(lease_owner.as_str())
         .bind(lease_epoch.as_i64())

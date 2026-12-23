@@ -84,7 +84,6 @@ impl RunStore for FixtureStore {
         _: &WorkerId,
         _: LeaseEpoch,
         _: Duration,
-        _: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         unimplemented!()
     }

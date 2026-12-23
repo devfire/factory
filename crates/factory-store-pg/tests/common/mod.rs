@@ -18,3 +18,12 @@ pub async fn test_auth(store: &PgStore) -> factory_core::identity::AuthContext {
         login: "alice".to_owned(),
     }
 }
+
+/// Leases run on the database clock, so tests age the rows instead of `now`.
+#[allow(dead_code)]
+pub async fn expire_leases(store: &PgStore) {
+    sqlx::query("UPDATE workflow_tasks SET lease_expires_at = now() WHERE status = 'running'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+}

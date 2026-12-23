@@ -90,6 +90,7 @@ impl HarnessRunner for StubHarness {
                         *ts += ChronoDuration::seconds(120);
                         *ts
                     };
+                    crate::common::expire_leases(store).await;
                     let report = store.sweep_maintenance(expired_at, 50).await.unwrap();
                     assert_eq!(report.reclaimed_ready, 1);
                 }

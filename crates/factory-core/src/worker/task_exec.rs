@@ -72,7 +72,6 @@ pub(super) async fn execute_dsl_task_state(
     let exec_cancel = cancel.child_token();
     let heartbeater = LeaseHeartbeater::spawn(
         Arc::clone(&deps.store),
-        Arc::clone(&deps.clock),
         claimed,
         deps.config.lease_ttl,
         exec_cancel.clone(),

@@ -1,7 +1,7 @@
 use crate::error::StoreError;
 use crate::ids::{LeaseEpoch, TaskId, WorkerId};
 use crate::model::ClaimedTask;
-use crate::ports::{Clock, RunStore};
+use crate::ports::RunStore;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -28,14 +28,12 @@ pub(super) struct LeaseHeartbeater {
 impl LeaseHeartbeater {
     pub(super) fn spawn(
         store: Arc<dyn RunStore>,
-        clock: Arc<dyn Clock>,
         claimed: &ClaimedTask,
         lease_ttl: Duration,
         exec_cancel: CancellationToken,
     ) -> Self {
         Self::spawn_inner(
             store,
-            clock,
             claimed.task.id,
             claimed.lease_owner.clone(),
             claimed.lease_epoch,
@@ -46,7 +44,6 @@ impl LeaseHeartbeater {
 
     fn spawn_inner(
         store: Arc<dyn RunStore>,
-        clock: Arc<dyn Clock>,
         task_id: TaskId,
         owner: WorkerId,
         epoch: LeaseEpoch,
@@ -76,7 +73,7 @@ impl LeaseHeartbeater {
                             () = stop_loop.cancelled() => break,
                             res = tokio::time::timeout(
                                 renew_timeout,
-                                store.renew_lease(task_id, &owner, epoch, lease_ttl, clock.now()),
+                                store.renew_lease(task_id, &owner, epoch, lease_ttl),
                             ) => res,
                         };
                         match renew_res {
@@ -146,10 +143,8 @@ impl Drop for LeaseHeartbeater {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::SystemClock;
     use crate::test_support::StubRunStore;
     use async_trait::async_trait;
-    use chrono::{DateTime, Utc};
 
     struct TransientStore;
     #[async_trait]
@@ -160,7 +155,6 @@ mod tests {
             _: &WorkerId,
             _: LeaseEpoch,
             _: Duration,
-            _: DateTime<Utc>,
         ) -> Result<(), StoreError> {
             Err(StoreError::Backend {
                 message: "transient db blip".to_owned(),
@@ -174,7 +168,6 @@ mod tests {
         let exec_cancel = CancellationToken::new();
         let heartbeater = LeaseHeartbeater::spawn_inner(
             Arc::new(TransientStore),
-            Arc::new(SystemClock),
             TaskId::new(),
             WorkerId::parse("worker-1").unwrap(),
             LeaseEpoch::from_i64(1),
