@@ -290,7 +290,20 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
                 )
                 .route(
                     "/ui/workflow-editor.js",
-                    js_asset(include_str!("../templates/workflow-editor.js")),
+                    js_asset(concat!(
+                        "(() => {\n'use strict';\n",
+                        include_str!("../templates/workflow-editor/core.js"),
+                        include_str!("../templates/workflow-editor/persist.js"),
+                        include_str!("../templates/workflow-editor/edges.js"),
+                        include_str!("../templates/workflow-editor/navigation.js"),
+                        include_str!("../templates/workflow-editor/canvas.js"),
+                        include_str!("../templates/workflow-editor/inspector.js"),
+                        include_str!("../templates/workflow-editor/inspector-task.js"),
+                        include_str!("../templates/workflow-editor/inspector-flow.js"),
+                        include_str!("../templates/workflow-editor/source.js"),
+                        include_str!("../templates/workflow-editor/boot.js"),
+                        "})();\n",
+                    )),
                 )
                 .route(
                     "/ui/dashboard.js",

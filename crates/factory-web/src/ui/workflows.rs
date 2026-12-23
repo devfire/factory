@@ -5,8 +5,8 @@ use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use factory_api::dto::{
-    CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, MAX_WORKFLOW_YAML_BYTES,
-    MAX_WORKFLOWS_LIST_LIMIT, WorkflowDetailResponse, WorkflowLayoutDto, WorkflowRevisionResponse,
+    CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, MAX_WORKFLOWS_LIST_LIMIT,
+    WorkflowDetailResponse, WorkflowLayoutDto, WorkflowRevisionResponse,
 };
 use factory_api::error::ApiError;
 use factory_api::handlers::ApiJson;
@@ -16,7 +16,6 @@ use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
 use factory_core::model::{
     IdempotentOutcome, Workflow, WorkflowDetail, WorkflowRevision, WorkflowRun,
 };
-use factory_dsl::WorkflowDef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -219,13 +218,6 @@ pub struct RevisionQuery {
 #[derive(Deserialize)]
 pub struct NewWorkflowQuery {
     from_snapshot: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UiValidateRequest {
-    yaml: Option<String>,
-    def: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -723,56 +715,6 @@ pub async fn workflow_edit(
         format!("Edit {} (r{})", detail.workflow.name, rev.revision),
         format!("/ui/workflows/{id}"),
         &payload,
-    )
-}
-
-/// `POST /ui/workflows/validate` — stateless live validation & AST ↔ YAML conversion.
-///
-/// # Errors
-///
-/// Returns `ApiError` when the CSRF check fails.
-pub async fn workflow_validate(
-    Extension(csrf): Extension<CsrfToken>,
-    headers: HeaderMap,
-    ApiJson(req): ApiJson<UiValidateRequest>,
-) -> Result<Response, ApiError> {
-    require_csrf(
-        &csrf,
-        headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
-    )?;
-    let invalid = |msg: String| Ok(Json(json!({ "valid": false, "error": msg })).into_response());
-    let (def, out_yaml) = match (req.yaml, req.def) {
-        (Some(yaml), None) if yaml.len() > MAX_WORKFLOW_YAML_BYTES => {
-            return invalid(format!("YAML exceeds {MAX_WORKFLOW_YAML_BYTES} bytes"));
-        }
-        (Some(yaml), None) => match factory_dsl::parse_and_validate(&yaml) {
-            Ok(d) => (d, None),
-            Err(e) => return invalid(e.to_string()),
-        },
-        (None, Some(val)) => {
-            let d: WorkflowDef = match serde_json::from_value(val) {
-                Ok(d) => d,
-                Err(e) => return invalid(e.to_string()),
-            };
-            if let Err(e) = factory_dsl::validate(&d) {
-                return invalid(e.to_string());
-            }
-            match factory_dsl::to_yaml(&d) {
-                Ok(y) => (d, Some(y)),
-                Err(e) => return invalid(e.to_string()),
-            }
-        }
-        _ => {
-            return Err(ApiError::bad_request(
-                "provide exactly one of `yaml` or `def`",
-            ));
-        }
-    };
-    let sha =
-        factory_dsl::canonical_sha256(&def).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    Ok(
-        Json(json!({ "valid": true, "def": def, "yaml": out_yaml, "canonical_sha256": sha }))
-            .into_response(),
     )
 }
 

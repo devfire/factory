@@ -1,0 +1,146 @@
+// Drafts, dirty state, saving and discarding in the workflow editor.
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { launchBrowser } from './browser.mjs';
+import { startEditorServer, succeedDef } from './editor-fixture.mjs';
+
+let browser;
+before(async () => { browser = await launchBrowser(); });
+after(async () => { await browser?.close(); });
+
+const edit = (overrides = {}) => ({ mode: 'edit', workflowId: 'wf1', editingRevision: 2, latestRevision: 2, latestSha256: 'b', ...overrides });
+const byId = id => `document.getElementById('${id}')`;
+const click = (page, id) => page.evaluate(`${byId(id)}.click()`);
+const type = (page, id, value, event = 'change') =>
+  page.evaluate(`(e => { e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('${event}')); })(${byId(id)})`);
+const value = (page, id) => page.evaluate(`${byId(id)}.value`);
+const badge = page => page.evaluate(`${byId('wfStatusBadge')}.textContent`);
+const saveDisabled = page => page.evaluate(`${byId('btnSave')}.disabled`);
+const nodeCount = page => page.evaluate("document.querySelectorAll('.wfe-node').length");
+const banners = page => page.evaluate(`${byId('wfeBanners')}.textContent`);
+const draftKeys = page => page.evaluate('Object.keys(sessionStorage)');
+// True when leaving the page now would raise the "unsaved changes" prompt.
+const wouldPrompt = page => page.evaluate("!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))");
+
+async function open(t, initial) {
+  const server = await startEditorServer(initial);
+  t.after(() => server.close());
+  const page = await browser.newPage(server.url);
+  t.after(() => page.close());
+  await page.waitFor("document.querySelector('.wfe-node')");
+  // Reloads the same tab (keeping sessionStorage) with different server data.
+  const reopen = async changes => {
+    Object.assign(server.state.initial, changes);
+    await page.evaluate('window.onbeforeunload = null; window.stale = true');
+    await page.evaluate('location.reload()').catch(() => {});
+    await page.waitFor("!window.stale && document.querySelector('.wfe-node')");
+  };
+  return { server, page, reopen };
+}
+
+test('#174 a draft of the latest revision does not leak into an older revision', async t => {
+  const { page, reopen } = await open(t, edit());
+  await click(page, 'btnAdd');
+  await reopen({ editingRevision: 1 });
+  assert.equal(await nodeCount(page), 1);
+  await reopen({ editingRevision: 2 });
+  assert.equal(await nodeCount(page), 2);
+});
+
+test('#174 a restored draft is announced, a fresh page is not', async t => {
+  const { page, reopen } = await open(t);
+  assert.doesNotMatch(await banners(page), /Restored/);
+  await click(page, 'btnAdd');
+  await reopen({});
+  assert.match(await banners(page), /Restored an unsaved draft/);
+});
+
+test('#174 the conflict warning survives further edits to a stale draft', async t => {
+  const { page, reopen } = await open(t, edit());
+  await click(page, 'btnAdd');
+  await reopen({ editingRevision: 3, latestRevision: 3, latestSha256: 'c' });
+  assert.match(await banners(page), /Conflict.*r3.*r2/);
+  await click(page, 'btnAdd');
+  await reopen({});
+  assert.match(await banners(page), /Conflict.*r3.*r2/);
+});
+
+test('#174 discarding a draft does not raise the leave-page prompt', async t => {
+  const { page } = await open(t);
+  await click(page, 'btnAdd');
+  // Record whether the reload that Discard triggers was blocked.
+  await page.evaluate("window.addEventListener('beforeunload', e => sessionStorage.setItem('prompted', String(e.defaultPrevented))); window.stale = true");
+  // Registered last, so this sees the editor's verdict; then let the reload go ahead.
+  await page.evaluate("window.addEventListener('beforeunload', e => { Object.defineProperty(e, 'returnValue', { value: '' }); })");
+  await click(page, 'btnDiscard').catch(() => {});
+  await page.waitFor("!window.stale && document.querySelector('.wfe-node')");
+  assert.equal(await page.evaluate("sessionStorage.getItem('prompted')"), 'false');
+  assert.equal(await nodeCount(page), 1);
+});
+
+test('#175 an unchanged workflow cannot be saved', async t => {
+  const { server, page } = await open(t, edit());
+  assert.equal(await badge(page), 'Saved');
+  assert.equal(await saveDisabled(page), true);
+  await click(page, 'btnSave');
+  await sleep(100);
+  assert.equal(server.state.requests.length, 0);
+});
+
+test('#175 an older revision can be republished unchanged', async t => {
+  const { page } = await open(t, edit({ editingRevision: 1 }));
+  assert.equal(await saveDisabled(page), false);
+});
+
+test('#175 a never-saved workflow is badged Unsaved without prompting on leave', async t => {
+  const { page } = await open(t);
+  assert.equal(await badge(page), 'Unsaved');
+  assert.equal(await saveDisabled(page), false);
+  assert.equal(await wouldPrompt(page), false);
+});
+
+test('#175 undo and redo restore the Name field and the clean state', async t => {
+  const { page } = await open(t);
+  await type(page, 'wfName', 'renamed');
+  assert.equal(await wouldPrompt(page), true);
+  await click(page, 'btnUndo');
+  assert.equal(await value(page, 'wfName'), 'demo');
+  assert.equal(await wouldPrompt(page), false);
+  assert.deepEqual(await draftKeys(page), []);
+  await click(page, 'btnRedo');
+  assert.equal(await value(page, 'wfName'), 'renamed');
+  assert.equal(await wouldPrompt(page), true);
+});
+
+test('#175 undoing every edit returns a saved workflow to Saved', async t => {
+  const { page } = await open(t, edit());
+  await click(page, 'btnAdd');
+  await click(page, 'btnLayout');
+  assert.equal(await badge(page), 'Unsaved');
+  assert.equal(await saveDisabled(page), false);
+  await click(page, 'btnUndo');
+  await click(page, 'btnUndo');
+  assert.equal(await badge(page), 'Saved');
+  assert.equal(await saveDisabled(page), true);
+});
+
+test('#175 retyping the saved YAML or layout is not a change', async t => {
+  const def = succeedDef();
+  const yaml = JSON.stringify(def);
+  const { page } = await open(t, edit({ def, yaml }));
+  await type(page, 'wfeYaml', `${yaml} `, 'input');
+  assert.equal(await badge(page), 'Unsaved');
+  await type(page, 'wfeYaml', yaml, 'input');
+  assert.equal(await badge(page), 'Saved');
+  assert.deepEqual(await draftKeys(page), []);
+});
+
+test('#175 saving a change leaves the page without a prompt', async t => {
+  const { server, page } = await open(t, edit());
+  await click(page, 'btnAdd');
+  await click(page, 'btnSave');
+  await page.waitFor("!document.getElementById('btnSave')");
+  assert.equal(server.state.requests.at(-1).path, '/ui/workflows/wf1/revisions');
+  assert.equal(await page.evaluate('sessionStorage.length'), 0);
+});

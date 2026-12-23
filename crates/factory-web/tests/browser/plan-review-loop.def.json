@@ -1,0 +1,267 @@
+{
+  "version": "1",
+  "name": "python-plan-review-loop",
+  "start_at": "Plan",
+  "default_max_output_bytes": 4194304,
+  "states": {
+    "Plan": {
+      "type": "task",
+      "action": {
+        "kind": "omp_yolo",
+        "model": "openrouter/meta/muse-ember-1.1",
+        "prompt": "Analyze the repository at /workspace (read-only) and create the file\n/out/plan.md containing a clear, actionable implementation plan.\nYou MUST write the plan to /out/plan.md using your file-writing tools;\ndo not only describe the plan in your reply text.\n\nRequest:\n{{run.prompt}}\n",
+        "workspace": "read_only",
+        "network": "enabled",
+        "outputs": [
+          "plan.md"
+        ]
+      },
+      "idempotency": "safe_to_repeat",
+      "retry": [
+        {
+          "error_equals": [
+            "HarnessError"
+          ],
+          "max_attempts": 3,
+          "initial_interval_secs": 5,
+          "max_interval_secs": 60,
+          "backoff_rate": 2.0
+        }
+      ],
+      "next": "Review"
+    },
+    "PlanRevise": {
+      "type": "task",
+      "action": {
+        "kind": "omp_yolo",
+        "model": "openrouter/meta/muse-ember-1.1",
+        "prompt": "Revise the implementation plan at /in/plan.md addressing every\npoint in the reviewer feedback at /in/review.md. Write the\nrevised plan to /out/plan.md (overwrite) using your file-writing\ntools; do not only describe the changes in your reply text.\n\nRequest:\n{{run.prompt}}\n",
+        "workspace": "read_only",
+        "network": "enabled",
+        "inputs": [
+          "plan.md",
+          "review.md"
+        ],
+        "outputs": [
+          "plan.md"
+        ]
+      },
+      "idempotency": "safe_to_repeat",
+      "retry": [
+        {
+          "error_equals": [
+            "HarnessError"
+          ],
+          "max_attempts": 3,
+          "initial_interval_secs": 5,
+          "max_interval_secs": 60,
+          "backoff_rate": 2.0
+        }
+      ],
+      "next": "Review"
+    },
+    "Review": {
+      "type": "task",
+      "action": {
+        "kind": "omp_yolo",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "prompt": "Review the implementation plan at /in/plan.md against the repo\nat /workspace (read-only). Write detailed, actionable feedback\nto /out/review.md using your file-writing tools, whether or not\nthe plan is approved. Your final reply MUST be exactly the\nstructured JSON verdict: {\"verdict\": \"approved\"} if the plan is\nready to implement, or {\"verdict\": \"changes_requested\"} with a\n\"summary\" string if it is not.\n",
+        "workspace": "read_only",
+        "network": "enabled",
+        "inputs": [
+          "plan.md"
+        ],
+        "outputs": [
+          "review.md"
+        ],
+        "output_schema": "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"approved\",\"changes_requested\"]},\"summary\":{\"type\":\"string\"}},\"required\":[\"verdict\"],\"additionalProperties\":false}"
+      },
+      "idempotency": "safe_to_repeat",
+      "retry": [
+        {
+          "error_equals": [
+            "HarnessError"
+          ],
+          "max_attempts": 3,
+          "initial_interval_secs": 5,
+          "max_interval_secs": 60,
+          "backoff_rate": 2.0
+        }
+      ],
+      "next": "Decide"
+    },
+    "Decide": {
+      "type": "choice",
+      "choices": [
+        {
+          "condition": {
+            "string_equals": {
+              "variable": "$.structured_output.verdict",
+              "value": "approved"
+            }
+          },
+          "next": "ApprovePlan"
+        },
+        {
+          "condition": {
+            "and": [
+              {
+                "string_equals": {
+                  "variable": "$.structured_output.verdict",
+                  "value": "changes_requested"
+                }
+              },
+              {
+                "numeric_less_than": {
+                  "variable": "$.visit_index",
+                  "value": 3
+                }
+              }
+            ]
+          },
+          "next": "PlanRevise"
+        },
+        {
+          "condition": {
+            "string_equals": {
+              "variable": "$.structured_output.verdict",
+              "value": "changes_requested"
+            }
+          },
+          "next": "Escalate"
+        }
+      ],
+      "default": "Escalate"
+    },
+    "ApprovePlan": {
+      "type": "wait_for_approval",
+      "prompt": "Review /out/plan.md and approve to implement.",
+      "plan_artifact": "plan.md",
+      "timeout_secs": 86400,
+      "on_approve": "Implement",
+      "on_reject": "PlanRevise"
+    },
+    "Implement": {
+      "type": "task",
+      "action": {
+        "kind": "omp_yolo",
+        "model": "openrouter/meta/muse-ember-1.1",
+        "prompt": "Implement the approved plan located at /in/plan.md inside /workspace.\nOriginal request:\n{{run.prompt}}\nCommit your changes cleanly when finished.\n",
+        "workspace": "writable_worktree",
+        "network": "enabled",
+        "inputs": [
+          "plan.md"
+        ],
+        "require_approval_binding": true,
+        "publish_revision": true
+      },
+      "idempotency": "safe_to_repeat",
+      "retry": [
+        {
+          "error_equals": [
+            "HarnessError"
+          ],
+          "max_attempts": 3,
+          "initial_interval_secs": 5,
+          "max_interval_secs": 60,
+          "backoff_rate": 2.0
+        }
+      ],
+      "next": "Verify"
+    },
+    "Verify": {
+      "type": "task",
+      "action": {
+        "kind": "command",
+        "env": {
+          "PYTHONPATH": "src"
+        },
+        "argv": [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-v"
+        ],
+        "workspace": "writable_worktree",
+        "network": "disabled"
+      },
+      "idempotency": "safe_to_repeat",
+      "catch": [
+        {
+          "error_equals": [
+            "VerificationFailed"
+          ],
+          "failure_artifact": "verify-failure.json",
+          "next": "VerifyDecide"
+        }
+      ],
+      "next": "Publish"
+    },
+    "VerifyDecide": {
+      "type": "choice",
+      "choices": [
+        {
+          "condition": {
+            "numeric_less_than": {
+              "variable": "$.visit_index",
+              "value": 3
+            }
+          },
+          "next": "ImplementFix"
+        }
+      ],
+      "default": "VerificationExhausted"
+    },
+    "ImplementFix": {
+      "type": "task",
+      "action": {
+        "kind": "omp_yolo",
+        "model": "openrouter/meta/muse-ember-1.1",
+        "prompt": "Verification failed on the current implementation in /workspace.\nInspect the structured failure report at /in/verify-failure.json\n(including the effective command argv, env, exit code, and stdout/stderr\nexcerpts) alongside the approved plan at /in/plan.md. Fix the root cause\nin /workspace and commit your changes cleanly when finished.\n\nOriginal request:\n{{run.prompt}}\n",
+        "workspace": "writable_worktree",
+        "network": "enabled",
+        "inputs": [
+          "plan.md",
+          "verify-failure.json"
+        ],
+        "publish_revision": true
+      },
+      "idempotency": "safe_to_repeat",
+      "retry": [
+        {
+          "error_equals": [
+            "HarnessError"
+          ],
+          "max_attempts": 3,
+          "initial_interval_secs": 5,
+          "max_interval_secs": 60,
+          "backoff_rate": 2.0
+        }
+      ],
+      "next": "Verify"
+    },
+    "Publish": {
+      "type": "task",
+      "action": {
+        "kind": "git_publish",
+        "workspace": "read_only",
+        "network": "enabled"
+      },
+      "idempotency": "requires_reconciliation",
+      "end": true
+    },
+    "Escalate": {
+      "type": "fail",
+      "error_code": "ReviewLoopsExhausted",
+      "cause": "reviewer requested changes again after the maximum review rounds"
+    },
+    "VerificationExhausted": {
+      "type": "fail",
+      "error_code": "VerificationLoopsExhausted",
+      "cause": "verification still failed after the maximum fix rounds"
+    }
+  }
+}
