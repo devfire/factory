@@ -1,0 +1,424 @@
+use super::capture::{DiskQuotaDirs, StdoutMode, run_bwrap_and_capture};
+use super::command::{SandboxPaths, build_bwrap_command, resolve_sandbox_command};
+use super::config::BubblewrapConfig;
+use super::outcome::{PostCapture, finish_after_capture, maybe_create_change_request};
+use super::providers::push_unique_secrets;
+use super::{cancellable, launch_err, ws_err};
+use crate::forge::GitAuth;
+use crate::git;
+use crate::path::write_input_file;
+use crate::proxy::{CredentialProxy, Provider};
+use async_trait::async_trait;
+use factory_core::error::{HarnessError, HarnessErrorKind};
+use factory_core::model::{HarnessCommand, HarnessRequest, TaskOutcome};
+use factory_core::ports::HarnessRunner;
+use std::path::Path;
+use std::sync::Arc;
+use tempfile::tempdir;
+use tokio::sync::OnceCell;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// Bubblewrap-based `HarnessRunner` executing `omp` YOLO and verification commands
+/// in unprivileged Linux namespaces with `--die-with-parent`.
+#[derive(Debug, Clone)]
+pub struct BubblewrapRunner {
+    pub(super) config: BubblewrapConfig,
+    /// Lazily created per-worker credential proxy (no TCP listener; grants
+    /// are served on per-task Unix sockets only).
+    pub(super) proxy: Arc<OnceCell<Arc<CredentialProxy>>>,
+    /// Real provider key values present in the worker environment, loaded
+    /// once at runner construction (for output redaction only — never
+    /// placed in a sandbox, argv, or log).
+    pub(super) env_secret_values: Vec<String>,
+}
+
+impl BubblewrapRunner {
+    #[must_use]
+    pub fn new(config: BubblewrapConfig) -> Self {
+        let env_secret_values = Provider::ALL
+            .iter()
+            .filter_map(|p| std::env::var(p.env_var()).ok())
+            .filter(|v| !v.is_empty())
+            .collect();
+        Self {
+            config,
+            proxy: Arc::new(OnceCell::new()),
+            env_secret_values,
+        }
+    }
+
+    pub(super) async fn credential_proxy(&self) -> Result<Arc<CredentialProxy>, HarnessError> {
+        self.proxy
+            .get_or_try_init(|| async {
+                CredentialProxy::with_mcp_egress_policy(
+                    &factory_core::egress::EgressNetworkPolicy::new(
+                        self.config.mcp_private_allowlist.clone(),
+                    ),
+                )
+                .map(Arc::new)
+                .map_err(|e| launch_err(format!("failed to start LLM credential proxy: {e}"), true))
+            })
+            .await
+            .map(Arc::clone)
+    }
+}
+
+#[async_trait]
+impl HarnessRunner for BubblewrapRunner {
+    async fn execute(
+        &self,
+        req: HarnessRequest,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<TaskOutcome, HarnessError> {
+        // Fail fast before doing any work (incl. scratch creation) if the
+        // task is already cancelled or past its deadline.
+        if cancel.is_cancelled() {
+            return Err(HarnessError::new(HarnessErrorKind::Cancelled));
+        }
+        if Instant::now() >= deadline {
+            return Err(HarnessError::new(HarnessErrorKind::Timeout));
+        }
+        let scratch =
+            tempdir().map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))?;
+        let workspace_dir = scratch.path().join("workspace");
+        let out_dir = scratch.path().join("out");
+        let in_dir = scratch.path().join("in");
+        let scratch_dir = scratch.path().to_path_buf();
+        let result = self
+            .execute_inner(req, &workspace_dir, &in_dir, &out_dir, deadline, cancel)
+            .await;
+        // `TempDir::drop` recursively deletes the workspace (potentially
+        // multi-GiB incl. `target/`); offload it to the blocking pool so a
+        // Tokio worker is never stalled by the delete, on every exit path.
+        drop(tokio::task::spawn_blocking(move || drop(scratch)).await);
+        drop(scratch_dir);
+        result
+    }
+}
+
+impl BubblewrapRunner {
+    async fn execute_inner(
+        &self,
+        req: HarnessRequest,
+        workspace_dir: &Path,
+        in_dir: &Path,
+        out_dir: &Path,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<TaskOutcome, HarnessError> {
+        let workspace_dir = workspace_dir.to_path_buf();
+        let in_dir = in_dir.to_path_buf();
+        let out_dir = out_dir.to_path_buf();
+        let scratch_dir = workspace_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+
+        // Brokered credentials (issue #11): host git authenticates with a
+        // repo-scoped token via GIT_ASKPASS env; the sandbox never sees it.
+        // Forge tokens join the redaction set (same discipline as proxy
+        // secrets) so they cannot leak via captured output/artifacts.
+        let git_auth = self
+            .config
+            .forge
+            .as_ref()
+            .and_then(|b| b.git_auth_for(&req.repo_url));
+        cancellable(
+            prepare_sandbox_dirs_and_checkout(
+                &req,
+                &workspace_dir,
+                &in_dir,
+                &out_dir,
+                git_auth.as_ref(),
+            ),
+            deadline,
+            &cancel,
+        )
+        .await?;
+
+        let (inner_argv, max_output_bytes) = if matches!(req.command, HarnessCommand::GitPublish) {
+            return self
+                .execute_git_publish(&req, &workspace_dir, git_auth.as_ref(), deadline, cancel)
+                .await;
+        } else {
+            resolve_sandbox_command(&req)?
+        };
+
+        // Fail fast before spawning `bwrap` if the deadline/cancel already hit.
+        if cancel.is_cancelled() {
+            return Err(HarnessError::new(HarnessErrorKind::Cancelled));
+        }
+        if Instant::now() >= deadline {
+            return Err(HarnessError::new(HarnessErrorKind::Timeout));
+        }
+        let mut session = self
+            .setup_proxy_session(&req, &scratch_dir, deadline)
+            .await?;
+        let skills_dir = (!req.skills.is_empty()).then(|| scratch_dir.join("skills"));
+        let mut cmd = build_bwrap_command(
+            &self.config,
+            &req,
+            &inner_argv,
+            SandboxPaths {
+                workspace_dir: &workspace_dir,
+                in_dir: &in_dir,
+                out_dir: &out_dir,
+                proxy_socket_host_path: session.proxy_socket_host_path.as_deref(),
+                models_yml_path: session.models_yml_path.as_deref(),
+                mcp_json_path: session.mcp_json_path.as_deref(),
+                mcp_config_yml_path: session.mcp_config_yml_path.as_deref(),
+                skills_dir: skills_dir.as_deref(),
+            },
+        );
+
+        let captured = run_bwrap_and_capture(
+            &mut cmd,
+            max_output_bytes,
+            StdoutMode::from_command(&req.command),
+            &mut session,
+            deadline,
+            cancel.clone(),
+            DiskQuotaDirs {
+                workspace_dir: &workspace_dir,
+                out_dir: &out_dir,
+            },
+        )
+        .await?;
+        finish_after_capture(PostCapture {
+            req: &req,
+            workspace_dir: &workspace_dir,
+            out_dir: &out_dir,
+            git_auth: git_auth.as_ref(),
+            deadline,
+            cancel: &cancel,
+            forge: self.config.forge.as_deref(),
+            captured,
+            session: &session,
+        })
+        .await
+    }
+}
+
+impl BubblewrapRunner {
+    async fn execute_git_publish(
+        &self,
+        req: &HarnessRequest,
+        workspace_dir: &Path,
+        git_auth: Option<&GitAuth>,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<TaskOutcome, HarnessError> {
+        let Some(target_ref) = &req.publish_revision_ref else {
+            return Err(launch_err(
+                "git_publish requires publish_revision_ref",
+                false,
+            ));
+        };
+        let commit_msg = format!("factory: run {} task {}", req.run_id, req.task_id);
+        let publish_fut = async {
+            let sha = git::publish_revision(
+                workspace_dir,
+                &req.repo_url,
+                target_ref,
+                &commit_msg,
+                git_auth,
+            )
+            .await?;
+            let change_request_url =
+                maybe_create_change_request(self.config.forge.as_deref(), req, 0, None).await?;
+            Ok::<_, HarnessError>((sha, change_request_url))
+        };
+        let (sha, change_request_url) = tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(HarnessError::new(HarnessErrorKind::Cancelled));
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(HarnessError::new(HarnessErrorKind::Timeout));
+            }
+            res = publish_fut => res?,
+        };
+        Ok(TaskOutcome {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            cost_usd: None,
+            structured_output: None,
+            collected_artifacts: Vec::new(),
+            output_revision_ref: Some(target_ref.clone()),
+            output_commit_sha: Some(sha),
+            change_request_url,
+            llm_provider_costs: Vec::new(),
+            llm_provider_id: None,
+        })
+    }
+
+    /// Defence in depth: also scrub configured/env provider keys and
+    /// forge tokens from captured output.
+    pub(super) fn add_own_redaction_secrets(&self, redaction_secrets: &mut Vec<String>) {
+        if let Some(providers) = &self.config.proxy_providers {
+            for provider in providers {
+                push_unique_secrets(redaction_secrets, provider.secret_values());
+            }
+        }
+        push_unique_secrets(redaction_secrets, self.env_secret_values.iter().cloned());
+        if let Some(broker) = &self.config.forge {
+            push_unique_secrets(redaction_secrets, broker.token_values());
+        }
+    }
+}
+
+async fn prepare_sandbox_dirs_and_checkout(
+    req: &HarnessRequest,
+    workspace_dir: &Path,
+    in_dir: &Path,
+    out_dir: &Path,
+    git_auth: Option<&GitAuth>,
+) -> Result<(), HarnessError> {
+    // Directory creation + input-file writes are blocking FS I/O: run them
+    // on the blocking pool, not a Tokio worker.
+    let out_dir = out_dir.to_path_buf();
+    let in_dir = in_dir.to_path_buf();
+    let in_dir_for_dirs = in_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        for (dir, label) in [(&out_dir, "/out"), (&in_dir_for_dirs, "/in")] {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| ws_err(format!("failed to create {label} dir: {e}"), true))?;
+        }
+        Ok::<_, HarnessError>(())
+    })
+    .await
+    .map_err(|e| ws_err(format!("failed to create sandbox dirs: {e}"), true))??;
+    git::checkout_revision(
+        &req.repo_url,
+        &req.input_commit_or_ref,
+        workspace_dir,
+        git_auth,
+    )
+    .await?;
+    if !req.input_files.is_empty() {
+        let in_dir = in_dir.clone();
+        let files = req
+            .input_files
+            .iter()
+            .map(|(rel, body)| (rel.clone(), body.clone()))
+            .collect::<Vec<_>>();
+        tokio::task::spawn_blocking(move || {
+            for (rel_path, body) in &files {
+                write_input_file(&in_dir, rel_path, body)
+                    .map_err(|e| ws_err(format!("failed to write input file: {e}"), true))?;
+            }
+            Ok::<_, HarnessError>(())
+        })
+        .await
+        .map_err(|e| ws_err(format!("failed to write input files: {e}"), true))??;
+    }
+    if !req.skills.is_empty() {
+        // Skill names are validated at skill creation (single safe path
+        // component); re-check here so a name can never escape the
+        // skills dir even if a future caller bypasses that validation.
+        let skills_dir = in_dir
+            .parent()
+            .map(|p| p.join("skills"))
+            .ok_or_else(|| ws_err("skills dir has no parent".to_owned(), true))?;
+        let skills = req.skills.clone();
+        tokio::task::spawn_blocking(move || {
+            for skill in &skills {
+                let name = std::path::Path::new(&skill.name);
+                let mut components = name.components();
+                let single_normal =
+                    matches!(components.next(), Some(std::path::Component::Normal(_)))
+                        && components.next().is_none();
+                if !single_normal {
+                    return Err(ws_err(format!("unsafe skill name `{}`", skill.name), true));
+                }
+                let dir = skills_dir.join(&skill.name);
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| ws_err(format!("failed to create skill dir: {e}"), true))?;
+                std::fs::write(dir.join("SKILL.md"), &skill.skill_md)
+                    .map_err(|e| ws_err(format!("failed to write skill file: {e}"), true))?;
+            }
+            Ok::<_, HarnessError>(())
+        })
+        .await
+        .map_err(|e| ws_err(format!("failed to write skill files: {e}"), true))??;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::BubblewrapConfig;
+    use factory_core::model::{HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode};
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn git_publish_runs_host_side_without_spawning_bwrap() {
+        use factory_core::ports::HarnessRunner as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let sh_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&src)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        sh_git(&["init", "-q", "-b", "main", "."]);
+        sh_git(&["config", "user.email", "a@b"]);
+        sh_git(&["config", "user.name", "t"]);
+        fs::write(src.join("f.txt"), "hello\n").unwrap();
+        sh_git(&["add", "."]);
+        sh_git(&["commit", "-qm", "init"]);
+        let head_sha = sh_git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        let runner = super::BubblewrapRunner::new(BubblewrapConfig {
+            bwrap_bin: PathBuf::from("/nonexistent/bwrap"),
+            ..BubblewrapConfig::default()
+        });
+        let run_id = factory_core::ids::RunId::new();
+        let target_ref = format!("refs/heads/factory/{run_id}");
+        let req = HarnessRequest {
+            run_id,
+            task_id: factory_core::ids::TaskId::new(),
+            external_id: factory_core::ids::ExternalExecutionId::parse("publish-test").unwrap(),
+            repo_url: src.to_string_lossy().into_owned(),
+            input_commit_or_ref: head_sha.clone(),
+            workspace_mode: WorkspaceMode::WritableWorktree,
+            network_access: NetworkAccess::Enabled,
+            command: HarnessCommand::GitPublish,
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: Some(target_ref.clone()),
+            change_request: None,
+            llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
+            skills: Vec::new(),
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let outcome = runner
+            .execute(req, deadline, tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(
+            outcome.output_revision_ref.as_deref(),
+            Some(target_ref.as_str())
+        );
+        assert_eq!(
+            outcome.output_commit_sha.as_deref(),
+            Some(head_sha.as_str())
+        );
+        assert_eq!(sh_git(&["rev-parse", &target_ref]).trim(), head_sha);
+    }
+}

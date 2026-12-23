@@ -1,0 +1,189 @@
+use crate::forge::HttpForgeBroker;
+use crate::proxy::{EgressHost, GrantLimits, ProviderConfig};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Configuration for the Bubblewrap (`bwrap`) sandbox harness.
+#[derive(Debug, Clone)]
+pub struct BubblewrapConfig {
+    pub bwrap_bin: PathBuf,
+    pub omp_bin: PathBuf,
+    /// Route `OmpYolo` LLM calls through the host-side credential proxy
+    /// (real provider keys never enter the sandbox). Disable only for
+    /// offline development; sandboxed `omp` then receives no credentials.
+    pub llm_proxy_enabled: bool,
+    /// Explicit proxy provider credentials; `None` loads them from the
+    /// worker process environment (`ProviderConfig::from_env`).
+    pub proxy_providers: Option<Vec<ProviderConfig>>,
+    /// Path to the `factory-netbridge` binary bound into network-enabled
+    /// sandboxes (defaults to a sibling of the current executable).
+    pub bridge_bin: PathBuf,
+    /// Extra egress endpoints (e.g. MCP servers) sandboxed tasks may reach
+    /// through proxy `CONNECT` tunnels. Provider APIs are always reachable
+    /// via the credential-proxy routes; everything else is refused.
+    pub egress_allowlist: Vec<EgressHost>,
+    /// Private-network MCP hosts allowed via `FACTORY_MCP_PRIVATE_ALLOWLIST`.
+    pub mcp_private_allowlist: Vec<EgressHost>,
+    /// Hard per-task proxy caps (request count + concurrency) minted into
+    /// every grant. Request-body size is capped inside the proxy; USD
+    /// enforcement there is soft/post-hoc (provider-reported cost only).
+    pub proxy_grant_limits: GrantLimits,
+    /// Host-side forge broker (issue #11). `None` disables brokered git
+    /// credentials and change-request creation; workflows requesting a
+    /// change request then fail closed.
+    pub forge: Option<Arc<HttpForgeBroker>>,
+    /// Explicit opt-in root of a dedicated, sanitized toolchain/cache tree
+    /// bound read-only into `Command` sandboxes (see `toolchain_binds` for
+    /// the layout). `None` (the default) binds no host toolchain/cache at
+    /// all: the worker's `$HOME/.cargo` / `$HOME/.rustup` are never
+    /// discovered or mounted, so host credentials and other tenants'
+    /// cached sources cannot leak into a sandbox.
+    pub toolchain_dir: Option<PathBuf>,
+}
+
+impl Default for BubblewrapConfig {
+    fn default() -> Self {
+        let default_omp = std::env::var_os("HOME").map_or_else(
+            || PathBuf::from("/usr/local/bin/omp"),
+            |h| PathBuf::from(h).join(".local/bin/omp"),
+        );
+        Self {
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+            omp_bin: default_omp,
+            llm_proxy_enabled: true,
+            proxy_providers: None,
+            bridge_bin: default_bridge_bin(),
+            egress_allowlist: Vec::new(),
+            mcp_private_allowlist: Vec::new(),
+            proxy_grant_limits: GrantLimits::default(),
+            forge: None,
+            toolchain_dir: None,
+        }
+    }
+}
+
+fn default_bridge_bin() -> PathBuf {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("factory-netbridge")))
+        .filter(|path| path.is_absolute());
+    if let Some(path) = sibling.as_ref().filter(|path| path.is_file()) {
+        return path.clone();
+    }
+    let system_path = PathBuf::from("/usr/local/bin/factory-netbridge");
+    if system_path.is_file() {
+        return system_path;
+    }
+    sibling.unwrap_or(system_path)
+}
+
+/// Read-only toolchain binds exposed to `Command` sandboxes, as
+/// `((flag, host_path, sandbox_path))` triples.
+///
+/// Binds come only from the operator-configured, dedicated sanitized
+/// `toolchain_dir` (explicit opt-in via `BubblewrapConfig::toolchain_dir`
+/// / `FACTORY_TOOLCHAIN_DIR`) with this layout:
+///
+/// ```text
+/// <toolchain_dir>/cargo/bin        -> /home/sandbox/.cargo/bin
+/// <toolchain_dir>/cargo/registry   -> /home/sandbox/.cargo/registry
+/// <toolchain_dir>/rustup           -> /home/sandbox/.rustup
+/// ```
+///
+/// The operator prepares that tree as a sanitized copy (toolchains and
+/// the public crate cache only). The worker's `$HOME/.cargo` is never
+/// discovered: `cargo/git` checkouts (private source and credentialed
+/// remote URLs), `credentials.toml`/`config.toml`, and other tenants'
+/// cached crates therefore cannot leak into a sandbox. The sandbox
+/// `.cargo` root itself is sandbox-local (on the `/home/sandbox` tmpfs),
+/// so cargo can still write its global-cache/lock state without touching
+/// the host.
+pub(super) fn toolchain_binds(
+    toolchain_dir: Option<&Path>,
+    is_command: bool,
+) -> Vec<(&'static str, PathBuf, &'static str)> {
+    let Some(root) = toolchain_dir.filter(|_| is_command) else {
+        return Vec::new();
+    };
+    let mut binds = Vec::new();
+    for (name, sandbox_path) in [
+        ("bin", "/home/sandbox/.cargo/bin"),
+        ("registry", "/home/sandbox/.cargo/registry"),
+    ] {
+        let src = root.join("cargo").join(name);
+        if src.is_dir() {
+            binds.push(("--ro-bind", src, sandbox_path));
+        }
+    }
+    let rustup = root.join("rustup");
+    if rustup.is_dir() {
+        binds.push(("--ro-bind", rustup, "/home/sandbox/.rustup"));
+    }
+    binds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toolchain_binds;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn toolchain_binds_are_explicit_opt_in_and_exclude_cargo_secrets() {
+        // No opt-in: nothing is bound, even if $HOME/.cargo exists on the
+        // host (this function never looks at $HOME).
+        assert_eq!(
+            toolchain_binds(None, true),
+            [] as [(&str, PathBuf, &str); 0]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for sub in [
+            "cargo/bin",
+            "cargo/registry",
+            "cargo/git",
+            "rustup/toolchains",
+        ] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        // Secrets and private checkouts that must never be bound.
+        fs::write(root.join("cargo/credentials.toml"), "secret").unwrap();
+        fs::write(root.join("cargo/config.toml"), "secret").unwrap();
+        fs::write(root.join("cargo/git/db-config"), "secret").unwrap();
+
+        let binds = toolchain_binds(Some(root), true);
+
+        assert!(binds.iter().all(|(flag, _, _)| *flag == "--ro-bind"));
+        assert!(
+            binds.iter().all(|(_, src, _)| src.starts_with(root)),
+            "binds must come only from the explicit toolchain_dir: {binds:?}"
+        );
+        assert!(
+            binds.iter().all(|(_, src, _)| {
+                let s = src.to_string_lossy();
+                !s.contains("git") && !s.contains("credentials.toml") && !s.contains("config.toml")
+            }),
+            "cargo/git and credential files must not be bound: {binds:?}"
+        );
+        assert!(
+            binds.iter().all(|(_, src, _)| *src != root.join("cargo")),
+            "whole cargo dir must not be bound"
+        );
+        let dsts: Vec<&str> = binds.iter().map(|(_, _, dst)| *dst).collect();
+        assert!(dsts.contains(&"/home/sandbox/.cargo/bin"));
+        assert!(dsts.contains(&"/home/sandbox/.cargo/registry"));
+        assert!(dsts.contains(&"/home/sandbox/.rustup"));
+        assert!(!dsts.contains(&"/home/sandbox/.cargo/git"));
+
+        assert_eq!(
+            toolchain_binds(Some(root), false),
+            [] as [(&str, PathBuf, &str); 0]
+        );
+    }
+
+    #[test]
+    fn default_bridge_bin_is_always_absolute() {
+        assert!(super::default_bridge_bin().is_absolute());
+    }
+}
