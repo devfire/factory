@@ -11,8 +11,9 @@ It's a software factory implementation, built on multi-step workflows, running i
 - **Locked-down sandboxes.** No direct network access and hosted tools are denied by default.
 - **Workflows in YAML.** with retries, review loops and human approvals. Basically, DAGs in YAML.
 - **API first.** The UI is a thin layer on top of the APIs, so everything is fully infra-as-code-scriptable.
+- **MOAR COOL STUFF**. Too numerous to list but *trust me*.
 
-## Quickstart (Docker — recommended)
+## Quickstart
 
 You need only Docker:
 
@@ -29,23 +30,32 @@ docker compose logs factory | grep -A4 "local login"
 # password: <generated — save it, it is not shown again>
 ```
 
-GitHub sign-in is not removed: it appears on the login page whenever a
-GitHub OAuth app is configured, alongside (or instead of) local login.
+### What did you do to Github?
+GitHub sign-in is still a thing!
+
+It appears on the login page whenever a GitHub OAuth app is configured, alongside (or instead of) local login.
 Under Docker, set `FACTORY_GITHUB_CLIENT_ID`, `FACTORY_GITHUB_CLIENT_SECRET`
 and an allowlist (`FACTORY_ALLOWED_GITHUB_USER_IDS=...` or
 `FACTORY_ALLOW_ANY_GITHUB_USER=true`) in your shell, registering the OAuth
 app callback as `http://127.0.0.1:8888/auth/github/callback`.
 
-No GitHub account or OAuth app is needed for the default local login. Prefer your own password (or a
-different username)? Set `FACTORY_LOCAL_PASSWORD` / `FACTORY_LOCAL_USERNAME`
-in your shell before `docker compose up`; changing the password later resets it.
+No GitHub account or OAuth app is needed for the default local login. 
 
-Then bring an LLM key — either paste `OPENROUTER_API_KEY=...` into your shell
-before `docker compose up`, or enroll a provider in the UI under
-**LLM Providers**. Everything else (database, encryption keys, the coding
-agent, sandboxes) is inside the Compose stack and persists in Docker volumes.
+Worried about a quantum AI computer and prefer your own password (or a different username)? 
 
-## Native quickstart (advanced)
+Set `FACTORY_LOCAL_PASSWORD` / `FACTORY_LOCAL_USERNAME` in your shell before `docker compose up`.
+
+NOTE: changing the password later resets it.
+
+You obviously (duh) need an LLM key.
+
+So, either paste `OPENROUTER_API_KEY=...` into your shell before `docker compose up` (SUPER STRONGLY NOT RECOMMENDED!), 
+...
+or enroll a provider in the UI under **LLM Providers** (SUPER STRONGLY RECOMMENDED!). 
+
+Everything else (database, encryption keys, the coding agent, sandboxes) is inside the Compose stack and persists in Docker volumes.
+
+## Slooooowstart (advanced)
 
 You need Linux, Rust 1.89+, Docker, Bubblewrap, a systemd (254+) user session and [`omp`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.8) 19.8.8 at `~/.local/bin/omp`.
 
