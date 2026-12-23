@@ -1,0 +1,20 @@
+#![allow(clippy::unwrap_used)]
+
+use factory_store_pg::PgStore;
+
+/// Seeded legacy-tenant auth: inserts the user row the actor FKs require.
+pub async fn test_auth(store: &PgStore) -> factory_core::identity::AuthContext {
+    let user_id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, created_at) VALUES ($1, now())")
+        .bind(user_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    factory_core::identity::AuthContext {
+        user_id,
+        tenant_id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
+        tenant_slug: "legacy".to_owned(),
+        role: factory_core::identity::TenantRole::Owner,
+        login: "alice".to_owned(),
+    }
+}
