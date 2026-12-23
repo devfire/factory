@@ -29,7 +29,14 @@ docker compose logs factory | grep -A4 "local login"
 # password: <generated — save it, it is not shown again>
 ```
 
-No GitHub account or OAuth app is needed. Prefer your own password (or a
+GitHub sign-in is not removed: it appears on the login page whenever a
+GitHub OAuth app is configured, alongside (or instead of) local login.
+Under Docker, set `FACTORY_GITHUB_CLIENT_ID`, `FACTORY_GITHUB_CLIENT_SECRET`
+and an allowlist (`FACTORY_ALLOWED_GITHUB_USER_IDS=...` or
+`FACTORY_ALLOW_ANY_GITHUB_USER=true`) in your shell, registering the OAuth
+app callback as `http://127.0.0.1:8888/auth/github/callback`.
+
+No GitHub account or OAuth app is needed for the default local login. Prefer your own password (or a
 different username)? Set `FACTORY_LOCAL_PASSWORD` / `FACTORY_LOCAL_USERNAME`
 in your shell before `docker compose up`; changing the password later resets it.
 

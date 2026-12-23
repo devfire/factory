@@ -39,6 +39,13 @@ pub async fn github_authorize(
     headers: HeaderMap,
     Query(query): Query<NextQuery>,
 ) -> Response {
+    if !auth.github_login_enabled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub sign-in is not configured.",
+        )
+            .into_response();
+    }
     let next = safe_next(query.next.as_deref());
     let now = auth.clock.now();
     let Some(expires_at) = now.checked_add_signed(chrono::Duration::seconds(AUTH_REQUEST_TTL_SECS))
@@ -103,7 +110,7 @@ pub async fn github_callback(
         .origin_policy()
         .request_is_https(&headers, connect_peer(peer));
     let login_error = |status: StatusCode| {
-        let mut res = render_login(true, "/ui", status);
+        let mut res = render_login(&auth, true, "/ui", status);
         append_cookie(&mut res, &clear_state_cookie_value(secure));
         res
     };

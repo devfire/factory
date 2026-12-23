@@ -1,0 +1,5 @@
+target
+.git
+.env
+.serena
+*.log

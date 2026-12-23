@@ -98,6 +98,8 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
         mcp_oauth_flow_store,
         mcp_operator_clients,
         mcp_oauth_engine,
+        local_login_enabled: api_state.config.local_login_enabled,
+        github_login_enabled: api_state.config.github_login_enabled,
         secret_sealer: api_state.secret_sealer.clone(),
         trusted_proxy_cidrs: Arc::new(api_state.config.trusted_proxy_cidrs.clone()),
         public_base_url: api_state.config.public_base_url.clone(),
@@ -122,6 +124,7 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
                 Router::new()
                     .route("/auth/github", get(oauth::github_authorize))
                     .route("/auth/device/code", post(oauth::device_code))
+                    .route("/ui/login/local", post(auth::local_login))
                     .with_state(auth_state.clone())
                     .layer(axum_mw::from_fn_with_state(
                         origin_policy.clone(),

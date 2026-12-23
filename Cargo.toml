@@ -40,6 +40,7 @@ fallible_impl_from = "warn"
 [workspace.dependencies]
 ammonia = "4"
 anyhow = "1.0"
+argon2 = "0.5"
 askama = "0.13"
 async-trait = "0.1"
 axum = "0.8"

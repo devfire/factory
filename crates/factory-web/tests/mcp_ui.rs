@@ -250,6 +250,7 @@ async fn setup() -> Setup {
         llm_enrollments: Arc::new(LlmEnrollmentRegistry::new()),
         mcp_admin_store: Some(fake.clone()), mcp_oauth_flow_store: Some(fake.clone()),
         mcp_operator_clients: registry, mcp_oauth_engine: Some(engine.clone()),
+        local_login_enabled: false, github_login_enabled: true,
         secret_sealer: Some(sealer), trusted_proxy_cidrs: Arc::new(Vec::new()), public_base_url: None,
     };
     Setup { auth_state, fake, engine, ctx, server_id, private_key: private_key.expose_secret().to_owned() }

@@ -54,6 +54,10 @@ pub struct AuthState {
     pub mcp_operator_clients: Arc<OperatorOAuthClientRegistry>,
     /// Discovery/DCR/exchange engine; `None` disables MCP connect.
     pub mcp_oauth_engine: Option<Arc<dyn crate::mcp_auth::McpOAuthEngine>>,
+    /// Local username/password login is enabled (`POST /ui/login/local`).
+    pub local_login_enabled: bool,
+    /// GitHub OAuth login is enabled (a real provider is configured).
+    pub github_login_enabled: bool,
     /// Serve-side HPKE sealer (public key only); `None` disables the
     /// `/auth/llm/*` routes with 503.
     pub secret_sealer: Option<SecretEncryption>,
@@ -75,9 +79,13 @@ impl AuthState {
 
 #[derive(Template)]
 #[template(path = "login.html")]
+#[allow(clippy::struct_excessive_bools)]
 struct LoginTemplate {
     error: bool,
+    local_error: bool,
     next: String,
+    local_login_enabled: bool,
+    github_login_enabled: bool,
 }
 
 /// Synchronizer CSRF token for an authenticated session, derived one-way
@@ -87,11 +95,33 @@ struct LoginTemplate {
 #[derive(Debug, Clone)]
 pub struct CsrfToken(pub String);
 
-pub(crate) fn render_login(error: bool, next: &str, status: StatusCode) -> Response {
+pub(crate) fn render_login(
+    auth: &AuthState,
+    error: bool,
+    next: &str,
+    status: StatusCode,
+) -> Response {
+    render_login_opts(auth, error, false, next, status)
+}
+
+pub(crate) fn render_login_opts(
+    auth: &AuthState,
+    error: bool,
+    local_error: bool,
+    next: &str,
+    status: StatusCode,
+) -> Response {
     // Sanitize to a same-origin UI path and percent-encode so `&`/`#` in a
     // query/fragment cannot mangle the `?next=` parameter in login.html.
     let next = crate::oauth::percent_encode(&safe_next(Some(next)));
-    match (LoginTemplate { error, next }).render() {
+    let template = LoginTemplate {
+        error,
+        local_error,
+        next,
+        local_login_enabled: auth.local_login_enabled,
+        github_login_enabled: auth.github_login_enabled,
+    };
+    match template.render() {
         Ok(html) => (status, Html(html)).into_response(),
         Err(_) => (status, "Sign in to continue.").into_response(),
     }
@@ -331,7 +361,125 @@ pub async fn login_page(
     if authenticate_request(&headers, &auth).await.is_some() {
         return Redirect::to(&next).into_response();
     }
-    render_login(query.error, &next, StatusCode::OK)
+    render_login(&auth, query.error, &next, StatusCode::OK)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LocalLoginForm {
+    username: String,
+    password: String,
+    next: Option<String>,
+}
+
+/// `POST /ui/login/local` — local username/password sign-in (no GitHub).
+/// Rate-limited with the other login-submit routes (see router). Unknown
+/// user and wrong password return the identical page and take comparable
+/// time (dummy-hash verification), so accounts cannot be enumerated.
+/// On success this mints the same browser session as the GitHub callback.
+pub async fn local_login(
+    State(auth): State<AuthState>,
+    peer: crate::origin::MaybeConnectInfo,
+    headers: HeaderMap,
+    Form(form): Form<LocalLoginForm>,
+) -> Response {
+    let next = safe_next(form.next.as_deref());
+    if !auth.local_login_enabled {
+        return (StatusCode::NOT_FOUND, "Local login is not enabled.").into_response();
+    }
+    let fail =
+        |auth: &AuthState| render_login_opts(auth, false, true, &next, StatusCode::UNAUTHORIZED);
+    let Some(username) = factory_core::local_auth::normalize_username(&form.username) else {
+        return fail(&auth);
+    };
+    if form.password.chars().count() > 128 {
+        return fail(&auth);
+    }
+    let stored = match auth.identity_store.local_password_hash(&username).await {
+        Ok(hash) => hash,
+        Err(err) => {
+            tracing::error!(error = %err, "local credential lookup failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Sign in unavailable; try again.",
+            )
+                .into_response();
+        }
+    };
+    // Argon2 is deliberately expensive: keep it off the async executor.
+    let password = form.password;
+    let account_exists = stored.is_some();
+    let verified = tokio::task::spawn_blocking(move || {
+        let phc = stored
+            .as_deref()
+            .unwrap_or_else(|| factory_core::local_auth::dummy_password_hash());
+        factory_core::local_auth::verify_password(&password, phc)
+    })
+    .await
+    .unwrap_or(false)
+        && account_exists;
+    if !verified {
+        return fail(&auth);
+    }
+    let now = auth.clock.now();
+    let outcome = match auth
+        .identity_store
+        .sync_login(
+            factory_core::identity::ProviderKind::Local.as_str(),
+            &factory_core::identity::ExternalIdentity {
+                subject: username.clone(),
+                login: username,
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            tracing::error!(error = %err, "local login membership sync failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Sign in unavailable; try again.",
+            )
+                .into_response();
+        }
+    };
+    let Some(expires_at) =
+        now.checked_add_signed(chrono::Duration::seconds(i64::from(SESSION_MAX_AGE_SECS)))
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Session expiry out of range.",
+        )
+            .into_response();
+    };
+    let session_id = mint_session_id();
+    let new_session = factory_core::identity::NewSession {
+        token_sha256: hash_session_token(&session_id),
+        user_id: outcome.user_id,
+        tenant_id: outcome.personal_tenant_id,
+        kind: SessionKind::Browser,
+        expires_at,
+        created_at: now,
+    };
+    if let Err(err) = auth.identity_store.create_session(&new_session).await {
+        tracing::error!(error = %err, "failed to persist local browser session");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign in unavailable; try again.",
+        )
+            .into_response();
+    }
+    let secure = auth
+        .origin_policy()
+        .request_is_https(&headers, crate::origin::connect_peer(peer));
+    let mut res = Redirect::to(&next).into_response();
+    append_cookie(
+        &mut res,
+        &session_cookie_value(&session_id, secure, Some(SESSION_MAX_AGE_SECS)),
+    );
+    res
 }
 
 /// `POST /ui/logout` — revokes the server-side session and clears the
@@ -426,7 +574,7 @@ pub async fn require_ui_auth(
                 .uri()
                 .path_and_query()
                 .map_or_else(|| "/ui".to_owned(), |pq| pq.as_str().to_owned());
-            return render_login(false, &destination, StatusCode::UNAUTHORIZED);
+            return render_login(&auth, false, &destination, StatusCode::UNAUTHORIZED);
         }
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     };

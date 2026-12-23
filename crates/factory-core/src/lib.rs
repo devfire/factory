@@ -66,6 +66,7 @@ pub mod llm_bedrock;
 pub mod llm_crypto;
 pub mod llm_enrollment;
 pub mod llm_provider;
+pub mod local_auth;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod model;
