@@ -194,6 +194,3 @@
     if (canvas.clientHeight && bottom > canvas.clientHeight) { vp.y -= bottom - canvas.clientHeight + 24; applyViewport(); }
   });
   $('btnLayout').addEventListener('click', () => autoLayout(true));
-  render();
-  // Stored positions without a viewport would otherwise open off screen.
-  if (!init.layout?.viewport) fitView();

@@ -31,11 +31,12 @@
     <button class="btn btn-ghost" id="btnAdd" type="button">+ Add State</button>
   </div>
 </div>
-<div id="wfeBanners" class="wfe-banners" aria-live="polite"></div>
 <div id="wfeWorkspace" class="wfe-workspace" data-view="visual">
   <div id="wfeCanvas" class="wfe-canvas" tabindex="0" aria-label="Workflow canvas"><div id="wfeStage" class="wfe-stage"><svg id="wfeEdges" class="wfe-edges" aria-hidden="true"></svg><div id="wfeNodes" class="wfe-nodes"></div></div></div>
   <aside id="wfeInspector" class="wfe-inspector" aria-label="State inspector"></aside>
   <div id="wfeYamlPane" class="wfe-yaml-pane"><textarea id="wfeYaml" class="wfe-yaml" spellcheck="false" aria-label="Workflow YAML"></textarea></div>
 </div>
+{# Below the workspace: a banner appearing mid-click must not move the controls. #}
+<div id="wfeBanners" class="wfe-banners" aria-live="polite"></div>
 <script type="application/json" id="workflow-initial-data">{{ initial_json.as_str()|safe }}</script>
 {% endblock %}
