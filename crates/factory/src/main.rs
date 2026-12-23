@@ -2,6 +2,7 @@ mod client_cmds;
 mod credentials;
 mod mcp_cmds;
 mod ops;
+mod sandbox_args;
 mod workflow_cmds;
 
 use anyhow::Result;
@@ -216,6 +217,8 @@ pub(crate) struct WorkerArgs {
     /// memory only. Named with the `worker-` prefix for `factory dev`.
     #[arg(id = "worker_mcp_oauth_clients", long = "worker-mcp-oauth-clients", env = "FACTORY_MCP_OAUTH_CLIENTS", hide = true, hide_env_values = true)]
     pub mcp_oauth_clients: Option<SecretString>,
+    #[command(flatten)]
+    pub sandbox_limits: sandbox_args::SandboxLimitArgs,
 }
 
 // CLI parsed once at startup; variant size is irrelevant and boxing the
