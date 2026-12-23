@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::grant::{GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating};
+use super::usage::{GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating};
 use super::provider::Provider;
 
 /// Cap on response bytes retained (rolling tail) for usage/cost extraction.

@@ -44,11 +44,13 @@ mod egress;
 pub(crate) mod mcp;
 mod mcp_client;
 mod mcp_preflight;
+mod mcp_relay;
 pub(crate) mod mcp_sse;
 mod grant;
 mod provider;
 mod response;
 mod server;
+mod usage;
 
 #[cfg(test)]
 mod tests;
@@ -58,7 +60,8 @@ pub use grant::{McpGrantConfig, render_mcp_json, render_omp_mcp_config_yml};
 pub use mcp_client::McpHttpClient;
 pub use mcp_preflight::{PreflightError, preflight_check_mcp_server};
 pub use mcp_sse::{MAX_SSE_EVENT_BYTES, SseFrameTransformer, SseTransformConfig, SseTransformError};
-pub use grant::{GrantLimits, GrantUsageSnapshot, TokenGuard, TokenUsage};
+pub use grant::TokenGuard;
+pub use usage::{GrantLimits, GrantUsageSnapshot, McpLimits, TokenUsage};
 pub use provider::{
     BedrockAuth, GrantScopeError, Provider, ProviderConfig, redact_bytes, redact_json_value,
     redact_secrets, render_models_yml, resolve_grant_scope,
@@ -72,7 +75,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use grant::{Grant, GrantUsage, token_digest};
+use grant::{Grant, token_digest};
+use usage::GrantUsage;
 
 /// Replacement text used when scrubbing secrets from captured output.
 pub const REDACTED: &str = "[REDACTED]";
@@ -247,7 +251,7 @@ impl CredentialProxy {
             .map_err(ProxyError::Random)?;
         let token = format!("factory-proxy.{}", hex::encode(raw));
         let digest = token_digest(&token);
-        let usage = Arc::new(GrantUsage::new(limits.max_connections));
+        let usage = Arc::new(GrantUsage::new(&limits));
         let providers: Vec<Provider> = provider_configs.iter().map(|c| c.provider).collect();
         let grant = Grant {
             providers,

@@ -11,7 +11,7 @@ pub use bedrock::BedrockFederatedSource;
 pub use bwrap::{BubblewrapConfig, BubblewrapRunner};
 pub use forge::{GitAuth, HttpForgeBroker};
 pub use proxy::{
-    BedrockAuth, CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, Provider,
+    BedrockAuth, CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, McpLimits, Provider,
     ProviderConfig, ProxyError, TokenGuard, TokenUsage, parse_egress_allowlist,
     reconcile_task_cost,
 };

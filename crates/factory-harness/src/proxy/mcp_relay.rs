@@ -1,0 +1,217 @@
+//! MCP admission and upstream response relay (bounded JSON or SSE).
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
+use futures_util::StreamExt as _;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
+
+use super::grant::{Grant, McpGrantConfig};
+use super::mcp::{is_hop, jsonrpc_error};
+use super::mcp_sse::{SseFrameTransformer, SseTransformConfig, transform_jsonrpc_value};
+use super::server::error_response;
+use super::usage::try_increment_below;
+
+const MAX_MCP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// What relaying one admitted request needs.
+pub(super) struct RelayContext<'a> {
+    pub(super) grant: &'a Grant,
+    pub(super) config: &'a McpGrantConfig,
+    /// Concurrency slot, held until the response body is finished.
+    pub(super) permit: OwnedSemaphorePermit,
+    pub(super) deadline: Instant,
+}
+
+/// Takes a concurrency slot, then counts the request against the cap, so a
+/// request refused for concurrency never consumes the request allowance.
+pub(super) fn admit(grant: &Grant) -> Result<OwnedSemaphorePermit, Response<Body>> {
+    let refuse = |reason| {
+        tracing::warn!(task = %grant.task_label, reason, "MCP request refused");
+        error_response(StatusCode::TOO_MANY_REQUESTS, reason)
+    };
+    let permit = Arc::clone(&grant.usage.mcp_slots)
+        .try_acquire_owned()
+        .map_err(|_| refuse("too many concurrent MCP requests for this task"))?;
+    try_increment_below(&grant.usage.mcp_requests, grant.limits.mcp.max_requests)
+        .map_err(|_| refuse("MCP request limit exceeded for this task"))?;
+    Ok(permit)
+}
+
+pub(super) fn local_response(local: Vec<serde_json::Value>, batch: bool) -> Response<Body> {
+    if local.is_empty() {
+        return Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    }
+    let body = if batch || local.len() > 1 {
+        serde_json::Value::Array(local).to_string()
+    } else {
+        local.into_iter().next().map_or_else(String::new, |v| v.to_string())
+    };
+    json_response(StatusCode::OK, body)
+}
+
+fn json_response(status: StatusCode, body: String) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+pub(super) async fn build_mcp_response(
+    upstream: reqwest::Response,
+    ctx: RelayContext<'_>,
+    request_id: serde_json::Value,
+    local_errors: Vec<serde_json::Value>,
+) -> Response<Body> {
+    let RelayContext { grant, config, permit, deadline } = ctx;
+    if upstream.status().as_u16() == 401 {
+        grant.usage.mcp_auth_failures.fetch_add(1, Ordering::SeqCst);
+        let body = jsonrpc_error(&request_id, -32001, "MCP upstream authentication failed");
+        return json_response(StatusCode::BAD_GATEWAY, body.to_string());
+    }
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let mut builder = Response::builder().status(status);
+    for (n, v) in upstream.headers() {
+        let lower = n.as_str();
+        if is_hop(lower) || lower == "www-authenticate" || lower == "content-length" {
+            continue;
+        }
+        builder = builder.header(n, v);
+    }
+    let build_failed = |_| error_response(StatusCode::BAD_GATEWAY, "MCP response build failed");
+    if content_type.contains("text/event-stream") {
+        let cfg = SseTransformConfig::new(
+            config.name.clone(),
+            config.transport,
+            config.endpoint_url.clone(),
+            config.allowed_tools.clone(),
+            Arc::clone(&grant.sse_endpoints),
+        );
+        let body = sse_body(upstream, cfg, grant, permit, &local_errors);
+        return builder.body(body).unwrap_or_else(build_failed);
+    }
+    // Bounded JSON (or other) response.
+    let read = tokio::select! {
+        () = grant.usage.cancel.cancelled() => return error_response(StatusCode::BAD_GATEWAY, "request cancelled"),
+        r = tokio::time::timeout_at(deadline, read_bounded(upstream)) => r,
+    };
+    let buf = match read {
+        Ok(Ok(buf)) => buf,
+        Ok(Err(response)) => return response,
+        Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "MCP upstream timed out"),
+    };
+    // A bare acknowledgement of the forwarded items: the denied requests in
+    // the same batch still need their answers.
+    if buf.is_empty() && status.is_success() && !local_errors.is_empty() {
+        return local_response(local_errors, true);
+    }
+    if (content_type.contains("json") || !buf.is_empty())
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf)
+    {
+        let v = merge_json(v, config, local_errors);
+        return builder
+            .body(Body::from(serde_json::to_vec(&v).unwrap_or_default()))
+            .unwrap_or_else(build_failed);
+    }
+    builder.body(Body::from(buf)).unwrap_or_else(build_failed)
+}
+
+async fn read_bounded(upstream: reqwest::Response) -> Result<Vec<u8>, Response<Body>> {
+    let mut stream = upstream.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return Err(error_response(StatusCode::BAD_GATEWAY, "MCP upstream read failed"));
+        };
+        if buf.len() + chunk.len() > MAX_MCP_RESPONSE_BYTES {
+            return Err(error_response(StatusCode::BAD_GATEWAY, "MCP upstream response too large"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Sanitizes the upstream payload and appends the locally produced errors.
+fn merge_json(
+    mut value: serde_json::Value,
+    config: &McpGrantConfig,
+    local_errors: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let allowed = config.allowed_tools.as_ref();
+    let sanitized = if let serde_json::Value::Array(items) = &mut value {
+        serde_json::Value::Array(
+            items.iter().filter_map(|i| transform_jsonrpc_value(i, allowed)).collect(),
+        )
+    } else {
+        transform_jsonrpc_value(&value, allowed).unwrap_or_default()
+    };
+    if local_errors.is_empty() {
+        return sanitized;
+    }
+    let mut merged = if let serde_json::Value::Array(items) = sanitized {
+        items
+    } else {
+        vec![sanitized]
+    };
+    merged.extend(local_errors);
+    serde_json::Value::Array(merged)
+}
+
+/// Local errors first, then the sanitized upstream events. The stream ends
+/// on cancellation, on a transform failure or after `idle_timeout` of
+/// silence; ending it releases `permit`.
+fn sse_body(
+    upstream: reqwest::Response,
+    cfg: SseTransformConfig,
+    grant: &Grant,
+    permit: OwnedSemaphorePermit,
+    local_errors: &[serde_json::Value],
+) -> Body {
+    let idle: Duration = grant.limits.mcp.idle_timeout;
+    let preamble = local_errors.iter().fold(String::new(), |mut out, e| {
+        for part in ["event: message\ndata: ", &e.to_string(), "\n\n"] {
+            out.push_str(part);
+        }
+        out
+    });
+    let preamble = (!preamble.is_empty()).then(|| Ok::<_, std::io::Error>(Bytes::from(preamble)));
+    let state = (
+        upstream.bytes_stream(),
+        SseFrameTransformer::new(cfg),
+        grant.usage.cancel.clone(),
+        permit,
+    );
+    let events = futures_util::stream::unfold(Some(state), move |state| async move {
+        let (mut s, mut t, c, permit) = state?;
+        let next = tokio::select! {
+            () = c.cancelled() => return None,
+            next = tokio::time::timeout(idle, s.next()) => next,
+        };
+        match next {
+            Ok(Some(Ok(chunk))) => {
+                let out = t.feed(&chunk).ok()?;
+                Some((Ok(Bytes::from(out)), Some((s, t, c, permit))))
+            }
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), None)),
+            Ok(None) => {
+                let out = t.finish().ok().filter(|out| !out.is_empty())?;
+                Some((Ok(Bytes::from(out)), None))
+            }
+            Err(_) => Some((Err(std::io::ErrorKind::TimedOut.into()), None)),
+        }
+    });
+    Body::from_stream(futures_util::stream::iter(preamble).chain(events))
+}
