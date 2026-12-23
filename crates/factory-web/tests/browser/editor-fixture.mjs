@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 
 const TEMPLATES = new URL('../../templates/', import.meta.url);
 // Must match the concatenation order in src/lib.rs.
-const PARTS = ['core', 'persist', 'canvas', 'inspector', 'source', 'boot'];
+const PARTS = ['core', 'persist', 'edges', 'navigation', 'canvas', 'inspector', 'source', 'boot'];
 const read = name => readFile(new URL(name, TEMPLATES), 'utf8');
 const CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'";
 
