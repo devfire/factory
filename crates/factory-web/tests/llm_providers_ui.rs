@@ -270,6 +270,9 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(location, "/ui/llm-providers");
+    assert_eq!(
+        location,
+        "/ui/llm-providers?disconnected=1&key_label=factory-test"
+    );
     assert_eq!(store.list_connections(&alice).await.unwrap(), Vec::new());
 }
