@@ -252,7 +252,7 @@ plane (and future provider decrypt) is tenant-aware.
 
 Two deployment-global mechanisms predate tenancy and break it if left as-is:
 
-- `HttpForgeBroker::from_env()` (`crates/factory/src/ops.rs:149`): one worker-wide forge
+- `HttpForgeBroker::from_env()` (`crates/factory/src/ops/worker.rs`): one worker-wide forge
   token per host. Tenant A's run could push/open PRs against Tenant B's repos with it.
 - `--allow-local-repos`: a run in tenant A could reference host paths (other tenants'
   checkouts) on the worker.

@@ -1,0 +1,185 @@
+//! MCP OAuth discovery/DCR/exchange engine and its injected wiring.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use factory_api::mcp_oauth_client::{
+    ExchangedTokens, McpOAuthError, McpOAuthHttpClient, exchange_authorization_code,
+    register_dynamic_client, resolve_mcp_oauth_plan,
+};
+use factory_core::mcp::{McpOAuthFlowStore, McpOAuthMetadata, McpServerRecord};
+use factory_core::mcp_oauth::{
+    McpOperatorConfig, OperatorOAuthClientRegistry, TokenEndpointAuthMethod,
+};
+use secrecy::SecretString;
+use url::Url;
+
+/// Everything the `/auth/mcp/*` routes need. The engine and the callback's
+/// client-secret lookup are built from the same [`McpOperatorConfig`].
+pub struct McpOAuth {
+    pub(crate) flow_store: Arc<dyn McpOAuthFlowStore>,
+    pub(crate) engine: Arc<dyn McpOAuthEngine>,
+    pub(crate) operator_clients: Arc<OperatorOAuthClientRegistry>,
+}
+
+impl McpOAuth {
+    /// # Errors
+    /// [`McpOAuthError::Config`] if the egress-pinned HTTP client cannot be built.
+    pub fn new(
+        flow_store: Arc<dyn McpOAuthFlowStore>,
+        config: McpOperatorConfig,
+    ) -> Result<Self, McpOAuthError> {
+        let McpOperatorConfig {
+            egress_policy,
+            oauth_clients,
+        } = config;
+        let client = McpOAuthHttpClient::new(egress_policy)?;
+        Ok(Self {
+            flow_store,
+            engine: Arc::new(ApiMcpOAuthEngine::with_client(client, Arc::clone(&oauth_clients))),
+            operator_clients: oauth_clients,
+        })
+    }
+}
+
+/// Discovery/DCR/exchange port so tests can substitute a deterministic engine.
+#[async_trait]
+pub trait McpOAuthEngine: Send + Sync + 'static {
+    /// Resolves endpoints/scopes/client for `server` (DCR when needed).
+    async fn resolve_plan(
+        &self,
+        server: &McpServerRecord,
+        callback_url: &str,
+    ) -> Result<ResolvedMcpOAuth, String>;
+    /// Exchanges `code` at the token endpoint described by `metadata`.
+    /// `profile_secret` is supplied from process memory only.
+    async fn exchange(
+        &self,
+        metadata: &McpOAuthMetadata,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+        profile_secret: Option<&SecretString>,
+    ) -> Result<ExchangedTokens, String>;
+}
+
+/// Non-secret result of discovery/DCR.
+#[derive(Debug, Clone)]
+pub struct ResolvedMcpOAuth {
+    pub metadata: McpOAuthMetadata,
+    pub authorization_endpoint: String,
+}
+
+/// Production engine backed by `factory-api`'s SSRF-hardened OAuth client.
+pub struct ApiMcpOAuthEngine {
+    client: McpOAuthHttpClient,
+    registry: Arc<OperatorOAuthClientRegistry>,
+}
+
+impl ApiMcpOAuthEngine {
+    #[must_use]
+    pub fn with_client(client: McpOAuthHttpClient, registry: Arc<OperatorOAuthClientRegistry>) -> Self {
+        Self { client, registry }
+    }
+}
+
+#[async_trait]
+impl McpOAuthEngine for ApiMcpOAuthEngine {
+    async fn resolve_plan(
+        &self,
+        server: &McpServerRecord,
+        callback_url: &str,
+    ) -> Result<ResolvedMcpOAuth, String> {
+        let profile = server
+            .oauth_client_profile
+            .as_deref()
+            .and_then(|p| self.registry.by_profile(p));
+        if server.oauth_client_profile.is_some() && profile.is_none() {
+            return Err("configured operator OAuth profile is not available".to_owned());
+        }
+        let plan = resolve_mcp_oauth_plan(
+            &self.client,
+            &self.registry,
+            &server.endpoint_url,
+            profile,
+            server.oauth_scopes.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        // Public-only DCR when discovery gave no client identity.
+        let (client_id, auth_method) = if let Some(id) = plan.client_id.clone() {
+            let method = profile.map_or("none", |p| p.token_endpoint_auth_method.as_str());
+            (Some(id), Some(method.to_owned()))
+        } else {
+            let reg_url = plan
+                .registration_endpoint
+                .as_deref()
+                .ok_or_else(|| "no client_id and no registration endpoint".to_owned())?;
+            let reg_url = Url::parse(reg_url).map_err(|_| "invalid registration endpoint".to_owned())?;
+            let registered = register_dynamic_client(
+                &self.client,
+                &reg_url,
+                callback_url,
+                plan.scopes.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            (
+                Some(registered.client_id),
+                Some(registered.token_endpoint_auth_method),
+            )
+        };
+        Ok(ResolvedMcpOAuth {
+            authorization_endpoint: plan.authorization_endpoint.clone(),
+            metadata: McpOAuthMetadata {
+                issuer: Some(plan.issuer),
+                resource: Some(plan.resource),
+                authorization_endpoint: Some(plan.authorization_endpoint),
+                token_endpoint: Some(plan.token_endpoint),
+                registration_endpoint: plan.registration_endpoint,
+                client_id,
+                client_profile: plan.operator_profile,
+                token_endpoint_auth_method: auth_method,
+                scopes_requested: plan.scopes,
+                scopes_granted: None,
+            },
+        })
+    }
+
+    async fn exchange(
+        &self,
+        metadata: &McpOAuthMetadata,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+        profile_secret: Option<&SecretString>,
+    ) -> Result<ExchangedTokens, String> {
+        let token_endpoint = metadata
+            .token_endpoint
+            .as_deref()
+            .ok_or_else(|| "missing token endpoint".to_owned())?;
+        let token_url = Url::parse(token_endpoint).map_err(|_| "invalid token endpoint".to_owned())?;
+        let client_id = metadata
+            .client_id
+            .as_deref()
+            .ok_or_else(|| "missing client_id".to_owned())?;
+        let auth_method = match metadata.token_endpoint_auth_method.as_deref() {
+            Some("client_secret_post") => TokenEndpointAuthMethod::ClientSecretPost,
+            Some("client_secret_basic") => TokenEndpointAuthMethod::ClientSecretBasic,
+            _ => TokenEndpointAuthMethod::None,
+        };
+        exchange_authorization_code(
+            &self.client,
+            &token_url,
+            code,
+            redirect_uri,
+            code_verifier,
+            client_id,
+            profile_secret,
+            auth_method,
+            metadata.resource.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+}

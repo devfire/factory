@@ -27,7 +27,7 @@ use factory_core::mcp::{
     McpServerPatch, McpServerRecord, McpTransport, NewMcpOAuthRequest, NewMcpServer,
     StoreMcpOAuthTokens, WorkflowMcpBinding,
 };
-use factory_core::mcp_oauth::OperatorOAuthClientRegistry;
+use factory_core::mcp_oauth::{McpOperatorConfig, OperatorOAuthClientRegistry};
 use factory_core::model::{
     CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
     UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
@@ -43,7 +43,7 @@ use url::Url;
 use uuid::Uuid;
 
 use factory_web::auth::{AuthState, CsrfToken, csrf_token_for};
-use factory_web::mcp_auth::{McpOAuthEngine, ResolvedMcpOAuth};
+use factory_web::mcp_auth::{McpOAuth, McpOAuthEngine, ResolvedMcpOAuth};
 use factory_web::ui::mcp_servers::auth_status_copy;
 use factory_web::{WebState, mcp_auth, ui};
 
@@ -399,4 +399,39 @@ async fn ui_pages_status_ceiling_and_xss_escaping() {
     assert_eq!(st, StatusCode::OK, "{body}");
     assert!(body.contains("All tools (includes any current and future tools exposed by this server)"), "{body}");
     assert!(body.contains("github-mcp"), "{body}");
+}
+
+#[tokio::test]
+async fn injected_clients_and_private_allowlist_reach_the_oauth_engine() {
+    // A real private address of this host: loopback is always refused, and
+    // only an allowlisted private target may receive a connection.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("10.255.255.255:9").unwrap();
+    let ip = probe.local_addr().unwrap().ip();
+    assert!(factory_core::egress::is_private_ip(ip), "test needs a private IPv4, got {ip}");
+    let clients = SecretString::from(serde_json::json!([{
+        "profile": "github", "issuer": "https://issuer.example", "client_id": "cid",
+        "authorization_endpoint": "https://auth.example/authorize", "token_endpoint": "https://auth.example/token"
+    }]).to_string());
+    for allowlisted in [false, true] {
+        let s = setup().await;
+        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        let endpoint = format!("https://{target}/mcp");
+        let allowlist = allowlisted.then_some(target);
+        s.fake.servers.lock().unwrap().get_mut(&s.server_id.0).unwrap().endpoint_url = McpEndpointUrl::parse(&endpoint).unwrap();
+        let accept = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+        let mut api = web_state(&s).api;
+        api.secret_sealer.clone_from(&s.auth_state.secret_sealer);
+        let config = McpOperatorConfig::parse(allowlist.as_deref(), Some(&clients)).unwrap();
+        let router = factory_web::mount_web_and_metrics_with_mcp_oauth(
+            axum::Router::new(), api, Arc::new(factory_core::events::BroadcastEventBus::default()), None,
+            CancellationToken::new(), Some(McpOAuth::new(s.fake.clone(), config).unwrap()),
+        );
+        let uri = format!("/auth/mcp/{}/connect", s.server_id);
+        let (st, _, body) = req(&router, "POST", &uri, Some(format!("factory_session={BROWSER}")), Some(format!("csrf_token={}", csrf()))).await;
+        // The listener speaks no TLS, so discovery fails either way.
+        assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(accept.is_finished(), allowlisted, "allowlist {allowlist:?}");
+    }
 }
