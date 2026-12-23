@@ -100,6 +100,22 @@ pub fn generate_keypair() -> (String, SecretString) {
     )
 }
 
+/// Validates a secret-encryption key id: it must survive the
+/// `key_id=base64,...` ring format, so it is non-empty and free of `,`, `=`,
+/// and whitespace.
+///
+/// # Errors
+/// Returns [`LlmCryptoError::InvalidKey`] otherwise.
+pub fn parse_key_id(raw: &str) -> Result<String, LlmCryptoError> {
+    if raw.is_empty() || raw.contains(|c: char| matches!(c, ',' | '=') || c.is_whitespace()) {
+        return Err(LlmCryptoError::InvalidKey {
+            what: "encryption",
+            reason: "key_id must be non-empty without `,`, `=`, or whitespace".to_owned(),
+        });
+    }
+    Ok(raw.to_owned())
+}
+
 /// Serve-side sealer: public key + current `key_id` only. Incapable of
 /// decryption by construction.
 #[derive(Clone)]
@@ -116,12 +132,7 @@ impl SecretEncryption {
     /// Returns [`LlmCryptoError::InvalidKey`] for malformed base64 or a
     /// non-X25519 key encoding.
     pub fn from_base64(key_id: &str, public_key_base64: &str) -> Result<Self, LlmCryptoError> {
-        if key_id.trim().is_empty() {
-            return Err(LlmCryptoError::InvalidKey {
-                what: "encryption",
-                reason: "key_id must not be empty".to_owned(),
-            });
-        }
+        let key_id = parse_key_id(key_id.trim())?;
         let bytes = decode_key("public", public_key_base64)?;
         let public_key =
             <KemImpl as KemTrait>::PublicKey::from_bytes(bytes.as_slice()).map_err(|e| {
@@ -131,7 +142,7 @@ impl SecretEncryption {
                 }
             })?;
         Ok(Self {
-            key_id: key_id.trim().to_owned(),
+            key_id,
             public_key,
         })
     }
@@ -196,7 +207,8 @@ impl SecretDecryptionRing {
     /// `key_id=base64privatekey[,key_id=base64...,]`.
     ///
     /// # Errors
-    /// Returns [`LlmCryptoError::InvalidKey`] on malformed entries.
+    /// Returns [`LlmCryptoError::InvalidKey`] on malformed entries or a
+    /// repeated `key_id`.
     pub fn parse_ring(input: &str) -> Result<Self, LlmCryptoError> {
         let mut ring = Self::new();
         for entry in input.split(',').map(str::trim).filter(|e| !e.is_empty()) {
@@ -206,7 +218,7 @@ impl SecretDecryptionRing {
                     reason: "entry is not `key_id=base64`".to_owned(),
                 });
             };
-            ring.insert_base64(key_id.trim(), encoded)?;
+            ring.insert_base64(key_id, encoded)?;
         }
         Ok(ring)
     }
@@ -214,12 +226,14 @@ impl SecretDecryptionRing {
     /// Adds one base64-encoded private key under `key_id`.
     ///
     /// # Errors
-    /// Returns [`LlmCryptoError::InvalidKey`] on malformed input.
+    /// Returns [`LlmCryptoError::InvalidKey`] on malformed input or a
+    /// `key_id` already in the ring.
     pub fn insert_base64(&mut self, key_id: &str, encoded: &str) -> Result<(), LlmCryptoError> {
-        if key_id.trim().is_empty() {
+        let key_id = parse_key_id(key_id.trim())?;
+        if self.keys.contains_key(&key_id) {
             return Err(LlmCryptoError::InvalidKey {
-                what: "decryption",
-                reason: "key_id must not be empty".to_owned(),
+                what: "decryption ring",
+                reason: format!("duplicate key_id `{key_id}`"),
             });
         }
         let bytes = decode_key("private", encoded)?;
@@ -230,7 +244,7 @@ impl SecretDecryptionRing {
                     reason: e.to_string(),
                 }
             })?;
-        self.keys.insert(key_id.trim().to_owned(), private_key);
+        self.keys.insert(key_id, private_key);
         Ok(())
     }
 
@@ -437,5 +451,28 @@ mod tests {
                 .expose_secret(),
             b"two"
         );
+    }
+
+    #[test]
+    fn key_ids_that_break_the_ring_format_are_rejected() {
+        for bad in ["", "a,b", "a=b", "a b", " v1", "v1\n"] {
+            assert!(parse_key_id(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_key_id("v2-2026.12").expect("valid"), "v2-2026.12");
+        let (public, private) = generate_keypair();
+        assert!(SecretEncryption::from_base64("a b", &public).is_err());
+        let ring = format!("a b={}", private.expose_secret());
+        assert!(SecretDecryptionRing::parse_ring(&ring).is_err());
+    }
+
+    #[test]
+    fn duplicate_ring_key_id_is_rejected() {
+        let (_, first) = generate_keypair();
+        let (_, second) = generate_keypair();
+        let ring = format!("v1={}, v1 ={}", first.expose_secret(), second.expose_secret());
+        assert!(matches!(
+            SecretDecryptionRing::parse_ring(&ring),
+            Err(LlmCryptoError::InvalidKey { reason, .. }) if reason.contains("duplicate")
+        ));
     }
 }

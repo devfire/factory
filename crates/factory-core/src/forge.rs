@@ -15,7 +15,6 @@
 
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::{Value, json};
 use std::fmt;
 use thiserror::Error;
 
@@ -41,11 +40,20 @@ pub struct ForgeConfig {
 }
 
 impl ForgeConfig {
+    /// Hosts are stored lowercased, matching [`ForgeConfig::resolve`].
+    ///
     /// # Errors
     ///
-    /// Returns [`ForgeError::InvalidApiBase`] when an entry is malformed.
-    pub fn new(hosts: Vec<ForgeHost>) -> Result<Self, ForgeError> {
-        for h in &hosts {
+    /// Returns [`ForgeError::InvalidHost`] when a host is not a bare DNS name
+    /// or IP literal (no scheme, port, path, or userinfo), and
+    /// [`ForgeError::InvalidApiBase`] for a malformed, non-HTTPS, or
+    /// userinfo-bearing API base.
+    pub fn new(mut hosts: Vec<ForgeHost>) -> Result<Self, ForgeError> {
+        for h in &mut hosts {
+            h.host.make_ascii_lowercase();
+            if !url::Host::parse(&h.host).is_ok_and(|parsed| parsed.to_string() == h.host) {
+                return Err(ForgeError::InvalidHost);
+            }
             let parsed = url::Url::parse(&h.api_base).map_err(|_| ForgeError::InvalidApiBase)?;
             // Operator-trusted config (env, not user input): https only,
             // except loopback http for local dev/test servers.
@@ -54,7 +62,8 @@ impl ForgeConfig {
                 Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
             );
             let scheme_ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
-            if !scheme_ok || parsed.host_str().is_none() {
+            let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+            if !scheme_ok || has_userinfo || parsed.host_str().is_none() {
                 return Err(ForgeError::InvalidApiBase);
             }
         }
@@ -92,10 +101,11 @@ impl ForgeConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ForgeError::InvalidApiBase`] when an entry is malformed.
+    /// Returns the [`ForgeConfig::new`] error when an entry is malformed.
     pub fn with_defaults_plus(extra: Vec<ForgeHost>) -> Result<Self, ForgeError> {
         let mut hosts = Self::with_public_defaults().hosts;
-        for host in extra {
+        for mut host in extra {
+            host.host.make_ascii_lowercase();
             if let Some(slot) = hosts.iter_mut().find(|h| h.host == host.host) {
                 *slot = host;
             } else {
@@ -184,16 +194,6 @@ impl ForgeTarget {
             ForgeKind::GitLab => "oauth2",
         }
     }
-
-    /// GitLab URL-encoded full project path (`%2F`-joined).
-    #[must_use]
-    pub fn encoded_project(&self) -> String {
-        self.project.replace('/', "%2F")
-    }
-
-    fn owner(&self) -> &str {
-        self.project.split('/').next().unwrap_or_default()
-    }
 }
 
 /// Repo-scoped forge credential. Lives only in the worker process; never
@@ -222,10 +222,10 @@ impl fmt::Debug for ForgeToken {
 /// Bounded inputs for a host-side change-request (PR/MR) creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeRequestInput {
-    pub head_branch: String,
-    pub base_branch: String,
-    pub title: String,
-    pub body: String,
+    head_branch: String,
+    base_branch: String,
+    title: String,
+    body: String,
 }
 
 impl ChangeRequestInput {
@@ -265,6 +265,26 @@ impl ChangeRequestInput {
             body,
         })
     }
+
+    #[must_use]
+    pub fn head_branch(&self) -> &str {
+        &self.head_branch
+    }
+
+    #[must_use]
+    pub fn base_branch(&self) -> &str {
+        &self.base_branch
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
 }
 
 /// Persisted, forge-neutral result of a created/reused change request.
@@ -288,6 +308,8 @@ pub enum ForgeError {
     InvalidProject,
     #[error("invalid forge API base in operator configuration")]
     InvalidApiBase,
+    #[error("invalid forge host in operator configuration (expected a bare hostname)")]
+    InvalidHost,
     #[error("invalid branch name for change request")]
     InvalidBranch,
     #[error("invalid change-request title")]
@@ -326,81 +348,6 @@ pub fn scrub_secret(text: &str, secret: &str) -> String {
         return text.to_owned();
     }
     text.replace(secret, "***")
-}
-
-// --- Pure adapter helpers (URL/body shapes differ per forge) ---
-
-#[must_use]
-pub fn create_url(target: &ForgeTarget) -> String {
-    match target.kind {
-        ForgeKind::GitHub => format!("{}/repos/{}/pulls", target.api_base, target.project),
-        ForgeKind::GitLab => format!(
-            "{}/projects/{}/merge_requests",
-            target.api_base,
-            target.encoded_project()
-        ),
-    }
-}
-
-#[must_use]
-pub fn list_existing_url(target: &ForgeTarget, head_branch: &str) -> String {
-    // Encode query values with the form serializer (branch names carry `/`).
-    let mut q = url::form_urlencoded::Serializer::new(String::new());
-    match target.kind {
-        ForgeKind::GitHub => format!(
-            "{}/repos/{}/pulls?{}",
-            target.api_base,
-            target.project,
-            q.append_pair("head", &format!("{}:{}", target.owner(), head_branch))
-                .append_pair("state", "open")
-                .finish()
-        ),
-        ForgeKind::GitLab => format!(
-            "{}/projects/{}/merge_requests?{}",
-            target.api_base,
-            target.encoded_project(),
-            q.append_pair("source_branch", head_branch)
-                .append_pair("state", "opened")
-                .finish()
-        ),
-    }
-}
-
-#[must_use]
-pub fn create_body(target: &ForgeTarget, input: &ChangeRequestInput) -> Value {
-    match target.kind {
-        ForgeKind::GitHub => json!({
-            "title": input.title,
-            "body": input.body,
-            "head": input.head_branch,
-            "base": input.base_branch,
-        }),
-        ForgeKind::GitLab => json!({
-            "title": input.title,
-            "description": input.body,
-            "source_branch": input.head_branch,
-            "target_branch": input.base_branch,
-        }),
-    }
-}
-
-/// Parse one forge API object into its persisted URL/number, if well-formed.
-#[must_use]
-pub fn parse_change_request(kind: ForgeKind, value: &Value) -> Option<ChangeRequestRef> {
-    let (url_key, num_key) = match kind {
-        ForgeKind::GitHub => ("html_url", "number"),
-        ForgeKind::GitLab => ("web_url", "iid"),
-    };
-    let url = value.get(url_key)?.as_str()?;
-    let number = value.get(num_key)?.as_u64()?;
-    if url::Url::parse(url).is_ok_and(|u| u.scheme() == "https") {
-        Some(ChangeRequestRef {
-            url: url.to_owned(),
-            number,
-        })
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -442,7 +389,7 @@ mod tests {
         let gl = cfg
             .resolve("https://gitlab.example.com/g/sub/p.git")
             .unwrap();
-        assert_eq!(gl.encoded_project(), "g%2Fsub%2Fp");
+        assert_eq!(gl.project, "g/sub/p");
         // `...git` strips to `..` after Url::parse normalization; both
         // dot segments must fail closed, never become the project.
         assert!(cfg.resolve("https://ghes.example.com/o/...git").is_err());
@@ -452,25 +399,51 @@ mod tests {
         assert!(cfg.resolve("ssh://git@github.com/o/r.git").is_err());
     }
 
+    fn host(name: &str, api_base: &str) -> ForgeHost {
+        ForgeHost {
+            host: name.to_owned(),
+            kind: ForgeKind::GitHub,
+            api_base: api_base.to_owned(),
+        }
+    }
+
     #[test]
-    fn builds_and_parses_change_requests_and_scrubs_secrets() {
-        let cfg = ForgeConfig::with_public_defaults();
-        let gh = cfg.resolve("https://github.com/o/r.git").unwrap();
-        assert_eq!(create_url(&gh), "https://api.github.com/repos/o/r/pulls");
-        let input = ChangeRequestInput::new(
-            "factory/run-1".into(),
-            "main".into(),
-            "t".into(),
-            "b".into(),
-        )
-        .unwrap();
-        assert_eq!(create_body(&gh, &input)["head"], "factory/run-1");
-        let parsed = parse_change_request(
-            ForgeKind::GitHub,
-            &json!({"html_url": "https://github.com/o/r/pull/7", "number": 7}),
-        )
-        .unwrap();
-        assert_eq!(parsed.number, 7);
+    fn mixed_case_hosts_resolve_and_replace_defaults() {
+        let cfg = ForgeConfig::new(vec![host("GHES.Example.com", "https://a.test")]).unwrap();
+        assert!(cfg.resolve("https://ghes.example.com/o/r").is_ok());
+        let merged =
+            ForgeConfig::with_defaults_plus(vec![host("GitHub.com", "https://a.test")]).unwrap();
+        let target = merged.resolve("https://github.com/o/r").unwrap();
+        assert_eq!(target.api_base, "https://a.test");
+    }
+
+    #[test]
+    fn rejects_malformed_hosts_and_userinfo_api_bases() {
+        for bad in [
+            "",
+            "h.test:8443",
+            "https://h.test",
+            "u@h.test",
+            "h.test/x",
+            "h test",
+        ] {
+            assert_eq!(
+                ForgeConfig::new(vec![host(bad, "https://a.test")]),
+                Err(ForgeError::InvalidHost),
+                "{bad:?}"
+            );
+        }
+        for bad in ["https://user@a.test", "https://user:pw@a.test"] {
+            assert_eq!(
+                ForgeConfig::new(vec![host("h.test", bad)]),
+                Err(ForgeError::InvalidApiBase),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrubs_secrets_and_rejects_bad_branches() {
         assert_eq!(
             scrub_secret("https://oauth2:tok@x", "tok"),
             "https://oauth2:***@x"

@@ -1,10 +1,12 @@
+mod wire;
+
 use factory_core::forge::{
     ChangeRequestInput, ChangeRequestRef, ForgeBroker, ForgeConfig, ForgeError, ForgeHost,
-    ForgeKind, ForgeTarget, ForgeToken, create_body, create_url, list_existing_url,
-    parse_change_request,
+    ForgeKind, ForgeTarget, ForgeToken,
 };
 use std::collections::HashMap;
 use std::time::Duration;
+use wire::{create_body, create_url, list_existing_url, parse_change_request};
 
 /// Host-side HTTP adapter for [`ForgeBroker`] (issue #11). Tokens come from
 /// the worker environment only, per host (`FACTORY_FORGE_TOKEN_<HOST>`,
@@ -89,8 +91,9 @@ impl HttpForgeBroker {
     ///
     /// # Errors
     ///
-    /// Returns [`ForgeError::InvalidApiBase`] for malformed
-    /// `FACTORY_FORGE_HOSTS` entries, or [`ForgeError::ClientBuild`] if
+    /// Returns [`ForgeError::InvalidHost`] or
+    /// [`ForgeError::InvalidApiBase`] for malformed `FACTORY_FORGE_HOSTS`
+    /// entries, or [`ForgeError::ClientBuild`] if
     /// the HTTP client cannot be constructed.
     pub fn from_env() -> Result<Option<Self>, ForgeError> {
         // Merge custom hosts onto the public defaults (never replace
@@ -100,31 +103,7 @@ impl HttpForgeBroker {
         if let Ok(raw) = std::env::var("FACTORY_FORGE_HOSTS")
             && !raw.trim().is_empty()
         {
-            let mut extra = Vec::new();
-            for entry in raw.split(',') {
-                let entry = entry.trim();
-                if entry.is_empty() {
-                    continue;
-                }
-                let Some((host, spec)) = entry.split_once('=') else {
-                    return Err(ForgeError::InvalidApiBase);
-                };
-                let (kind, api_base) = match spec.split_once(':') {
-                    Some((k, base)) => (parse_kind(k)?, base.trim().to_owned()),
-                    None => match parse_kind(spec)? {
-                        ForgeKind::GitHub => {
-                            (ForgeKind::GitHub, "https://api.github.com".to_owned())
-                        }
-                        ForgeKind::GitLab => (ForgeKind::GitLab, format!("https://{host}/api/v4")),
-                    },
-                };
-                extra.push(ForgeHost {
-                    host: host.trim().to_ascii_lowercase(),
-                    kind,
-                    api_base,
-                });
-            }
-            config = ForgeConfig::with_defaults_plus(extra)?;
+            config = ForgeConfig::with_defaults_plus(parse_forge_hosts(&raw)?)?;
         }
         let mut tokens = HashMap::new();
         for host in config.hosts() {
@@ -217,6 +196,38 @@ impl HttpForgeBroker {
     }
 }
 
+/// Parses `FACTORY_FORGE_HOSTS`. Without an explicit API base, a host gets
+/// its own instance's API, so a self-managed token is never sent to a public
+/// forge.
+fn parse_forge_hosts(raw: &str) -> Result<Vec<ForgeHost>, ForgeError> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (host, spec) = entry.split_once('=').ok_or(ForgeError::InvalidApiBase)?;
+            let host = host.trim().to_ascii_lowercase();
+            let (kind, api_base) = if let Some((kind, base)) = spec.split_once(':') {
+                (parse_kind(kind)?, base.trim().to_owned())
+            } else {
+                let kind = parse_kind(spec)?;
+                let api_base = match kind {
+                    ForgeKind::GitHub if host == "github.com" => {
+                        "https://api.github.com".to_owned()
+                    }
+                    ForgeKind::GitHub => format!("https://{host}/api/v3"),
+                    ForgeKind::GitLab => format!("https://{host}/api/v4"),
+                };
+                (kind, api_base)
+            };
+            Ok(ForgeHost {
+                host,
+                kind,
+                api_base,
+            })
+        })
+        .collect()
+}
+
 fn parse_kind(s: &str) -> Result<ForgeKind, ForgeError> {
     match s.trim().to_ascii_lowercase().as_str() {
         "github" => Ok(ForgeKind::GitHub),
@@ -250,7 +261,7 @@ impl ForgeBroker for HttpForgeBroker {
             .send_bounded(
                 target,
                 self.client
-                    .get(list_existing_url(target, &input.head_branch)),
+                    .get(list_existing_url(target, input.head_branch())),
             )
             .await?;
         if let Some(first) = list.as_array().and_then(|a| a.first())
@@ -296,6 +307,28 @@ mod tests {
                 ForgeToken::new("canary-token".to_owned()),
             )]),
         )
+    }
+
+    #[test]
+    fn self_managed_hosts_default_to_their_own_api() {
+        let hosts = parse_forge_hosts(
+            "GHES.Example.com=github, github.com=github, gl.test=gitlab, \
+             x.test=github:https://api.x.test",
+        )
+        .unwrap();
+        let bases: Vec<_> = hosts
+            .iter()
+            .map(|h| (h.host.as_str(), h.api_base.as_str()))
+            .collect();
+        assert_eq!(
+            bases,
+            [
+                ("ghes.example.com", "https://ghes.example.com/api/v3"),
+                ("github.com", "https://api.github.com"),
+                ("gl.test", "https://gl.test/api/v4"),
+                ("x.test", "https://api.x.test"),
+            ]
+        );
     }
 
     #[tokio::test]

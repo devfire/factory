@@ -55,6 +55,7 @@ pub(super) async fn connect_pg_store(database_url: &SecretString, auto_migrate: 
 /// `factory tenant grant` — offline break-glass grant (DB-only, no HTTP).
 pub(crate) async fn run_tenant_grant(
     database_url: &SecretString,
+    auto_migrate: bool,
     tenant_ref: &str,
     github_user_id: &str,
     role: &str,
@@ -67,7 +68,7 @@ pub(crate) async fn run_tenant_grant(
             "--github-user-id must be a numeric GitHub user id (logins are mutable and cannot be granted)"
         );
     }
-    let store = connect_pg_store(database_url, true).await?;
+    let store = connect_pg_store(database_url, auto_migrate).await?;
     let user_id = store
         .grant_tenant_access(
             tenant_ref,
