@@ -7,7 +7,7 @@ use factory_core::mcp::{
     McpAuthMode, McpExecutionStore, McpServerId, McpServerRecord, ResolvedMcpServerRef,
     RunMcpServerSnapshotEntry, effective_step_allowed_tools,
 };
-use factory_dsl::{StateDef, TaskAction, WorkflowDef};
+use factory_dsl::{OmpYoloAction, StateDef, TaskAction, WorkflowDef};
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -83,7 +83,7 @@ impl McpExecutionStore for PgStore {
 #[derive(FromRow)]
 struct BoundRow {
     mcp_server_id: Uuid, name: String, transport: String, endpoint_url: String, auth_mode: String,
-    secret_encrypted: Option<Vec<u8>>, enabled: bool, connected_by_user_id: Option<Uuid>,
+    has_secret: bool, enabled: bool, connected_by_user_id: Option<Uuid>,
     oauth_config_json: serde_json::Value, allowed_tools_json: Option<serde_json::Value>,
 }
 
@@ -92,7 +92,7 @@ impl BoundRow {
         if !self.enabled {
             return Err(StoreError::InvalidMcpServer { reason: format!("MCP server `{}` is disabled", self.name) });
         }
-        if self.auth_mode == "oauth2" && self.secret_encrypted.is_none() {
+        if self.auth_mode == "oauth2" && !self.has_secret {
             return Err(StoreError::McpServerNotConnected(self.mcp_server_id));
         }
         Ok(())
@@ -115,7 +115,7 @@ fn collect_refs(workflow: &WorkflowDef) -> Vec<(String, Option<Vec<String>>)> {
     let mut out = Vec::new();
     for state in workflow.states.values() {
         let StateDef::Task(task) = state else { continue };
-        let TaskAction::OmpYolo { mcp_servers, .. } = &task.action else { continue };
+        let TaskAction::OmpYolo(OmpYoloAction { mcp_servers, .. }) = &task.action else { continue };
         for r in mcp_servers {
             out.push((r.name().to_owned(), r.allowed_tools().map(<[String]>::to_vec)));
         }
@@ -149,73 +149,62 @@ impl PgStore {
         if !mcp_server_ids.is_empty() || !is_saved {
             auth.require_admin("attaching MCP servers to inline runs")?;
         }
-        let mut snapshots: Vec<BoundRow> = Vec::new();
-        if let Some(wf_id) = workflow_id
-            && !refs.is_empty()
-        {
-                let rows = sqlx::query_as::<_, BoundRow>(
-                    "SELECT s.id AS mcp_server_id, s.name, s.transport, s.endpoint_url, s.auth_mode, s.secret_encrypted, s.enabled, s.connected_by_user_id, s.oauth_config_json, b.allowed_tools_json \
+        let bound_rows = match workflow_id {
+            Some(wf_id) if !refs.is_empty() => {
+                sqlx::query_as::<_, BoundRow>(
+                    "SELECT s.id AS mcp_server_id, s.name, s.transport, s.endpoint_url, s.auth_mode, s.secret_encrypted IS NOT NULL AS has_secret, s.enabled, s.connected_by_user_id, s.oauth_config_json, b.allowed_tools_json \
                      FROM workflow_mcp_servers b JOIN mcp_servers s ON s.tenant_id=b.tenant_id AND s.id=b.mcp_server_id \
                      WHERE b.tenant_id=$1 AND b.workflow_id=$2 FOR SHARE OF s")
-                    .bind(auth.tenant_id).bind(wf_id).fetch_all(&mut **tx).await.map_err(map_sqlx_err)?;
-                for (name, step_tools) in &refs {
-                    let Some(bound) = rows.iter().find(|r| &r.name == name) else {
-                        return Err(StoreError::InvalidMcpServer { reason: format!("MCP server `{name}` is not bound to this workflow") });
-                    };
-                    bound.check_connected()?;
-                    let ceiling = super::parse_tools_opt(bound.allowed_tools_json.as_ref())?;
-                    effective_step_allowed_tools(ceiling.as_deref(), step_tools.as_deref())
-                        .map_err(|e| {
-                            // Foreign `#[non_exhaustive]` enum: single-variant
-                            // extraction instead of a wildcard match arm.
-                            if let factory_core::mcp::McpValidationError::ToolOutsideBindingCeiling(t) = &e {
-                                StoreError::McpToolOutsideBindingCeiling { tool: t.clone() }
-                            } else {
-                                StoreError::InvalidMcpServer { reason: e.to_string() }
-                            }
-                        })?;
-                    if !snapshots.iter().any(|s: &BoundRow| s.mcp_server_id == bound.mcp_server_id) {
-                        // Clone needed fields via re-query avoidance: push a copy by reconstructing
-                        snapshots.push(BoundRow {
-                            mcp_server_id: bound.mcp_server_id, name: bound.name.clone(), transport: bound.transport.clone(),
-                            endpoint_url: bound.endpoint_url.clone(), auth_mode: bound.auth_mode.clone(),
-                            secret_encrypted: bound.secret_encrypted.clone(), enabled: bound.enabled,
-                            connected_by_user_id: bound.connected_by_user_id, oauth_config_json: bound.oauth_config_json.clone(),
-                            allowed_tools_json: bound.allowed_tools_json.clone(),
-                        });
-                    }
-                }
-        }
-        if !mcp_server_ids.is_empty() || (!is_saved && !refs.is_empty()) {
-            // Load explicitly attached servers FOR SHARE.
-            let rows = sqlx::query_as::<_, BoundRow>(
-                "SELECT s.id AS mcp_server_id, s.name, s.transport, s.endpoint_url, s.auth_mode, s.secret_encrypted, s.enabled, s.connected_by_user_id, s.oauth_config_json, NULL::jsonb AS allowed_tools_json \
-                 FROM mcp_servers s WHERE s.tenant_id=$1 AND s.id = ANY($2) FOR SHARE OF s")
-                .bind(auth.tenant_id).bind(mcp_server_ids).fetch_all(&mut **tx).await.map_err(map_sqlx_err)?;
-            for id in mcp_server_ids {
-                let Some(row) = rows.iter().find(|r| &r.mcp_server_id == id) else {
-                    return Err(StoreError::McpServerNotFound(*id));
+                    .bind(auth.tenant_id).bind(wf_id).fetch_all(&mut **tx).await.map_err(map_sqlx_err)?
+            }
+            Some(_) | None => Vec::new(),
+        };
+        let mut snapshots: Vec<&BoundRow> = Vec::new();
+        if is_saved {
+            for (name, step_tools) in &refs {
+                let Some(bound) = bound_rows.iter().find(|r| &r.name == name) else {
+                    return Err(StoreError::InvalidMcpServer { reason: format!("MCP server `{name}` is not bound to this workflow") });
                 };
-                row.check_connected()?;
-                if !snapshots.iter().any(|s| &s.mcp_server_id == id) {
-                    snapshots.push(BoundRow {
-                        mcp_server_id: row.mcp_server_id, name: row.name.clone(), transport: row.transport.clone(),
-                        endpoint_url: row.endpoint_url.clone(), auth_mode: row.auth_mode.clone(),
-                        secret_encrypted: row.secret_encrypted.clone(), enabled: row.enabled,
-                        connected_by_user_id: row.connected_by_user_id, oauth_config_json: row.oauth_config_json.clone(),
-                        allowed_tools_json: row.allowed_tools_json.clone(),
-                    });
+                bound.check_connected()?;
+                let ceiling = super::parse_tools_opt(bound.allowed_tools_json.as_ref())?;
+                effective_step_allowed_tools(ceiling.as_deref(), step_tools.as_deref())
+                    .map_err(|e| {
+                        // Foreign `#[non_exhaustive]` enum: single-variant
+                        // extraction instead of a wildcard match arm.
+                        if let factory_core::mcp::McpValidationError::ToolOutsideBindingCeiling(t) = &e {
+                            StoreError::McpToolOutsideBindingCeiling { tool: t.clone() }
+                        } else {
+                            StoreError::InvalidMcpServer { reason: e.to_string() }
+                        }
+                    })?;
+                if !snapshots.iter().any(|s| s.mcp_server_id == bound.mcp_server_id) {
+                    snapshots.push(bound);
                 }
             }
-            // Every referenced name must be among attached ids.
-            for (name, _) in &refs {
-                if !rows.iter().any(|r| &r.name == name) && !snapshots.iter().any(|s| &s.name == name && mcp_server_ids.contains(&s.mcp_server_id)) {
-                    // For saved runs, refs already satisfied by bindings above.
-                    if !is_saved {
-                        return Err(StoreError::InvalidMcpServer { reason: format!("MCP server `{name}` is not in mcp_server_ids for this inline run") });
-                    }
-                }
+        }
+        // Explicitly attached servers, loaded FOR SHARE.
+        let attached_rows = if mcp_server_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as::<_, BoundRow>(
+                "SELECT s.id AS mcp_server_id, s.name, s.transport, s.endpoint_url, s.auth_mode, s.secret_encrypted IS NOT NULL AS has_secret, s.enabled, s.connected_by_user_id, s.oauth_config_json, NULL::jsonb AS allowed_tools_json \
+                 FROM mcp_servers s WHERE s.tenant_id=$1 AND s.id = ANY($2) FOR SHARE OF s")
+                .bind(auth.tenant_id).bind(mcp_server_ids).fetch_all(&mut **tx).await.map_err(map_sqlx_err)?
+        };
+        for id in mcp_server_ids {
+            let Some(row) = attached_rows.iter().find(|r| &r.mcp_server_id == id) else {
+                return Err(StoreError::McpServerNotFound(*id));
+            };
+            row.check_connected()?;
+            if !snapshots.iter().any(|s| s.mcp_server_id == *id) {
+                snapshots.push(row);
             }
+        }
+        // Inline runs have no bindings: every referenced name must be attached.
+        if !is_saved
+            && let Some((name, _)) = refs.iter().find(|(name, _)| !attached_rows.iter().any(|r| &r.name == name))
+        {
+            return Err(StoreError::InvalidMcpServer { reason: format!("MCP server `{name}` is not in mcp_server_ids for this inline run") });
         }
         for s in &snapshots {
             s.insert_snapshot(tx, auth.tenant_id, run_id, now).await?;

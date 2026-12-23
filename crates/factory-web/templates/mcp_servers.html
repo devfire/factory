@@ -36,7 +36,6 @@
                   {% if s.is_oauth %}
                   <form method="post" action="/auth/mcp/{{ s.id }}/connect">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                    <input type="hidden" name="next" value="/ui/mcp-servers" />
                     <button class="btn btn-ghost" type="submit">{% if s.connected %}Relogin{% else %}Connect OAuth{% endif %}</button>
                   </form>
                   {% endif %}

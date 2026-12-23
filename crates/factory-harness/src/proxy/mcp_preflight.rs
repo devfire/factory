@@ -3,12 +3,11 @@ use axum::http::HeaderMap;
 use factory_core::egress::EgressResolveError;
 use factory_core::mcp::McpTransport;
 use futures_util::StreamExt as _;
-use std::sync::Arc;
 
 use super::grant::McpGrantConfig;
 use super::mcp::build_mcp_upstream_headers;
 use super::mcp_client::McpHttpClient;
-use super::mcp_sse::{SseFrameTransformer, SseTransformConfig};
+use super::mcp_sse::{SseEndpoints, SseFrameTransformer, SseTransformConfig, SseTransformError};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PreflightError {
@@ -34,6 +33,17 @@ fn classify_status(status: u16) -> Result<(), PreflightError> {
         _ => Err(PreflightError::NonRetryable(format!(
             "upstream status {status}"
         ))),
+    }
+}
+
+/// A rejected upstream stream stays rejected; a local RNG failure may not.
+fn classify_transform(error: &SseTransformError) -> PreflightError {
+    match error {
+        SseTransformError::Entropy(_) => PreflightError::Retryable(error.to_string()),
+        SseTransformError::TooLarge
+        | SseTransformError::CrossOriginEndpoint
+        | SseTransformError::TooManyEndpoints
+        | SseTransformError::InvalidEndpoint => PreflightError::NonRetryable(error.to_string()),
     }
 }
 
@@ -103,25 +113,14 @@ pub async fn preflight_check_mcp_server(
                         "SSE endpoint did not return text/event-stream".to_owned(),
                     ));
                 }
-                let endpoints = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-                let cfg = SseTransformConfig::new(
-                    config.name.clone(),
-                    config.transport,
-                    config.endpoint_url.clone(),
-                    config.allowed_tools.clone(),
-                    Arc::clone(&endpoints),
-                );
+                let endpoints = SseEndpoints::default();
+                let cfg = SseTransformConfig::for_server(config, endpoints.clone());
                 let mut t = SseFrameTransformer::new(cfg);
                 let mut s = resp.bytes_stream();
                 while let Some(chunk) = s.next().await {
                     let chunk = chunk.map_err(|e| PreflightError::Retryable(e.to_string()))?;
-                    t.feed(&chunk)
-                        .map_err(|e| PreflightError::NonRetryable(e.to_string()))?;
-                    if !endpoints
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_empty()
-                    {
+                    t.feed(&chunk).map_err(|e| classify_transform(&e))?;
+                    if !endpoints.is_empty() {
                         return Ok(());
                     }
                 }

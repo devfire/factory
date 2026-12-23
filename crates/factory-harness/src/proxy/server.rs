@@ -408,7 +408,7 @@ mod tests {
             budget_usd: CostUsd::try_from_micros(1_000_000).unwrap(),
             egress_hosts: Vec::new(),
             mcp_servers: HashMap::new(),
-            sse_endpoints: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sse_endpoints: super::super::mcp_sse::SseEndpoints::default(),
             limits,
             usage: Arc::new(GrantUsage::new(&limits)),
             expires_at: Instant::now() + Duration::from_secs(60),

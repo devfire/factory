@@ -1,9 +1,10 @@
 //! Pure bounded incremental SSE transformer for MCP streams (no HTTP).
 use factory_core::mcp::McpTransport;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use url::Url;
+
+use super::grant::McpGrantConfig;
 
 pub const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SSE_ENDPOINTS: usize = 64;
@@ -18,6 +19,40 @@ pub enum SseTransformError {
     TooManyEndpoints,
     #[error("invalid legacy SSE endpoint")]
     InvalidEndpoint,
+    #[error("OS random generator failed: {0}")]
+    Entropy(getrandom::Error),
+}
+
+/// Legacy-SSE message URLs of one grant, keyed by the opaque token the
+/// sandbox posts to. Clones share the same map.
+#[derive(Debug, Clone, Default)]
+pub struct SseEndpoints(Arc<Mutex<HashMap<String, Url>>>);
+
+impl SseEndpoints {
+    fn map(&self) -> MutexGuard<'_, HashMap<String, Url>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn get(&self, token: &str) -> Option<Url> {
+        self.map().get(token).cloned()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.map().is_empty()
+    }
+
+    /// Stores `url` under a fresh random token and returns the token.
+    fn register(&self, url: Url) -> Result<String, SseTransformError> {
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).map_err(SseTransformError::Entropy)?;
+        let token = hex::encode(raw);
+        let mut map = self.map();
+        if map.len() >= MAX_SSE_ENDPOINTS {
+            return Err(SseTransformError::TooManyEndpoints);
+        }
+        map.insert(token.clone(), url);
+        Ok(token)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -26,41 +61,20 @@ pub struct SseTransformConfig {
     pub transport: McpTransport,
     pub endpoint_url: Url,
     pub allowed_tools: Option<HashSet<String>>,
-    pub endpoints: Arc<Mutex<HashMap<String, Url>>>,
+    pub endpoints: SseEndpoints,
 }
 
 impl SseTransformConfig {
     #[must_use]
-    pub fn new(
-        server_name: String,
-        transport: McpTransport,
-        endpoint_url: Url,
-        allowed_tools: Option<HashSet<String>>,
-        endpoints: Arc<Mutex<HashMap<String, Url>>>,
-    ) -> Self {
-        Self { server_name, transport, endpoint_url, allowed_tools, endpoints }
-    }
-}
-
-fn random_token() -> String {
-    let mut raw = [0u8; 16];
-    let read = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| {
-            use std::io::Read as _;
-            f.read_exact(&mut raw)
-        });
-    if read.is_err() {
-        // Fallback only if OS RNG unavailable: mix time+pid (token is a
-        // routing handle behind the per-task socket, not a credential).
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        for (i, b) in raw.iter_mut().enumerate() {
-            *b = u8::try_from((seed >> ((i % 8) * 8)) & 0xff).unwrap_or(0)
-                ^ u8::try_from(std::process::id() & 0xff).unwrap_or(0);
+    pub fn for_server(config: &McpGrantConfig, endpoints: SseEndpoints) -> Self {
+        Self {
+            server_name: config.name.clone(),
+            transport: config.transport,
+            endpoint_url: config.endpoint_url.clone(),
+            allowed_tools: config.allowed_tools.clone(),
+            endpoints,
         }
     }
-    hex::encode(raw)
 }
 
 /// Sanitize a JSON-RPC payload: drop server->client requests, strip
@@ -142,16 +156,16 @@ impl SseFrameTransformer {
     fn transform_event(&self, event: &[u8]) -> Result<Vec<u8>, SseTransformError> {
         let text = String::from_utf8_lossy(event);
         let mut event_type: Option<String> = None;
-        let mut data_lines: Vec<String> = Vec::new();
-        let mut other_lines: Vec<String> = Vec::new();
+        let mut data_lines: Vec<&str> = Vec::new();
+        let mut other_lines: Vec<&str> = Vec::new();
         for raw_line in text.lines() {
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             if let Some(v) = line.strip_prefix("event:") {
                 event_type = Some(v.trim().to_owned());
             } else if let Some(v) = line.strip_prefix("data:") {
-                data_lines.push(v.strip_prefix(' ').unwrap_or(v).to_owned());
+                data_lines.push(v.strip_prefix(' ').unwrap_or(v));
             } else {
-                other_lines.push(line.to_owned());
+                other_lines.push(line);
             }
         }
         if data_lines.is_empty() {
@@ -175,28 +189,13 @@ impl SseFrameTransformer {
             },
             Err(_) => data,
         };
-        let mut out = String::new();
-        if let Some(et) = &event_type
-            && let Err(err) = writeln!(out, "event: {et}")
-        {
-            tracing::warn!(error = ?err, "failed to write SSE event");
-        }
-        for line in &other_lines {
-            if !line.is_empty() {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        if let Err(err) = write!(out, "data: {transformed}\n\n") {
-            tracing::warn!(error = ?err, "failed to write SSE event");
-        }
-        Ok(out.into_bytes())
+        Ok(encode_event(event_type.as_deref(), &other_lines, &transformed))
     }
 
     fn transform_endpoint(
         &self,
         data: &str,
-        other_lines: &[String],
+        other_lines: &[&str],
     ) -> Result<Vec<u8>, SseTransformError> {
         if self.config.transport != McpTransport::Sse {
             return Err(SseTransformError::InvalidEndpoint);
@@ -215,34 +214,28 @@ impl SseFrameTransformer {
         if !same_origin {
             return Err(SseTransformError::CrossOriginEndpoint);
         }
-        let token = random_token();
-        {
-            let mut map = self
-                .config
-                .endpoints
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.len() >= MAX_SSE_ENDPOINTS && !map.contains_key(&token) {
-                return Err(SseTransformError::TooManyEndpoints);
-            }
-            map.insert(token.clone(), resolved);
-        }
-        let mut out = String::from("event: endpoint\n");
-        for line in other_lines {
-            if !line.is_empty() {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        if let Err(err) = write!(
-            out,
-            "data: /mcp/{}/messages/{token}\n\n",
-            self.config.server_name
-        ) {
-            tracing::warn!(error = ?err, "failed to write SSE endpoint event");
-        }
-        Ok(out.into_bytes())
+        let token = self.config.endpoints.register(resolved)?;
+        let data = format!("/mcp/{}/messages/{token}", self.config.server_name);
+        Ok(encode_event(Some("endpoint"), other_lines, &data))
     }
+}
+
+/// Serializes one SSE event: `event:`, the other non-empty lines, `data:`.
+fn encode_event(event_type: Option<&str>, other_lines: &[&str], data: &str) -> Vec<u8> {
+    let mut out = String::new();
+    if let Some(event_type) = event_type {
+        for part in ["event: ", event_type, "\n"] {
+            out.push_str(part);
+        }
+    }
+    for line in other_lines.iter().filter(|line| !line.is_empty()) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for part in ["data: ", data, "\n\n"] {
+        out.push_str(part);
+    }
+    out.into_bytes()
 }
 
 fn find_event_boundary(buf: &[u8]) -> Option<usize> {
@@ -263,12 +256,15 @@ mod tests {
     use super::*;
 
     fn cfg(transport: McpTransport) -> SseTransformConfig {
-        SseTransformConfig::new(
-            "github".to_owned(),
-            transport,
-            Url::parse("https://mcp.example.com/sse").unwrap(),
-            Some(["read".to_owned()].into_iter().collect()),
-            Arc::new(Mutex::new(HashMap::new())),
+        SseTransformConfig::for_server(
+            &McpGrantConfig {
+                name: "github".to_owned(),
+                transport,
+                endpoint_url: Url::parse("https://mcp.example.com/sse").unwrap(),
+                allowed_tools: Some(["read".to_owned()].into_iter().collect()),
+                bearer_token: None,
+            },
+            SseEndpoints::default(),
         )
     }
 

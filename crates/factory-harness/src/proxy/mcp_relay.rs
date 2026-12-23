@@ -10,7 +10,9 @@ use tokio::time::Instant;
 
 use super::grant::{Grant, McpGrantConfig};
 use super::mcp::{is_hop, jsonrpc_error};
-use super::mcp_sse::{SseFrameTransformer, SseTransformConfig, transform_jsonrpc_value};
+use super::mcp_sse::{
+    SseFrameTransformer, SseTransformConfig, SseTransformError, transform_jsonrpc_value,
+};
 use super::server::error_response;
 use super::usage::try_increment_below;
 
@@ -93,13 +95,7 @@ pub(super) async fn build_mcp_response(
     }
     let build_failed = |_| error_response(StatusCode::BAD_GATEWAY, "MCP response build failed");
     if content_type.contains("text/event-stream") {
-        let cfg = SseTransformConfig::new(
-            config.name.clone(),
-            config.transport,
-            config.endpoint_url.clone(),
-            config.allowed_tools.clone(),
-            Arc::clone(&grant.sse_endpoints),
-        );
+        let cfg = SseTransformConfig::for_server(config, grant.sse_endpoints.clone());
         let body = sse_body(upstream, cfg, grant, permit, &local_errors);
         return builder.body(body).unwrap_or_else(build_failed);
     }
@@ -194,6 +190,9 @@ fn sse_body(
         grant.usage.cancel.clone(),
         permit,
     );
+    let warn = |error: &SseTransformError| {
+        tracing::warn!(error = %error, "MCP SSE stream ended by transform failure");
+    };
     let events = futures_util::stream::unfold(Some(state), move |state| async move {
         let (mut s, mut t, c, permit) = state?;
         let next = tokio::select! {
@@ -202,12 +201,12 @@ fn sse_body(
         };
         match next {
             Ok(Some(Ok(chunk))) => {
-                let out = t.feed(&chunk).ok()?;
+                let out = t.feed(&chunk).inspect_err(warn).ok()?;
                 Some((Ok(Bytes::from(out)), Some((s, t, c, permit))))
             }
             Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), None)),
             Ok(None) => {
-                let out = t.finish().ok().filter(|out| !out.is_empty())?;
+                let out = t.finish().inspect_err(warn).ok().filter(|out| !out.is_empty())?;
                 Some((Ok(Bytes::from(out)), None))
             }
             Err(_) => Some((Err(std::io::ErrorKind::TimedOut.into()), None)),

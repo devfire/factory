@@ -291,7 +291,7 @@ async fn pkce_flow_csrf_state_admin_and_sealed_bundle() {
     let (st, _, _) = req(&router, "POST", &uri, None, Some(format!("csrf_token={}", csrf()))).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     // Happy connect: 303 to authorize, no scope param (send_scopes=false), PKCE S256.
-    let (st, headers, _) = req(&router, "POST", &uri, Some(session.clone()), Some(format!("csrf_token={}&next=/ui/mcp-servers", csrf()))).await;
+    let (st, headers, _) = req(&router, "POST", &uri, Some(session.clone()), Some(format!("csrf_token={}", csrf()))).await;
     assert_eq!(st, StatusCode::SEE_OTHER);
     let loc = headers.get(header::LOCATION).unwrap().to_str().unwrap().to_owned();
     assert!(loc.starts_with("https://auth.example/authorize?"), "{loc}");

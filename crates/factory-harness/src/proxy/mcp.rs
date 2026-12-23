@@ -208,9 +208,9 @@ fn resolve_upstream(
     let Some(token) = token else {
         return Ok(config.endpoint_url.clone());
     };
-    let map = grant.sse_endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.get(token)
-        .cloned()
+    grant
+        .sse_endpoints
+        .get(token)
         .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "unknown MCP SSE endpoint token"))
 }
 

@@ -2,7 +2,8 @@
 //! task/choice/gate details) for the workflow detail page.
 
 use factory_dsl::{
-    IdempotencyMode, NetworkPolicy, StateDef, TaskAction, WorkflowDef, WorkspaceAccess,
+    CommandAction, GitPublishAction, IdempotencyMode, NetworkPolicy, OmpYoloAction, StateDef,
+    TaskAction, WorkflowDef, WorkspaceAccess,
 };
 
 pub(super) struct WorkflowStateRow {
@@ -69,15 +70,15 @@ fn state_details(state: &StateDef) -> String {
     match state {
         StateDef::Task(task) => {
             let (action, workspace, network) = match task.action {
-                TaskAction::OmpYolo {
+                TaskAction::OmpYolo(OmpYoloAction {
                     workspace, network, ..
-                } => ("omp_yolo", workspace, network),
-                TaskAction::Command {
+                }) => ("omp_yolo", workspace, network),
+                TaskAction::Command(CommandAction {
                     workspace, network, ..
-                } => ("command", workspace, network),
-                TaskAction::GitPublish {
+                }) => ("command", workspace, network),
+                TaskAction::GitPublish(GitPublishAction {
                     workspace, network, ..
-                } => ("git_publish", workspace, network),
+                }) => ("git_publish", workspace, network),
             };
             let mut parts = vec![
                 format!("action: {action}"),

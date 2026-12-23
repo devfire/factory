@@ -10,10 +10,10 @@ use subtle::ConstantTimeEq as _;
 use factory_core::mcp::McpTransport;
 use secrecy::SecretString;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 
 use super::ProxyState;
 use super::egress::EgressHost;
+use super::mcp_sse::SseEndpoints;
 use super::provider::{Provider, ProviderConfig};
 use super::server::{error_response, process_request};
 use super::usage::{GrantLimits, GrantUsage, GrantUsageSnapshot};
@@ -81,7 +81,7 @@ pub(crate) struct Grant {
     /// Endpoints this task may reach via `CONNECT` tunnels (e.g. MCP servers).
     pub(crate) egress_hosts: Vec<EgressHost>,
     pub(crate) mcp_servers: HashMap<String, McpGrantConfig>,
-    pub(crate) sse_endpoints: Arc<Mutex<HashMap<String, url::Url>>>,
+    pub(crate) sse_endpoints: SseEndpoints,
     pub(crate) limits: GrantLimits,
     pub(crate) usage: Arc<GrantUsage>,
     pub(crate) expires_at: Instant,
