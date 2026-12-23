@@ -9,6 +9,34 @@ use crate::model::{ApprovalBinding, Artifact, CostUsd, MAX_ARTIFACT_BYTES, RunSt
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
+/// Failure text persisted in run status and events, capped at
+/// [`Self::MAX_BYTES`] on construction so no store can be handed more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureMessage(String);
+
+impl FailureMessage {
+    pub const MAX_BYTES: usize = 2 * 1024;
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Keeps the head of an oversized message, cut on a char boundary.
+impl From<String> for FailureMessage {
+    fn from(mut message: String) -> Self {
+        if message.len() > Self::MAX_BYTES {
+            let mut end = Self::MAX_BYTES;
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            message.truncate(end);
+        }
+        Self(message)
+    }
+}
+
 /// Fenced lease identity carried by task state transitions.
 #[derive(Debug, Clone)]
 pub struct LeaseFence {
@@ -134,7 +162,9 @@ pub struct FailTaskTransition {
     pub fence: LeaseFence,
     pub task_status: TaskStatus,
     pub error_code: String,
-    pub message: String,
+    pub message: FailureMessage,
+    /// Logs persisted in the same transaction as the failure.
+    pub artifacts: Vec<NewArtifact>,
     /// Spend observed before the failure; debited from the run so a
     /// failed attempt is not free.
     pub cost_delta_usd: CostUsd,
@@ -153,7 +183,9 @@ pub struct ScheduleRetryTransition {
     pub fence: LeaseFence,
     pub next_run_at: DateTime<Utc>,
     pub error_code: String,
-    pub message: String,
+    pub message: FailureMessage,
+    /// Logs persisted in the same transaction as the failure.
+    pub artifacts: Vec<NewArtifact>,
     /// Spend observed before the failure; debited from the run so a
     /// retried attempt is not free.
     pub cost_delta_usd: CostUsd,

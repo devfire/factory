@@ -8,6 +8,7 @@ use factory_core::ports::{FailTaskTransition, ScheduleRetryTransition};
 use uuid::Uuid;
 
 use crate::PgStore;
+use crate::artifacts::insert_artifact_tx;
 use crate::db::{map_sqlx_err, push_event_tx, set_run_status_tx};
 use crate::transitions::{
     RunMetricsDelta, apply_run_metrics_tx, check_post_step_budgets, fail_run_budget_exceeded_tx,
@@ -42,6 +43,9 @@ impl PgStore {
             expected: failure.fence.lease_epoch,
         })?;
         let run_id = RunId::from_uuid(owner_run_id);
+        for artifact in &failure.artifacts {
+            insert_artifact_tx(&mut tx, run_id, failure.fence.task_id, artifact, now).await?;
+        }
 
         // Debit spend and active time observed before the failure so a
         // terminally failed attempt is not free.
@@ -66,7 +70,7 @@ impl PgStore {
             run_id,
             &RunStatus::Failed {
                 error_code: failure.error_code.clone(),
-                message: failure.message.clone(),
+                message: failure.message.as_str().to_owned(),
             },
             now,
         )
@@ -80,7 +84,7 @@ impl PgStore {
             serde_json::json!({
                 "task_status": failure.task_status.as_db_str(),
                 "error_code": failure.error_code,
-                "message": failure.message,
+                "message": failure.message.as_str(),
             }),
             now,
         )
@@ -118,6 +122,9 @@ impl PgStore {
             expected: retry.fence.lease_epoch,
         })?;
         let run_id = RunId::from_uuid(owner_run_id);
+        for artifact in &retry.artifacts {
+            insert_artifact_tx(&mut tx, run_id, retry.fence.task_id, artifact, now).await?;
+        }
 
         push_event_tx(
             &mut tx,
@@ -127,7 +134,7 @@ impl PgStore {
             serde_json::json!({
                 "next_run_at": retry.next_run_at,
                 "error_code": retry.error_code,
-                "message": retry.message,
+                "message": retry.message.as_str(),
             }),
             now,
         )

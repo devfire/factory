@@ -1,13 +1,17 @@
 use super::WorkerDeps;
-use super::commit::{claimed_fence, complete_claimed, fail_claimed, fail_claimed_on_permanent};
+use super::commit::{claimed_fence, complete_claimed, fail_claimed_on_permanent};
 use super::failure_report::{
     EffectiveCommand, FailureEvidence, build_catch_output_payload, build_failure_artifact,
+    exit_failure,
 };
 use super::output::prepare_task_output;
 use crate::dsl_exec;
 use crate::error::StoreError;
 use crate::model::{ClaimedTask, CostUsd, IdempotencyPolicy, RetryPolicy, TaskOutcome, TaskStatus};
-use crate::ports::{NewArtifact, NewWorkspaceRevision, NextRunAction, ScheduleRetryTransition};
+use crate::ports::{
+    FailTaskTransition, FailureMessage, NewArtifact, NewWorkspaceRevision, NextRunAction,
+    ScheduleRetryTransition,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use factory_dsl::{TaskAction, TaskState, WorkflowDef};
 
@@ -37,7 +41,9 @@ pub(super) struct TaskCompletion {
 /// Parameters for routing a task failure through retry → catch → fail.
 pub(super) struct TaskFailure<'a> {
     pub(super) error_code: &'a str,
-    pub(super) message: String,
+    pub(super) message: FailureMessage,
+    /// Full output that `message` could only excerpt.
+    pub(super) log: Option<NewArtifact>,
     pub(super) cost_delta_usd: CostUsd,
     /// Per-connection spend (issue #83): debited on retry, catch, and
     /// terminal-fail paths alike, so a failed attempt is never free
@@ -79,6 +85,7 @@ pub(super) async fn route_task_failure(
                         next_run_at,
                         error_code: failure.error_code.to_owned(),
                         message: failure.message,
+                        artifacts: failure.log.into_iter().collect(),
                         cost_delta_usd: failure.cost_delta_usd,
                         active_seconds_delta: ctx.active_delta,
                         llm_debits: failure.llm_debits.clone(),
@@ -100,6 +107,7 @@ pub(super) async fn route_task_failure(
                 failure_artifact: catch_rule.failure_artifact.as_deref(),
                 error_code: failure.error_code,
                 message: failure.message,
+                log: failure.log,
                 cost_delta_usd: failure.cost_delta_usd,
                 llm_debits: failure.llm_debits.clone(),
                 evidence: failure.evidence,
@@ -107,18 +115,21 @@ pub(super) async fn route_task_failure(
         )
         .await;
     }
-    fail_claimed(
-        deps.store.as_ref(),
-        claimed,
-        failure.terminal_status,
-        failure.error_code,
-        failure.message,
-        failure.cost_delta_usd,
-        ctx.active_delta,
-        ctx.now,
-        failure.llm_debits,
-    )
-    .await
+    deps.store
+        .fail_task_fenced(
+            FailTaskTransition {
+                fence: claimed_fence(claimed),
+                task_status: failure.terminal_status,
+                error_code: failure.error_code.to_owned(),
+                message: failure.message,
+                artifacts: failure.log.into_iter().collect(),
+                cost_delta_usd: failure.cost_delta_usd,
+                active_seconds_delta: ctx.active_delta,
+                llm_debits: failure.llm_debits,
+            },
+            ctx.now,
+        )
+        .await
 }
 
 /// Parameters for routing a caught task error to a DSL `Catch` target state.
@@ -126,7 +137,8 @@ pub(super) struct CatchTransition<'a> {
     pub(super) target: &'a str,
     pub(super) failure_artifact: Option<&'a str>,
     pub(super) error_code: &'a str,
-    pub(super) message: String,
+    pub(super) message: FailureMessage,
+    pub(super) log: Option<NewArtifact>,
     pub(super) cost_delta_usd: CostUsd,
     pub(super) llm_debits: Vec<(uuid::Uuid, CostUsd)>,
     pub(super) evidence: Option<FailureEvidence<'a>>,
@@ -157,10 +169,26 @@ pub(super) async fn handle_task_outcome(
             (TaskAction::OmpYolo { .. } | TaskAction::GitPublish { .. }, _) => "NonZeroExitCode",
         };
         metrics::counter!("factory_worker_tasks_total", "outcome" => error_code).increment(1);
-        let message = format!(
-            "step `{}` exited with code {}: {}",
-            claimed.task.state_name, outcome.exit_code, outcome.stderr
-        );
+        let (message, log) = match exit_failure(
+            claimed,
+            ctx.attempt_number,
+            outcome.exit_code,
+            &outcome.stderr,
+        ) {
+            Ok(failure) => failure,
+            Err(err) => {
+                return fail_claimed_on_permanent(
+                    deps.store.as_ref(),
+                    claimed,
+                    cost_delta,
+                    ctx.active_delta,
+                    ctx.now,
+                    err.into(),
+                    outcome.llm_provider_costs,
+                )
+                .await;
+            }
+        };
         let evidence = FailureEvidence {
             exit_code: Some(outcome.exit_code),
             stdout: &outcome.stdout,
@@ -177,6 +205,7 @@ pub(super) async fn handle_task_outcome(
             TaskFailure {
                 error_code,
                 message,
+                log,
                 cost_delta_usd: cost_delta,
                 llm_debits: outcome.llm_provider_costs.clone(),
                 retry_policy: dsl_exec::matching_retry_policy(&ctx.task_state.retry, error_code),
@@ -287,7 +316,7 @@ pub(super) async fn transition_to_catch(
             claimed,
             ctx.attempt_number,
             catch.error_code,
-            &catch.message,
+            catch.message.as_str(),
             catch.evidence.as_ref(),
         ) {
             Ok(artifact) => artifacts.push(artifact),
@@ -305,10 +334,11 @@ pub(super) async fn transition_to_catch(
             }
         }
     }
+    artifacts.extend(catch.log);
     let payload = build_catch_output_payload(
         claimed.task.state_name.as_str(),
         catch.error_code,
-        &catch.message,
+        catch.message.as_str(),
         &artifacts,
     );
     let next = match dsl_exec::resolve_next_action(

@@ -92,7 +92,8 @@ pub(super) async fn handle_harness_error(
         &ctx,
         TaskFailure {
             error_code: "HarnessError",
-            message: herr.to_string(),
+            message: herr.to_string().into(),
+            log: None,
             cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
             llm_debits: herr.observed_llm_debits().to_vec(),
             retry_policy,
@@ -132,7 +133,10 @@ async fn handle_shutdown_cancellation(
                     fence: claimed_fence(claimed),
                     next_run_at: finished_at,
                     error_code: "WorkerShutdown".to_owned(),
-                    message: "worker shut down mid-task; requeued for reclaim".to_owned(),
+                    message: "worker shut down mid-task; requeued for reclaim"
+                        .to_owned()
+                        .into(),
+                    artifacts: Vec::new(),
                     cost_delta_usd: observed_cost.unwrap_or(CostUsd::ZERO),
                     active_seconds_delta: ctx.active_delta,
                     llm_debits: observed_debits.clone(),

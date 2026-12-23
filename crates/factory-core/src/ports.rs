@@ -15,8 +15,8 @@ use crate::skill::{CreateSkillRequest, PatchSkillRequest, Skill, SkillId};
 mod transitions;
 
 pub use self::transitions::{
-    CompleteTaskTransition, FailTaskTransition, LeaseFence, NewArtifact, NewWorkspaceRevision,
-    NextRunAction, ScheduleRetryTransition, SweepReport,
+    CompleteTaskTransition, FailTaskTransition, FailureMessage, LeaseFence, NewArtifact,
+    NewWorkspaceRevision, NextRunAction, ScheduleRetryTransition, SweepReport,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
