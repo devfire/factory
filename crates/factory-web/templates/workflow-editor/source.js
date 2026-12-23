@@ -1,9 +1,10 @@
   // The definition and the YAML text are two views of one workflow. A visual
   // edit makes the definition authoritative until the YAML is regenerated
-  // (`visualDirty`); typing makes the text authoritative until the
+  // (`visualDirty`); typing or importing makes the text authoritative until the
   // server can read it back into a definition (`yamlPending`). Visual editing is
   // paused while text is pending, so neither side can overwrite the other.
-  Object.assign(S, { yamlPending: false, textRev: 0, lastTyped: 0, checkedDef: '', relayout: false, needsFit: false });
+  Object.assign(S, { yamlPending: false, textRev: 0, lastTyped: 0, checkedDef: '', relayout: false, needsFit: false, importErr: '' });
+  const MAX_YAML_BYTES = 64 * 1024; // factory_dsl::MAX_WORKFLOW_YAML_BYTES
   let checkTimer;
 
   function renderBanners() {
@@ -15,6 +16,7 @@
       el('a', { class: 'btn btn-ghost', href: '/ui/login', target: '_blank', rel: 'noopener noreferrer', text: 'Sign in again' }),
       el('button', { class: 'btn btn-primary', type: 'button', text: 'Retry', onClick: () => refreshCsrf(true) })));
     if (S.statusMsg) b.append(el('div', { class: 'wfe-banner ok', text: S.statusMsg }));
+    if (S.importErr) b.append(el('div', { class: 'wfe-banner err', text: S.importErr }));
     if (S.validErr) b.append(el('div', { class: 'wfe-banner err wfe-problems', text: S.validErr }));
     if (S.yamlPending && S.mode === 'visual') b.append(el('div', { class: 'wfe-banner warn wfe-paused', text: 'The YAML has not been applied to the graph, so visual editing is paused. Fix it in the YAML view, or Undo.' }));
     $('wfStatusBadge').textContent = S.validErr ? 'Invalid' : isDirty() ? 'Unsaved' : 'Saved';
@@ -110,6 +112,27 @@
     renderCanvas(); fitIfNeeded();
   }
 
+  async function importFile(file) {
+    if (!file || init.archived) return;
+    S.importErr = file.size > MAX_YAML_BYTES ? `${file.name} is ${file.size} bytes; the maximum is ${MAX_YAML_BYTES}.` : '';
+    if (S.importErr) { renderBanners(); return; }
+    const text = await file.text();
+    if (isDirty() && !window.confirm(`Replace your unsaved work with ${file.name}?`)) return;
+    push(); S.lastTyped = 0; S.selected = null; S.regenNotice = false; S.relayout = true;
+    $('wfeYaml').value = text; takeText(text);
+    await validateYaml(text);
+    if (S.yamlPending) await setMode('yaml');
+  }
+
+  async function downloadYaml() {
+    await syncAstToYaml();
+    if (S.authExpired) return;
+    const name = (isEdit ? init.name : S.def.name) || 'workflow';
+    const url = URL.createObjectURL(new Blob([S.yaml], { type: 'application/yaml' }));
+    el('a', { href: url, download: `${name.replace(/[^\w.-]/g, '_')}.yaml` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   $('wfeYaml').value = S.yaml;
   $('wfeYaml').addEventListener('input', e => {
     // One undo step per burst of typing, not per keystroke.
@@ -120,6 +143,14 @@
   });
   for (const btn of document.querySelectorAll('[data-mode]')) btn.addEventListener('click', () => setMode(btn.dataset.mode));
 
+
+  $('btnImport').disabled = Boolean(init.archived);
+  $('btnImport').addEventListener('click', () => $('wfeFile').click());
+  $('wfeFile').addEventListener('change', e => { const [file] = e.target.files; e.target.value = ''; importFile(file); });
+  $('btnDownload').addEventListener('click', downloadYaml);
+  const carriesFiles = e => e.dataTransfer?.types.includes('Files');
+  $('wfeWorkspace').addEventListener('dragover', e => { if (carriesFiles(e)) e.preventDefault(); });
+  $('wfeWorkspace').addEventListener('drop', e => { if (carriesFiles(e)) { e.preventDefault(); importFile(e.dataTransfer.files[0]); } });
 
   // A restored draft's typed text, or a stored definition the server could not
   // load, has to be read back before the canvas can be trusted.

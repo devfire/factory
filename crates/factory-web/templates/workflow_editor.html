@@ -21,6 +21,11 @@
     <button class="btn btn-primary" data-mode="visual" type="button">Visual</button>
     <button class="btn btn-ghost" data-mode="yaml" type="button">YAML</button>
   </div>
+  <div class="wfe-files">
+    <button class="btn btn-ghost" id="btnImport" type="button">Import YAML</button>
+    <input id="wfeFile" type="file" accept=".yaml,.yml" hidden />
+    <button class="btn btn-ghost" id="btnDownload" type="button">Download YAML</button>
+  </div>
   <div class="wfe-add">
     <select id="addKind" aria-label="State type"><option value="task">task</option><option value="wait_for_approval">wait_for_approval</option><option value="choice">choice</option><option value="pass">pass</option><option value="succeed">succeed</option><option value="fail">fail</option></select>
     <button class="btn btn-ghost" id="btnAdd" type="button">+ Add State</button>
