@@ -1,4 +1,5 @@
 use super::outcome::provider_debits;
+use super::quota::{DiskQuotaDirs, over_disk_quota, workspace_size};
 use super::session::{ProxySession, proxy_known_cost, revoke_and_snapshot};
 use super::{SANDBOX_QUOTA_CHECK_INTERVAL, SANDBOX_WRITABLE_QUOTA_BYTES, launch_err};
 use crate::omp::{
@@ -8,7 +9,6 @@ use crate::path::{TailReadOutput, read_tail_async};
 use crate::proxy::{redact_json_value, redact_secrets};
 use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::model::{CostUsd, HarnessCommand, MAX_ARTIFACT_BYTES};
-use std::path::Path;
 use tokio::io::AsyncRead;
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -44,43 +44,6 @@ pub(super) struct StreamCapture {
     pub(super) omp_summary: Option<OmpStreamSummary>,
 }
 
-/// Total size of regular files beneath `root`, stopping early once `cap` is
-/// exceeded. Symlinks are never followed (their own size counts, not the
-/// target's), so a sandbox-planted symlink cannot inflate or escape the
-/// measurement. Unreadable entries count as `cap + 1` (fail closed: an
-/// unmeasurable tree is treated as over quota).
-pub(super) fn dir_size_capped(root: &Path, cap: u64) -> u64 {
-    let mut total: u64 = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return cap.saturating_add(1);
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                return cap.saturating_add(1);
-            };
-            if metadata.is_dir() {
-                stack.push(path);
-            } else if metadata.is_file() {
-                total = total.saturating_add(metadata.len());
-                if total > cap {
-                    return total;
-                }
-            }
-        }
-    }
-    total
-}
-
-/// Host directories whose growth the writable-disk quota watchdog bounds
-/// (`/workspace` above its checkout baseline, `/out` from empty).
-pub(super) struct DiskQuotaDirs<'a> {
-    pub(super) workspace_dir: &'a Path,
-    pub(super) out_dir: &'a Path,
-}
-
 /// Revokes the session grant and attaches the proxy-observed spend
 /// (aggregate and per-connection) to `error`, for every failure path
 /// of `run_bwrap_and_capture` (issue #83).
@@ -93,38 +56,6 @@ pub(super) async fn revoked_spend_error(
         proxy_known_cost(snapshot.as_ref()),
         provider_debits(snapshot.as_ref(), &session.scoped_connections),
     )
-}
-
-/// Total size of the workspace tree before the run (full walk, no
-/// cap: the checkout itself may exceed the quota). Measured on the
-/// blocking pool: the walk is filesystem I/O.
-pub(super) async fn workspace_size(workspace_dir: &Path) -> u64 {
-    let workspace_dir = workspace_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || dir_size_capped(&workspace_dir, u64::MAX))
-        .await
-        .unwrap_or(0)
-}
-
-/// Whether `/workspace` grew past the writable quota above its
-/// baseline, or `/out` exceeds the quota outright. Measured on the
-/// blocking pool; the walk early-exits once the quota is exceeded.
-pub(super) async fn over_disk_quota(
-    workspace_dir: &Path,
-    out_dir: &Path,
-    workspace_baseline: u64,
-) -> bool {
-    let workspace_dir = workspace_dir.to_path_buf();
-    let out_dir = out_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        dir_size_capped(
-            &workspace_dir,
-            workspace_baseline.saturating_add(SANDBOX_WRITABLE_QUOTA_BYTES),
-        ) > workspace_baseline.saturating_add(SANDBOX_WRITABLE_QUOTA_BYTES)
-            || dir_size_capped(&out_dir, SANDBOX_WRITABLE_QUOTA_BYTES)
-                > SANDBOX_WRITABLE_QUOTA_BYTES
-    })
-    .await
-    .unwrap_or(false)
 }
 
 pub(super) fn warn_if_truncated(stream: &str, capture: &StreamCapture, max_output_bytes: usize) {
