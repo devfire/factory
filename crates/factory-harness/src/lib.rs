@@ -8,7 +8,7 @@ pub mod path;
 pub mod proxy;
 
 pub use bedrock::BedrockFederatedSource;
-pub use bwrap::{BubblewrapConfig, BubblewrapRunner, SandboxLimits};
+pub use bwrap::{BubblewrapConfig, BubblewrapRunner, SandboxHardening, SandboxLimits};
 pub use forge::{GitAuth, HttpForgeBroker};
 pub use git::{HostResolver, RemoteGuard, SystemResolver};
 pub use proxy::{

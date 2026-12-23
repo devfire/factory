@@ -10,9 +10,7 @@ use factory_core::llm_provider::CredentialSource;
 use factory_core::mcp_oauth::McpOperatorConfig;
 use factory_core::ports::SystemClock;
 use factory_core::worker::{Worker, WorkerConfig};
-use factory_harness::{
-    BubblewrapConfig, BubblewrapRunner, HttpForgeBroker, ProviderConfig, SandboxLimits,
-};
+use factory_harness::{BubblewrapConfig, BubblewrapRunner, HttpForgeBroker, ProviderConfig};
 use factory_store_pg::PgStore;
 use secrecy::{ExposeSecret, SecretString};
 use tokio_util::sync::CancellationToken;
@@ -21,6 +19,7 @@ use uuid::Uuid;
 
 use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener};
 use crate::WorkerArgs;
+use crate::sandbox_args::SandboxPolicy;
 
 struct LlmProviderSetup {
     ring: Option<Arc<SecretDecryptionRing>>,
@@ -138,7 +137,7 @@ pub(super) fn build_worker(
     store: Arc<PgStore>,
     clock: Arc<SystemClock>,
     dev_loopback: bool,
-    resource_limits: SandboxLimits,
+    sandbox: SandboxPolicy,
 ) -> Result<(Worker, WorkerId)> {
     let wid_raw = opts
         .worker_id
@@ -153,7 +152,8 @@ pub(super) fn build_worker(
         forge: configure_forge_broker()?,
         remote_guard: opts.git_remote.guard()?,
         provider_hosted_tools: opts.provider_hosted_tools,
-        resource_limits,
+        resource_limits: sandbox.limits,
+        hardening: sandbox.hardening,
         ..BubblewrapConfig::default()
     };
     if let Some(omp) = opts.omp_bin {
@@ -291,7 +291,7 @@ pub(crate) async fn run_worker(
     auto_migrate: bool,
     opts: WorkerArgs,
 ) -> Result<()> {
-    let limits = opts.sandbox_limits.resolve().await?;
+    let sandbox = opts.sandbox.resolve(&opts.bwrap_bin).await?;
     // Before the store, so that nothing it records is lost.
     let metrics = MetricsListener::bind(
         opts.metrics.worker_metrics_bind,
@@ -301,7 +301,7 @@ pub(crate) async fn run_worker(
     let store = connect_pg_store(database_url, auto_migrate).await?;
     let metrics_server = metrics.start(store.clone(), Arc::new(SystemClock))?;
     let drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs.get());
-    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, limits)?;
+    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, sandbox)?;
     let cancel = CancellationToken::new();
     spawn_shutdown_signal_listener(cancel.clone());
 

@@ -1,15 +1,18 @@
 mod capture;
 mod command;
 mod config;
+mod hardening;
 mod limits;
 mod nul;
 mod outcome;
 mod providers;
 mod quota;
 mod runner;
+mod seccomp;
 mod session;
 
 pub use config::BubblewrapConfig;
+pub use hardening::SandboxHardening;
 pub use limits::SandboxLimits;
 pub use runner::BubblewrapRunner;
 
