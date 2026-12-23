@@ -28,5 +28,7 @@ main:has(>.wfe-workspace){box-sizing:border-box;display:flex;flex-direction:colu
 .wfe-node:focus-visible,.wfe-canvas:focus-visible{outline:2px solid var(--cobalt);outline-offset:2px}
 .wfe-port{z-index:2;position:absolute;width:12px;height:12px;border-radius:50%;background:var(--bg-surface);border:2px solid var(--cobalt);top:50%;transform:translateY(-50%);cursor:crosshair}.wfe-port.in{left:-7px}.wfe-port.out{right:-7px}
 .wfe-inspector{overflow-y:auto;border:1px solid var(--border);border-radius:var(--r-md);background:var(--bg-surface);padding:12px;display:flex;flex-direction:column;gap:8px}.wfe-field{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--ink-secondary)}
+.wfe-group{border:1px solid var(--border);padding:6px;border-radius:6px;display:flex;flex-direction:column;gap:4px}.wfe-row{display:flex;gap:6px}
+.wfe-inspector>*{flex-shrink:0}.wfe-inspector input[type=checkbox]{align-self:flex-start}.wfe-error,.wfe-warn{font-size:12px}.wfe-error{color:var(--rose-ink)}.wfe-warn{color:var(--amber-ink)}.wfe-inspector [aria-invalid],.wfe-meta [aria-invalid]{border-color:var(--rose)}
 .wfe-yaml-pane{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--bg-surface)}.wfe-yaml{flex:1;border:0;padding:10px;font-family:'JetBrains Mono',monospace;font-size:12.5px;resize:none;outline:none}
 .wfe-yaml-err{padding:8px 10px;background:var(--rose-bg);color:var(--rose-ink);font-size:12px;border-top:1px solid var(--rose-border)}
