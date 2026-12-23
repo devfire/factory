@@ -176,6 +176,16 @@ pub(crate) struct WorkerArgs {
     /// proxy, e.g. MCP server endpoints (or `FACTORY_EGRESS_ALLOWLIST`).
     #[arg(long, env = "FACTORY_EGRESS_ALLOWLIST")]
     pub egress_allowlist: Option<String>,
+    /// Providers (e.g. `anthropic,openai`) whose server-side tools,
+    /// connectors, plugins and URL fetches the credential proxy forwards.
+    /// Unset: all are refused, as they bypass the egress allowlist.
+    #[arg(
+        long,
+        env = "FACTORY_PROVIDER_HOSTED_TOOLS",
+        value_delimiter = ',',
+        value_parser = ops::parse_provider
+    )]
+    pub provider_hosted_tools: Vec<factory_harness::Provider>,
     /// Hard per-task cap on LLM requests through the credential proxy
     /// (or `FACTORY_PROXY_MAX_REQUESTS`).
     #[arg(long, env = "FACTORY_PROXY_MAX_REQUESTS", default_value = "512")]

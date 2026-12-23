@@ -1,5 +1,5 @@
 use crate::forge::HttpForgeBroker;
-use crate::proxy::{EgressHost, GrantLimits, ProviderConfig};
+use crate::proxy::{EgressHost, GrantLimits, Provider, ProviderConfig};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,6 +22,10 @@ pub struct BubblewrapConfig {
     /// through proxy `CONNECT` tunnels. Provider APIs are always reachable
     /// via the credential-proxy routes; everything else is refused.
     pub egress_allowlist: Vec<EgressHost>,
+    /// Providers allowed to run server-side tools, connectors, plugins and
+    /// URL fetches. Empty (the default) denies them: they bypass
+    /// `egress_allowlist` and the MCP tool policy.
+    pub provider_hosted_tools: Vec<Provider>,
     /// Private-network MCP hosts allowed via `FACTORY_MCP_PRIVATE_ALLOWLIST`.
     pub mcp_private_allowlist: Vec<EgressHost>,
     /// Hard per-task proxy caps (request count + concurrency) minted into
@@ -54,6 +58,7 @@ impl Default for BubblewrapConfig {
             proxy_providers: None,
             bridge_bin: default_bridge_bin(),
             egress_allowlist: Vec::new(),
+            provider_hosted_tools: Vec::new(),
             mcp_private_allowlist: Vec::new(),
             proxy_grant_limits: GrantLimits::default(),
             forge: None,

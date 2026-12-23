@@ -41,6 +41,7 @@
 //! requests are rejected outright.
 
 mod egress;
+mod hosted;
 pub(crate) mod mcp;
 mod mcp_client;
 mod mcp_preflight;
@@ -50,6 +51,7 @@ mod grant;
 mod provider;
 mod response;
 mod server;
+mod upstream;
 mod usage;
 
 #[cfg(test)]
@@ -85,6 +87,8 @@ pub const REDACTED: &str = "[REDACTED]";
 pub(crate) struct ProxyState {
     pub(crate) grants: Mutex<HashMap<[u8; 32], Grant>>,
     pub(crate) client: reqwest::Client,
+    /// Providers the operator exempts from the hosted-tool policy.
+    pub(crate) hosted_tools: Vec<Provider>,
     pub(crate) mcp_client: McpHttpClient,
     // Write-only handle: registrations insert into the shared map the MCP
     // resolver already cloned; kept so late registrations stay visible.
@@ -137,8 +141,11 @@ impl CredentialProxy {
     /// Create with an MCP egress policy (private-network opt-in hosts).
     /// # Errors
     /// Returns `ProxyError::Client` if an HTTP client cannot be built.
-    pub fn with_mcp_egress_policy(policy: &EgressNetworkPolicy) -> Result<Self, ProxyError> {
-        Self::with_policy(policy)
+    pub fn with_mcp_egress_policy(
+        policy: &EgressNetworkPolicy,
+        hosted_tools: Vec<Provider>,
+    ) -> Result<Self, ProxyError> {
+        Self::with_policy(policy, hosted_tools)
     }
 
     /// Creates the proxy with the default MCP egress policy. Nothing is
@@ -148,10 +155,13 @@ impl CredentialProxy {
     ///
     /// Returns `ProxyError::Client` if an internal HTTP client cannot be built.
     pub fn new() -> Result<Self, ProxyError> {
-        Self::with_policy(&EgressNetworkPolicy::default())
+        Self::with_policy(&EgressNetworkPolicy::default(), Vec::new())
     }
 
-    fn with_policy(mcp_policy: &EgressNetworkPolicy) -> Result<Self, ProxyError> {
+    fn with_policy(
+        mcp_policy: &EgressNetworkPolicy,
+        hosted_tools: Vec<Provider>,
+    ) -> Result<Self, ProxyError> {
         let mcp_overrides: egress::SharedOverrides =
             Arc::new(Mutex::new(HashMap::new()));
         let mcp_client = McpHttpClient::new(mcp_policy.clone(), &mcp_overrides)?;
@@ -159,6 +169,7 @@ impl CredentialProxy {
             grants: Mutex::new(HashMap::new()),
             mcp_client,
             mcp_overrides,
+            hosted_tools,
             #[cfg(test)]
             test_egress_dial: Mutex::new(HashMap::new()),
             // Never follow redirects: a redirected request would carry the

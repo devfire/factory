@@ -22,7 +22,7 @@ use serve::prepare_http_server;
 use worker::build_worker;
 
 pub(crate) use serve::run_serve;
-pub(crate) use worker::run_worker;
+pub(crate) use worker::{parse_provider, run_worker};
 
 pub(super) async fn connect_pg_store(database_url: &SecretString, auto_migrate: bool) -> Result<Arc<PgStore>> {
     let pool = PgPoolOptions::new()
