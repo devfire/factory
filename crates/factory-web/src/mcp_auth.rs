@@ -166,7 +166,7 @@ pub async fn connect(
         tenant_id: context.tenant_id,
         mcp_server_id: server.id,
         user_id: context.user_id,
-        code_verifier: pkce.verifier.expose_secret().to_owned(),
+        code_verifier: pkce.verifier,
         oauth_metadata: resolved.metadata,
         expires_at,
     };
@@ -250,7 +250,7 @@ pub async fn callback(
     }
     let profile_secret: Option<&SecretString> = profile.and_then(|p| p.client_secret.as_ref());
     let exchanged = match engine
-        .exchange(&consumed.oauth_metadata, &code, callback.as_str(), &consumed.code_verifier, profile_secret)
+        .exchange(&consumed.oauth_metadata, &code, callback.as_str(), consumed.code_verifier.expose_secret(), profile_secret)
         .await
     {
         Ok(t) => t,
