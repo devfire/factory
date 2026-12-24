@@ -247,11 +247,11 @@ impl McpOAuthHttpClient {
     }
 
     /// POST form to a token endpoint; classifies errors for refresh/exchange callers.
-    pub(crate) async fn post_token(
+    pub(crate) async fn post_token<'a>(
         &self,
         token_endpoint: &url::Url,
-        form: &[(&str, &str)],
-        client_secret: Option<&SecretString>,
+        mut form: Vec<(&'a str, &'a str)>,
+        client_secret: Option<&'a SecretString>,
         auth_method: TokenEndpointAuthMethod,
     ) -> Result<TokenResponse, TokenCallError> {
         self.check_url(token_endpoint)
@@ -259,15 +259,13 @@ impl McpOAuthHttpClient {
         let mut req = self
             .http
             .post(token_endpoint.clone())
-            .header(reqwest::header::ACCEPT, "application/json")
-            .form(form);
-        req = match auth_method {
-            TokenEndpointAuthMethod::None => req,
+            .header(reqwest::header::ACCEPT, "application/json");
+        match auth_method {
+            TokenEndpointAuthMethod::None => {}
             TokenEndpointAuthMethod::ClientSecretPost => {
-                let secret = client_secret
-                    .map(|s| s.expose_secret().to_owned())
-                    .unwrap_or_default();
-                req.form(&[("client_secret", secret.as_str())])
+                if let Some(secret) = client_secret {
+                    form.push(("client_secret", secret.expose_secret()));
+                }
             }
             TokenEndpointAuthMethod::ClientSecretBasic => {
                 // client_id is in the form; reqwest basic auth needs it separately — caller
@@ -276,15 +274,16 @@ impl McpOAuthHttpClient {
                     .iter()
                     .find(|(k, _)| *k == "client_id")
                     .map(|(_, v)| *v)
-                    .unwrap_or_default()
-                    .to_owned();
-                req.basic_auth(
+                    .unwrap_or_default();
+                req = req.basic_auth(
                     client_id,
                     client_secret.map(secrecy::ExposeSecret::expose_secret),
-                )
+                );
             }
-        };
+        }
+        // `form()` replaces the whole body, so call it once, with every field in place.
         let resp = req
+            .form(&form)
             .send()
             .await
             .map_err(|e| TokenCallError::Transient(e.without_url().to_string()))?;
@@ -465,7 +464,7 @@ pub async fn exchange_authorization_code(
         form.push(("resource", r));
     }
     let tok = client
-        .post_token(token_endpoint, &form, client_secret, auth_method)
+        .post_token(token_endpoint, form, client_secret, auth_method)
         .await
         .map_err(|e| match e {
             TokenCallError::Rejected(m) => McpOAuthError::Rejected(m),

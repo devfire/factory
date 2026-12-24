@@ -21,24 +21,26 @@ impl HttpMcpTokenRefresher {
     }
 }
 
+fn refresh_form(req: &McpTokenRefreshRequest) -> Vec<(&str, &str)> {
+    vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", req.refresh_token.expose_secret()),
+        ("client_id", &req.client_id),
+        ("resource", &req.resource),
+    ]
+}
+
 #[async_trait]
 impl McpTokenRefresher for HttpMcpTokenRefresher {
     async fn refresh(
         &self,
         req: &McpTokenRefreshRequest,
     ) -> Result<McpRefreshedTokens, McpRefreshError> {
-        let refresh = req.refresh_token.expose_secret().to_owned();
-        let form: Vec<(&str, &str)> = vec![
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh.as_str()),
-            ("client_id", req.client_id.as_str()),
-            ("resource", req.resource.as_str()),
-        ];
         let tok = self
             .client
             .post_token(
                 req.token_endpoint.url(),
-                &form,
+                refresh_form(req),
                 req.client_secret.as_ref(),
                 req.token_endpoint_auth_method,
             )
@@ -53,5 +55,101 @@ impl McpTokenRefresher for HttpMcpTokenRefresher {
             // Preserve absence: caller keeps the old refresh token when none is rotated in.
             refresh_token: tok.refresh_token,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use factory_core::egress::EgressNetworkPolicy;
+    use factory_core::mcp::McpEndpointUrl;
+    use factory_core::mcp_oauth::TokenEndpointAuthMethod;
+    use secrecy::SecretString;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    use super::*;
+    use crate::mcp_oauth_client::exchange_authorization_code;
+
+    #[tokio::test]
+    async fn client_secret_post_sends_grant_fields_with_the_secret() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"access_token": "at"})),
+            )
+            .mount(&server)
+            .await;
+        let addr = *server.address();
+        let client = McpOAuthHttpClient::with_test_overrides(
+            EgressNetworkPolicy::default(),
+            HashMap::from([((addr.ip().to_string(), addr.port()), addr)]),
+        );
+        let url = url::Url::parse(&server.uri()).unwrap();
+        let auth_method = TokenEndpointAuthMethod::ClientSecretPost;
+        let req = McpTokenRefreshRequest {
+            token_endpoint: McpEndpointUrl::parse("https://example.com/token").unwrap(),
+            client_id: "cid".into(),
+            client_secret: Some(SecretString::from("s&h=h")),
+            token_endpoint_auth_method: auth_method,
+            refresh_token: SecretString::from("rt"),
+            resource: "https://example.com/mcp".into(),
+        };
+        let secret = req.client_secret.as_ref();
+
+        exchange_authorization_code(
+            &client,
+            &url,
+            "code",
+            "https://x/cb",
+            "verifier",
+            "cid",
+            secret,
+            auth_method,
+            None,
+        )
+        .await
+        .unwrap();
+        // `refresh` only accepts https endpoints, so post its form to the mock directly.
+        assert!(
+            client
+                .post_token(&url, refresh_form(&req), secret, auth_method)
+                .await
+                .is_ok()
+        );
+
+        let bodies: Vec<BTreeMap<String, String>> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| url::form_urlencoded::parse(&r.body).into_owned().collect())
+            .collect();
+        let fields = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            bodies,
+            [
+                fields(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", "code"),
+                    ("redirect_uri", "https://x/cb"),
+                    ("code_verifier", "verifier"),
+                    ("client_id", "cid"),
+                    ("client_secret", "s&h=h"),
+                ]),
+                fields(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", "rt"),
+                    ("client_id", "cid"),
+                    ("resource", "https://example.com/mcp"),
+                    ("client_secret", "s&h=h"),
+                ]),
+            ]
+        );
     }
 }
