@@ -64,6 +64,39 @@ async fn pg_identity_sync_session_and_grant(pool: PgPool) {
             .any(|m| m.slug == "github-org-999")
     );
 
+    // A manual grant keeps its role and sessions whatever the provider reports (#197).
+    store
+        .grant_tenant_access("github-org-999", "github", "42", TenantRole::Owner, now)
+        .await
+        .unwrap();
+    let org = store
+        .list_user_tenants(outcome.user_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.slug == "github-org-999")
+        .unwrap();
+    let org_token = Sha256Hex::digest_bytes(b"org-token");
+    store
+        .create_session(&NewSession {
+            token_sha256: org_token.clone(),
+            user_id: outcome.user_id,
+            tenant_id: org.tenant_id,
+            kind: SessionKind::Cli,
+            expires_at: now + Duration::hours(12),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    for reported in [orgs.as_slice(), &[]] {
+        store
+            .sync_login("github", &identity("42", "alice"), reported, now)
+            .await
+            .unwrap();
+        let session = store.resolve_session(&org_token, now).await.unwrap();
+        assert_eq!(session.unwrap().role, TenantRole::Owner);
+    }
+
     // Offline grant before login reuses the same user at first sync.
     let granted = store
         .grant_tenant_access("legacy", "github", "777", TenantRole::Owner, now)

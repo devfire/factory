@@ -2,7 +2,7 @@
 //! Mirrors the PostgreSQL semantics of `factory-store-pg` closely enough for
 //! handler-level tests; production always uses PostgreSQL.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
@@ -56,6 +56,8 @@ pub(crate) struct Inner {
     pub(crate) identities: HashMap<(String, String), Uuid>,
     pub(crate) tenants: HashMap<Uuid, TenantRec>,
     pub(crate) memberships: HashMap<(Uuid, Uuid), TenantRole>,
+    /// Keys of `memberships` set by an operator grant rather than login sync.
+    pub(crate) granted: HashSet<(Uuid, Uuid)>,
     pub(crate) local_credentials: HashMap<String, (Uuid, String)>,
     pub(crate) sessions: HashMap<String, SessionRec>,
     pub(crate) auth_requests: HashMap<String, (NewAuthRequest, DateTime<Utc>)>,
@@ -170,6 +172,7 @@ fn upsert_personal_tenant(
     inner
         .memberships
         .insert((personal_tenant_id, user_id), TenantRole::Owner);
+    inner.granted.remove(&(personal_tenant_id, user_id));
     personal_tenant_id
 }
 
@@ -195,12 +198,12 @@ impl IdentityStore for InMemoryIdentityStore {
 
         let personal_tenant_id = upsert_personal_tenant(&mut inner, provider, identity, user_id);
 
-        // Remove stale group memberships for this provider.
+        // Remove stale group memberships for this provider, except grants.
         let wanted: Vec<String> = groups.iter().map(|g| g.external_group_id.clone()).collect();
         let stale: Vec<Uuid> = inner
             .memberships
             .keys()
-            .filter(|(_, u)| *u == user_id)
+            .filter(|key| key.1 == user_id && !inner.granted.contains(key))
             .filter_map(|(t, _)| inner.tenants.get(t).map(|rec| (*t, rec)))
             .filter(|(_, rec)| {
                 rec.source_provider.as_deref() == Some(provider)
@@ -251,7 +254,9 @@ impl IdentityStore for InMemoryIdentityStore {
                 );
                 id
             };
-            inner.memberships.insert((tenant_id, user_id), group.role);
+            if !inner.granted.contains(&(tenant_id, user_id)) {
+                inner.memberships.insert((tenant_id, user_id), group.role);
+            }
         }
 
         let memberships = Self::memberships_of(&inner, user_id);
@@ -568,6 +573,7 @@ impl IdentityStore for InMemoryIdentityStore {
         let user_id = *inner.identities.entry(key).or_insert_with(Uuid::new_v4);
         inner.logins.entry(user_id).or_default();
         inner.memberships.insert((tenant_id, user_id), role);
+        inner.granted.insert((tenant_id, user_id));
         push_audit(
             &mut inner,
             tenant_id,

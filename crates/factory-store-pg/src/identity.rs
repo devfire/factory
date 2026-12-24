@@ -15,9 +15,9 @@ use crate::PgStore;
 use crate::db::{map_sqlx_err, purge_expired_rows};
 
 use crate::identity_helpers::{
-    DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, ResolvedRow, backend, ensure_identity,
-    insert_membership_audit, insert_session, parse_kind, parse_role, revoke_all_user_access,
-    sync_login_in_tx, upsert_membership,
+    DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, MembershipSource, ResolvedRow, backend,
+    ensure_identity, insert_membership_audit, insert_session, parse_kind, parse_role,
+    revoke_all_user_access, sync_login_in_tx, upsert_membership,
 };
 
 #[async_trait]
@@ -384,7 +384,15 @@ impl IdentityStore for PgStore {
         // Keep the existing user for this identity if there is one; only a
         // first-ever grant creates a user (login snapshot stays NULL).
         let user_id = ensure_identity(&mut tx, provider, subject, None, now).await?;
-        upsert_membership(&mut tx, tenant_id, user_id, role, now).await?;
+        upsert_membership(
+            &mut tx,
+            tenant_id,
+            user_id,
+            role,
+            MembershipSource::Grant,
+            now,
+        )
+        .await?;
         insert_membership_audit(
             &mut tx,
             tenant_id,

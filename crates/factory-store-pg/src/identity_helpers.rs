@@ -1,6 +1,6 @@
 //! Shared row types and transactional helpers for the identity store.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
@@ -201,22 +201,43 @@ pub(crate) async fn ensure_tenant(
         .ok_or_else(|| backend("tenant insert conflicted but row missing"))
 }
 
+/// Who set a membership (`tenant_memberships.source`).
+#[derive(Clone, Copy)]
+pub(crate) enum MembershipSource {
+    /// Login sync; kept in step with the identity provider.
+    Provider,
+    /// Offline operator grant; login sync leaves it alone in group tenants.
+    Grant,
+}
+
+impl MembershipSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Grant => "grant",
+        }
+    }
+}
+
 pub(crate) async fn upsert_membership(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     user_id: Uuid,
     role: TenantRole,
+    source: MembershipSource,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     sqlx::query(
-        "INSERT INTO tenant_memberships (tenant_id, user_id, role, synced_at) \
-         VALUES ($1, $2, $3, $4) \
+        "INSERT INTO tenant_memberships (tenant_id, user_id, role, source, synced_at) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (tenant_id, user_id) \
-         DO UPDATE SET role = EXCLUDED.role, synced_at = EXCLUDED.synced_at",
+         DO UPDATE SET role = EXCLUDED.role, source = EXCLUDED.source, \
+                       synced_at = EXCLUDED.synced_at",
     )
     .bind(tenant_id)
     .bind(user_id)
     .bind(role.as_str())
+    .bind(source.as_str())
     .bind(now)
     .execute(&mut **tx)
     .await
@@ -264,6 +285,7 @@ pub(crate) const MEMBERSHIP_ORDER: &str =
 /// Revokes live sessions on group tenants the user is leaving, then
 /// deletes those stale memberships. Sessions are revoked first so
 /// re-adding the user cannot resurrect previously orphaned tokens.
+/// Operator grants, and the sessions relying on them, are kept.
 pub(crate) async fn revoke_and_prune_stale_group_memberships(
     tx: &mut Transaction<'_, Postgres>,
     provider: &str,
@@ -277,6 +299,10 @@ pub(crate) async fn revoke_and_prune_stale_group_memberships(
                  SELECT id FROM tenants \
                  WHERE kind = 'group' AND source_provider = $2 \
                    AND NOT (source_external_group_id = ANY($3::text[])) \
+             ) AND NOT EXISTS ( \
+                 SELECT 1 FROM tenant_memberships m \
+                 WHERE m.tenant_id = sessions.tenant_id AND m.user_id = $1 \
+                   AND m.source = 'grant' \
              )",
     )
     .bind(user_id)
@@ -288,7 +314,7 @@ pub(crate) async fn revoke_and_prune_stale_group_memberships(
     .map_err(map_sqlx_err)?;
     sqlx::query(
         "DELETE FROM tenant_memberships \
-             WHERE user_id = $1 AND tenant_id IN ( \
+             WHERE user_id = $1 AND source = 'provider' AND tenant_id IN ( \
                  SELECT id FROM tenants \
                  WHERE kind = 'group' AND source_provider = $2 \
                    AND NOT (source_external_group_id = ANY($3::text[])) \
@@ -316,22 +342,37 @@ pub(crate) async fn sync_login_in_tx(
         ensure_identity(tx, provider, &identity.subject, Some(&identity.login), now).await?;
 
     // Pre-sync snapshot for the membership audit diff (below).
-    let before_rows: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT tenant_id, role FROM tenant_memberships WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(map_sqlx_err)?;
+    let before_rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT tenant_id, role, source = 'grant' FROM tenant_memberships WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
     let mut before: HashMap<Uuid, TenantRole> = HashMap::new();
-    for (tenant_id, raw) in before_rows {
+    // Stays accurate for the whole transaction: grants take the identity
+    // lock that `ensure_identity` acquired above.
+    let mut granted: HashSet<Uuid> = HashSet::new();
+    for (tenant_id, raw, is_grant) in before_rows {
         before.insert(tenant_id, parse_role(&raw)?);
+        if is_grant {
+            granted.insert(tenant_id);
+        }
     }
 
     // Personal tenant (owner membership).
     let personal_slug = format!("{provider}-user-{}", identity.subject);
     let personal_tenant_id =
         ensure_tenant(tx, &personal_slug, &identity.login, "personal", None, None).await?;
-    upsert_membership(tx, personal_tenant_id, user_id, TenantRole::Owner, now).await?;
+    upsert_membership(
+        tx,
+        personal_tenant_id,
+        user_id,
+        TenantRole::Owner,
+        MembershipSource::Provider,
+        now,
+    )
+    .await?;
 
     // Remove stale group memberships for this provider (tenant rows stay).
     let wanted: Vec<&str> = groups
@@ -351,7 +392,17 @@ pub(crate) async fn sync_login_in_tx(
             Some(&group.external_group_id),
         )
         .await?;
-        upsert_membership(tx, tenant_id, user_id, group.role, now).await?;
+        if !granted.contains(&tenant_id) {
+            upsert_membership(
+                tx,
+                tenant_id,
+                user_id,
+                group.role,
+                MembershipSource::Provider,
+                now,
+            )
+            .await?;
+        }
     }
 
     let rows = sqlx::query_as::<_, MembershipRow>(&format!(

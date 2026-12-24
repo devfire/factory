@@ -124,7 +124,8 @@ identities          (user_id FK, provider TEXT, external_subject TEXT, external_
 tenants             (id UUID PK, kind personal|group, display_name TEXT, slug TEXT UNIQUE,
                      source_provider TEXT, source_external_group_id TEXT,
                      UNIQUE(source_provider, source_external_group_id) WHERE source IS NOT NULL)
-tenant_memberships  (tenant_id FK, user_id FK, role owner|admin|member, synced_at, PK(tenant_id,user_id))
+tenant_memberships  (tenant_id FK, user_id FK, role owner|admin|member,
+                     source provider|grant, synced_at, PK(tenant_id,user_id))
 sessions            (token_sha256 PK, user_id FK, tenant_id FK, kind browser|cli,
                      expires_at, created_at, revoked_at)
 oauth_auth_requests (state_sha256 PK, code_verifier TEXT, next TEXT, expires_at, created_at)
@@ -160,6 +161,10 @@ oauth_device_codes  (device_code_sha256 PK, user_code TEXT UNIQUE, user_id FK NU
   renamed/reclaimed between grant and first login. A `--github-login` convenience may
   resolve login→id via the GitHub API and print the id for confirmation, but only the
   resolved id is stored.
+- A grant is recorded with `source = 'grant'`. In a group tenant, login sync neither removes
+  it nor changes its role, whatever the provider reports, so it also outlives the user
+  leaving the organisation. Granting again changes the role; there is no revoke command, so
+  the operator ends a grant by deleting its `tenant_memberships` row.
 
 ## Data scoping
 Migration `0010` (phase 1 identity tables land in `0009`; current head is

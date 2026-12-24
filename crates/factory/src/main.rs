@@ -392,7 +392,8 @@ enum Commands {
 #[derive(Debug, Subcommand)]
 pub(crate) enum TenantCommand {
     /// Offline break-glass grant (DB-only, no HTTP): grant a GitHub user id
-    /// a role in a tenant, before any login exists.
+    /// a role in a tenant, before any login exists. In an organisation tenant
+    /// the grant overrides the provider's role and stays after later logins.
     Grant {
         #[command(flatten)]
         db: DbArgs,

@@ -336,7 +336,8 @@ pub enum DevicePoll {
 pub trait IdentityStore: Send + Sync + 'static {
     /// Upserts the external identity, ensures the personal tenant (owner),
     /// reconciles group memberships for `provider` (removes stale ones,
-    /// upserts `groups`), and returns the outcome.
+    /// upserts `groups`), and returns the outcome. Group memberships set by
+    /// [`Self::grant_tenant_access`] keep their role and are never removed.
     async fn sync_login(
         &self,
         provider: &str,
@@ -423,7 +424,8 @@ pub trait IdentityStore: Send + Sync + 'static {
     /// (`provider`, `subject`) and grants `role` in the tenant named by slug
     /// or UUID. Returns the user id. Used before any login exists, so the
     /// identity's login snapshot starts empty. An unknown tenant is
-    /// [`StoreError::TenantNotFound`].
+    /// [`StoreError::TenantNotFound`]. Replaces any existing membership and,
+    /// in group tenants, outlives later login syncs.
     async fn grant_tenant_access(
         &self,
         tenant_ref: &str,
