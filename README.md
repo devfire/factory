@@ -221,14 +221,21 @@ plan → review → implement → pull request on it:
 NOTE: You'll get back the connection ID - that's important for subsequent stages!
 
 ```sh
-docker compose exec factory forge list                       # connection id
-docker compose exec factory repo add --connection <id> your-repo
-docker compose exec factory run \
+docker compose exec factory factory forge list                       # connection id
+docker compose exec factory factory repo add --connection <id> your-repo
+docker compose exec factory factory run \
   --repository <repository-id> \
-  --base-commit "$(git ls-remote https://github.com/your-account/your-repo HEAD | cut -f1)" \
+  --base-commit main \
   --prompt "Describe the change you want" \
   --workflow-file examples/plan-review-implement.yaml
 ```
+
+For a registered repository the server resolves `--base-commit` (`HEAD`, a
+branch or tag name, `refs/heads/...`, `refs/tags/...` or a full SHA) through the
+GitHub App, so your machine needs no access to it. It is
+`GET /v1/repositories/{repository_id}/commit?ref=`, open to whoever may start
+runs against the repository. Without `--max-cost-usd` a run gets the server's
+default budget; a repository ceiling always applies.
 
 `factory repo update --help` lists per-repository settings: default workflow,
 environment, budget ceilings, who may start runs, and whether inline workflows
@@ -260,6 +267,29 @@ services:
       - /path/to/repo:/repos/myrepo:ro
 ```
 Then run `docker compose up -d` and use `--repo /repos/myrepo`.
+
+# CLI
+
+Every `/v1/*` resource can be driven from the CLI (after `factory login`):
+
+```sh
+factory runs --limit 20                      # then: status, plan, approve, reject, events
+factory artifacts list <run_id>              # also: download <run_id> <artifact_id> -o file
+factory logs list <run_id> <task_id>         # also: download ... <log_id> --offset --limit
+factory workflow list                        # also: get, create, update, describe, delete,
+                                             # revisions, convert, snapshot, set-llm, set-mcp
+factory skill list                           # also: get, create, update, delete, parse
+factory llm list                             # also: get, enroll, update, delete, connect, relogin
+factory mcp list                             # also: get, create, update, connect, clear-oauth, delete
+factory forge list                           # also: connect, disconnect
+factory repo list --limit 50                 # also: add, get, update, remove, resolve
+factory tenant audit                         # also: revoke-sessions, members, use
+```
+
+Three commands are offline on purpose: `factory validate` (this binary's
+workflow DSL; `--remote` asks the server instead), `factory secret-keygen` (the
+private key never reaches a server) and `factory tenant grant` (writes to the
+database for bootstrap and recovery; it has no API equivalent).
 
 # Following a run
 
