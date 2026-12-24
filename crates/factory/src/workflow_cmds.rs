@@ -201,12 +201,14 @@ pub(crate) async fn resolve_workflow_id(client: &FactoryClient, target: &str) ->
     }
 }
 
-/// Resolves a connection argument (UUID, provider ref, or the only enabled
-/// connection of a kind or display name) to a connection id in the caller's
-/// tenant, listing what exists when it matches nothing.
+/// Resolves a connection argument (UUID, provider ref, kind, or display name)
+/// to a connection id in the caller's tenant, listing what exists when it
+/// matches nothing. When `enabled_only` is true, kind/display-name lookup
+/// considers only enabled connections (UUID and provider ref always match).
 pub(crate) async fn resolve_llm_provider_id(
     client: &FactoryClient,
     provider: &str,
+    enabled_only: bool,
 ) -> Result<Uuid> {
     if let Ok(id) = Uuid::parse_str(provider) {
         match client.get_llm_provider(id).await {
@@ -223,22 +225,36 @@ pub(crate) async fn resolve_llm_provider_id(
         if let Some(connection) = matches.iter().find(|p| p.provider_ref == provider) {
             return Ok(connection.id);
         }
-        let enabled = || matches.iter().filter(|p| p.enabled);
-        let mut candidates: Vec<_> = enabled().filter(|p| p.kind == provider).collect();
+        let scope = || matches.iter().filter(|p| !enabled_only || p.enabled);
+        let mut candidates: Vec<_> = scope().filter(|p| p.kind == provider).collect();
         if candidates.is_empty() {
-            candidates = enabled().collect();
+            candidates = scope().collect();
         }
         match candidates.as_slice() {
             [connection] => return Ok(connection.id),
             [] => {}
-            many => bail!(
-                "multiple enabled `{provider}` connections; pass a UUID or provider ref. \
-                 Matching: {}",
-                many.iter()
-                    .map(|p| p.provider_ref.as_str())
+            many => {
+                let matching = many
+                    .iter()
+                    .map(|p| {
+                        if enabled_only {
+                            p.provider_ref.clone()
+                        } else {
+                            format!(
+                                "{} ({})",
+                                p.provider_ref,
+                                if p.enabled { "enabled" } else { "disabled" }
+                            )
+                        }
+                    })
                     .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+                    .join(", ");
+                let qualifier = if enabled_only { "enabled " } else { "" };
+                bail!(
+                    "multiple {qualifier}`{provider}` connections; pass a UUID or provider ref. \
+                     Matching: {matching}"
+                )
+            }
         }
     }
     let described = client
@@ -257,8 +273,9 @@ pub(crate) async fn resolve_llm_provider_id(
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let qualifier = if enabled_only { "enabled " } else { "" };
     bail!(
-        "no enabled LLM provider connection matching `{provider}`; \
+        "no {qualifier}LLM provider connection matching `{provider}`; \
          connect one with `factory llm connect <kind>` first. Available: {described}"
     )
 }
@@ -403,7 +420,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             let id = resolve_workflow_id(&client, &target).await?;
             let mut llm_provider_ids = Vec::with_capacity(providers.len());
             for provider in &providers {
-                llm_provider_ids.push(resolve_llm_provider_id(&client, provider).await?);
+                llm_provider_ids.push(resolve_llm_provider_id(&client, provider, true).await?);
             }
             let resp = client
                 .replace_workflow_llm_bindings(
@@ -450,7 +467,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
         }
         WorkflowCommand::BindLlm { target, provider } => {
             let workflow_id = resolve_workflow_id(&client, &target).await?;
-            let provider_id = resolve_llm_provider_id(&client, &provider).await?;
+            let provider_id = resolve_llm_provider_id(&client, &provider, true).await?;
             let resp = client
                 .bind_workflow_llm_provider(workflow_id, provider_id)
                 .await
@@ -462,7 +479,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
         }
         WorkflowCommand::UnbindLlm { target, provider } => {
             let workflow_id = resolve_workflow_id(&client, &target).await?;
-            let provider_id = resolve_llm_provider_id(&client, &provider).await?;
+            let provider_id = resolve_llm_provider_id(&client, &provider, false).await?;
             client
                 .unbind_workflow_llm_provider(workflow_id, provider_id)
                 .await

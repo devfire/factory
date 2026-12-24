@@ -10,14 +10,13 @@ use factory_core::model::CostUsd;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::fs::File;
-use std::io::Read;
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
-use crate::terminal::print_untrusted;
+use crate::terminal::{print_untrusted, writeln_untrusted_to};
 use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Args)]
@@ -303,17 +302,29 @@ async fn follow_events(api: &ApiClientArgs, run_id: Uuid, after_seq: i64) -> Res
         .stream_run_events(run_id, Some(after_seq))
         .await
         .context("failed to follow run events")?;
+    let mut stdout = std::io::stdout();
+    let is_tty = stdout.is_terminal();
     while let Some(message) = stream.next().await.context("run event stream failed")? {
         let RunStreamMessage::Event(event) = message else {
             continue;
         };
-        let line = serde_json::to_string(&event).context("failed to encode run event")?;
-        // A closed pipe (`| head`) ends the follow.
-        if writeln!(std::io::stdout(), "{line}").is_err() {
+        if write_followed_event(&mut stdout, &event, is_tty)? {
             break;
         }
     }
     Ok(())
+}
+
+/// Serializes one followed event and writes it as a line, returning `true` if
+/// writing failed (e.g. a closed pipe in `| head`).
+fn write_followed_event<T: Serialize>(
+    out: &mut impl Write,
+    event: &T,
+    is_tty: bool,
+) -> Result<bool> {
+    let line = serde_json::to_string(event).context("failed to encode run event")?;
+    // A closed pipe (`| head`) ends the follow.
+    Ok(writeln_untrusted_to(out, &line, is_tty).is_err())
 }
 
 /// `factory validate`. Offline by default, with this binary's DSL; `remote`
@@ -448,9 +459,53 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize, what: &str) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_base_commit, resolve_remote_ref};
+    use super::{resolve_base_commit, resolve_remote_ref, write_followed_event};
+    use std::io;
     use std::path::Path;
     use std::process::Command;
+
+    struct BrokenPipe;
+
+    impl io::Write for BrokenPipe {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn followed_events_escape_c1_and_bidi_controls_for_tty_and_keep_raw_for_pipe() {
+        let event = serde_json::json!({ "msg": "ok\u{009B}2J\u{202E}rev" });
+
+        let mut tty = Vec::new();
+        assert!(!write_followed_event(&mut tty, &event, true).unwrap());
+        let tty_line = String::from_utf8(tty).unwrap();
+        assert!(!tty_line.contains('\u{009B}'), "{tty_line:?}");
+        assert!(!tty_line.contains('\u{202E}'), "{tty_line:?}");
+        assert!(tty_line.contains("\\u009b"), "{tty_line:?}");
+        assert!(tty_line.contains("\\u202e"), "{tty_line:?}");
+        assert!(tty_line.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&tty_line).unwrap(),
+            event
+        );
+
+        let mut piped = Vec::new();
+        assert!(!write_followed_event(&mut piped, &event, false).unwrap());
+        let piped_line = String::from_utf8(piped).unwrap();
+        assert!(piped_line.contains('\u{009B}'), "{piped_line:?}");
+        assert!(piped_line.contains('\u{202E}'), "{piped_line:?}");
+        assert!(piped_line.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&piped_line).unwrap(),
+            event
+        );
+
+        assert!(write_followed_event(&mut BrokenPipe, &event, true).unwrap());
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")

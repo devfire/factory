@@ -184,3 +184,208 @@ async fn replacing_bindings_needs_names_or_clear() {
     assert!(output.status.success());
     assert_eq!(sent(&api, &at).await, json!({ "bindings": [] }));
 }
+
+fn llm_connection(
+    id: Uuid,
+    provider_ref: &str,
+    kind: &str,
+    display_name: &str,
+    enabled: bool,
+) -> Value {
+    json!({
+        "id": id, "provider_ref": provider_ref, "tenant_id": id,
+        "kind": kind, "display_name": display_name, "key_label": null,
+        "account_label": null, "config_json": {}, "has_secret": true,
+        "provider_expires_at": null, "local_expires_at": null,
+        "spend_ceiling_micros_usd": null, "spent_micros_usd": 0,
+        "last_validated_at": null, "enabled": enabled, "connected_by_user_id": null,
+        "created_by_user_id": null, "created_at": "2030-01-01T00:00:00Z",
+        "updated_at": "2030-01-01T00:00:00Z",
+    })
+}
+
+#[tokio::test]
+async fn disabled_llm_provider_can_be_managed_by_display_name_and_kind() {
+    let api = MockServer::start().await;
+    let id = Uuid::from_u128(10);
+    let disabled = llm_connection(id, "openrouter-00000000000a", "openrouter", "backup", false);
+    let enabled = llm_connection(id, "openrouter-00000000000a", "openrouter", "backup", true);
+
+    for query in ["backup", "openrouter"] {
+        Mock::given(method("GET"))
+            .and(path("/v1/llm-providers"))
+            .and(query_param("name", query))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "llm_providers": [disabled] })),
+            )
+            .mount(&api)
+            .await;
+    }
+    let at = format!("/v1/llm-providers/{id}");
+    answer(&api, "GET", &at, disabled.clone()).await;
+    answer(&api, "PATCH", &at, enabled).await;
+    answer(
+        &api,
+        "DELETE",
+        &at,
+        json!({ "disconnected": true, "key_label": null, "revoke_instruction": "revoke" }),
+    )
+    .await;
+
+    let get_out = factory(&api, &["llm", "get", "backup"]).await;
+    assert!(
+        get_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+
+    let update_out = factory(&api, &["llm", "update", "backup", "--enable"]).await;
+    assert!(
+        update_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+    assert_eq!(
+        api.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .find(|r| r.method.as_str() == "PATCH" && r.url.path() == at)
+            .unwrap()
+            .body_json::<Value>()
+            .unwrap(),
+        json!({ "enabled": true })
+    );
+
+    let delete_out = factory(&api, &["llm", "delete", "backup"]).await;
+    assert!(
+        delete_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&delete_out.stderr)
+    );
+
+    // Kind also resolves the disabled connection for management commands.
+    let get_by_kind = factory(&api, &["llm", "get", "openrouter"]).await;
+    assert!(
+        get_by_kind.status.success(),
+        "{}",
+        String::from_utf8_lossy(&get_by_kind.stderr)
+    );
+}
+
+#[tokio::test]
+async fn disabled_llm_provider_supports_unbind_and_rejects_bind_by_kind() {
+    let api = MockServer::start().await;
+    let wf_id = Uuid::from_u128(11);
+    let id = Uuid::from_u128(12);
+    let disabled = llm_connection(id, "openrouter-00000000000c", "openrouter", "backup", false);
+
+    Mock::given(method("GET"))
+        .and(path("/v1/llm-providers"))
+        .and(query_param("name", "backup"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "llm_providers": [disabled] })),
+        )
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/llm-providers"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "llm_providers": [disabled] })),
+        )
+        .mount(&api)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/v1/workflows/{wf_id}/llm-providers/{id}")))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&api)
+        .await;
+
+    let wf = wf_id.to_string();
+    let unbind_out = factory(
+        &api,
+        &["workflow", "unbind-llm", &wf, "--provider", "backup"],
+    )
+    .await;
+    assert!(
+        unbind_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unbind_out.stderr)
+    );
+
+    let bind_out = factory(&api, &["workflow", "bind-llm", &wf, "--provider", "backup"]).await;
+    assert!(!bind_out.status.success());
+    let stderr = String::from_utf8_lossy(&bind_out.stderr);
+    assert!(
+        stderr.contains("no enabled LLM provider connection"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_llm_provider_matches_fail_clearly() {
+    let api = MockServer::start().await;
+    let enabled = llm_connection(
+        Uuid::from_u128(20),
+        "openrouter-000000000014",
+        "openrouter",
+        "dup",
+        true,
+    );
+    let disabled = llm_connection(
+        Uuid::from_u128(21),
+        "openrouter-000000000015",
+        "openrouter",
+        "dup",
+        false,
+    );
+    Mock::given(method("GET"))
+        .and(path("/v1/llm-providers"))
+        .and(query_param("name", "dup"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "llm_providers": [enabled, disabled] })),
+        )
+        .mount(&api)
+        .await;
+
+    let output = factory(&api, &["llm", "get", "dup"]).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("multiple `dup` connections"), "{stderr}");
+    assert!(
+        stderr.contains("openrouter-000000000014 (enabled)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("openrouter-000000000015 (disabled)"),
+        "{stderr}"
+    );
+
+    // `bind-llm` still targets the sole enabled connection when unambiguous.
+    let wf_id = Uuid::from_u128(22);
+    let wf = wf_id.to_string();
+    let enabled_id = Uuid::from_u128(20);
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/v1/workflows/{wf_id}/llm-providers/{enabled_id}"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "workflow_id": wf_id,
+            "llm_provider_id": enabled_id,
+            "kind": "openrouter",
+            "provider_ref": "openrouter-000000000014",
+            "display_name": "dup",
+            "enabled": true,
+            "bound_by_user_id": null,
+            "bound_at": "2030-01-01T00:00:00Z",
+        })))
+        .mount(&api)
+        .await;
+    let bind_out = factory(&api, &["workflow", "bind-llm", &wf, "--provider", "dup"]).await;
+    assert!(
+        bind_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bind_out.stderr)
+    );
+}

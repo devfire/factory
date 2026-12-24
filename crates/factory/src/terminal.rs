@@ -2,7 +2,7 @@
 //! agent, so they must not be able to drive the reviewer's terminal.
 
 use std::borrow::Cow;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::{IsTerminal as _, Write};
 
 /// Prints `text` as is, except that a terminal gets it escaped. Redirected
 /// output keeps the original bytes.
@@ -11,6 +11,20 @@ pub(crate) fn print_untrusted(text: &str) {
         print!("{}", escape_controls(text));
     } else {
         print!("{text}");
+    }
+}
+
+/// Writes `text` followed by a newline, escaping unsafe characters when
+/// `is_tty` is true. Redirected output keeps the original bytes.
+pub(crate) fn writeln_untrusted_to(
+    out: &mut impl Write,
+    text: &str,
+    is_tty: bool,
+) -> std::io::Result<()> {
+    if is_tty {
+        writeln!(out, "{}", escape_controls(text))
+    } else {
+        writeln!(out, "{text}")
     }
 }
 
