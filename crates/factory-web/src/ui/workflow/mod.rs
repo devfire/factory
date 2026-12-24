@@ -160,6 +160,10 @@ impl StageEvent {
     }
 }
 
+fn by_name(stages: &[Stage], name: &str) -> Option<usize> {
+    stages.iter().position(|stage| stage.name == name)
+}
+
 /// Maps each event to its stage: payload `state_name`, else the task's
 /// stage, else run-level fallbacks (`RunCreated` → first stage, terminal
 /// run events → last visited stage, approvals → the gate). Events that
@@ -177,20 +181,19 @@ pub(super) fn attach_events(
         .iter()
         .rposition(|stage| stage.visits > 0)
         .unwrap_or(stages.len() - 1);
-    let by_name = |name: &str| stages.iter().position(|stage| stage.name == name);
     let mut buckets: Vec<Vec<StageEvent>> = stages.iter().map(|_| Vec::new()).collect();
     for event in events {
         let index = event
             .payload_json
             .get("state_name")
             .and_then(serde_json::Value::as_str)
-            .and_then(&by_name)
+            .and_then(|name| by_name(stages, name))
             .or_else(|| {
                 event
                     .task_id
                     .as_ref()
                     .and_then(|task_id| task_stage.get(task_id).copied())
-                    .and_then(&by_name)
+                    .and_then(|name| by_name(stages, name))
             })
             .or_else(|| match event.event_type.as_str() {
                 "RunCreated" => Some(0),
