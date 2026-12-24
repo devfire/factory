@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use factory_core::egress::EgressNetworkPolicy;
 use factory_core::mcp_oauth::TokenEndpointAuthMethod;
 use secrecy::{ExposeSecret, SecretString};
@@ -434,8 +434,16 @@ pub(crate) async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-pub(crate) fn expires_at(expires_in: Option<u64>) -> Option<DateTime<Utc>> {
-    expires_in.map(|s| Utc::now() + chrono::Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)))
+/// Longest token lifetime taken from a token endpoint; larger values are capped, not rejected,
+/// because the code or refresh token that bought the response is already spent.
+const MAX_TOKEN_LIFETIME: TimeDelta = TimeDelta::days(3650);
+
+pub(crate) fn expires_at(expires_in: Option<u64>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let lifetime = i64::try_from(expires_in?)
+        .ok()
+        .and_then(TimeDelta::try_seconds)
+        .map_or(MAX_TOKEN_LIFETIME, |d| d.min(MAX_TOKEN_LIFETIME));
+    now.checked_add_signed(lifetime)
 }
 
 /// Exchange an authorization code (used by the web callback in #109 and tests here).
@@ -471,7 +479,7 @@ pub async fn exchange_authorization_code(
             TokenCallError::Transient(m) => McpOAuthError::Transient(m),
         })?;
     Ok(ExchangedTokens {
-        token_expires_at: expires_at(tok.expires_in),
+        token_expires_at: expires_at(tok.expires_in, Utc::now()),
         access_token: tok.access_token,
         refresh_token: tok.refresh_token,
         scopes_granted: tok.scope,

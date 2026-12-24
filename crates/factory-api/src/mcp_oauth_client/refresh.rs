@@ -1,6 +1,7 @@
 //! `HttpMcpTokenRefresher`: worker-side refresh against the token endpoint (<=10s).
 
 use async_trait::async_trait;
+use chrono::Utc;
 use factory_core::mcp_oauth::{
     McpRefreshError, McpRefreshedTokens, McpTokenRefreshRequest, McpTokenRefresher,
 };
@@ -50,7 +51,7 @@ impl McpTokenRefresher for HttpMcpTokenRefresher {
                 TokenCallError::Transient(reason) => McpRefreshError::Transient { reason },
             })?;
         Ok(McpRefreshedTokens {
-            token_expires_at: expires_at(tok.expires_in),
+            token_expires_at: expires_at(tok.expires_in, Utc::now()),
             access_token: tok.access_token,
             // Preserve absence: caller keeps the old refresh token when none is rotated in.
             refresh_token: tok.refresh_token,
@@ -69,7 +70,25 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
-    use crate::mcp_oauth_client::exchange_authorization_code;
+    use crate::mcp_oauth_client::{
+        MAX_TOKEN_LIFETIME, exchange_authorization_code, parse_token_response,
+    };
+
+    #[test]
+    fn oversized_expires_in_is_capped() {
+        let now = Utc::now();
+        for (expires_in, lifetime) in [
+            (3600, chrono::TimeDelta::hours(1)),
+            (9_223_372_036_854_775_807, MAX_TOKEN_LIFETIME),
+            (u64::MAX, MAX_TOKEN_LIFETIME),
+        ] {
+            let body = serde_json::json!({"access_token": "at", "expires_in": expires_in});
+            let tok = parse_token_response(reqwest::StatusCode::OK, body.to_string().as_bytes())
+                .ok()
+                .unwrap();
+            assert_eq!(expires_at(tok.expires_in, now), Some(now + lifetime));
+        }
+    }
 
     #[tokio::test]
     async fn client_secret_post_sends_grant_fields_with_the_secret() {
