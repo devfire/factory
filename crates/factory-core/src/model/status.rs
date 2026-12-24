@@ -141,6 +141,8 @@ db_enum!(AttemptErrorKind, kind = "attempt_error_kind" {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
 
     #[test]
@@ -152,17 +154,17 @@ mod tests {
             AttemptStatus::LeaseExpired,
             AttemptStatus::Cancelled,
         ] {
-            assert_eq!(AttemptStatus::try_from(s.as_db_str()).unwrap(), s);
+            assert_eq!(AttemptStatus::from_str(s.as_db_str()).unwrap(), s);
         }
-        assert!(AttemptStatus::try_from("bogus").is_err());
+        assert!(AttemptStatus::from_str("bogus").is_err());
 
         for k in [
             AttemptErrorKind::BudgetExceeded,
             AttemptErrorKind::PrepareFailed,
             AttemptErrorKind::HarnessError,
         ] {
-            assert_eq!(AttemptErrorKind::try_from(k.as_db_str()).unwrap(), k);
+            assert_eq!(AttemptErrorKind::from_str(k.as_db_str()).unwrap(), k);
         }
-        assert!(AttemptErrorKind::try_from("bogus").is_err());
+        assert!(AttemptErrorKind::from_str("bogus").is_err());
     }
 }

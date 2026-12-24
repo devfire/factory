@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use super::*;
 use crate::db::map_sqlx_err;
 
@@ -44,21 +46,21 @@ fn decode_run_status_rejects_unknown_and_missing_approval_id() {
 #[test]
 fn decode_errors_surface_typed_store_error() {
     assert!(matches!(
-        StoreError::from(TaskStatus::try_from("corrupt_status").unwrap_err()),
+        StoreError::from(TaskStatus::from_str("corrupt_status").unwrap_err()),
         StoreError::Decode {
             entity: "task_status",
             ..
         }
     ));
     assert!(matches!(
-        StoreError::from(IdempotencyPolicy::try_from("bogus").unwrap_err()),
+        StoreError::from(IdempotencyPolicy::from_str("bogus").unwrap_err()),
         StoreError::Decode {
             entity: "idempotency_policy",
             ..
         }
     ));
     assert!(matches!(
-        StoreError::from(ApprovalStatus::try_from("bogus").unwrap_err()),
+        StoreError::from(ApprovalStatus::from_str("bogus").unwrap_err()),
         StoreError::Decode {
             entity: "approval_status",
             ..

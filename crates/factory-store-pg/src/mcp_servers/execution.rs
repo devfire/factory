@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
@@ -43,13 +45,13 @@ impl McpExecutionStore for PgStore {
                 Ok(RunMcpServerSnapshotEntry {
                     mcp_server_id: McpServerId(r.mcp_server_id),
                     name: r.name,
-                    transport: factory_core::mcp::McpTransport::try_from(r.transport.as_str())
+                    transport: factory_core::mcp::McpTransport::from_str(r.transport.as_str())
                         .map_err(StoreError::from)?,
                     endpoint_url: factory_core::mcp::McpEndpointUrl::parse(&r.endpoint_url)
                         .map_err(|e| StoreError::InvalidMcpServer {
                             reason: e.to_string(),
                         })?,
-                    auth_mode: McpAuthMode::try_from(r.auth_mode.as_str())
+                    auth_mode: McpAuthMode::from_str(r.auth_mode.as_str())
                         .map_err(StoreError::from)?,
                     connected_by_user_id: r.connected_by_user_id,
                     oauth_client_id: r.oauth_client_id,

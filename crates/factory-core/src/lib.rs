@@ -15,10 +15,10 @@ macro_rules! db_enum {
             }
         }
 
-        impl TryFrom<&str> for $ty {
-            type Error = $crate::error::ParseEnumError;
+        impl core::str::FromStr for $ty {
+            type Err = $crate::error::ParseEnumError;
 
-            fn try_from(s: &str) -> Result<Self, Self::Error> {
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
                 match s {
                     $($str => Ok(Self::$variant),)+
                     other => Err($crate::error::ParseEnumError {

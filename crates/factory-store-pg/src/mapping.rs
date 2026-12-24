@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{
@@ -289,8 +291,8 @@ pub(crate) struct TaskRow {
 
 impl TaskRow {
     pub(crate) fn into_domain(self) -> Result<WorkflowTask, StoreError> {
-        let status = TaskStatus::try_from(self.status.as_str())?;
-        let idempotency_policy = IdempotencyPolicy::try_from(self.idempotency_policy.as_str())?;
+        let status = TaskStatus::from_str(self.status.as_str())?;
+        let idempotency_policy = IdempotencyPolicy::from_str(self.idempotency_policy.as_str())?;
         let lease_owner = self
             .lease_owner
             .as_deref()
@@ -371,7 +373,7 @@ pub(crate) struct ApprovalRow {
 
 impl ApprovalRow {
     pub(crate) fn into_domain(self) -> Result<ApprovalRequest, StoreError> {
-        let status = ApprovalStatus::try_from(self.status.as_str())?;
+        let status = ApprovalStatus::from_str(self.status.as_str())?;
         Ok(ApprovalRequest {
             id: ApprovalId::from_uuid(self.id),
             run_id: RunId::from_uuid(self.run_id),

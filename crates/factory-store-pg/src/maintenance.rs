@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::IdentityStore;
@@ -137,7 +139,7 @@ impl PgStore {
         for row in expired {
             let tid = TaskId::from_uuid(row.id);
             let rid = RunId::from_uuid(row.run_id);
-            let policy = IdempotencyPolicy::try_from(row.idempotency_policy.as_str())?;
+            let policy = IdempotencyPolicy::from_str(row.idempotency_policy.as_str())?;
 
             sqlx::query(
                 "UPDATE task_attempts SET status = $1, finished_at = $2 \

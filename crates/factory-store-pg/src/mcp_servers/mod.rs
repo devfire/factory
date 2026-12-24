@@ -3,6 +3,8 @@ pub mod admin;
 pub mod execution;
 pub mod oauth_flow;
 
+use std::str::FromStr;
+
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::mcp::{
@@ -79,16 +81,16 @@ impl McpServerRow {
             name: decode("mcp_servers", McpServerName::parse(&self.name))?,
             transport: decode(
                 "mcp_servers",
-                McpTransport::try_from(self.transport.as_str()),
+                McpTransport::from_str(self.transport.as_str()),
             )?,
             endpoint_url: decode("mcp_servers", McpEndpointUrl::parse(&self.endpoint_url))?,
             auth_mode: decode(
                 "mcp_servers",
-                McpAuthMode::try_from(self.auth_mode.as_str()),
+                McpAuthMode::from_str(self.auth_mode.as_str()),
             )?,
             auth_status: decode(
                 "mcp_servers",
-                McpAuthStatus::try_from(self.auth_status.as_str()),
+                McpAuthStatus::from_str(self.auth_status.as_str()),
             )?,
             oauth_metadata,
             oauth_scopes: self.oauth_scopes,
