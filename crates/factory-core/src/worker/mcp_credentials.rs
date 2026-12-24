@@ -12,6 +12,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tracing::warn;
 use uuid::Uuid;
 
+use self::refresh::LeasedRefresh;
 use super::WorkerDeps;
 use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::llm_crypto::{SecretDecryptionRing, canonical_mcp_aad};
@@ -20,10 +21,11 @@ use crate::mcp::{
     McpServerRecord, ResolvedMcpServerRef, RunMcpServerSnapshotEntry, effective_step_allowed_tools,
 };
 use crate::mcp_oauth::{
-    McpRefreshError, McpRefreshedTokens, McpTokenRefreshRequest, McpTokenRefresher,
-    OperatorOAuthClientRegistry, TokenEndpointAuthMethod,
+    McpTokenRefreshRequest, McpTokenRefresher, OperatorOAuthClientRegistry, TokenEndpointAuthMethod,
 };
 use crate::model::{ClaimedTask, HarnessCommand, HarnessRequest, TaskAttempt};
+
+mod refresh;
 
 const REFRESH_WINDOW_SECS: i64 = 60;
 const LEASE_TTL_SECS: i64 = 30;
@@ -294,7 +296,6 @@ async fn contender_wait(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn resolve_one(
     deps: &McpExecutionDeps,
     tenant_id: Uuid,
@@ -303,7 +304,7 @@ async fn resolve_one(
     now: DateTime<Utc>,
     step_timeout: Duration,
 ) -> Result<McpServerGrantOffer, HarnessError> {
-    let row = deps
+    let mut row = deps
         .store
         .load_execution_mcp_server(tenant_id, snap.mcp_server_id)
         .await
@@ -326,6 +327,17 @@ async fn resolve_one(
                     snap.name
                 )));
             }
+            // Local configuration problems must surface before the lease is claimed.
+            let Some(refresher) = &deps.refresher else {
+                return Err(non_retryable(format!(
+                    "MCP server `{}` requires token refresh but worker has no refresher",
+                    snap.name
+                )));
+            };
+            let req = build_refresh_request(deps, &row, &bundle)?;
+            // Taken before the claim, so it never outlives the lease in the store.
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_secs(LEASE_TTL_SECS.unsigned_abs());
             let lease = deps
                 .store
                 .try_claim_oauth_refresh_lease(
@@ -339,95 +351,19 @@ async fn resolve_one(
             let Some(lease_until) = lease else {
                 return contender_wait(deps, tenant_id, snap, allowed, now, step_timeout).await;
             };
-            let Some(refresher) = &deps.refresher else {
-                return Err(non_retryable(format!(
-                    "MCP server `{}` requires token refresh but worker has no refresher",
-                    snap.name
-                )));
+            let leased = LeasedRefresh {
+                deps,
+                tenant_id,
+                row: &row,
+                lease_until,
+                deadline,
             };
-            let req = build_refresh_request(deps, &row, &bundle)?;
-            let new_tokens: McpRefreshedTokens = match refresher.refresh(&req).await {
-                Ok(t) => t,
-                Err(McpRefreshError::Rejected { reason }) => {
-                    let summary = format!("oauth refresh rejected: {reason}");
-                    // Fenced failure record; a false result means we were fenced out, not a new error.
-                    match deps
-                        .store
-                        .record_oauth_refresh_failure(
-                            tenant_id,
-                            row.id,
-                            row.token_generation,
-                            lease_until,
-                            summary.clone(),
-                        )
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(e) => {
-                            return Err(store_err(&e, "failed to record MCP refresh failure"));
-                        }
-                    }
-                    return Err(non_retryable(format!(
-                        "MCP server `{}` {summary}",
-                        snap.name
-                    )));
-                }
-                Err(McpRefreshError::Transient { reason }) => {
-                    return Err(retryable(format!(
-                        "MCP server `{}` oauth refresh transient failure: {reason}",
-                        snap.name
-                    )));
-                }
-            };
-            let new_bundle = McpOAuthSecretBundle {
-                access_token: new_tokens.access_token,
-                refresh_token: new_tokens.refresh_token.or(bundle.refresh_token.clone()),
-            };
-            let has_refresh = new_bundle.has_refresh_token();
-            let bytes = new_bundle.to_json_bytes().map_err(|e| {
-                non_retryable(format!(
-                    "failed to encode refreshed MCP tokens for `{}`: {e}",
-                    snap.name
-                ))
-            })?;
-            let key_id = row.key_id.clone().ok_or_else(|| {
-                non_retryable(format!("MCP server `{}` has no key_id", snap.name))
-            })?;
-            let ring = deps.ring.as_ref().ok_or_else(|| {
-                non_retryable(format!(
-                    "MCP server `{}` requires OAuth but worker has no decryption ring",
-                    snap.name
-                ))
-            })?;
-            let aad = canonical_mcp_aad(tenant_id, row.id.0, row.auth_mode.as_db_str(), &key_id);
-            let sealed = ring.seal_with_key_id(&key_id, &bytes, &aad).map_err(|e| {
-                non_retryable(format!(
-                    "failed to reseal refreshed MCP tokens for `{}`: {e}",
-                    snap.name
-                ))
-            })?;
-            let access = SecretString::from(new_bundle.access_token.expose_secret());
-            let committed = deps
-                .store
-                .commit_refreshed_oauth_tokens(
-                    tenant_id,
-                    row.id,
-                    row.token_generation,
-                    lease_until,
-                    sealed,
-                    key_id,
-                    new_tokens.token_expires_at,
-                    has_refresh,
-                )
-                .await
-                .map_err(|e| store_err(&e, "failed to commit refreshed MCP tokens"))?;
-            if !committed {
+            let Some(token) = leased.run(refresher.as_ref(), &req).await? else {
                 return contender_wait(deps, tenant_id, snap, allowed, now, step_timeout).await;
-            }
-            let mut updated = row.clone();
-            updated.token_expires_at = new_tokens.token_expires_at;
-            warn_ttl(&updated, now, step_timeout);
-            Ok(offer(&row, allowed, Some(access)))
+            };
+            row.token_expires_at = token.expires_at;
+            warn_ttl(&row, now, step_timeout);
+            Ok(offer(&row, allowed, Some(token.access_token)))
         }
     }
 }

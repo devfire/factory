@@ -242,6 +242,15 @@ pub trait McpExecutionStore: Send + Sync + 'static {
         expected_lease_until: DateTime<Utc>,
         error_summary: String,
     ) -> Result<bool, StoreError>;
+    /// Gives up a claimed lease without touching the tokens or auth status.
+    /// Fenced on `(token_generation, refresh_lease_until)` like commit.
+    async fn release_oauth_refresh_lease(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+        expected_generation: i64,
+        expected_lease_until: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
 }
 
 #[cfg(test)]

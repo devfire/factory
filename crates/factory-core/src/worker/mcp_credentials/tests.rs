@@ -2,6 +2,7 @@ use super::*;
 use crate::ids::RunId;
 use crate::llm_crypto::{SecretEncryption, generate_keypair};
 use crate::mcp::{McpAuthStatus, McpOAuthMetadata, McpServerId, McpServerName, McpTransport};
+use crate::mcp_oauth::{McpRefreshError, McpRefreshedTokens};
 use async_trait::async_trait;
 use std::sync::Mutex;
 
@@ -15,6 +16,8 @@ struct Inner {
     row: Option<McpServerRecord>,
     snapshot: Vec<RunMcpServerSnapshotEntry>,
     claim_lease: Option<DateTime<Utc>>,
+    lease_held: bool,
+    commit_errors: usize,
     loads: usize,
     swap_after: Option<(usize, McpServerRecord)>,
     commit_ok: bool,
@@ -56,7 +59,12 @@ impl McpExecutionStore for FakeStore {
         _: i64,
         _: i64,
     ) -> Result<Option<DateTime<Utc>>, StoreError> {
-        Ok(self.inner.lock().unwrap().claim_lease)
+        let mut g = self.inner.lock().unwrap();
+        if g.lease_held {
+            return Ok(None);
+        }
+        g.lease_held = g.claim_lease.is_some();
+        Ok(g.claim_lease)
     }
     async fn commit_refreshed_oauth_tokens(
         &self,
@@ -70,6 +78,13 @@ impl McpExecutionStore for FakeStore {
         _: bool,
     ) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().unwrap();
+        if g.commit_errors > 0 {
+            g.commit_errors -= 1;
+            return Err(StoreError::Backend {
+                message: "connection reset".into(),
+                source: None,
+            });
+        }
         if g.commit_ok {
             g.commits.push(Commit {
                 key_id,
@@ -90,6 +105,15 @@ impl McpExecutionStore for FakeStore {
         self.inner.lock().unwrap().failures.push(summary);
         Ok(true)
     }
+    async fn release_oauth_refresh_lease(
+        &self,
+        _: Uuid,
+        _: McpServerId,
+        _: i64,
+        _: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        Ok(std::mem::take(&mut self.inner.lock().unwrap().lease_held))
+    }
 }
 enum RefreshMode {
     Success,
@@ -98,7 +122,7 @@ enum RefreshMode {
     Never,
 }
 struct FakeRefresher {
-    mode: RefreshMode,
+    mode: Mutex<RefreshMode>,
     calls: Mutex<usize>,
     expiry: DateTime<Utc>,
 }
@@ -109,7 +133,7 @@ impl McpTokenRefresher for FakeRefresher {
         _: &McpTokenRefreshRequest,
     ) -> Result<McpRefreshedTokens, McpRefreshError> {
         *self.calls.lock().unwrap() += 1;
-        match self.mode {
+        match *self.mode.lock().unwrap() {
             RefreshMode::Success => Ok(McpRefreshedTokens {
                 access_token: SecretString::from("new-access"),
                 refresh_token: Some(SecretString::from("new-refresh")),
@@ -211,6 +235,8 @@ fn fixture(expiry: Option<DateTime<Utc>>, refresh: Option<&str>, mode: RefreshMo
             row: Some(row),
             snapshot: vec![snap.clone()],
             claim_lease: Some(now + chrono::Duration::seconds(30)),
+            lease_held: false,
+            commit_errors: 0,
             loads: 0,
             swap_after: None,
             commit_ok: true,
@@ -219,7 +245,7 @@ fn fixture(expiry: Option<DateTime<Utc>>, refresh: Option<&str>, mode: RefreshMo
         }),
     });
     let refresher = Arc::new(FakeRefresher {
-        mode,
+        mode: Mutex::new(mode),
         calls: Mutex::new(0),
         expiry: now + chrono::Duration::hours(1),
     });
@@ -346,7 +372,7 @@ async fn rejected_refresh_records_fenced_failure_non_retryable() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn transient_refresh_is_retryable() {
+async fn transient_refresh_can_be_retried_immediately() {
     let f = fixture(None, Some("r"), RefreshMode::Transient);
     f.store
         .inner
@@ -357,6 +383,25 @@ async fn transient_refresh_is_retryable() {
         .unwrap()
         .token_expires_at = Some(f.now + chrono::Duration::seconds(10));
     assert!(resolve(&f).await.unwrap_err().is_retryable());
+    *f.refresher.mode.lock().unwrap() = RefreshMode::Success;
+    let offers = resolve(&f).await.unwrap();
+    assert_eq!(
+        offers[0].access_token.as_ref().unwrap().expose_secret(),
+        "new-access"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn refreshed_token_survives_a_failed_commit() {
+    let f = fixture(Some(Utc::now()), Some("r"), RefreshMode::Success);
+    f.store.inner.lock().unwrap().commit_errors = 1;
+    let offers = resolve(&f).await.unwrap();
+    assert_eq!(
+        offers[0].access_token.as_ref().unwrap().expose_secret(),
+        "new-access"
+    );
+    assert_eq!(f.store.inner.lock().unwrap().commits.len(), 1);
+    assert_eq!(*f.refresher.calls.lock().unwrap(), 1);
 }
 
 #[tokio::test(start_paused = true)]

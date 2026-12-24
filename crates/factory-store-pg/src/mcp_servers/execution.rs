@@ -132,6 +132,27 @@ impl McpExecutionStore for PgStore {
             .execute(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(res.rows_affected() == 1)
     }
+
+    async fn release_oauth_refresh_lease(
+        &self,
+        tenant_id: Uuid,
+        mcp_server_id: McpServerId,
+        expected_generation: i64,
+        expected_lease_until: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let res = sqlx::query(
+            "UPDATE mcp_servers SET refresh_lease_until=NULL \
+             WHERE tenant_id=$1 AND id=$2 AND token_generation=$3 AND refresh_lease_until=$4",
+        )
+        .bind(tenant_id)
+        .bind(mcp_server_id.0)
+        .bind(expected_generation)
+        .bind(expected_lease_until)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() == 1)
+    }
 }
 
 #[derive(FromRow)]

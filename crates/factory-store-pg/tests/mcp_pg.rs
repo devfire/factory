@@ -437,13 +437,11 @@ async fn pg_mcp_lease_races(pool: PgPool) {
     );
     // double-claim: first succeeds, second None
     let cur = healed.token_generation;
-    assert!(
-        store
-            .try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, 30)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let released = store
+        .try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, 30)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         store
             .try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, 30)
@@ -451,14 +449,25 @@ async fn pg_mcp_lease_races(pool: PgPool) {
             .unwrap()
             .is_none()
     );
-    // disconnect-during-refresh: commit fenced out
+    // releasing lets the next claim in at once, and only works for the holder
+    assert!(
+        store
+            .release_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, released)
+            .await
+            .unwrap()
+    );
     let lease2 = store
-        .load_execution_mcp_server(alice.tenant_id, McpServerId(id_c))
+        .try_claim_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, 30)
         .await
         .unwrap()
-        .unwrap()
-        .refresh_lease_until
         .unwrap();
+    assert!(
+        !store
+            .release_oauth_refresh_lease(alice.tenant_id, McpServerId(id_c), cur, released)
+            .await
+            .unwrap()
+    );
+    // disconnect-during-refresh: commit fenced out
     store
         .clear_mcp_oauth_tokens(&alice, McpServerId(id_c), now())
         .await
