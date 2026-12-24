@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Args;
-use factory_api::client::FactoryClient;
+use factory_api::client::{ClientError, FactoryClient};
 use factory_api::dto::{CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto};
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::CostUsd;
@@ -106,7 +106,10 @@ pub(crate) fn cmd_secret_keygen(key_id: &str) {
 pub(crate) async fn cmd_logout(api: &ApiClientArgs) -> Result<()> {
     match build_client(api) {
         Ok(client) => {
-            if let Err(err) = client.logout().await {
+            // A 401 means the session is already dead: nothing to revoke.
+            if let Err(err) = client.logout().await
+                && !matches!(&err, ClientError::Api { status, .. } if status.as_u16() == 401)
+            {
                 eprintln!(
                     "warning: server-side revocation failed ({err}); deleting local credentials anyway"
                 );
