@@ -44,17 +44,14 @@
     if (event.target === artifactDialog) artifactDialog.close();
   });
 
-  // Highlight the nav entry for the page actually being shown.
-  const navPage = location.pathname.startsWith('/ui/workflows')
-    ? '/ui/workflows'
-    : location.pathname.startsWith('/ui/skills')
-      ? '/ui/skills'
-      : location.pathname.startsWith('/ui/llm-providers')
-        ? '/ui/llm-providers'
-        : '/ui';
+  // Highlight the nav entry whose path most specifically contains this page;
+  // pages without an entry of their own (`/ui/runs/…`) fall under `/ui`.
+  let activeNav = null;
   for (const item of document.querySelectorAll('.nav-item')) {
-    item.classList.toggle('active', item.getAttribute('href') === navPage);
+    const contains = `${location.pathname}/`.startsWith(`${item.pathname}/`);
+    if (contains && item.pathname.length > (activeNav?.pathname.length ?? 0)) activeNav = item;
   }
+  activeNav?.classList.add('active');
   const search = document.getElementById('searchInput');
   const filters = document.querySelectorAll('[data-filter]');
   const runRows = () => document.querySelectorAll('tr[data-run-id]');
@@ -298,7 +295,6 @@
             settleOnRow(row.offsetTop + row.offsetHeight / 2 - wheel.clientHeight / 2);
           }
         }, { capture: true });
-        window.addEventListener('resize', () => paintWheel(wheel));
       }
       const prior = saved?.get(wheel.dataset.stage);
       if (prior && !prior.atBottom) {
@@ -309,6 +305,12 @@
       paintWheel(wheel);
     }
   }
+
+  // One listener for the page: live updates keep replacing the wheels, and a
+  // listener per wheel would keep every replaced one alive.
+  window.addEventListener('resize', () => {
+    for (const wheel of document.querySelectorAll('[data-wheel]')) paintWheel(wheel);
+  });
 
   // ---------- 2D FSM canvas: fit-to-width, steady animation, drag-to-rearrange ----------
   const fsmSavedLayouts = new Map();
@@ -518,11 +520,7 @@
 
       if (!wrap.dataset.fsmReady) {
         wrap.dataset.fsmReady = '1';
-        if (typeof ResizeObserver !== 'undefined') {
-          new ResizeObserver(() => fitFsmCanvas(wrap)).observe(wrap);
-        } else {
-          window.addEventListener('resize', () => fitFsmCanvas(wrap));
-        }
+        new ResizeObserver(() => fitFsmCanvas(wrap)).observe(wrap);
 
         if (resetBtn) {
           resetBtn.addEventListener('click', () => {

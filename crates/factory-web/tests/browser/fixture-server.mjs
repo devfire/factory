@@ -27,7 +27,8 @@ const liveIndicator =
   '<span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>';
 
 const pipeline = item =>
-  `<div data-line="${item.id}"><div class="pipeline-header">${pill(item.status_class)}</div></div>`;
+  `<div data-line="${item.id}"><div class="pipeline-header">${pill(item.status_class)}</div>
+<div data-wheel data-stage="Plan"><div class="wheel-row is-latest">Started</div></div></div>`;
 
 const layout = main => `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 <script defer src="/ui/dashboard.js"></script></head><body><main>${main}</main>

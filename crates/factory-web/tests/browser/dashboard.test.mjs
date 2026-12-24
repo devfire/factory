@@ -56,6 +56,30 @@ test('a failed final refresh is retried until the finished run is shown', async 
   assert.equal(server.state.failRunFetches, 0, 'the first refresh must have failed');
 });
 
+test('#204 a live update adds no resize listener, yet its new wheel still repaints', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}`, [run(FIRST, 'pending')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await page.evaluate(`window.added = 0; {
+    const add = window.addEventListener;
+    window.addEventListener = function (type, ...rest) {
+      if (type === 'resize') window.added += 1;
+      return add.call(this, type, ...rest);
+    };
+  }`);
+
+  server.state.runs = [run(FIRST, 'running')];
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor("document.querySelector('#workflow .status-running')");
+
+  assert.equal(await page.evaluate('window.added'), 0);
+  assert.notEqual(await page.evaluate(`(() => {
+    const row = document.querySelector('#workflow .wheel-row');
+    row.style.transform = '';
+    window.dispatchEvent(new Event('resize'));
+    return row.style.transform;
+  })()`), '');
+});
+
 test('keyboard focus stays on a run link across a live list update', async t => {
   const { server, page } = await open(t, '/ui', [run(FIRST, 'running'), run(SECOND, 'running')]);
   await subscribed(server, '/ui/events');
