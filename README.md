@@ -100,7 +100,7 @@ Everyone loves these.
 You need Linux, Rust 1.89+, Docker, Bubblewrap, a systemd (254+) user session and [`omp`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.8) 19.8.8 at `~/.local/bin/omp`.
 
 Either use local login (`FACTORY_LOCAL_LOGIN=true`, same auto-provisioned
-account as above), or create a [GitHub OAuth app](https://github.com/settings/developers) with device flow enabled and callback URL `http://127.0.0.1:8080/auth/github/callback`.
+account as above), or create a [GitHub OAuth app](https://github.com/settings/developers) with device flow enabled and callback URL `http://127.0.0.1:8888/auth/github/callback`.
 
 Start the server, web UI and worker:
 
@@ -130,7 +130,7 @@ Factory pushes and opens pull requests only through a GitHub App. It mints a
 short-lived token for one repository when a task needs it, and stores no forge
 token. [Create the App](https://github.com/settings/apps/new) with:
 
-- Callback URL `http://127.0.0.1:8080/auth/forge/github/callback` (use your
+- Callback URL `http://127.0.0.1:8888/auth/forge/github/callback` (use your
   `FACTORY_PUBLIC_BASE_URL` origin if set)
 - Webhook disabled
 - Repository permissions: Contents (read and write), Pull requests (read and write)
@@ -168,7 +168,7 @@ environment, budget ceilings, who may start runs, and whether inline workflows
 are accepted. `--repo <url>` still runs against an unregistered repository, with
 no forge credential. GitLab repositories cannot be connected yet.
 
-Watch it at <http://127.0.0.1:8080/ui>.
+Watch it at <http://127.0.0.1:8888/ui>.
 
 # More
 
