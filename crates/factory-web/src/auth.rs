@@ -9,6 +9,7 @@ use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::auth_service::{AuthService, mint_session_id};
+use factory_api::error::ApiError;
 use factory_core::identity::{AuthContext, IdentityProvider, IdentityStore, SessionKind};
 use factory_core::ids::Sha256Hex;
 use factory_core::llm_crypto::SecretEncryption;
@@ -607,7 +608,7 @@ pub struct LogoutForm {
 ///
 /// Unauthenticated page loads get the in-page login screen (never a
 /// `WWW-Authenticate` challenge, so no native browser prompt); other
-/// unauthenticated requests get a bare `401`.
+/// unauthenticated requests get a `401` problem document.
 pub async fn require_ui_auth(
     State(auth): State<AuthState>,
     mut req: Request,
@@ -647,7 +648,11 @@ pub async fn require_ui_auth(
                 StatusCode::UNAUTHORIZED,
             );
         }
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+        // Problem details like `/v1`, but with no `WWW-Authenticate`
+        // challenge: these callers authenticate with a cookie.
+        let mut err = ApiError::unauthorized("invalid or expired session token");
+        err.www_authenticate_bearer = false;
+        return err.into_response();
     };
 
     req.extensions_mut().insert(context);
