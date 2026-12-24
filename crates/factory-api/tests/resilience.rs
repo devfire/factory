@@ -80,6 +80,10 @@ async fn healthz_stays_200_when_readyz_is_503() {
     assert_eq!(r2.status(), StatusCode::OK);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a fake server, not a product route"
+)]
 #[tokio::test]
 async fn identity_and_tower_errors_stamp_request_id() {
     let router = common::build_router(common::api_state(common::lazy_store(), false));

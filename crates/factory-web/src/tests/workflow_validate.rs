@@ -1,8 +1,9 @@
 use super::*;
+use crate::UiRoute;
 
 async fn validate(request: serde_json::Value, status: StatusCode) -> serde_json::Value {
     let app = Router::new()
-        .route("/ui/workflows/validate", post(ui::workflow_validate))
+        .ui_route("/ui/workflows/validate", post(ui::workflow_validate))
         .route_layer(axum_mw::from_fn_with_state(
             test_auth_state(test_store(), Arc::new(FakeClock::new())),
             auth::require_ui_auth,

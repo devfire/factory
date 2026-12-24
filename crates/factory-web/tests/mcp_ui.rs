@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use factory_web::UiRoute;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
@@ -631,8 +632,8 @@ fn state_param(headers: &axum::http::HeaderMap) -> String {
 }
 fn auth_router(s: &Setup) -> axum::Router {
     axum::Router::new()
-        .route("/auth/mcp/{id}/connect", post(mcp_auth::connect))
-        .route("/auth/mcp/callback", get(mcp_auth::callback))
+        .ui_route("/auth/mcp/{id}/connect", post(mcp_auth::connect))
+        .ui_route("/auth/mcp/callback", get(mcp_auth::callback))
         .with_state(BrowserFlowState {
             auth: s.auth_state.clone(),
             api: web_state(s).api,
@@ -903,8 +904,8 @@ async fn ui_pages_status_ceiling_and_xss_escaping() {
         .unwrap()[0]
         .id;
     let router = axum::Router::new()
-        .route("/ui/mcp-servers", get(ui::list_mcp_servers))
-        .route("/ui/workflows/{id}", get(ui::workflow_detail))
+        .ui_route("/ui/mcp-servers", get(ui::list_mcp_servers))
+        .ui_route("/ui/workflows/{id}", get(ui::workflow_detail))
         .layer(Extension(s.ctx.clone()))
         .layer(Extension(CsrfToken(csrf())))
         .with_state(ws);
@@ -961,9 +962,9 @@ async fn workflow_pages_fail_when_mcp_data_cannot_be_loaded() {
     let ws = web_state(&s);
     let wf_id = s.fake.bindings.lock().unwrap()[0].workflow_id;
     let router = axum::Router::new()
-        .route("/ui/workflows/new", get(ui::workflow_new))
-        .route("/ui/workflows/{id}", get(ui::workflow_detail))
-        .route("/ui/workflows/{id}/edit", get(ui::workflow_edit))
+        .ui_route("/ui/workflows/new", get(ui::workflow_new))
+        .ui_route("/ui/workflows/{id}", get(ui::workflow_detail))
+        .ui_route("/ui/workflows/{id}/edit", get(ui::workflow_edit))
         .layer(Extension(s.ctx.clone()))
         .layer(Extension(CsrfToken(csrf())))
         .with_state(ws);

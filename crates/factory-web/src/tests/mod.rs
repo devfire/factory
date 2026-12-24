@@ -1,6 +1,7 @@
 mod limits;
 mod workflow_validate;
 
+use crate::UiRoute;
 use std::sync::Mutex;
 
 use super::*;
@@ -115,17 +116,17 @@ fn test_app_with(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> Ro
     let auth_state = test_auth_state(store, clock);
     let policy = auth_state.origin_policy();
     let login_routes = Router::new()
-        .route("/ui/login", get(auth::login_page))
-        .route("/ui/login/local", post(auth::local_login))
-        .route("/ui/logout", post(auth::logout))
+        .ui_route("/ui/login", get(auth::login_page))
+        .ui_route("/ui/login/local", post(auth::local_login))
+        .ui_route("/ui/logout", post(auth::logout))
         .with_state(auth_state.clone())
         .route_layer(axum_mw::from_fn_with_state(
             policy.clone(),
             security_headers_middleware,
         ));
     Router::new()
-        .route("/ui", get(|| async { "ok" }))
-        .route("/ui/dashboard.js", get(|| async { "//js" }))
+        .ui_route("/ui", get(|| async { "ok" }))
+        .ui_route("/ui/dashboard.js", get(|| async { "//js" }))
         .route_layer(axum_mw::from_fn_with_state(
             auth_state,
             auth::require_ui_auth,
@@ -532,4 +533,24 @@ async fn session_survives_across_pods_and_rejects_revocation_or_expiry() {
         .await
         .unwrap();
     assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn ui_route_accepts_only_browser_paths() {
+    for path in ["/ui", "/ui/anything", "/", "/auth/device"] {
+        let _router = Router::<()>::new().ui_route(path, get(|| async {}));
+    }
+    for path in [
+        "/v1/shadow",
+        "/uix",
+        "/auth/device/code",
+        "/auth/device/token",
+        "/auth/local/token",
+        "/healthz",
+    ] {
+        let built = std::panic::catch_unwind(|| {
+            let _router = Router::<()>::new().ui_route(path, get(|| async {}));
+        });
+        assert!(built.is_err(), "{path} was accepted");
+    }
 }

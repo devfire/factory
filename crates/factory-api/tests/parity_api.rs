@@ -429,6 +429,10 @@ async fn drafts_convert_both_ways_and_skills_parse(pool: PgPool) {
     );
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a fake server, not a product route"
+)]
 #[tokio::test]
 async fn client_stream_reconnects_from_the_last_delivered_event() {
     let app = axum::Router::new().route(

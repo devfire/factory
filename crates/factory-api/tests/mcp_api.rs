@@ -602,6 +602,10 @@ async fn discovery_prm_as_metadata_and_strict_profile_binding() {
     assert!(err.to_string().contains("not advertised"), "{err}");
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a fake server, not a product route"
+)]
 #[tokio::test]
 async fn discovery_survives_endless_probe_body_and_html_metadata() {
     use axum::response::{Html, Sse, sse::Event};

@@ -1,4 +1,5 @@
 use super::*;
+use crate::UiRoute;
 
 #[tokio::test]
 async fn script_json_escapes_and_csrf_validate_endpoints_work() {
@@ -13,8 +14,8 @@ async fn script_json_escapes_and_csrf_validate_endpoints_work() {
 
     let auth_state = test_auth_state(test_store(), Arc::new(FakeClock::new()));
     let app = Router::new()
-        .route("/ui/csrf", get(auth::csrf_endpoint))
-        .route("/ui/workflows/validate", post(ui::workflow_validate))
+        .ui_route("/ui/csrf", get(auth::csrf_endpoint))
+        .ui_route("/ui/workflows/validate", post(ui::workflow_validate))
         .route_layer(axum_mw::from_fn_with_state(
             auth_state,
             auth::require_ui_auth,
