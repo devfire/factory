@@ -40,34 +40,24 @@ pub(crate) fn router(
         CODE_REQUESTS_PER_MINUTE,
         state.config.trusted_proxy_cidrs.clone(),
     );
-    let code = guarded(
-        code_router.route_layer(axum_mw::from_fn_with_state(limiter, limit_code_requests)),
-        &policy,
-        CODE_CONCURRENCY,
-        CODE_TIMEOUT,
-    );
+    let code = guarded(code_router, CODE_CONCURRENCY, CODE_TIMEOUT)
+        .route_layer(axum_mw::from_fn_with_state(limiter, limit_code_requests));
     let token = guarded(
         token_router,
-        &policy,
         state.config.max_concurrency.max(1),
         state.config.request_timeout,
     );
     code.merge(token)
-        .route_layer(axum_mw::from_fn_with_state(policy, response_headers))
-        .with_state(state.clone())
-}
-
-fn guarded(
-    router: Router<ApiState>,
-    policy: &OriginPolicy,
-    max_concurrency: usize,
-    timeout: Duration,
-) -> Router<ApiState> {
-    router
         .route_layer(axum_mw::from_fn_with_state(
             policy.clone(),
             reject_cross_origin,
         ))
+        .route_layer(axum_mw::from_fn_with_state(policy, response_headers))
+        .with_state(state.clone())
+}
+
+fn guarded(router: Router<ApiState>, max_concurrency: usize, timeout: Duration) -> Router<ApiState> {
+    router
         .route_layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .route_layer(
             ServiceBuilder::new()
