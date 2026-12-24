@@ -682,18 +682,53 @@ fn strip_date_suffix(model: &str) -> &str {
     model
 }
 
+/// Geography prefixes Bedrock puts on cross-Region inference profile ids
+/// (`us.anthropic.claude-…`).
+const BEDROCK_GEO_PREFIXES: &[&str] = &[
+    "global.", "us.", "us-gov.", "eu.", "apac.", "jp.", "au.", "ca.", "in.",
+];
+
+fn strip_bedrock_geo_prefix(model: &str) -> &str {
+    BEDROCK_GEO_PREFIXES
+        .iter()
+        .find_map(|prefix| model.strip_prefix(prefix))
+        .unwrap_or(model)
+}
+
+/// Strips Bedrock's trailing `-vN:M` model version.
+fn strip_bedrock_version(model: &str) -> &str {
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match model.rsplit_once("-v") {
+        Some((base, version))
+            if version
+                .split_once(':')
+                .is_some_and(|(major, minor)| is_number(major) && is_number(minor)) =>
+        {
+            base
+        }
+        Some(_) | None => model,
+    }
+}
+
 /// Table pricing for a request model id, tolerating provider prefixes
-/// and dated snapshot suffixes (`claude-sonnet-4-5-20250929`).
-/// (`openrouter/anthropic/claude-sonnet-4.5`, `models/gemini-2.5-flash`).
+/// (`openrouter/anthropic/claude-sonnet-4.5`, `models/gemini-2.5-flash`),
+/// dated snapshot suffixes (`claude-sonnet-4-5-20250929`), and Bedrock's
+/// geography prefix and version suffix
+/// (`us.anthropic.claude-sonnet-4-5-20250929-v1:0`).
 pub(crate) fn pricing_for(model: &str) -> Option<ModelPricing> {
-    let normalized = model
-        .trim()
-        .trim_start_matches("models/")
-        .to_ascii_lowercase();
-    let normalized = strip_date_suffix(&normalized);
-    PRICING_TABLE.iter().find_map(|(id, pricing)| {
-        (normalized == *id || normalized.ends_with(&format!("/{id}"))).then_some(*pricing)
-    })
+    let normalized = model.trim().to_ascii_lowercase();
+    let id = normalized
+        .rsplit_once('/')
+        .map_or(normalized.as_str(), |(_, id)| id);
+    let id = strip_bedrock_geo_prefix(id);
+    let lookup = |id: &str| {
+        PRICING_TABLE
+            .iter()
+            .find_map(|(key, pricing)| (*key == id).then_some(*pricing))
+    };
+    // Exact id first: Nova's table keys carry their version, so another
+    // Nova version stays unpriced rather than borrowing v1 rates.
+    lookup(id).or_else(|| lookup(strip_date_suffix(strip_bedrock_version(id))))
 }
 
 /// Prices one response's token usage in micro-USD, honouring each

@@ -82,8 +82,20 @@ fn bedrock_routes_and_scope() {
         })
     ));
     // Bedrock model ids price from the table.
-    assert!(pricing_for("amazon.nova-pro-v1:0").is_some());
-    assert!(pricing_for("anthropic.claude-sonnet-4-5").is_some());
+    for model in [
+        "amazon.nova-pro-v1:0",
+        "us.amazon.nova-pro-v1:0",
+        "anthropic.claude-sonnet-4-5",
+        "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "apac.amazon.nova-lite-v1:0",
+        "global.anthropic.claude-opus-4-5-20251101-v1:0",
+    ] {
+        assert!(pricing_for(model).is_some(), "{model} must be priced");
+    }
+    // A version the table does not list must not borrow v1 rates.
+    assert!(pricing_for("us.amazon.nova-pro-v2:0").is_none());
 }
 
 #[test]
