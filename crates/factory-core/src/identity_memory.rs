@@ -563,7 +563,7 @@ impl IdentityStore for InMemoryIdentityStore {
             .iter()
             .find(|(id, t)| t.slug == tenant_ref || id.to_string() == tenant_ref)
             .map(|(id, _)| *id)
-            .ok_or_else(|| backend("tenant not found"))?;
+            .ok_or_else(|| StoreError::TenantNotFound(tenant_ref.to_owned()))?;
         let key = (provider.to_owned(), subject.to_owned());
         let user_id = *inner.identities.entry(key).or_insert_with(Uuid::new_v4);
         inner.logins.entry(user_id).or_default();

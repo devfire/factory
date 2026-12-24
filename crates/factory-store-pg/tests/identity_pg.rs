@@ -69,6 +69,12 @@ async fn pg_identity_sync_session_and_grant(pool: PgPool) {
         .grant_tenant_access("legacy", "github", "777", TenantRole::Owner, now)
         .await
         .unwrap();
+    assert!(matches!(
+        store
+            .grant_tenant_access("no-such-tenant", "github", "777", TenantRole::Owner, now)
+            .await,
+        Err(StoreError::TenantNotFound(tenant)) if tenant == "no-such-tenant"
+    ));
     let synced = store
         .sync_login("github", &identity("777", "carol"), &[], now)
         .await

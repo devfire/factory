@@ -47,6 +47,8 @@ pub struct ParseEnumError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StoreError {
+    #[error("tenant `{0}` not found")]
+    TenantNotFound(String),
     #[error("repository {0} not found")]
     RepositoryNotFound(RepositoryId),
     #[error("forge connection {0} not found")]

@@ -463,7 +463,7 @@ impl IdentityStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let Some(tenant_id) = tenant_id else {
-            return Err(backend("tenant not found"));
+            return Err(StoreError::TenantNotFound(tenant_ref.to_owned()));
         };
         // Keep the existing user for this identity if there is one; only a
         // first-ever grant creates a user (login snapshot stays NULL).

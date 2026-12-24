@@ -439,6 +439,7 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::McpServerNotConnected(_)
         | StoreError::McpServerNotBound(_)
         | StoreError::McpToolOutsideBindingCeiling { .. }
+        | StoreError::TenantNotFound(_)
         | StoreError::RepositoryNotFound(_)
         | StoreError::ForgeConnectionNotFound(_)
         | StoreError::RepositoryConflict { .. }

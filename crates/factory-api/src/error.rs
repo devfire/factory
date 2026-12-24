@@ -181,6 +181,9 @@ impl ApiError {
             StoreError::LlmProviderNotFound(id) => {
                 Self::not_found(format!("LLM provider connection {id} not found"))
             }
+            StoreError::TenantNotFound(tenant) => {
+                Self::not_found(format!("tenant `{tenant}` not found"))
+            }
             StoreError::RepositoryNotFound(id) => {
                 Self::not_found(format!("repository {id} not found"))
             }

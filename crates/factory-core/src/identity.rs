@@ -422,7 +422,8 @@ pub trait IdentityStore: Send + Sync + 'static {
     /// Offline break-glass grant: upserts user+identity for
     /// (`provider`, `subject`) and grants `role` in the tenant named by slug
     /// or UUID. Returns the user id. Used before any login exists, so the
-    /// identity's login snapshot starts empty.
+    /// identity's login snapshot starts empty. An unknown tenant is
+    /// [`StoreError::TenantNotFound`].
     async fn grant_tenant_access(
         &self,
         tenant_ref: &str,

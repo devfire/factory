@@ -41,6 +41,10 @@ impl From<SkillRow> for Skill {
 
 /// Inserts (or reuses) the content-addressed blob for `content` inside
 /// `tx`, returning its id. Blobs are deduplicated per tenant by SHA-256.
+///
+/// The no-op `DO UPDATE` locks a reused row until `tx` ends, so the orphan
+/// sweep cannot delete it before the caller references it. If the row is
+/// deleted first, `PostgreSQL` inserts a new one within the same statement.
 async fn upsert_blob_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
@@ -48,28 +52,20 @@ async fn upsert_blob_tx(
     now: DateTime<Utc>,
 ) -> Result<Uuid, StoreError> {
     let sha = Sha256Hex::digest_bytes(content.as_bytes());
-    let inserted = sqlx::query_scalar::<_, Uuid>(
+    sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO skill_blobs (id, tenant_id, sha256, content, created_at) \
          VALUES ($1, $2, $3, $4, $5) \
-         ON CONFLICT (tenant_id, sha256) DO NOTHING RETURNING id",
+         ON CONFLICT (tenant_id, sha256) \
+         DO UPDATE SET created_at = skill_blobs.created_at RETURNING id",
     )
     .bind(Uuid::new_v4())
     .bind(tenant_id)
     .bind(sha.as_str())
     .bind(content)
     .bind(now)
-    .fetch_optional(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
-    .map_err(map_sqlx_err)?;
-    if let Some(id) = inserted {
-        return Ok(id);
-    }
-    sqlx::query_scalar::<_, Uuid>("SELECT id FROM skill_blobs WHERE tenant_id = $1 AND sha256 = $2")
-        .bind(tenant_id)
-        .bind(sha.as_str())
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)
+    .map_err(map_sqlx_err)
 }
 
 async fn fetch_skill(
@@ -390,27 +386,43 @@ impl PgStore {
     /// Deletes up to `limit` orphan `skill_blobs` rows (referenced by no
     /// skill and no run snapshot), oldest first. Bounded so one sweep
     /// cannot delete unboundedly; the maintenance sweep calls it with the
-    /// sweep batch limit.
+    /// sweep batch limit. Blobs a concurrent save holds are skipped.
     ///
     /// # Errors
     ///
     /// Returns a backend error on failure.
     pub async fn prune_skill_blobs(&self, limit: u32) -> Result<u64, StoreError> {
         let limit_i64 = i64::from(limit.clamp(1, 500));
-        let res = sqlx::query(
-            "DELETE FROM skill_blobs \
-             WHERE id IN ( \
-                 SELECT b.id FROM skill_blobs b \
-                 WHERE NOT EXISTS (SELECT 1 FROM skills s WHERE s.blob_id = b.id AND s.tenant_id = b.tenant_id) \
-                   AND NOT EXISTS (SELECT 1 FROM run_skills rs WHERE rs.blob_id = b.id AND rs.tenant_id = b.tenant_id) \
-                 ORDER BY b.created_at ASC \
-                 LIMIT $1 \
-             )",
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let candidates = sqlx::query_scalar::<_, Uuid>(
+            "SELECT b.id FROM skill_blobs b \
+             WHERE NOT EXISTS (SELECT 1 FROM skills s WHERE s.blob_id = b.id AND s.tenant_id = b.tenant_id) \
+               AND NOT EXISTS (SELECT 1 FROM run_skills rs WHERE rs.blob_id = b.id AND rs.tenant_id = b.tenant_id) \
+             ORDER BY b.created_at ASC \
+             LIMIT $1 \
+             FOR UPDATE OF b SKIP LOCKED",
         )
         .bind(limit_i64)
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        // A save may have committed a reference after the query above took its
+        // snapshot but before it locked the row. The locks now block new
+        // references, so this second check is final.
+        let res = sqlx::query(
+            "DELETE FROM skill_blobs b \
+             WHERE b.id = ANY($1) \
+               AND NOT EXISTS (SELECT 1 FROM skills s WHERE s.blob_id = b.id AND s.tenant_id = b.tenant_id) \
+               AND NOT EXISTS (SELECT 1 FROM run_skills rs WHERE rs.blob_id = b.id AND rs.tenant_id = b.tenant_id)",
+        )
+        .bind(&candidates)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(res.rows_affected())
     }
 }

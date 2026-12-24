@@ -190,6 +190,53 @@ async fn skill_crud_rbac_bounds_snapshot_and_prune(pool: PgPool) {
     assert_eq!(pruned_orphan, 1);
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn saving_a_skill_survives_a_concurrent_prune_of_its_blob(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let admin = test_auth(&store, TenantRole::Owner).await;
+    let now = Utc.with_ymd_and_hms(2026, 7, 28, 12, 0, 0).unwrap();
+    let req = CreateSkillRequest {
+        markdown: SKILL_MD.to_owned(),
+    };
+    let orphaned = store.create_skill(&admin, &req, now).await.unwrap();
+    store.delete_skill(&admin, orphaned.id, now).await.unwrap();
+
+    // Pause the save after it picked the blob and before it references it.
+    let mut pause = store.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE skills IN SHARE MODE")
+        .execute(&mut *pause)
+        .await
+        .unwrap();
+    let prune_while_save_is_paused = async {
+        loop {
+            let paused: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            if paused {
+                break;
+            }
+        }
+        let pruned = store.prune_skill_blobs(500).await;
+        pause.commit().await.unwrap();
+        pruned
+    };
+    let (saved, pruned) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            store.create_skill(&admin, &req, now),
+            prune_while_save_is_paused
+        )
+    })
+    .await
+    .expect("the prune must not wait for the save");
+
+    assert_eq!(saved.unwrap().blob_id, orphaned.blob_id);
+    assert_eq!(pruned.unwrap(), 0);
+}
+
 const SKILLED_WF: &str = "version: \"1\"\nname: skilled\ndefault_max_output_bytes: 1048576\nstart_at: Plan\nstates:\n  Plan:\n    type: task\n    action:\n      kind: omp_yolo\n      model: \"anthropic/claude-sonnet-4-5\"\n      prompt: \"plan\"\n      skills: [\"demo-skill\"]\n    end: true\n";
 
 #[sqlx::test(migrations = "./migrations")]
