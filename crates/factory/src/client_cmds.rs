@@ -29,8 +29,8 @@ pub(crate) struct RunCmdArgs {
     /// workflow runs.
     #[arg(long)]
     pub repository: Option<Uuid>,
-    /// Commit SHA, `refs/...` ref, or (for a local --repo) any git revision
-    /// such as HEAD, a branch/tag or short SHA — resolved to a full SHA before submitting.
+    /// Commit SHA, HEAD, `refs/...` ref, or (for a local --repo) any git revision
+    /// such as a branch/tag or short SHA — resolved to a full SHA before submitting.
     #[arg(long)]
     pub base_commit: String,
     #[arg(long)]
@@ -304,13 +304,13 @@ fn resolve_base_commit(repo: &str, base_commit: &str) -> Result<String> {
     };
     let repo_path = Path::new(repo_str);
     if !repo_path.is_dir() {
-        if base_commit.starts_with("refs/") {
+        if base_commit == "HEAD" || base_commit.starts_with("refs/") {
             return resolve_remote_ref(repo, base_commit);
         }
         anyhow::bail!(
-            "--base-commit `{base_commit}` is not a full SHA or `refs/...` ref and \
+            "--base-commit `{base_commit}` is not a full SHA, HEAD or `refs/...` ref and \
              repo `{repo}` is not a local directory to resolve it in; \
-             pass a full commit SHA or a `refs/...` ref"
+             pass a full commit SHA, HEAD or a `refs/...` ref"
         );
     }
     let rev = format!("{base_commit}^{{commit}}");
@@ -410,7 +410,7 @@ mod tests {
             sha
         );
         assert!(
-            resolve_base_commit("https://example.com/repo.git", "HEAD").is_err(),
+            resolve_base_commit("https://example.com/repo.git", "main").is_err(),
             "symbolic rev for a remote repo must fail fast, not reach the API as 422"
         );
     }
@@ -442,6 +442,8 @@ mod tests {
         let file_url = format!("file://{}", dir.path().display());
         let sha = resolve_base_commit(&file_url, "HEAD").unwrap();
         assert_eq!(sha.len(), 40);
+        // HEAD is also what `ls-remote` reports for a remote repository.
+        assert_eq!(resolve_remote_ref(&file_url, "HEAD").unwrap(), sha);
         // An annotated tag resolves to its commit, not the tag object.
         git(dir.path(), &["tag", "-a", "v1", "-m", "v1"]);
         assert_eq!(resolve_remote_ref(&file_url, "refs/tags/v1").unwrap(), sha);
