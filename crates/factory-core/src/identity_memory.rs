@@ -343,6 +343,7 @@ impl IdentityStore for InMemoryIdentityStore {
                 reason: "not a tenant member".to_owned(),
             });
         }
+        let expires_at = new_session.expires_at.min(old.expires_at);
         if let Some(rec) = inner.sessions.get_mut(old_token_sha256.as_str()) {
             rec.revoked_at = Some(now);
         }
@@ -352,7 +353,7 @@ impl IdentityStore for InMemoryIdentityStore {
                 user_id: new_session.user_id,
                 tenant_id: new_session.tenant_id,
                 kind: new_session.kind,
-                expires_at: new_session.expires_at,
+                expires_at,
                 revoked_at: None,
                 created_at: new_session.created_at,
             },

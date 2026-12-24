@@ -108,10 +108,42 @@ async fn pg_identity_sync_session_and_grant(pool: PgPool) {
             .unwrap()
             .is_none()
     );
-    store.revoke_session(&token_hash, now).await.unwrap();
+    // Rotation caps the requested expiry at the old session's (#188).
+    let later = now + Duration::hours(11);
+    let rotated_hash = Sha256Hex::digest_bytes(b"cli-token-2");
+    store
+        .rotate_session(
+            &token_hash,
+            &NewSession {
+                token_sha256: rotated_hash.clone(),
+                user_id: outcome.user_id,
+                tenant_id: outcome.personal_tenant_id,
+                kind: SessionKind::Cli,
+                expires_at: later + Duration::hours(12),
+                created_at: later,
+            },
+            later,
+        )
+        .await
+        .unwrap();
+    let rotated = store
+        .resolve_session(&rotated_hash, later)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rotated.expires_at, now + Duration::hours(12));
     assert!(
         store
-            .resolve_session(&token_hash, now)
+            .resolve_session(&token_hash, later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    store.revoke_session(&rotated_hash, now).await.unwrap();
+    assert!(
+        store
+            .resolve_session(&rotated_hash, now)
             .await
             .unwrap()
             .is_none()

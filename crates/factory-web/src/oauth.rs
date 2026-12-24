@@ -484,7 +484,8 @@ pub struct TenantSwitchForm {
 /// their tenants (Bearer CLI or browser cookie). Browser callers must present
 /// the session-bound `X-CSRF-Token` and receive the rotated session solely
 /// via `Set-Cookie` (never in the JSON body, which would defeat `HttpOnly`);
-/// the raw token is returned in JSON only for `SessionKind::Cli`.
+/// the raw token is returned in JSON only for `SessionKind::Cli`. The rotated
+/// session keeps the original expiry: only a login starts a new lifetime.
 pub async fn tenant_switch(
     State(auth): State<AuthState>,
     peer: MaybeConnectInfo,
@@ -531,8 +532,9 @@ pub async fn tenant_switch(
         }
     }
     let now = auth.clock.now();
-    let Some(expires_at) = session_expiry(now) else {
-        return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    // Negative once the session has expired since it was authenticated above.
+    let Ok(expires_in) = u32::try_from((record.expires_at - now).num_seconds()) else {
+        return device_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     let raw_token = mint_session_id();
     let new_session = NewSession {
@@ -540,7 +542,7 @@ pub async fn tenant_switch(
         user_id: record.user_id,
         tenant_id: tenant.tenant_id,
         kind: record.kind,
-        expires_at,
+        expires_at: record.expires_at,
         created_at: now,
     };
     if let Err(err) = auth
@@ -557,7 +559,7 @@ pub async fn tenant_switch(
     }
     let mut body = serde_json::json!({
         "tenant_slug": tenant.slug,
-        "expires_in": SESSION_MAX_AGE_SECS,
+        "expires_in": expires_in,
     });
     if record.kind == SessionKind::Cli
         && let Some(object) = body.as_object_mut()
@@ -575,7 +577,7 @@ pub async fn tenant_switch(
                 &raw_token,
                 auth.origin_policy()
                     .request_is_https(&headers, connect_peer(peer)),
-                Some(SESSION_MAX_AGE_SECS),
+                Some(expires_in),
             ),
         );
     }

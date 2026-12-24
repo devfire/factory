@@ -181,8 +181,8 @@ impl IdentityStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let old_user: Option<Uuid> = sqlx::query_scalar(
-            "SELECT user_id FROM sessions \
+        let old: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT user_id, expires_at FROM sessions \
              WHERE token_sha256 = $1 AND revoked_at IS NULL AND expires_at > $2 \
              FOR UPDATE",
         )
@@ -191,7 +191,7 @@ impl IdentityStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        let Some(old_user_id) = old_user else {
+        let Some((old_user_id, old_expires_at)) = old else {
             return Err(StoreError::Forbidden {
                 reason: "session not found".to_owned(),
             });
@@ -221,7 +221,9 @@ impl IdentityStore for PgStore {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
-        insert_session(&mut tx, new_session).await?;
+        let mut capped = new_session.clone();
+        capped.expires_at = capped.expires_at.min(old_expires_at);
+        insert_session(&mut tx, &capped).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }

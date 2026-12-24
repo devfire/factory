@@ -363,6 +363,10 @@ pub trait IdentityStore: Send + Sync + 'static {
 
     /// Rotates a session to another tenant of the same user: verifies the
     /// membership, revokes `old`, inserts `new`. Errors if not a member.
+    ///
+    /// The new session never outlives the old one: its expiry is capped at the
+    /// old session's, so rotation cannot stand in for a login (which is what
+    /// re-syncs memberships).
     async fn rotate_session(
         &self,
         old_token_sha256: &Sha256Hex,

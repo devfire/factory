@@ -150,7 +150,8 @@ oauth_device_codes  (device_code_sha256 PK, user_code TEXT UNIQUE, user_id FK NU
   grant CLI below, which is DB-operator break-glass, not an HTTP path).
 - Active tenant lives on the server-side session row, never in a client-asserted header.
   Switching tenant rotates the session token and re-checks membership (UI switcher;
-  CLI: `factory tenant use <slug>`).
+  CLI: `factory tenant use <slug>`). The rotated session keeps the original expiry, so
+  switching never extends the 12h bound.
 - `ui_sessions` is replaced by `sessions` (drops `principal`/`api_key_sha256`).
 - Break-glass bootstrap for self-hosted upgrades: offline CLI
   (`factory tenant grant --tenant legacy --github-user-id <numeric-id> --role owner`,
