@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use chrono::{TimeZone, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::{AuthContext, TenantRole};
@@ -208,18 +210,7 @@ async fn saving_a_skill_survives_a_concurrent_prune_of_its_blob(pool: PgPool) {
         .await
         .unwrap();
     let prune_while_save_is_paused = async {
-        loop {
-            let paused: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
-            )
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-            if paused {
-                break;
-            }
-        }
+        common::wait_until_blocked(&store).await;
         let pruned = store.prune_skill_blobs(500).await;
         pause.commit().await.unwrap();
         pruned
@@ -235,6 +226,37 @@ async fn saving_a_skill_survives_a_concurrent_prune_of_its_blob(pool: PgPool) {
 
     assert_eq!(saved.unwrap().blob_id, orphaned.blob_id);
     assert_eq!(pruned.unwrap(), 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_description_patch_keeps_a_concurrent_body_change(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let admin = test_auth(&store, TenantRole::Owner).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap();
+    let req = CreateSkillRequest {
+        markdown: SKILL_MD.to_owned(),
+    };
+    let skill = store.create_skill(&admin, &req, now).await.unwrap();
+
+    // Another admin's new body, written but not yet committed.
+    let mut other = store.pool().begin().await.unwrap();
+    sqlx::query("UPDATE skills SET body = 'new body' WHERE id = $1")
+        .bind(skill.id.as_uuid())
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let patch = PatchSkillRequest {
+        description: Some("new description".to_owned()),
+        markdown: None,
+    };
+    let (patched, ()) = tokio::join!(store.patch_skill(&admin, skill.id, &patch, now), async {
+        common::wait_until_blocked(&store).await;
+        other.commit().await.unwrap();
+    });
+
+    let patched = patched.unwrap();
+    assert_eq!(patched.body, "new body");
+    assert_eq!(patched.description, "new description");
 }
 
 const SKILLED_WF: &str = "version: \"1\"\nname: skilled\ndefault_max_output_bytes: 1048576\nstart_at: Plan\nstates:\n  Plan:\n    type: task\n    action:\n      kind: omp_yolo\n      model: \"anthropic/claude-sonnet-4-5\"\n      prompt: \"plan\"\n      skills: [\"demo-skill\"]\n    end: true\n";

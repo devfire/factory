@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Duration, TimeZone, Utc};
@@ -15,8 +17,8 @@ use factory_core::model::{
 };
 use factory_core::ports::RunControlStore;
 use factory_core::repository::{
-    ForgeConnectRequest, NewRepository, Repository, RepositorySettings, RepositoryStore, RunAccess,
-    WorkflowPolicy,
+    ForgeConnectRequest, NewRepository, Repository, RepositorySettings, RepositorySettingsPatch,
+    RepositoryStore, RunAccess, WorkflowPolicy,
 };
 use factory_store_pg::PgStore;
 use secrecy::SecretString;
@@ -218,18 +220,18 @@ async fn repository_policy_governs_new_runs(pool: PgPool) {
         ..alice.clone()
     };
 
-    let settings = RepositorySettings {
-        default_workflow_id: None,
-        environment: BTreeMap::from([("REGION".to_owned(), "eu".to_owned())]),
-        limits: LimitCeiling {
+    let environment = BTreeMap::from([("REGION".to_owned(), "eu".to_owned())]);
+    let admins_only = RepositorySettingsPatch {
+        environment: Some(environment.clone()),
+        limits: Some(LimitCeiling {
             max_cost_usd: Some(CostUsd::try_from_micros(1_000_000).unwrap()),
             ..LimitCeiling::default()
-        },
-        run_access: RunAccess::Admins,
-        workflow_policy: WorkflowPolicy::Any,
+        }),
+        run_access: Some(RunAccess::Admins),
+        ..RepositorySettingsPatch::default()
     };
     store
-        .update_repository(&alice, repository.id, &settings, now())
+        .update_repository(&alice, repository.id, admins_only, now())
         .await
         .unwrap();
 
@@ -243,16 +245,16 @@ async fn repository_policy_governs_new_runs(pool: PgPool) {
     assert_eq!(run.repository_id, Some(repository.id));
     assert_eq!(run.repo_url, repository.clone_url);
     assert_eq!(run.requested_by, "user-1");
-    assert_eq!(run.environment, settings.environment);
+    assert_eq!(run.environment, environment);
     assert_eq!(run.limits.max_cost_usd().as_micros(), 1_000_000);
 
-    let saved_only = RepositorySettings {
-        run_access: RunAccess::Members,
-        workflow_policy: WorkflowPolicy::SavedOnly,
-        ..settings.clone()
+    let saved_only = RepositorySettingsPatch {
+        run_access: Some(RunAccess::Members),
+        workflow_policy: Some(WorkflowPolicy::SavedOnly),
+        ..RepositorySettingsPatch::default()
     };
     store
-        .update_repository(&alice, repository.id, &saved_only, now())
+        .update_repository(&alice, repository.id, saved_only, now())
         .await
         .unwrap();
     assert!(matches!(
@@ -268,16 +270,58 @@ async fn repository_policy_governs_new_runs(pool: PgPool) {
 
     // Run access can name only members of the tenant.
     let stranger = owner(&store, "2").await;
-    let outsiders = RepositorySettings {
-        run_access: RunAccess::Users(BTreeSet::from([stranger.user_id])),
-        ..settings
+    let outsiders = RepositorySettingsPatch {
+        run_access: Some(RunAccess::Users(BTreeSet::from([stranger.user_id]))),
+        ..RepositorySettingsPatch::default()
     };
     assert!(matches!(
         store
-            .update_repository(&alice, repository.id, &outsiders, now())
+            .update_repository(&alice, repository.id, outsiders, now())
             .await,
         Err(StoreError::InvalidRepositoryRequest { .. })
     ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_settings_patch_keeps_a_concurrent_access_change(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let alice = owner(&store, "1").await;
+    let repository = register(&store, &alice, 1).await;
+
+    // Another admin's restriction, written but not yet committed.
+    let mut other = store.pool().begin().await.unwrap();
+    sqlx::query("UPDATE repositories SET run_access = 'users' WHERE id = $1")
+        .bind(repository.id.as_uuid())
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO repository_run_users (tenant_id, repository_id, user_id) VALUES ($1, $2, $3)",
+    )
+    .bind(alice.tenant_id)
+    .bind(repository.id.as_uuid())
+    .bind(alice.user_id)
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    let patch = RepositorySettingsPatch {
+        workflow_policy: Some(WorkflowPolicy::SavedOnly),
+        ..RepositorySettingsPatch::default()
+    };
+    let (patched, ()) = tokio::join!(
+        store.update_repository(&alice, repository.id, patch, now()),
+        async {
+            common::wait_until_blocked(&store).await;
+            other.commit().await.unwrap();
+        }
+    );
+
+    let settings = patched.unwrap().settings;
+    assert_eq!(
+        settings.run_access,
+        RunAccess::Users(BTreeSet::from([alice.user_id]))
+    );
+    assert_eq!(settings.workflow_policy, WorkflowPolicy::SavedOnly);
 }
 
 #[sqlx::test(migrations = "./migrations")]

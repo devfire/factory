@@ -233,12 +233,14 @@ pub async fn update_repository(
     Path(repository_id): Path<Uuid>,
     ApiJson(body): ApiJson<UpdateRepositoryRequest>,
 ) -> Result<Json<RepositoryResponse>, ApiError> {
-    let id = RepositoryId::from_uuid(repository_id);
-    let current = state.repository_store.get_repository(&auth, id).await?;
-    let settings = body.apply(current.settings)?;
     let updated = state
         .repository_store
-        .update_repository(&auth, id, &settings, state.clock.now())
+        .update_repository(
+            &auth,
+            RepositoryId::from_uuid(repository_id),
+            body.into_patch()?,
+            state.clock.now(),
+        )
         .await?;
     Ok(Json(updated.into()))
 }

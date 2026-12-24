@@ -7,7 +7,8 @@ use factory_core::forge::ForgeAccountType;
 use factory_core::ids::{ForgeConnectionId, WorkflowId};
 use factory_core::model::{CostUsd, LimitCeiling, RunLimits};
 use factory_core::repository::{
-    ForgeConnection, Repository, RepositorySettings, RunAccess, WorkflowPolicy,
+    ForgeConnection, Repository, RepositorySettings, RepositorySettingsPatch, RunAccess,
+    WorkflowPolicy,
 };
 use factory_dsl::{MAX_ENV_VARS, is_valid_env_name, is_valid_env_value};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -266,15 +267,12 @@ const fn workflow_policy(dto: WorkflowPolicyDto) -> WorkflowPolicy {
 }
 
 impl UpdateRepositoryRequest {
-    /// Applies the patch to the current settings.
+    /// Validates the requested changes.
     ///
     /// # Errors
     ///
     /// Returns [`ValidationError`] for invalid environment, limits or access.
-    pub fn apply(
-        self,
-        mut settings: RepositorySettings,
-    ) -> Result<RepositorySettings, ValidationError> {
+    pub fn into_patch(self) -> Result<RepositorySettingsPatch, ValidationError> {
         let Self {
             default_workflow_id,
             environment,
@@ -282,22 +280,13 @@ impl UpdateRepositoryRequest {
             run_access: access,
             workflow_policy: policy,
         } = self;
-        if let Some(id) = default_workflow_id {
-            settings.default_workflow_id = id.map(WorkflowId::from_uuid);
-        }
-        if let Some(environment) = environment {
-            settings.environment = validate_environment(environment)?;
-        }
-        if let Some(limits) = limits {
-            settings.limits = validate_ceiling(&limits)?;
-        }
-        if let Some(access) = access {
-            settings.run_access = run_access(access)?;
-        }
-        if let Some(policy) = policy {
-            settings.workflow_policy = workflow_policy(policy);
-        }
-        Ok(settings)
+        Ok(RepositorySettingsPatch {
+            default_workflow_id: default_workflow_id.map(|id| id.map(WorkflowId::from_uuid)),
+            environment: environment.map(validate_environment).transpose()?,
+            limits: limits.as_ref().map(validate_ceiling).transpose()?,
+            run_access: access.map(run_access).transpose()?,
+            workflow_policy: policy.map(workflow_policy),
+        })
     }
 }
 
@@ -311,7 +300,7 @@ impl CreateRepositoryRequest {
         self,
     ) -> Result<(ForgeConnectionId, String, RepositorySettings), ValidationError> {
         validate_forge_name(&self.name, "name")?;
-        let patch = UpdateRepositoryRequest {
+        let request = UpdateRepositoryRequest {
             default_workflow_id: Some(self.default_workflow_id),
             environment: Some(self.environment),
             limits: self.limits,
@@ -321,7 +310,7 @@ impl CreateRepositoryRequest {
         Ok((
             ForgeConnectionId::from_uuid(self.connection_id),
             self.name,
-            patch.apply(RepositorySettings::default())?,
+            request.into_patch()?.apply(RepositorySettings::default()),
         ))
     }
 }

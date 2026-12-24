@@ -12,7 +12,7 @@ use factory_core::ids::{ForgeConnectionId, RepositoryId, Sha256Hex, WorkflowId};
 use factory_core::model::LimitCeiling;
 use factory_core::repository::{
     ForgeConnectRequest, ForgeConnection, NewRepository, Repository, RepositorySettings,
-    RepositoryStore, RunAccess, WorkflowPolicy,
+    RepositorySettingsPatch, RepositoryStore, RunAccess, WorkflowPolicy,
 };
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{FromRow, Postgres, Transaction};
@@ -503,7 +503,7 @@ impl RepositoryStore for PgStore {
         &self,
         auth: &AuthContext,
         id: RepositoryId,
-        settings: &RepositorySettings,
+        patch: RepositorySettingsPatch,
         now: DateTime<Utc>,
     ) -> Result<Repository, StoreError> {
         auth.require_admin("updating repositories")?;
@@ -520,7 +520,11 @@ impl RepositoryStore for PgStore {
         if locked.is_none() {
             return Err(StoreError::RepositoryNotFound(id));
         }
-        write_references_tx(&mut tx, auth.tenant_id, id.as_uuid(), settings).await?;
+        // Read in a second statement: one that waited for the lock would still
+        // see the run users from before the update it waited for.
+        let current = lock_repository_tx(&mut tx, auth.tenant_id, id).await?;
+        let settings = patch.apply(current.settings);
+        write_references_tx(&mut tx, auth.tenant_id, id.as_uuid(), &settings).await?;
         sqlx::query(
             "UPDATE repositories SET default_workflow_id = $1, environment_json = $2, \
                     limits_json = $3, run_access = $4, workflow_policy = $5, updated_at = $6 \

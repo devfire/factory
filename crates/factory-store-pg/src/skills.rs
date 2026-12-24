@@ -141,14 +141,22 @@ impl SkillStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Skill, StoreError> {
         auth.require_admin("patching skills")?;
-        let existing = fetch_skill(&self.pool, auth.tenant_id, skill_id).await?;
-        let mut description = existing.description.clone();
-        let mut body = existing.body.clone();
-        let mut blob_id = existing.blob_id;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Locked until commit, so a concurrent patch of another field is kept.
+        let (name, mut description, mut body, mut blob_id): (String, String, String, Uuid) =
+            sqlx::query_as(
+                "SELECT name, description, body, blob_id FROM skills \
+                 WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(auth.tenant_id)
+            .bind(skill_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or(StoreError::SkillNotFound(skill_id))?;
         if let Some(markdown) = &req.markdown {
             let parsed = parse_skill_markdown(markdown)?;
-            if parsed.name != existing.name {
+            if parsed.name != name {
                 return Err(StoreError::InvalidSkill {
                     reason: "skill name is immutable".to_owned(),
                 });

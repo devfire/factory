@@ -82,6 +82,38 @@ impl Default for RepositorySettings {
     }
 }
 
+/// A change to some [`RepositorySettings`]; `None` leaves a field as it is.
+#[allow(clippy::option_option)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepositorySettingsPatch {
+    /// `Some(None)` removes the default workflow.
+    pub default_workflow_id: Option<Option<WorkflowId>>,
+    pub environment: Option<BTreeMap<String, String>>,
+    pub limits: Option<LimitCeiling>,
+    pub run_access: Option<RunAccess>,
+    pub workflow_policy: Option<WorkflowPolicy>,
+}
+
+impl RepositorySettingsPatch {
+    #[must_use]
+    pub fn apply(self, current: RepositorySettings) -> RepositorySettings {
+        let Self {
+            default_workflow_id,
+            environment,
+            limits,
+            run_access,
+            workflow_policy,
+        } = self;
+        RepositorySettings {
+            default_workflow_id: default_workflow_id.unwrap_or(current.default_workflow_id),
+            environment: environment.unwrap_or(current.environment),
+            limits: limits.unwrap_or(current.limits),
+            run_access: run_access.unwrap_or(current.run_access),
+            workflow_policy: workflow_policy.unwrap_or(current.workflow_policy),
+        }
+    }
+}
+
 /// A connected GitHub App installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgeConnection {
@@ -198,11 +230,13 @@ pub trait RepositoryStore: Send + Sync + 'static {
         id: RepositoryId,
     ) -> Result<Repository, StoreError>;
 
+    /// Applies `patch` atomically: a concurrent update of other settings is
+    /// kept.
     async fn update_repository(
         &self,
         auth: &AuthContext,
         id: RepositoryId,
-        settings: &RepositorySettings,
+        patch: RepositorySettingsPatch,
         now: DateTime<Utc>,
     ) -> Result<Repository, StoreError>;
 
