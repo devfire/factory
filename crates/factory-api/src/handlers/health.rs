@@ -8,7 +8,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::ApiState;
-use crate::dto::HealthResponse;
+use crate::dto::{HealthResponse, HealthStatusDto};
 use crate::error::{ApiError, ProblemDetails};
 
 const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -27,7 +27,7 @@ pub async fn healthz() -> (StatusCode, Json<HealthResponse>) {
     (
         StatusCode::OK,
         Json(HealthResponse {
-            status: "ok".to_owned(),
+            status: HealthStatusDto::Ok,
         }),
     )
 }
@@ -42,7 +42,7 @@ pub async fn readyz(State(state): State<ApiState>) -> Response {
         Ok(Ok(())) => (
             StatusCode::OK,
             Json(HealthResponse {
-                status: "ready".to_owned(),
+                status: HealthStatusDto::Ready,
             }),
         )
             .into_response(),

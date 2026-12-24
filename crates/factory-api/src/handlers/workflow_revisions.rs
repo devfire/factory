@@ -22,6 +22,7 @@ use crate::handlers::{
 #[into_params(parameter_in = Query)]
 pub struct ListRevisionsQuery {
     /// Maximum number of revisions to return (1..=200, default 50).
+    #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
 }
 
@@ -114,7 +115,7 @@ pub async fn create_workflow_revision(
     security(("bearer" = [])),
     params(
         ("workflow_id" = Uuid, Path, description = "Workflow UUID"),
-        ("revision" = u32, Path, description = "Revision number (>= 1)")
+        ("revision" = u32, Path, minimum = 1, description = "Revision number (>= 1)")
     ),
     responses(
         (status = 200, description = "Workflow revision", body = WorkflowRevisionResponse),

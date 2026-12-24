@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 
+/// Longest connection display name accepted.
+pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
+
 /// Deserializes `Option<Option<T>>` patch fields so that an explicit JSON
 /// `null` means "clear" (`Some(None)`) instead of collapsing to the
 /// absent-field outer `None` (the stock derive behavior).
@@ -47,11 +50,17 @@ pub struct LlmProviderResponse {
     /// Authorization never comes from the ref; tenant scope comes from auth + composite FKs.
     pub provider_ref: String,
     pub tenant_id: Uuid,
+    #[schema(
+        min_length = 1,
+        max_length = 64,
+        pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"
+    )]
     pub kind: String,
     pub display_name: String,
     pub key_label: Option<String>,
     pub account_label: Option<String>,
     /// Non-secret provider config; never carries secret material by construction.
+    #[schema(value_type = Object)]
     pub config_json: serde_json::Value,
     pub has_secret: bool,
     pub provider_expires_at: Option<DateTime<Utc>>,
@@ -102,7 +111,9 @@ pub struct LlmProviderListResponse {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchLlmProviderRequest {
+    /// At most 128 bytes, not blank.
     #[serde(default)]
+    #[schema(min_length = 1, max_length = 128)]
     pub display_name: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -119,26 +130,35 @@ pub struct PatchLlmProviderRequest {
         deserialize_with = "deserialize_double_option",
         skip_serializing_if = "Option::is_none"
     )]
+    #[schema(value_type = Option<i64>, minimum = 0)]
     pub spend_ceiling_micros_usd: Option<Option<i64>>,
     /// Non-secret federation config replacement (validated per kind enrollment).
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     pub config_json: Option<serde_json::Value>,
 }
 
 impl PatchLlmProviderRequest {
     pub(crate) fn into_domain(self) -> Result<LlmProviderPatch, ApiError> {
         if let Some(name) = &self.display_name
-            && (name.trim().is_empty() || name.len() > 128)
+            && (name.trim().is_empty() || name.len() > MAX_DISPLAY_NAME_BYTES)
         {
-            return Err(ApiError::unprocessable(
-                "display_name must be 1..=128 bytes".to_owned(),
-            ));
+            return Err(ApiError::unprocessable(format!(
+                "display_name must be 1..={MAX_DISPLAY_NAME_BYTES} bytes"
+            )));
         }
         if let Some(name) = &self.display_name
             && name.contains('\0')
         {
             return Err(ApiError::unprocessable(
                 "display_name must not contain NUL bytes".to_owned(),
+            ));
+        }
+        if let Some(config) = &self.config_json
+            && !config.is_object()
+        {
+            return Err(ApiError::unprocessable(
+                "config_json must be a JSON object".to_owned(),
             ));
         }
         if let Some(config) = &self.config_json
@@ -179,6 +199,11 @@ pub struct DisconnectLlmProviderResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct LlmProviderBindingResponse {
     pub llm_provider_id: Uuid,
+    #[schema(
+        min_length = 1,
+        max_length = 64,
+        pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"
+    )]
     pub kind: String,
 }
 
@@ -203,7 +228,7 @@ pub struct WorkflowLlmBindingsResponse {
 #[serde(deny_unknown_fields)]
 pub struct ReplaceWorkflowLlmBindingsRequest {
     /// Connection ids to bind, at most 64.
-    #[schema(value_type = Vec<Uuid>, max_length = 64)]
+    #[schema(max_items = 64)]
     pub llm_provider_ids: Vec<Uuid>,
 }
 
@@ -223,8 +248,13 @@ impl ReplaceWorkflowLlmBindingsRequest {
 #[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollLlmProviderRequest {
+    /// At most 128 bytes, not blank.
     #[serde(default)]
+    #[schema(min_length = 1, max_length = 128)]
     pub display_name: Option<String>,
+    /// Kind-specific settings. For `bedrock`: `{"role_arn", "region"}`;
+    /// `external_id` is server-generated and must not be supplied.
+    #[schema(value_type = Object)]
     pub config: serde_json::Value,
 }
 

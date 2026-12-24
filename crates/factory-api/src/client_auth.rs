@@ -313,7 +313,7 @@ mod tests {
                     workflow_sha256: "b".repeat(64),
                 },
                 prompt: "Approve plan?".to_owned(),
-                status: "pending".to_owned(),
+                status: crate::dto::ApprovalStatusDto::Pending,
                 reviewer: None,
                 feedback: None,
                 created_at: Utc::now(),

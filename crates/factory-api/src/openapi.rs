@@ -2,8 +2,8 @@ use utoipa::openapi::header::HeaderBuilder;
 use utoipa::openapi::path::Operation;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::openapi::{
-    Content, KnownFormat, ObjectBuilder, Ref, RefOr, Response, ResponseBuilder, Schema,
-    SchemaFormat, Type,
+    Content, KnownFormat, ObjectBuilder, OneOfBuilder, Ref, RefOr, Response, ResponseBuilder,
+    Schema, SchemaFormat, Type, schema::AdditionalProperties,
 };
 use utoipa::{Modify, OpenApi, PartialSchema, ToSchema};
 
@@ -25,6 +25,10 @@ use crate::dto::{
     WorkflowLayoutDto, WorkflowListResponse, WorkflowLlmBindingsResponse,
     WorkflowMcpBindingsResponse, WorkflowResponse, WorkflowRevisionListResponse,
     WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
+};
+use crate::dto::{
+    ApprovalStatusDto, HealthStatusDto, IdempotencyPolicyDto, McpAuthModeDto, McpAuthStatusDto,
+    McpTransportDto, MembershipAuditListResponse, TaskStatusDto, TenantRoleDto,
 };
 use crate::dto::{
     AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAccountTypeDto,
@@ -68,6 +72,46 @@ impl PartialSchema for BinaryBody {
 }
 
 impl ToSchema for BinaryBody {}
+
+/// Documents a task log id: `input`, `output`, or an artifact UUID.
+pub(crate) struct TaskLogId;
+
+impl PartialSchema for TaskLogId {
+    fn schema() -> RefOr<Schema> {
+        OneOfBuilder::new()
+            .item(
+                ObjectBuilder::new()
+                    .schema_type(Type::String)
+                    .enum_values(Some(["input", "output"])),
+            )
+            .item(
+                ObjectBuilder::new()
+                    .schema_type(Type::String)
+                    .format(Some(SchemaFormat::KnownFormat(KnownFormat::Uuid))),
+            )
+            .into()
+    }
+}
+
+impl ToSchema for TaskLogId {}
+
+/// Closes the variants of tagged request unions, which `utoipa` leaves open
+/// despite `#[serde(deny_unknown_fields)]`.
+fn close_tagged_unions(openapi: &mut utoipa::openapi::OpenApi) {
+    let Some(components) = openapi.components.as_mut() else {
+        return;
+    };
+    for name in [DecideApprovalApiRequest::name(), RunAccessDto::name()] {
+        if let Some(RefOr::T(Schema::OneOf(union))) = components.schemas.get_mut(name.as_ref()) {
+            for variant in &mut union.items {
+                if let RefOr::T(Schema::Object(object)) = variant {
+                    object.additional_properties =
+                        Some(Box::new(AdditionalProperties::FreeForm(false)));
+                }
+            }
+        }
+    }
+}
 
 /// Which `/v1/*` operations a [`SharedResponse`] applies to.
 #[derive(Clone, Copy)]
@@ -132,9 +176,10 @@ const SHARED_RESPONSES: [SharedResponse; 7] = [
 
 const LOAD_SHED_RETRY: &str = "Seconds to wait when the server shed the request under load";
 
-/// Documents what extractors, middleware and `ApiError` do to every response, so handler
+/// Finishes the generated document. Documents what extractors, middleware and `ApiError` do to every response, so handler
 /// annotations list only their own outcomes and cannot drift from the shared behaviour.
 pub(crate) fn document_shared_responses(openapi: &mut utoipa::openapi::OpenApi) {
+    close_tagged_unions(openapi);
     for (path, item) in &mut openapi.paths.paths {
         let operations = [
             &mut item.get,
@@ -321,6 +366,15 @@ fn add_retry_after(response: &mut Response, description: &str) {
         MeResponse,
         RevokeSessionsResponse,
         MembershipAuditEventResponse,
+        MembershipAuditListResponse,
+        TaskStatusDto,
+        IdempotencyPolicyDto,
+        ApprovalStatusDto,
+        TenantRoleDto,
+        McpTransportDto,
+        McpAuthModeDto,
+        McpAuthStatusDto,
+        HealthStatusDto,
         McpServerResponse,
         McpOAuthMetadataResponse,
         McpServerListResponse,

@@ -13,10 +13,10 @@ pub const MAX_WORKFLOW_LAYOUT_BYTES: usize = 32 * 1024;
 /// Maximum rows returned by workflow/revision list queries.
 pub const MAX_WORKFLOWS_PAGE_QUERY: u32 = 200;
 
-const MIN_COORD: f64 = -100_000.0;
-const MAX_COORD: f64 = 100_000.0;
-const MIN_ZOOM: f64 = 0.1;
-const MAX_ZOOM: f64 = 4.0;
+pub const MIN_COORD: f64 = -100_000.0;
+pub const MAX_COORD: f64 = 100_000.0;
+pub const MIN_ZOOM: f64 = 0.1;
+pub const MAX_ZOOM: f64 = 4.0;
 
 /// 2D canvas coordinates for a single workflow state node.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

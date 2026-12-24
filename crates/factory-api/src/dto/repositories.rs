@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{RunLimitsApiDto, ValidationError};
+use super::{RunLimitsApiDto, ValidationError, schema};
 
 /// Longest GitHub account or repository name accepted.
 pub const MAX_FORGE_NAME_BYTES: usize = 100;
@@ -110,9 +110,13 @@ pub struct ForgeConnectionListResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunAccessDto {
-    Members,
-    Admins,
-    Users { user_ids: BTreeSet<Uuid> },
+    // Braces, not unit variants: serde ignores unknown fields on those.
+    Members {},
+    Admins {},
+    Users {
+        #[schema(max_items = 200)]
+        user_ids: BTreeSet<Uuid>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -134,6 +138,7 @@ pub struct CreateRepositoryRequest {
     pub default_workflow_id: Option<Uuid>,
     /// Non-secret environment for `command` steps.
     #[serde(default)]
+    #[schema(schema_with = schema::environment)]
     pub environment: BTreeMap<String, String>,
     /// Ceiling on every run's budgets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +174,7 @@ pub struct UpdateRepositoryRequest {
     #[schema(value_type = Option<Uuid>)]
     pub default_workflow_id: Option<Option<Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::optional_environment)]
     pub environment: Option<BTreeMap<String, String>>,
     /// Replaces the whole ceiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,8 +252,8 @@ fn validate_ceiling(dto: &RunLimitsApiDto) -> Result<LimitCeiling, ValidationErr
 
 fn run_access(dto: RunAccessDto) -> Result<RunAccess, ValidationError> {
     Ok(match dto {
-        RunAccessDto::Members => RunAccess::Members,
-        RunAccessDto::Admins => RunAccess::Admins,
+        RunAccessDto::Members {} => RunAccess::Members,
+        RunAccessDto::Admins {} => RunAccess::Admins,
         RunAccessDto::Users { user_ids } => {
             if user_ids.len() > MAX_RUN_ACCESS_USERS {
                 return Err(ValidationError::Invalid(format!(
@@ -370,8 +376,8 @@ impl From<Repository> for RepositoryResponse {
                 max_wall_clock_seconds: limits.max_wall_clock_seconds,
             },
             run_access: match run_access {
-                RunAccess::Members => RunAccessDto::Members,
-                RunAccess::Admins => RunAccessDto::Admins,
+                RunAccess::Members => RunAccessDto::Members {},
+                RunAccess::Admins => RunAccessDto::Admins {},
                 RunAccess::Users(user_ids) => RunAccessDto::Users { user_ids },
             },
             workflow_policy: match workflow_policy {

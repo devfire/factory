@@ -26,6 +26,7 @@ pub struct ListWorkflowsQuery {
     /// Optional exact workflow name filter (matches active workflows only).
     pub name: Option<String>,
     /// Maximum number of workflows to return (1..=200, default 50).
+    #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
 }
 

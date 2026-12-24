@@ -8,6 +8,7 @@ use thiserror::Error;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::schema;
 use super::workflows::resolve_run_workflow_source;
 
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -44,6 +45,8 @@ pub enum ValidationError {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateWorkflowApiRequest {
+    /// At most 65536 bytes.
+    #[schema(min_length = 1, max_length = 65_536)]
     pub workflow_yaml: String,
 }
 
@@ -51,15 +54,28 @@ pub struct ValidateWorkflowApiRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunLimitsApiDto {
+    #[schema(minimum = 1, maximum = 1000)]
     pub max_transitions: Option<u32>,
+    #[schema(minimum = 1, maximum = 200)]
     pub max_agent_invocations: Option<u32>,
+    #[schema(minimum = 0, maximum = 50)]
     pub max_repair_iterations: Option<u32>,
+    #[schema(minimum = 1, maximum = 10_000_000_000_i64)]
     pub max_cost_micros_usd: Option<i64>,
+    #[schema(minimum = 1, maximum = 86_400)]
     pub max_active_seconds: Option<u64>,
+    #[schema(minimum = 1, maximum = 2_592_000)]
     pub max_wall_clock_seconds: Option<u64>,
 }
 
 /// Request body for `POST /v1/runs`.
+///
+/// Target: exactly one of `repository_id` and `repo_url`.
+///
+/// Workflow, one of:
+/// - saved: `workflow_id`, optionally `workflow_revision`;
+/// - inline: `workflow_yaml`, optionally `workflow_name`;
+/// - the repository's default: none of those four fields, with `repository_id`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRunApiRequest {
@@ -71,30 +87,42 @@ pub struct CreateRunApiRequest {
     pub repository_id: Option<Uuid>,
     /// Bare repository URL, reached without any forge credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min_length = 1, max_length = 2048)]
     pub repo_url: Option<String>,
+    /// Full commit ID; refs are rejected.
+    #[schema(pattern = "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")]
     pub base_commit_sha: String,
+    /// At most 65536 bytes, not blank.
+    #[schema(min_length = 1, max_length = 65_536)]
     pub prompt: String,
     /// Saved workflow ID (mutually exclusive with `workflow_name` + `workflow_yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_id: Option<Uuid>,
     /// Optional revision number when `workflow_id` is set (defaults to latest revision).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
     pub workflow_revision: Option<u32>,
     /// Inline workflow name (optional when `workflow_yaml` is set; derived from the YAML
     /// `name:` field when omitted, must match it when supplied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min_length = 1, max_length = 128)]
     pub workflow_name: Option<String>,
-    /// Inline workflow definition YAML (required when `workflow_id` is unset).
+    /// Inline workflow definition YAML, at most 65536 bytes. Omit together
+    /// with `workflow_id` to run the repository's default workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min_length = 1, max_length = 65_536)]
     pub workflow_yaml: Option<String>,
     /// Tenant LLM provider connections for an **inline** run (issue #52).
     /// Rejected on saved-workflow runs; validated same-tenant, ≤1 per kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(max_items = 64)]
     pub llm_provider_ids: Vec<Uuid>,
     /// Tenant MCP servers for an **inline** run (admin-gated in store).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(max_items = 64)]
     pub mcp_server_ids: Vec<Uuid>,
     #[serde(default)]
+    #[schema(schema_with = schema::verify_command)]
     pub verify_command: Vec<String>,
     #[serde(default)]
     pub limits: Option<RunLimitsApiDto>,
@@ -265,12 +293,16 @@ pub enum DecideApprovalApiRequest {
     Approve {
         /// Approval whose plan was reviewed, from `GET /v1/runs/{run_id}/plan`.
         approval_id: Uuid,
+        /// At most 16384 bytes.
         #[serde(default)]
+        #[schema(max_length = 16_384)]
         comment: Option<String>,
     },
     Reject {
         /// Approval whose plan was reviewed, from `GET /v1/runs/{run_id}/plan`.
         approval_id: Uuid,
+        /// At most 16384 bytes, not blank.
+        #[schema(min_length = 1, max_length = 16_384)]
         feedback: String,
     },
 }

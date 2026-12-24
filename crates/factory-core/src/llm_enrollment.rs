@@ -44,13 +44,16 @@ impl From<LlmProviderKind> for String {
 impl LlmProviderKind {
     pub const OPENROUTER: &'static str = "openrouter";
     pub const BEDROCK: &'static str = "bedrock";
+    pub const MAX_LEN: usize = 64;
+    /// The shape [`Self::parse`] accepts, as a regular expression.
+    pub const PATTERN: &'static str = "^[a-z0-9][a-z0-9_-]{0,63}$";
 
     /// # Errors
     /// Returns [`LlmLoginError::InvalidKind`] unless `raw` is 1–64 chars of
     /// `[a-z0-9_-]` starting alphanumeric.
     pub fn parse(raw: &str) -> Result<Self, LlmLoginError> {
         let valid = !raw.is_empty()
-            && raw.len() <= 64
+            && raw.len() <= Self::MAX_LEN
             && raw
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')

@@ -3,6 +3,7 @@ use axum::extract::{Extension, State};
 use axum::response::Response;
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
+use factory_core::mcp::MAX_MCP_SERVERS_PER_SET;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -23,6 +24,7 @@ use crate::handlers::{
 #[into_params(parameter_in = Query)]
 pub struct ListRunsQuery {
     /// Maximum number of runs to return (1..=200, default 50).
+    #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
 }
 
@@ -31,8 +33,10 @@ pub struct ListRunsQuery {
 #[into_params(parameter_in = Query)]
 pub struct ListEventsQuery {
     /// Return events with `seq > after_seq` (default 0).
+    #[param(minimum = 0)]
     pub after_seq: Option<i64>,
     /// Maximum number of events per page (1..=500, default 100).
+    #[param(minimum = 1, maximum = 500)]
     pub limit: Option<u32>,
 }
 
@@ -62,8 +66,10 @@ pub async fn create_run(
     IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateRunApiRequest>,
 ) -> Result<Response, ApiError> {
-    if body.mcp_server_ids.len() > 64 {
-        return Err(ApiError::unprocessable("mcp_server_ids exceeds max 64"));
+    if body.mcp_server_ids.len() > MAX_MCP_SERVERS_PER_SET {
+        return Err(ApiError::unprocessable(format!(
+            "mcp_server_ids exceeds max {MAX_MCP_SERVERS_PER_SET}"
+        )));
     }
     let domain_req = body.into_domain(state.config.allow_local_repos)?;
 

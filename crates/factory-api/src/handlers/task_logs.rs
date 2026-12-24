@@ -18,7 +18,7 @@ use crate::dto::{
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::artifacts::sanitize_disposition_filename;
 use crate::handlers::{ApiPath, ApiQuery};
-use crate::openapi::BinaryBody;
+use crate::openapi::{BinaryBody, TaskLogId};
 
 const HEADER_X_TOTAL_BYTES: HeaderName = HeaderName::from_static("x-total-bytes");
 const HEADER_X_OFFSET: HeaderName = HeaderName::from_static("x-offset");
@@ -32,6 +32,7 @@ pub struct DownloadTaskLogQuery {
     /// Byte offset to start reading from (default `0`). When omitted alongside `limit`, the complete log is returned.
     pub offset: Option<u64>,
     /// Maximum bytes to return in this page (`1..=1048576`, defaults to `65536` when `offset` is set).
+    #[param(minimum = 1, maximum = 1_048_576)]
     pub limit: Option<u64>,
 }
 
@@ -102,7 +103,7 @@ pub async fn list_task_logs(
     params(
         ("run_id" = Uuid, Path, description = "Workflow run UUID"),
         ("task_id" = Uuid, Path, description = "Workflow task UUID"),
-        ("log_id" = String, Path, description = "Log identifier (`input`, `output`, or task artifact UUID)"),
+        ("log_id" = inline(TaskLogId), Path, description = "Log identifier (`input`, `output`, or task artifact UUID)"),
         DownloadTaskLogQuery
     ),
     responses(
