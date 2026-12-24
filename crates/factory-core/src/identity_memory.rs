@@ -58,7 +58,11 @@ pub(crate) struct Inner {
     pub(crate) memberships: HashMap<(Uuid, Uuid), TenantRole>,
     /// Keys of `memberships` set by an operator grant rather than login sync.
     pub(crate) granted: HashSet<(Uuid, Uuid)>,
-    pub(crate) local_credentials: HashMap<String, (Uuid, String)>,
+    /// Keys of `memberships` whose role an administrator pinned.
+    pub(crate) overridden: HashSet<(Uuid, Uuid)>,
+    /// Memberships an administrator removed; sync does not recreate them.
+    pub(crate) removed: HashSet<(Uuid, Uuid)>,
+    pub(crate) local_credentials: HashMap<String, LocalCredential>,
     pub(crate) sessions: HashMap<String, SessionRec>,
     pub(crate) auth_requests: HashMap<String, (NewAuthRequest, DateTime<Utc>)>,
     pub(crate) device_codes: HashMap<String, DeviceRec>,
@@ -66,7 +70,37 @@ pub(crate) struct Inner {
     pub(crate) resolve_session_failures: usize,
 }
 
-fn push_audit(
+#[derive(Clone)]
+pub(crate) struct LocalCredential {
+    pub(crate) user_id: Uuid,
+    pub(crate) password_hash: String,
+    pub(crate) disabled: bool,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl Inner {
+    pub(crate) fn is_disabled(&self, user_id: Uuid) -> bool {
+        self.local_credentials
+            .values()
+            .any(|c| c.user_id == user_id && c.disabled)
+    }
+
+    /// Ends sessions and unredeemed device approvals of a user.
+    pub(crate) fn revoke_all_access(&mut self, user_id: Uuid, now: DateTime<Utc>) {
+        self.device_codes
+            .retain(|_, d| d.user_id != Some(user_id) || d.consumed_at.is_some());
+        for rec in self
+            .sessions
+            .values_mut()
+            .filter(|r| r.user_id == user_id && r.revoked_at.is_none())
+        {
+            rec.revoked_at = Some(now);
+        }
+    }
+}
+
+pub(crate) fn push_audit(
     inner: &mut Inner,
     tenant_id: Uuid,
     actor: Option<Uuid>,
@@ -217,6 +251,7 @@ impl IdentityStore for InMemoryIdentityStore {
             .collect();
         for t in stale {
             inner.memberships.remove(&(t, user_id));
+            inner.overridden.remove(&(t, user_id));
             // Revoke live sessions for removed tenants so re-adding the
             // user cannot resurrect previously orphaned tokens.
             for rec in inner
@@ -254,7 +289,11 @@ impl IdentityStore for InMemoryIdentityStore {
                 );
                 id
             };
-            if !inner.granted.contains(&(tenant_id, user_id)) {
+            let key = (tenant_id, user_id);
+            if !inner.granted.contains(&key)
+                && !inner.overridden.contains(&key)
+                && !inner.removed.contains(&key)
+            {
                 inner.memberships.insert((tenant_id, user_id), group.role);
             }
         }
@@ -291,7 +330,13 @@ impl IdentityStore for InMemoryIdentityStore {
             return Err(backend("injected resolve_session failure"));
         }
         let rec = match inner.sessions.get(token_sha256.as_str()) {
-            Some(r) if r.expires_at > now && r.revoked_at.is_none() => r.clone(),
+            Some(r)
+                if r.expires_at > now
+                    && r.revoked_at.is_none()
+                    && !inner.is_disabled(r.user_id) =>
+            {
+                r.clone()
+            }
             _ => return Ok(None),
         };
         let tenant = inner.tenants.get(&rec.tenant_id);
@@ -497,7 +542,7 @@ impl IdentityStore for InMemoryIdentityStore {
                     reason: "device code authorization is incomplete".to_owned(),
                 });
             };
-            if !inner.memberships.contains_key(&(tid, uid)) {
+            if !inner.memberships.contains_key(&(tid, uid)) || inner.is_disabled(uid) {
                 return Err(StoreError::Forbidden {
                     reason: "device code approver is not a tenant member".to_owned(),
                 });
@@ -574,6 +619,8 @@ impl IdentityStore for InMemoryIdentityStore {
         inner.logins.entry(user_id).or_default();
         inner.memberships.insert((tenant_id, user_id), role);
         inner.granted.insert((tenant_id, user_id));
+        inner.overridden.remove(&(tenant_id, user_id));
+        inner.removed.remove(&(tenant_id, user_id));
         push_audit(
             &mut inner,
             tenant_id,
@@ -668,20 +715,21 @@ impl IdentityStore for InMemoryIdentityStore {
             )
             .await?;
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
+        let created_at = inner
+            .local_credentials
+            .get(username)
+            .map_or(now, |c| c.created_at);
         inner.local_credentials.insert(
             username.to_owned(),
-            (outcome.user_id, password_hash.to_owned()),
+            LocalCredential {
+                user_id: outcome.user_id,
+                password_hash: password_hash.to_owned(),
+                disabled: false,
+                created_at,
+                updated_at: now,
+            },
         );
-        inner
-            .device_codes
-            .retain(|_, d| d.user_id != Some(outcome.user_id) || d.consumed_at.is_some());
-        for rec in inner
-            .sessions
-            .values_mut()
-            .filter(|r| r.user_id == outcome.user_id && r.revoked_at.is_none())
-        {
-            rec.revoked_at = Some(now);
-        }
+        inner.revoke_all_access(outcome.user_id, now);
         Ok(outcome)
     }
 
@@ -690,7 +738,8 @@ impl IdentityStore for InMemoryIdentityStore {
         Ok(inner
             .local_credentials
             .get(username)
-            .map(|(_, hash)| hash.clone()))
+            .filter(|c| !c.disabled)
+            .map(|c| c.password_hash.clone()))
     }
 
     async fn has_local_user(&self) -> Result<bool, StoreError> {
@@ -779,5 +828,6 @@ impl InMemoryIdentityStore {
     }
 }
 
+mod admin;
 #[cfg(test)]
 mod tests;

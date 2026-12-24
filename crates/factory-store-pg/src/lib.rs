@@ -5,6 +5,7 @@ mod db;
 mod events;
 mod failures;
 mod identity;
+mod identity_admin;
 mod identity_helpers;
 mod leases;
 mod llm_bindings;
