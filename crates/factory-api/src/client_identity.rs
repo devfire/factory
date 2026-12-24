@@ -8,9 +8,9 @@ use uuid::Uuid;
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::{
     AddTenantMemberRequest, ChangePasswordRequest, CreateLocalUserRequest, DeviceTokenResponse,
-    LocalTokenRequest, LocalUserListResponse, LocalUserResponse, RemoveTenantMemberResponse,
-    SetLocalPasswordRequest, TenantMemberListResponse, TenantMemberResponse, TenantRoleDto,
-    UpdateTenantMemberRequest,
+    LocalTokenRequest, LocalUserListResponse, LocalUserResponse, MembershipAuditListResponse,
+    RemoveTenantMemberResponse, RevokeSessionsResponse, SetLocalPasswordRequest,
+    TenantMemberListResponse, TenantMemberResponse, TenantRoleDto, UpdateTenantMemberRequest,
 };
 
 /// The path of a local account; only a valid username may enter a URL.
@@ -116,6 +116,40 @@ impl FactoryClient {
         let path = format!("v1/tenants/{tenant_id}/memberships/{user_id}");
         self.request_json::<(), _>(Method::DELETE, &path, None, None)
             .await
+    }
+
+    /// Signs a member out of every session via
+    /// `POST /v1/tenants/{tenant_id}/memberships/{user_id}/revoke-sessions`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::create_run`].
+    pub async fn revoke_user_sessions(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<RevokeSessionsResponse, ClientError> {
+        let path = format!("v1/tenants/{tenant_id}/memberships/{user_id}/revoke-sessions");
+        self.request_json::<(), _>(Method::POST, &path, None, None)
+            .await
+    }
+
+    /// Lists a tenant's newest membership audit events.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::create_run`].
+    pub async fn list_membership_audit(
+        &self,
+        tenant_id: Uuid,
+        limit: Option<u32>,
+    ) -> Result<MembershipAuditListResponse, ClientError> {
+        let mut url = self.join_url(&format!("v1/tenants/{tenant_id}/membership-audit"))?;
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        self.get_json_url(&url).await
     }
 
     /// Lists local accounts.

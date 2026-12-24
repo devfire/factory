@@ -6,7 +6,7 @@
 //! permissions the step needs. No forge token is configured on a worker, and
 //! the sandbox never sees one. A raw `repo_url` run gets no forge credential.
 
-use crate::ids::RunId;
+use crate::ids::{CommitSha, RunId};
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use std::fmt;
@@ -211,6 +211,8 @@ pub enum ForgeError {
     NotAdministrator,
     #[error("the installation cannot access that repository")]
     RepositoryNotAccessible,
+    #[error("no such ref in the repository")]
+    RefNotFound,
     #[error("GitHub authorization failed")]
     Authorization,
     #[error("forge API returned an unexpected response")]
@@ -282,6 +284,15 @@ pub trait ForgeConnectApi: fmt::Debug + Send + Sync + 'static {
         owner: &str,
         name: &str,
     ) -> Result<ForgeRepository, ForgeError>;
+
+    /// The commit `reference` (`HEAD`, a branch or tag name, `heads/...` or
+    /// `tags/...`) currently points at in `grant`'s repository, read with a
+    /// token limited to that repository.
+    async fn resolve_commit(
+        &self,
+        grant: &RepositoryGrant,
+        reference: &str,
+    ) -> Result<CommitSha, ForgeError>;
 }
 
 /// Replace every occurrence of `secret` in `text` (git errors notoriously

@@ -14,6 +14,7 @@ chrono.workspace = true
 command-fds.workspace = true
 axum.workspace = true
 factory-core.workspace = true
+factory-dsl.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true

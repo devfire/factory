@@ -16,8 +16,8 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::dto::{
     AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAuthorizationResponse,
-    ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse,
-    UpdateRepositoryRequest,
+    ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
+    UpdateRepositoryRequest, forge_git_ref,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::forge_connect;
@@ -198,6 +198,58 @@ pub async fn get_repository(
         .get_repository(&auth, RepositoryId::from_uuid(repository_id))
         .await?;
     Ok(Json(repository.into()))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ResolveRefQuery {
+    /// `HEAD`, a branch or tag name, `refs/heads/...` or `refs/tags/...`.
+    #[serde(rename = "ref")]
+    #[param(rename = "ref", min_length = 1, max_length = 255)]
+    pub git_ref: String,
+}
+
+/// The commit a ref of a registered repository points at, read through the
+/// GitHub App. Only for callers who may start runs against the repository.
+#[utoipa::path(
+    get, path = "/v1/repositories/{repository_id}/commit", tag = "repositories",
+    operation_id = "resolve_repository_ref",
+    security(("bearer" = [])),
+    params(("repository_id" = Uuid, Path, description = "Repository UUID"), ResolveRefQuery),
+    responses(
+        (status = 200, description = "Resolved commit", body = ResolvedRefResponse),
+        (status = 403, description = "Not permitted to run against this repository", body = ProblemDetails),
+        (status = 404, description = "Repository not found", body = ProblemDetails),
+        (status = 409, description = "The App lost access to the repository", body = ProblemDetails),
+        (status = 422, description = "Invalid or unknown ref", body = ProblemDetails),
+        (status = 503, description = "GitHub unavailable or no App configured", body = ProblemDetails),
+    )
+)]
+pub async fn resolve_repository_ref(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiPath(repository_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ResolveRefQuery>,
+) -> Result<Json<ResolvedRefResponse>, ApiError> {
+    let id = RepositoryId::from_uuid(repository_id);
+    let repository = state.repository_store.get_repository(&auth, id).await?;
+    if !repository.settings.run_access.permits(&auth) {
+        return Err(ApiError::forbidden(
+            "you may not start runs against this repository",
+        ));
+    }
+    let reference = forge_git_ref(&query.git_ref)?;
+    let forge = forge_connect::connect_api(&state)?;
+    let grant = state
+        .repository_store
+        .repository_grant(auth.tenant_id, id)
+        .await?;
+    let sha = forge.resolve_commit(&grant, &reference).await?;
+    Ok(Json(ResolvedRefResponse {
+        git_ref: query.git_ref,
+        base_commit_sha: sha.to_string(),
+    }))
 }
 
 /// Change a repository's settings (tenant admin only).

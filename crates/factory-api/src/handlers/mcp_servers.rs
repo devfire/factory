@@ -6,6 +6,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
 use factory_core::mcp::McpServerId;
+use serde::Deserialize;
+use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::ApiState;
@@ -15,13 +17,22 @@ use crate::dto::{
     ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath};
+use crate::handlers::{ApiJson, ApiPath, ApiQuery};
 use crate::services::mcp_servers::MCP_REVOKE_INSTRUCTION;
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ListMcpServersQuery {
+    /// Only the server with exactly this name.
+    pub name: Option<String>,
+}
 
 /// Lists MCP servers visible to the authenticated caller.
 #[utoipa::path(
     get, path = "/v1/mcp-servers", tag = "mcp-servers",
     security(("bearer" = [])),
+    params(ListMcpServersQuery),
     responses(
         (status = 200, description = "Own tenant's MCP servers (metadata only)", body = McpServerListResponse),
     )
@@ -29,8 +40,12 @@ use crate::services::mcp_servers::MCP_REVOKE_INSTRUCTION;
 pub async fn list_mcp_servers(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
+    ApiQuery(query): ApiQuery<ListMcpServersQuery>,
 ) -> Result<Json<McpServerListResponse>, ApiError> {
-    let rows = state.mcp_servers().list(&auth).await?;
+    let mut rows = state.mcp_servers().list(&auth).await?;
+    if let Some(name) = &query.name {
+        rows.retain(|row| row.name.as_str() == name);
+    }
     Ok(Json(McpServerListResponse {
         mcp_servers: rows.iter().map(McpServerResponse::from).collect(),
     }))

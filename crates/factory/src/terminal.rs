@@ -2,7 +2,7 @@
 //! agent, so they must not be able to drive the reviewer's terminal.
 
 use std::borrow::Cow;
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write as _};
 
 /// Prints `text` as is, except that a terminal gets it escaped. Redirected
 /// output keeps the original bytes.
@@ -12,6 +12,17 @@ pub(crate) fn print_untrusted(text: &str) {
     } else {
         print!("{text}");
     }
+}
+
+/// [`print_untrusted`] for downloaded bytes: a file or pipe gets them exactly.
+pub(crate) fn write_untrusted_bytes(bytes: &[u8]) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout();
+    if stdout.is_terminal() {
+        print_untrusted(&String::from_utf8_lossy(bytes));
+    } else {
+        stdout.write_all(bytes)?;
+    }
+    stdout.flush()
 }
 
 /// Control characters can move the cursor, erase or set the clipboard; bidi

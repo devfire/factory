@@ -102,9 +102,9 @@ impl From<ForgeError> for ApiError {
     fn from(err: ForgeError) -> Self {
         let detail = err.to_string();
         match err {
-            ForgeError::NotInstalled | ForgeError::RepositoryNotAccessible => {
-                Self::unprocessable(detail)
-            }
+            ForgeError::NotInstalled
+            | ForgeError::RepositoryNotAccessible
+            | ForgeError::RefNotFound => Self::unprocessable(detail),
             ForgeError::NotAdministrator => Self::forbidden(detail),
             ForgeError::Authorization => Self::bad_request(detail),
             ForgeError::AccessRevoked => Self::conflict(

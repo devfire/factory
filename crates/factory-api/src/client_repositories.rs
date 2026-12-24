@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::{
     AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAuthorizationResponse,
-    ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse,
+    ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
     UpdateRepositoryRequest,
 };
 
@@ -79,6 +79,23 @@ impl FactoryClient {
     /// Returns [`ClientError`] on HTTP or decode failure.
     pub async fn get_repository(&self, id: Uuid) -> Result<RepositoryResponse, ClientError> {
         self.get_json(&format!("v1/repositories/{id}")).await
+    }
+
+    /// The commit `git_ref` points at, resolved by the server through its
+    /// GitHub App.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP (`403` not permitted to run, `422`
+    /// unknown ref) or decode failure.
+    pub async fn resolve_repository_ref(
+        &self,
+        id: Uuid,
+        git_ref: &str,
+    ) -> Result<ResolvedRefResponse, ClientError> {
+        let mut url = self.join_url(&format!("v1/repositories/{id}/commit"))?;
+        url.query_pairs_mut().append_pair("ref", git_ref);
+        self.get_json_url(&url).await
     }
 
     /// Changes a repository's settings.

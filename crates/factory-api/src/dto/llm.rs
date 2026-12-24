@@ -104,14 +104,14 @@ pub struct LlmProviderListResponse {
 }
 
 /// Local-policy patch fields only; secret material rotates via relogin.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchLlmProviderRequest {
     /// At most 128 bytes, not blank.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_length = 1, max_length = 128)]
     pub display_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// Present-with-null clears the policy expiry.
     #[serde(
@@ -129,7 +129,7 @@ pub struct PatchLlmProviderRequest {
     #[schema(value_type = Option<i64>, minimum = 0)]
     pub spend_ceiling_micros_usd: Option<Option<i64>>,
     /// Non-secret federation config replacement (validated per kind enrollment).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub config_json: Option<serde_json::Value>,
 }
@@ -186,7 +186,7 @@ pub struct WorkflowLlmBindingsResponse {
 }
 
 /// Request body for `PUT /v1/workflows/{id}/llm-providers`.
-#[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceWorkflowLlmBindingsRequest {
     /// Connection ids to bind, at most 64.
@@ -196,11 +196,11 @@ pub struct ReplaceWorkflowLlmBindingsRequest {
 
 /// Federation enrollment request: non-secret provider config only.
 /// Secret material is never accepted here (relogin/login flows own it).
-#[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollLlmProviderRequest {
     /// At most 128 bytes, not blank.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_length = 1, max_length = 128)]
     pub display_name: Option<String>,
     /// Kind-specific settings. For `bedrock`: `{"role_arn", "region"}`;

@@ -708,6 +708,15 @@ paths:
       - llm-providers
       summary: List the caller's tenant LLM provider connections (metadata only).
       operationId: list_llm_providers
+      parameters:
+      - name: name
+        in: query
+        description: |-
+          Only connections whose display name, provider ref or kind is exactly
+          this.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Own tenant's LLM provider connections (metadata only)
@@ -720,6 +729,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LlmProviderListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -1557,6 +1568,13 @@ paths:
       - mcp-servers
       summary: Lists MCP servers visible to the authenticated caller.
       operationId: list_mcp_servers
+      parameters:
+      - name: name
+        in: query
+        description: Only the server with exactly this name.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Own tenant's MCP servers (metadata only)
@@ -1569,6 +1587,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/McpServerListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -2467,6 +2487,111 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/repositories/{repository_id}/commit":
+    get:
+      tags:
+      - repositories
+      summary: |-
+        The commit a ref of a registered repository points at, read through the
+        GitHub App. Only for callers who may start runs against the repository.
+      operationId: resolve_repository_ref
+      parameters:
+      - name: repository_id
+        in: path
+        description: Repository UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: ref
+        in: query
+        description: "`HEAD`, a branch or tag name, `refs/heads/...` or `refs/tags/...`."
+        required: true
+        schema:
+          type: string
+          maxLength: 255
+          minLength: 1
+      responses:
+        "200":
+          description: Resolved commit
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolvedRefResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not permitted to run against this repository
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Repository not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: The App lost access to the repository
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid or unknown ref
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: GitHub unavailable or no App configured
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "504":
           $ref: "#/components/responses/GatewayTimeout"
       security:
@@ -7047,6 +7172,19 @@ components:
           format: date-time
         workflow_policy:
           $ref: "#/components/schemas/WorkflowPolicyDto"
+    ResolvedRefResponse:
+      type: object
+      description: Response body for `GET /v1/repositories/{repository_id}/commit`.
+      required:
+      - ref
+      - base_commit_sha
+      properties:
+        base_commit_sha:
+          type: string
+          description: The commit it pointed at when asked.
+        ref:
+          type: string
+          description: The ref as the caller gave it.
     RevokeSessionsResponse:
       type: object
       description: "`POST .../revoke-sessions` response."

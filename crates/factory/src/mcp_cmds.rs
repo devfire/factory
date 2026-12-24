@@ -12,7 +12,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use factory_api::client::FactoryClient;
+use factory_api::client::{ClientError, FactoryClient};
 use factory_api::dto::{
     CreateMcpServerRequest, McpAuthModeDto, McpTransportDto, PatchMcpServerRequest,
 };
@@ -111,11 +111,28 @@ pub(crate) enum McpCommand {
 /// Resolves a `--mcp-server`/target argument (UUID or exact name) to a
 /// server id in the caller's tenant, listing what exists on no match.
 pub(crate) async fn resolve_mcp_server_id(client: &FactoryClient, target: &str) -> Result<Uuid> {
-    let resp = client
-        .list_mcp_servers()
+    let found = if let Ok(id) = Uuid::parse_str(target) {
+        match client.get_mcp_server(id).await {
+            Ok(server) => Some(server.id),
+            Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => None,
+            Err(err) => return Err(err).context("failed to fetch MCP server"),
+        }
+    } else {
+        client
+            .list_mcp_servers(Some(target))
+            .await
+            .context("failed to list MCP servers")?
+            .mcp_servers
+            .first()
+            .map(|server| server.id)
+    };
+    if let Some(id) = found {
+        return Ok(id);
+    }
+    let described = client
+        .list_mcp_servers(None)
         .await
-        .context("failed to list MCP servers")?;
-    let described = resp
+        .context("failed to list MCP servers")?
         .mcp_servers
         .iter()
         .map(|s| {
@@ -129,26 +146,10 @@ pub(crate) async fn resolve_mcp_server_id(client: &FactoryClient, target: &str) 
         })
         .collect::<Vec<_>>()
         .join(", ");
-    if let Ok(id) = Uuid::parse_str(target) {
-        return match resp.mcp_servers.iter().find(|s| s.id == id) {
-            Some(_) => Ok(id),
-            None => bail!("no MCP server {id} in this tenant; available: {described}"),
-        };
-    }
-    match resp
-        .mcp_servers
-        .iter()
-        .filter(|s| s.name == target)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        [server] => Ok(server.id),
-        [] => bail!(
-            "no MCP server named `{target}` in this tenant; \
-             create one with `factory mcp create` first. Available: {described}"
-        ),
-        _ => bail!("multiple MCP servers named `{target}`; pass a UUID instead"),
-    }
+    bail!(
+        "no MCP server `{target}` in this tenant; \
+         create one with `factory mcp create` first. Available: {described}"
+    )
 }
 
 #[allow(clippy::too_many_lines)] // One arm per subcommand.
@@ -157,7 +158,7 @@ pub(crate) async fn cmd_mcp(api: &ApiClientArgs, sub: McpCommand) -> Result<()> 
     match sub {
         McpCommand::List => {
             let resp = client
-                .list_mcp_servers()
+                .list_mcp_servers(None)
                 .await
                 .context("failed to list MCP servers")?;
             print_json(&resp)?;

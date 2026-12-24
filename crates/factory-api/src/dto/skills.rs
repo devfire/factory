@@ -7,7 +7,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// Create-skill request: the raw `SKILL.md` document.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSkillApiRequest {
     /// At most 131072 bytes.
@@ -46,15 +46,15 @@ impl From<(ParsedSkill, String)> for ParsedSkillResponse {
 
 /// Patch-skill request: `description` replaces the description, `markdown`
 /// replaces the document (its frontmatter name must stay the same).
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchSkillApiRequest {
     /// At most 1024 bytes.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(max_length = 1024)]
     pub description: Option<String>,
     /// At most 131072 bytes.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_length = 1, max_length = 131_072)]
     pub markdown: Option<String>,
 }

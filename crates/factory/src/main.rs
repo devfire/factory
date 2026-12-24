@@ -8,8 +8,10 @@ mod login;
 mod mcp_cmds;
 mod ops;
 mod repo_cmds;
+mod run_cmds;
 mod sandbox_args;
 mod secret_input;
+mod skill_cmds;
 mod terminal;
 mod workflow_cmds;
 
@@ -254,6 +256,7 @@ enum Commands {
         worker: WorkerArgs,
     },
     /// Generate an HPKE keypair for LLM provider secret sealing (issue #52).
+    /// Intentionally offline: the private key never reaches a server.
     /// Prints the serve/worker env lines; keep the private key worker-only.
     SecretKeygen {
         /// Key id embedded in the printed env lines.
@@ -328,6 +331,27 @@ enum Commands {
         #[command(flatten)]
         args: client_cmds::RunCmdArgs,
     },
+    /// List recent runs, newest first.
+    Runs {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(flatten)]
+        args: run_cmds::RunsArgs,
+    },
+    /// List and download a run's artifacts.
+    Artifacts {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: run_cmds::ArtifactCommand,
+    },
+    /// List and download a task's logs.
+    Logs {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: run_cmds::LogCommand,
+    },
     /// Show run status, tasks, and pending approval metadata via the control-plane API.
     Status {
         #[command(flatten)]
@@ -387,10 +411,18 @@ enum Commands {
         #[arg(long, conflicts_with = "limit")]
         follow: bool,
     },
-    /// Validate a workflow DSL YAML file locally and print its canonical SHA-256 hash.
+    /// Validate a workflow DSL YAML file and print its canonical SHA-256 hash.
+    ///
+    /// Intentionally offline: it uses this binary's DSL and needs no server or
+    /// login, unless --remote is given.
     Validate {
         /// Path to the workflow YAML file to validate.
         file: PathBuf,
+        /// Validate with the server's DSL version instead (needs `factory login`).
+        #[arg(long)]
+        remote: bool,
+        #[command(flatten)]
+        api: ApiClientArgs,
     },
     /// Manage first-class revisioned workflows via the control-plane API.
     Workflow {
@@ -413,8 +445,14 @@ enum Commands {
         #[command(subcommand)]
         command: repo_cmds::RepoCommand,
     },
-    /// Connect LLM provider accounts that log in through a browser (tenant
-    /// admin).
+    /// Manage tenant skills (tenant admin for changes).
+    Skill {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: skill_cmds::SkillCommand,
+    },
+    /// Manage LLM provider connections (tenant admin for changes).
     Llm {
         #[command(flatten)]
         api: ApiClientArgs,
@@ -437,7 +475,8 @@ enum Commands {
 pub(crate) enum TenantCommand {
     /// Offline break-glass grant (DB-only, no HTTP): grant a GitHub user id
     /// or local username a role in a tenant, for bootstrap or recovery when no
-    /// admin can use `tenant members`. In an organisation tenant the grant
+    /// admin can use `tenant members`. Intentionally offline: it has no API
+    /// equivalent. In an organisation tenant the grant
     /// overrides the provider's role and stays after later logins.
     #[command(group(clap::ArgGroup::new("subject").required(true)))]
     Grant {
@@ -461,6 +500,20 @@ pub(crate) enum TenantCommand {
         api: ApiClientArgs,
         #[command(subcommand)]
         command: identity_cmds::MemberCommand,
+    },
+    /// Show the active tenant's membership audit log, newest first (tenant
+    /// admin).
+    Audit {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Sign a member of the active tenant out of every session (tenant admin).
+    RevokeSessions {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        user_id: Uuid,
     },
     /// Switch the stored CLI session to another tenant you belong to.
     Use {
@@ -583,12 +636,22 @@ async fn main() -> Result<()> {
             TenantCommand::Members { api, command } => {
                 identity_cmds::cmd_members(&api, command).await
             }
+            TenantCommand::Audit { api, limit } => identity_cmds::cmd_audit(&api, limit).await,
+            TenantCommand::RevokeSessions { api, user_id } => {
+                identity_cmds::cmd_revoke_sessions(&api, user_id).await
+            }
             TenantCommand::Use { api, slug } => client_cmds::cmd_tenant_use(&api, &slug).await,
         },
-        Commands::Validate { file } => client_cmds::cmd_validate(&file),
+        Commands::Validate { file, remote, api } => {
+            client_cmds::cmd_validate(&file, remote.then_some(&api)).await
+        }
         Commands::Workflow { api, command } => workflow_cmds::cmd_workflow(&api, command).await,
         Commands::Forge { api, command } => repo_cmds::cmd_forge(&api, command).await,
         Commands::Repo { api, command } => repo_cmds::cmd_repo(&api, command).await,
+        Commands::Runs { api, args } => run_cmds::cmd_runs(&api, args).await,
+        Commands::Artifacts { api, command } => run_cmds::cmd_artifacts(&api, command).await,
+        Commands::Logs { api, command } => run_cmds::cmd_logs(&api, command).await,
+        Commands::Skill { api, command } => skill_cmds::cmd_skill(&api, command).await,
         Commands::Llm { api, command } => llm_cmds::cmd_llm(&api, command).await,
         Commands::Mcp { api, command } => mcp_cmds::cmd_mcp(&api, command).await,
     }

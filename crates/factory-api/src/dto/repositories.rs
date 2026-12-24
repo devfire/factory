@@ -39,6 +39,37 @@ pub(crate) fn validate_forge_name(value: &str, field: &str) -> Result<(), Valida
     }
 }
 
+/// Longest git ref accepted for resolution.
+const MAX_GIT_REF_BYTES: usize = 255;
+
+/// The forge's form of a caller's ref: `HEAD`, a branch or tag name, or
+/// `heads/...` / `tags/...` for `refs/heads/...` / `refs/tags/...`. Other
+/// `refs/` namespaces are refused.
+pub(crate) fn forge_git_ref(raw: &str) -> Result<String, ValidationError> {
+    let short = match raw.strip_prefix("refs/") {
+        Some(rest) if rest.starts_with("heads/") || rest.starts_with("tags/") => rest,
+        Some(_) => "",
+        None => raw,
+    };
+    if raw.len() <= MAX_GIT_REF_BYTES && factory_dsl::is_valid_branch(short) {
+        Ok(short.to_owned())
+    } else {
+        Err(ValidationError::Invalid(
+            "ref must be HEAD, a branch or tag name, refs/heads/... or refs/tags/...".to_owned(),
+        ))
+    }
+}
+
+/// Response body for `GET /v1/repositories/{repository_id}/commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResolvedRefResponse {
+    /// The ref as the caller gave it.
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    /// The commit it pointed at when asked.
+    pub base_commit_sha: String,
+}
+
 /// Request body for `POST /v1/forge/connections/authorize`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -393,4 +424,32 @@ impl From<Repository> for RepositoryResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RepositoryListResponse {
     pub repositories: Vec<RepositoryResponse>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forge_git_ref;
+
+    #[test]
+    fn refs_are_normalized_and_path_tricks_refused() {
+        assert_eq!(forge_git_ref("HEAD").unwrap(), "HEAD");
+        assert_eq!(forge_git_ref("release/1.0").unwrap(), "release/1.0");
+        assert_eq!(forge_git_ref("refs/heads/main").unwrap(), "heads/main");
+        assert_eq!(forge_git_ref("refs/tags/v1").unwrap(), "tags/v1");
+        for bad in [
+            "",
+            "-x",
+            "a/../b",
+            "../../user",
+            "a b",
+            "a?b",
+            "refs/pull/1/head",
+            "refs/",
+            "a//b",
+            "/main",
+        ] {
+            assert!(forge_git_ref(bad).is_err(), "{bad}");
+        }
+        assert!(forge_git_ref(&"a".repeat(256)).is_err());
+    }
 }

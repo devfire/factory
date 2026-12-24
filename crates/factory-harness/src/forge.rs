@@ -10,6 +10,7 @@ use factory_core::forge::{
     ForgeError, ForgeRepository, ForgeTaskApi, ForgeToken, RepositoryGrant, TokenScope,
     VerifiedInstallation,
 };
+use factory_core::ids::CommitSha;
 use reqwest::{Method, RequestBuilder, StatusCode};
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
@@ -674,6 +675,49 @@ impl ForgeConnectApi for GitHubApp {
             owner: repo.owner.login,
             name: repo.name,
         })
+    }
+
+    async fn resolve_commit(
+        &self,
+        grant: &RepositoryGrant,
+        reference: &str,
+    ) -> Result<CommitSha, ForgeError> {
+        if !is_path_segment(&grant.owner) || !is_path_segment(&grant.name) {
+            return Err(ForgeError::RepositoryNotAccessible);
+        }
+        // The same rules keep the ref inside its path: no `..`, `?` or
+        // leading `-`; `#` and `%` are percent-encoded below.
+        if !factory_dsl::is_valid_branch(reference) {
+            return Err(ForgeError::RefNotFound);
+        }
+        let mut url = Url::parse(&format!(
+            "{}/repos/{}/{}/commits",
+            self.api_base, grant.owner, grant.name
+        ))
+        .map_err(|_| ForgeError::UnexpectedResponse)?;
+        url.path_segments_mut()
+            .map_err(|()| ForgeError::UnexpectedResponse)?
+            .extend(reference.split('/'));
+        let token = self.mint_token(grant, TokenScope::Read).await?;
+        let request = self
+            .client
+            .get(url)
+            // The bare commit ID, not the commit with its diff.
+            .header("Accept", "application/vnd.github.sha")
+            .bearer_auth(token.expose());
+        let answer = send(request).await;
+        self.revoke_token(&token).await;
+        let body = answer.map_err(|failed| match failed.0 {
+            // 409 is an empty repository.
+            Some(
+                StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT,
+            ) => ForgeError::RefNotFound,
+            _ => failed.into_error(ForgeError::AccessRevoked),
+        })?;
+        std::str::from_utf8(&body)
+            .ok()
+            .and_then(|sha| CommitSha::parse(sha.trim()).ok())
+            .ok_or(ForgeError::UnexpectedResponse)
     }
 }
 
