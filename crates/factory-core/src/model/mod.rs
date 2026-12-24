@@ -25,9 +25,10 @@ pub use status::{
     WorkspaceMode,
 };
 pub use workflow::{
-    CreateWorkflowRequest, CreateWorkflowRevisionRequest, MAX_WORKFLOW_DESCRIPTION_BYTES,
-    MAX_WORKFLOW_LAYOUT_BYTES, MAX_WORKFLOWS_PAGE_QUERY, NodePosition,
-    UpdateWorkflowMetadataRequest, Viewport, Workflow, WorkflowDetail, WorkflowLayout,
-    WorkflowRevision, WorkflowRevisionSummary, validate_workflow_description,
+    CreateWorkflowRequest, CreateWorkflowRevisionRequest, MAX_COORD,
+    MAX_WORKFLOW_DESCRIPTION_BYTES, MAX_WORKFLOW_LAYOUT_BYTES, MAX_WORKFLOWS_PAGE_QUERY, MAX_ZOOM,
+    MIN_COORD, MIN_ZOOM, NodePosition, UpdateWorkflowMetadataRequest, Viewport, Workflow,
+    WorkflowDetail, WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary,
+    validate_workflow_description,
 };
 pub use workspace::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES, RunEvent, WorkspaceRevision};

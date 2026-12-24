@@ -11,6 +11,8 @@ pub const MAX_MCP_SERVER_NAME_LEN: usize = 64;
 pub const MAX_MCP_TOOL_NAME_LEN: usize = 128;
 pub const MAX_MCP_ALLOWED_TOOLS: usize = 128;
 pub const MAX_MCP_ENDPOINT_BYTES: usize = 2048;
+/// Most MCP servers one workflow binding set or inline run may name.
+pub const MAX_MCP_SERVERS_PER_SET: usize = 64;
 
 #[must_use]
 pub fn validate_mcp_server_name(s: &str) -> bool {
