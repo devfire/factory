@@ -174,14 +174,7 @@ impl TaskRow {
             });
         let mut task_events: Vec<&RunEvent> = events
             .iter()
-            .filter(|event| {
-                event.task_id.as_ref() == Some(&task.id)
-                    || event
-                        .payload_json
-                        .get("state_name")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(state_name.as_str())
-            })
+            .filter(|event| event.task_id.as_ref() == Some(&task.id))
             .collect();
         if task_events.len() > MAX_UI_TASK_EVENTS {
             let start = task_events.len() - MAX_UI_TASK_EVENTS;
@@ -247,6 +240,8 @@ impl From<&ArtifactSummary> for ArtifactRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::ids::{LeaseEpoch, RunId, StateName, TaskId};
+    use factory_core::model::{IdempotencyPolicy, TaskStatus};
     use factory_dsl::ChoiceState;
 
     #[test]
@@ -308,5 +303,45 @@ mod tests {
         assert!(default.starts_with("No condition matched; default → Escalate"));
         assert!(default.contains("$.structured_output.verdict = missing"));
         assert!(default.contains("$.visit_index = 1"));
+    }
+
+    #[test]
+    fn each_visit_of_a_state_lists_only_its_own_events() {
+        let now = chrono::Utc::now();
+        let run_id = RunId::new();
+        let visit = |visit_index| WorkflowTask {
+            id: TaskId::new(),
+            run_id,
+            state_name: StateName::parse("Implement").unwrap(),
+            visit_index,
+            status: TaskStatus::Succeeded,
+            idempotency_policy: IdempotencyPolicy::SafeToRepeat,
+            input_revision_id: None,
+            output_revision_id: None,
+            input_json: serde_json::json!({}),
+            output_json: None,
+            lease_owner: None,
+            lease_epoch: LeaseEpoch::from_i64(1),
+            lease_expires_at: None,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let (first, second) = (visit(1), visit(2));
+        let claimed = |seq, task: &WorkflowTask| RunEvent {
+            seq,
+            run_id: task.run_id,
+            task_id: Some(task.id),
+            event_type: "TaskClaimed".to_owned(),
+            payload_json: serde_json::json!({ "state_name": task.state_name.as_str() }),
+            created_at: now,
+        };
+        let events = [claimed(1, &first), claimed(2, &second)];
+
+        for (task, seq) in [(first, 1), (second, 2)] {
+            let row = TaskRow::new(task, &events, &[], None);
+            let listed: Vec<i64> = row.events.iter().map(|event| event.seq).collect();
+            assert_eq!(listed, [seq]);
+        }
     }
 }
