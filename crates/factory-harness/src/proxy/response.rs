@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use super::billing::{RequestEstimate, estimate_tokens};
 use super::provider::Provider;
 use super::usage::{GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating};
 
@@ -139,8 +140,11 @@ fn usage_from_data_line(line: &[u8]) -> ResponseUsage {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ResponseUsage {
     pub(crate) tokens: TokenUsage,
-    pub(crate) reported_cost_micros: u64,
+    /// Provider-reported USD; `Some(0)` is a free response.
+    pub(crate) reported_cost_micros: Option<u64>,
     pub(crate) has_usage: bool,
+    /// The counts are the response's last word, not a running total.
+    is_final: bool,
 }
 
 impl ResponseUsage {
@@ -163,6 +167,7 @@ impl ResponseUsage {
             .max(other.tokens.reasoning_tokens);
         self.reported_cost_micros = self.reported_cost_micros.max(other.reported_cost_micros);
         self.has_usage |= other.has_usage;
+        self.is_final |= other.is_final;
     }
 }
 
@@ -187,19 +192,23 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                 cache_write_tokens: 0,
                 reasoning_tokens: json_u64(meta.get("thoughtsTokenCount")),
             },
-            reported_cost_micros: 0,
+            reported_cost_micros: None,
             has_usage: true,
+            // Every streamed chunk counts so far; the one that finishes a
+            // candidate has the totals. A blocked prompt has no candidates.
+            is_final: value
+                .get("candidates")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|candidates| {
+                    candidates
+                        .iter()
+                        .any(|c| c.get("finishReason").is_some_and(serde_json::Value::is_string))
+                }),
         };
     }
-    let Some(usage) = value
+    let Some((usage, is_final)) = value
         .get("usage")
         .filter(|v| is_non_empty_object(v))
-        .or_else(|| {
-            value
-                .get("message")
-                .and_then(|m| m.get("usage"))
-                .filter(|v| is_non_empty_object(v))
-        })
         // OpenAI Responses API: `response.completed` carries the final
         // `response.usage` (input/output tokens, incl. cached/reasoning).
         // Intermediate events (`response.created`, `response.in_progress`)
@@ -209,6 +218,15 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                 .get("response")
                 .and_then(|r| r.get("usage"))
                 .filter(|v| is_non_empty_object(v))
+        })
+        .map(|usage| (usage, true))
+        // Anthropic `message_start`: input is known, output has only begun.
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .filter(|v| is_non_empty_object(v))
+                .map(|usage| (usage, false))
         })
     else {
         return ResponseUsage::default();
@@ -242,8 +260,14 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
             .get("cost")
             .or_else(|| usage.get("total_cost"))
             .and_then(serde_json::Value::as_f64)
-            .map_or(0, usd_f64_to_micros),
+            .map(usd_f64_to_micros)
+            // OpenRouter with the tenant's own key: 0 is OpenRouter's fee,
+            // not the price of the generation.
+            .filter(|micros| {
+                *micros > 0 || usage.get("is_byok") != Some(&serde_json::Value::Bool(true))
+            }),
         has_usage: true,
+        is_final,
     }
 }
 
@@ -308,7 +332,9 @@ struct ResponsePump {
     line: Vec<u8>,
     accumulated: ResponseUsage,
     finished: bool,
-    expect_usage: bool,
+    /// Set for a successful response on a billable route.
+    estimate: Option<RequestEstimate>,
+    relayed_bytes: u64,
     truncation: TruncationState,
 }
 
@@ -404,10 +430,14 @@ impl ResponsePump {
         let mut response = self.accumulated;
         response.merge(&extract_response_usage(&self.scan));
         if !response.has_usage {
-            // A truncated line or a 2xx generation response with no
-            // recoverable usage must not record authoritative $0.
-            if self.truncation.saw_truncated() || self.expect_usage {
-                self.usage.cost_unknown.store(true, Ordering::SeqCst);
+            if let Some(estimate) = self.estimate {
+                charge_unreported(
+                    &self.usage,
+                    self.provider,
+                    self.model.as_deref(),
+                    estimate,
+                    self.relayed_bytes,
+                );
             }
             return;
         }
@@ -427,42 +457,52 @@ impl ResponsePump {
         );
         add_saturating(
             &self.usage.reported_cost_micros,
-            response.reported_cost_micros,
+            response.reported_cost_micros.unwrap_or(0),
         );
-        // Provider-reported USD wins; otherwise price from the table.
-        // Usage that can be priced neither way marks the grant's known
-        // cost as partial (non-authoritative) rather than silently zero.
-        // A priced model whose usage truncates to 0 micro-USD is still
-        // *known* cost (not unknown): only an unpriced-and-unreported
-        // response sets `cost_unknown`.
-        let pricing = self.model.as_deref().and_then(pricing_for);
-        let priced_or_reported = response.reported_cost_micros > 0 || pricing.is_some();
-        let known = if response.reported_cost_micros > 0 {
-            response.reported_cost_micros
-        } else if let Some(pricing) = pricing {
-            price_usage_micros(self.provider, pricing, &response.tokens)
-        } else {
-            0
+        // OpenAI dialects report usage once, at the end. The others report
+        // running totals, so a stream cut short needs its output estimated.
+        let usage_is_final = match self.provider {
+            Provider::OpenAi | Provider::OpenRouter | Provider::Bedrock => true,
+            Provider::Anthropic | Provider::Google => response.is_final,
         };
-        if known > 0 {
-            add_saturating(&self.usage.known_cost_micros, known);
-            if let Some(counter) = self
-                .usage
-                .known_cost_micros_by_provider
-                .get(self.provider.idx())
-            {
-                add_saturating(counter, known);
-            }
-        } else if !priced_or_reported {
-            self.usage.cost_unknown.store(true, Ordering::SeqCst);
+        let mut billed = response.tokens;
+        if !usage_is_final {
+            billed.output_tokens = billed
+                .output_tokens
+                .max(estimate_tokens(self.relayed_bytes));
         }
-        // Even with salvaged usage, a dropped over-long line means the
-        // recovered figure may be incomplete: keep it as a floor, but
-        // never claim the total is authoritative.
-        if self.truncation.saw_truncated() {
+        // Provider-reported USD wins; otherwise price from the table, and
+        // an unpriced model at the fallback rate.
+        let pricing = self.model.as_deref().and_then(pricing_for);
+        let cost = match (response.reported_cost_micros, pricing) {
+            (Some(reported), _) if reported > 0 => reported,
+            (_, Some(pricing)) => price_usage_micros(self.provider, pricing, &billed),
+            (Some(_), None) => 0,
+            (None, None) => price_usage_micros(self.provider, FALLBACK_PRICING, &billed),
+        };
+        self.usage.charge(self.provider, cost);
+        // A dropped over-long line means even salvaged usage may be
+        // incomplete, so the total is not authoritative either.
+        let unpriced = response.reported_cost_micros.is_none() && pricing.is_none();
+        if !usage_is_final || unpriced || self.truncation.saw_truncated() {
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// Charges a billable response that reported no usage at its estimated cost,
+/// so unknown spend still counts against the budget.
+pub(crate) fn charge_unreported(
+    usage: &GrantUsage,
+    provider: Provider,
+    model: Option<&str>,
+    estimate: RequestEstimate,
+    relayed_bytes: u64,
+) {
+    let pricing = model.and_then(pricing_for).unwrap_or(FALLBACK_PRICING);
+    let tokens = estimate.unreported_usage(relayed_bytes);
+    usage.charge(provider, price_usage_micros(provider, pricing, &tokens));
+    usage.cost_unknown.store(true, Ordering::SeqCst);
 }
 
 pub(crate) fn pump_body(
@@ -470,7 +510,7 @@ pub(crate) fn pump_body(
     usage: Arc<GrantUsage>,
     provider: Provider,
     model: Option<String>,
-    expect_usage: bool,
+    estimate: Option<RequestEstimate>,
     in_flight: InFlightGuard,
 ) -> Body {
     let initial = ResponsePump {
@@ -483,7 +523,8 @@ pub(crate) fn pump_body(
         line: Vec::new(),
         accumulated: ResponseUsage::default(),
         finished: false,
-        expect_usage,
+        estimate,
+        relayed_bytes: 0,
         truncation: TruncationState::Clean,
     };
     let stream = futures_util::stream::unfold(initial, |mut pump| async move {
@@ -501,6 +542,9 @@ pub(crate) fn pump_body(
                     // retain a rolling tail: usage is reported in final
                     // chunks, however long the stream runs.
                     pump.feed(&chunk);
+                    pump.relayed_bytes = pump
+                        .relayed_bytes
+                        .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                     pump.scan.extend_from_slice(&chunk);
                     if pump.scan.len() > MAX_COST_SCAN_BYTES {
                         let drain = pump.scan.len() - MAX_COST_SCAN_BYTES;
@@ -534,12 +578,10 @@ impl Drop for ResponsePump {
 
 /// Reconciles the proxy's tracked cost with `omp`'s self-reported cost
 /// into the task's recorded `cost_usd`. The proxy is the source of truth:
-/// whenever it knows any spend (provider-reported or table-priced), the
-/// result is at least that floor — `omp`'s figure (spoofable by a
-/// compromised agent's stdout) may only raise it, never lower it. When the
-/// proxy knows nothing (unpriced model, or no response carried usage),
-/// `omp`'s report is used as-is: the documented temporary gap for
-/// unpriced direct-provider models.
+/// it charges every billable response, by estimate when usage or price is
+/// unknown, and the result is at least that floor. `omp`'s figure (spoofable
+/// by a compromised agent's stdout) may only raise it, never lower it, and
+/// stands alone only when the proxy relayed nothing that costs money.
 #[must_use]
 pub fn reconcile_task_cost(
     snapshot: &GrantUsageSnapshot,
@@ -576,11 +618,16 @@ const fn price(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Mo
     }
 }
 
+/// Rate for models missing from [`PRICING_TABLE`]: Claude Opus 4 list price
+/// ($15/$75 per `MTok`), above every table entry so that an unpriced model
+/// exhausts its budget early rather than never.
+const FALLBACK_PRICING: ModelPricing = price(15_000_000, 75_000_000, 1_500_000, 18_750_000);
+
 /// List-price table used to price token usage the provider did not already
 /// price itself (only `OpenRouter` reports USD). **Drifts**: providers change
 /// prices and add models — review against provider pricing pages when
-/// adding models; unpriced models fall back to `omp`'s self-reported cost
-/// (documented gap, flagged via `GrantUsageSnapshot::cost_authoritative`).
+/// adding models; unpriced models are charged at [`FALLBACK_PRICING`]
+/// (flagged via `GrantUsageSnapshot::cost_authoritative`).
 /// Keys match the id after any provider prefix (`anthropic/claude-…`,
 /// `models/gemini-…` are normalized before lookup).
 const PRICING_TABLE: &[(&str, ModelPricing)] = &[

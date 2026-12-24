@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+use super::provider::Provider;
+
 /// Hard per-grant v1 enforcement caps (request count + concurrency +
 /// live socket connections/tunnels). Body size is capped by
 /// `MAX_REQUEST_BODY_BYTES`; USD spend is soft (see the module docs), not
@@ -65,16 +67,16 @@ pub(crate) struct GrantUsage {
     pub(crate) requests: AtomicU64,
     pub(crate) in_flight: AtomicU64,
     pub(crate) reported_cost_micros: AtomicU64,
-    /// Best known USD spend in micro-USD: provider-reported cost where the
-    /// provider returns it, else priced from token usage (see
-    /// `PRICING_TABLE`). This is the floor the harness trusts for
-    /// `TaskOutcome.cost_usd`.
+    /// USD spend charged to the grant in micro-USD: provider-reported cost
+    /// where the provider returns it, else priced from token usage (see
+    /// `PRICING_TABLE`), else a conservative estimate. This is the floor the
+    /// harness trusts for `TaskOutcome.cost_usd`.
     pub(crate) known_cost_micros: AtomicU64,
     /// Known cost split per provider, parallel to [`Provider::ALL`]
     /// (issue #52 Phase 2: debited per tenant connection at finalization).
     pub(crate) known_cost_micros_by_provider: [AtomicU64; 5],
-    /// A response carried token usage that could be neither provider-priced
-    /// nor table-priced (unpriced model): known cost is then partial.
+    /// Some response lacked final usage or a known price, so
+    /// `known_cost_micros` includes an estimate.
     pub(crate) cost_unknown: AtomicBool,
     pub(crate) input_tokens: AtomicU64,
     pub(crate) output_tokens: AtomicU64,
@@ -143,8 +145,8 @@ pub struct GrantUsageSnapshot {
     pub in_flight: u64,
     /// Provider-reported cost only (soft/post-hoc; see module docs).
     pub reported_cost_usd: CostUsd,
-    /// Provider-reported or table-priced spend summed over completed
-    /// responses. Always a floor on true spend, never an overestimate.
+    /// Spend charged for finished responses: provider-reported,
+    /// table-priced, or estimated high when usage or price is unknown.
     pub known_cost_usd: CostUsd,
     /// `known_cost_usd` split per provider, parallel to
     /// [`Provider::ALL`]; entries sum to `known_cost_usd`.
@@ -153,13 +155,13 @@ pub struct GrantUsageSnapshot {
     pub tokens: TokenUsage,
     pub mcp_requests: u64,
     pub mcp_auth_failures: u64,
-    /// True when `known_cost_usd` covers every usage-bearing response (no
-    /// unpriced model was seen), so it may override `omp`'s self-report.
+    /// True when `known_cost_usd` contains no estimate: every billable
+    /// response carried final usage and a price.
     pub cost_authoritative: bool,
 }
 
 impl GrantUsageSnapshot {
-    /// Proxy-computed cost when it is known to cover the whole grant.
+    /// Proxy-computed cost when none of it is an estimate.
     #[must_use]
     pub fn authoritative_cost_usd(&self) -> Option<CostUsd> {
         (self.cost_authoritative && self.known_cost_usd > CostUsd::ZERO)
@@ -205,6 +207,14 @@ pub(crate) fn add_saturating(counter: &AtomicU64, delta: u64) {
 }
 
 impl GrantUsage {
+    /// Charges `micros` to the grant and to `provider`'s share of it.
+    pub(crate) fn charge(&self, provider: Provider, micros: u64) {
+        add_saturating(&self.known_cost_micros, micros);
+        if let Some(counter) = self.known_cost_micros_by_provider.get(provider.idx()) {
+            add_saturating(counter, micros);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> GrantUsageSnapshot {
         let micros = |v: u64| {
             CostUsd::try_from_micros(i64::try_from(v).unwrap_or(i64::MAX)).unwrap_or(CostUsd::ZERO)

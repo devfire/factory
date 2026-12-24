@@ -23,10 +23,11 @@
 //! e.g. `OpenRouter`) where present. The harness reconciles this against
 //! `omp`'s self-reported stdout cost — a compromised agent can spoof the
 //! latter, so it may only ever *raise* the recorded cost, never lower it
-//! below the proxy's known floor (see `bwrap`). Models missing from the
-//! pricing table are a documented temporary gap: their cost falls back to
-//! `omp`'s report until priced. Admission-time budget refusal stays
-//! soft/post-hoc: it uses known spend observed from *completed* responses.
+//! below the proxy's floor (see `bwrap`). Spend it cannot measure is charged
+//! high rather than ignored: models missing from the pricing table bill at a
+//! fallback rate, and responses without final usage bill an estimate from the
+//! request and the bytes relayed. Admission-time budget refusal stays
+//! soft/post-hoc: it uses the spend charged for *finished* responses.
 //!
 //! The sandbox itself has no network namespace access (see `bwrap` harness):
 //! its only route out is a per-task Unix socket served by
@@ -40,6 +41,7 @@
 //! a re-resolved hostname, and plain-HTTP absolute-URI forward-proxy
 //! requests are rejected outright.
 
+mod billing;
 mod egress;
 mod grant;
 mod hosted;

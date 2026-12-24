@@ -58,49 +58,88 @@ async fn priced_tokens_become_authoritative_known_cost() {
 }
 
 #[tokio::test]
-async fn unpriced_model_marks_cost_non_authoritative() {
-    let upstream = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/responses"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            serde_json::json!({ "id": "r", "usage": { "input_tokens": 10, "output_tokens": 5 } }),
-        ))
-        .mount(&upstream)
-        .await;
-    let config = ProviderConfig {
-        provider: Provider::OpenAi,
-        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
-        api_key: SecretString::from(REAL_KEY),
-        bedrock: None,
-    };
-    let proxy = CredentialProxy::new().expect("proxy created");
-    let mut guard = proxy
-        .mint(
-            vec![config],
-            Some("unpriced-model-9000".to_owned()),
-            CostUsd::from_usd_whole(5),
-            Vec::new(),
-            GrantLimits::default(),
-            Duration::from_secs(60),
-            "run/task".to_owned(),
-        )
-        .expect("mint");
-    let socket = serve_task_socket(&mut guard);
-    let auth = format!("Bearer {}", guard.token());
-    let (status, _) = socket_request(
-        socket.path(),
-        "POST",
-        "/openai/v1/responses",
-        r#"{"model":"unpriced-model-9000"}"#,
-        &[("authorization", &auth)],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let snap = guard.usage_snapshot();
-    assert_eq!(snap.tokens.input_tokens, 10);
-    assert_eq!(snap.known_cost_usd, CostUsd::ZERO);
-    assert!(!snap.cost_authoritative);
-    assert_eq!(snap.authoritative_cost_usd(), None);
+async fn unknown_usage_or_price_consumes_budget_until_refused() {
+    let cases = [
+        (
+            "chat stream without usage",
+            Provider::OpenAi,
+            "/v1/chat/completions",
+            "gpt-5.2",
+            serde_json::json!({ "stream": true, "stream_options": { "include_usage": false } }),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+            // The default 4096 output tokens @ $14/MTok.
+            57_344,
+        ),
+        (
+            "stream dropped after message_start",
+            Provider::Anthropic,
+            "/v1/messages",
+            "claude-sonnet-4-5",
+            serde_json::json!({ "stream": true, "max_tokens": 1000 }),
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n\
+             data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hello\"}}\n\n",
+            // 10 in @ $3/MTok + over 50 estimated out @ $15/MTok.
+            30 + 750,
+        ),
+        (
+            "unpriced model",
+            Provider::OpenAi,
+            "/v1/responses",
+            "unpriced-model-9000",
+            serde_json::json!({}),
+            "{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}",
+            // Fallback rate: 10 in @ $15/MTok + 5 out @ $75/MTok.
+            525,
+        ),
+    ];
+    for (case, provider, route, model, mut request, response, min_micros) in cases {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_string(response))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let config = ProviderConfig {
+            provider,
+            upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+            api_key: SecretString::from(REAL_KEY),
+            bedrock: None,
+        };
+        let proxy = CredentialProxy::new().expect("proxy created");
+        let mut guard = proxy
+            .mint(
+                vec![config],
+                Some(model.to_owned()),
+                CostUsd::try_from_micros(1).expect("cost"),
+                Vec::new(),
+                GrantLimits::default(),
+                Duration::from_secs(60),
+                "run/task".to_owned(),
+            )
+            .expect("mint");
+        let socket = serve_task_socket(&mut guard);
+        request["model"] = model.into();
+        let request = request.to_string();
+        let target = format!("/{}{route}", provider.segment());
+
+        let (first, _) = socket_request(socket.path(), "POST", &target, &request, &[]).await;
+        assert_eq!(first, StatusCode::OK, "{case}");
+        let snap = guard.usage_snapshot();
+        assert!(!snap.cost_authoritative, "{case}");
+        assert!(
+            snap.known_cost_usd.as_micros() >= min_micros,
+            "{case}: {snap:?}"
+        );
+        let (second, _) = socket_request(socket.path(), "POST", &target, &request, &[]).await;
+        assert_eq!(second, StatusCode::FORBIDDEN, "{case}");
+
+        if route == "/v1/chat/completions" {
+            let sent = upstream.received_requests().await.expect("recorded");
+            let sent: serde_json::Value = sent[0].body_json().expect("json body");
+            assert_eq!(sent["stream_options"]["include_usage"], true);
+        }
+    }
 }
 
 #[test]
@@ -113,7 +152,7 @@ fn usage_extraction_covers_provider_dialects() {
     assert_eq!(or.tokens.output_tokens, 50);
     assert_eq!(or.tokens.cache_read_tokens, 40);
     assert_eq!(or.tokens.reasoning_tokens, 20);
-    assert_eq!(or.reported_cost_micros, 12_300);
+    assert_eq!(or.reported_cost_micros, Some(12_300));
 
     // Anthropic SSE: input/cache from message_start, final cumulative
     // output from message_delta (max-merge, never summed).
@@ -184,7 +223,7 @@ fn reconcile_never_lets_omp_undercut_proxy() {
         reconcile_task_cost(&snap(500_000, true), omp_high),
         omp_high
     );
-    // Proxy knows nothing (unpriced model): omp fallback, documented gap.
+    // Nothing billable went through the proxy: only omp's report exists.
     assert_eq!(reconcile_task_cost(&snap(0, false), omp_low), omp_low);
     assert_eq!(reconcile_task_cost(&snap(0, false), None), None);
 }
@@ -390,7 +429,7 @@ async fn oversized_sse_line_salvages_usage_straddling_line_cap_boundary() {
 }
 
 #[tokio::test]
-async fn null_usage_streaming_chunks_mark_cost_unknown_not_authoritative_zero() {
+async fn null_usage_streaming_chunks_are_charged_an_estimate_not_authoritative_zero() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
@@ -420,7 +459,7 @@ async fn null_usage_streaming_chunks_mark_cost_unknown_not_authoritative_zero() 
     .await;
     assert_eq!(status, StatusCode::OK);
     let snap = guard.usage_snapshot();
-    assert_eq!(snap.known_cost_usd, CostUsd::ZERO);
+    assert!(snap.known_cost_usd > CostUsd::ZERO);
     assert!(!snap.cost_authoritative);
 }
 

@@ -1,14 +1,14 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use super::ProxyState;
+use super::billing::{RequestEstimate, request_stream_usage};
 use super::egress::handle_connect;
 use super::grant::{ConnectionPermitSlot, Grant, grant_for};
 use super::hosted;
 use super::provider::Provider;
-use super::response::pump_body;
+use super::response::{charge_unreported, pump_body};
 use super::upstream::{build_upstream_target, connection_header_names, is_hop_by_hop_header};
 use super::usage::{InFlightGuard, try_increment_below};
 
@@ -69,14 +69,9 @@ fn allowlist_rejection(body_json: Option<&serde_json::Value>, allowed: &str) -> 
     (!models.iter().all(|model| *model == allowed)).then_some(StatusCode::FORBIDDEN)
 }
 
-/// Reads the request body under a 30s slowloris timeout, parses it as
-/// JSON when possible, and forwards exactly what was validated:
-/// re-serializing the parsed body collapses duplicate JSON keys
-/// (last-key-wins in the parser) so a first-key-wins upstream cannot see
-/// a different `model` than the allowlist checked. Non-JSON bodies are
-/// forwarded raw (and are rejected by `enforce_model_allowlist` on
-/// allowlisted POST routes).
-async fn read_validated_body(
+/// Reads the request body under a 30s slowloris timeout and parses it as
+/// JSON when possible.
+async fn read_body(
     body: Body,
 ) -> Result<(axum::body::Bytes, Option<serde_json::Value>), Response<Body>> {
     // Slowloris body trickle: bound the buffered body read (30s) in
@@ -98,19 +93,40 @@ async fn read_validated_body(
     } else {
         serde_json::from_slice(&body_bytes).ok()
     };
-    let body_bytes: axum::body::Bytes = match &body_json {
-        Some(json) => match serde_json::to_vec(json) {
-            Ok(serialized) => axum::body::Bytes::from(serialized),
-            Err(_) => {
-                return Err(error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to serialize validated request body",
-                ));
-            }
-        },
-        None => body_bytes,
-    };
     Ok((body_bytes, body_json))
+}
+
+/// Body to send upstream, with the estimate to bill if its response does not
+/// report usage. The body is exactly what was validated, plus the usage
+/// opt-in: re-serializing the parsed body collapses duplicate JSON keys
+/// (last-key-wins in the parser) so a first-key-wins upstream cannot see
+/// a different `model` than the allowlist checked. Non-JSON bodies are
+/// forwarded raw (and are rejected by `enforce_model_allowlist` on
+/// allowlisted POST routes).
+fn prepare_upstream_body(
+    provider: Provider,
+    method: &Method,
+    rest: &str,
+    raw: axum::body::Bytes,
+    mut body_json: Option<serde_json::Value>,
+) -> Result<(axum::body::Bytes, Option<RequestEstimate>), Response<Body>> {
+    let body = match &mut body_json {
+        Some(json) => {
+            request_stream_usage(rest, json);
+            serde_json::to_vec(json)
+                .map(axum::body::Bytes::from)
+                .map_err(|_| {
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to serialize validated request body",
+                    )
+                })?
+        }
+        None => raw,
+    };
+    let estimate =
+        RequestEstimate::for_request(provider, method, rest, &body, body_json.as_ref());
+    Ok((body, estimate))
 }
 
 /// Request path for per-task Unix sockets only. The socket's grant
@@ -163,7 +179,7 @@ pub(crate) async fn process_request(
         Err(err_resp) => return err_resp,
     };
 
-    let (body_bytes, body_json) = match read_validated_body(body).await {
+    let (raw_body, body_json) = match read_body(body).await {
         Ok(parsed) => parsed,
         Err(err_resp) => return err_resp,
     };
@@ -182,6 +198,12 @@ pub(crate) async fn process_request(
     if inspected && let Err(err_resp) = hosted::enforce(provider, body_json.as_ref(), &grant) {
         return err_resp;
     }
+
+    let (body_bytes, estimate) =
+        match prepare_upstream_body(provider, &parts.method, &rest, raw_body, body_json) {
+            Ok(prepared) => prepared,
+            Err(err_resp) => return err_resp,
+        };
 
     let (url, upstream_headers) =
         match build_upstream_target(provider, config, &parts, &rest, &body_bytes) {
@@ -224,13 +246,12 @@ pub(crate) async fn process_request(
         },
     };
 
-    let expect_usage = provider.expects_usage(&parts.method, &rest);
     build_upstream_response(
         upstream,
         &grant,
         provider,
         request_model,
-        expect_usage,
+        estimate,
         in_flight,
     )
 }
@@ -240,11 +261,13 @@ fn build_upstream_response(
     grant: &Grant,
     provider: Provider,
     request_model: Option<String>,
-    expect_usage: bool,
+    estimate: Option<RequestEstimate>,
     in_flight: InFlightGuard,
 ) -> Response<Body> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Providers bill successful generations only.
+    let estimate = estimate.filter(|_| status.is_success());
     // Fail closed on a non-identity Content-Encoding (including non-UTF-8
     // header values) despite requesting identity: relaying compressed bytes
     // would corrupt the sandbox stream and silently record $0 (reqwest here
@@ -262,7 +285,15 @@ fn build_upstream_response(
             })
         });
     if non_identity_encoding {
-        grant.usage.cost_unknown.store(true, Ordering::SeqCst);
+        if let Some(estimate) = estimate {
+            charge_unreported(
+                &grant.usage,
+                provider,
+                request_model.as_deref(),
+                estimate,
+                0,
+            );
+        }
         return error_response(
             StatusCode::BAD_GATEWAY,
             "upstream returned an unsupported content encoding",
@@ -287,14 +318,13 @@ fn build_upstream_response(
         }
         builder = builder.header(name, value);
     }
-    let expect_usage = status.is_success() && expect_usage;
     builder
         .body(pump_body(
             upstream,
             Arc::clone(&grant.usage),
             provider,
             request_model,
-            expect_usage,
+            estimate,
             in_flight,
         ))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "failed to build response"))
@@ -326,7 +356,7 @@ fn parse_provider_route(
 fn acquire_grant_slot(grant: &Grant) -> Result<InFlightGuard, Response<Body>> {
     // Hard v1 caps: request count + concurrency (body size is enforced by
     // the bounded read). USD budget here is soft/post-hoc: it only reflects
-    // proxy-known cost observed from completed responses so far. `>=` (not
+    // cost charged for finished responses so far. `>=` (not
     // `>`): a request arriving exactly at budget is refused, and a zero
     // budget is *no* budget (fail closed), never unlimited.
     if grant.usage.snapshot().known_cost_usd >= grant.budget_usd {
@@ -401,6 +431,7 @@ mod tests {
     use crate::proxy::usage::{GrantLimits, GrantUsage, McpLimits};
     use factory_core::model::CostUsd;
     use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     fn test_grant(limits: GrantLimits) -> Grant {
