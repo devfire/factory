@@ -87,75 +87,6 @@ pub(crate) fn resolve_run_workflow_source(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ValidationError, resolve_run_workflow_source};
-    use factory_core::model::RunWorkflowSource;
-
-    const WALKING_SKELETON_YAML: &str = include_str!("../../../../examples/walking-skeleton.yaml");
-
-    #[test]
-    fn inline_run_without_workflow_name_derives_it_from_yaml() {
-        let source =
-            resolve_run_workflow_source(None, None, None, Some(WALKING_SKELETON_YAML.to_owned()))
-                .expect("yaml-only inline source resolves");
-        assert_eq!(
-            source,
-            RunWorkflowSource::Inline {
-                workflow_name: "walking-skeleton".to_owned(),
-                workflow_yaml: WALKING_SKELETON_YAML.to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn inline_run_with_matching_workflow_name_still_resolves() {
-        let source = resolve_run_workflow_source(
-            None,
-            None,
-            Some("walking-skeleton".to_owned()),
-            Some(WALKING_SKELETON_YAML.to_owned()),
-        )
-        .expect("matching name resolves");
-        assert_eq!(
-            source,
-            RunWorkflowSource::Inline {
-                workflow_name: "walking-skeleton".to_owned(),
-                workflow_yaml: WALKING_SKELETON_YAML.to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn inline_run_with_mismatched_workflow_name_is_rejected() {
-        let err = resolve_run_workflow_source(
-            None,
-            None,
-            Some("plan-review-loop".to_owned()),
-            Some(WALKING_SKELETON_YAML.to_owned()),
-        )
-        .expect_err("mismatched name must be rejected");
-        assert_eq!(
-            err,
-            ValidationError::Invalid(
-                "workflow_name `plan-review-loop` does not match workflow definition name `walking-skeleton`"
-                    .to_owned()
-            )
-        );
-    }
-
-    #[test]
-    fn workflow_name_alone_without_yaml_is_rejected() {
-        let err =
-            resolve_run_workflow_source(None, None, Some("walking-skeleton".to_owned()), None)
-                .expect_err("name without yaml must be rejected");
-        assert_eq!(
-            err,
-            ValidationError::Invalid("provide either workflow_id or workflow_yaml".to_owned())
-        );
-    }
-}
-
 /// 2D node position in the visual workflow editor.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -442,5 +373,74 @@ impl From<WorkflowDetail> for WorkflowDetailResponse {
             workflow: WorkflowResponse::from(d.workflow),
             revision: WorkflowRevisionResponse::from(d.revision),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ValidationError, resolve_run_workflow_source};
+    use factory_core::model::RunWorkflowSource;
+
+    const WALKING_SKELETON_YAML: &str = include_str!("../../../../examples/walking-skeleton.yaml");
+
+    #[test]
+    fn inline_run_without_workflow_name_derives_it_from_yaml() {
+        let source =
+            resolve_run_workflow_source(None, None, None, Some(WALKING_SKELETON_YAML.to_owned()))
+                .expect("yaml-only inline source resolves");
+        assert_eq!(
+            source,
+            RunWorkflowSource::Inline {
+                workflow_name: "walking-skeleton".to_owned(),
+                workflow_yaml: WALKING_SKELETON_YAML.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn inline_run_with_matching_workflow_name_still_resolves() {
+        let source = resolve_run_workflow_source(
+            None,
+            None,
+            Some("walking-skeleton".to_owned()),
+            Some(WALKING_SKELETON_YAML.to_owned()),
+        )
+        .expect("matching name resolves");
+        assert_eq!(
+            source,
+            RunWorkflowSource::Inline {
+                workflow_name: "walking-skeleton".to_owned(),
+                workflow_yaml: WALKING_SKELETON_YAML.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn inline_run_with_mismatched_workflow_name_is_rejected() {
+        let err = resolve_run_workflow_source(
+            None,
+            None,
+            Some("plan-review-loop".to_owned()),
+            Some(WALKING_SKELETON_YAML.to_owned()),
+        )
+        .expect_err("mismatched name must be rejected");
+        assert_eq!(
+            err,
+            ValidationError::Invalid(
+                "workflow_name `plan-review-loop` does not match workflow definition name `walking-skeleton`"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn workflow_name_alone_without_yaml_is_rejected() {
+        let err =
+            resolve_run_workflow_source(None, None, Some("walking-skeleton".to_owned()), None)
+                .expect_err("name without yaml must be rejected");
+        assert_eq!(
+            err,
+            ValidationError::Invalid("provide either workflow_id or workflow_yaml".to_owned())
+        );
     }
 }
