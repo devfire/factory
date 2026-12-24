@@ -44,8 +44,8 @@ use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
 
-use factory_web::auth::{AuthState, CsrfToken, csrf_token_for};
-use factory_web::mcp_auth::{McpOAuth, McpOAuthEngine, ResolvedMcpOAuth};
+use factory_api::mcp_engine::{McpOAuth, McpOAuthEngine, ResolvedMcpOAuth};
+use factory_web::auth::{AuthState, BrowserFlowState, CsrfToken, csrf_token_for};
 use factory_web::ui::mcp_servers::auth_status_copy;
 use factory_web::{WebState, mcp_auth, ui};
 
@@ -311,10 +311,17 @@ impl McpOAuthFlowStore for FakeMcp {
     }
     async fn consume_mcp_oauth_request(
         &self,
+        auth: &AuthContext,
         hash: &str,
         now_: DateTime<Utc>,
     ) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError> {
-        let req = self.requests.lock().unwrap().remove(hash);
+        let req = {
+            let mut requests = self.requests.lock().unwrap();
+            let own = requests
+                .get(hash)
+                .is_some_and(|r| r.tenant_id == auth.tenant_id && r.user_id == auth.user_id);
+            own.then(|| requests.remove(hash)).flatten()
+        };
         let Some(req) = req.filter(|r| r.expires_at > now_) else {
             return Ok(None);
         };
@@ -494,6 +501,8 @@ impl WorkflowStore for FakeWorkflowStore {
 
 struct Setup {
     auth_state: AuthState,
+    sealer: SecretEncryption,
+    mcp_oauth: McpOAuth,
     fake: Arc<FakeMcp>,
     engine: Arc<FakeEngine>,
     ctx: AuthContext,
@@ -559,20 +568,15 @@ async fn setup() -> Setup {
         identity_provider: Arc::new(FakeProvider),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         clock: Arc::new(FixedClock),
-        llm_provider_store: None,
-        llm_enrollments: Arc::new(LlmEnrollmentRegistry::new()),
-        mcp_admin_store: Some(fake.clone()),
-        mcp_oauth_flow_store: Some(fake.clone()),
-        mcp_operator_clients: registry,
-        mcp_oauth_engine: Some(engine.clone()),
         local_login_enabled: false,
         github_login_enabled: true,
-        secret_sealer: Some(sealer),
         trusted_proxy_cidrs: Arc::new(Vec::new()),
         public_base_url: None,
     };
     Setup {
         auth_state,
+        sealer,
+        mcp_oauth: McpOAuth::with_engine(fake.clone(), engine.clone(), registry),
         fake,
         engine,
         ctx,
@@ -616,24 +620,58 @@ async fn req(
     )
 }
 
-fn state_cookie(headers: &axum::http::HeaderMap) -> String {
-    let raw = headers
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("factory_oauth_state="))
-        .expect("state cookie");
-    raw.trim_start_matches("factory_oauth_state=")
-        .split(';')
-        .next()
+fn state_param(headers: &axum::http::HeaderMap) -> String {
+    let location = headers.get(header::LOCATION).unwrap().to_str().unwrap();
+    Url::parse(location)
         .unwrap()
-        .to_owned()
+        .query_pairs()
+        .find(|(name, _)| name == "state")
+        .expect("state parameter")
+        .1
+        .into_owned()
 }
 fn auth_router(s: &Setup) -> axum::Router {
     axum::Router::new()
         .route("/auth/mcp/{id}/connect", post(mcp_auth::connect))
         .route("/auth/mcp/callback", get(mcp_auth::callback))
-        .with_state(s.auth_state.clone())
+        .with_state(BrowserFlowState {
+            auth: s.auth_state.clone(),
+            api: web_state(s).api,
+        })
+}
+
+/// Signs in a second user as an admin of a tenant of their own.
+async fn other_admin_session(s: &Setup) -> String {
+    let token = "other-admin-browser-token-123456";
+    let outcome = s
+        .auth_state
+        .identity_store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: "222".to_owned(),
+                login: "bob".to_owned(),
+                email: None,
+            },
+            &[],
+            now(),
+        )
+        .await
+        .unwrap();
+    s.auth_state
+        .identity_store
+        .create_session(&NewSession {
+            token_sha256: hash_session_token(token),
+            user_id: outcome.user_id,
+            tenant_id: outcome.personal_tenant_id,
+            kind: SessionKind::Browser,
+            expires_at: now() + chrono::Duration::days(30),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+    s.fake.admins.lock().unwrap().insert(outcome.user_id);
+    format!("factory_session={token}")
 }
 
 #[tokio::test]
@@ -682,21 +720,31 @@ async fn pkce_flow_csrf_state_admin_and_sealed_bundle() {
     assert!(loc.contains("code_challenge_method=S256"), "{loc}");
     assert!(!loc.contains("scope="), "scope must be omitted: {loc}");
     assert!(!loc.contains(PROFILE_SECRET), "{loc}");
-    let state = state_cookie(&headers);
-    // State mismatch.
+    let state = state_param(&headers);
+    // A state this session never started.
     let (st, _, _) = req(
         &router,
         "GET",
-        &format!("/auth/mcp/callback?code=abc&state={state}"),
-        Some(format!("{session}; factory_oauth_state=wrong")),
+        "/auth/mcp/callback?code=abc&state=wrong",
+        Some(session.clone()),
         None,
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    // Callback succeeds.
+    // A forwarded link: no session, then another user's session. Neither
+    // attaches anything nor burns the initiator's state.
+    let other = other_admin_session(&s).await;
     let cb = format!("/auth/mcp/callback?code=abc&state={state}");
-    let cookie = format!("{session}; factory_oauth_state={state}");
-    let (st, headers, body) = req(&router, "GET", &cb, Some(cookie.clone()), None).await;
+    for (cookie, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(other), StatusCode::BAD_REQUEST),
+    ] {
+        let (st, _, body) = req(&router, "GET", &cb, cookie, None).await;
+        assert_eq!(st, expected, "{body}");
+        assert!(s.fake.stored.lock().unwrap().is_none());
+    }
+    // Callback succeeds.
+    let (st, headers, body) = req(&router, "GET", &cb, Some(session.clone()), None).await;
     assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
     assert_eq!(
         headers.get(header::LOCATION).unwrap().to_str().unwrap(),
@@ -709,7 +757,7 @@ async fn pkce_flow_csrf_state_admin_and_sealed_bundle() {
         Some(PROFILE_SECRET)
     );
     // Replay fails (atomic consume).
-    let (st, _, _) = req(&router, "GET", &cb, Some(cookie), None).await;
+    let (st, _, _) = req(&router, "GET", &cb, Some(session.clone()), None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     // Sealed bundle opens under canonical_mcp_aad; secret never in stored metadata.
     let stored = s.fake.stored.lock().unwrap().clone().unwrap();
@@ -747,7 +795,7 @@ async fn callback_after_reconfiguration_or_demotion_persists_nothing() {
         )
         .await;
         assert_eq!(st, StatusCode::SEE_OTHER);
-        let state = state_cookie(&headers);
+        let state = state_param(&headers);
         if demoted {
             s.fake.admins.lock().unwrap().remove(&s.ctx.user_id);
         } else {
@@ -761,7 +809,7 @@ async fn callback_after_reconfiguration_or_demotion_persists_nothing() {
             &router,
             "GET",
             &format!("/auth/mcp/callback?code=abc&state={state}"),
-            Some(format!("{session}; factory_oauth_state={state}")),
+            Some(session.clone()),
             None,
         )
         .await;
@@ -818,8 +866,9 @@ fn web_state(s: &Setup) -> WebState {
         skill_store: pg.clone(),
         llm_provider_store: pg.clone(),
         mcp_store: s.fake.clone(),
+        mcp_oauth: Some(s.mcp_oauth.clone()),
         llm_enrollments: Arc::new(LlmEnrollmentRegistry::new()),
-        secret_sealer: None,
+        secret_sealer: Some(s.sealer.clone()),
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ReadyNow),
         config: ApiConfig::default(),
@@ -972,14 +1021,13 @@ async fn injected_clients_and_private_allowlist_reach_the_oauth_engine() {
             .endpoint_url = McpEndpointUrl::parse(&endpoint).unwrap();
         let accept = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
         let mut api = web_state(&s).api;
-        api.secret_sealer.clone_from(&s.auth_state.secret_sealer);
         let config = McpOperatorConfig::parse(allowlist.as_deref(), Some(&clients)).unwrap();
-        let router = factory_web::mount_web_and_metrics_with_mcp_oauth(
+        api.mcp_oauth = Some(McpOAuth::new(s.fake.clone(), config).unwrap());
+        let router = factory_web::mount_web_and_metrics(
             axum::Router::new(),
             api,
             Arc::new(factory_core::events::BroadcastEventBus::default()),
             CancellationToken::new(),
-            Some(McpOAuth::new(s.fake.clone(), config).unwrap()),
         );
         let uri = format!("/auth/mcp/{}/connect", s.server_id);
         let (st, _, body) = req(

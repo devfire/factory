@@ -36,8 +36,8 @@ pub(crate) enum McpCommand {
     /// Create a remote MCP server (tenant admin). Transport is remote
     /// `http` (Streamable HTTP) or `sse` (legacy HTTP+SSE) over HTTPS
     /// only — stdio servers are not supported. For `oauth2` servers,
-    /// connect from the Web UI (`/ui/mcp-servers`); the dedicated MCP
-    /// OAuth App must register `https://<factory>/auth/mcp/callback`
+    /// run `factory mcp connect` next; a dedicated MCP OAuth App must
+    /// register `https://<factory>/auth/mcp/callback`
     /// exactly (separate from `FACTORY_GITHUB_CLIENT_*` identity login).
     Create {
         /// Server name (`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`).
@@ -86,6 +86,12 @@ pub(crate) enum McpCommand {
         enable: bool,
         #[arg(long)]
         disable: bool,
+    },
+    /// Print the URL that connects an `oauth2` server (tenant admin). Open
+    /// it in a browser signed in to Factory as the same user and tenant.
+    Connect {
+        /// MCP server UUID or exact name.
+        target: String,
     },
     /// Clear stored OAuth tokens for a server (tenant admin). Factory
     /// clears only its stored copy and does not call provider revocation;
@@ -145,6 +151,7 @@ pub(crate) async fn resolve_mcp_server_id(client: &FactoryClient, target: &str) 
     }
 }
 
+#[allow(clippy::too_many_lines)] // One arm per subcommand.
 pub(crate) async fn cmd_mcp(api: &ApiClientArgs, sub: McpCommand) -> Result<()> {
     let client = build_client(api)?;
     match sub {
@@ -222,6 +229,14 @@ pub(crate) async fn cmd_mcp(api: &ApiClientArgs, sub: McpCommand) -> Result<()> 
                 .patch_mcp_server(id, &req)
                 .await
                 .context("failed to update MCP server (tenant admin required)")?;
+            print_json(&resp)?;
+        }
+        McpCommand::Connect { target } => {
+            let id = resolve_mcp_server_id(&client, &target).await?;
+            let resp = client
+                .authorize_mcp_server(id)
+                .await
+                .context("failed to start connecting (tenant admin required)")?;
             print_json(&resp)?;
         }
         McpCommand::ClearOauth { target } => {

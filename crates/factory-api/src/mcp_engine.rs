@@ -1,12 +1,11 @@
 //! MCP OAuth discovery/DCR/exchange engine and its injected wiring.
-
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use factory_api::mcp_oauth_client::{
+use crate::mcp_oauth_client::{
     ExchangedTokens, McpOAuthError, McpOAuthHttpClient, exchange_authorization_code,
     register_dynamic_client, resolve_mcp_oauth_plan,
 };
+use async_trait::async_trait;
 use factory_core::mcp::{McpOAuthFlowStore, McpOAuthMetadata, McpServerRecord};
 use factory_core::mcp_oauth::{
     McpOperatorConfig, OperatorOAuthClientRegistry, TokenEndpointAuthMethod,
@@ -14,8 +13,9 @@ use factory_core::mcp_oauth::{
 use secrecy::SecretString;
 use url::Url;
 
-/// Everything the `/auth/mcp/*` routes need. The engine and the callback's
+/// Everything MCP OAuth authorization needs. The engine and the callback's
 /// client-secret lookup are built from the same [`McpOperatorConfig`].
+#[derive(Clone)]
 pub struct McpOAuth {
     pub(crate) flow_store: Arc<dyn McpOAuthFlowStore>,
     pub(crate) engine: Arc<dyn McpOAuthEngine>,
@@ -42,6 +42,21 @@ impl McpOAuth {
             )),
             operator_clients: oauth_clients,
         })
+    }
+
+    /// Wiring around a caller-supplied engine, so tests can substitute a
+    /// deterministic one.
+    #[must_use]
+    pub fn with_engine(
+        flow_store: Arc<dyn McpOAuthFlowStore>,
+        engine: Arc<dyn McpOAuthEngine>,
+        operator_clients: Arc<OperatorOAuthClientRegistry>,
+    ) -> Self {
+        Self {
+            flow_store,
+            engine,
+            operator_clients,
+        }
     }
 }
 

@@ -448,6 +448,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         skill_store: inner.clone(),
         llm_provider_store: inner.clone(),
         mcp_store: inner.clone(),
+        mcp_oauth: None,
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new(),
         ),
@@ -506,6 +507,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         skill_store: inner.clone(),
         llm_provider_store: inner.clone(),
         mcp_store: inner,
+        mcp_oauth: None,
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new(),
         ),

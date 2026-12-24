@@ -1,20 +1,17 @@
 //! Connecting a GitHub App installation to a tenant. The browser callback
 //! lives in `factory-web`; both halves of the flow live here.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use factory_core::forge::{ForgeConnectApi, ForgeError};
 use factory_core::identity::AuthContext;
 use factory_core::repository::{ForgeConnectRequest, ForgeConnection};
-use secrecy::{ExposeSecret, SecretString};
-use sha2::{Digest, Sha256};
+use secrecy::ExposeSecret;
 use std::sync::Arc;
 
 use crate::ApiState;
 use crate::auth::hash_session_token;
-use crate::auth_service::mint_session_id;
 use crate::dto::ForgeAuthorizationResponse;
 use crate::error::ApiError;
+use crate::pkce::Pkce;
 
 const CONNECT_TTL_SECS: i64 = 600;
 
@@ -37,9 +34,7 @@ pub async fn start(
 ) -> Result<ForgeAuthorizationResponse, ApiError> {
     let forge = connect_api(state)?;
     crate::dto::validate_forge_name(&account, "account")?;
-    let token = mint_session_id();
-    let verifier = mint_session_id();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let pkce = Pkce::generate();
     let now = state.clock.now();
     let expires_at = now
         .checked_add_signed(chrono::Duration::seconds(CONNECT_TTL_SECS))
@@ -49,8 +44,8 @@ pub async fn start(
         .create_connect_request(
             auth,
             &ForgeConnectRequest {
-                state_sha256: hash_session_token(&token),
-                code_verifier: SecretString::from(verifier),
+                state_sha256: pkce.state_sha256,
+                code_verifier: pkce.verifier,
                 tenant_id: auth.tenant_id,
                 user_id: auth.user_id,
                 account,
@@ -60,7 +55,9 @@ pub async fn start(
         )
         .await?;
     Ok(ForgeAuthorizationResponse {
-        authorize_url: forge.authorize_url(&token, &challenge).to_string(),
+        authorize_url: forge
+            .authorize_url(&pkce.state, &pkce.challenge)
+            .to_string(),
         install_url: forge.install_url().to_string(),
         expires_at,
     })

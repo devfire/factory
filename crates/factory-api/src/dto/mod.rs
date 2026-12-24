@@ -3,6 +3,7 @@ mod enums;
 mod identity;
 mod llm;
 pub mod mcp;
+mod oauth;
 mod repo_url;
 mod repositories;
 mod requests;
@@ -37,6 +38,7 @@ pub use mcp::{
 };
 pub use skills::{CreateSkillApiRequest, PatchSkillApiRequest, SkillListResponse, SkillResponse};
 
+pub use oauth::OAuthAuthorizationResponse;
 pub use repo_url::{MAX_REPO_URL_BYTES, validate_base_commit_sha, validate_repo_url};
 pub(crate) use repositories::validate_forge_name;
 pub use repositories::{

@@ -100,6 +100,15 @@ You obviously (duh) need an LLM key.
 So, either paste `OPENROUTER_API_KEY=...` into your shell before `docker compose up` (SUPER STRONGLY NOT RECOMMENDED!), 
 ...
 or enroll a provider in the UI under **LLM Providers** (SUPER STRONGLY RECOMMENDED!). 
+The CLI can start the same browser login (tenant admin, after `factory login`):
+`factory llm connect openrouter` prints an `authorize_url`, and
+`factory llm relogin <connection>` renews one. Remote MCP servers that use OAuth
+connect the same way with `factory mcp connect <server>`. Over HTTP these are
+`POST /v1/llm-providers/{kind}/authorize`, `POST /v1/llm-providers/{id}/relogin`
+and `POST /v1/mcp-servers/{id}/oauth/authorize`. Open the URL in a browser signed
+in to Factory as the same user and tenant; anyone else is refused. If the CLI
+reaches the server on a different address than your browser does, set
+`FACTORY_PUBLIC_BASE_URL`.
 
 Everything else (database, encryption keys, the coding agent, sandboxes) is inside the Compose stack and persists in Docker volumes.
 

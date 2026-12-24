@@ -1,9 +1,10 @@
-//! Transient PKCE login state for `POST /auth/llm/{kind}/connect`
+//! Transient PKCE login state for interactive LLM provider login
 //! (issue #52): create, atomic consume with still-admin re-verification in
 //! the same statement, and bounded expiry purge.
 
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
 use factory_core::ids::Sha256Hex;
 use factory_core::llm_provider::{ConsumedLlmAuthRequest, NewLlmAuthRequest};
 use secrecy::{ExposeSecret, SecretString};
@@ -40,12 +41,14 @@ impl PgStore {
         Ok(())
     }
 
-    /// Deletes the row atomically (single-use: replay impossible) and
-    /// returns it only when unexpired AND the user is still an
-    /// owner/admin of the tenant — demotion inside the 10-minute window
-    /// fails closed with the row consumed.
+    /// Deletes the caller's own row atomically (single-use: replay
+    /// impossible) and returns it only when unexpired AND the user is still
+    /// an owner/admin of the tenant — demotion inside the 10-minute window
+    /// fails closed with the row consumed. Another user's or tenant's state
+    /// matches nothing and stays.
     pub(crate) async fn consume_llm_auth_request_impl(
         &self,
+        auth: &AuthContext,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
     ) -> Result<Option<ConsumedLlmAuthRequest>, StoreError> {
@@ -62,7 +65,8 @@ impl PgStore {
         let row = sqlx::query_as::<_, ConsumedRow>(
             "WITH consumed AS ( \
                  DELETE FROM llm_oauth_auth_requests \
-                 WHERE state_sha256 = $1 AND expires_at > $2 \
+                 WHERE state_sha256 = $1 AND tenant_id = $2 AND user_id = $3 \
+                   AND expires_at > $4 \
                  RETURNING code_verifier, provider_kind, tenant_id, user_id, \
                            relogin_provider_id, key_label, next \
              ) \
@@ -76,6 +80,8 @@ impl PgStore {
              )",
         )
         .bind(state_sha256.as_str())
+        .bind(auth.tenant_id)
+        .bind(auth.user_id)
         .bind(now)
         .fetch_optional(&self.pool)
         .await

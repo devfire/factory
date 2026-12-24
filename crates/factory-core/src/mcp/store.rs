@@ -174,9 +174,11 @@ pub trait McpOAuthFlowStore: Send + Sync + 'static {
         &self,
         request: &NewMcpOAuthRequest,
     ) -> Result<(), StoreError>;
-    /// Atomic consume: unexpired and `user_id` still tenant admin.
+    /// Atomic consume: unexpired, started by `auth`'s user in `auth`'s tenant,
+    /// and that user still tenant admin. Anyone else's state is left untouched.
     async fn consume_mcp_oauth_request(
         &self,
+        auth: &AuthContext,
         state_sha256: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError>;

@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_api::auth::LoginAllowlist;
 use factory_api::github::GithubProvider;
+use factory_api::mcp_engine::McpOAuth;
 use factory_api::{
     ApiConfig, ApiState, IpCidr, ReadinessCheck, build_router, serve_with_graceful_shutdown,
 };
@@ -22,7 +23,6 @@ use factory_core::local_auth;
 use factory_core::mcp_oauth::McpOperatorConfig;
 use factory_core::ports::SystemClock;
 use factory_store_pg::{PgEventBus, PgStore};
-use factory_web::mcp_auth::McpOAuth;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -293,17 +293,50 @@ fn build_http_router(
         ),
     };
     if secret_sealer.is_none() {
-        warn!(
-            "no FACTORY_SECRET_ENCRYPTION_PUBKEY: LLM provider login routes (/auth/llm/*) disabled"
-        );
+        warn!("no FACTORY_SECRET_ENCRYPTION_PUBKEY: LLM provider login and MCP OAuth disabled");
     }
-    let llm_enrollments = Arc::new(
+    let llm_enrollments = llm_enrollments()?;
+    let mcp_oauth = configure_mcp_oauth(opts, store.clone())?;
+    let state = ApiState {
+        run_control: store.clone(),
+        run_store: store.clone(),
+        artifact_store: store.clone(),
+        identity_store: store.clone(),
+        llm_provider_store: store.clone(),
+        mcp_store: store.clone(),
+        mcp_oauth: Some(mcp_oauth),
+        llm_enrollments,
+        secret_sealer,
+        identity_provider,
+        allowlist,
+        workflow_store: store.clone(),
+        repository_store: store.clone(),
+        forge: connect_github_app()?,
+        skill_store: store.clone(),
+        clock,
+        readiness: Arc::new(PgStoreReadiness(store)),
+        config,
+        draining,
+    };
+    Ok(factory_web::mount_web_and_metrics(
+        build_router(state.clone()),
+        state,
+        event_bus,
+        cancel,
+    ))
+}
+
+fn llm_enrollments() -> Result<Arc<factory_core::llm_provider::LlmEnrollmentRegistry>> {
+    Ok(Arc::new(
         factory_core::llm_provider::LlmEnrollmentRegistry::new()
             .register(Arc::new(
                 factory_api::llm_openrouter::OpenRouterEnrollment::new()?,
             ))
             .register(Arc::new(factory_core::llm_bedrock::BedrockEnrollment)),
-    );
+    ))
+}
+
+fn configure_mcp_oauth(opts: &ServeArgs, store: Arc<PgStore>) -> Result<McpOAuth> {
     // Serve side of the MCP operator config: the private allowlist gates
     // OAuth discovery/exchange egress and the client registry supplies
     // confidential clients at the dedicated `/auth/mcp/callback` (separate
@@ -318,35 +351,7 @@ fn build_http_router(
             "MCP operator OAuth clients configured: register the dedicated MCP OAuth App callback https://<factory>/auth/mcp/callback (separate from the GitHub identity-login app)"
         );
     }
-    let state = ApiState {
-        run_control: store.clone(),
-        run_store: store.clone(),
-        artifact_store: store.clone(),
-        identity_store: store.clone(),
-        llm_provider_store: store.clone(),
-        mcp_store: store.clone(),
-        llm_enrollments,
-        secret_sealer,
-        identity_provider,
-        allowlist,
-        workflow_store: store.clone(),
-        repository_store: store.clone(),
-        forge: connect_github_app()?,
-        skill_store: store.clone(),
-        clock,
-        readiness: Arc::new(PgStoreReadiness(store.clone())),
-        config,
-        draining,
-    };
-    let mcp_oauth =
-        McpOAuth::new(store, mcp_config).context("invalid MCP OAuth HTTP client configuration")?;
-    Ok(factory_web::mount_web_and_metrics_with_mcp_oauth(
-        build_router(state.clone()),
-        state,
-        event_bus,
-        cancel,
-        Some(mcp_oauth),
-    ))
+    McpOAuth::new(store, mcp_config).context("invalid MCP OAuth HTTP client configuration")
 }
 
 /// The GitHub App as the server uses it: connecting installations needs its

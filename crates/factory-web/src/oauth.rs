@@ -12,13 +12,14 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 
 use crate::auth::{
-    AUTH_REQUEST_TTL_SECS, AuthState, OAuthPkce, append_cookie, authenticate_request,
+    AUTH_REQUEST_TTL_SECS, AuthState, append_cookie, authenticate_request,
     clear_state_cookie_value, csrf_token_for, render_login, safe_next, session_cookie_value,
     state_cookie_value, tokens_match, verify_state_cookie,
 };
 use crate::origin::{MaybeConnectInfo, connect_peer};
 use factory_api::auth::hash_session_token;
 use factory_api::auth_service::AuthError;
+use factory_api::pkce::Pkce;
 
 #[derive(Debug, Deserialize)]
 pub struct NextQuery {
@@ -51,7 +52,7 @@ pub async fn github_authorize(
         )
             .into_response();
     };
-    let pkce = OAuthPkce::generate();
+    let pkce = Pkce::generate();
     let request = NewAuthRequest {
         state_sha256: pkce.state_sha256,
         code_verifier: pkce.verifier,

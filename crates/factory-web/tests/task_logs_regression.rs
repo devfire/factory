@@ -153,6 +153,7 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         skill_store: lazy_pg.clone(),
         llm_provider_store: lazy_pg.clone(),
         mcp_store: lazy_pg,
+        mcp_oauth: None,
         llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
         secret_sealer: None,
         clock: Arc::new(FixedClock),

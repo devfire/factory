@@ -2,7 +2,6 @@ pub mod auth;
 mod forge_auth;
 pub mod llm_auth;
 pub mod mcp_auth;
-mod mcp_engine;
 mod middleware;
 pub mod oauth;
 pub mod sse;
@@ -59,50 +58,20 @@ pub fn metrics_router(handle: PrometheusHandle) -> Router {
 
 /// Mounts the embedded Web UI, SSE event stream,
 /// and low-cardinality RED metrics middleware onto `api_router`.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub fn mount_web_and_metrics(
     api_router: Router,
     api_state: ApiState,
     event_bus: Arc<dyn EventBus>,
     cancel: CancellationToken,
 ) -> Router {
-    mount_web_and_metrics_with_mcp_oauth(api_router, api_state, event_bus, cancel, None)
-}
-
-/// Like [`mount_web_and_metrics`], but with [`mcp_auth::McpOAuth`] wired so
-/// the `/auth/mcp/*` browser connect/callback routes are live instead of
-/// refusing with 503. Composition roots holding a store that implements both
-/// MCP ports (e.g. `PgStore`) must use this variant.
-#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
-pub fn mount_web_and_metrics_with_mcp_oauth(
-    api_router: Router,
-    api_state: ApiState,
-    event_bus: Arc<dyn EventBus>,
-    cancel: CancellationToken,
-    mcp_oauth: Option<mcp_auth::McpOAuth>,
-) -> Router {
-    let (mcp_oauth_flow_store, mcp_oauth_engine, mcp_operator_clients) = match mcp_oauth {
-        Some(mcp_auth::McpOAuth {
-            flow_store,
-            engine,
-            operator_clients,
-        }) => (Some(flow_store), Some(engine), operator_clients),
-        None => (None, None, Arc::default()),
-    };
     let auth_state = auth::AuthState {
         identity_store: Arc::clone(&api_state.identity_store),
         identity_provider: Arc::clone(&api_state.identity_provider),
         allowlist: Arc::clone(&api_state.allowlist),
         clock: Arc::clone(&api_state.clock),
-        llm_provider_store: Some(Arc::clone(&api_state.llm_provider_store)),
-        llm_enrollments: Arc::clone(&api_state.llm_enrollments),
-        mcp_admin_store: Some(Arc::clone(&api_state.mcp_store)),
-        mcp_oauth_flow_store,
-        mcp_operator_clients,
-        mcp_oauth_engine,
         local_login_enabled: api_state.config.local_login_enabled,
         github_login_enabled: api_state.config.github_login_enabled,
-        secret_sealer: api_state.secret_sealer.clone(),
         trusted_proxy_cidrs: Arc::new(api_state.config.trusted_proxy_cidrs.clone()),
         public_base_url: api_state.config.public_base_url.clone(),
     };
@@ -167,6 +136,23 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
         origin_policy.clone(),
     );
 
+    let browser_flows = auth::BrowserFlowState {
+        auth: auth_state.clone(),
+        api: api_state.clone(),
+    };
+    // LLM and MCP connect forms and provider callbacks; the flows themselves
+    // live in `factory-api`.
+    let oauth_routes = Router::new()
+        .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
+        .route(
+            "/auth/llm/connections/{id}/relogin",
+            post(llm_auth::relogin),
+        )
+        .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
+        .route("/auth/mcp/{id}/connect", post(mcp_auth::connect))
+        .route("/auth/mcp/callback", get(mcp_auth::callback))
+        .with_state(browser_flows.clone());
+
     // Unauthenticated login/callback/LLM-connect endpoints hit Postgres and
     // outbound OAuth providers, so they get the same bounded
     // concurrency/load-shedding/timeout pool as the authenticated UI routes
@@ -179,19 +165,12 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
                     .route("/ui/logout", post(auth::logout))
                     .route("/auth/github/callback", get(oauth::github_callback))
                     .route("/auth/device", get(oauth::device_page))
-                    .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
-                    .route(
-                        "/auth/llm/connections/{id}/relogin",
-                        post(llm_auth::relogin),
-                    )
-                    .route("/auth/llm/{kind}/callback", get(llm_auth::callback))
-                    .route("/auth/mcp/{id}/connect", post(mcp_auth::connect))
-                    .route("/auth/mcp/callback", get(mcp_auth::callback))
                     .route(
                         "/ui/app.css",
                         css_asset(include_str!("../templates/app.css")),
                     )
                     .with_state(auth_state.clone())
+                    .merge(oauth_routes)
                     .layer(axum_mw::from_fn_with_state(
                         origin_policy.clone(),
                         origin::canonical_loopback_redirect,
@@ -210,10 +189,7 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
         with_capacity_limits(
             Router::new()
                 .route("/auth/forge/github/callback", get(forge_auth::callback))
-                .with_state(forge_auth::ForgeCallbackState {
-                    auth: auth_state.clone(),
-                    api: api_state.clone(),
-                })
+                .with_state(browser_flows)
                 .layer(axum_mw::from_fn_with_state(
                     origin_policy.clone(),
                     origin::canonical_loopback_redirect,

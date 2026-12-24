@@ -2,12 +2,14 @@
 //! bindings (`/v1/llm-providers`, `/v1/workflows/{id}/llm-providers`).
 //! Response types are the handler DTOs, so wire shape cannot drift here.
 
+use factory_core::llm_provider::LlmProviderKind;
 use reqwest::Method;
 use uuid::Uuid;
 
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::{
-    LlmProviderBindingResponse, LlmProviderListResponse, WorkflowLlmBindingsResponse,
+    LlmProviderBindingResponse, LlmProviderListResponse, OAuthAuthorizationResponse,
+    WorkflowLlmBindingsResponse,
 };
 
 impl FactoryClient {
@@ -18,6 +20,46 @@ impl FactoryClient {
     /// Returns [`ClientError`] on HTTP, URL, or decode failure.
     pub async fn list_llm_providers(&self) -> Result<LlmProviderListResponse, ClientError> {
         self.get_json("v1/llm-providers").await
+    }
+
+    /// Starts an interactive login for a new connection of `kind` (admin
+    /// only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn authorize_llm_provider(
+        &self,
+        kind: &str,
+    ) -> Result<OAuthAuthorizationResponse, ClientError> {
+        // Validated so the value cannot steer the request to another path.
+        let kind = LlmProviderKind::parse(kind)
+            .map_err(|_| ClientError::InvalidUrl(format!("invalid provider kind `{kind}`")))?;
+        self.request_json::<(), _>(
+            Method::POST,
+            &format!("v1/llm-providers/{}/authorize", kind.as_str()),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Starts an interactive login that renews connection `id` (admin only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn relogin_llm_provider(
+        &self,
+        id: Uuid,
+    ) -> Result<OAuthAuthorizationResponse, ClientError> {
+        self.request_json::<(), _>(
+            Method::POST,
+            &format!("v1/llm-providers/{id}/relogin"),
+            None,
+            None,
+        )
+        .await
     }
 
     /// Lists a workflow's LLM bindings in the caller's tenant.
