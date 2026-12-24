@@ -123,6 +123,8 @@ export FACTORY_GITHUB_APP_CLIENT_SECRET=...
 
 ./target/release/factory dev
 ```
+NOTE: you have to list the whole pem file in there. Like so:
+`printf 'FACTORY_GITHUB_APP_PRIVATE_KEY="%s"\n' "$(cat /path/to/your-app.private-key.pem)" >> .env`
 
 ## GitHub App
 
@@ -145,18 +147,20 @@ Then generate a private key and a client secret, and set the variables above.
 In a second terminal, connect the App to your tenant (tenant admin only):
 
 ```sh
-./target/release/factory login
-./target/release/factory forge connect your-account
+docker compose exec factory factory login
+docker compose exec factory factory forge connect whatever_account_name_you_want
 ```
 
 Install the App from `install_url` if you have not, then open `authorize_url` in
 a browser signed in to Factory as the same user. Register a repository and run
 plan → review → implement → pull request on it:
 
+NOTE: You'll get back the connection ID - that's important for subsequent stages!
+
 ```sh
-./target/release/factory forge list                       # connection id
-./target/release/factory repo add --connection <id> your-repo
-./target/release/factory run \
+docker compose exec factory forge list                       # connection id
+docker compose exec factory repo add --connection <id> your-repo
+docker compose exec factory run \
   --repository <repository-id> \
   --base-commit "$(git ls-remote https://github.com/your-account/your-repo HEAD | cut -f1)" \
   --prompt "Describe the change you want" \
