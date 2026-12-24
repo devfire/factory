@@ -84,3 +84,51 @@ async fn unreadable_credentials_are_not_reported_as_logged_out() {
     assert!(stderr.contains("failed to read stored CLI credentials"));
     assert!(!stderr.contains("factory login"), "{stderr}");
 }
+
+#[tokio::test]
+async fn local_login_reads_the_password_from_stdin() {
+    use tokio::io::AsyncWriteExt;
+
+    let api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/local/token"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "username": "ci",
+            "password": "correct horse battery"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "session-token",
+            "token_type": "Bearer",
+            "expires_in": 43200
+        })))
+        .expect(1)
+        .mount(&api)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let credentials_file = dir.path().join("credentials");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_factory"))
+        .args(["login", "--local", "--username", "ci"])
+        .env_clear()
+        .env("FACTORY_API_URL", api.uri())
+        .env("FACTORY_CREDENTIALS_FILE", &credentials_file)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"correct horse battery\r\n").await.unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "login failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "Logged in.\n");
+    assert_eq!(
+        std::fs::read_to_string(&credentials_file).unwrap().trim(),
+        "session-token"
+    );
+    api.verify().await;
+}

@@ -48,7 +48,9 @@ impl IdentityStore for PgStore {
              FROM sessions s \
              JOIN tenant_memberships m ON m.tenant_id = s.tenant_id AND m.user_id = s.user_id \
              JOIN tenants t ON t.id = s.tenant_id \
-             WHERE s.token_sha256 = $1 AND s.revoked_at IS NULL AND s.expires_at > $2",
+             WHERE s.token_sha256 = $1 AND s.revoked_at IS NULL AND s.expires_at > $2 \
+               AND NOT EXISTS(SELECT 1 FROM local_credentials c \
+                   WHERE c.user_id = s.user_id AND c.disabled_at IS NOT NULL)",
         )
         .bind(token_sha256.as_str())
         .bind(now)
@@ -97,6 +99,13 @@ impl IdentityStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // A password reset updates this row before revoking sessions; waiting
+        // for it keeps the rotated session from outliving the reset.
+        sqlx::query("SELECT 1 FROM local_credentials WHERE user_id = $1 FOR SHARE")
+            .bind(new_session.user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
         let old: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
             "SELECT user_id, expires_at FROM sessions \
              WHERE token_sha256 = $1 AND revoked_at IS NULL AND expires_at > $2 \
@@ -287,8 +296,10 @@ impl IdentityStore for PgStore {
                 });
             };
             let is_member: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM tenant_memberships \
-                 WHERE tenant_id = $1 AND user_id = $2)",
+                "SELECT EXISTS(SELECT 1 FROM tenant_memberships m \
+                 WHERE m.tenant_id = $1 AND m.user_id = $2 \
+                   AND NOT EXISTS(SELECT 1 FROM local_credentials c \
+                       WHERE c.user_id = m.user_id AND c.disabled_at IS NOT NULL))",
             )
             .bind(tid)
             .bind(uid)
@@ -384,6 +395,12 @@ impl IdentityStore for PgStore {
         // Keep the existing user for this identity if there is one; only a
         // first-ever grant creates a user (login snapshot stays NULL).
         let user_id = ensure_identity(&mut tx, provider, subject, None, now).await?;
+        sqlx::query("DELETE FROM tenant_membership_removals WHERE tenant_id = $1 AND user_id = $2")
+            .bind(tenant_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
         upsert_membership(
             &mut tx,
             tenant_id,
@@ -512,7 +529,8 @@ impl IdentityStore for PgStore {
             "INSERT INTO local_credentials (user_id, username, password_hash, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $4) \
              ON CONFLICT (username) DO UPDATE SET user_id = EXCLUDED.user_id, \
-                 password_hash = EXCLUDED.password_hash, updated_at = EXCLUDED.updated_at",
+                 password_hash = EXCLUDED.password_hash, updated_at = EXCLUDED.updated_at, \
+                 disabled_at = NULL",
         )
         .bind(outcome.user_id)
         .bind(username)
@@ -527,11 +545,14 @@ impl IdentityStore for PgStore {
     }
 
     async fn local_password_hash(&self, username: &str) -> Result<Option<String>, StoreError> {
-        sqlx::query_scalar("SELECT password_hash FROM local_credentials WHERE username = $1")
-            .bind(username)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx_err)
+        sqlx::query_scalar(
+            "SELECT password_hash FROM local_credentials \
+             WHERE username = $1 AND disabled_at IS NULL",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)
     }
 
     async fn has_local_user(&self) -> Result<bool, StoreError> {

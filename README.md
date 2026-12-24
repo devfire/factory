@@ -80,6 +80,8 @@ Worried about a quantum AI computer and prefer your own password (or a different
 Set `FACTORY_LOCAL_PASSWORD` / `FACTORY_LOCAL_USERNAME` in your shell before `docker compose up`.
 
 NOTE: changing the password later resets it and signs out every existing session of that user.
+While `FACTORY_LOCAL_PASSWORD` is set it wins at every start, so it also undoes a password
+changed at runtime: unset it once you manage the password with `factory password`.
 
 To authenticate the CLI from inside the container:
 
@@ -94,6 +96,50 @@ its user code. The CLI polls the container's internal API address while
 `FACTORY_PUBLIC_BASE_URL` for a separate external origin. The session is
 stored inside the container, so run subsequent CLI commands with
 `docker compose exec factory factory …`.
+
+## Local accounts and tenant members
+
+No browser needed (CI, SSH):
+
+```sh
+factory login --local --username admin      # password prompted, no echo
+printf '%s\n' "$PASSWORD" | factory login --local --username ci
+```
+
+The password is read from the terminal or stdin, never from the command line.
+The session lasts 12 hours; there are no long-lived API tokens, so CI logs in
+per job. Over HTTP it is `POST /auth/local/token`, which exists only with local
+login enabled and shares its attempt limit (5 per minute per address) with the
+browser sign-in.
+
+```sh
+factory password                            # change your own (ends all your sessions)
+factory user create ci                      # also: list, reset-password, disable, enable
+factory tenant members add ci --role member # also: list, set-role, remove
+```
+
+Who may do what:
+
+- **Local accounts** (`factory user`, `/v1/local-users`): only the account named
+  by `FACTORY_LOCAL_USERNAME` (`admin` by default), the deployment's operator.
+  Being admin of a tenant is not enough, because everyone is the owner of their
+  own personal tenant. Reset and disable end every session of the account.
+  Disabling the only admin of a shared tenant is refused.
+- **Members** (`factory tenant members`, `/v1/tenants/{id}/memberships`): admins
+  of the active tenant, for existing accounts (`--provider github` takes the
+  numeric user id). Only an owner can grant or touch the owner role, and a tenant
+  keeps at least one admin and, where it has one, one owner. Only the operator can
+  add members to a personal tenant.
+- A member added here, or a role set here, stays across GitHub logins. A role
+  changed in an organisation tenant still ends when the user leaves the
+  organisation; a member added manually does not. A removed member loses their
+  sessions in that tenant and is not added back by a later login until granted
+  again.
+
+`factory tenant grant` writes to the database directly (needs `DATABASE_URL`).
+Keep it for break-glass: the first admin of a tenant such as `legacy`, or
+recovery when no admin can sign in. It takes `--github-user-id` or
+`--local-username`.
 
 You obviously (duh) need an LLM key.
 

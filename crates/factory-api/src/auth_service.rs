@@ -7,9 +7,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::{
-    DevicePoll, IdentityStore, NewDeviceCode, NewSession, ResolvedSession, SessionKind,
+    DevicePoll, ExternalIdentity, IdentityStore, NewDeviceCode, NewSession, ProviderKind,
+    ResolvedSession, SessionKind,
 };
 use factory_core::ids::Sha256Hex;
+use factory_core::local_auth;
 use factory_core::ports::Clock;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
@@ -60,10 +62,32 @@ pub enum AuthError {
     TenantNotFound,
     #[error("code unknown, expired, or already used")]
     InvalidUserCode,
+    /// Unknown user, disabled account and wrong password are one answer.
+    #[error("invalid username or password")]
+    InvalidCredentials,
     #[error("session expiry out of range")]
     ExpiryOutOfRange,
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// Checks `password` against the stored hash, or against a dummy hash when the
+/// account does not exist so both cases take comparable time.
+pub(crate) async fn verify_password_blocking(
+    stored: Option<String>,
+    password: SecretString,
+) -> bool {
+    let account_exists = stored.is_some();
+    // Argon2 is deliberately expensive: keep it off the async executor.
+    tokio::task::spawn_blocking(move || {
+        let phc = stored
+            .as_deref()
+            .unwrap_or_else(|| local_auth::dummy_password_hash());
+        local_auth::verify_password(password.expose_secret(), phc)
+    })
+    .await
+    .unwrap_or(false)
+        && account_exists
 }
 
 /// A freshly minted session; `token` is returned to its owner exactly once.
@@ -144,6 +168,67 @@ impl AuthService {
                 created_at: now,
             })
             .await?;
+        Ok(IssuedSession {
+            token: token.into(),
+            expires_in: SESSION_MAX_AGE_SECS,
+        })
+    }
+
+    /// Verifies a local username and password and mints a session of `kind`
+    /// in the account's personal tenant. The caller checks that local login is
+    /// enabled and throttles attempts.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::InvalidCredentials`] for any wrong, unknown or disabled
+    /// account, or a storage error.
+    pub async fn local_login(
+        &self,
+        username: &str,
+        password: SecretString,
+        kind: SessionKind,
+    ) -> Result<IssuedSession, AuthError> {
+        let username = local_auth::normalize_username(username)
+            .filter(|_| password.expose_secret().chars().count() <= 128)
+            .ok_or(AuthError::InvalidCredentials)?;
+        let stored = self.identity_store.local_password_hash(&username).await?;
+        if !verify_password_blocking(stored.clone(), password).await {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let verified_hash = stored.ok_or(AuthError::InvalidCredentials)?;
+        let now = self.clock.now();
+        let outcome = self
+            .identity_store
+            .sync_login(
+                ProviderKind::Local.as_str(),
+                &ExternalIdentity {
+                    subject: username.clone(),
+                    login: username.clone(),
+                    email: None,
+                },
+                &[],
+                now,
+            )
+            .await?;
+        let token = mint_session_id();
+        let created = self
+            .identity_store
+            .create_local_session(
+                &username,
+                &verified_hash,
+                &NewSession {
+                    token_sha256: hash_session_token(&token),
+                    user_id: outcome.user_id,
+                    tenant_id: outcome.personal_tenant_id,
+                    kind,
+                    expires_at: Self::session_expiry(now)?,
+                    created_at: now,
+                },
+            )
+            .await?;
+        if !created {
+            return Err(AuthError::InvalidCredentials);
+        }
         Ok(IssuedSession {
             token: token.into(),
             expires_in: SESSION_MAX_AGE_SECS,

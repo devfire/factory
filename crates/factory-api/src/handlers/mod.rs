@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod health;
 pub mod identity;
+pub mod identity_admin;
 pub mod llm_enroll;
 pub mod llm_providers;
 pub mod mcp_oauth;

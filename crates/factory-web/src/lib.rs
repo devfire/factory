@@ -97,7 +97,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
             Some(Duration::from_secs(5)),
         )
         .route_layer(axum_mw::from_fn_with_state(
-            LoginRateLimiter::new(5, api_config.trusted_proxy_cidrs.clone()),
+            api_config.login_rate_limiter(),
             login_rate_limit,
         )),
         origin_policy.clone(),

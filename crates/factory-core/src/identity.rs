@@ -333,8 +333,9 @@ pub enum DevicePoll {
 
 /// Persistence port for users, tenants, sessions, and OAuth transients.
 #[async_trait]
-pub trait IdentityStore: Send + Sync + 'static {
+pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
     /// Upserts the external identity, ensures the personal tenant (owner),
+    /// skips memberships an administrator removed,
     /// reconciles group memberships for `provider` (removes stale ones,
     /// upserts `groups`), and returns the outcome. Group memberships set by
     /// [`Self::grant_tenant_access`] keep their role and are never removed.
@@ -477,7 +478,7 @@ pub trait IdentityStore: Send + Sync + 'static {
     ) -> Result<SyncOutcome, StoreError>;
 
     /// Returns the stored Argon2id PHC hash for a normalized local
-    /// `username`, or `None` if no such local account exists.
+    /// `username`, or `None` if no such enabled local account exists.
     async fn local_password_hash(&self, username: &str) -> Result<Option<String>, StoreError>;
 
     /// Whether any local account exists (startup provisioning only

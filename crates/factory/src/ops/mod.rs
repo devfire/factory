@@ -58,35 +58,50 @@ pub(super) async fn connect_pg_store(
     Ok(Arc::new(store))
 }
 
-/// `factory tenant grant` — offline break-glass grant (DB-only, no HTTP).
-pub(crate) async fn run_tenant_grant(
-    database_url: &SecretString,
-    auto_migrate: bool,
-    tenant_ref: &str,
-    github_user_id: &str,
-    role: &str,
-) -> Result<()> {
-    let role = TenantRole::parse(role.trim().to_ascii_lowercase().as_str())
-        .with_context(|| format!("invalid role `{role}` (expected owner, admin, or member)"))?;
-    let subject = github_user_id.trim();
+/// Resolves the `(provider, subject)` of an offline grant.
+fn grant_subject(
+    github_user_id: Option<&str>,
+    local_username: Option<&str>,
+) -> Result<(&'static str, String)> {
+    if let Some(username) = local_username {
+        let username = factory_core::local_auth::normalize_username(username)
+            .context("invalid --local-username (1-64 chars of [a-z0-9._-])")?;
+        return Ok(("local", username));
+    }
+    let subject = github_user_id.unwrap_or_default().trim();
     if subject.is_empty() || !subject.bytes().all(|b| b.is_ascii_digit()) {
         anyhow::bail!(
             "--github-user-id must be a numeric GitHub user id (logins are mutable and cannot be granted)"
         );
     }
+    Ok(("github", subject.to_owned()))
+}
+
+/// `factory tenant grant` — offline break-glass grant (DB-only, no HTTP).
+pub(crate) async fn run_tenant_grant(
+    database_url: &SecretString,
+    auto_migrate: bool,
+    tenant_ref: &str,
+    github_user_id: Option<&str>,
+    local_username: Option<&str>,
+    role: &str,
+) -> Result<()> {
+    let role = TenantRole::parse(role.trim().to_ascii_lowercase().as_str())
+        .with_context(|| format!("invalid role `{role}` (expected owner, admin, or member)"))?;
+    let (provider, subject) = grant_subject(github_user_id, local_username)?;
     let store = connect_pg_store(database_url, auto_migrate).await?;
     let user_id = store
         .grant_tenant_access(
             tenant_ref,
-            "github",
-            subject,
+            provider,
+            &subject,
             role,
             factory_core::ports::Clock::now(&SystemClock),
         )
         .await
         .context("tenant grant failed")?;
     println!(
-        "Granted {role:?} on tenant `{tenant_ref}` to GitHub user {subject} (user_id {user_id})"
+        "Granted {role:?} on tenant `{tenant_ref}` to {provider} user {subject} (user_id {user_id})"
     );
     Ok(())
 }

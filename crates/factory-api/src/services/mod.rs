@@ -16,6 +16,7 @@
 
 pub mod approvals;
 pub mod artifacts;
+pub mod identity_admin;
 pub mod llm_providers;
 pub mod mcp_servers;
 pub mod run_stream;
@@ -29,6 +30,17 @@ use std::sync::Arc;
 use crate::ApiState;
 
 impl ApiState {
+    /// Tenant memberships and local accounts.
+    #[must_use]
+    pub fn identity_admin(&self) -> identity_admin::IdentityAdminService {
+        identity_admin::IdentityAdminService::new(
+            Arc::clone(&self.identity_store),
+            Arc::clone(&self.clock),
+            self.config.local_login_enabled,
+            self.config.local_operator.clone(),
+        )
+    }
+
     /// Run submission and run, task and event reads.
     #[must_use]
     pub fn runs(&self) -> runs::RunService {

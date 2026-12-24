@@ -49,6 +49,11 @@ pub struct ParseEnumError {
 pub enum StoreError {
     #[error("tenant `{0}` not found")]
     TenantNotFound(String),
+    /// A member or account named in an administration request.
+    #[error("{0} not found")]
+    IdentityNotFound(&'static str),
+    #[error("{reason}")]
+    IdentityConflict { reason: String },
     #[error("repository {0} not found")]
     RepositoryNotFound(RepositoryId),
     #[error("forge connection {0} not found")]
@@ -187,6 +192,8 @@ impl StoreError {
             | Self::McpServerNotBound(_)
             | Self::McpToolOutsideBindingCeiling { .. }
             | Self::TenantNotFound(_)
+            | Self::IdentityNotFound(_)
+            | Self::IdentityConflict { .. }
             | Self::RepositoryNotFound(_)
             | Self::ForgeConnectionNotFound(_)
             | Self::RepositoryConflict { .. }

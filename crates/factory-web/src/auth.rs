@@ -8,11 +8,11 @@ use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use factory_api::ApiState;
 use factory_api::auth::{LoginAllowlist, hash_session_token};
-use factory_api::auth_service::{AuthService, mint_session_id};
+use factory_api::auth_service::{AuthError, AuthService, mint_session_id};
 use factory_api::error::ApiError;
 use factory_core::identity::{AuthContext, IdentityProvider, IdentityStore, SessionKind};
 use factory_core::ports::Clock;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -441,22 +441,6 @@ fn refuse_forged_login(headers: &HeaderMap, csrf_token: &str) -> Option<Response
     })
 }
 
-/// Checks `password` against the stored hash, or against a dummy hash when the
-/// account does not exist so both cases take comparable time.
-async fn verify_local_password(stored: Option<String>, password: String) -> bool {
-    let account_exists = stored.is_some();
-    // Argon2 is deliberately expensive: keep it off the async executor.
-    tokio::task::spawn_blocking(move || {
-        let phc = stored
-            .as_deref()
-            .unwrap_or_else(|| factory_core::local_auth::dummy_password_hash());
-        factory_core::local_auth::verify_password(&password, phc)
-    })
-    .await
-    .unwrap_or(false)
-        && account_exists
-}
-
 /// `POST /ui/login/local` — local username/password sign-in (no GitHub).
 /// Rate-limited with the other login-submit routes (see router). Unknown
 /// user and wrong password return the identical page and take comparable
@@ -487,63 +471,19 @@ pub async fn local_login(
             StatusCode::UNAUTHORIZED,
         )
     };
-    let Some(username) = factory_core::local_auth::normalize_username(&form.username) else {
-        return fail(&auth);
-    };
-    if form.password.chars().count() > 128 {
-        return fail(&auth);
-    }
-    let stored = match auth.identity_store.local_password_hash(&username).await {
-        Ok(hash) => hash,
-        Err(err) => {
-            tracing::error!(error = %err, "local credential lookup failed");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Sign in unavailable; try again.",
-            )
-                .into_response();
-        }
-    };
-    if !verify_local_password(stored, form.password).await {
-        return fail(&auth);
-    }
-    let now = auth.clock.now();
-    let outcome = match auth
-        .identity_store
-        .sync_login(
-            factory_core::identity::ProviderKind::Local.as_str(),
-            &factory_core::identity::ExternalIdentity {
-                subject: username.clone(),
-                login: username,
-                email: None,
-            },
-            &[],
-            now,
-        )
-        .await
-    {
-        Ok(o) => o,
-        Err(err) => {
-            tracing::error!(error = %err, "local login membership sync failed");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Sign in unavailable; try again.",
-            )
-                .into_response();
-        }
-    };
     let session = match auth
         .service()
-        .create_session(
-            outcome.user_id,
-            outcome.personal_tenant_id,
+        .local_login(
+            &form.username,
+            SecretString::from(form.password),
             SessionKind::Browser,
         )
         .await
     {
         Ok(session) => session,
+        Err(AuthError::InvalidCredentials) => return fail(&auth),
         Err(err) => {
-            tracing::error!(error = %err, "failed to persist local browser session");
+            tracing::error!(error = %err, "local login failed");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Sign in unavailable; try again.",

@@ -125,7 +125,8 @@ tenants             (id UUID PK, kind personal|group, display_name TEXT, slug TE
                      source_provider TEXT, source_external_group_id TEXT,
                      UNIQUE(source_provider, source_external_group_id) WHERE source IS NOT NULL)
 tenant_memberships  (tenant_id FK, user_id FK, role owner|admin|member,
-                     source provider|grant, synced_at, PK(tenant_id,user_id))
+                     source provider|grant|override, synced_at, PK(tenant_id,user_id))
+tenant_membership_removals (tenant_id FK, user_id FK, removed_at, PK(tenant_id,user_id))
 sessions            (token_sha256 PK, user_id FK, tenant_id FK, kind browser|cli,
                      expires_at, created_at, revoked_at)
 oauth_auth_requests (state_sha256 PK, code_verifier TEXT, next TEXT, expires_at, created_at)
@@ -163,8 +164,31 @@ oauth_device_codes  (device_code_sha256 PK, user_code TEXT UNIQUE, user_id FK NU
   resolved id is stored.
 - A grant is recorded with `source = 'grant'`. In a group tenant, login sync neither removes
   it nor changes its role, whatever the provider reports, so it also outlives the user
-  leaving the organisation. Granting again changes the role; there is no revoke command, so
-  the operator ends a grant by deleting its `tenant_memberships` row.
+  leaving the organisation.
+
+## Runtime administration (issue #227)
+
+- **Memberships**: `GET|POST /v1/tenants/{tenant_id}/memberships` and
+  `PATCH|DELETE .../memberships/{user_id}`, for admins of the caller's own tenant and for
+  accounts that already exist. Adding creates a `grant`. Changing the role of a
+  provider-managed group membership creates an `override`: sync keeps the role but still
+  removes the membership once the provider drops it (and a later rejoin takes the
+  provider's role again). Removal revokes the user's sessions in the tenant and records a
+  tombstone that sync honours until the user is granted again.
+- Only an owner can grant or touch `owner`; group tenants take no owner. A change may not
+  leave a tenant without an enabled admin, or without an owner where it had one. These
+  checks run under a tenant row lock. Provider sync is not bound by them.
+- Personal tenants: the user's own membership is immutable, and only the local operator may
+  add members, so that self-registered users cannot probe for accounts or pull others into
+  their workspace.
+- **Local accounts** are deployment-wide, and every user is an owner somewhere, so no tenant
+  role administers them. `/v1/local-users` belongs to the operator account named by
+  `--local-username`. It cannot reset or disable itself: `PUT /v1/me/password` requires the
+  current password. Password change, reset and disable revoke all sessions and unredeemed
+  device approvals. Creating never overwrites an existing account.
+- **Headless login**: `POST /auth/local/token` (`factory login --local`) mints a `cli`
+  session in the personal tenant; only with local login enabled, with the browser form's
+  attempt budget, and one `401` for unknown, disabled and wrong-password.
 
 ## Data scoping
 Migration `0010` (phase 1 identity tables land in `0009`; current head is

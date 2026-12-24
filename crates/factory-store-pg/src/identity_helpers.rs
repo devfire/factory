@@ -79,6 +79,20 @@ pub(crate) struct DeviceCodeRow {
     pub(crate) tenant_id: Option<Uuid>,
 }
 
+/// Serializes changes to one identity until the transaction ends.
+pub(crate) async fn lock_identity(
+    tx: &mut Transaction<'_, Postgres>,
+    provider: &str,
+    subject: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("{provider}\u{1f}{subject}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
 /// Finds or creates the user for (`provider`, `subject`), updating the
 /// login snapshot when `login` is `Some`. Caller holds a transaction.
 pub(crate) async fn ensure_identity(
@@ -91,11 +105,7 @@ pub(crate) async fn ensure_identity(
     // Serialize concurrent first logins for the same identity on an
     // advisory lock so the SELECT-then-INSERT below cannot race into a
     // 23505 on identities PK (provider, external_subject).
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!("{provider}\u{1f}{subject}"))
-        .execute(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
+    lock_identity(tx, provider, subject).await?;
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT user_id FROM identities WHERE provider = $1 AND external_subject = $2",
     )
@@ -206,8 +216,11 @@ pub(crate) async fn ensure_tenant(
 pub(crate) enum MembershipSource {
     /// Login sync; kept in step with the identity provider.
     Provider,
-    /// Offline operator grant; login sync leaves it alone in group tenants.
+    /// Operator or administrator grant; login sync leaves it alone in group
+    /// tenants.
     Grant,
+    /// Role pinned by an administrator; removed once the provider drops it.
+    Override,
 }
 
 impl MembershipSource {
@@ -215,6 +228,7 @@ impl MembershipSource {
         match self {
             Self::Provider => "provider",
             Self::Grant => "grant",
+            Self::Override => "override",
         }
     }
 }
@@ -314,7 +328,7 @@ pub(crate) async fn revoke_and_prune_stale_group_memberships(
     .map_err(map_sqlx_err)?;
     sqlx::query(
         "DELETE FROM tenant_memberships \
-             WHERE user_id = $1 AND source = 'provider' AND tenant_id IN ( \
+             WHERE user_id = $1 AND source <> 'grant' AND tenant_id IN ( \
                  SELECT id FROM tenants \
                  WHERE kind = 'group' AND source_provider = $2 \
                    AND NOT (source_external_group_id = ANY($3::text[])) \
@@ -343,20 +357,28 @@ pub(crate) async fn sync_login_in_tx(
 
     // Pre-sync snapshot for the membership audit diff (below).
     let before_rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
-        "SELECT tenant_id, role, source = 'grant' FROM tenant_memberships WHERE user_id = $1",
+        "SELECT tenant_id, role, source <> 'provider' FROM tenant_memberships WHERE user_id = $1",
     )
     .bind(user_id)
     .fetch_all(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
     let mut before: HashMap<Uuid, TenantRole> = HashMap::new();
-    // Stays accurate for the whole transaction: grants take the identity
-    // lock that `ensure_identity` acquired above.
-    let mut granted: HashSet<Uuid> = HashSet::new();
-    for (tenant_id, raw, is_grant) in before_rows {
+    // Tenants whose membership sync must not write: an administrator set the
+    // role, or removed the user. Stays accurate for the whole transaction:
+    // both take the identity lock that `ensure_identity` acquired above.
+    let mut pinned: HashSet<Uuid> =
+        sqlx::query_scalar("SELECT tenant_id FROM tenant_membership_removals WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .into_iter()
+            .collect();
+    for (tenant_id, raw, is_pinned) in before_rows {
         before.insert(tenant_id, parse_role(&raw)?);
-        if is_grant {
-            granted.insert(tenant_id);
+        if is_pinned {
+            pinned.insert(tenant_id);
         }
     }
 
@@ -392,7 +414,7 @@ pub(crate) async fn sync_login_in_tx(
             Some(&group.external_group_id),
         )
         .await?;
-        if !granted.contains(&tenant_id) {
+        if !pinned.contains(&tenant_id) {
             upsert_membership(
                 tx,
                 tenant_id,
