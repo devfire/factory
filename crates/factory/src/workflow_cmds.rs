@@ -9,6 +9,7 @@ use crate::ApiClientArgs;
 use crate::client_cmds::{
     build_client, print_json, read_bounded_workflow_file, resolve_idempotency_key,
 };
+use crate::terminal::print_untrusted;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WorkflowCommand {
@@ -222,7 +223,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                     .await
                     .context("failed to fetch workflow revision")?;
                 if yaml {
-                    print!("{}", resp.workflow_yaml);
+                    print_untrusted(&resp.workflow_yaml);
                 } else {
                     print_json(&resp)?;
                 }
@@ -232,7 +233,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                     .await
                     .context("failed to fetch workflow")?;
                 if yaml {
-                    print!("{}", resp.revision.workflow_yaml);
+                    print_untrusted(&resp.revision.workflow_yaml);
                 } else {
                     print_json(&resp)?;
                 }
@@ -365,7 +366,11 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             print_json(&resp)?;
             for binding in &resp.bindings {
                 if binding.allowed_tools.is_none() {
-                    println!("{}: {}", binding.name, crate::mcp_cmds::ALL_TOOLS_NOTICE);
+                    print_untrusted(&format!(
+                        "{}: {}\n",
+                        binding.name,
+                        crate::mcp_cmds::ALL_TOOLS_NOTICE
+                    ));
                 }
             }
         }

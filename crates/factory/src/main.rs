@@ -7,6 +7,7 @@ mod mcp_cmds;
 mod ops;
 mod repo_cmds;
 mod sandbox_args;
+mod terminal;
 mod workflow_cmds;
 
 use anyhow::Result;
@@ -308,10 +309,15 @@ enum Commands {
         run_id: Uuid,
     },
     /// Print the latest generated plan.md artifact for a run via the control-plane API.
+    ///
+    /// Control characters are shown escaped when stdout is a terminal.
     Plan {
         #[command(flatten)]
         api: ApiClientArgs,
         run_id: Uuid,
+        /// Never escape control characters, even on a terminal.
+        #[arg(long)]
+        raw: bool,
     },
     /// Approve a pending plan gate (reviewer identity is derived from the API key principal).
     Approve {
@@ -437,7 +443,7 @@ async fn main() -> Result<()> {
         }
         Commands::Run { api, args } => client_cmds::cmd_run(&api, args).await,
         Commands::Status { api, run_id } => client_cmds::cmd_status(&api, run_id).await,
-        Commands::Plan { api, run_id } => client_cmds::cmd_plan(&api, run_id).await,
+        Commands::Plan { api, run_id, raw } => client_cmds::cmd_plan(&api, run_id, raw).await,
         Commands::Approve {
             api,
             run_id,

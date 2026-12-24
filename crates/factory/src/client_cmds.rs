@@ -13,6 +13,7 @@ use std::process::Command;
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
+use crate::terminal::print_untrusted;
 use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Args)]
@@ -71,7 +72,9 @@ pub(crate) struct RunCmdArgs {
 }
 
 pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    let mut json = serde_json::to_string_pretty(value)?;
+    json.push('\n');
+    print_untrusted(&json);
     Ok(())
 }
 
@@ -221,7 +224,8 @@ pub(crate) async fn cmd_status(api: &ApiClientArgs, run_id: Uuid) -> Result<()> 
     print_json(&detail)
 }
 
-pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid) -> Result<()> {
+/// `factory plan` — the plan is agent output; `raw` skips terminal escaping.
+pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid, raw: bool) -> Result<()> {
     let client = build_client(api)?;
     let plan = client
         .get_plan(run_id)
@@ -231,7 +235,12 @@ pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid) -> Result<()> {
         "# Approval {} (status: {}, sha256: {})\n",
         plan.approval.id, plan.approval.status, plan.sha256
     );
-    println!("{}", plan.body_utf8);
+    if raw {
+        print!("{}", plan.body_utf8);
+    } else {
+        print_untrusted(&plan.body_utf8);
+    }
+    println!();
     Ok(())
 }
 
