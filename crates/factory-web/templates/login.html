@@ -56,6 +56,7 @@
       {% if local_login_enabled %}
       <form class="login-form" method="post" action="/ui/login/local">
         <input type="hidden" name="next" value="{{ next }}" />
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
         <label class="login-label" for="local-username">Username</label>
         <div class="login-field">
           <input class="login-input" id="local-username" name="username" type="text" autocomplete="username" required autofocus placeholder="admin" />

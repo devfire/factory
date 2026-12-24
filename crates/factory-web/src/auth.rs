@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use askama::Template;
@@ -26,6 +27,8 @@ use url::Url;
 pub const SESSION_COOKIE: &str = "factory_session";
 /// Name of the OAuth state cookie planted by `GET /auth/github`.
 pub const STATE_COOKIE: &str = "factory_oauth_state";
+/// Name of the pre-session cookie the sign-in form's CSRF token is bound to.
+pub const LOGIN_CSRF_COOKIE: &str = "factory_login_csrf";
 /// Form field carrying the CSRF token on every state-changing UI POST.
 pub const CSRF_FIELD: &str = "csrf_token";
 /// Session lifetime: long enough for a working shift. Expiry is enforced
@@ -86,6 +89,7 @@ struct LoginTemplate {
     next: String,
     local_login_enabled: bool,
     github_login_enabled: bool,
+    csrf_token: String,
 }
 
 /// Synchronizer CSRF token for an authenticated session, derived one-way
@@ -97,15 +101,22 @@ pub struct CsrfToken(pub String);
 
 pub(crate) fn render_login(
     auth: &AuthState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
     error: bool,
     next: &str,
     status: StatusCode,
 ) -> Response {
-    render_login_opts(auth, error, false, next, status)
+    render_login_opts(auth, headers, peer, error, false, next, status)
 }
 
+/// Renders the sign-in page. The local form's CSRF token is derived from the
+/// [`LOGIN_CSRF_COOKIE`] the browser already holds, so several open sign-in
+/// tabs stay valid together; a fresh cookie is planted only when it has none.
 pub(crate) fn render_login_opts(
     auth: &AuthState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
     error: bool,
     local_error: bool,
     next: &str,
@@ -114,17 +125,38 @@ pub(crate) fn render_login_opts(
     // Sanitize to a same-origin UI path and percent-encode so `&`/`#` in a
     // query/fragment cannot mangle the `?next=` parameter in login.html.
     let next = crate::oauth::percent_encode(&safe_next(Some(next)));
+    let (csrf_seed, new_cookie) = if let Some(seed) = cookie_named(headers, LOGIN_CSRF_COOKIE) {
+        (seed, None)
+    } else {
+        let seed = mint_session_id();
+        let secure = auth.origin_policy().request_is_https(headers, peer);
+        let cookie = login_csrf_cookie_value(&seed, secure);
+        (seed, Some(cookie))
+    };
     let template = LoginTemplate {
         error,
         local_error,
         next,
         local_login_enabled: auth.local_login_enabled,
         github_login_enabled: auth.github_login_enabled,
+        csrf_token: csrf_token_for(&csrf_seed),
     };
-    match template.render() {
+    let mut res = match template.render() {
         Ok(html) => (status, Html(html)).into_response(),
         Err(_) => (status, "Sign in to continue.").into_response(),
+    };
+    // Under the default `no-referrer` policy browsers send `Origin: null` even
+    // for same-origin form posts, which `local_login` refuses.
+    res.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    if auth.local_login_enabled
+        && let Some(cookie) = new_cookie
+    {
+        append_cookie(&mut res, &cookie);
     }
+    res
 }
 
 /// One-way derivation: `SHA-256("factory-csrf-v1\0" || token)`, hex-encoded.
@@ -191,6 +223,14 @@ pub(crate) fn session_cookie_value(
     format!(
         "{SESSION_COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}"
     )
+}
+
+/// Pre-session CSRF cookie. `Lax` rather than `Strict`: a cross-site link to
+/// the sign-in page must still send it, or each such visit would replace it and
+/// invalidate forms already open. Neither is sent on a cross-site POST.
+fn login_csrf_cookie_value(seed: &str, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{LOGIN_CSRF_COOKIE}={seed}; Path=/; HttpOnly; SameSite=Lax{secure_attr}")
 }
 
 /// OAuth state cookie: `SameSite=Lax` is load-bearing — GitHub's callback
@@ -376,6 +416,7 @@ pub async fn csrf_endpoint(
 /// visitors are sent straight to their destination.
 pub async fn login_page(
     State(auth): State<AuthState>,
+    peer: crate::origin::MaybeConnectInfo,
     headers: HeaderMap,
     Query(query): Query<LoginQuery>,
 ) -> Response {
@@ -383,7 +424,14 @@ pub async fn login_page(
     if authenticate_request(&headers, &auth).await.is_some() {
         return Redirect::to(&next).into_response();
     }
-    render_login(&auth, query.error, &next, StatusCode::OK)
+    render_login(
+        &auth,
+        &headers,
+        crate::origin::connect_peer(peer),
+        query.error,
+        &next,
+        StatusCode::OK,
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -391,6 +439,43 @@ pub struct LocalLoginForm {
     username: String,
     password: String,
     next: Option<String>,
+    #[serde(default)]
+    csrf_token: String,
+}
+
+/// Login CSRF guard. There is no session to bind a token to yet, so the form's
+/// token is bound to [`LOGIN_CSRF_COOKIE`]. Opaque origins are refused as well:
+/// a sibling subdomain can plant that cookie, and a sandboxed frame would
+/// otherwise hide its origin from the same-origin check.
+fn refuse_forged_login(headers: &HeaderMap, csrf_token: &str) -> Option<Response> {
+    if crate::origin::is_opaque_origin(headers) {
+        return Some((StatusCode::FORBIDDEN, "Cross-origin request rejected.").into_response());
+    }
+    let valid = cookie_named(headers, LOGIN_CSRF_COOKIE)
+        .is_some_and(|seed| tokens_match(&csrf_token_for(&seed), csrf_token));
+    (!valid).then(|| {
+        (
+            StatusCode::FORBIDDEN,
+            "CSRF validation failed. Reload the sign-in page and try again.",
+        )
+            .into_response()
+    })
+}
+
+/// Checks `password` against the stored hash, or against a dummy hash when the
+/// account does not exist so both cases take comparable time.
+async fn verify_local_password(stored: Option<String>, password: String) -> bool {
+    let account_exists = stored.is_some();
+    // Argon2 is deliberately expensive: keep it off the async executor.
+    tokio::task::spawn_blocking(move || {
+        let phc = stored
+            .as_deref()
+            .unwrap_or_else(|| factory_core::local_auth::dummy_password_hash());
+        factory_core::local_auth::verify_password(&password, phc)
+    })
+    .await
+    .unwrap_or(false)
+        && account_exists
 }
 
 /// `POST /ui/login/local` — local username/password sign-in (no GitHub).
@@ -408,8 +493,21 @@ pub async fn local_login(
     if !auth.local_login_enabled {
         return (StatusCode::NOT_FOUND, "Local login is not enabled.").into_response();
     }
-    let fail =
-        |auth: &AuthState| render_login_opts(auth, false, true, &next, StatusCode::UNAUTHORIZED);
+    if let Some(refusal) = refuse_forged_login(&headers, &form.csrf_token) {
+        return refusal;
+    }
+    let peer = crate::origin::connect_peer(peer);
+    let fail = |auth: &AuthState| {
+        render_login_opts(
+            auth,
+            &headers,
+            peer,
+            false,
+            true,
+            &next,
+            StatusCode::UNAUTHORIZED,
+        )
+    };
     let Some(username) = factory_core::local_auth::normalize_username(&form.username) else {
         return fail(&auth);
     };
@@ -427,19 +525,7 @@ pub async fn local_login(
                 .into_response();
         }
     };
-    // Argon2 is deliberately expensive: keep it off the async executor.
-    let password = form.password;
-    let account_exists = stored.is_some();
-    let verified = tokio::task::spawn_blocking(move || {
-        let phc = stored
-            .as_deref()
-            .unwrap_or_else(|| factory_core::local_auth::dummy_password_hash());
-        factory_core::local_auth::verify_password(&password, phc)
-    })
-    .await
-    .unwrap_or(false)
-        && account_exists;
-    if !verified {
+    if !verify_local_password(stored, form.password).await {
         return fail(&auth);
     }
     let now = auth.clock.now();
@@ -493,9 +579,7 @@ pub async fn local_login(
         )
             .into_response();
     }
-    let secure = auth
-        .origin_policy()
-        .request_is_https(&headers, crate::origin::connect_peer(peer));
+    let secure = auth.origin_policy().request_is_https(&headers, peer);
     let mut res = Redirect::to(&next).into_response();
     append_cookie(
         &mut res,
@@ -596,7 +680,14 @@ pub async fn require_ui_auth(
                 .uri()
                 .path_and_query()
                 .map_or_else(|| "/ui".to_owned(), |pq| pq.as_str().to_owned());
-            return render_login(&auth, false, &destination, StatusCode::UNAUTHORIZED);
+            return render_login(
+                &auth,
+                req.headers(),
+                crate::origin::peer_ip(&req),
+                false,
+                &destination,
+                StatusCode::UNAUTHORIZED,
+            );
         }
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     };

@@ -106,11 +106,10 @@ pub async fn github_callback(
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
-    let secure = auth
-        .origin_policy()
-        .request_is_https(&headers, connect_peer(peer));
+    let peer = connect_peer(peer);
+    let secure = auth.origin_policy().request_is_https(&headers, peer);
     let login_error = |status: StatusCode| {
-        let mut res = render_login(&auth, true, "/ui", status);
+        let mut res = render_login(&auth, &headers, peer, true, "/ui", status);
         append_cookie(&mut res, &clear_state_cookie_value(secure));
         res
     };

@@ -162,16 +162,32 @@ async fn local_login_accepts_provisioned_user_and_rejects_wrong_password() {
     assert!(store.has_local_user().await.unwrap());
     let app = test_app_with(store, Arc::new(FakeClock::new()));
 
+    let csrf = auth::csrf_token_for("seed");
     let login = |password: &str| {
         Request::builder()
             .method("POST")
             .uri("/ui/login/local")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, "factory_login_csrf=seed")
             .body(axum::body::Body::from(format!(
-                "username=Admin&password={password}&next=%2Fui"
+                "username=Admin&password={password}&next=%2Fui&csrf_token={csrf}"
             )))
             .unwrap()
     };
+
+    // Login CSRF: correct credentials are refused without the cookie the
+    // token is bound to, and from an opaque origin even with it.
+    let mut no_cookie = login("correct%20horse%20battery");
+    no_cookie.headers_mut().remove(header::COOKIE);
+    let mut opaque = login("correct%20horse%20battery");
+    opaque
+        .headers_mut()
+        .insert(header::ORIGIN, "null".parse().unwrap());
+    for forged in [no_cookie, opaque] {
+        let res = app.clone().oneshot(forged).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(res.headers().get(header::SET_COOKIE).is_none());
+    }
 
     // Wrong password: 401 login page, no session cookie.
     let res = app
@@ -190,9 +206,10 @@ async fn local_login_accepts_provisioned_user_and_rejects_wrong_password() {
                 .method("POST")
                 .uri("/ui/login/local")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(axum::body::Body::from(
-                    "username=nobody&password=whatever123",
-                ))
+                .header(header::COOKIE, "factory_login_csrf=seed")
+                .body(axum::body::Body::from(format!(
+                    "username=nobody&password=whatever123&csrf_token={csrf}"
+                )))
                 .unwrap(),
         )
         .await
@@ -249,7 +266,16 @@ async fn ui_auth_and_security_headers_enforced() {
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     assert!(!unauth.headers().contains_key(header::WWW_AUTHENTICATE));
-    assert!(!unauth.headers().contains_key(header::SET_COOKIE));
+    // Only the sign-in form's CSRF cookie is planted, never a session.
+    let planted: Vec<_> = unauth
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .collect();
+    assert!(
+        matches!(planted.as_slice(), [c] if c.as_bytes().starts_with(b"factory_login_csrf=")),
+        "unexpected cookies: {planted:?}"
+    );
     // The 401 login page carries the security headers (they wrap auth).
     assert_eq!(unauth.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
     assert_eq!(

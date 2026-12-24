@@ -200,6 +200,8 @@ impl OriginPolicy {
     /// compare, so — like an absent header — it falls through to the CSRF
     /// token checks; every state-changing handler verifies a synchronizer
     /// token, and any cross-site form post would still need that token.
+    /// Local sign-in has no session to bind a token to, so it additionally
+    /// refuses opaque origins (see [`is_opaque_origin`]).
     #[must_use]
     pub(crate) fn same_origin(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
         let Some(source) = headers
@@ -307,6 +309,14 @@ where
 /// TCP peer carried by a [`MaybeConnectInfo`] extractor.
 pub(crate) fn connect_peer(peer: MaybeConnectInfo) -> Option<IpAddr> {
     peer.0.map(|addr| addr.ip())
+}
+
+/// True for the serialized opaque origin `Origin: null`, which a sandboxed
+/// frame sends whatever site embeds it.
+pub(crate) fn is_opaque_origin(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .is_some_and(|origin| origin.as_bytes().trim_ascii().eq_ignore_ascii_case(b"null"))
 }
 
 /// First comma-separated value of a forwarding header, trimmed.
