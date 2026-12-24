@@ -18,7 +18,6 @@ use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
 use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router};
 use factory_core::error::StoreError;
-use factory_core::events::BroadcastEventBus;
 use factory_core::identity::{
     AuthContext, ExternalIdentity, GroupSync, IdentityStore, NewSession, SessionKind, TenantRole,
 };
@@ -32,7 +31,6 @@ use factory_store_pg::PgStore;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -148,14 +146,13 @@ fn app(store: &Arc<PgStore>) -> Router {
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ReadyNow),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
         draining: Arc::new(AtomicBool::new(false)),
     };
-    factory_web::mount_web_and_metrics(
-        build_router(state.clone()),
-        state,
-        Arc::new(BroadcastEventBus::default()),
-        CancellationToken::new(),
-    )
+    factory_web::mount_web_and_metrics(build_router(state.clone()), state)
 }
 
 /// `/v1` request with a Bearer session and a fresh `Idempotency-Key`.

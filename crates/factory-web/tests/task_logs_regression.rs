@@ -25,7 +25,6 @@ use factory_store_pg::PgStore;
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
-use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 #[tokio::test]
@@ -159,14 +158,13 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ReadyNow),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
         draining: Arc::new(AtomicBool::new(false)),
     };
-    let app = factory_web::mount_web_and_metrics(
-        build_router(state.clone()),
-        state,
-        Arc::new(factory_core::events::BroadcastEventBus::default()),
-        CancellationToken::new(),
-    );
+    let app = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
 
     // 1. API GET /v1/runs/{run_id} stays bounded and exposes compact diagnostics + log metadata.
     let detail_resp = app

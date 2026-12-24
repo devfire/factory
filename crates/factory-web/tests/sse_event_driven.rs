@@ -161,14 +161,10 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ReadyNow),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(event_bus, cancel.clone()),
         draining: Arc::new(AtomicBool::new(false)),
     };
-    let router = factory_web::mount_web_and_metrics(
-        build_router(state.clone()),
-        state,
-        event_bus,
-        cancel.clone(),
-    );
+    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
 
     // Open live streams before any mutations exist.
     let mut alice_runs = open_sse(&router, "/ui/events", ALICE_BROWSER).await;

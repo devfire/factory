@@ -9,10 +9,11 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, Sse};
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::auth::hash_session_token;
+use factory_api::services::run_stream::RunStreamItem;
 use factory_api::services::runs::RunService;
-use factory_api::services::workflows::WorkflowService;
+use factory_api::services::stream::{SessionRef, StreamHub, StreamLoop, StreamScope};
 use factory_core::error::StoreError;
-use factory_core::events::{BroadcastEventBus, EventBus};
+use factory_core::events::BroadcastEventBus;
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
@@ -25,16 +26,14 @@ use factory_core::model::{
     WorkflowRevisionSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::{Clock, RunControlStore, RunQueryStore, WorkflowStore};
-use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::revalidation::RevalidationSchedule;
-use super::stream_loop::{SSE_CHANNEL_CAPACITY, SSE_ERROR_BACKOFF_INITIAL, SseLoop};
+use super::run_events::frame;
 
-/// Session token every [`build_sse_loop`] stream is opened with.
+/// Session token every test stream is opened with.
 pub(crate) const TEST_SESSION_TOKEN: &str = "test-session-token";
 
 pub(crate) struct FixedClock;
@@ -132,6 +131,15 @@ impl RunQueryStore for FakeStore {
         let state = self.state.lock().unwrap();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(state.runs.iter().take(limit).cloned().collect())
+    }
+
+    async fn list_workflow_runs(
+        &self,
+        _: &AuthContext,
+        _: WorkflowId,
+        _: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        unimplemented!()
     }
 
     async fn list_runs_by_workflow_sha(
@@ -343,17 +351,13 @@ pub(crate) fn make_event(run_id: RunId, seq: i64, event_type: &str) -> RunEvent 
     }
 }
 
-pub(crate) async fn build_sse_loop(
-    store: Arc<FakeStore>,
-    bus: &BroadcastEventBus,
-    cancel: CancellationToken,
+type Body = axum::body::BodyDataStream;
+
+async fn stream_scope(
+    store: &FakeStore,
     run_id: Option<RunId>,
     min_read_gap: Duration,
-) -> (
-    SseLoop,
-    impl tokio_stream::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
-    AuthContext,
-) {
+) -> (Arc<dyn IdentityStore>, StreamScope) {
     let identity_store = Arc::new(store.identity.clone());
     let now = FixedClock.now();
     let outcome = identity_store
@@ -381,30 +385,68 @@ pub(crate) async fn build_sse_loop(
         })
         .await
         .unwrap();
-    let auth = AuthContext {
-        user_id: outcome.user_id,
-        tenant_id: outcome.personal_tenant_id,
-        tenant_slug: "alice".to_owned(),
-        role: TenantRole::Owner,
-        login: "alice".to_owned(),
-    };
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
-    let sse = SseLoop {
-        tx,
-        sub: bus.subscribe(),
-        cancel,
-        identity_store,
-        runs: RunService::new(store.clone(), store.clone(), Arc::new(FixedClock)),
-        workflows: WorkflowService::new(store, Arc::new(FixedClock)),
-        clock: Arc::new(FixedClock),
-        auth: auth.clone(),
-        session_token_sha256: Some(token_sha256),
+    let scope = StreamScope {
+        auth: AuthContext {
+            user_id: outcome.user_id,
+            tenant_id: outcome.personal_tenant_id,
+            tenant_slug: "alice".to_owned(),
+            role: TenantRole::Owner,
+            login: "alice".to_owned(),
+        },
+        session: SessionRef(token_sha256),
         run_id,
         min_read_gap,
-        backoff: SSE_ERROR_BACKOFF_INITIAL,
-        revalidation: RevalidationSchedule::new(),
     };
-    let body = Sse::new(ReceiverStream::new(rx))
+    (identity_store, scope)
+}
+
+fn stream_loop<T: Send>(
+    store: Arc<FakeStore>,
+    bus: &BroadcastEventBus,
+    cancel: CancellationToken,
+    identity_store: Arc<dyn IdentityStore>,
+    scope: StreamScope,
+) -> (StreamLoop<T>, ReceiverStream<T>) {
+    StreamLoop::new(
+        &StreamHub::new(Arc::new(bus.clone()), cancel),
+        identity_store,
+        RunService::new(store.clone(), store, Arc::new(FixedClock)),
+        Arc::new(FixedClock),
+        scope,
+    )
+}
+
+/// A run-events loop whose body is framed as the browser receives it.
+pub(crate) async fn build_run_loop(
+    store: Arc<FakeStore>,
+    bus: &BroadcastEventBus,
+    cancel: CancellationToken,
+    run_id: RunId,
+    min_read_gap: Duration,
+) -> (StreamLoop<RunStreamItem>, Body, AuthContext) {
+    let (identity_store, scope) = stream_scope(&store, Some(run_id), min_read_gap).await;
+    let auth = scope.auth.clone();
+    let (sse, items) = stream_loop(store, bus, cancel, identity_store, scope);
+    let events = items.filter_map(move |item| frame(run_id, item).map(Ok::<_, Infallible>));
+    let body = Sse::new(events)
+        .into_response()
+        .into_body()
+        .into_data_stream();
+    (sse, body, auth)
+}
+
+/// A list-stream loop.
+pub(crate) async fn build_list_loop(
+    store: Arc<FakeStore>,
+    bus: &BroadcastEventBus,
+    cancel: CancellationToken,
+    run_id: Option<RunId>,
+    min_read_gap: Duration,
+) -> (StreamLoop<Result<Event, Infallible>>, Body, AuthContext) {
+    let (identity_store, scope) = stream_scope(&store, run_id, min_read_gap).await;
+    let auth = scope.auth.clone();
+    let (sse, items) = stream_loop(store, bus, cancel, identity_store, scope);
+    let body = Sse::new(items)
         .into_response()
         .into_body()
         .into_data_stream();

@@ -1872,6 +1872,13 @@ paths:
           format: int32
           maximum: 200
           minimum: 1
+      - name: workflow_id
+        in: query
+        description: Only runs started from this saved workflow.
+        required: false
+        schema:
+          type: string
+          format: uuid
       responses:
         "200":
           description: Workflow runs list
@@ -1888,6 +1895,17 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "422":
           description: Invalid query parameter
           headers:
@@ -2391,6 +2409,104 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  "/v1/runs/{run_id}/events/stream":
+    get:
+      tags:
+      - runs
+      summary: Follow a run's events live as Server-Sent Events.
+      description: |-
+        Each `run_event` event carries an `EventResponse` as data and its sequence
+        number as `id`; resume with `Last-Event-ID` or `after_seq`. A `done` event
+        (`RunStreamDoneResponse`) follows the last event of a finished run. The
+        stream also ends, without `done`, when the session or run stops being
+        accessible or the server shuts down.
+      operationId: stream_events
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Last-Event-ID
+        in: header
+        description: Sequence number of the last event already received
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int64
+      - name: after_seq
+        in: query
+        description: |-
+          Deliver events with `seq > after_seq` (default 0). The
+          `Last-Event-ID` header wins over this.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid cursor
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/runs/{run_id}/plan":
     get:
       tags:
@@ -2726,6 +2842,57 @@ paths:
           $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/skills/parse:
+    post:
+      tags:
+      - skills
+      summary: Parse a `SKILL.md` document and render it canonically, storing nothing.
+      operationId: parse_skill
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ParseSkillApiRequest"
+        required: true
+      responses:
+        "200":
+          description: Parsed skill
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ParsedSkillResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid SKILL.md
           headers:
             X-Request-Id:
               schema:
@@ -3221,6 +3388,134 @@ paths:
           $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/workflows/convert:
+    post:
+      tags:
+      - workflows
+      summary: Convert a workflow draft between YAML and definition JSON, storing nothing.
+      operationId: convert_workflow
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConvertWorkflowApiRequest"
+        required: true
+      responses:
+        "200":
+          description: Draft is valid
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConvertWorkflowApiResponse"
+        "400":
+          description: Not exactly one of `yaml` and `def`
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Draft is invalid; carries what could be derived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/WorkflowDraftProblem"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/workflows/snapshots/{sha256}":
+    get:
+      tags:
+      - workflows
+      summary: Read an inline workflow definition by its SHA-256, with the runs that used it.
+      operationId: get_workflow_snapshot
+      parameters:
+      - name: sha256
+        in: path
+        description: Canonical workflow SHA-256 (64 hex characters)
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        description: Maximum number of runs to list (1..=200, default 50).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 200
+          minimum: 1
+      responses:
+        "200":
+          description: Workflow snapshot
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowSnapshotResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No run of the tenant used this definition
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid query parameter
           headers:
             X-Request-Id:
               schema:
@@ -4443,6 +4738,45 @@ components:
           type: boolean
         revoke_instruction:
           type: string
+    ConvertWorkflowApiRequest:
+      type: object
+      description: |-
+        Request body for `POST /v1/workflows/convert`: exactly one of the two
+        representations of a draft.
+      properties:
+        def:
+          type:
+          - object
+          - "null"
+          description: Workflow definition as a JSON object.
+        yaml:
+          type:
+          - string
+          - "null"
+          description: Workflow YAML, at most 65536 bytes.
+          maxLength: 65536
+          minLength: 1
+      additionalProperties: false
+    ConvertWorkflowApiResponse:
+      type: object
+      description: A draft that passed every check, in its other representation.
+      required:
+      - valid
+      - def
+      - canonical_sha256
+      properties:
+        canonical_sha256:
+          type: string
+        def:
+          type: object
+          description: The parsed definition.
+        valid:
+          type: boolean
+        yaml:
+          type:
+          - string
+          - "null"
+          description: YAML generated from a `def` request.
     CreateMcpServerRequest:
       type: object
       required:
@@ -5404,6 +5738,35 @@ components:
           type: string
           format: date-time
           description: When the link stops working.
+    ParseSkillApiRequest:
+      type: object
+      description: Request body for `POST /v1/skills/parse`.
+      required:
+      - markdown
+      properties:
+        markdown:
+          type: string
+          description: At most 131072 bytes.
+          maxLength: 131072
+          minLength: 1
+      additionalProperties: false
+    ParsedSkillResponse:
+      type: object
+      description: A parsed `SKILL.md` with its canonical rendering; nothing is stored.
+      required:
+      - name
+      - description
+      - body
+      - markdown
+      properties:
+        body:
+          type: string
+        description:
+          type: string
+        markdown:
+          type: string
+        name:
+          type: string
     PatchLlmProviderRequest:
       type: object
       description: Local-policy patch fields only; secret material rotates via relogin.
@@ -5933,6 +6296,20 @@ components:
             enum:
             - timed_out
       description: Wire representation of `RunStatus`.
+    RunStreamDoneResponse:
+      type: object
+      description: Data of the `done` event closing a run's event stream.
+      required:
+      - run_id
+      - seq
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        seq:
+          type: integer
+          format: int64
+          description: Sequence number of the last event delivered.
     SkillListResponse:
       type: object
       description: List of the caller's tenant skills, name-ordered.
@@ -5969,6 +6346,43 @@ components:
         updated_at:
           type: string
           format: date-time
+    SnapshotRunResponse:
+      type: object
+      description: One run of an inline workflow snapshot.
+      required:
+      - id
+      - workflow_name
+      - status
+      - transitions_count
+      - cost_micros_usd
+      - created_at
+      - updated_at
+      properties:
+        cost_micros_usd:
+          type: integer
+          format: int64
+        created_at:
+          type: string
+          format: date-time
+        id:
+          type: string
+          format: uuid
+        status:
+          $ref: "#/components/schemas/RunStatusResponse"
+        transitions_count:
+          type: integer
+          format: int32
+          minimum: 0
+        updated_at:
+          type: string
+          format: date-time
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        workflow_name:
+          type: string
     TaskDiagnosticsResponse:
       type: object
       description: Compact diagnostic summary attached to each task in `GET /v1/runs/{run_id}`.
@@ -6306,6 +6720,23 @@ components:
           $ref: "#/components/schemas/WorkflowRevisionResponse"
         workflow:
           $ref: "#/components/schemas/WorkflowResponse"
+    WorkflowDraftProblem:
+      allOf:
+      - $ref: "#/components/schemas/ProblemDetails"
+      - type: object
+        properties:
+          def:
+            type:
+            - object
+            - "null"
+          yaml:
+            type:
+            - string
+            - "null"
+      description: |-
+        Problem details of a refused draft plus whatever representation could still
+        be derived from it, so an editor can stay in step with a half-built
+        workflow.
     WorkflowLayoutDto:
       type: object
       description: Visual layout metadata stored outside `WorkflowDef`.
@@ -6459,6 +6890,26 @@ components:
           format: int32
           minimum: 0
         workflow_sha256:
+          type: string
+    WorkflowSnapshotResponse:
+      type: object
+      description: An inline workflow definition as recorded by the runs that used it.
+      required:
+      - workflow_sha256
+      - name
+      - workflow_yaml
+      - runs
+      properties:
+        name:
+          type: string
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/SnapshotRunResponse"
+          description: Runs of this definition, newest first.
+        workflow_sha256:
+          type: string
+        workflow_yaml:
           type: string
   responses:
     BadRequest:

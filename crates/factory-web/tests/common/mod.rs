@@ -96,6 +96,15 @@ impl RunQueryStore for FixtureStore {
         })
     }
 
+    async fn list_workflow_runs(
+        &self,
+        _: &AuthContext,
+        _: factory_core::ids::WorkflowId,
+        _: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        unimplemented!()
+    }
+
     async fn list_runs_by_workflow_sha(
         &self,
         _: &AuthContext,

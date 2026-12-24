@@ -22,7 +22,6 @@ use factory_core::ports::Clock;
 use factory_store_pg::PgStore;
 use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::PgPool;
-use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -130,14 +129,13 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ReadyNow),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
         draining: Arc::new(AtomicBool::new(false)),
     };
-    let router = factory_web::mount_web_and_metrics(
-        build_router(state.clone()),
-        state,
-        Arc::new(factory_core::events::BroadcastEventBus::default()),
-        CancellationToken::new(),
-    );
+    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
     (store, router, alice, private_key.expose_secret().to_owned())
 }
 

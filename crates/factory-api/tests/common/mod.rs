@@ -199,6 +199,10 @@ pub fn api_state_with_readiness(
             allow_local_repos,
             ..ApiConfig::default()
         },
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
         draining,
     }
 }

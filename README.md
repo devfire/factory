@@ -215,6 +215,15 @@ services:
 ```
 Then run `docker compose up -d` and use `--repo /repos/myrepo`.
 
+# Following a run
+
+`factory events <run_id> --follow` prints events as they happen, one JSON object
+per line, until the run finishes. It uses
+`GET /v1/runs/{run_id}/events/stream` (Server-Sent Events; resume with
+`Last-Event-ID` or `?after_seq=`). Open streams share the caps of the Web UI's
+live views (8 per session, 32 per tenant, 128 in total), and end when the
+session ends.
+
 # More
 
 - Example workflows: [`examples/`](examples/)

@@ -36,7 +36,10 @@ pub use mcp::{
     McpServerListResponse, McpServerResponse, PatchMcpServerRequest,
     ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
 };
-pub use skills::{CreateSkillApiRequest, PatchSkillApiRequest, SkillListResponse, SkillResponse};
+pub use skills::{
+    CreateSkillApiRequest, ParseSkillApiRequest, ParsedSkillResponse, PatchSkillApiRequest,
+    SkillListResponse, SkillResponse,
+};
 
 pub use oauth::OAuthAuthorizationResponse;
 pub use repo_url::{MAX_REPO_URL_BYTES, validate_base_commit_sha, validate_repo_url};
@@ -56,9 +59,9 @@ pub use requests::{
 };
 pub use responses::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
-    EventListResponse, EventResponse, HealthResponse, PlanResponse, RunDetailResponse,
-    RunLimitsResponse, RunListResponse, RunResponse, RunStatusResponse, TaskResponse,
-    ValidateWorkflowApiResponse,
+    EventListResponse, EventResponse, HealthResponse, PlanResponse, RUN_STREAM_DONE,
+    RUN_STREAM_EVENT, RunDetailResponse, RunLimitsResponse, RunListResponse, RunResponse,
+    RunStatusResponse, RunStreamDoneResponse, TaskResponse, ValidateWorkflowApiResponse,
 };
 pub use task_logs::{
     DEFAULT_TASK_LOG_LIMIT_BYTES, JsonPreviewResponse, MAX_API_JSON_PREVIEW_BYTES,
@@ -67,8 +70,10 @@ pub use task_logs::{
     json_compact_byte_len,
 };
 pub use workflows::{
-    CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT,
-    MAX_WORKFLOWS_LIST_LIMIT, NodePositionDto, UpdateWorkflowMetadataApiRequest, ViewportDto,
-    WorkflowDetailResponse, WorkflowLayoutDto, WorkflowListResponse, WorkflowResponse,
-    WorkflowRevisionListResponse, WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
+    ConvertWorkflowApiRequest, ConvertWorkflowApiResponse, CreateWorkflowApiRequest,
+    CreateWorkflowRevisionApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT, MAX_WORKFLOWS_LIST_LIMIT,
+    NodePositionDto, SnapshotRunResponse, UpdateWorkflowMetadataApiRequest, ViewportDto,
+    WorkflowDetailResponse, WorkflowDraftProblem, WorkflowLayoutDto, WorkflowListResponse,
+    WorkflowResponse, WorkflowRevisionListResponse, WorkflowRevisionResponse,
+    WorkflowRevisionSummaryResponse, WorkflowSnapshotResponse,
 };

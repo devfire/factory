@@ -39,7 +39,6 @@ use factory_core::ports::{Clock, WorkflowStore};
 use factory_store_pg::PgStore;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::PgPool;
-use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
@@ -872,14 +871,13 @@ fn web_state(s: &Setup) -> WebState {
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ReadyNow),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
         draining: Arc::new(AtomicBool::new(false)),
     };
-    WebState {
-        api,
-        event_bus: Arc::new(factory_core::events::BroadcastEventBus::default()),
-        cancel: CancellationToken::new(),
-        sse_quota: Arc::new(factory_web::sse::SseQuota::new()),
-    }
+    WebState { api }
 }
 
 #[tokio::test]
@@ -1023,12 +1021,7 @@ async fn injected_clients_and_private_allowlist_reach_the_oauth_engine() {
         let mut api = web_state(&s).api;
         let config = McpOperatorConfig::parse(allowlist.as_deref(), Some(&clients)).unwrap();
         api.mcp_oauth = Some(McpOAuth::new(s.fake.clone(), config).unwrap());
-        let router = factory_web::mount_web_and_metrics(
-            axum::Router::new(),
-            api,
-            Arc::new(factory_core::events::BroadcastEventBus::default()),
-            CancellationToken::new(),
-        );
+        let router = factory_web::mount_web_and_metrics(axum::Router::new(), api);
         let uri = format!("/auth/mcp/{}/connect", s.server_id);
         let (st, _, body) = req(
             &router,

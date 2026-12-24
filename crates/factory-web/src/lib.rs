@@ -19,9 +19,7 @@ use axum::routing::{get, post};
 use factory_api::ApiState;
 use factory_api::middleware::{LoginRateLimiter, MAX_JSON_BODY_BYTES};
 pub use factory_api::origin;
-use factory_core::events::EventBus;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
-use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::middleware::{
@@ -34,9 +32,6 @@ use crate::middleware::{
 #[derive(Clone)]
 pub struct WebState {
     pub api: ApiState,
-    pub event_bus: Arc<dyn EventBus>,
-    pub cancel: CancellationToken,
-    pub sse_quota: Arc<sse::SseQuota>,
 }
 
 /// Installs the process-global Prometheus metrics recorder and returns its scrape handle.
@@ -60,12 +55,7 @@ pub fn metrics_router(handle: PrometheusHandle) -> Router {
 /// Mounts the embedded Web UI, SSE event stream,
 /// and low-cardinality RED metrics middleware onto `api_router`.
 #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
-pub fn mount_web_and_metrics(
-    api_router: Router,
-    api_state: ApiState,
-    event_bus: Arc<dyn EventBus>,
-    cancel: CancellationToken,
-) -> Router {
+pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router {
     let auth_state = auth::AuthState {
         identity_store: Arc::clone(&api_state.identity_store),
         identity_provider: Arc::clone(&api_state.identity_provider),
@@ -204,9 +194,6 @@ pub fn mount_web_and_metrics(
 
     let web_state = WebState {
         api: api_state.clone(),
-        event_bus,
-        cancel,
-        sse_quota: Arc::new(sse::SseQuota::new()),
     };
 
     // SSE is exempt from the per-request timeout (streams run until the run

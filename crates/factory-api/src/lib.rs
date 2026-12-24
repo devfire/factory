@@ -6,6 +6,7 @@ mod client_llm;
 mod client_logs;
 mod client_mcp;
 mod client_repositories;
+mod client_stream;
 mod client_workflows;
 mod device_auth;
 pub mod dto;
@@ -263,6 +264,8 @@ pub struct ApiState {
     pub clock: Arc<dyn Clock>,
     pub readiness: Arc<dyn ReadinessCheck>,
     pub config: ApiConfig,
+    /// Change bus, stream bulkheads and shutdown signal of the live streams.
+    pub streams: services::stream::StreamHub,
     pub draining: Arc<AtomicBool>,
 }
 
@@ -313,6 +316,10 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         ))
         .routes(routes!(runs::get_run_detail))
         .routes(routes!(runs::list_events))
+        .routes(routes!(runs::stream_events))
+        .routes(routes!(workflows::convert_workflow))
+        .routes(routes!(workflows::get_workflow_snapshot))
+        .routes(routes!(skills::parse_skill))
         .routes(routes!(approvals::get_plan))
         .routes(routes!(approvals::decide_approval))
         .routes(routes!(artifacts::list_artifacts))

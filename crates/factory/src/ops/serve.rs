@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use factory_api::auth::LoginAllowlist;
 use factory_api::github::GithubProvider;
 use factory_api::mcp_engine::McpOAuth;
+use factory_api::services::stream::StreamHub;
 use factory_api::{
     ApiConfig, ApiState, IpCidr, ReadinessCheck, build_router, serve_with_graceful_shutdown,
 };
@@ -316,13 +317,12 @@ fn build_http_router(
         clock,
         readiness: Arc::new(PgStoreReadiness(store)),
         config,
+        streams: StreamHub::new(event_bus, cancel),
         draining,
     };
     Ok(factory_web::mount_web_and_metrics(
         build_router(state.clone()),
         state,
-        event_bus,
-        cancel,
     ))
 }
 

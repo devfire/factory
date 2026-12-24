@@ -456,6 +456,10 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         clock: Arc::new(common::FixedClock),
         readiness: Arc::new(common::ToggleReadiness(Arc::new(AtomicBool::new(true)))),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
         draining: Arc::clone(&draining),
     });
 
@@ -515,6 +519,10 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         clock: Arc::new(common::FixedClock),
         readiness: Arc::new(common::ToggleReadiness(Arc::new(AtomicBool::new(true)))),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
         draining: Arc::clone(&draining2),
     });
 
@@ -647,7 +655,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         .mount(&mock_server)
         .await;
 
-    let deadline_err = client.list_runs(None).await.unwrap_err();
+    let deadline_err = client.list_runs(None, None).await.unwrap_err();
     assert!(matches!(deadline_err, ClientError::DeadlineExceeded));
 }
 

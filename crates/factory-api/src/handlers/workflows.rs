@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::extract::{Extension, State};
-use axum::http::StatusCode;
-use axum::response::Response;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkflowId;
 use serde::Deserialize;
@@ -10,15 +10,17 @@ use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{
-    CreateWorkflowApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT, MAX_WORKFLOWS_LIST_LIMIT,
-    UpdateWorkflowMetadataApiRequest, ValidateWorkflowApiRequest, ValidateWorkflowApiResponse,
-    WorkflowDetailResponse, WorkflowListResponse, WorkflowResponse,
+    ConvertWorkflowApiRequest, ConvertWorkflowApiResponse, CreateWorkflowApiRequest,
+    DEFAULT_RUNS_LIST_LIMIT, DEFAULT_WORKFLOWS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT,
+    MAX_WORKFLOWS_LIST_LIMIT, UpdateWorkflowMetadataApiRequest, ValidateWorkflowApiRequest,
+    ValidateWorkflowApiResponse, WorkflowDetailResponse, WorkflowDraftProblem,
+    WorkflowListResponse, WorkflowResponse, WorkflowSnapshotResponse,
 };
-use crate::error::{ApiError, ProblemDetails};
+use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::{
     ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
 };
-use crate::services::workflows::{DraftSource, check_draft};
+use crate::services::workflows::{DraftSource, RejectedDraft, check_draft};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +58,113 @@ pub async fn validate_workflow(
         state_count: checked.def.states.len(),
         canonical_sha256: checked.canonical_sha256,
     }))
+}
+
+/// Checks a draft and answers with its other representation, or with problem
+/// details carrying what could be derived. Shared with the workflow editor.
+///
+/// # Errors
+///
+/// `400` unless exactly one of `yaml` and `def` is given.
+pub fn convert_draft(
+    request: ConvertWorkflowApiRequest,
+    request_id: Option<String>,
+) -> Result<Response, ApiError> {
+    let source = match (request.yaml, request.def) {
+        (Some(yaml), None) => DraftSource::Yaml(yaml),
+        (None, Some(def)) => DraftSource::Definition(def),
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(ApiError::bad_request(
+                "provide exactly one of `yaml` or `def`",
+            ));
+        }
+    };
+    Ok(match check_draft(source) {
+        Ok(draft) => Json(ConvertWorkflowApiResponse {
+            valid: true,
+            def: draft.def,
+            yaml: draft.yaml,
+            canonical_sha256: draft.canonical_sha256,
+        })
+        .into_response(),
+        Err(rejected) => {
+            let RejectedDraft { error, def, yaml } = *rejected;
+            let status = error.status;
+            let body = WorkflowDraftProblem {
+                problem: ProblemDetails {
+                    error_type: error.error_type.to_owned(),
+                    title: error.title.to_owned(),
+                    status: status.as_u16(),
+                    detail: error.detail,
+                    request_id,
+                },
+                def,
+                yaml,
+            };
+            let mut response = (status, Json(body)).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            );
+            response
+        }
+    })
+}
+
+/// Convert a workflow draft between YAML and definition JSON, storing nothing.
+#[utoipa::path(
+    post,
+    path = "/v1/workflows/convert",
+    tag = "workflows",
+    security(("bearer" = [])),
+    request_body = ConvertWorkflowApiRequest,
+    responses(
+        (status = 200, description = "Draft is valid", body = ConvertWorkflowApiResponse),
+        (status = 400, description = "Not exactly one of `yaml` and `def`", body = ProblemDetails),
+        (status = 422, description = "Draft is invalid; carries what could be derived", body = WorkflowDraftProblem, content_type = "application/problem+json")
+    )
+)]
+pub async fn convert_workflow(
+    request_id: Option<Extension<RequestId>>,
+    ApiJson(payload): ApiJson<ConvertWorkflowApiRequest>,
+) -> Result<Response, ApiError> {
+    convert_draft(payload, request_id.map(|Extension(id)| id.0))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct WorkflowSnapshotQuery {
+    /// Maximum number of runs to list (1..=200, default 50).
+    #[param(minimum = 1, maximum = 200)]
+    pub limit: Option<u32>,
+}
+
+/// Read an inline workflow definition by its SHA-256, with the runs that used it.
+#[utoipa::path(
+    get,
+    path = "/v1/workflows/snapshots/{sha256}",
+    tag = "workflows",
+    security(("bearer" = [])),
+    params(
+        ("sha256" = String, Path, description = "Canonical workflow SHA-256 (64 hex characters)"),
+        WorkflowSnapshotQuery
+    ),
+    responses(
+        (status = 200, description = "Workflow snapshot", body = WorkflowSnapshotResponse),
+        (status = 404, description = "No run of the tenant used this definition", body = ProblemDetails),
+        (status = 422, description = "Invalid query parameter", body = ProblemDetails)
+    )
+)]
+pub async fn get_workflow_snapshot(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiPath(sha256): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WorkflowSnapshotQuery>,
+) -> Result<Json<WorkflowSnapshotResponse>, ApiError> {
+    let limit = validate_limit(query.limit, DEFAULT_RUNS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT)?;
+    let snapshot = state.runs().snapshot(&auth, &sha256, limit).await?;
+    Ok(Json(snapshot.into()))
 }
 
 /// Create a new first-class workflow and its initial revision `1` idempotently.

@@ -1,23 +1,28 @@
 use axum::Json;
 use axum::extract::{Extension, State};
-use axum::response::Response;
+use axum::http::HeaderMap;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
-use factory_core::ids::RunId;
+use factory_core::ids::{RunId, WorkflowId};
 use serde::Deserialize;
+use tokio_stream::StreamExt;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT, EventListResponse,
-    EventResponse, MAX_EVENTS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT, RunDetailResponse, RunListResponse,
-    RunResponse, TaskResponse,
+    EventResponse, MAX_EVENTS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT, RUN_STREAM_DONE, RUN_STREAM_EVENT,
+    RunDetailResponse, RunListResponse, RunResponse, RunStreamDoneResponse, TaskResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{
     ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
 };
+use crate::services::run_stream::{RunStreamItem, initial_cursor};
 use crate::services::runs::validate_event_cursor;
+use crate::services::stream::SessionRef;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +31,18 @@ pub struct ListRunsQuery {
     /// Maximum number of runs to return (1..=200, default 50).
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
+    /// Only runs started from this saved workflow.
+    pub workflow_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct StreamEventsQuery {
+    /// Deliver events with `seq > after_seq` (default 0). The
+    /// `Last-Event-ID` header wins over this.
+    #[param(minimum = 0)]
+    pub after_seq: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -80,6 +97,7 @@ pub async fn create_run(
     params(ListRunsQuery),
     responses(
         (status = 200, description = "Workflow runs list", body = RunListResponse),
+        (status = 404, description = "Workflow not found", body = ProblemDetails),
         (status = 422, description = "Invalid query parameter", body = ProblemDetails),
     )
 )]
@@ -89,7 +107,15 @@ pub async fn list_runs(
     ApiQuery(query): ApiQuery<ListRunsQuery>,
 ) -> Result<Json<RunListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_RUNS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT)?;
-    let runs = state.runs().list(&auth, limit).await?;
+    let runs = match query.workflow_id {
+        Some(id) => {
+            state
+                .runs()
+                .list_for_workflow(&auth, WorkflowId::from_uuid(id), limit)
+                .await?
+        }
+        None => state.runs().list(&auth, limit).await?,
+    };
 
     Ok(Json(RunListResponse {
         runs: runs.into_iter().map(RunResponse::from).collect(),
@@ -178,6 +204,64 @@ pub async fn list_events(
         next_after_seq: page.next_after_seq,
         has_more: page.has_more,
     }))
+}
+
+/// The SSE framing of one stream item on `/v1`.
+fn frame(run_id: Uuid, item: RunStreamItem) -> Option<Result<Event, axum::Error>> {
+    Some(match item {
+        RunStreamItem::Event(event) => Event::default()
+            .id(event.seq.to_string())
+            .event(RUN_STREAM_EVENT)
+            .json_data(EventResponse::from(event)),
+        RunStreamItem::Done { seq } => Event::default()
+            .id(seq.to_string())
+            .event(RUN_STREAM_DONE)
+            .json_data(RunStreamDoneResponse { run_id, seq }),
+        RunStreamItem::Retry(delay) => Ok(Event::default().retry(delay)),
+        RunStreamItem::BatchEnd { .. } => return None,
+    })
+}
+
+/// Follow a run's events live as Server-Sent Events.
+///
+/// Each `run_event` event carries an `EventResponse` as data and its sequence
+/// number as `id`; resume with `Last-Event-ID` or `after_seq`. A `done` event
+/// (`RunStreamDoneResponse`) follows the last event of a finished run. The
+/// stream also ends, without `done`, when the session or run stops being
+/// accessible or the server shuts down.
+#[utoipa::path(
+    get,
+    path = "/v1/runs/{run_id}/events/stream",
+    tag = "runs",
+    security(("bearer" = [])),
+    params(
+        ("run_id" = Uuid, Path, description = "Workflow run UUID"),
+        ("Last-Event-ID" = Option<i64>, Header, description = "Sequence number of the last event already received"),
+        StreamEventsQuery
+    ),
+    responses(
+        (status = 200, description = "Event stream", body = String, content_type = "text/event-stream"),
+        (status = 404, description = "Workflow run not found", body = ProblemDetails),
+        (status = 422, description = "Invalid cursor", body = ProblemDetails),
+        (status = 503, description = "Too many open streams", body = ProblemDetails),
+    )
+)]
+pub async fn stream_events(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(session): Extension<SessionRef>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<StreamEventsQuery>,
+) -> Result<Response, ApiError> {
+    let cursor = initial_cursor(headers.get("last-event-id"), query.after_seq)?;
+    let items = state
+        .follow_run(auth, session, RunId::from_uuid(run_id), cursor)
+        .await?;
+    let events = items.filter_map(move |item| frame(run_id, item));
+    Ok(Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 #[cfg(test)]

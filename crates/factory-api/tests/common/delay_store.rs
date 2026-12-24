@@ -36,6 +36,17 @@ impl RunQueryStore for DelayStore {
         self.inner.list_runs(auth, limit).await
     }
 
+    async fn list_workflow_runs(
+        &self,
+        auth: &AuthContext,
+        workflow_id: factory_core::ids::WorkflowId,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        self.inner
+            .list_workflow_runs(auth, workflow_id, limit)
+            .await
+    }
+
     async fn list_runs_by_workflow_sha(
         &self,
         auth: &AuthContext,

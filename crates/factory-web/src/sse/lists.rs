@@ -1,13 +1,19 @@
+use std::convert::Infallible;
+
 use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::dto::MAX_WORKFLOWS_LIST_LIMIT;
 use factory_api::error::ApiError;
+use factory_api::services::stream::{
+    ActiveSseGuard, SSE_MIN_READ_GAP, StreamLoop, StreamScope, WaitOutcome,
+};
+use factory_api::services::workflows::WorkflowService;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 
-use super::stream_loop::{ActiveSseGuard, SSE_MIN_READ_GAP, SseLoop, WaitOutcome};
+use super::session_ref;
 use crate::WebState;
 use crate::ui::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, runs_snapshot, workflows_snapshot};
 
@@ -25,8 +31,9 @@ pub async fn stream_runs(
     Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let permit = state.sse_quota.try_acquire(&auth, &headers)?;
-    let (sse, stream) = SseLoop::new(&state, auth, &headers, None, SSE_MIN_READ_GAP);
+    let session = session_ref(&headers)?;
+    let permit = state.api.streams.quota.try_acquire(&auth, &session)?;
+    let (sse, stream) = list_loop(&state, auth, session);
 
     tokio::spawn(async move {
         let _permit = permit;
@@ -37,14 +44,43 @@ pub async fn stream_runs(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-async fn drive_runs_stream(mut sse: SseLoop) {
-    let my_tenant = sse.auth.tenant_id;
+type ListLoop = StreamLoop<Result<Event, Infallible>>;
+
+fn list_loop(
+    state: &WebState,
+    auth: AuthContext,
+    session: factory_api::services::stream::SessionRef,
+) -> (
+    ListLoop,
+    tokio_stream::wrappers::ReceiverStream<Result<Event, Infallible>>,
+) {
+    StreamLoop::new(
+        &state.api.streams,
+        state.api.identity_store.clone(),
+        state.api.runs(),
+        state.api.clock.clone(),
+        StreamScope {
+            auth,
+            session,
+            run_id: None,
+            min_read_gap: SSE_MIN_READ_GAP,
+        },
+    )
+}
+
+#[allow(clippy::unnecessary_wraps)] // The list streams' item type.
+fn retry(delay: std::time::Duration) -> Result<Event, Infallible> {
+    Ok(Event::default().retry(delay))
+}
+
+async fn drive_runs_stream(mut sse: ListLoop) {
+    let my_tenant = sse.auth().tenant_id;
     let mut last_signature: Option<String> = None;
     loop {
         if !sse.revalidate_if_due().await {
             break;
         }
-        let runs = match sse.runs.list_summaries(&sse.auth, MAX_UI_RUNS).await {
+        let runs = match sse.runs().list_summaries(sse.auth(), MAX_UI_RUNS).await {
             Ok(runs) => runs,
             Err(err) => {
                 // Keep the stream open and tell the client to back off;
@@ -54,7 +90,7 @@ async fn drive_runs_stream(mut sse: SseLoop) {
                     error = %err.detail,
                     "sse runs stream list_run_summaries failed"
                 );
-                if !sse.backoff_and_sleep().await {
+                if !sse.backoff_and_sleep(retry).await {
                     break;
                 }
                 continue;
@@ -71,7 +107,7 @@ async fn drive_runs_stream(mut sse: SseLoop) {
                     error = %err,
                     "sse runs stream snapshot serialization failed"
                 );
-                if !sse.backoff_and_sleep().await {
+                if !sse.backoff_and_sleep(retry).await {
                     break;
                 }
                 continue;
@@ -80,7 +116,7 @@ async fn drive_runs_stream(mut sse: SseLoop) {
         if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
             let sse_ev = Event::default().event("runs").data(snapshot.json);
             last_signature = Some(snapshot.signature);
-            if !sse.send(sse_ev).await {
+            if !sse.send(Ok(sse_ev)).await {
                 break;
             }
         }
@@ -113,28 +149,29 @@ pub async fn stream_workflows(
     Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let permit = state.sse_quota.try_acquire(&auth, &headers)?;
-    let (sse, stream) = SseLoop::new(&state, auth, &headers, None, SSE_MIN_READ_GAP);
+    let session = session_ref(&headers)?;
+    let permit = state.api.streams.quota.try_acquire(&auth, &session)?;
+    let (sse, stream) = list_loop(&state, auth, session);
+    let workflows = state.api.workflows();
 
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = ActiveSseGuard::enter();
-        drive_workflows_stream(sse).await;
+        drive_workflows_stream(sse, workflows).await;
     });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-async fn drive_workflows_stream(mut sse: SseLoop) {
-    let my_tenant = sse.auth.tenant_id;
+async fn drive_workflows_stream(mut sse: ListLoop, workflows: WorkflowService) {
+    let my_tenant = sse.auth().tenant_id;
     let mut last_signature: Option<String> = None;
     loop {
         if !sse.revalidate_if_due().await {
             break;
         }
-        let saved = match sse
-            .workflows
-            .list(&sse.auth, None, MAX_WORKFLOWS_LIST_LIMIT)
+        let saved = match workflows
+            .list(sse.auth(), None, MAX_WORKFLOWS_LIST_LIMIT)
             .await
         {
             Ok(saved) => saved,
@@ -146,7 +183,7 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
                     error = %err.detail,
                     "sse workflows stream list_workflows failed"
                 );
-                if !sse.backoff_and_sleep().await {
+                if !sse.backoff_and_sleep(retry).await {
                     break;
                 }
                 continue;
@@ -159,8 +196,8 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
         // Backoff is only reset after *all* store queries succeed, so a
         // failing snapshot count still escalates the backoff.
         let snapshots_total = match sse
-            .runs
-            .count_inline_snapshots(&sse.auth, MAX_UI_WORKFLOW_RUNS)
+            .runs()
+            .count_inline_snapshots(sse.auth(), MAX_UI_WORKFLOW_RUNS)
             .await
         {
             Ok(count) => count,
@@ -170,7 +207,7 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
                     error = %err.detail,
                     "sse workflows stream snapshot count failed"
                 );
-                if !sse.backoff_and_sleep().await {
+                if !sse.backoff_and_sleep(retry).await {
                     break;
                 }
                 continue;
@@ -188,7 +225,7 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
                     error = %err,
                     "sse workflows stream snapshot serialization failed"
                 );
-                if !sse.backoff_and_sleep().await {
+                if !sse.backoff_and_sleep(retry).await {
                     break;
                 }
                 continue;
@@ -197,7 +234,7 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
         if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
             let sse_ev = Event::default().event("workflows").data(snapshot.json);
             last_signature = Some(snapshot.signature);
-            if !sse.send(sse_ev).await {
+            if !sse.send(Ok(sse_ev)).await {
                 break;
             }
         }
@@ -230,8 +267,8 @@ mod tests {
     use tokio_stream::StreamExt;
     use tokio_util::sync::CancellationToken;
 
-    use crate::sse::stream_loop::SSE_RESYNC_INTERVAL;
     use crate::sse::test_support::*;
+    use factory_api::services::stream::SSE_RESYNC_INTERVAL;
 
     #[tokio::test(start_paused = true)]
     async fn runs_stream_recovers_from_missed_notification_via_periodic_resync() {
@@ -239,7 +276,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let store = Arc::new(FakeStore::new(vec![], vec![]));
         let (sse, mut body, auth) =
-            build_sse_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
+            build_list_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
 
         let driver = tokio::spawn(drive_runs_stream(sse));
 
@@ -275,7 +312,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let store = Arc::new(FakeStore::new(vec![], vec![]));
         let (sse, mut body, auth) =
-            build_sse_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
+            build_list_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
 
         let driver = tokio::spawn(drive_runs_stream(sse));
 
@@ -314,9 +351,12 @@ mod tests {
         let cancel = CancellationToken::new();
         let store = Arc::new(FakeStore::new(vec![], vec![]));
         let (sse, mut body, auth) =
-            build_sse_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
+            build_list_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
 
-        let driver = tokio::spawn(drive_workflows_stream(sse));
+        let driver = tokio::spawn(drive_workflows_stream(
+            sse,
+            WorkflowService::new(store.clone(), Arc::new(FixedClock)),
+        ));
 
         // Wait for initial snapshot (read #1 at t = 0).
         let first = body.next().await.unwrap().unwrap();

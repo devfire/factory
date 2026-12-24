@@ -11,9 +11,13 @@ use factory_core::skill::SkillId;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::dto::{CreateSkillApiRequest, PatchSkillApiRequest, SkillListResponse, SkillResponse};
+use crate::dto::{
+    CreateSkillApiRequest, ParseSkillApiRequest, ParsedSkillResponse, PatchSkillApiRequest,
+    SkillListResponse, SkillResponse,
+};
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, ApiPath};
+use crate::services::skills::parse_import;
 
 /// List the caller's tenant skills (name-ordered).
 #[utoipa::path(
@@ -31,6 +35,22 @@ pub async fn list_skills(
     Ok(Json(SkillListResponse {
         skills: skills.iter().map(SkillResponse::from).collect(),
     }))
+}
+
+/// Parse a `SKILL.md` document and render it canonically, storing nothing.
+#[utoipa::path(
+    post, path = "/v1/skills/parse", tag = "skills",
+    security(("bearer" = [])),
+    request_body = ParseSkillApiRequest,
+    responses(
+        (status = 200, description = "Parsed skill", body = ParsedSkillResponse),
+        (status = 422, description = "Invalid SKILL.md", body = ProblemDetails),
+    )
+)]
+pub async fn parse_skill(
+    ApiJson(body): ApiJson<ParseSkillApiRequest>,
+) -> Result<Json<ParsedSkillResponse>, ApiError> {
+    Ok(Json(parse_import(&body.markdown)?.into()))
 }
 
 /// Create a skill from a raw `SKILL.md` document (tenant admin only).

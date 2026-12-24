@@ -111,9 +111,10 @@ fn build_app(
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ReadyNow),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(event_bus, cancel),
         draining: Arc::new(AtomicBool::new(false)),
     };
-    factory_web::mount_web_and_metrics(build_router(state.clone()), state, event_bus, cancel)
+    factory_web::mount_web_and_metrics(build_router(state.clone()), state)
 }
 
 async fn create_run(store: &PgStore, auth: &AuthContext) -> factory_core::model::WorkflowRun {
