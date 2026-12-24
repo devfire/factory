@@ -73,6 +73,8 @@ services:
       FACTORY_GITHUB_APP_PRIVATE_KEY: "${FACTORY_GITHUB_APP_PRIVATE_KEY:-}"
       FACTORY_GITHUB_APP_CLIENT_ID: "${FACTORY_GITHUB_APP_CLIENT_ID:-}"
       FACTORY_GITHUB_APP_CLIENT_SECRET: "${FACTORY_GITHUB_APP_CLIENT_SECRET:-}"
+      # Optional: verifies inbound App webhooks (README, "GitHub webhooks").
+      FACTORY_GITHUB_APP_WEBHOOK_SECRET: "${FACTORY_GITHUB_APP_WEBHOOK_SECRET:-}"
       # No systemd user session and no /proc mounting inside a container:
       # sandbox CPU/memory limits and seccomp hardening are disabled.
       # Tasks still run under bwrap namespaces; the container itself is

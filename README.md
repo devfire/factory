@@ -197,13 +197,98 @@ token. [Create the App](https://github.com/settings/apps/new) with:
 
 - Callback URL `http://127.0.0.1:8888/auth/forge/github/callback` (use your
   `FACTORY_PUBLIC_BASE_URL` origin if set)
-- Webhook disabled
+- Webhook disabled (to start runs from issues, see [GitHub webhooks](#github-webhooks))
 - Repository permissions: Contents (read and write), Pull requests (read and write)
 - Organization permissions: Members (read), to check that whoever connects an
   organization is one of its admins
 
 Then generate a private key and a client secret, and set the variables above.
 `FACTORY_GITHUB_APP_HOST` selects a GitHub Enterprise Server host.
+
+## GitHub webhooks
+
+Optional. With webhooks on, labelling an issue, assigning it or mentioning the
+App in a comment queues a run. Only repositories on `github.com` are supported.
+Connect the App and register the repository first (see [Run](#run)).
+
+### 1. Expose the webhook path
+
+GitHub must reach `POST /webhooks/github`. Do not expose the rest of the
+Compose stack. For example, save this as `Caddyfile`:
+
+```
+:8889 {
+    handle /webhooks/github {
+        reverse_proxy 127.0.0.1:8888
+    }
+    handle {
+        respond 404
+    }
+}
+```
+
+and run each of these in its own terminal (use your `FACTORY_PORT` if changed):
+
+```sh
+caddy run --config Caddyfile
+cloudflared tunnel --url http://localhost:8889
+```
+
+A quick tunnel gets a new URL at each start; use a named tunnel to keep one.
+
+### 2. Set the secret
+
+Generate one with `openssl rand -hex 32`, set it as
+`FACTORY_GITHUB_APP_WEBHOOK_SECRET` in your shell or `.env`, and restart the
+server (`docker compose up -d`).
+
+### 3. Update the GitHub App
+
+- Webhook: Active, URL `https://<tunnel-host>/webhooks/github`, content type
+  `application/json`, and the same secret
+- Repository permissions: add Issues (read and write)
+- Subscribe to events: Issues and Issue comment
+
+Then accept the new permissions on each installation of the App.
+
+### 4. Link the sender's GitHub identity
+
+An event is acted on only if its sender has signed in to Factory with GitHub,
+is a member of the repository's tenant, is allowed to run on the repository and
+has write access to it on GitHub. A local account such as `admin` has no GitHub
+identity.
+
+Enable [GitHub sign-in](#auth), sign in once with GitHub, then, as an admin of
+the repository's tenant, add that account (the operator, for a personal tenant):
+
+```sh
+docker compose exec factory factory tenant members add <github-user-id> --provider github --role member
+```
+
+`gh api user --jq .id` prints your numeric user id.
+
+### 5. Create an intake rule
+
+```sh
+docker compose exec factory factory intake-rule create \
+  --repository <repository-id> --name label-trigger --label factory
+```
+
+Instead of `--label`, use `--on-assign` (any assignee) or `--on-mention`
+(`@<app-slug>`). `--workflow <id>` picks the workflow to run.
+
+### 6. Test
+
+Label an issue `factory`, then run `docker compose exec factory factory work-item list`.
+The App's Advanced page lists recent deliveries. A `200` can still mean the
+event was ignored, so check `outcome` in the response body:
+
+| Result | Check |
+|---|---|
+| `401` | The secret is missing or does not match |
+| `ignored_unregistered` | The repository is not registered, or the installation is not connected |
+| `ignored_unauthorized` | Step 4 |
+| `ignored_unmatched` | No rule matches the label or mention |
 
 ## Run
 
