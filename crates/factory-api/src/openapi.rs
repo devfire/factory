@@ -253,7 +253,8 @@ fn add_retry_after(response: &mut Response, description: &str) {
     info(
         title = "Dark Software Factory Control Plane API",
         version = "1.0.0",
-        description = "Versioned HTTP control plane for Factory: saved workflows and their revisions, workflow runs with events, artifacts and task logs, plan approvals, GitHub App connections and repositories, skills, LLM providers, MCP servers, and tenant identity administration. Errors are RFC 9457 problem details."
+        description = "Versioned HTTP control plane for Factory: saved workflows and their revisions, workflow runs with events, artifacts and task logs, plan approvals, GitHub App connections and repositories, skills, LLM providers, MCP servers, and tenant identity administration. Errors are RFC 9457 problem details.",
+        license(name = "MIT + NO CLAUDE License (MITNC-1.0)", identifier = "LicenseRef-MITNC-1.0")
     ),
     modifiers(&SecurityAddon),
     components(schemas(

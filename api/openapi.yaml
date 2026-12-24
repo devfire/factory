@@ -3,8 +3,8 @@ info:
   title: Dark Software Factory Control Plane API
   description: "Versioned HTTP control plane for Factory: saved workflows and their revisions, workflow runs with events, artifacts and task logs, plan approvals, GitHub App connections and repositories, skills, LLM providers, MCP servers, and tenant identity administration. Errors are RFC 9457 problem details."
   license:
-    name: MIT
-    identifier: MIT
+    name: MIT + NO CLAUDE License (MITNC-1.0)
+    identifier: LicenseRef-MITNC-1.0
   version: "1.0.0"
 paths:
   /healthz:

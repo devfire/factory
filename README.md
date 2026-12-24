@@ -212,3 +212,4 @@ Then run `docker compose up -d` and use `--repo /repos/myrepo`.
 - API spec: [`api/openapi.yaml`](api/openapi.yaml)
 - All options: `factory <command> --help`
 - Skills used: [`rust_skills`](https://github.com/devfire/rust-skills)
+- License: [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`)
