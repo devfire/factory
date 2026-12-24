@@ -1,10 +1,10 @@
 use super::capture::CapturedOutput;
 use super::publish::{Publication, Published};
-use super::session::ProxySession;
+use super::session::{ProxySession, proxy_known_cost};
 use super::{cancellable, launch_err};
 use crate::git::RemoteGuard;
 use crate::path::read_bounded_artifact;
-use crate::proxy::{Provider, reconcile_task_cost, redact_bytes};
+use crate::proxy::{GrantUsageSnapshot, Provider, reconcile_task_cost, redact_bytes};
 use factory_core::error::HarnessError;
 use factory_core::forge::ForgeTaskApi;
 use factory_core::model::{CostUsd, HarnessRequest, MAX_ARTIFACT_BYTES, TaskOutcome};
@@ -27,8 +27,9 @@ pub(super) struct PostCapture<'a> {
 }
 
 /// Post-capture finish for `execute_inner`: cost reconciliation,
-/// artifact collection, publication, and provider-cost attribution. Every post-capture
-/// failure path carries the per-connection spend computed here.
+/// artifact collection, publication, and provider-cost attribution. Every
+/// failure carries the observed spend, including a publication that
+/// `cancellable` dropped midway.
 pub(super) async fn finish_after_capture(
     params: PostCapture<'_>,
 ) -> Result<TaskOutcome, HarnessError> {
@@ -44,40 +45,28 @@ pub(super) async fn finish_after_capture(
         session,
     } = params;
     let cost_usd = reconcile_and_log_cost(req, captured.usage_snapshot.as_ref(), captured.omp_cost);
-    // Per-connection spend for every post-capture failure path
-    // (issue #83): computed once from the final snapshot and the
-    // grant-bound connections, then attached to any error below.
-    let llm_debits = provider_debits(
-        captured.usage_snapshot.as_ref(),
-        &session.scoped_connections,
-    );
-
-    let collected_artifacts = if captured.exit_code == 0 {
-        collect_artifacts(
+    let delivered = async {
+        if captured.exit_code != 0 {
+            return Ok((Vec::new(), Published::default()));
+        }
+        let artifacts = collect_artifacts(
             out_dir,
             &req.expected_output_artifacts,
             &session.redaction_secrets,
-            captured.proxy_cost,
-            llm_debits.clone(),
         )
-        .await?
-    } else {
-        Vec::new()
-    };
-
-    let published = if captured.exit_code == 0 {
+        .await?;
         let publication = Publication {
             req,
             workspace_dir,
             forge,
             remote_guard,
         };
-        cancellable(publication.run(captured.proxy_cost), deadline, cancel)
-            .await
-            .map_err(|e| e.with_llm_debits(llm_debits.clone()))?
-    } else {
-        Published::default()
-    };
+        let published = cancellable(publication.run(), deadline, cancel).await?;
+        Ok((artifacts, published))
+    }
+    .await;
+    let (collected_artifacts, published) =
+        delivered.map_err(|e| with_grant_spend(e, captured.usage_snapshot.as_ref(), session))?;
 
     let mut outcome = TaskOutcome {
         exit_code: captured.exit_code,
@@ -121,6 +110,20 @@ pub(super) fn reconcile_and_log_cost(
         }
         None => omp_cost,
     }
+}
+
+/// Attaches the spend in the final grant snapshot to `error`, aggregate and
+/// per-connection together, so a failed task debits the run budget and the
+/// connection ledger alike.
+pub(super) fn with_grant_spend(
+    error: HarnessError,
+    usage_snapshot: Option<&GrantUsageSnapshot>,
+    session: &ProxySession,
+) -> HarnessError {
+    error.with_observed_spend(
+        proxy_known_cost(usage_snapshot),
+        provider_debits(usage_snapshot, &session.scoped_connections),
+    )
 }
 
 /// Per-connection spend attribution (issue #52 Phase 2): env-global
@@ -174,8 +177,6 @@ pub(super) async fn collect_artifacts(
     out_dir: &Path,
     expected_output_artifacts: &[factory_core::ids::RelativeArtifactPath],
     redaction_secrets: &[String],
-    proxy_cost: Option<CostUsd>,
-    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 ) -> Result<Vec<(factory_core::ids::RelativeArtifactPath, Vec<u8>)>, HarnessError> {
     let out_dir = out_dir.to_path_buf();
     let rel_paths = expected_output_artifacts.to_vec();
@@ -201,46 +202,41 @@ pub(super) async fn collect_artifacts(
     });
     let artifacts = tokio::time::timeout(std::time::Duration::from_secs(30), collected)
         .await
-        .map_err(|_| {
-            launch_err("artifact collection timed out", true)
-                .with_observed_spend(proxy_cost, llm_debits.clone())
-        })?
-        .map_err(|e| {
-            launch_err(format!("artifact collection task failed: {e}"), true)
-                .with_observed_spend(proxy_cost, llm_debits.clone())
-        })?
-        .map_err(|e| HarnessError::from(e).with_observed_spend(proxy_cost, llm_debits.clone()))?;
+        .map_err(|_| launch_err("artifact collection timed out", true))?
+        .map_err(|e| launch_err(format!("artifact collection task failed: {e}"), true))??;
     Ok(artifacts)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::provider_debits;
+    use super::{PostCapture, finish_after_capture, provider_debits};
+    use crate::bwrap::capture::CapturedOutput;
+    use crate::bwrap::session::ProxySession;
+    use crate::git::RemoteGuard;
     use crate::proxy::{GrantUsageSnapshot, Provider, TokenUsage};
-    use factory_core::model::CostUsd;
+    use factory_core::error::HarnessErrorKind;
+    use factory_core::forge::{
+        ChangeRequestInput, ChangeRequestRef, CommitAuthor, ForgeError, ForgeTaskApi, ForgeToken,
+        RepositoryGrant, TokenScope,
+    };
+    use factory_core::model::{
+        CostUsd, HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode,
+    };
+    use tokio_util::sync::CancellationToken;
 
-    #[test]
-    fn provider_debits_bill_the_grant_bound_connection_not_a_duplicate_offer() {
-        // Issue #83: grant minting keeps the first offer per provider, so
-        // attribution must debit that same connection — never a later
-        // duplicate. `scoped_connections` is built from the minted grant
-        // configs, encoding exactly that choice.
-        let first = uuid::Uuid::from_u128(1);
-        let duplicate = uuid::Uuid::from_u128(2);
-        let cost = CostUsd::try_from_micros(42_000).unwrap();
-        // Provider::ALL order: find the anthropic slot.
-        let idx = Provider::ALL
-            .iter()
-            .position(|p| *p == Provider::Anthropic)
-            .unwrap();
-        let mut by_provider = [CostUsd::ZERO; 5];
-        by_provider[idx] = cost;
-        let snapshot = GrantUsageSnapshot {
+    fn anthropic_snapshot(cost: CostUsd) -> GrantUsageSnapshot {
+        GrantUsageSnapshot {
             requests: 1,
             in_flight: 0,
             reported_cost_usd: cost,
             known_cost_usd: cost,
-            known_cost_by_provider: by_provider,
+            known_cost_by_provider: Provider::ALL.map(|p| {
+                if p == Provider::Anthropic {
+                    cost
+                } else {
+                    CostUsd::ZERO
+                }
+            }),
             tokens: TokenUsage {
                 input_tokens: 0,
                 output_tokens: 0,
@@ -251,7 +247,120 @@ mod tests {
             cost_authoritative: true,
             mcp_requests: 0,
             mcp_auth_failures: 0,
+        }
+    }
+
+    /// Cancels the task once publication has started, then never answers.
+    #[derive(Debug)]
+    struct CancellingForge(CancellationToken);
+
+    #[async_trait::async_trait]
+    impl ForgeTaskApi for CancellingForge {
+        async fn mint_token(
+            &self,
+            _grant: &RepositoryGrant,
+            _scope: TokenScope,
+        ) -> Result<ForgeToken, ForgeError> {
+            self.0.cancel();
+            std::future::pending().await
+        }
+
+        async fn revoke_token(&self, _token: &ForgeToken) {}
+
+        async fn commit_author(&self) -> Result<CommitAuthor, ForgeError> {
+            unreachable!("no token was minted")
+        }
+
+        async fn create_change_request(
+            &self,
+            _token: &ForgeToken,
+            _grant: &RepositoryGrant,
+            _input: &ChangeRequestInput,
+            _trailer: &str,
+        ) -> Result<ChangeRequestRef, ForgeError> {
+            unreachable!("no token was minted")
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_publication_carries_run_cost_and_connection_debit() {
+        let connection = uuid::Uuid::from_u128(1);
+        let cost = CostUsd::try_from_micros(42_000).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let req = HarnessRequest {
+            run_id: factory_core::ids::RunId::new(),
+            task_id: factory_core::ids::TaskId::new(),
+            external_id: factory_core::ids::ExternalExecutionId::parse("cancel-test").unwrap(),
+            repo_url: "https://github.com/acme/app".to_owned(),
+            repository: Some(RepositoryGrant {
+                host: "github.com".to_owned(),
+                installation_id: 1,
+                forge_repository_id: 1,
+                owner: "acme".to_owned(),
+                name: "app".to_owned(),
+            }),
+            requested_by: "alice".to_owned(),
+            input_commit: factory_core::ids::CommitSha::parse(&"a".repeat(40)).unwrap(),
+            input_ref: None,
+            workspace_mode: WorkspaceMode::WritableWorktree,
+            network_access: NetworkAccess::Enabled,
+            command: HarnessCommand::GitPublish,
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: Some("refs/heads/factory/test".to_owned()),
+            change_request: None,
+            llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
+            skills: Vec::new(),
         };
+
+        let error = finish_after_capture(PostCapture {
+            req: &req,
+            workspace_dir: dir.path(),
+            out_dir: dir.path(),
+            remote_guard: &RemoteGuard::default(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            cancel: &cancel,
+            forge: Some(&CancellingForge(cancel.clone())),
+            captured: CapturedOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                omp_cost: None,
+                structured_output: None,
+                usage_snapshot: Some(anthropic_snapshot(cost)),
+            },
+            session: &ProxySession {
+                token_guard: None,
+                redaction_secrets: Vec::new(),
+                models_yml_path: None,
+                mcp_json_path: None,
+                mcp_config_yml_path: None,
+                proxy_socket_host_path: None,
+                scoped_providers: vec![Provider::Anthropic],
+                scoped_connections: vec![(Provider::Anthropic, Some(connection))],
+            },
+        })
+        .await
+        .err()
+        .unwrap();
+
+        assert!(matches!(error.kind, HarnessErrorKind::Cancelled));
+        assert_eq!(error.observed_cost_usd(), Some(cost));
+        assert_eq!(error.observed_llm_debits(), [(connection, cost)]);
+    }
+
+    #[test]
+    fn provider_debits_bill_the_grant_bound_connection_not_a_duplicate_offer() {
+        // Issue #83: grant minting keeps the first offer per provider, so
+        // attribution must debit that same connection — never a later
+        // duplicate. `scoped_connections` is built from the minted grant
+        // configs, encoding exactly that choice.
+        let first = uuid::Uuid::from_u128(1);
+        let duplicate = uuid::Uuid::from_u128(2);
+        let cost = CostUsd::try_from_micros(42_000).unwrap();
+        let snapshot = anthropic_snapshot(cost);
         let debits = provider_debits(Some(&snapshot), &[(Provider::Anthropic, Some(first))]);
         assert_eq!(debits, vec![(first, cost)]);
         assert_ne!(debits.first().map(|(id, _)| *id), Some(duplicate));

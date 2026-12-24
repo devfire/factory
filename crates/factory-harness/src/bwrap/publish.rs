@@ -8,7 +8,7 @@ use factory_core::error::HarnessError;
 use factory_core::forge::{
     CommitAuthor, ForgeError, ForgeTaskApi, TokenScope, attribution_trailer,
 };
-use factory_core::model::{CostUsd, HarnessRequest, PublishedRevision, WorkspaceMode};
+use factory_core::model::{HarnessRequest, PublishedRevision, WorkspaceMode};
 use std::path::Path;
 
 fn forge_err(action: &str, err: &ForgeError) -> HarnessError {
@@ -59,7 +59,7 @@ pub(super) struct Publication<'a> {
 }
 
 impl Publication<'_> {
-    pub(super) async fn run(self, proxy_cost: Option<CostUsd>) -> Result<Published, HarnessError> {
+    pub(super) async fn run(self) -> Result<Published, HarnessError> {
         let push_requested = matches!(self.req.workspace_mode, WorkspaceMode::WritableWorktree)
             && self.req.publish_revision_ref.is_some();
         if !push_requested && self.req.change_request.is_none() {
@@ -69,20 +69,17 @@ impl Publication<'_> {
             return Err(launch_err(
                 "opening a pull request requires a run on a connected repository",
                 false,
-            )
-            .with_observed_cost(proxy_cost));
+            ));
         }
         let scope = if self.req.change_request.is_some() {
             TokenScope::ChangeRequest
         } else {
             TokenScope::Push
         };
-        let auth = mint_auth(self.forge, self.req, scope)
-            .await
-            .map_err(|e| e.with_observed_cost(proxy_cost))?;
+        let auth = mint_auth(self.forge, self.req, scope).await?;
         let published = self.publish(auth.as_ref(), push_requested).await;
         revoke_auth(self.forge, auth).await;
-        published.map_err(|e| e.with_observed_cost(proxy_cost))
+        published
     }
 
     async fn publish(&self, auth: Option<&GitAuth>, push: bool) -> Result<Published, HarnessError> {

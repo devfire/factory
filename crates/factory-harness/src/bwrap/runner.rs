@@ -1,7 +1,7 @@
 use super::capture::{StdoutMode, run_bwrap_and_capture};
 use super::command::{SandboxPaths, build_bwrap_command, resolve_sandbox_command};
 use super::config::BubblewrapConfig;
-use super::outcome::{PostCapture, finish_after_capture, provider_debits};
+use super::outcome::{PostCapture, finish_after_capture, with_grant_spend};
 use super::providers::push_unique_secrets;
 use super::publish::{Publication, mint_auth, revoke_auth};
 use super::quota::DiskQuotaDirs;
@@ -183,15 +183,7 @@ impl BubblewrapRunner {
         .await?;
         limits
             .check(&limits_report, captured.exit_code, &captured.stderr)
-            .map_err(|e| {
-                e.with_observed_spend(
-                    captured.proxy_cost,
-                    provider_debits(
-                        captured.usage_snapshot.as_ref(),
-                        &session.scoped_connections,
-                    ),
-                )
-            })?;
+            .map_err(|e| with_grant_spend(e, captured.usage_snapshot.as_ref(), &session))?;
         finish_after_capture(PostCapture {
             req: &req,
             workspace_dir: &workspace_dir,
@@ -252,7 +244,7 @@ impl BubblewrapRunner {
             forge: self.config.forge.as_deref(),
             remote_guard: &self.config.remote_guard,
         };
-        let published = cancellable(publication.run(None), deadline, &cancel).await?;
+        let published = cancellable(publication.run(), deadline, &cancel).await?;
         Ok(TaskOutcome {
             exit_code: 0,
             stdout: String::new(),

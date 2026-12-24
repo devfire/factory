@@ -1,7 +1,7 @@
 use super::nul::{strip_nul, strip_nul_json};
-use super::outcome::provider_debits;
+use super::outcome::with_grant_spend;
 use super::quota::{DiskQuotaDirs, next_check_delay, over_disk_quota, workspace_size};
-use super::session::{ProxySession, proxy_known_cost, revoke_and_snapshot};
+use super::session::{ProxySession, revoke_and_snapshot};
 use super::{SANDBOX_WRITABLE_QUOTA_BYTES, launch_err, ws_err};
 use crate::omp::{
     MAX_OMP_LINE_PARSE_BYTES, OmpStreamParser, OmpStreamSummary, parse_omp_json_stdout,
@@ -37,7 +37,6 @@ pub(super) struct CapturedOutput {
     pub(super) omp_cost: Option<CostUsd>,
     pub(super) structured_output: Option<serde_json::Value>,
     pub(super) usage_snapshot: Option<crate::proxy::GrantUsageSnapshot>,
-    pub(super) proxy_cost: Option<CostUsd>,
 }
 
 pub(super) struct StreamCapture {
@@ -53,10 +52,7 @@ pub(super) async fn revoked_spend_error(
     error: HarnessError,
 ) -> HarnessError {
     let snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-    error.with_observed_spend(
-        proxy_known_cost(snapshot.as_ref()),
-        provider_debits(snapshot.as_ref(), &session.scoped_connections),
-    )
+    with_grant_spend(error, snapshot.as_ref(), session)
 }
 
 pub(super) fn warn_if_truncated(stream: &str, capture: &StreamCapture, max_output_bytes: usize) {
@@ -241,12 +237,9 @@ pub(super) async fn run_bwrap_and_capture(
         }
     };
     let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-    let proxy_cost = proxy_known_cost(usage_snapshot.as_ref());
-    let llm_debits = provider_debits(usage_snapshot.as_ref(), &session.scoped_connections);
-
-    let stdout_capture =
-        join_tail_reader(stdout_task, "stdout", proxy_cost, llm_debits.clone()).await?;
-    let stderr_capture = join_tail_reader(stderr_task, "stderr", proxy_cost, llm_debits).await?;
+    let (stdout_capture, stderr_capture) = join_tail_readers(stdout_task, stderr_task)
+        .await
+        .map_err(|e| with_grant_spend(e, usage_snapshot.as_ref(), session))?;
 
     let (exit_code, stdout, stderr, omp_cost, structured_output) = finish_captured_output(
         status,
@@ -264,7 +257,6 @@ pub(super) async fn run_bwrap_and_capture(
         omp_cost,
         structured_output,
         usage_snapshot,
-        proxy_cost,
     })
 }
 
@@ -272,7 +264,7 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
     handle: Option<R>,
     max_bytes: usize,
     mode: StdoutMode,
-) -> tokio::task::JoinHandle<Result<StreamCapture, HarnessError>> {
+) -> TailReaderTask {
     tokio::spawn(async move {
         let Some(r) = handle else {
             return Ok(StreamCapture {
@@ -313,18 +305,24 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
     })
 }
 
-pub(super) async fn join_tail_reader(
-    task: tokio::task::JoinHandle<Result<StreamCapture, HarnessError>>,
+type TailReaderTask = tokio::task::JoinHandle<Result<StreamCapture, HarnessError>>;
+
+async fn join_tail_readers(
+    stdout_task: TailReaderTask,
+    stderr_task: TailReaderTask,
+) -> Result<(StreamCapture, StreamCapture), HarnessError> {
+    Ok((
+        join_tail_reader(stdout_task, "stdout").await?,
+        join_tail_reader(stderr_task, "stderr").await?,
+    ))
+}
+
+async fn join_tail_reader(
+    task: TailReaderTask,
     stream_name: &str,
-    proxy_cost: Option<CostUsd>,
-    llm_debits: Vec<(uuid::Uuid, CostUsd)>,
 ) -> Result<StreamCapture, HarnessError> {
     task.await
-        .map_err(|e| {
-            launch_err(format!("{stream_name} task failed: {e}"), false)
-                .with_observed_spend(proxy_cost, llm_debits.clone())
-        })?
-        .map_err(|e| e.with_llm_debits(llm_debits))
+        .map_err(|e| launch_err(format!("{stream_name} task failed: {e}"), false))?
 }
 
 pub(super) fn tail_truncate_str(s: String, max_bytes: usize) -> String {
