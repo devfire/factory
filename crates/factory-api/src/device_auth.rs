@@ -40,8 +40,12 @@ pub(crate) fn router(
         CODE_REQUESTS_PER_MINUTE,
         state.config.trusted_proxy_cidrs.clone(),
     );
-    let code = guarded(code_router, &policy, CODE_CONCURRENCY, CODE_TIMEOUT)
-        .route_layer(axum_mw::from_fn_with_state(limiter, limit_code_requests));
+    let code = guarded(
+        code_router.route_layer(axum_mw::from_fn_with_state(limiter, limit_code_requests)),
+        &policy,
+        CODE_CONCURRENCY,
+        CODE_TIMEOUT,
+    );
     let token = guarded(
         token_router,
         &policy,

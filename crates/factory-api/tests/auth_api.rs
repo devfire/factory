@@ -256,6 +256,52 @@ async fn device_routes_reject_cross_origin_browsers() {
     }
 }
 
+#[tokio::test]
+async fn cross_origin_code_requests_do_not_spend_address_budget() {
+    let (state, _) = state();
+    let router = common::build_router(state);
+    let peer = "203.0.113.9";
+
+    // Exceed the 5/min bucket with cross-origin POSTs: each is refused with
+    // 403 and must leave the victim IP's budget untouched.
+    for _ in 0..8 {
+        let req = request("POST", "/auth/device/code", peer)
+            .header(header::HOST, "factory.internal")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = send(&router, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "invalid_request");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    // All 5 legitimate requests from the same IP still succeed.
+    for i in 0..5 {
+        let req = request("POST", "/auth/device/code", peer)
+            .header(header::HOST, "factory.internal")
+            .header(header::ORIGIN, "http://factory.internal")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = send(&router, req).await;
+        assert_eq!(status, StatusCode::OK, "legitimate request {i}: {body}");
+    }
+
+    // The 6th legitimate request still hits 429 with security headers.
+    let req = request("POST", "/auth/device/code", peer)
+        .header(header::HOST, "factory.internal")
+        .header(header::ORIGIN, "http://factory.internal")
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, body) = send(&router, req).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "slow_down");
+    assert_eq!(headers[header::RETRY_AFTER], "60");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+}
+
 fn bearer_post(uri: &str, token: Option<&str>, body: &Value) -> Request<Body> {
     let mut req =
         request("POST", uri, "203.0.113.1").header(header::CONTENT_TYPE, "application/json");

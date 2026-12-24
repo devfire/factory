@@ -136,16 +136,16 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     .layer(axum_mw::from_fn_with_state(
                         origin_policy.clone(),
                         origin::canonical_loopback_redirect,
+                    ))
+                    .route_layer(axum_mw::from_fn_with_state(
+                        api_config.login_rate_limiter(),
+                        login_rate_limit,
                     )),
                 origin_policy.clone(),
             ),
             4,
             Some(Duration::from_secs(5)),
-        )
-        .route_layer(axum_mw::from_fn_with_state(
-            api_config.login_rate_limiter(),
-            login_rate_limit,
-        )),
+        ),
         origin_policy.clone(),
     );
 
@@ -160,16 +160,16 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     .layer(axum_mw::from_fn_with_state(
                         origin_policy.clone(),
                         origin::canonical_loopback_redirect,
+                    ))
+                    .route_layer(axum_mw::from_fn_with_state(
+                        LoginRateLimiter::new(30, api_config.trusted_proxy_cidrs.clone()),
+                        login_rate_limit,
                     )),
                 origin_policy.clone(),
             ),
             max_concurrency,
             Some(request_timeout),
-        )
-        .route_layer(axum_mw::from_fn_with_state(
-            LoginRateLimiter::new(30, api_config.trusted_proxy_cidrs.clone()),
-            login_rate_limit,
-        )),
+        ),
         origin_policy.clone(),
     );
 

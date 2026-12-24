@@ -129,3 +129,196 @@ fn metric_method_normalizes_unknown_methods() {
         "OTHER"
     );
 }
+
+struct ReadyNow;
+
+#[async_trait]
+impl factory_api::ReadinessCheck for ReadyNow {
+    async fn check_ready(&self) -> Result<(), factory_core::error::StoreError> {
+        Ok(())
+    }
+}
+
+fn mounted_test_app(
+    identity_store: Arc<InMemoryIdentityStore>,
+    clock: Arc<dyn Clock>,
+) -> (Router, ApiState) {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .expect("valid lazy postgres url");
+    let pg = Arc::new(factory_store_pg::PgStore::new(pool));
+    let api_state = ApiState {
+        run_control: pg.clone(),
+        run_store: pg.clone(),
+        artifact_store: pg.clone(),
+        identity_store,
+        identity_provider: Arc::new(FakeProvider),
+        allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+        workflow_store: pg.clone(),
+        repository_store: pg.clone(),
+        forge: None,
+        skill_store: pg.clone(),
+        llm_provider_store: pg.clone(),
+        mcp_store: pg,
+        mcp_oauth: None,
+        llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
+        secret_sealer: None,
+        clock,
+        readiness: Arc::new(ReadyNow),
+        config: factory_api::ApiConfig {
+            local_login_enabled: true,
+            github_login_enabled: true,
+            ..factory_api::ApiConfig::default()
+        },
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
+        draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let app = crate::mount_web_and_metrics(Router::new(), api_state.clone());
+    (app, api_state)
+}
+
+fn peer_request(method: &str, uri: &str, peer: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            peer.parse().unwrap(),
+            40_000,
+        )))
+}
+
+fn assert_security_and_request_id(headers: &axum::http::HeaderMap) {
+    assert_eq!(headers.get(&X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    assert_eq!(headers.get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
+    assert!(
+        headers.contains_key("x-request-id"),
+        "expected x-request-id header, got: {headers:?}"
+    );
+}
+
+#[tokio::test]
+async fn cross_origin_login_posts_do_not_spend_rate_limit_budget() {
+    let store = Arc::new(InMemoryIdentityStore::new());
+    let clock = Arc::new(FakeClock::new());
+    let hash = factory_core::local_auth::hash_password("correct horse battery").unwrap();
+    store
+        .upsert_local_user("admin", &hash, clock.now())
+        .await
+        .unwrap();
+    let (app, _api_state) = mounted_test_app(store, clock);
+
+    let peer = "203.0.113.10";
+    let csrf = auth::csrf_token_for("seed");
+    let form_body =
+        format!("username=admin&password=correct%20horse%20battery&next=%2Fui&csrf_token={csrf}");
+
+    // Exceed the 5/min login_rate_limiter budget with cross-origin POSTs.
+    for i in 0..8 {
+        let req = peer_request("POST", "/ui/login/local", peer)
+            .header(header::HOST, "factory.internal")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(form_body.clone()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "cross-origin {i}");
+        assert_security_and_request_id(res.headers());
+    }
+
+    // All 5 legitimate same-origin POSTs still succeed (not 429'd).
+    for i in 0..5 {
+        let req = peer_request("POST", "/ui/login/local", peer)
+            .header(header::HOST, "factory.internal")
+            .header(header::ORIGIN, "http://factory.internal")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, "factory_login_csrf=seed")
+            .body(axum::body::Body::from(form_body.clone()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER, "same-origin {i}");
+    }
+
+    // The 6th legitimate same-origin POST hits 429 with security headers & request ID.
+    let req = peer_request("POST", "/ui/login/local", peer)
+        .header(header::HOST, "factory.internal")
+        .header(header::ORIGIN, "http://factory.internal")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, "factory_login_csrf=seed")
+        .body(axum::body::Body::from(form_body))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_security_and_request_id(res.headers());
+}
+
+#[tokio::test]
+async fn cross_origin_device_approve_posts_do_not_spend_rate_limit_budget() {
+    let store = test_store();
+    let clock = Arc::new(FakeClock::new());
+    let (app, api_state) = mounted_test_app(store, clock);
+
+    let peer = "203.0.113.20";
+    let csrf = session_csrf();
+    let code = api_state.auth_service().create_device_code().await.unwrap();
+    let approve_body = format!(
+        "user_code={}&tenant=github-user-111&csrf_token={csrf}",
+        code.user_code
+    );
+
+    // Exceed the 30/min device_routes budget with cross-origin POSTs.
+    for i in 0..35 {
+        let req = peer_request("POST", "/auth/device/approve", peer)
+            .header(header::HOST, "factory.internal")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, browser_cookie())
+            .body(axum::body::Body::from(approve_body.clone()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "cross-origin {i}");
+        assert_security_and_request_id(res.headers());
+    }
+
+    // First legitimate same-origin POST succeeds (200 OK, not 429'd).
+    let req = peer_request("POST", "/auth/device/approve", peer)
+        .header(header::HOST, "factory.internal")
+        .header(header::ORIGIN, "http://factory.internal")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, browser_cookie())
+        .body(axum::body::Body::from(approve_body.clone()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Exhaust the remaining 29 slots of the 30/min legitimate budget.
+    for i in 1..30 {
+        let req = peer_request("POST", "/auth/device/approve", peer)
+            .header(header::HOST, "factory.internal")
+            .header(header::ORIGIN, "http://factory.internal")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, browser_cookie())
+            .body(axum::body::Body::from(approve_body.clone()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_ne!(
+            res.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "same-origin {i} unexpectedly rate-limited"
+        );
+    }
+
+    // The 31st legitimate same-origin POST hits 429 with security headers & request ID.
+    let req = peer_request("POST", "/auth/device/approve", peer)
+        .header(header::HOST, "factory.internal")
+        .header(header::ORIGIN, "http://factory.internal")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, browser_cookie())
+        .body(axum::body::Body::from(approve_body))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_security_and_request_id(res.headers());
+}
