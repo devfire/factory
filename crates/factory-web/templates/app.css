@@ -1712,6 +1712,10 @@ body:has(dialog[open]) { overflow: hidden; }
 .form-body { padding: 18px 26px 22px; display: flex; flex-direction: column; gap: 16px; }
 .form-section { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 28px; padding: 24px 26px; border-bottom: 1px solid rgba(91, 124, 255, 0.12); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.8); }
 .form-section-head { display: flex; align-items: flex-start; gap: 12px; }
+/* Bare heads (repositories page) sit directly in a .table-card, not inside a
+   padded .form-section; without this they render flush to the card edge and
+   clip under its rounded, overflow:hidden corner. Horizontal matches th/td. */
+.table-card > .form-section-head, .table-card > form > .form-section-head { padding: 20px 20px 14px; }
 .form-section-icon { display: grid; place-items: center; flex-shrink: 0; width: 36px; height: 36px; border-radius: 12px; border: 1px solid var(--glass-border); background: var(--glass-bg-raised); color: var(--cobalt); box-shadow: 0 6px 14px rgba(91, 124, 255, 0.18), inset 0 1px 0 #fff, inset 0 -2px 4px rgba(91, 124, 255, 0.12); }
 .form-section-icon svg { width: 17px; height: 17px; }
 .form-section-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
