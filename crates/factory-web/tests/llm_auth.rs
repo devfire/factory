@@ -401,3 +401,142 @@ async fn llm_callback_after_demotion_persists_nothing(pool: PgPool) {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(store.list_connections(&alice).await.unwrap(), Vec::new());
 }
+
+/// Regression (#226 + #235): a CLI user switched to an org tenant starts an
+/// OAuth flow while the browser login session is still pinned to their personal
+/// tenant. Switching the browser session via `POST /ui/tenant/switch` lets the
+/// callback succeed under the org tenant, while keeping session expiry intact
+/// and refusing non-member tenants / missing CSRF tokens.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn cli_org_oauth_callback_succeeds_after_browser_tenant_switch(pool: PgPool) {
+    let (store, router, alice, _private_key) = setup(pool).await;
+    let now = FixedClock.now();
+    let org_id = Uuid::new_v4();
+    let org_slug = "github-org-acme";
+    sqlx::query(
+        "INSERT INTO tenants (id, slug, display_name, kind, source_provider, source_external_group_id) \
+         VALUES ($1, $2, 'Acme Org', 'group', 'github', 'acme')",
+    )
+    .bind(org_id)
+    .bind(org_slug)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tenant_memberships (tenant_id, user_id, role, synced_at) \
+         VALUES ($1, $2, 'admin', $3)",
+    )
+    .bind(org_id)
+    .bind(alice.user_id)
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: "222".to_owned(),
+                login: "bob".to_owned(),
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await
+        .unwrap();
+
+    let (org_cli, _) = sessions(&store, alice.user_id, org_id, "alice-org").await;
+    let url = api_authorize(&router, "/v1/llm-providers/openrouter/authorize", &org_cli).await;
+    let state = state_param(&url);
+
+    // Before switching: personal-tenant browser session cannot complete the org callback.
+    let (status, _, _) = callback_as(&router, &state, Some(ADMIN_BROWSER)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Bad CSRF is 403; non-member tenant is 404.
+    let bad_csrf = Request::builder()
+        .method("POST")
+        .uri("/ui/tenant/switch")
+        .header(header::COOKIE, format!("factory_session={ADMIN_BROWSER}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-csrf-token", "wrong")
+        .body(Body::from(format!(r#"{{"slug":"{org_slug}"}}"#)))
+        .unwrap();
+    let (status, _, _) = send(&router, bad_csrf).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let non_member = Request::builder()
+        .method("POST")
+        .uri("/ui/tenant/switch")
+        .header(header::COOKIE, format!("factory_session={ADMIN_BROWSER}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-csrf-token", csrf_for_admin())
+        .body(Body::from(r#"{"slug":"github-user-222"}"#))
+        .unwrap();
+    let (status, _, _) = send(&router, non_member).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let before_session = store
+        .resolve_session(&hash_session_token(ADMIN_BROWSER), now)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Switch the browser session to the org tenant via POST /ui/tenant/switch.
+    let switch_req = Request::builder()
+        .method("POST")
+        .uri("/ui/tenant/switch")
+        .header(header::COOKIE, format!("factory_session={ADMIN_BROWSER}"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "slug={org_slug}&csrf_token={}&next=/ui/llm-providers",
+            csrf_for_admin()
+        )))
+        .unwrap();
+    let (status, headers, body) = send(&router, switch_req).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(location(&headers), "/ui/llm-providers");
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    let rotated = set_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("factory_session=")
+        .unwrap()
+        .to_owned();
+    assert!(!body.contains(&rotated));
+
+    // Old browser token is revoked; new token carries org_id and preserves expiry.
+    assert!(
+        store
+            .resolve_session(&hash_session_token(ADMIN_BROWSER), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let after_session = store
+        .resolve_session(&hash_session_token(&rotated), now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_session.tenant_id, org_id);
+    assert_eq!(after_session.expires_at, before_session.expires_at);
+
+    // Now completing the CLI-initiated org OAuth callback succeeds.
+    let (status, headers, body) = callback_as(&router, &state, Some(&rotated)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(location(&headers), "/ui/llm-providers");
+
+    let org_ctx = AuthContext {
+        user_id: alice.user_id,
+        tenant_id: org_id,
+        tenant_slug: org_slug.to_owned(),
+        role: TenantRole::Admin,
+        login: "alice".to_owned(),
+    };
+    assert_eq!(store.list_connections(&alice).await.unwrap(), Vec::new());
+    assert_eq!(store.list_connections(&org_ctx).await.unwrap().len(), 1);
+}

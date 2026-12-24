@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use factory_api::error::ApiError;
 use pulldown_cmark::{Options, Parser, html};
 
-use crate::auth::{CsrfToken, csrf_matches};
+pub(super) use crate::auth::require_csrf;
 
 pub(crate) const MAX_UI_RUNS: u32 = 50;
 /// The most runs `PgStore` returns from one run-list query.
@@ -41,26 +41,6 @@ impl SanitizedHtml {
 
 pub(super) fn fmt_ts(ts: DateTime<Utc>) -> String {
     ts.format("%b %d, %Y · %H:%M UTC").to_string()
-}
-
-pub(super) fn require_csrf(csrf: &CsrfToken, token: Option<&str>) -> Result<(), ApiError> {
-    if csrf_matches(csrf, token) {
-        Ok(())
-    } else {
-        Err(csrf_error())
-    }
-}
-
-fn csrf_error() -> ApiError {
-    ApiError {
-        status: StatusCode::FORBIDDEN,
-        error_type: "urn:factory:error:csrf",
-        title: "Forbidden",
-        detail: "CSRF validation failed".to_owned(),
-        request_id: None,
-        retry_after_secs: None,
-        www_authenticate_bearer: false,
-    }
 }
 
 pub(super) fn internal_error(detail: &str) -> ApiError {

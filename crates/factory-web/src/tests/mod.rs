@@ -1,4 +1,5 @@
 mod limits;
+mod tenant_switch;
 mod workflow_validate;
 
 use crate::UiRoute;

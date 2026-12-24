@@ -258,6 +258,9 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
     ));
 
     let web_state_skills = web_state.clone();
+    let tenant_switch_route = Router::new()
+        .ui_route("/ui/tenant/switch", post(auth::tenant_switch))
+        .with_state(auth_state.clone());
     let ui_routes = with_observability_layers(with_capacity_limits(
         with_post_guards(
             Router::new()
@@ -345,7 +348,8 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                 )
                 .ui_route("/ui/runs/{run_id}", get(ui::run_detail))
                 .ui_route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
-                .with_state(web_state),
+                .with_state(web_state)
+                .merge(tenant_switch_route),
             origin_policy.clone(),
         ),
         max_concurrency,

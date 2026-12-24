@@ -2,14 +2,16 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{Form, Query, Request, State};
+use axum::extract::{Extension, Form, FromRequest, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use factory_api::ApiState;
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::auth_service::{AuthError, AuthService, mint_session_id};
+use factory_api::dto::TenantSwitchRequest;
 use factory_api::error::ApiError;
+use factory_api::handlers::ApiJson;
 use factory_core::identity::{AuthContext, IdentityProvider, IdentityStore, SessionKind};
 use factory_core::ports::Clock;
 use secrecy::{ExposeSecret, SecretString};
@@ -161,6 +163,25 @@ pub(crate) fn tokens_match(expected: &str, provided: &str) -> bool {
 #[must_use]
 pub fn csrf_matches(expected: &CsrfToken, provided: Option<&str>) -> bool {
     provided.is_some_and(|candidate| tokens_match(&expected.0, candidate))
+}
+
+/// Rejects requests whose candidate CSRF token does not match the session's
+/// [`CsrfToken`] extension.
+///
+/// # Errors
+///
+/// Returns a `403 Forbidden` [`ApiError`] on mismatch or missing token.
+pub(crate) fn require_csrf(csrf: &CsrfToken, token: Option<&str>) -> Result<(), ApiError> {
+    if csrf_matches(csrf, token) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "urn:factory:error:csrf",
+            "Forbidden",
+            "CSRF validation failed",
+        ))
+    }
 }
 
 pub use crate::origin::reject_cross_origin_post;
@@ -557,6 +578,108 @@ where
 pub struct LogoutForm {
     #[serde(default)]
     csrf_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantSwitchForm {
+    slug: String,
+    #[serde(default)]
+    csrf_token: String,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+fn is_media_type(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mt| mt.trim().eq_ignore_ascii_case(expected))
+}
+
+/// `POST /ui/tenant/switch` — rotates the authenticated browser session onto
+/// another of the caller's tenants (by slug or UUID), preserving the original
+/// session expiry. Accepts either `application/x-www-form-urlencoded` (with
+/// `csrf_token` field, returning `303 See Other` to a sanitized UI path) or
+/// `application/json` (with `X-CSRF-Token` header, returning `200 OK` JSON).
+/// The rotated session token is delivered solely via `Set-Cookie`
+/// (`HttpOnly; SameSite=Lax; Path=/`, plus `Secure` over HTTPS) and never
+/// appears in the response body.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] (`401`, `403`, `404`, `415`, `422`, or `500`).
+pub async fn tenant_switch(
+    State(auth): State<AuthState>,
+    peer: crate::origin::MaybeConnectInfo,
+    Extension(csrf): Extension<CsrfToken>,
+    headers: HeaderMap,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let Some(old_session) = cookie_session_id(&headers) else {
+        return Err(ApiError::from(AuthError::Unauthenticated));
+    };
+    let (slug, next, wants_json) = if is_media_type(&headers, "application/json") {
+        require_csrf(
+            &csrf,
+            headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
+        )?;
+        let ApiJson(body) = ApiJson::<TenantSwitchRequest>::from_request(req, &()).await?;
+        if !body.is_within_bounds() {
+            return Err(ApiError::unprocessable("slug must be 1 to 128 characters"));
+        }
+        (body.slug, None, true)
+    } else if is_media_type(&headers, "application/x-www-form-urlencoded") {
+        let Form(form) = Form::<TenantSwitchForm>::from_request(req, &())
+            .await
+            .map_err(|err| ApiError::bad_request(err.body_text()))?;
+        require_csrf(&csrf, Some(&form.csrf_token))?;
+        let request = TenantSwitchRequest { slug: form.slug };
+        if !request.is_within_bounds() {
+            return Err(ApiError::unprocessable("slug must be 1 to 128 characters"));
+        }
+        (request.slug, form.next, false)
+    } else {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "urn:factory:error:unsupported-media-type",
+            "Unsupported Media Type",
+            "expected application/x-www-form-urlencoded or application/json",
+        ));
+    };
+
+    let switched = auth
+        .service()
+        .switch_tenant(
+            &hash_session_token(&old_session),
+            SessionKind::Browser,
+            &slug,
+        )
+        .await?;
+    let secure = auth
+        .origin_policy()
+        .request_is_https(&headers, crate::origin::connect_peer(peer));
+    let mut res = if wants_json {
+        Json(serde_json::json!({
+            "tenant_slug": switched.tenant_slug,
+            "expires_in": switched.session.expires_in,
+        }))
+        .into_response()
+    } else {
+        Redirect::to(&safe_next(next.as_deref())).into_response()
+    };
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    append_cookie(
+        &mut res,
+        &session_cookie_value(
+            switched.session.token.expose_secret(),
+            secure,
+            Some(switched.session.expires_in),
+        ),
+    );
+    Ok(res)
 }
 
 /// Authenticates UI/SSE requests via the opaque `factory_session` cookie
