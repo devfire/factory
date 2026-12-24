@@ -44,7 +44,11 @@ async fn drive_runs_stream(mut sse: SseLoop) {
         if !sse.revalidate_if_due().await {
             break;
         }
-        let runs = match sse.run_store.list_runs(&sse.auth, MAX_UI_RUNS).await {
+        let runs = match sse
+            .run_store
+            .list_run_summaries(&sse.auth, MAX_UI_RUNS)
+            .await
+        {
             Ok(runs) => runs,
             Err(err) => {
                 // Keep the stream open and tell the client to back off;
@@ -52,7 +56,7 @@ async fn drive_runs_stream(mut sse: SseLoop) {
                 tracing::warn!(
                     tenant_id = %my_tenant,
                     error = %err,
-                    "sse runs stream list_runs failed"
+                    "sse runs stream list_run_summaries failed"
                 );
                 if !sse.backoff_and_sleep().await {
                     break;

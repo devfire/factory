@@ -48,6 +48,37 @@ pub struct WorkflowRun {
     pub wall_clock_deadline_at: DateTime<Utc>,
 }
 
+/// The [`WorkflowRun`] fields a run list shows, without its definition and
+/// prompt.
+#[derive(Debug, Clone)]
+pub struct RunSummary {
+    pub id: RunId,
+    pub workflow_id: Option<WorkflowId>,
+    pub workflow_name: String,
+    pub workflow_sha256: Sha256Hex,
+    pub status: RunStatus,
+    pub transitions_count: u32,
+    pub cost_usd: CostUsd,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<WorkflowRun> for RunSummary {
+    fn from(run: WorkflowRun) -> Self {
+        Self {
+            id: run.id,
+            workflow_id: run.workflow_id,
+            workflow_name: run.workflow_name,
+            workflow_sha256: run.workflow_sha256,
+            status: run.status,
+            transitions_count: run.transitions_count,
+            cost_usd: run.cost_usd,
+            created_at: run.created_at,
+            updated_at: run.updated_at,
+        }
+    }
+}
+
 /// Outcome of an idempotent creation operation, distinguishing a fresh write from a replay.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IdempotentOutcome<T> {

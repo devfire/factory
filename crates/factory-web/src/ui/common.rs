@@ -12,15 +12,9 @@ use pulldown_cmark::{Options, Parser, html};
 use crate::auth::{CsrfToken, csrf_matches};
 
 pub(crate) const MAX_UI_RUNS: u32 = 50;
-/// `PgStore::list_runs` caps at 500; scanning that window finds every distinct
-/// workflow definition the factory has loaded via a run.
+/// The most runs `PgStore` returns from one run-list query.
 pub(crate) const MAX_UI_WORKFLOW_RUNS: u32 = 500;
 pub(super) const MAX_UI_EVENTS: u32 = 100;
-/// Upper bound on events scanned to fill the pipeline live strips.
-/// `list_events` only pages forward from a cursor, so reaching the tail
-/// of a long run costs one query per `MAX_EVENTS_PAGE_QUERY` events;
-/// past this bound the strips show the newest events within the window.
-pub(super) const MAX_UI_EVENT_SCAN: u32 = 5_000;
 pub(super) const MAX_COMMENT_BYTES: usize = 4096;
 
 /// HTML that has passed through `ammonia::clean` at render time.

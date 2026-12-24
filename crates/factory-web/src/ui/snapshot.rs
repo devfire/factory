@@ -1,7 +1,7 @@
 //! Run-list aggregates and the `/ui/events` SSE snapshot: summary stats
 //! plus a signed JSON row list so SSR and the SSE stream never disagree.
 
-use factory_core::model::{CostUsd, RunStatus, WorkflowRun};
+use factory_core::model::{CostUsd, RunStatus, RunSummary};
 use serde::Serialize;
 
 use super::rows::RunRow;
@@ -16,7 +16,7 @@ pub(crate) struct SummaryStats {
 
 // Counts are bounded by the UI run-list limit, far below 2^53, so the f64 percentage cannot lose precision in practice.
 #[allow(clippy::cast_precision_loss)]
-pub(crate) fn summary_stats(runs: &[WorkflowRun]) -> SummaryStats {
+pub(crate) fn summary_stats(runs: &[RunSummary]) -> SummaryStats {
     let running = runs
         .iter()
         .filter(|r| r.status == RunStatus::Running)
@@ -98,7 +98,7 @@ pub(crate) struct RunsSnapshot {
     pub(crate) json: String,
 }
 
-pub(crate) fn runs_snapshot(runs: &[WorkflowRun]) -> Result<RunsSnapshot, serde_json::Error> {
+pub(crate) fn runs_snapshot(runs: &[RunSummary]) -> Result<RunsSnapshot, serde_json::Error> {
     let stats = summary_stats(runs);
     let mut signature = String::new();
     let rows = runs
@@ -137,37 +137,20 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use factory_core::ids::{RunId, Sha256Hex, WorkflowId};
-    use factory_core::model::RunLimits;
     use uuid::Uuid;
 
-    fn test_run(id: Uuid, status: RunStatus, cost: CostUsd) -> WorkflowRun {
+    fn test_run(id: Uuid, status: RunStatus, cost: CostUsd) -> RunSummary {
         let now = Utc.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
-        WorkflowRun {
+        RunSummary {
             id: RunId::from_uuid(id),
-            tenant_id: Uuid::nil(),
             workflow_id: None,
-            workflow_revision: None,
             workflow_name: "wf".to_owned(),
-            workflow_yaml: String::new(),
             workflow_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
-            repo_url: "https://example.com/repo.git".to_owned(),
-            repository_id: None,
-            environment: std::collections::BTreeMap::new(),
-            requested_by: "alice".to_owned(),
-            base_commit_sha: factory_core::ids::CommitSha::parse(
-                "abc0000000000000000000000000000000000000",
-            )
-            .unwrap(),
-            prompt: String::new(),
-            verify_command: Vec::new(),
             status,
-            limits: RunLimits::default(),
             transitions_count: 1,
-            active_seconds: 0,
             cost_usd: cost,
             created_at: now,
             updated_at: now,
-            wall_clock_deadline_at: now,
         }
     }
 

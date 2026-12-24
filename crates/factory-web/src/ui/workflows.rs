@@ -15,7 +15,7 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
 use factory_core::mcp::{McpServerRecord, WorkflowMcpBinding};
 use factory_core::model::{
-    IdempotentOutcome, Workflow, WorkflowDetail, WorkflowRevision, WorkflowRun,
+    IdempotentOutcome, RunSummary, Workflow, WorkflowDetail, WorkflowRevision, WorkflowRun,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -263,26 +263,25 @@ async fn load_revision(
     Ok((detail, rev))
 }
 
-async fn find_snapshot_runs(
+/// The newest `limit` runs of the definition hashed `raw`, newest first, with
+/// the newest one in full for its YAML.
+async fn load_snapshot(
     state: &WebState,
     auth: &AuthContext,
     raw: &str,
-) -> Result<Vec<WorkflowRun>, ApiError> {
+    limit: u32,
+) -> Result<(WorkflowRun, Vec<RunSummary>), ApiError> {
     let sha = Sha256Hex::parse(raw).map_err(|_| ApiError::not_found("snapshot not found"))?;
-    let runs: Vec<_> = state
-        .api
-        .run_store
-        .list_runs(auth, MAX_UI_WORKFLOW_RUNS)
+    let store = &state.api.run_store;
+    let runs = store
+        .list_runs_by_workflow_sha(auth, &sha, limit)
         .await
-        .map_err(store_err)?
-        .into_iter()
-        .filter(|r| r.workflow_sha256 == sha)
-        .collect();
-    if runs.is_empty() {
-        Err(ApiError::not_found("snapshot not found"))
-    } else {
-        Ok(runs)
-    }
+        .map_err(store_err)?;
+    let Some(latest) = runs.first() else {
+        return Err(ApiError::not_found("snapshot not found"));
+    };
+    let run = store.get_run(auth, latest.id).await.map_err(store_err)?;
+    Ok((run, runs))
 }
 
 fn editor_page(
@@ -575,7 +574,7 @@ pub async fn workflow_detail(
         .list_runs_for_workflow(&auth, wf_id, MAX_UI_RUNS)
         .await
         .map_err(store_err)?
-        .into_iter()
+        .iter()
         .map(RunRow::from)
         .collect();
     let (schema, start_at, preview, state_table) = fill_from_yaml(&rev.workflow_yaml);
@@ -614,12 +613,10 @@ pub async fn workflow_snapshot(
     Extension(csrf): Extension<CsrfToken>,
     Path(sha256): Path<String>,
 ) -> Result<Response, ApiError> {
-    let runs = find_snapshot_runs(&state, &auth, &sha256).await?;
-    let Some(first) = runs.first() else {
-        return Err(ApiError::not_found("snapshot not found"));
-    };
-    let (yaml, fallback) = (first.workflow_yaml.clone(), first.workflow_name.clone());
-    let name = factory_dsl::parse_and_validate_existing(&yaml).map_or(fallback, |d| d.name);
+    let (latest, runs) = load_snapshot(&state, &auth, &sha256, MAX_UI_WORKFLOW_RUNS).await?;
+    let yaml = latest.workflow_yaml;
+    let name =
+        factory_dsl::parse_and_validate_existing(&yaml).map_or(latest.workflow_name, |d| d.name);
     let (schema, start_at, preview, state_table) = fill_from_yaml(&yaml);
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
@@ -639,7 +636,7 @@ pub async fn workflow_snapshot(
         revisions: Vec::new(),
         preview,
         states: state_table,
-        runs: runs.into_iter().map(RunRow::from).collect(),
+        runs: runs.iter().map(RunRow::from).collect(),
         yaml,
     })
 }
@@ -657,11 +654,7 @@ pub async fn workflow_new(
 ) -> Result<Response, ApiError> {
     let (snapshot_yaml, from_snapshot) = match &q.from_snapshot {
         Some(raw) => {
-            let run = find_snapshot_runs(&state, &auth, raw)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| ApiError::not_found("snapshot not found"))?;
+            let (run, _) = load_snapshot(&state, &auth, raw, 1).await?;
             (Some(run.workflow_yaml), Some(raw.clone()))
         }
         None => (None, None),

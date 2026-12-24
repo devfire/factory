@@ -8,10 +8,10 @@ use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
 use factory_core::model::{RunEvent, WorkflowRun};
-use factory_core::ports::MAX_EVENTS_PAGE_QUERY;
+use factory_core::ports::MAX_RECENT_EVENTS_QUERY;
 use uuid::Uuid;
 
-use super::common::{MAX_UI_EVENT_SCAN, MAX_UI_RUNS, render_html};
+use super::common::{MAX_UI_RUNS, render_html, store_err};
 use super::rows::RunRow;
 use super::snapshot::summary_stats;
 use super::workflow::Pipeline;
@@ -47,17 +47,25 @@ pub async fn index(
     let runs = state
         .api
         .run_store
-        .list_runs(&auth, MAX_UI_RUNS)
+        .list_run_summaries(&auth, MAX_UI_RUNS)
         .await
-        .map_err(|e| ApiError::from_store(e, None))?;
+        .map_err(store_err)?;
     let selected = match runs.first() {
-        Some(run) => Some(load_pipeline(&state, &auth, run).await?),
+        Some(latest) => {
+            let run = state
+                .api
+                .run_store
+                .get_run(&auth, latest.id)
+                .await
+                .map_err(store_err)?;
+            Some(load_pipeline(&state, &auth, &run).await?)
+        }
         None => None,
     };
     let summary = summary_stats(&runs);
     render_html(&IndexTemplate {
         csrf_token: csrf.0,
-        runs: runs.into_iter().map(RunRow::from).collect(),
+        runs: runs.iter().map(RunRow::from).collect(),
         success_rate: summary.success_rate,
         total_cost: summary.total_cost,
         running: summary.running,
@@ -65,29 +73,20 @@ pub async fn index(
     })
 }
 
-/// Loads a run's events oldest-first by paging `list_events` to the tail
-/// (bounded by `MAX_UI_EVENT_SCAN`), for the pipeline live strips.
+/// Loads a run's newest events, oldest first. A run with more than
+/// `MAX_RECENT_EVENTS_QUERY` events loses its earliest ones here; the per-run
+/// SSE stream still replays them all.
 pub(super) async fn load_run_events(
     state: &WebState,
     auth: &AuthContext,
     run_id: RunId,
 ) -> Result<Vec<RunEvent>, ApiError> {
-    let mut events = Vec::new();
-    let mut after_seq = 0;
-    while u32::try_from(events.len()).unwrap_or(u32::MAX) < MAX_UI_EVENT_SCAN {
-        let page = state
-            .api
-            .run_store
-            .list_events(auth, run_id, after_seq, MAX_EVENTS_PAGE_QUERY)
-            .await
-            .map_err(|e| ApiError::from_store(e, None))?;
-        if page.is_empty() {
-            break;
-        }
-        after_seq = page.last().map_or(after_seq, |event| event.seq);
-        events.extend(page);
-    }
-    Ok(events)
+    state
+        .api
+        .run_store
+        .list_recent_events(auth, run_id, MAX_RECENT_EVENTS_QUERY)
+        .await
+        .map_err(store_err)
 }
 
 pub(super) async fn load_pipeline(

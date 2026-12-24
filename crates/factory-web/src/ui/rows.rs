@@ -1,7 +1,7 @@
 //! Template row types for run/task/event/artifact tables in the Web UI,
 //! plus the choice-decision summary rendered on task rows.
 
-use factory_core::model::{ArtifactSummary, RunEvent, WorkflowRun, WorkflowTask};
+use factory_core::model::{ArtifactSummary, RunEvent, RunSummary, WorkflowTask};
 use factory_dsl::{ChoiceCondition, ChoiceState, StateDef, WorkflowDef};
 
 use super::common::fmt_ts;
@@ -22,8 +22,8 @@ pub(super) struct RunRow {
     pub(super) created: String,
 }
 
-impl From<&WorkflowRun> for RunRow {
-    fn from(run: &WorkflowRun) -> Self {
+impl From<&RunSummary> for RunRow {
+    fn from(run: &RunSummary) -> Self {
         let id = run.id.to_string();
         Self {
             display_id: id.chars().take(13).collect(),
@@ -37,12 +37,6 @@ impl From<&WorkflowRun> for RunRow {
             cost_usd: run.cost_usd.to_string(),
             created: fmt_ts(run.created_at),
         }
-    }
-}
-
-impl From<WorkflowRun> for RunRow {
-    fn from(run: WorkflowRun) -> Self {
-        Self::from(&run)
     }
 }
 

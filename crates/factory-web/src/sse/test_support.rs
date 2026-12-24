@@ -18,8 +18,8 @@ use factory_core::identity_memory::InMemoryIdentityStore;
 use factory_core::ids::{IdempotencyKey, RevisionId, RunId, Sha256Hex, WorkflowId};
 use factory_core::model::{
     ApprovalRequest, CostUsd, CreateWorkflowRequest, CreateWorkflowRevisionRequest,
-    IdempotentOutcome, RunEvent, RunLimits, RunStatus, UpdateWorkflowMetadataRequest, Workflow,
-    WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, WorkflowTask,
+    IdempotentOutcome, RunEvent, RunLimits, RunStatus, RunSummary, UpdateWorkflowMetadataRequest,
+    Workflow, WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, WorkflowTask,
     WorkspaceRevision,
 };
 use factory_core::ports::{Clock, RunQueryStore, WorkflowStore};
@@ -106,6 +106,15 @@ impl RunQueryStore for FakeStore {
         Ok(state.runs.iter().take(limit).cloned().collect())
     }
 
+    async fn list_runs_by_workflow_sha(
+        &self,
+        _: &AuthContext,
+        _: &Sha256Hex,
+        _: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        unimplemented!()
+    }
+
     async fn count_distinct_inline_snapshot_shas(
         &self,
         _auth: &AuthContext,
@@ -162,6 +171,15 @@ impl RunQueryStore for FakeStore {
             }
         }
         Ok(batch)
+    }
+
+    async fn list_recent_events(
+        &self,
+        _: &AuthContext,
+        _: RunId,
+        _: u32,
+    ) -> Result<Vec<RunEvent>, StoreError> {
+        unimplemented!()
     }
 
     async fn get_revision(
@@ -250,7 +268,7 @@ impl WorkflowStore for FakeStore {
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<RunSummary>, StoreError> {
         unimplemented!()
     }
 }

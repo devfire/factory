@@ -1,14 +1,16 @@
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{RevisionId, RunId};
+use factory_core::ids::{RevisionId, RunId, Sha256Hex};
 use factory_core::model::{
-    ApprovalRequest, RunEvent, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
-use factory_core::ports::MAX_EVENTS_PAGE_QUERY;
+use factory_core::ports::{MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY};
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
-use crate::mapping::{ApprovalRow, EventRow, RevisionRow, RunRow, TaskRow};
+use crate::mapping::{
+    ApprovalRow, EventRow, RevisionRow, RunRow, RunSummaryRow, TaskRow, run_summary_query,
+};
 
 impl PgStore {
     pub(crate) async fn get_run_impl(
@@ -43,6 +45,40 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         rows.into_iter().map(RunRow::into_domain).collect()
+    }
+
+    pub(crate) async fn list_run_summaries_impl(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        let rows = sqlx::query_as::<_, RunSummaryRow>(run_summary_query!(
+            "WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2"
+        ))
+        .bind(auth.tenant_id)
+        .bind(i64::from(limit.min(500)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter().map(RunSummaryRow::into_domain).collect()
+    }
+
+    pub(crate) async fn list_runs_by_workflow_sha_impl(
+        &self,
+        auth: &AuthContext,
+        workflow_sha256: &Sha256Hex,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        let rows = sqlx::query_as::<_, RunSummaryRow>(run_summary_query!(
+            "WHERE tenant_id = $1 AND workflow_sha256 = $2 ORDER BY created_at DESC LIMIT $3"
+        ))
+        .bind(auth.tenant_id)
+        .bind(workflow_sha256.as_str())
+        .bind(i64::from(limit.min(500)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter().map(RunSummaryRow::into_domain).collect()
     }
 
     pub(crate) async fn count_distinct_inline_snapshot_shas_impl(
@@ -128,6 +164,28 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         Ok(rows.into_iter().map(EventRow::into_domain).collect())
+    }
+
+    pub(crate) async fn list_recent_events_impl(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        limit: u32,
+    ) -> Result<Vec<RunEvent>, StoreError> {
+        let rows = sqlx::query_as::<_, EventRow>(
+            "SELECT e.seq, e.run_id, e.task_id, e.event_type, e.payload_json, e.created_at \
+             FROM run_events e \
+             JOIN workflow_runs r ON r.id = e.run_id \
+             WHERE e.run_id = $1 AND r.tenant_id = $2 \
+             ORDER BY e.seq DESC LIMIT $3",
+        )
+        .bind(run_id.as_uuid())
+        .bind(auth.tenant_id)
+        .bind(i64::from(limit.clamp(1, MAX_RECENT_EVENTS_QUERY)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows.into_iter().rev().map(EventRow::into_domain).collect())
     }
 
     pub(crate) async fn get_revision_impl(

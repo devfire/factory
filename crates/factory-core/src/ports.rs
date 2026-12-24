@@ -3,8 +3,8 @@ use crate::identity::AuthContext;
 use crate::ids::{ArtifactId, IdempotencyKey, RelativeArtifactPath, RunId, TaskId, WorkflowId};
 use crate::model::{
     Artifact, ArtifactSummary, CreateWorkflowRequest, CreateWorkflowRevisionRequest,
-    HarnessRequest, IdempotentOutcome, TaskOutcome, UpdateWorkflowMetadataRequest, Workflow,
-    WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary, WorkflowRun,
+    HarnessRequest, IdempotentOutcome, RunSummary, TaskOutcome, UpdateWorkflowMetadataRequest,
+    Workflow, WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary,
 };
 use crate::skill::{CreateSkillRequest, PatchSkillRequest, Skill, SkillId};
 mod queue;
@@ -13,7 +13,9 @@ mod transitions;
 mod worker_store;
 
 pub use self::queue::{QueueStats, QueueStatsStore};
-pub use self::run_store::{MAX_EVENTS_PAGE_QUERY, RunControlStore, RunQueryStore};
+pub use self::run_store::{
+    MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunQueryStore,
+};
 pub use self::transitions::{
     CompleteTaskTransition, FailTaskTransition, FailureMessage, LeaseFence, NewArtifact,
     NewWorkspaceRevision, NextRunAction, ScheduleRetryTransition, SweepReport,
@@ -176,7 +178,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
-    ) -> Result<Vec<WorkflowRun>, StoreError>;
+    ) -> Result<Vec<RunSummary>, StoreError>;
 }
 
 /// Persistence port for `SKILL.md` skills.

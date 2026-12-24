@@ -5,9 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{RevisionId, RunId};
+use factory_core::ids::{RevisionId, RunId, Sha256Hex};
 use factory_core::model::{
-    ApprovalRequest, RunEvent, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::RunQueryStore;
 use factory_store_pg::PgStore;
@@ -34,6 +34,17 @@ impl RunQueryStore for DelayStore {
         limit: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         self.inner.list_runs(auth, limit).await
+    }
+
+    async fn list_runs_by_workflow_sha(
+        &self,
+        auth: &AuthContext,
+        workflow_sha256: &Sha256Hex,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        self.inner
+            .list_runs_by_workflow_sha(auth, workflow_sha256, limit)
+            .await
     }
 
     async fn count_distinct_inline_snapshot_shas(
@@ -70,6 +81,15 @@ impl RunQueryStore for DelayStore {
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
         self.inner.list_events(auth, run_id, after_seq, limit).await
+    }
+
+    async fn list_recent_events(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        limit: u32,
+    ) -> Result<Vec<RunEvent>, StoreError> {
+        self.inner.list_recent_events(auth, run_id, limit).await
     }
 
     async fn get_revision(

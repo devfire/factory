@@ -2,10 +2,10 @@
 
 use crate::error::StoreError;
 use crate::identity::AuthContext;
-use crate::ids::{IdempotencyKey, RevisionId, RunId};
+use crate::ids::{IdempotencyKey, RevisionId, RunId, Sha256Hex};
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, WorkflowRun,
-    WorkflowTask, WorkspaceRevision,
+    ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary,
+    WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -15,6 +15,9 @@ use chrono::{DateTime, Utc};
 /// Set to `501` so callers with a max public page size of `500` can request `limit + 1`
 /// and accurately determine `has_more` even when `limit == 500`.
 pub const MAX_EVENTS_PAGE_QUERY: u32 = 501;
+
+/// Maximum number of events returned by a single `RunQueryStore::list_recent_events` query.
+pub const MAX_RECENT_EVENTS_QUERY: u32 = 5_000;
 
 /// Control-plane port: the user-initiated run writes.
 #[async_trait]
@@ -58,6 +61,29 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError>;
+
+    /// Lists the tenant's newest runs like [`Self::list_runs`], without
+    /// loading `workflow_yaml`/`prompt`.
+    ///
+    /// The default implementation trims `list_runs` for stores without a
+    /// dedicated query.
+    async fn list_run_summaries(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        let runs = self.list_runs(auth, limit).await?;
+        Ok(runs.into_iter().map(RunSummary::from).collect())
+    }
+
+    /// Lists the tenant's newest runs of the exact definition
+    /// `workflow_sha256`, however many other runs were created since.
+    async fn list_runs_by_workflow_sha(
+        &self,
+        auth: &AuthContext,
+        workflow_sha256: &Sha256Hex,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, StoreError>;
 
     /// Counts distinct `workflow_sha256` values among the tenant's newest
     /// `limit` runs whose `workflow_id IS NULL` (inline snapshots), without
@@ -106,6 +132,15 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         run_id: RunId,
         after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<RunEvent>, StoreError>;
+
+    /// Lists the newest `limit` events of a run, oldest first, bounded to
+    /// `1..=MAX_RECENT_EVENTS_QUERY`.
+    async fn list_recent_events(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError>;
 

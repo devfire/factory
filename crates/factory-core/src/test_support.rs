@@ -6,7 +6,8 @@ use crate::ids::{
 };
 use crate::model::{
     ApprovalRequest, Artifact, ArtifactSummary, ClaimedTask, CostUsd, IdempotencyPolicy, RunEvent,
-    RunLimits, RunStatus, TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    RunLimits, RunStatus, RunSummary, TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask,
+    WorkspaceRevision,
 };
 use crate::ports::{
     ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest,
@@ -133,6 +134,13 @@ define_stub_trait! {
 
         async fn list_runs(&self, auth: &AuthContext, limit: u32) -> Result<Vec<WorkflowRun>, StoreError>;
 
+        async fn list_runs_by_workflow_sha(
+            &self,
+            auth: &AuthContext,
+            workflow_sha256: &Sha256Hex,
+            limit: u32,
+        ) -> Result<Vec<RunSummary>, StoreError>;
+
         async fn list_tasks(&self, auth: &AuthContext, run_id: RunId) -> Result<Vec<WorkflowTask>, StoreError>;
 
         async fn get_latest_approval(
@@ -146,6 +154,13 @@ define_stub_trait! {
             auth: &AuthContext,
             run_id: RunId,
             after_seq: i64,
+            limit: u32,
+        ) -> Result<Vec<RunEvent>, StoreError>;
+
+        async fn list_recent_events(
+            &self,
+            auth: &AuthContext,
+            run_id: RunId,
             limit: u32,
         ) -> Result<Vec<RunEvent>, StoreError>;
 

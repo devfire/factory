@@ -6,8 +6,8 @@ use factory_core::ids::{
 };
 use factory_core::model::{
     ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, CostUsd,
-    IdempotencyPolicy, RunEvent, RunLimits, RunStatus, TaskStatus, WorkflowRun, WorkflowTask,
-    WorkspaceRevision,
+    IdempotencyPolicy, RunEvent, RunLimits, RunStatus, RunSummary, TaskStatus, WorkflowRun,
+    WorkflowTask, WorkspaceRevision,
 };
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -202,13 +202,7 @@ impl RunRow {
             verify_command,
             status: decode_run_status(&r.status, &r.status_detail_json)?,
             limits,
-            transitions_count: u32::try_from(r.transitions_count).map_err(|_| {
-                StoreError::Decode {
-                    entity: "workflow_run",
-                    message: format!("negative transitions_count: {}", r.transitions_count),
-                    source: None,
-                }
-            })?,
+            transitions_count: decode_transitions_count(r.transitions_count)?,
             active_seconds: u64::try_from(r.active_seconds).map_err(|_| StoreError::Decode {
                 entity: "workflow_run",
                 message: format!("negative active_seconds: {}", r.active_seconds),
@@ -218,6 +212,57 @@ impl RunRow {
             created_at: r.created_at,
             updated_at: r.updated_at,
             wall_clock_deadline_at: r.wall_clock_deadline_at,
+        })
+    }
+}
+
+fn decode_transitions_count(raw: i32) -> Result<u32, StoreError> {
+    u32::try_from(raw).map_err(|_| StoreError::Decode {
+        entity: "workflow_run",
+        message: format!("negative transitions_count: {raw}"),
+        source: None,
+    })
+}
+
+/// A run-list row; select it with [`run_summary_query!`].
+#[derive(FromRow)]
+pub(crate) struct RunSummaryRow {
+    id: Uuid,
+    workflow_id: Option<Uuid>,
+    workflow_name: String,
+    workflow_sha256: String,
+    status: String,
+    status_detail_json: serde_json::Value,
+    transitions_count: i32,
+    cost_usd: i64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+/// The [`RunSummaryRow`] columns of `workflow_runs`, followed by `$rest`.
+macro_rules! run_summary_query {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, workflow_id, workflow_name, workflow_sha256, status, status_detail_json, \
+             transitions_count, cost_usd, created_at, updated_at FROM workflow_runs ",
+            $rest
+        )
+    };
+}
+pub(crate) use run_summary_query;
+
+impl RunSummaryRow {
+    pub(crate) fn into_domain(self) -> Result<RunSummary, StoreError> {
+        Ok(RunSummary {
+            id: RunId::from_uuid(self.id),
+            workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
+            workflow_name: self.workflow_name,
+            workflow_sha256: Sha256Hex::parse(&self.workflow_sha256)?,
+            status: decode_run_status(&self.status, &self.status_detail_json)?,
+            transitions_count: decode_transitions_count(self.transitions_count)?,
+            cost_usd: CostUsd::try_from_micros(self.cost_usd)?,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
         })
     }
 }

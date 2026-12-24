@@ -30,11 +30,12 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{
-    AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, TaskId, WorkerId,
+    AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, Sha256Hex,
+    TaskId, WorkerId,
 };
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ClaimedTask, CostUsd, CreateRunRequest, IdempotentOutcome,
-    RunEvent, TaskAttempt, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, RunControlStore,
@@ -145,6 +146,24 @@ impl RunQueryStore for PgStore {
         self.list_runs_impl(auth, limit).await
     }
 
+    async fn list_run_summaries(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        self.list_run_summaries_impl(auth, limit).await
+    }
+
+    async fn list_runs_by_workflow_sha(
+        &self,
+        auth: &AuthContext,
+        workflow_sha256: &Sha256Hex,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        self.list_runs_by_workflow_sha_impl(auth, workflow_sha256, limit)
+            .await
+    }
+
     async fn count_distinct_inline_snapshot_shas(
         &self,
         auth: &AuthContext,
@@ -178,6 +197,15 @@ impl RunQueryStore for PgStore {
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
         self.list_events_impl(auth, run_id, after_seq, limit).await
+    }
+
+    async fn list_recent_events(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        limit: u32,
+    ) -> Result<Vec<RunEvent>, StoreError> {
+        self.list_recent_events_impl(auth, run_id, limit).await
     }
 
     async fn get_revision(

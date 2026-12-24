@@ -17,8 +17,8 @@ pub use harness::{
 pub use limits::{LimitCeiling, RunLimits, RunLimitsBuilder};
 pub use retry::RetryPolicy;
 pub use run::{
-    ClaimedTask, CreateRunRequest, IdempotentOutcome, RunTarget, RunWorkflowSource, TaskAttempt,
-    WorkflowRun, WorkflowTask,
+    ClaimedTask, CreateRunRequest, IdempotentOutcome, RunSummary, RunTarget, RunWorkflowSource,
+    TaskAttempt, WorkflowRun, WorkflowTask,
 };
 pub use status::{
     AttemptErrorKind, AttemptStatus, IdempotencyPolicy, NetworkAccess, RunStatus, TaskStatus,

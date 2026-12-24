@@ -9,10 +9,10 @@ use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind,
 };
 use factory_core::identity_memory::InMemoryIdentityStore;
-use factory_core::ids::{ArtifactId, IdempotencyKey, RevisionId, RunId};
+use factory_core::ids::{ArtifactId, IdempotencyKey, RevisionId, RunId, Sha256Hex};
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, CreateRunRequest,
-    IdempotentOutcome, RunEvent, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    IdempotentOutcome, RunEvent, RunSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::{
     ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
@@ -95,6 +95,15 @@ impl RunQueryStore for FixtureStore {
         })
     }
 
+    async fn list_runs_by_workflow_sha(
+        &self,
+        _: &AuthContext,
+        _: &Sha256Hex,
+        _: u32,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        unimplemented!()
+    }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,
@@ -135,6 +144,17 @@ impl RunQueryStore for FixtureStore {
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .cloned()
             .collect())
+    }
+
+    async fn list_recent_events(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        limit: u32,
+    ) -> Result<Vec<RunEvent>, StoreError> {
+        let mut events = self.list_events(auth, run_id, 0, u32::MAX).await?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(events.split_off(events.len().saturating_sub(limit)))
     }
 
     async fn get_revision(

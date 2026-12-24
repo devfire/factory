@@ -11,6 +11,7 @@ use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
 use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router};
 use factory_core::error::StoreError;
+use factory_core::events::{BroadcastEventBus, EventBus};
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
@@ -76,15 +77,11 @@ async fn seed_browser(store: &PgStore, subject: &str, login: &str, raw: &str) ->
     }
 }
 
-/// Phase-2 acceptance at the Web UI + SSE layer: bob's browser session
-/// cannot open alice's run page or event stream, and the dashboard
-/// lists only bob's runs.
-#[sqlx::test(migrations = "../factory-store-pg/migrations")]
-async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
-    let store = Arc::new(PgStore::new(pool));
-    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
-    let _bob = seed_browser(&store, "222", "bob", BOB_BROWSER).await;
-
+fn build_app(
+    store: &Arc<PgStore>,
+    event_bus: Arc<dyn EventBus>,
+    cancel: CancellationToken,
+) -> axum::Router {
     let state = ApiState {
         run_control: store.clone(),
         run_store: store.clone(),
@@ -113,16 +110,13 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         config: ApiConfig::default(),
         draining: Arc::new(AtomicBool::new(false)),
     };
-    let cancel = CancellationToken::new();
-    let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
-        .await
-        .unwrap();
-    let router =
-        factory_web::mount_web_and_metrics(build_router(state.clone()), state, event_bus, cancel);
+    factory_web::mount_web_and_metrics(build_router(state.clone()), state, event_bus, cancel)
+}
 
-    let run = store
+async fn create_run(store: &PgStore, auth: &AuthContext) -> factory_core::model::WorkflowRun {
+    store
         .create_run_idempotent(
-            &alice,
+            auth,
             &IdempotencyKey::parse("ui-xt-1").unwrap(),
             &CreateRunRequest {
                 workflow: RunWorkflowSource::Inline {
@@ -147,18 +141,104 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         )
         .await
         .unwrap()
-        .into_inner();
+        .into_inner()
+}
+
+fn browser_request(uri: &str, raw: &str) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header(header::COOKIE, format!("factory_session={raw}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Issue #202: long histories stay reachable. A run page shows the newest
+/// events however many precede them, and a run's snapshot link resolves
+/// however many runs were created since.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn long_history_keeps_newest_events_and_old_snapshot_links(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let _bob = seed_browser(&store, "222", "bob", BOB_BROWSER).await;
+    let event_bus = Arc::new(BroadcastEventBus::default());
+    let router = build_app(&store, event_bus, CancellationToken::new());
+    let run = create_run(&store, &alice).await;
+
+    sqlx::query(
+        "INSERT INTO run_events (seq, run_id, event_type, payload_json, created_at) \
+         SELECT s, $1, CASE WHEN s = 6000 THEN 'NewestEvent' ELSE 'Filler' END, '{}', now() \
+         FROM generate_series(100, 6000) AS s",
+    )
+    .bind(run.id.as_uuid())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_runs (id, tenant_id, workflow_name, workflow_yaml, workflow_sha256, \
+             repo_url, base_commit_sha, prompt, requested_by, status, limits_json, \
+             created_at, updated_at, wall_clock_deadline_at) \
+         SELECT gen_random_uuid(), tenant_id, workflow_name, workflow_yaml, repeat('0', 64), \
+             repo_url, base_commit_sha, prompt, requested_by, status, limits_json, \
+             created_at + s * interval '1 second', updated_at, wall_clock_deadline_at \
+         FROM workflow_runs, generate_series(1, 500) AS s WHERE id = $1",
+    )
+    .bind(run.id.as_uuid())
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let run_uri = format!("/ui/runs/{}", run.id);
+    let snapshot_uri = format!("/ui/workflows/snapshots/{}", run.workflow_sha256);
+    let editor_uri = format!("/ui/workflows/new?from_snapshot={}", run.workflow_sha256);
+    let run_id = run.id.to_string();
+    for (uri, expected) in [
+        (&run_uri, "NewestEvent"),
+        (&snapshot_uri, run_id.as_str()),
+        (&editor_uri, "walking-skeleton"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(browser_request(uri, ALICE_BROWSER))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let body = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains(expected),
+            "{uri} must contain {expected}"
+        );
+    }
+    let resp = router
+        .clone()
+        .oneshot(browser_request(&snapshot_uri, BOB_BROWSER))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "bob snapshot must 404"
+    );
+}
+
+/// Phase-2 acceptance at the Web UI + SSE layer: bob's browser session
+/// cannot open alice's run page or event stream, and the dashboard
+/// lists only bob's runs.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let _bob = seed_browser(&store, "222", "bob", BOB_BROWSER).await;
+
+    let cancel = CancellationToken::new();
+    let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
+        .await
+        .unwrap();
+    let router = build_app(&store, event_bus, cancel);
+
+    let run = create_run(&store, &alice).await;
     let run_id = run.id.as_uuid();
 
-    let get = |uri: String, raw: &'static str| {
-        router.clone().oneshot(
-            Request::builder()
-                .uri(uri)
-                .header(header::COOKIE, format!("factory_session={raw}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-    };
+    let get = |uri: String, raw: &'static str| router.clone().oneshot(browser_request(&uri, raw));
 
     // Bob: run page and SSE stream for alice's run both 404.
     let resp = get(format!("/ui/runs/{run_id}"), BOB_BROWSER)

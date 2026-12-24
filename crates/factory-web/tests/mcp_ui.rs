@@ -31,9 +31,9 @@ use factory_core::mcp::{
 };
 use factory_core::mcp_oauth::{McpOperatorConfig, OperatorOAuthClientRegistry};
 use factory_core::model::{
-    CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
+    CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome, RunSummary,
     UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
-    WorkflowRevisionSummary, WorkflowRun,
+    WorkflowRevisionSummary,
 };
 use factory_core::ports::{Clock, WorkflowStore};
 use factory_store_pg::PgStore;
@@ -487,7 +487,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<RunSummary>, StoreError> {
         Ok(Vec::new())
     }
 }
