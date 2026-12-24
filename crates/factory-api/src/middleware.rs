@@ -116,13 +116,16 @@ pub const MAX_TRACKED_IPS: usize = 4096;
 /// (amortized O(N/interval)) rather than on every request.
 const CLEANUP_INTERVAL: u64 = 256;
 
+/// Password and login attempts allowed per client address and minute.
+pub const LOGIN_ATTEMPTS_PER_MINUTE: u32 = 5;
+
 /// Fixed-window, **per-pod** login throttle: at most `limit` submits per
 /// client key per minute. The key is derived from the client IP (see
 /// [`client_ip`]: `unknown` when the connection has no peer info, e.g.
 /// in-process tests).
 /// State is in-memory per process/router (not shared across replicas behind
 /// a load balancer), hard-capped at [`MAX_TRACKED_IPS`] entries.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct LoginRateLimiter {
     attempts: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
     limit: u32,
@@ -139,6 +142,14 @@ impl LoginRateLimiter {
             trusted_proxy_cidrs: Arc::new(trusted_proxy_cidrs),
             calls: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The same attempt budget, resolving client addresses behind
+    /// `trusted_proxy_cidrs`.
+    #[must_use]
+    pub fn trusting(mut self, trusted_proxy_cidrs: Vec<IpCidr>) -> Self {
+        self.trusted_proxy_cidrs = Arc::new(trusted_proxy_cidrs);
+        self
     }
 
     /// Counts this request against its client's window and reports whether it

@@ -99,6 +99,16 @@ impl ApiError {
     }
 
     #[must_use]
+    pub fn too_many_requests(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "urn:factory:error:rate-limited",
+            "Too Many Requests",
+            detail,
+        )
+    }
+
+    #[must_use]
     pub fn forbidden(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::FORBIDDEN,
@@ -185,6 +195,12 @@ impl ApiError {
             StoreError::LlmProviderNotFound(id) => {
                 Self::not_found(format!("LLM provider connection {id} not found"))
             }
+            StoreError::IdentityNotFound(what) => Self::not_found(format!("{what} not found")),
+            StoreError::IdentityConflict { reason } => Self::conflict(
+                "urn:factory:error:identity-conflict",
+                "Identity Conflict",
+                reason,
+            ),
             StoreError::TenantNotFound(tenant) => {
                 Self::not_found(format!("tenant `{tenant}` not found"))
             }
@@ -366,6 +382,7 @@ impl From<AuthError> for ApiError {
             AuthError::Unauthenticated => Self::unauthorized("invalid or expired session token"),
             AuthError::TenantNotFound => Self::not_found("tenant not found"),
             AuthError::InvalidUserCode => Self::bad_request(err.to_string()),
+            AuthError::InvalidCredentials => Self::unauthorized(err.to_string()),
             AuthError::ExpiryOutOfRange => Self::internal(err.to_string()),
             AuthError::Store(err) => err.into(),
         }

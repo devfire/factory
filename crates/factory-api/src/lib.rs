@@ -2,6 +2,7 @@ pub mod auth;
 pub mod auth_service;
 pub mod client;
 pub mod client_auth;
+mod client_identity;
 mod client_llm;
 mod client_logs;
 mod client_mcp;
@@ -15,6 +16,7 @@ pub mod github;
 pub mod handlers;
 pub mod llm_connect;
 pub mod llm_openrouter;
+mod local_auth_routes;
 pub mod mcp_connect;
 pub mod mcp_engine;
 pub mod mcp_oauth_client;
@@ -64,11 +66,12 @@ use crate::auth::{LoginAllowlist, require_bearer_auth};
 use crate::auth_service::AuthService;
 use crate::error::ApiError;
 use crate::handlers::{
-    approvals, artifacts, auth as auth_handlers, health, identity, llm_providers, repositories,
-    runs, skills, task_logs, workflow_revisions, workflows,
+    approvals, artifacts, auth as auth_handlers, health, identity, identity_admin, llm_providers,
+    repositories, runs, skills, task_logs, workflow_revisions, workflows,
 };
 use crate::middleware::{
-    MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
+    LOGIN_ATTEMPTS_PER_MINUTE, LoginRateLimiter, MAX_JSON_BODY_BYTES, handle_tower_error,
+    make_http_span, request_id_middleware,
 };
 pub use crate::openapi::ApiDoc;
 use crate::openapi::document_shared_responses;
@@ -217,6 +220,22 @@ pub struct ApiConfig {
     pub local_login_enabled: bool,
     /// GitHub OAuth login is enabled (a real provider is configured).
     pub github_login_enabled: bool,
+    /// Normalized username of the local account that manages local accounts
+    /// (`--local-username`); `None`: nobody can over HTTP.
+    pub local_operator: Option<String>,
+    /// Attempt budget of the password routes and the browser sign-in; clones
+    /// share it. Use [`Self::login_rate_limiter`].
+    pub login_limiter: LoginRateLimiter,
+}
+
+impl ApiConfig {
+    /// The shared attempt budget, honoring the trusted proxies.
+    #[must_use]
+    pub fn login_rate_limiter(&self) -> LoginRateLimiter {
+        self.login_limiter
+            .clone()
+            .trusting(self.trusted_proxy_cidrs.clone())
+    }
 }
 
 impl Default for ApiConfig {
@@ -230,6 +249,8 @@ impl Default for ApiConfig {
             public_base_url: None,
             local_login_enabled: false,
             github_login_enabled: true,
+            local_operator: None,
+            login_limiter: LoginRateLimiter::new(LOGIN_ATTEMPTS_PER_MINUTE, Vec::new()),
         }
     }
 }
@@ -336,6 +357,21 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(identity::me))
         .routes(routes!(identity::revoke_user_sessions))
         .routes(routes!(identity::list_membership_audit))
+        .routes(routes!(
+            identity_admin::list_members,
+            identity_admin::add_member
+        ))
+        .routes(routes!(
+            identity_admin::update_member,
+            identity_admin::remove_member
+        ))
+        .routes(routes!(
+            identity_admin::list_local_users,
+            identity_admin::create_local_user
+        ))
+        .routes(routes!(identity_admin::reset_local_password))
+        .routes(routes!(identity_admin::disable_local_user))
+        .routes(routes!(identity_admin::enable_local_user))
         .routes(routes!(skills::list_skills, skills::create_skill))
         .routes(routes!(
             skills::get_skill,
@@ -382,6 +418,13 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(auth_handlers::logout))
         .routes(routes!(auth_handlers::switch_tenant))
         .split_for_parts();
+    let (password_router, password_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(identity_admin::change_password))
+        .split_for_parts();
+    let v1_router = v1_router.merge(local_auth_routes::rate_limited(&state, password_router));
+    let (local_token_router, local_token_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(identity_admin::local_token))
+        .split_for_parts();
     // Two routers: issuance and polling have different limits.
     let (code_router, code_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(auth_handlers::device_code))
@@ -398,11 +441,14 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
     openapi.merge(health_openapi);
     openapi.merge(code_openapi);
     openapi.merge(token_openapi);
+    openapi.merge(password_openapi);
+    openapi.merge(local_token_openapi);
     document_shared_responses(&mut openapi);
 
     openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;
 
-    let device_router = device_auth::router(&state, code_router, token_router);
+    let device_router = device_auth::router(&state, code_router, token_router)
+        .merge(local_auth_routes::token_router(&state, local_token_router));
     let router = assemble_router(
         state,
         auth_state,

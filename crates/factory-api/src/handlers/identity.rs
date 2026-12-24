@@ -34,7 +34,7 @@ pub struct MembershipAuditQuery {
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
 }
-fn own_tenant(auth: &AuthContext, tenant_id: Uuid) -> Result<(), ApiError> {
+pub(crate) fn own_tenant(auth: &AuthContext, tenant_id: Uuid) -> Result<(), ApiError> {
     // Cross-tenant answers 404 (no existence oracle, phase-2 rule).
     if tenant_id == auth.tenant_id {
         Ok(())

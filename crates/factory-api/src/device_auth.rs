@@ -127,7 +127,7 @@ async fn overloaded(err: BoxError) -> Response {
 }
 
 /// These responses carry credentials (RFC 6749 §5.1 requires `no-store`).
-async fn response_headers(
+pub(crate) async fn response_headers(
     State(policy): State<OriginPolicy>,
     req: Request,
     next: Next,

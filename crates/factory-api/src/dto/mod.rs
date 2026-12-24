@@ -1,6 +1,7 @@
 mod auth;
 mod enums;
 mod identity;
+mod identity_admin;
 mod llm;
 pub mod mcp;
 mod oauth;
@@ -24,6 +25,12 @@ pub use enums::{
 pub use identity::{
     DEFAULT_MEMBERSHIP_AUDIT_LIMIT, MAX_MEMBERSHIP_AUDIT_LIMIT, MeResponse,
     MembershipAuditEventResponse, MembershipAuditListResponse, RevokeSessionsResponse,
+};
+pub use identity_admin::{
+    AddTenantMemberRequest, ChangePasswordRequest, CreateLocalUserRequest, IdentityProviderDto,
+    LocalTokenRequest, LocalUserListResponse, LocalUserResponse, RemoveTenantMemberResponse,
+    SetLocalPasswordRequest, TenantMemberListResponse, TenantMemberResponse,
+    UpdateTenantMemberRequest,
 };
 pub use llm::{
     DisconnectLlmProviderResponse, EnrollLlmProviderRequest, LlmProviderBindingResponse,

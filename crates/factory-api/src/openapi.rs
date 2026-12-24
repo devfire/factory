@@ -8,6 +8,12 @@ use utoipa::openapi::{
 use utoipa::{Modify, OpenApi, PartialSchema, ToSchema};
 
 use crate::dto::{
+    AddTenantMemberRequest, ChangePasswordRequest, CreateLocalUserRequest, IdentityProviderDto,
+    LocalTokenRequest, LocalUserListResponse, LocalUserResponse, RemoveTenantMemberResponse,
+    SetLocalPasswordRequest, TenantMemberListResponse, TenantMemberResponse,
+    UpdateTenantMemberRequest,
+};
+use crate::dto::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
     BindMcpServerRequest, ClearMcpOAuthResponse, CreateMcpServerRequest, CreateRunApiRequest,
     CreateSkillApiRequest, CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest,
@@ -400,6 +406,18 @@ fn add_retry_after(response: &mut Response, description: &str) {
         TenantSwitchRequest,
         TenantSwitchResponse,
         TokenType,
+        IdentityProviderDto,
+        TenantMemberResponse,
+        TenantMemberListResponse,
+        AddTenantMemberRequest,
+        UpdateTenantMemberRequest,
+        RemoveTenantMemberResponse,
+        LocalUserResponse,
+        LocalUserListResponse,
+        CreateLocalUserRequest,
+        SetLocalPasswordRequest,
+        ChangePasswordRequest,
+        LocalTokenRequest,
     )),
     tags(
         (name = "auth", description = "Device authorization flow (RFC 8628) and Bearer session operations"),

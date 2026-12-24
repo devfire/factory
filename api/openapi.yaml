@@ -204,6 +204,160 @@ paths:
               schema:
                 $ref: "#/components/schemas/DeviceErrorResponse"
       security: []
+  /auth/local/token:
+    post:
+      tags:
+      - auth
+      summary: |-
+        Exchange a local username and password for a CLI session token, for
+        headless clients. Exists only when local login is enabled. Unknown users,
+        disabled accounts and wrong passwords answer identically. Shares the login
+        rate limit with the browser sign-in form.
+      operationId: local_token
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LocalTokenRequest"
+        required: true
+      responses:
+        "200":
+          description: Session token in the caller's personal tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceTokenResponse"
+        "400":
+          description: Malformed JSON
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Invalid username or password
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+              description: Always `Bearer`
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Cross-origin browser request
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Local login is not enabled
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          description: Request body exceeds 256 KiB
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "415":
+          description: Body is not `application/json`
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid request body
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          description: Attempt limit reached
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          description: Unexpected failure
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          description: Overloaded
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          description: Timed out
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security: []
   /healthz:
     get:
       tags:
@@ -1029,6 +1183,374 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/local-users:
+    get:
+      tags:
+      - identity
+      summary: All local accounts (local operator account only).
+      operationId: list_local_users
+      responses:
+        "200":
+          description: Local accounts
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalUserListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not the local operator account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Local login is not enabled
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - identity
+      summary: |-
+        Create a local account with its own personal tenant (local operator account
+        only). Add it to other tenants through their memberships.
+      operationId: create_local_user
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateLocalUserRequest"
+        required: true
+      responses:
+        "201":
+          description: Account created
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalUserResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not the local operator account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Local login is not enabled
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: The username is taken
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid username or password
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/local-users/{username}/disable":
+    post:
+      tags:
+      - identity
+      summary: |-
+        Disable an account, ending all of its sessions (local operator account
+        only). Memberships are kept.
+      operationId: disable_local_user
+      parameters:
+      - name: username
+        in: path
+        description: Local username
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          description: Disabled account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalUserResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not the local operator account, or its own account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: No such account, or local login is not enabled
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: The account is the last admin or owner of a tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid username
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/local-users/{username}/enable":
+    post:
+      tags:
+      - identity
+      summary: |-
+        Re-enable a disabled account with its previous password (local operator
+        account only).
+      operationId: enable_local_user
+      parameters:
+      - name: username
+        in: path
+        description: Local username
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          description: Enabled account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalUserResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not the local operator account, or its own account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: No such account, or local login is not enabled
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid username
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/local-users/{username}/password":
+    put:
+      tags:
+      - identity
+      summary: |-
+        Reset another account's password, ending all of its sessions (local
+        operator account only).
+      operationId: reset_local_password
+      parameters:
+      - name: username
+        in: path
+        description: Local username
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetLocalPasswordRequest"
+        required: true
+      responses:
+        "204":
+          description: Password replaced
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not the local operator account, or its own account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: No such account, or local login is not enabled
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid username or password
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   /v1/mcp-servers:
     get:
       tags:
@@ -1506,6 +2028,99 @@ paths:
                 $ref: "#/components/schemas/MeResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/me/password:
+    put:
+      tags:
+      - identity
+      summary: |-
+        Change the caller's local password. Every session of the account ends,
+        including this one. Shares the login rate limit.
+      operationId: change_password
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordRequest"
+        required: true
+      responses:
+        "204":
+          description: Password changed; log in again
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Wrong current password, or not a local account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Local login is not enabled
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: The account changed concurrently
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid new password
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          description: Attempt limit reached
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -3011,6 +3626,343 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  "/v1/tenants/{tenant_id}/memberships":
+    get:
+      tags:
+      - identity
+      summary: Members of the caller's tenant (tenant admin only).
+      operationId: list_members
+      parameters:
+      - name: tenant_id
+        in: path
+        description: Tenant UUID (must be the caller's tenant)
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Members
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantMemberListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Not the caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - identity
+      summary: |-
+        Grant an existing account a role in the caller's tenant (tenant admin only).
+        The grant outlives later provider logins. Only the local operator account
+        can add members to a personal tenant.
+      operationId: add_member
+      parameters:
+      - name: tenant_id
+        in: path
+        description: Tenant UUID (must be the caller's tenant)
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddTenantMemberRequest"
+        required: true
+      responses:
+        "201":
+          description: Member added
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantMemberResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: >-
+            Tenant admin role required, the owner role without being an owner, or a
+            personal tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Not the caller's tenant, or no such account
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Already a member, or the role is not allowed in this tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid request body
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/tenants/{tenant_id}/memberships/{user_id}":
+    delete:
+      tags:
+      - identity
+      summary: |-
+        Remove a member (tenant admin only). Their sessions in the tenant end, and
+        later provider logins do not add them back until they are granted again.
+      operationId: remove_member
+      parameters:
+      - name: tenant_id
+        in: path
+        description: Tenant UUID (must be the caller's tenant)
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: user_id
+        in: path
+        description: User UUID of the member
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Member removed
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoveTenantMemberResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required, or removing an owner without being one
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Not the caller's tenant, or not a member
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Would leave no admin or owner, or the membership is fixed
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - identity
+      summary: |-
+        Change a member's role (tenant admin only). In an organisation tenant the
+        role stays across logins, and the membership still ends once the provider
+        stops reporting it, unless it was granted manually.
+      operationId: update_member
+      parameters:
+      - name: tenant_id
+        in: path
+        description: Tenant UUID (must be the caller's tenant)
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: user_id
+        in: path
+        description: User UUID of the member
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTenantMemberRequest"
+        required: true
+      responses:
+        "200":
+          description: Updated member
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantMemberResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required, or the owner role without being an owner
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Not the caller's tenant, or not a member
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Would leave no admin or owner, or the membership is fixed
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid request body
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/tenants/{tenant_id}/memberships/{user_id}/revoke-sessions":
     post:
       tags:
@@ -4285,6 +5237,23 @@ paths:
       - bearer: []
 components:
   schemas:
+    AddTenantMemberRequest:
+      type: object
+      description: Grants an existing account a role in the tenant.
+      required:
+      - provider
+      - subject
+      - role
+      properties:
+        provider:
+          $ref: "#/components/schemas/IdentityProviderDto"
+        role:
+          $ref: "#/components/schemas/TenantRoleDto"
+        subject:
+          type: string
+          description: Numeric provider user id, or the local username.
+          maxLength: 64
+      additionalProperties: false
     ApprovalBindingResponse:
       type: object
       description: Wire representation of `ApprovalBinding`.
@@ -4433,6 +5402,20 @@ components:
           minItems: 1
           uniqueItems: true
       additionalProperties: false
+    ChangePasswordRequest:
+      type: object
+      required:
+      - current_password
+      - new_password
+      properties:
+        current_password:
+          type: string
+          maxLength: 128
+        new_password:
+          type: string
+          maxLength: 128
+          minLength: 8
+      additionalProperties: false
     ClearMcpOAuthResponse:
       type: object
       required:
@@ -4443,6 +5426,20 @@ components:
           type: boolean
         revoke_instruction:
           type: string
+    CreateLocalUserRequest:
+      type: object
+      required:
+      - username
+      - password
+      properties:
+        password:
+          type: string
+          maxLength: 128
+          minLength: 8
+        username:
+          type: string
+          maxLength: 64
+      additionalProperties: false
     CreateMcpServerRequest:
       type: object
       required:
@@ -4980,6 +5977,13 @@ components:
       enum:
       - safe_to_repeat
       - requires_reconciliation
+    IdentityProviderDto:
+      type: string
+      description: Where an account comes from.
+      enum:
+      - github
+      - gitlab
+      - local
     JsonPreviewResponse:
       type: object
       description: >-
@@ -5114,6 +6118,50 @@ components:
         updated_at:
           type: string
           format: date-time
+    LocalTokenRequest:
+      type: object
+      required:
+      - username
+      - password
+      properties:
+        password:
+          type: string
+          maxLength: 128
+        username:
+          type: string
+          maxLength: 64
+      additionalProperties: false
+    LocalUserListResponse:
+      type: object
+      required:
+      - users
+      properties:
+        users:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalUserResponse"
+    LocalUserResponse:
+      type: object
+      required:
+      - user_id
+      - username
+      - disabled
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        disabled:
+          type: boolean
+        updated_at:
+          type: string
+          format: date-time
+        user_id:
+          type: string
+          format: uuid
+        username:
+          type: string
     McpAuthModeDto:
       type: string
       description: How Factory authenticates to an MCP server.
@@ -5542,6 +6590,15 @@ components:
         type:
           type: string
           description: Stable URN identifying the error category.
+    RemoveTenantMemberResponse:
+      type: object
+      required:
+      - sessions_revoked
+      properties:
+        sessions_revoked:
+          type: integer
+          format: int64
+          minimum: 0
     ReplaceWorkflowLlmBindingsRequest:
       type: object
       description: Request body for `PUT /v1/workflows/{id}/llm-providers`.
@@ -5933,6 +6990,16 @@ components:
             enum:
             - timed_out
       description: Wire representation of `RunStatus`.
+    SetLocalPasswordRequest:
+      type: object
+      required:
+      - password
+      properties:
+        password:
+          type: string
+          maxLength: 128
+          minLength: 8
+      additionalProperties: false
     SkillListResponse:
       type: object
       description: List of the caller's tenant skills, name-ordered.
@@ -6141,6 +7208,48 @@ components:
       - retry_scheduled
       - outcome_unknown
       - cancelled
+    TenantMemberListResponse:
+      type: object
+      required:
+      - members
+      properties:
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/TenantMemberResponse"
+    TenantMemberResponse:
+      type: object
+      required:
+      - user_id
+      - provider
+      - subject
+      - login
+      - role
+      - source
+      - disabled
+      properties:
+        disabled:
+          type: boolean
+          description: The local account is disabled.
+        login:
+          type: string
+          description: Display name; empty until the user first logs in.
+        provider:
+          type: string
+          description: "`github`, `gitlab`, or `local`."
+        role:
+          $ref: "#/components/schemas/TenantRoleDto"
+        source:
+          type: string
+          description: |-
+            `provider` (follows login sync), `grant` (manual, outlives logins), or
+            `override` (role pinned while the provider still reports membership).
+        subject:
+          type: string
+          description: Numeric provider user id, or the local username.
+        user_id:
+          type: string
+          format: uuid
     TenantRoleDto:
       type: string
       description: A member's role in a tenant.
@@ -6224,6 +7333,14 @@ components:
           oneOf:
           - type: "null"
           - $ref: "#/components/schemas/WorkflowPolicyDto"
+      additionalProperties: false
+    UpdateTenantMemberRequest:
+      type: object
+      required:
+      - role
+      properties:
+        role:
+          $ref: "#/components/schemas/TenantRoleDto"
       additionalProperties: false
     UpdateWorkflowMetadataApiRequest:
       type: object

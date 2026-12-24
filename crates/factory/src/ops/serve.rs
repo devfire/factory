@@ -215,6 +215,7 @@ fn resolve_identity(
     Ok((identity_provider, allowlist, github_configured))
 }
 
+#[allow(clippy::too_many_lines)] // One flat state assembly.
 fn build_http_router(
     opts: &ServeArgs,
     store: Arc<PgStore>,
@@ -277,6 +278,10 @@ fn build_http_router(
         public_base_url,
         local_login_enabled: opts.local_login,
         github_login_enabled: github_configured,
+        local_operator: opts
+            .local_login
+            .then(|| local_auth::normalize_username(&opts.local_username))
+            .flatten(),
         ..ApiConfig::default()
     };
     let secret_sealer = match (
