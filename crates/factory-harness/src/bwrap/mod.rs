@@ -67,6 +67,9 @@ pub(super) const PROXY_SOCKET_SANDBOX_PATH: &str = "/home/sandbox/.factory/proxy
 /// disk usage. The workspace forbids `unsafe` code, so `RLIMIT_FSIZE` via
 /// `pre_exec` is unavailable; the quota watchdog is the safe equivalent.
 pub(super) const SANDBOX_WRITABLE_QUOTA_BYTES: u64 = 1 << 30; // 1 GiB
-/// How often the quota watchdog checks writable disk usage.
+/// Shortest pause between two quota watchdog checks of writable disk usage.
 pub(super) const SANDBOX_QUOTA_CHECK_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(500);
+/// Longest pause between two quota watchdog checks, however slow a check is.
+pub(super) const SANDBOX_QUOTA_CHECK_INTERVAL_MAX: std::time::Duration =
+    std::time::Duration::from_secs(5);

@@ -1,8 +1,8 @@
 use super::nul::{strip_nul, strip_nul_json};
 use super::outcome::provider_debits;
-use super::quota::{DiskQuotaDirs, over_disk_quota, workspace_size};
+use super::quota::{DiskQuotaDirs, next_check_delay, over_disk_quota, workspace_size};
 use super::session::{ProxySession, proxy_known_cost, revoke_and_snapshot};
-use super::{SANDBOX_QUOTA_CHECK_INTERVAL, SANDBOX_WRITABLE_QUOTA_BYTES, launch_err};
+use super::{SANDBOX_WRITABLE_QUOTA_BYTES, launch_err, ws_err};
 use crate::omp::{
     MAX_OMP_LINE_PARSE_BYTES, OmpStreamParser, OmpStreamSummary, parse_omp_json_stdout,
 };
@@ -169,7 +169,17 @@ pub(super) async fn run_bwrap_and_capture(
     // Writable-disk quota baseline: `/workspace` growth is measured above
     // its pre-run checkout size; `/out` starts empty (quota = its total).
     // Measured on the blocking pool: the walk is filesystem I/O.
-    let workspace_baseline = workspace_size(workspace_dir).await;
+    // Without a baseline the quota cannot be enforced, so nothing is spawned.
+    let workspace_baseline = match workspace_size(workspace_dir).await {
+        Ok(size) => size,
+        Err(e) => {
+            let baseline_error = ws_err(
+                format!("failed to measure the workspace for the disk quota: {e}"),
+                true,
+            );
+            return Err(revoked_spend_error(session, baseline_error).await);
+        }
+    };
     let mut child = cmd
         .spawn()
         .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
@@ -180,8 +190,7 @@ pub(super) async fn run_bwrap_and_capture(
     // Proxy-observed spend is carried on every failure path too, so a
     // timed-out/cancelled attempt still debits the run. The snapshot is
     // taken *after* revoking the grant (see `revoke_and_snapshot`).
-    let mut quota_tick = tokio::time::interval(SANDBOX_QUOTA_CHECK_INTERVAL);
-    quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_quota_check = Instant::now();
     let status = loop {
         tokio::select! {
             () = cancel.cancelled() => {
@@ -200,10 +209,11 @@ pub(super) async fn run_bwrap_and_capture(
                     revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Timeout)).await,
                 );
             }
-            _ = quota_tick.tick() => {
+            () = tokio::time::sleep_until(next_quota_check) => {
                 // Quota check on the blocking pool; awaiting it delays
                 // cancel/deadline handling by at most one walk, which
                 // early-exits as soon as the quota is exceeded.
+                let check_started = Instant::now();
                 if over_disk_quota(workspace_dir, out_dir, workspace_baseline).await {
                     kill_and_reap(&mut child).await;
                     stdout_task.abort();
@@ -216,6 +226,7 @@ pub(super) async fn run_bwrap_and_capture(
                     });
                     return Err(revoked_spend_error(session, quota_error).await);
                 }
+                next_quota_check = Instant::now() + next_check_delay(check_started.elapsed());
             }
             wait_res = child.wait() => break wait_res,
         }
@@ -338,6 +349,45 @@ pub(super) async fn kill_and_reap(child: &mut tokio::process::Child) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn unmeasurable_workspace_baseline_prevents_launch() {
+        let root = tempfile::tempdir().unwrap();
+        // A self-referential symlink cannot be listed, not even by root.
+        let workspace_dir = root.path().join("workspace");
+        std::os::unix::fs::symlink(&workspace_dir, &workspace_dir).unwrap();
+        let launched = root.path().join("launched");
+        let mut session = super::ProxySession {
+            token_guard: None,
+            redaction_secrets: Vec::new(),
+            models_yml_path: None,
+            mcp_json_path: None,
+            mcp_config_yml_path: None,
+            proxy_socket_host_path: None,
+            scoped_providers: Vec::new(),
+            scoped_connections: Vec::new(),
+        };
+
+        let result = super::run_bwrap_and_capture(
+            tokio::process::Command::new("touch").arg(&launched),
+            factory_core::model::OutputByteLimit::try_new(1024).unwrap(),
+            super::StdoutMode::Raw,
+            &mut session,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            tokio_util::sync::CancellationToken::new(),
+            super::DiskQuotaDirs {
+                workspace_dir: &workspace_dir,
+                out_dir: root.path(),
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result.err().unwrap().kind,
+            factory_core::error::HarnessErrorKind::WorkspaceFailed { .. }
+        ));
+        assert!(!launched.exists());
+    }
+
     #[tokio::test]
     async fn spawn_tail_reader_retains_bounded_tail_and_extracts_omp_summary() {
         let ok = super::spawn_tail_reader(
