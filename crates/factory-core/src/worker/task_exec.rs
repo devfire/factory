@@ -1,15 +1,17 @@
 mod harness_error;
+mod preflight;
 mod repository;
 mod skills;
 
 use self::harness_error::handle_harness_error;
+use self::preflight::retry_transient_preflight;
 use self::repository::resolve_repository_grant;
 use self::skills::resolve_and_record_task_skills;
 use super::WorkerDeps;
 use super::commit::{claimed_fence, fail_claimed};
 use super::failure_report::EffectiveCommand;
 use super::lease::LeaseHeartbeater;
-use super::outcome::{OutcomeContext, handle_task_outcome};
+use super::outcome::{FailureStage, OutcomeContext, handle_task_outcome};
 use crate::dsl_exec;
 use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::ids::ExternalExecutionId;
@@ -65,6 +67,9 @@ pub(super) async fn execute_dsl_task_state(
                 "run budget exceeded on attempt start"
             );
             return Ok(());
+        }
+        Err(err) if err.is_transient() => {
+            return retry_transient_preflight(deps, claimed, workflow, task_state, 0, &err).await;
         }
         Err(err) => return Err(err),
     };
@@ -142,7 +147,6 @@ pub(super) async fn execute_dsl_task_state(
                 let _ = heartbeater.stop_and_check_lost().await;
                 return Ok(());
             }
-            let is_transient = matches!(err, StoreError::Backend { .. });
             let (error_kind, message) = if let StoreError::BudgetExceeded { reason } = &err {
                 (AttemptErrorKind::BudgetExceeded, reason.clone())
             } else {
@@ -178,10 +182,16 @@ pub(super) async fn execute_dsl_task_state(
                 );
                 return Ok(());
             }
-            if is_transient {
-                // Transient pre-flight failure: propagate so the task is
-                // retried via reclaim, never permanently failed.
-                return Err(err);
+            if err.is_transient() {
+                return retry_transient_preflight(
+                    deps,
+                    claimed,
+                    workflow,
+                    task_state,
+                    attempt.attempt_number,
+                    &err,
+                )
+                .await;
             }
             return fail_claimed(
                 deps.store.as_ref(),
@@ -298,9 +308,12 @@ pub(super) async fn execute_dsl_task_state(
         },
     };
 
-    let outcome_res = match preflight_error {
-        Some(herr) => Err(herr),
-        None => deps.harness.execute(req, deadline, exec_cancel).await,
+    let (stage, outcome_res) = match preflight_error {
+        Some(herr) => (FailureStage::PreFlight, Err(herr)),
+        None => (
+            FailureStage::Execution,
+            deps.harness.execute(req, deadline, exec_cancel).await,
+        ),
     };
     // Debit before the lease check: spend counts even if this worker lost
     // the right to commit the outcome.
@@ -368,6 +381,7 @@ pub(super) async fn execute_dsl_task_state(
                     effective_command,
                 },
                 &attempt,
+                stage,
                 herr,
                 cancel.is_cancelled(),
             )

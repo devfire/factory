@@ -1,6 +1,6 @@
 //! Forge grant resolution at task start.
 
-use crate::error::{HarnessError, HarnessErrorKind, StoreError};
+use crate::error::{HarnessError, HarnessErrorKind};
 use crate::model::{ClaimedTask, HarnessRequest};
 use crate::worker::WorkerDeps;
 
@@ -35,7 +35,7 @@ pub(super) async fn resolve_repository_grant(
         }
         Err(err) => failed(
             format!("cannot use the run's repository: {err}"),
-            matches!(err, StoreError::Backend { .. }),
+            err.is_transient(),
         ),
     }
 }

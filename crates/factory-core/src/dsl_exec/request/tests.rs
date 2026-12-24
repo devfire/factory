@@ -96,6 +96,21 @@ async fn missing_approval_in_store_is_rejected() {
 }
 
 #[tokio::test]
+async fn malformed_binding_is_a_permanent_failure() {
+    let (mut claimed, _, artifact) = fixture();
+    claimed.task.input_json = serde_json::json!({ "binding": { "plan_sha256": 1 } });
+    let store = FakeStore {
+        latest_approval: None,
+    };
+    let artifacts = FakeArtifacts { artifact };
+    let err = verify_approval_binding(&store, &artifacts, &claimed)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Decode { .. }), "{err}");
+    assert!(!err.is_transient());
+}
+
+#[tokio::test]
 async fn approved_matching_approval_is_accepted() {
     let (claimed, binding, artifact) = fixture();
     let store = FakeStore {

@@ -282,7 +282,7 @@ impl Worker {
                 Err(err) => {
                     drop(permit);
                     metrics::counter!("factory_worker_claim_errors_total").increment(1);
-                    if !is_retryable_claim_error(&err) {
+                    if !err.is_transient() {
                         error!(error = %err, "claim_next_task failed fatally; stopping worker loop");
                         fatal_err = Some(err);
                         break;
@@ -404,48 +404,6 @@ impl Worker {
 
         dispatch::execute_claimed_task(&self.deps, claimed, cancel).await?;
         Ok(true)
-    }
-}
-
-fn is_retryable_claim_error(err: &StoreError) -> bool {
-    match err {
-        StoreError::Backend { .. } => true,
-        StoreError::RunNotFound(_)
-        | StoreError::TaskNotFound(_)
-        | StoreError::ApprovalNotFound(_)
-        | StoreError::ArtifactNotFound(_)
-        | StoreError::WorkflowNotFound(_)
-        | StoreError::WorkflowRevisionNotFound { .. }
-        | StoreError::WorkflowNameConflict { .. }
-        | StoreError::WorkflowRevisionConflict { .. }
-        | StoreError::WorkflowArchived(_)
-        | StoreError::WorkflowNameMismatch { .. }
-        | StoreError::StaleLease { .. }
-        | StoreError::IdempotencyConflict { .. }
-        | StoreError::IdempotencyInProgress { .. }
-        | StoreError::InvalidTransition { .. }
-        | StoreError::InvalidData { .. }
-        | StoreError::BudgetExceeded { .. }
-        | StoreError::Domain(_)
-        | StoreError::Forbidden { .. }
-        | StoreError::LlmProviderNotFound(_)
-        | StoreError::LlmProviderConflict { .. }
-        | StoreError::SkillNotFound(_)
-        | StoreError::SkillNameConflict { .. }
-        | StoreError::InvalidSkill { .. }
-        | StoreError::McpServerNotFound(_)
-        | StoreError::McpServerNameConflict { .. }
-        | StoreError::InvalidMcpServer { .. }
-        | StoreError::McpServerNotConnected(_)
-        | StoreError::McpServerConfigChanged(_)
-        | StoreError::McpServerNotBound(_)
-        | StoreError::McpToolOutsideBindingCeiling { .. }
-        | StoreError::TenantNotFound(_)
-        | StoreError::RepositoryNotFound(_)
-        | StoreError::ForgeConnectionNotFound(_)
-        | StoreError::RepositoryConflict { .. }
-        | StoreError::InvalidRepositoryRequest { .. }
-        | StoreError::Decode { .. } => false,
     }
 }
 

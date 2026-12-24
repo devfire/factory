@@ -1,6 +1,6 @@
 //! Task skill resolution from the run snapshot.
 
-use crate::error::{HarnessError, HarnessErrorKind};
+use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::model::{ClaimedTask, HarnessCommand, HarnessRequest, TaskAttempt};
 use crate::skill::{
     MAX_MOUNTED_SKILLS, MAX_TOTAL_MOUNTED_SKILL_BYTES, MaterializedSkill, ResolvedSkillRef,
@@ -15,11 +15,20 @@ fn skill_launch_err(message: impl Into<String>) -> HarnessError {
     })
 }
 
+/// A store failure while loading or recording skills, retryable when the
+/// store itself was only briefly unavailable.
+fn skill_store_err(context: &str, err: &StoreError) -> HarnessError {
+    HarnessError::new(HarnessErrorKind::LaunchFailed {
+        message: format!("{context}: {err}"),
+        retryable: err.is_transient(),
+    })
+}
+
 /// Resolves skills for an `OmpYolo` task from the run's creation-time
 /// snapshot, enforces mount caps, materializes canonical `SKILL.md`
 /// documents, and records the resolved audit refs on the attempt. Only
-/// `OmpYolo` tasks mount skills; every failure is a non-retryable
-/// launch failure (missing skills/config cannot fix themselves).
+/// `OmpYolo` tasks mount skills. Missing skills or config cannot fix
+/// themselves, so only transient store errors are retryable.
 pub(super) async fn resolve_and_record_task_skills(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
@@ -47,9 +56,7 @@ pub(super) async fn resolve_and_record_task_skills(
             {
                 Ok(rows) => rows,
                 Err(err) => {
-                    return Some(skill_launch_err(format!(
-                        "failed to load run skill snapshot: {err}"
-                    )));
+                    return Some(skill_store_err("failed to load run skill snapshot", &err));
                 }
             };
             let entries = match select_task_skills(Some(list), &snapshot) {
@@ -81,9 +88,7 @@ pub(super) async fn resolve_and_record_task_skills(
                     materialized
                 }
                 Err(err) => {
-                    return Some(skill_launch_err(format!(
-                        "failed to load run skill snapshot: {err}"
-                    )));
+                    return Some(skill_store_err("failed to load run skill snapshot", &err));
                 }
             },
             None => Vec::new(),
@@ -118,9 +123,10 @@ pub(super) async fn resolve_and_record_task_skills(
             )
             .await
     {
-        return Some(skill_launch_err(format!(
-            "failed to record resolved attempt skills: {err}"
-        )));
+        return Some(skill_store_err(
+            "failed to record resolved attempt skills",
+            &err,
+        ));
     }
 
     req.skills = resolved;

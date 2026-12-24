@@ -229,7 +229,7 @@ pub(super) async fn resolve_task_credentials(
         )
         .await
         .map_err(|err| {
-            if matches!(err, crate::error::StoreError::Backend { .. }) {
+            if err.is_transient() {
                 retryable(format!("llm credential load failed: {err}"))
             } else {
                 non_retryable(format!("llm credential load failed: {err}"))

@@ -148,6 +148,54 @@ pub enum StoreError {
     },
 }
 
+impl StoreError {
+    /// Whether repeating the same operation later may succeed. Every other
+    /// variant is a definite answer or undecodable data, which a retry would
+    /// only meet again.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        match self {
+            Self::Backend { .. } => true,
+            Self::RunNotFound(_)
+            | Self::TaskNotFound(_)
+            | Self::ApprovalNotFound(_)
+            | Self::ArtifactNotFound(_)
+            | Self::WorkflowNotFound(_)
+            | Self::WorkflowRevisionNotFound { .. }
+            | Self::WorkflowNameConflict { .. }
+            | Self::WorkflowRevisionConflict { .. }
+            | Self::WorkflowArchived(_)
+            | Self::WorkflowNameMismatch { .. }
+            | Self::StaleLease { .. }
+            | Self::IdempotencyConflict { .. }
+            | Self::IdempotencyInProgress { .. }
+            | Self::InvalidTransition { .. }
+            | Self::InvalidData { .. }
+            | Self::BudgetExceeded { .. }
+            | Self::Domain(_)
+            | Self::Forbidden { .. }
+            | Self::LlmProviderNotFound(_)
+            | Self::LlmProviderConflict { .. }
+            | Self::SkillNotFound(_)
+            | Self::SkillNameConflict { .. }
+            | Self::InvalidSkill { .. }
+            | Self::McpServerNotFound(_)
+            | Self::McpServerNameConflict { .. }
+            | Self::InvalidMcpServer { .. }
+            | Self::McpServerNotConnected(_)
+            | Self::McpServerConfigChanged(_)
+            | Self::McpServerNotBound(_)
+            | Self::McpToolOutsideBindingCeiling { .. }
+            | Self::TenantNotFound(_)
+            | Self::RepositoryNotFound(_)
+            | Self::ForgeConnectionNotFound(_)
+            | Self::RepositoryConflict { .. }
+            | Self::InvalidRepositoryRequest { .. }
+            | Self::Decode { .. } => false,
+        }
+    }
+}
+
 impl From<ParseEnumError> for StoreError {
     fn from(err: ParseEnumError) -> Self {
         Self::Decode {

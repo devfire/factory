@@ -67,7 +67,7 @@ fn retryable(message: String) -> HarnessError {
     })
 }
 fn store_err(err: &StoreError, ctx: &str) -> HarnessError {
-    if matches!(err, StoreError::Backend { .. }) {
+    if err.is_transient() {
         retryable(format!("{ctx}: {err}"))
     } else {
         non_retryable(format!("{ctx}: {err}"))

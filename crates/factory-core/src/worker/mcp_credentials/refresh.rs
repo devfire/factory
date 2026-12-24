@@ -164,7 +164,7 @@ impl LeasedRefresh<'_> {
                 })
             });
             let err = match result {
-                Err(err @ StoreError::Backend { .. }) => err,
+                Err(err) if err.is_transient() => err,
                 done => return done,
             };
             let delay = COMMIT_RETRY.next_delay(attempt);

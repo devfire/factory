@@ -318,8 +318,9 @@ async fn verify_approval_binding(
             })
         })?;
     let binding: ApprovalBinding =
-        serde_json::from_value(binding_val).map_err(|e| StoreError::Backend {
-            message: format!("invalid approval binding json: {e}"),
+        serde_json::from_value(binding_val).map_err(|e| StoreError::Decode {
+            entity: "approval_binding",
+            message: e.to_string(),
             source: Some(Box::new(e)),
         })?;
 

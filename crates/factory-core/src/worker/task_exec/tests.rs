@@ -2,7 +2,9 @@ use super::*;
 use crate::ids::{AttemptId, LeaseEpoch, TaskId};
 use crate::model::TaskAttempt;
 use crate::model::{NetworkAccess, OutputByteLimit, WorkspaceMode};
-use crate::ports::{HarnessRunner, SkillStore};
+use crate::ports::{
+    HarnessRunner, RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SkillStore,
+};
 use crate::skill::ResolvedSkillRef;
 use crate::skill::{Skill, SkillId, SkillSnapshotEntry};
 use crate::test_support::{
@@ -35,7 +37,8 @@ impl StubRunWorkerStore for RecordingStore {
 }
 
 struct FakeSkillStore {
-    snapshot: Vec<SkillSnapshotEntry>,
+    /// `None` makes every load fail with a transient backend error.
+    snapshot: Option<Vec<SkillSnapshotEntry>>,
 }
 
 #[async_trait]
@@ -84,7 +87,7 @@ impl SkillStore for FakeSkillStore {
         _: uuid::Uuid,
         _: crate::ids::RunId,
     ) -> Result<Vec<SkillSnapshotEntry>, StoreError> {
-        Ok(self.snapshot.clone())
+        self.snapshot.clone().ok_or_else(db_blip)
     }
 }
 
@@ -145,8 +148,8 @@ fn omp_request(skills: Option<Vec<String>>) -> crate::model::HarnessRequest {
     }
 }
 
-fn test_deps(
-    store: Arc<RecordingStore>,
+fn test_deps<S: RunWorkerStore + RunQueryStore>(
+    store: Arc<S>,
     skills: Option<Arc<dyn SkillStore>>,
 ) -> (WorkerDeps, ClaimedTask, TaskAttempt) {
     let now = Utc::now();
@@ -184,7 +187,7 @@ async fn explicit_skills_resolve_materialize_and_record() {
         recorded: Mutex::new(Vec::new()),
     });
     let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore {
-        snapshot: vec![snapshot_entry("alpha"), snapshot_entry("beta")],
+        snapshot: Some(vec![snapshot_entry("alpha"), snapshot_entry("beta")]),
     });
     let (deps, claimed, attempt) = test_deps(store.clone(), Some(skill_store));
     let mut req = omp_request(Some(vec!["beta".to_owned()]));
@@ -208,7 +211,7 @@ async fn missing_snapshot_skill_fails_closed_without_recording() {
         recorded: Mutex::new(Vec::new()),
     });
     let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore {
-        snapshot: vec![snapshot_entry("alpha")],
+        snapshot: Some(vec![snapshot_entry("alpha")]),
     });
     let (deps, claimed, attempt) = test_deps(store.clone(), Some(skill_store));
     let mut req = omp_request(Some(vec!["nope".to_owned()]));
@@ -238,7 +241,7 @@ async fn omitted_skills_mount_whole_snapshot() {
         recorded: Mutex::new(Vec::new()),
     });
     let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore {
-        snapshot: vec![snapshot_entry("alpha"), snapshot_entry("beta")],
+        snapshot: Some(vec![snapshot_entry("alpha"), snapshot_entry("beta")]),
     });
     let (deps, claimed, attempt) = test_deps(store.clone(), Some(skill_store));
     let mut req = omp_request(None);
@@ -246,6 +249,115 @@ async fn omitted_skills_mount_whole_snapshot() {
     assert!(err.is_none());
     assert_eq!(req.skills.len(), 2);
     assert_eq!(store.recorded.lock().unwrap()[0].len(), 2);
+}
+
+fn db_blip() -> StoreError {
+    StoreError::Backend {
+        message: "db blip".to_owned(),
+        source: None,
+    }
+}
+
+/// Accepts only a scheduled retry: failing the task is not stubbed.
+struct BlipStore {
+    attempt_start_fails: bool,
+    retries: Mutex<Vec<String>>,
+}
+
+impl StubRunQueryStore for BlipStore {}
+
+#[async_trait]
+impl StubRunWorkerStore for BlipStore {
+    async fn record_attempt_started(
+        &self,
+        task_id: TaskId,
+        _: &crate::ids::WorkerId,
+        _: LeaseEpoch,
+        external_id: &ExternalExecutionId,
+        started_at: DateTime<Utc>,
+    ) -> Result<TaskAttempt, StoreError> {
+        if self.attempt_start_fails {
+            return Err(db_blip());
+        }
+        Ok(TaskAttempt {
+            id: AttemptId::new(),
+            task_id,
+            attempt_number: 1,
+            external_execution_id: external_id.clone(),
+            status: AttemptStatus::Running,
+            exit_code: None,
+            cost_usd: None,
+            error_kind: None,
+            started_at,
+            finished_at: None,
+        })
+    }
+
+    async fn record_attempt_spend(
+        &self,
+        _: AttemptId,
+        _: CostUsd,
+        _: &[(uuid::Uuid, CostUsd)],
+        _: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn record_attempt_finished(
+        &self,
+        _: FinishAttemptRequest,
+        _: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn schedule_retry_fenced(
+        &self,
+        retry: ScheduleRetryTransition,
+        _: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.retries.lock().unwrap().push(retry.error_code);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn preflight_blip_retries_tasks_that_require_reconciliation() {
+    for (action, attempt_start_fails, error_code) in [
+        ("kind: git_publish", true, "PrepareFailed"),
+        (
+            "kind: omp_yolo\n      prompt: p\n      model: anthropic/claude-sonnet-4-5",
+            false,
+            "HarnessError",
+        ),
+    ] {
+        let store = Arc::new(BlipStore {
+            attempt_start_fails,
+            retries: Mutex::new(Vec::new()),
+        });
+        let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore { snapshot: None });
+        let (deps, mut claimed, _) = test_deps(store.clone(), Some(skill_store));
+        claimed.task.idempotency_policy = crate::model::IdempotencyPolicy::RequiresReconciliation;
+        let (workflow, _) = dsl_exec::parse_workflow(&format!(
+            "version: \"1\"\nname: t\ndefault_max_output_bytes: 1024\nstart_at: T\nstates:\n  T:\n    type: task\n    action:\n      {action}\n    end: true\n"
+        ))
+        .unwrap();
+        let factory_dsl::StateDef::Task(task_state) = &workflow.states["T"] else {
+            panic!("T is a task state");
+        };
+
+        execute_dsl_task_state(
+            &deps,
+            &claimed,
+            &workflow,
+            task_state,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*store.retries.lock().unwrap(), [error_code], "{action}");
+    }
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::model::{
 use crate::ports::{FinishAttemptRequest, ScheduleRetryTransition};
 use crate::worker::commit::{claimed_fence, fail_claimed};
 use crate::worker::failure_report::FailureEvidence;
-use crate::worker::outcome::{OutcomeContext, TaskFailure, route_task_failure};
+use crate::worker::outcome::{FailureStage, OutcomeContext, TaskFailure, route_task_failure};
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
@@ -18,6 +18,7 @@ pub(super) async fn handle_harness_error(
     claimed: &ClaimedTask,
     ctx: OutcomeContext<'_>,
     attempt: &TaskAttempt,
+    stage: FailureStage,
     herr: HarnessError,
     shutdown_cancelled: bool,
 ) -> Result<(), StoreError> {
@@ -61,10 +62,11 @@ pub(super) async fn handle_harness_error(
         dsl_exec::matching_retry_policy(&ctx.task_state.retry, "HarnessError")
             .unwrap_or_else(|| deps.config.retry_policy.clone())
     });
-    let safe_to_repeat = claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat;
-    let terminal_status = match claimed.task.idempotency_policy {
-        IdempotencyPolicy::SafeToRepeat => TaskStatus::Failed,
-        IdempotencyPolicy::RequiresReconciliation => TaskStatus::OutcomeUnknown,
+    let repeatable = stage.is_repeatable(claimed.task.idempotency_policy);
+    let terminal_status = if repeatable {
+        TaskStatus::Failed
+    } else {
+        TaskStatus::OutcomeUnknown
     };
     let evidence = ctx.effective_command.as_ref().map(|cmd| FailureEvidence {
         exit_code: None,
@@ -77,11 +79,12 @@ pub(super) async fn handle_harness_error(
         claimed,
         &ctx,
         TaskFailure {
+            stage,
             error_code: "HarnessError",
             message: herr.to_string().into(),
             log: None,
             retry_policy,
-            allow_catch: safe_to_repeat,
+            allow_catch: repeatable,
             terminal_status,
             evidence,
         },

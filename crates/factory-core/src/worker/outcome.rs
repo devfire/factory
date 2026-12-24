@@ -34,8 +34,28 @@ pub(super) struct TaskCompletion {
     pub(super) next: NextRunAction,
 }
 
+/// How far an attempt got before it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailureStage {
+    /// The harness was never asked to run, so the task had no side effects.
+    PreFlight,
+    /// The harness was asked to run and may have had side effects.
+    Execution,
+}
+
+impl FailureStage {
+    /// Whether running the task again cannot duplicate a side effect.
+    pub(super) const fn is_repeatable(self, policy: IdempotencyPolicy) -> bool {
+        match (self, policy) {
+            (Self::PreFlight, _) | (Self::Execution, IdempotencyPolicy::SafeToRepeat) => true,
+            (Self::Execution, IdempotencyPolicy::RequiresReconciliation) => false,
+        }
+    }
+}
+
 /// Parameters for routing a task failure through retry → catch → fail.
 pub(super) struct TaskFailure<'a> {
+    pub(super) stage: FailureStage,
     pub(super) error_code: &'a str,
     pub(super) message: FailureMessage,
     /// Full output that `message` could only excerpt.
@@ -47,8 +67,9 @@ pub(super) struct TaskFailure<'a> {
 }
 
 /// Routes a task failure through the 3-stage pipeline:
-/// 1. Retry if `SafeToRepeat`, a `retry_policy` is present, attempts remain, and
-///    `next_run_at` fits before `wall_clock_deadline_at`.
+/// 1. Retry if the failure `stage` makes the task repeatable, a `retry_policy` is
+///    present, attempts remain, and `next_run_at` fits before
+///    `wall_clock_deadline_at`.
 /// 2. Catch if `allow_catch` and a matching DSL `Catch` rule exists.
 /// 3. Fail with `terminal_status`.
 pub(super) async fn route_task_failure(
@@ -57,7 +78,7 @@ pub(super) async fn route_task_failure(
     ctx: &OutcomeContext<'_>,
     failure: TaskFailure<'_>,
 ) -> Result<(), StoreError> {
-    if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
+    if failure.stage.is_repeatable(claimed.task.idempotency_policy)
         && let Some(policy) = failure.retry_policy
         && ctx.attempt_number < policy.max_attempts
     {
@@ -183,6 +204,7 @@ pub(super) async fn handle_task_outcome(
             claimed,
             &ctx,
             TaskFailure {
+                stage: FailureStage::Execution,
                 error_code,
                 message,
                 log,
