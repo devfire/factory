@@ -21,8 +21,21 @@ pub use runner::BubblewrapRunner;
 pub(crate) use command::{SandboxPaths, build_bwrap_command};
 
 use factory_core::error::{HarnessError, HarnessErrorKind};
+use nix::sys::memfd::{MFdFlags, memfd_create};
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::{Seek as _, Write as _};
+use std::os::fd::OwnedFd;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+/// An anonymous in-memory file holding `bytes`, positioned at its start.
+fn memfd(name: &CStr, bytes: &[u8]) -> std::io::Result<OwnedFd> {
+    let mut file = File::from(memfd_create(name, MFdFlags::MFD_CLOEXEC)?);
+    file.write_all(bytes)?;
+    file.rewind()?;
+    Ok(file.into())
+}
 
 pub(super) fn launch_err(message: impl Into<String>, retryable: bool) -> HarnessError {
     HarnessError::new(HarnessErrorKind::LaunchFailed {

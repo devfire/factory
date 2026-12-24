@@ -6,7 +6,9 @@ use super::{
 };
 use crate::omp::build_omp_yolo_argv;
 use factory_core::error::HarnessError;
-use factory_core::model::{HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode};
+use factory_core::model::{
+    HarnessCommand, HarnessRequest, NetworkAccess, OutputByteLimit, WorkspaceMode,
+};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -235,9 +237,17 @@ pub(super) fn apply_proxy_bwrap_args(
     }
 }
 
+/// What to run inside the sandbox.
+pub(super) struct SandboxCommand<'a> {
+    pub(super) argv: Vec<String>,
+    /// Content that must stay out of the host-visible `argv`.
+    pub(super) stdin: Option<&'a str>,
+    pub(super) max_output_bytes: OutputByteLimit,
+}
+
 pub(super) fn resolve_sandbox_command(
     req: &HarnessRequest,
-) -> Result<(Vec<String>, factory_core::model::OutputByteLimit), HarnessError> {
+) -> Result<SandboxCommand<'_>, HarnessError> {
     match &req.command {
         HarnessCommand::OmpYolo {
             prompt,
@@ -247,10 +257,9 @@ pub(super) fn resolve_sandbox_command(
             output_schema,
             max_output_bytes,
             ..
-        } => Ok((
-            build_omp_yolo_argv(
+        } => Ok(SandboxCommand {
+            argv: build_omp_yolo_argv(
                 OMP_SANDBOX_PATH,
-                prompt,
                 model,
                 *max_cost_usd,
                 *max_time,
@@ -264,8 +273,9 @@ pub(super) fn resolve_sandbox_command(
                     .map(|s| s.name.clone())
                     .collect::<Vec<_>>(),
             ),
-            *max_output_bytes,
-        )),
+            stdin: Some(prompt),
+            max_output_bytes: *max_output_bytes,
+        }),
         HarnessCommand::Command {
             argv,
             env,
@@ -275,7 +285,11 @@ pub(super) fn resolve_sandbox_command(
                 return Err(launch_err("empty command argv", false));
             }
             crate::bwrap_env::validate_runtime_env(env).map_err(|msg| launch_err(msg, false))?;
-            Ok((argv.clone(), *max_output_bytes))
+            Ok(SandboxCommand {
+                argv: argv.clone(),
+                stdin: None,
+                max_output_bytes: *max_output_bytes,
+            })
         }
         HarnessCommand::GitPublish => Err(launch_err(
             "git_publish must execute host-side, not inside sandbox",

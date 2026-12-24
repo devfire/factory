@@ -1,11 +1,11 @@
 use super::capture::{StdoutMode, run_bwrap_and_capture};
-use super::command::{SandboxPaths, build_bwrap_command, resolve_sandbox_command};
+use super::command::{SandboxCommand, SandboxPaths, build_bwrap_command, resolve_sandbox_command};
 use super::config::BubblewrapConfig;
 use super::outcome::{PostCapture, finish_after_capture, with_grant_spend};
 use super::providers::push_unique_secrets;
 use super::publish::{Publication, mint_auth, revoke_auth};
 use super::quota::DiskQuotaDirs;
-use super::{cancellable, launch_err, ws_err};
+use super::{cancellable, launch_err, memfd, ws_err};
 use crate::forge::GitAuth;
 use crate::git::{self, RemoteGuard};
 use crate::path::write_input_file;
@@ -129,7 +129,11 @@ impl BubblewrapRunner {
         )
         .await?;
 
-        let (inner_argv, max_output_bytes) = if matches!(req.command, HarnessCommand::GitPublish) {
+        let SandboxCommand {
+            argv,
+            stdin,
+            max_output_bytes,
+        } = if matches!(req.command, HarnessCommand::GitPublish) {
             return self
                 .execute_git_publish(&req, &workspace_dir, deadline, cancel)
                 .await;
@@ -151,7 +155,7 @@ impl BubblewrapRunner {
         let cmd = build_bwrap_command(
             &self.config,
             &req,
-            &inner_argv,
+            &argv,
             SandboxPaths {
                 workspace_dir: &workspace_dir,
                 in_dir: &in_dir,
@@ -165,7 +169,12 @@ impl BubblewrapRunner {
         );
         let limits = self.config.resource_limits;
         let limits_report = scratch_dir.join("limits");
-        let mut cmd = limits.wrap(cmd, &limits_report);
+        let mut cmd = limits.wrap(cmd, &limits_report, &req.task_id.to_string());
+        if let Some(stdin) = stdin {
+            let stdin = memfd(c"factory-stdin", stdin.as_bytes())
+                .map_err(|e| launch_err(format!("failed to stage sandbox stdin: {e}"), true))?;
+            cmd.stdin(stdin);
+        }
         self.config.hardening.attach_filter(&mut cmd)?;
 
         let captured = run_bwrap_and_capture(

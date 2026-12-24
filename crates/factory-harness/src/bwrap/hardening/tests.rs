@@ -33,7 +33,7 @@ async fn sandboxed(binds: &[(&Path, &str)], script: &str, filter: Option<&[u8]>)
     );
     cmd.args(["--", "/bin/sh", "-euc", script])
         .stdin(Stdio::null());
-    let mut cmd = limits.wrap(cmd, &report.path().join("limits"));
+    let mut cmd = limits.wrap(cmd, &report.path().join("limits"), "test");
     match filter {
         Some(filter) => attach_fd(&mut cmd, filter).unwrap(),
         None => SandboxHardening::Enforced.attach_filter(&mut cmd).unwrap(),

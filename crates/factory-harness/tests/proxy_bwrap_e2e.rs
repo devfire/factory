@@ -11,12 +11,14 @@ use factory_harness::proxy::{EgressHost, Provider, ProviderConfig};
 use factory_harness::{BubblewrapConfig, BubblewrapRunner};
 use secrecy::SecretString;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use wiremock::matchers::{header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const REAL_KEY: &str = "sk-ant-real-canary-key-0000000002";
 
@@ -72,6 +74,22 @@ fn make_repo() -> tempfile::TempDir {
     dir
 }
 
+/// Whether any process on the host has `needle` in its command line.
+fn on_a_command_line(needle: &str) -> bool {
+    std::fs::read_dir("/proc")
+        .unwrap_or_else(|e| panic!("read /proc: {e}"))
+        .filter_map(|entry| std::fs::read(entry.ok()?.path().join("cmdline")).ok())
+        .any(|cmdline| String::from_utf8_lossy(&cmdline).contains(needle))
+}
+
+fn user_journal() -> String {
+    let output = std::process::Command::new("journalctl")
+        .args(["--user", "--since=-10min", "--output=export"])
+        .output()
+        .unwrap_or_else(|e| panic!("journalctl: {e}"));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 fn test_output_limit() -> factory_core::model::OutputByteLimit {
     factory_core::model::OutputByteLimit::try_new(4 * 1024 * 1024)
         .unwrap_or_else(|| panic!("4 MiB is a valid output limit"))
@@ -106,15 +124,23 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
 // Cohesive end-to-end sandbox scenario; splitting it would fragment the single fixture flow.
 #[allow(clippy::too_many_lines)]
 async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
+    // Unique per run, so that an earlier run's journal cannot match.
+    let prompt = format!("say hi {}", RunId::new());
+    let prompt_in_argv = Arc::new(AtomicBool::new(false));
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .and(header("x-api-key", REAL_KEY))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(ANTHROPIC_SSE),
-        )
+        .respond_with({
+            // `omp` is running while it waits for this response.
+            let (prompt, prompt_in_argv) = (prompt.clone(), Arc::clone(&prompt_in_argv));
+            move |_: &Request| {
+                prompt_in_argv.store(on_a_command_line(&prompt), Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(ANTHROPIC_SSE)
+            }
+        })
         .expect(1)
         .mount(&upstream)
         .await;
@@ -154,7 +180,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             request(
                 repo.path(),
                 HarnessCommand::OmpYolo {
-                    prompt: "say hi".to_owned(),
+                    prompt: prompt.clone(),
                     model: "anthropic/claude-sonnet-4-5".to_owned(),
                     llm_provider_ref: None,
                     mcp_servers: Vec::new(),
@@ -179,6 +205,18 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
     );
     assert!(!outcome.stdout.contains(REAL_KEY));
     assert!(!outcome.stderr.contains(REAL_KEY));
+
+    // The prompt reaches the model, but neither `ps` nor the host journal.
+    let requests = upstream.received_requests().await.unwrap_or_default();
+    assert!(
+        requests
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains(&prompt))
+    );
+    assert!(!prompt_in_argv.load(Ordering::SeqCst), "prompt in argv");
+    let journal = user_journal();
+    assert!(journal.contains("factory-sandbox-"), "scope not in journal");
+    assert!(!journal.contains(&prompt), "prompt in the host journal");
 
     // A network-enabled Command state must see no credential material.
     let outcome = runner

@@ -62,8 +62,9 @@ impl Default for SandboxLimits {
 impl SandboxLimits {
     /// Wraps `inner` (program and arguments only) in a limited scope. The
     /// supervisor writes its findings to `report`, a host path that must not
-    /// be visible inside the sandbox.
-    pub(super) fn wrap(self, inner: Command, report: &Path) -> Command {
+    /// be visible inside the sandbox. `name` identifies the scope in the host
+    /// journal, so it must not carry tenant content.
+    pub(super) fn wrap(self, inner: Command, report: &Path, name: &str) -> Command {
         let Self::Enforced {
             memory_max_bytes,
             pids_max,
@@ -83,6 +84,9 @@ impl SandboxLimits {
         // `--expand-environment=no` (systemd 254+): `$` in argv stays literal.
         cmd.args(["--user", "--scope", "--quiet", "--collect"])
             .arg("--expand-environment=no")
+            // The default description is the whole command line, which systemd
+            // writes to the host journal.
+            .arg(format!("--description=factory-sandbox-{name}"))
             .arg(format!("--property=MemoryMax={memory_max_bytes}"))
             .arg("--property=MemorySwapMax=0")
             .arg(format!("--property=TasksMax={pids_max}"))
@@ -156,7 +160,7 @@ impl SandboxLimits {
         let dir = tempfile::tempdir()
             .map_err(|e| launch_err(format!("failed to create probe dir: {e}"), true))?;
         let report = dir.path().join("limits");
-        let mut cmd = self.wrap(Command::new("/bin/true"), &report);
+        let mut cmd = self.wrap(Command::new("/bin/true"), &report, "probe");
         let output = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
             .await
             .map_err(|_| launch_err("sandbox resource limit probe timed out", true))?
@@ -198,7 +202,7 @@ mod tests {
             let report = dir.path().join(expected);
             let mut inner = Command::new("/bin/sh");
             inner.args(["-c", script]);
-            let out = limits.wrap(inner, &report).output().await.unwrap();
+            let out = limits.wrap(inner, &report, "test").output().await.unwrap();
             let code = out.status.code().unwrap_or(1);
             let err = limits.check(&report, code, "").unwrap_err();
             assert!(

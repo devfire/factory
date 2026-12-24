@@ -7,11 +7,13 @@ use std::time::Duration;
 /// Always passes `--no-skills` to disable workspace/implicit skill
 /// discovery, followed by one `--skill <path>` per explicitly mounted
 /// tenant skill.
+///
+/// The prompt is not an argument: argv is readable by every user of the
+/// worker host, so `omp -p` reads the prompt from stdin instead.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn build_omp_yolo_argv(
     omp_sandbox_path: &str,
-    prompt: &str,
     model: &str,
     max_cost_usd: CostUsd,
     max_time: Duration,
@@ -44,8 +46,6 @@ pub fn build_omp_yolo_argv(
         argv.push(format!("--output-schema={schema}"));
         argv.push("--output-schema-mode=strict".to_owned());
     }
-    argv.push("--".to_owned());
-    argv.push(prompt.to_owned());
     argv
 }
 
@@ -355,24 +355,6 @@ fn extract_cost(val: &serde_json::Value) -> Option<CostUsd> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn omp_argv_places_separator_before_prompt() {
-        let argv = build_omp_yolo_argv(
-            "/opt/factory/bin/omp",
-            "--sneaky-flag-looking-prompt",
-            "sonnet",
-            CostUsd::from_usd_whole(5),
-            Duration::from_secs(300),
-            None,
-            &[],
-            &[],
-        );
-        let sep_pos = argv.iter().position(|a| a == "--").unwrap();
-        assert_eq!(argv[sep_pos + 1], "--sneaky-flag-looking-prompt");
-        assert!(argv.contains(&"--approval-mode=yolo".to_owned()));
-        assert!(argv.contains(&"--mode=json".to_owned()));
-    }
 
     #[test]
     fn parse_omp_jsonl_extracts_cost() {

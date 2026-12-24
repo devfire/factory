@@ -4,13 +4,10 @@
 
 use super::command::{apply_base_bwrap_mounts, apply_sandbox_base_args};
 use super::limits::SandboxLimits;
-use super::{launch_err, seccomp};
+use super::{launch_err, memfd, seccomp};
 use command_fds::{CommandFdExt as _, FdMapping};
 use factory_core::error::HarnessError;
-use nix::sys::memfd::{MFdFlags, memfd_create};
-use std::fs::File;
-use std::io::{Seek as _, Write as _};
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -86,7 +83,7 @@ impl SandboxHardening {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut cmd = limits.wrap(cmd, &dir.path().join("limits"));
+        let mut cmd = limits.wrap(cmd, &dir.path().join("limits"), "probe");
         self.attach_filter(&mut cmd)?;
         let output = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
             .await
@@ -110,14 +107,8 @@ impl SandboxHardening {
 /// Maps a fresh in-memory copy of `filter` to [`FILTER_FD`]: `bwrap` consumes
 /// the descriptor, so every spawn needs its own.
 fn attach_fd(cmd: &mut Command, filter: &[u8]) -> Result<(), HarnessError> {
-    let memfd = || -> std::io::Result<OwnedFd> {
-        let mut file = File::from(memfd_create(c"factory-seccomp", MFdFlags::MFD_CLOEXEC)?);
-        file.write_all(filter)?;
-        file.rewind()?;
-        Ok(file.into())
-    };
-    let parent_fd =
-        memfd().map_err(|e| launch_err(format!("failed to stage seccomp filter: {e}"), true))?;
+    let parent_fd = memfd(c"factory-seccomp", filter)
+        .map_err(|e| launch_err(format!("failed to stage seccomp filter: {e}"), true))?;
     cmd.fd_mappings(vec![FdMapping {
         parent_fd,
         child_fd: FILTER_FD,
