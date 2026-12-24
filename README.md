@@ -38,7 +38,7 @@ Quite a few human-supplied decisions / constraints went into this:
 - **No secrets in sandboxes.** Agents get short-lived, task-scoped proxy tokens.
 - **Locked-down sandboxes.** No direct network access and host tools are denied by default.
 - **Workflows in YAML.** with retries, review loops and human approvals. Basically, DAGs in YAML.
-- **API first.** The UI is a thin layer on top of the APIs, so everything is fully programmable.
+- **API first.** The UI is a thin layer on top of the APIs, so everything is fully programmable. `/v1` and the Web UI call the same services (`factory_api::services`), so they share tenant scoping, RBAC, input limits and error bodies.
 - **MOAR COOL STUFF**. Too numerous to list but *trust me*.
 
 # Quickstart

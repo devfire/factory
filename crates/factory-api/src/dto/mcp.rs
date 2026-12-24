@@ -1,19 +1,15 @@
 //! Wire DTOs for MCP server admin + workflow binding endpoints. Metadata only — no secrets.
 
 use chrono::{DateTime, Utc};
-use factory_core::mcp::{
-    MAX_MCP_SERVERS_PER_SET, McpEndpointUrl, McpOAuthMetadata, McpServerId, McpServerName,
-    McpServerPatch, McpServerRecord, NewMcpServer, WorkflowMcpBinding, validate_allowed_tools,
-};
+use factory_core::mcp::{McpOAuthMetadata, McpServerId, McpServerRecord, WorkflowMcpBinding};
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{McpAuthModeDto, McpAuthStatusDto, McpTransportDto, schema};
-use crate::error::ApiError;
+use crate::services::mcp_servers::{McpServerChanges, McpServerDraft};
 
-/// Longest `oauth_scopes` or `oauth_client_profile` accepted.
-pub const MAX_MCP_OAUTH_FIELD_BYTES: usize = 2048;
+pub use crate::services::mcp_servers::MAX_MCP_OAUTH_FIELD_BYTES;
 
 // Serde patch pattern: outer `None` = absent, `Some(None)` = explicit null clear.
 #[allow(clippy::option_option)]
@@ -133,22 +129,16 @@ pub struct CreateMcpServerRequest {
     #[schema(max_length = 2048)]
     pub oauth_client_profile: Option<String>,
 }
-impl CreateMcpServerRequest {
-    /// Converts this request into a validated domain value.
-    ///
-    /// # Errors
-    /// Returns [`ApiError`] (`422`) when any field fails validation.
-    pub fn into_domain(self) -> Result<NewMcpServer, ApiError> {
-        Ok(NewMcpServer {
-            id: McpServerId::new(),
-            name: parse_name(&self.name)?,
-            transport: self.transport.into(),
-            endpoint_url: McpEndpointUrl::parse(&self.endpoint_url)
-                .map_err(|e| ApiError::unprocessable(e.to_string()))?,
-            auth_mode: self.auth_mode.into(),
-            oauth_scopes: clean_opt(self.oauth_scopes, "oauth_scopes")?,
-            oauth_client_profile: clean_opt(self.oauth_client_profile, "oauth_client_profile")?,
-        })
+impl From<CreateMcpServerRequest> for McpServerDraft {
+    fn from(body: CreateMcpServerRequest) -> Self {
+        Self {
+            name: body.name,
+            transport: body.transport.into(),
+            endpoint_url: body.endpoint_url,
+            auth_mode: body.auth_mode.into(),
+            oauth_scopes: body.oauth_scopes,
+            oauth_client_profile: body.oauth_client_profile,
+        }
     }
 }
 
@@ -184,46 +174,16 @@ pub struct PatchMcpServerRequest {
     #[serde(default)]
     pub enabled: Option<bool>,
 }
-impl PatchMcpServerRequest {
-    /// Converts this patch request into a validated domain patch.
-    ///
-    /// # Errors
-    /// Returns [`ApiError`] (`422`) when any present field fails validation.
-    pub fn into_domain(self) -> Result<McpServerPatch, ApiError> {
-        Ok(McpServerPatch {
-            name: self.name.as_deref().map(parse_name).transpose()?,
-            endpoint_url: self
-                .endpoint_url
-                .as_deref()
-                .map(|s| {
-                    McpEndpointUrl::parse(s).map_err(|e| ApiError::unprocessable(e.to_string()))
-                })
-                .transpose()?,
-            transport: self.transport.map(Into::into),
-            oauth_client_profile: match self.oauth_client_profile {
-                Some(v) => Some(clean_opt(v, "oauth_client_profile")?),
-                None => None,
-            },
-            oauth_scopes: match self.oauth_scopes {
-                Some(v) => Some(clean_opt(v, "oauth_scopes")?),
-                None => None,
-            },
-            enabled: self.enabled,
-        })
-    }
-}
-
-fn parse_name(s: &str) -> Result<McpServerName, ApiError> {
-    McpServerName::parse(s).map_err(|e| ApiError::unprocessable(e.to_string()))
-}
-fn clean_opt(v: Option<String>, field: &str) -> Result<Option<String>, ApiError> {
-    match v {
-        None => Ok(None),
-        Some(s) if s.trim().is_empty() => Ok(None),
-        Some(s) if s.contains('\0') || s.len() > MAX_MCP_OAUTH_FIELD_BYTES => {
-            Err(ApiError::unprocessable(format!("{field} invalid")))
+impl From<PatchMcpServerRequest> for McpServerChanges {
+    fn from(body: PatchMcpServerRequest) -> Self {
+        Self {
+            name: body.name,
+            endpoint_url: body.endpoint_url,
+            transport: body.transport.map(Into::into),
+            oauth_client_profile: body.oauth_client_profile,
+            oauth_scopes: body.oauth_scopes,
+            enabled: body.enabled,
         }
-        Some(s) => Ok(Some(s)),
     }
 }
 
@@ -269,17 +229,6 @@ pub struct BindMcpServerRequest {
     #[schema(schema_with = schema::allowed_tools)]
     pub allowed_tools: Option<Vec<String>>,
 }
-impl BindMcpServerRequest {
-    /// Validates the `allowed_tools` ceiling for this binding.
-    ///
-    /// # Errors
-    /// Returns [`ApiError`] (`422`) when `allowed_tools` is invalid.
-    pub fn validate(&self) -> Result<(), ApiError> {
-        validate_allowed_tools(self.allowed_tools.as_deref())
-            .map_err(|e| ApiError::unprocessable(e.to_string()))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpBindingInput {
@@ -295,27 +244,6 @@ pub struct ReplaceWorkflowMcpBindingsRequest {
     pub bindings: Vec<McpBindingInput>,
 }
 impl ReplaceWorkflowMcpBindingsRequest {
-    /// Validates binding count, uniqueness, and `allowed_tools` ceilings.
-    ///
-    /// # Errors
-    /// Returns [`ApiError`] (`422`) when there are too many bindings, a
-    /// duplicate `mcp_server_id`, or an invalid `allowed_tools` value.
-    pub fn validate(&self) -> Result<(), ApiError> {
-        if self.bindings.len() > MAX_MCP_SERVERS_PER_SET {
-            return Err(ApiError::unprocessable("too many MCP bindings"));
-        }
-        let mut seen = std::collections::HashSet::new();
-        for b in &self.bindings {
-            if !seen.insert(b.mcp_server_id) {
-                return Err(ApiError::unprocessable(
-                    "duplicate mcp_server_id in bindings",
-                ));
-            }
-            validate_allowed_tools(b.allowed_tools.as_deref())
-                .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-        }
-        Ok(())
-    }
     #[must_use]
     pub fn into_domain(&self, workflow_id: Uuid) -> Vec<WorkflowMcpBinding> {
         self.bindings

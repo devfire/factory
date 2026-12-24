@@ -9,11 +9,10 @@ use factory_api::dto::{
     WorkflowDetailResponse, WorkflowLayoutDto, WorkflowRevisionResponse,
 };
 use factory_api::error::ApiError;
-use factory_api::handlers::ApiJson;
-use factory_core::error::StoreError;
+use factory_api::handlers::{ApiJson, idempotency_key};
 use factory_core::identity::AuthContext;
-use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
-use factory_core::mcp::{McpServerRecord, WorkflowMcpBinding};
+use factory_core::ids::{Sha256Hex, WorkflowId};
+use factory_core::mcp::{McpServerId, McpServerRecord, WorkflowMcpBinding};
 use factory_core::model::{
     IdempotentOutcome, RunSummary, Workflow, WorkflowDetail, WorkflowRevision, WorkflowRun,
 };
@@ -22,7 +21,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::common::{
-    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, fmt_ts, internal_error, render_html, require_csrf, store_err,
+    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, fmt_ts, internal_error, render_html, require_csrf,
 };
 use super::rows::RunRow;
 use super::states::{WorkflowStateRow, state_rows};
@@ -225,40 +224,19 @@ pub struct ArchiveWorkflowForm {
     csrf_token: String,
 }
 
-fn idem_key(headers: &HeaderMap) -> Result<IdempotencyKey, ApiError> {
-    match headers.get("idempotency-key") {
-        Some(raw) => raw
-            .to_str()
-            .ok()
-            .and_then(|s| IdempotencyKey::parse(s).ok())
-            .ok_or_else(|| ApiError::bad_request("invalid Idempotency-Key header")),
-        None => IdempotencyKey::parse(&format!("ui-wf-{}", Uuid::new_v4()))
-            .map_err(|_| internal_error("failed to generate idempotency key")),
-    }
-}
-
 async fn load_revision(
     state: &WebState,
     auth: &AuthContext,
     wf_id: WorkflowId,
     req: Option<u32>,
 ) -> Result<(WorkflowDetail, WorkflowRevision), ApiError> {
-    let detail = state
-        .api
-        .workflow_store
-        .get_workflow(auth, wf_id)
-        .await
-        .map_err(store_err)?;
+    let workflows = state.api.workflows();
+    let detail = workflows.get(auth, wf_id).await?;
     let rev = match req {
         None => detail.revision.clone(),
         Some(0) => return Err(ApiError::not_found("workflow revision not found")),
         Some(n) if n == detail.revision.revision => detail.revision.clone(),
-        Some(n) => state
-            .api
-            .workflow_store
-            .get_workflow_revision(auth, wf_id, n)
-            .await
-            .map_err(store_err)?,
+        Some(n) => workflows.revision(auth, wf_id, n).await?,
     };
     Ok((detail, rev))
 }
@@ -272,15 +250,12 @@ async fn load_snapshot(
     limit: u32,
 ) -> Result<(WorkflowRun, Vec<RunSummary>), ApiError> {
     let sha = Sha256Hex::parse(raw).map_err(|_| ApiError::not_found("snapshot not found"))?;
-    let store = &state.api.run_store;
-    let runs = store
-        .list_runs_by_workflow_sha(auth, &sha, limit)
-        .await
-        .map_err(store_err)?;
+    let service = state.api.runs();
+    let runs = service.list_by_workflow_sha(auth, &sha, limit).await?;
     let Some(latest) = runs.first() else {
         return Err(ApiError::not_found("snapshot not found"));
     };
-    let run = store.get_run(auth, latest.id).await.map_err(store_err)?;
+    let run = service.get(auth, latest.id).await?;
     Ok((run, runs))
 }
 
@@ -322,10 +297,9 @@ pub async fn workflows(
 ) -> Result<Response, ApiError> {
     let saved = state
         .api
-        .workflow_store
-        .list_workflows(&auth, None, MAX_WORKFLOWS_LIST_LIMIT)
-        .await
-        .map_err(store_err)?
+        .workflows()
+        .list(&auth, None, MAX_WORKFLOWS_LIST_LIMIT)
+        .await?
         .into_iter()
         .map(|w| SavedRow {
             id: w.id.to_string(),
@@ -336,12 +310,7 @@ pub async fn workflows(
             updated: fmt_ts(w.updated_at),
         })
         .collect();
-    let runs = state
-        .api
-        .run_store
-        .list_runs(&auth, MAX_UI_WORKFLOW_RUNS)
-        .await
-        .map_err(store_err)?;
+    let runs = state.api.runs().list(&auth, MAX_UI_WORKFLOW_RUNS).await?;
     let (mut snapshots, mut by_sha): (Vec<SnapshotRow>, HashMap<String, usize>) =
         (Vec::new(), HashMap::new());
     for run in runs.into_iter().filter(|r| r.workflow_id.is_none()) {
@@ -390,15 +359,12 @@ async fn load_mcp(
     auth: &AuthContext,
     workflow_id: Option<Uuid>,
 ) -> Result<(Vec<WorkflowMcpBinding>, Vec<McpServerRecord>), ApiError> {
-    let store = &state.api.mcp_store;
+    let service = state.api.mcp_servers();
     let bindings = match workflow_id {
-        Some(id) => store
-            .list_workflow_mcp_bindings(auth, id)
-            .await
-            .map_err(store_err)?,
+        Some(id) => service.workflow_bindings(auth, id).await?,
         None => Vec::new(),
     };
-    let servers = store.list_mcp_servers(auth).await.map_err(store_err)?;
+    let servers = service.list(auth).await?;
     Ok((bindings, servers))
 }
 
@@ -464,20 +430,16 @@ pub struct UnbindMcpForm {
     csrf_token: String,
 }
 
-fn parse_allowed_tools(raw: Option<&str>) -> Result<Option<Vec<String>>, ApiError> {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let tools: Vec<String> = raw
-        .split(',')
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if tools.is_empty() {
-        return Ok(None);
-    }
-    factory_core::mcp::validate_binding_ceiling(Some(&tools)).map_err(store_err)?;
-    Ok(Some(tools))
+/// Splits the form's comma-separated ceiling. A blank field means all tools;
+/// anything else is a list, which the service rejects if it names none.
+fn parse_allowed_tools(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(
+        raw.split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
 }
 
 /// `POST /ui/workflows/{workflow_id}/mcp-servers/{server_id}/bind` (admin)
@@ -493,21 +455,16 @@ pub async fn bind_workflow_mcp(
     Form(form): Form<BindMcpForm>,
 ) -> Result<Redirect, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    auth.require_admin("binding MCP servers to workflows")
-        .map_err(store_err)?;
-    let tools = parse_allowed_tools(form.allowed_tools.as_deref())?;
     state
         .api
-        .mcp_store
-        .bind_workflow_mcp_server(
+        .mcp_servers()
+        .bind_workflow(
             &auth,
             workflow_id,
-            factory_core::mcp::McpServerId(server_id),
-            tools,
-            state.api.clock.now(),
+            McpServerId(server_id),
+            parse_allowed_tools(form.allowed_tools.as_deref()),
         )
-        .await
-        .map_err(store_err)?;
+        .await?;
     Ok(Redirect::to(&format!("/ui/workflows/{workflow_id}")))
 }
 
@@ -524,19 +481,11 @@ pub async fn unbind_workflow_mcp(
     Form(form): Form<UnbindMcpForm>,
 ) -> Result<Redirect, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    auth.require_admin("binding MCP servers to workflows")
-        .map_err(store_err)?;
     state
         .api
-        .mcp_store
-        .unbind_workflow_mcp_server(
-            &auth,
-            workflow_id,
-            factory_core::mcp::McpServerId(server_id),
-            state.api.clock.now(),
-        )
-        .await
-        .map_err(store_err)?;
+        .mcp_servers()
+        .unbind_workflow(&auth, workflow_id, McpServerId(server_id))
+        .await?;
     Ok(Redirect::to(&format!("/ui/workflows/{workflow_id}")))
 }
 /// `GET /ui/workflows/{workflow_id}?revision=N` — saved workflow detail & revision history.
@@ -555,10 +504,9 @@ pub async fn workflow_detail(
     let (detail, rev) = load_revision(&state, &auth, wf_id, query.revision).await?;
     let revisions = state
         .api
-        .workflow_store
-        .list_workflow_revisions(&auth, wf_id, MAX_WORKFLOWS_LIST_LIMIT)
-        .await
-        .map_err(store_err)?
+        .workflows()
+        .revisions(&auth, wf_id, MAX_WORKFLOWS_LIST_LIMIT)
+        .await?
         .into_iter()
         .map(|r| RevisionRow {
             revision: r.revision,
@@ -570,10 +518,9 @@ pub async fn workflow_detail(
         .collect();
     let runs = state
         .api
-        .workflow_store
-        .list_runs_for_workflow(&auth, wf_id, MAX_UI_RUNS)
-        .await
-        .map_err(store_err)?
+        .workflows()
+        .runs(&auth, wf_id, MAX_UI_RUNS)
+        .await?
         .iter()
         .map(RunRow::from)
         .collect();
@@ -713,11 +660,24 @@ pub async fn workflow_edit(
     )
 }
 
+fn csrf_header(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-csrf-token").and_then(|v| v.to_str().ok())
+}
+
+fn created_or_replayed<T, R: From<T> + Serialize>(outcome: IdempotentOutcome<T>) -> Response {
+    let (status, value) = match outcome {
+        IdempotentOutcome::Created(v) => (StatusCode::CREATED, v),
+        IdempotentOutcome::Replayed(v) => (StatusCode::OK, v),
+    };
+    (status, Json(R::from(value))).into_response()
+}
+
 /// `POST /ui/workflows` — create a new saved workflow (`r1`).
 ///
 /// # Errors
 ///
-/// Returns `ApiError` on CSRF check, validation, or store failure.
+/// Returns `ApiError` on CSRF check, a missing `Idempotency-Key`, RBAC,
+/// validation, or store failure.
 pub async fn create_workflow(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -725,31 +685,22 @@ pub async fn create_workflow(
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreateWorkflowApiRequest>,
 ) -> Result<Response, ApiError> {
-    require_csrf(
-        &csrf,
-        headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
-    )?;
-    let domain = body
-        .into_domain()
-        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    require_csrf(&csrf, csrf_header(&headers))?;
+    let key = idempotency_key(&headers)?;
     let outcome = state
         .api
-        .workflow_store
-        .create_workflow_idempotent(&auth, &idem_key(&headers)?, &domain, state.api.clock.now())
-        .await
-        .map_err(store_err)?;
-    let (st, d) = match outcome {
-        IdempotentOutcome::Created(d) => (StatusCode::CREATED, d),
-        IdempotentOutcome::Replayed(d) => (StatusCode::OK, d),
-    };
-    Ok((st, Json(WorkflowDetailResponse::from(d))).into_response())
+        .workflows()
+        .create(&auth, &key, body.into())
+        .await?;
+    Ok(created_or_replayed::<_, WorkflowDetailResponse>(outcome))
 }
 
 /// `POST /ui/workflows/{workflow_id}/revisions` — publish `rN+1`.
 ///
 /// # Errors
 ///
-/// Returns `ApiError` on CSRF check, validation, or store failure.
+/// Returns `ApiError` on CSRF check, a missing `Idempotency-Key`, RBAC,
+/// validation, a revision or archive conflict, or store failure.
 pub async fn create_workflow_revision(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -758,29 +709,21 @@ pub async fn create_workflow_revision(
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreateWorkflowRevisionApiRequest>,
 ) -> Result<Response, ApiError> {
-    require_csrf(
-        &csrf,
-        headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
-    )?;
-    let domain = body
-        .into_domain()
-        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    match state.api.workflow_store
-        .create_workflow_revision_idempotent(&auth, WorkflowId::from_uuid(id), &idem_key(&headers)?, &domain, state.api.clock.now()).await
-    {
-        Ok(IdempotentOutcome::Created(r)) => Ok((StatusCode::CREATED, Json(WorkflowRevisionResponse::from(r))).into_response()),
-        Ok(IdempotentOutcome::Replayed(r)) => Ok((StatusCode::OK, Json(WorkflowRevisionResponse::from(r))).into_response()),
-        Err(StoreError::WorkflowRevisionConflict { actual, .. }) => Ok((StatusCode::CONFLICT, Json(json!({ "error": format!("Revision conflict: workflow is now at r{actual}"), "actual_revision": actual }))).into_response()),
-        Err(StoreError::WorkflowArchived(_)) => Ok((StatusCode::CONFLICT, Json(json!({ "error": "Workflow is archived and cannot be modified", "archived": true }))).into_response()),
-        Err(e) => Err(store_err(e)),
-    }
+    require_csrf(&csrf, csrf_header(&headers))?;
+    let key = idempotency_key(&headers)?;
+    let outcome = state
+        .api
+        .workflows()
+        .create_revision(&auth, WorkflowId::from_uuid(id), &key, body.into())
+        .await?;
+    Ok(created_or_replayed::<_, WorkflowRevisionResponse>(outcome))
 }
 
 /// `POST /ui/workflows/{workflow_id}/delete` — archive (soft-delete) workflow → `303` to `/ui/workflows`.
 ///
 /// # Errors
 ///
-/// Returns `ApiError` on CSRF check or store failure.
+/// Returns `ApiError` on CSRF check, RBAC, or store failure.
 pub async fn delete_workflow(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -791,10 +734,9 @@ pub async fn delete_workflow(
     require_csrf(&csrf, Some(&form.csrf_token))?;
     state
         .api
-        .workflow_store
-        .archive_workflow(&auth, WorkflowId::from_uuid(id), state.api.clock.now())
-        .await
-        .map_err(store_err)?;
+        .workflows()
+        .archive(&auth, WorkflowId::from_uuid(id))
+        .await?;
     Ok(Redirect::to("/ui/workflows"))
 }
 

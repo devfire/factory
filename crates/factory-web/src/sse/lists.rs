@@ -44,18 +44,14 @@ async fn drive_runs_stream(mut sse: SseLoop) {
         if !sse.revalidate_if_due().await {
             break;
         }
-        let runs = match sse
-            .run_store
-            .list_run_summaries(&sse.auth, MAX_UI_RUNS)
-            .await
-        {
+        let runs = match sse.runs.list_summaries(&sse.auth, MAX_UI_RUNS).await {
             Ok(runs) => runs,
             Err(err) => {
                 // Keep the stream open and tell the client to back off;
                 // tearing it down would cause an immediate reconnect storm.
                 tracing::warn!(
                     tenant_id = %my_tenant,
-                    error = %err,
+                    error = %err.detail,
                     "sse runs stream list_run_summaries failed"
                 );
                 if !sse.backoff_and_sleep().await {
@@ -137,8 +133,8 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
             break;
         }
         let saved = match sse
-            .workflow_store
-            .list_workflows(&sse.auth, None, MAX_WORKFLOWS_LIST_LIMIT)
+            .workflows
+            .list(&sse.auth, None, MAX_WORKFLOWS_LIST_LIMIT)
             .await
         {
             Ok(saved) => saved,
@@ -147,7 +143,7 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
                 // tearing it down would cause an immediate reconnect storm.
                 tracing::warn!(
                     tenant_id = %my_tenant,
-                    error = %err,
+                    error = %err.detail,
                     "sse workflows stream list_workflows failed"
                 );
                 if !sse.backoff_and_sleep().await {
@@ -163,15 +159,15 @@ async fn drive_workflows_stream(mut sse: SseLoop) {
         // Backoff is only reset after *all* store queries succeed, so a
         // failing snapshot count still escalates the backoff.
         let snapshots_total = match sse
-            .run_store
-            .count_distinct_inline_snapshot_shas(&sse.auth, MAX_UI_WORKFLOW_RUNS)
+            .runs
+            .count_inline_snapshots(&sse.auth, MAX_UI_WORKFLOW_RUNS)
             .await
         {
             Ok(count) => count,
             Err(err) => {
                 tracing::warn!(
                     tenant_id = %my_tenant,
-                    error = %err,
+                    error = %err.detail,
                     "sse workflows stream snapshot count failed"
                 );
                 if !sse.backoff_and_sleep().await {

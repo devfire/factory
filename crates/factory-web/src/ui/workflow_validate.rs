@@ -1,12 +1,15 @@
 //! `POST /ui/workflows/validate` — stateless live validation & AST ↔ YAML
-//! conversion for the workflow editor.
+//! conversion for the workflow editor. The checks are those of
+//! `POST /v1/workflows/validate`; a refused draft is answered with the same
+//! problem details, extended with whatever representation could be derived.
 
 use axum::extract::Extension;
-use axum::http::HeaderMap;
-use axum::response::Json;
-use factory_api::error::ApiError;
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Json, Response};
+use factory_api::error::{ApiError, ProblemDetails, RequestId};
 use factory_api::handlers::ApiJson;
-use factory_dsl::{DslError, WorkflowDef};
+use factory_api::services::workflows::{DraftSource, RejectedDraft, check_draft};
+use factory_dsl::WorkflowDef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,56 +24,50 @@ pub struct UiValidateRequest {
     def: Option<Value>,
 }
 
-/// An invalid draft still reports whatever representation could be derived,
-/// so the editor can keep its canvas and YAML pane in step while the workflow
-/// is half built.
+/// A draft that passed every check.
 #[derive(Serialize)]
-pub struct UiValidateResponse {
+struct ValidDraft {
     valid: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    /// Present whenever the input has the shape of a workflow.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    def: Option<WorkflowDef>,
+    def: WorkflowDef,
     /// YAML generated from a `def` request.
     #[serde(skip_serializing_if = "Option::is_none")]
     yaml: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    canonical_sha256: Option<String>,
+    canonical_sha256: String,
 }
 
-impl UiValidateResponse {
-    fn unreadable(error: String) -> Self {
-        Self {
-            valid: false,
-            error: Some(error),
-            def: None,
-            yaml: None,
-            canonical_sha256: None,
-        }
-    }
+/// Problem details plus the parts of an invalid draft that could be derived,
+/// so the editor can keep its canvas and YAML pane in step while the workflow
+/// is half built.
+#[derive(Serialize)]
+struct InvalidDraft {
+    #[serde(flatten)]
+    problem: ProblemDetails,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    def: Option<WorkflowDef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yaml: Option<String>,
+}
 
-    fn checked(def: WorkflowDef, yaml: Result<Option<String>, DslError>) -> Result<Self, ApiError> {
-        let (yaml, yaml_error) = match yaml {
-            Ok(yaml) => (yaml, None),
-            Err(e) => (None, Some(e)),
-        };
-        let failure = factory_dsl::validate(&def).err().or(yaml_error);
-        let canonical_sha256 = match failure {
-            Some(_) => None,
-            None => Some(
-                factory_dsl::canonical_sha256(&def)
-                    .map_err(|e| ApiError::unprocessable(e.to_string()))?,
-            ),
-        };
-        Ok(Self {
-            valid: failure.is_none(),
-            error: failure.map(|e| e.to_string()),
-            def: Some(def),
-            yaml,
-            canonical_sha256,
-        })
-    }
+fn rejected(draft: RejectedDraft, request_id: Option<String>) -> Response {
+    let RejectedDraft { error, def, yaml } = draft;
+    let status = error.status;
+    let body = InvalidDraft {
+        problem: ProblemDetails {
+            error_type: error.error_type.to_owned(),
+            title: error.title.to_owned(),
+            status: status.as_u16(),
+            detail: error.detail,
+            request_id,
+        },
+        def,
+        yaml,
+    };
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
 }
 
 /// Validates the editor's YAML or definition without storing anything.
@@ -81,30 +78,31 @@ impl UiValidateResponse {
 /// exactly one of `yaml` and `def`.
 pub async fn workflow_validate(
     Extension(csrf): Extension<CsrfToken>,
+    request_id: Option<Extension<RequestId>>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<UiValidateRequest>,
-) -> Result<Json<UiValidateResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     require_csrf(
         &csrf,
         headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
     )?;
-    let response = match (req.yaml, req.def) {
-        (Some(yaml), None) => match factory_dsl::parse_str(&yaml) {
-            Ok(def) => UiValidateResponse::checked(def, Ok(None))?,
-            Err(e) => UiValidateResponse::unreadable(e.to_string()),
-        },
-        (None, Some(value)) => match serde_json::from_value::<WorkflowDef>(value) {
-            Ok(def) => {
-                let yaml = factory_dsl::to_yaml(&def).map(Some);
-                UiValidateResponse::checked(def, yaml)?
-            }
-            Err(e) => UiValidateResponse::unreadable(e.to_string()),
-        },
+    let source = match (req.yaml, req.def) {
+        (Some(yaml), None) => DraftSource::Yaml(yaml),
+        (None, Some(def)) => DraftSource::Definition(def),
         (Some(_), Some(_)) | (None, None) => {
             return Err(ApiError::bad_request(
                 "provide exactly one of `yaml` or `def`",
             ));
         }
     };
-    Ok(Json(response))
+    Ok(match check_draft(source) {
+        Ok(draft) => Json(ValidDraft {
+            valid: true,
+            def: draft.def,
+            yaml: draft.yaml,
+            canonical_sha256: draft.canonical_sha256,
+        })
+        .into_response(),
+        Err(draft) => rejected(*draft, request_id.map(|Extension(id)| id.0)),
+    })
 }

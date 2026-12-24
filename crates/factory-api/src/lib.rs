@@ -18,6 +18,7 @@ pub mod mcp_oauth_client;
 pub mod middleware;
 pub mod openapi;
 pub mod origin;
+pub mod services;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

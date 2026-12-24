@@ -17,6 +17,7 @@ factory-core.workspace = true
 factory-dsl.workspace = true
 hex.workspace = true
 http.workspace = true
+metrics.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true

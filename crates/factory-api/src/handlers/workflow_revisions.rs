@@ -54,8 +54,8 @@ pub async fn list_workflow_revisions(
         MAX_WORKFLOWS_LIST_LIMIT,
     )?;
     let revisions = state
-        .workflow_store
-        .list_workflow_revisions(&auth, WorkflowId::from_uuid(workflow_id), limit)
+        .workflows()
+        .revisions(&auth, WorkflowId::from_uuid(workflow_id), limit)
         .await?;
     Ok(Json(WorkflowRevisionListResponse {
         revisions: revisions
@@ -93,16 +93,9 @@ pub async fn create_workflow_revision(
     IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateWorkflowRevisionApiRequest>,
 ) -> Result<Response, ApiError> {
-    let domain_req = body.into_domain()?;
     let outcome = state
-        .workflow_store
-        .create_workflow_revision_idempotent(
-            &auth,
-            WorkflowId::from_uuid(workflow_id),
-            &key,
-            &domain_req,
-            state.clock.now(),
-        )
+        .workflows()
+        .create_revision(&auth, WorkflowId::from_uuid(workflow_id), &key, body.into())
         .await?;
     Ok(idempotent_json::<_, WorkflowRevisionResponse>(outcome))
 }
@@ -128,8 +121,8 @@ pub async fn get_workflow_revision(
     ApiPath((workflow_id, revision)): ApiPath<(Uuid, u32)>,
 ) -> Result<Json<WorkflowRevisionResponse>, ApiError> {
     let rev = state
-        .workflow_store
-        .get_workflow_revision(&auth, WorkflowId::from_uuid(workflow_id), revision)
+        .workflows()
+        .revision(&auth, WorkflowId::from_uuid(workflow_id), revision)
         .await?;
     Ok(Json(WorkflowRevisionResponse::from(rev)))
 }

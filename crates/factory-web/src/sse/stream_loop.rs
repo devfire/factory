@@ -7,10 +7,12 @@ use axum::http::HeaderMap;
 use axum::response::sse::Event;
 use factory_api::auth::hash_session_token;
 use factory_api::error::ApiError;
+use factory_api::services::runs::RunService;
+use factory_api::services::workflows::WorkflowService;
 use factory_core::events::{ChangeEvent, ChangeSubscription, TryRecvEvent};
 use factory_core::identity::{AuthContext, IdentityStore};
 use factory_core::ids::{RunId, Sha256Hex};
-use factory_core::ports::{Clock, RunQueryStore, WorkflowStore};
+use factory_core::ports::Clock;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -219,8 +221,8 @@ pub(crate) struct SseLoop {
     pub(crate) sub: ChangeSubscription,
     pub(crate) cancel: CancellationToken,
     pub(crate) identity_store: Arc<dyn IdentityStore>,
-    pub(crate) run_store: Arc<dyn RunQueryStore>,
-    pub(crate) workflow_store: Arc<dyn WorkflowStore>,
+    pub(crate) runs: RunService,
+    pub(crate) workflows: WorkflowService,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) auth: AuthContext,
     pub(crate) session_token_sha256: Option<Sha256Hex>,
@@ -250,8 +252,8 @@ impl SseLoop {
             sub,
             cancel: state.cancel.clone(),
             identity_store: state.api.identity_store.clone(),
-            run_store: state.api.run_store.clone(),
-            workflow_store: state.api.workflow_store.clone(),
+            runs: state.api.runs(),
+            workflows: state.api.workflows(),
             clock: state.api.clock.clone(),
             auth,
             session_token_sha256,
@@ -316,7 +318,7 @@ impl SseLoop {
             self.session_token_sha256.as_ref(),
             &self.auth,
             &*self.clock,
-            &*self.run_store,
+            &self.runs,
             self.run_id,
         )
         .await;
@@ -324,7 +326,7 @@ impl SseLoop {
         if let StreamAccess::Unknown(err) = &access {
             tracing::warn!(
                 tenant_id = %self.auth.tenant_id,
-                error = %err,
+                error = %err.detail,
                 keep_open,
                 "sse stream re-validation failed"
             );

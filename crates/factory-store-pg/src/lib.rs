@@ -127,7 +127,7 @@ impl RunControlStore for PgStore {
         approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
-    ) -> Result<ApprovalRequest, StoreError> {
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
         self.decide_approval_idempotent_impl(
             auth,
             idempotency_key,

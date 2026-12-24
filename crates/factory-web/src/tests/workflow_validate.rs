@@ -1,6 +1,6 @@
 use super::*;
 
-async fn validate(request: serde_json::Value) -> serde_json::Value {
+async fn validate(request: serde_json::Value, status: StatusCode) -> serde_json::Value {
     let app = Router::new()
         .route("/ui/workflows/validate", post(ui::workflow_validate))
         .route_layer(axum_mw::from_fn_with_state(
@@ -20,7 +20,7 @@ async fn validate(request: serde_json::Value) -> serde_json::Value {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), status);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
@@ -31,21 +31,25 @@ async fn validate(request: serde_json::Value) -> serde_json::Value {
 async fn invalid_drafts_still_convert_between_yaml_and_definition() {
     // `Orphan` is unreachable: the normal state of a half-built graph.
     let yaml = "version: \"1\"\nname: d\nstart_at: S\nstates:\n  S: { type: succeed }\n  Orphan: { type: succeed }\n";
-    let parsed = validate(serde_json::json!({ "yaml": yaml })).await;
-    assert_eq!(parsed["valid"], false);
-    assert!(parsed["error"].as_str().unwrap().contains("`Orphan`"));
+    let refused = StatusCode::UNPROCESSABLE_ENTITY;
+    let parsed = validate(serde_json::json!({ "yaml": yaml }), refused).await;
+    assert_eq!(parsed["type"], "urn:factory:error:validation-failed");
+    assert!(parsed["detail"].as_str().unwrap().contains("`Orphan`"));
     assert_eq!(parsed["def"]["states"]["Orphan"]["type"], "succeed");
 
-    let generated = validate(serde_json::json!({ "def": parsed["def"] })).await;
-    assert_eq!(generated["valid"], false);
+    let generated = validate(serde_json::json!({ "def": parsed["def"] }), refused).await;
+    assert!(generated["detail"].is_string());
     assert!(generated["yaml"].as_str().unwrap().contains("Orphan"));
     assert!(generated.get("canonical_sha256").is_none());
 }
 
 #[tokio::test]
 async fn unreadable_yaml_reports_only_the_error() {
-    let body = validate(serde_json::json!({ "yaml": "states: [" })).await;
-    assert_eq!(body["valid"], false);
-    assert!(body["error"].is_string());
+    let body = validate(
+        serde_json::json!({ "yaml": "states: [" }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert!(body["detail"].is_string());
     assert!(body.get("def").is_none());
 }

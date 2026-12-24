@@ -4354,9 +4354,7 @@ components:
       additionalProperties: false
     CreateSkillApiRequest:
       type: object
-      description: |-
-        Create-skill request: the raw `SKILL.md` document. The store parses
-        and validates it, so API and Web UI share one validation path.
+      description: "Create-skill request: the raw `SKILL.md` document."
       required:
       - markdown
       properties:
@@ -4425,8 +4423,8 @@ components:
             type:
             - string
             - "null"
-            description: At most 16384 bytes.
-            maxLength: 16384
+            description: At most 4096 bytes.
+            maxLength: 4096
           decision:
             type: string
             enum:
@@ -4448,8 +4446,8 @@ components:
             - reject
           feedback:
             type: string
-            description: At most 16384 bytes, not blank.
-            maxLength: 16384
+            description: At most 4096 bytes, not blank.
+            maxLength: 4096
             minLength: 1
         additionalProperties: false
       description: Request body for `POST /v1/runs/{run_id}/approvals/decision`.

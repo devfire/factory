@@ -16,8 +16,7 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, ApiPath};
-
-const REVOKE: &str = "Factory cleared its stored copy only and did not call provider revocation; revoke the OAuth grant in the provider account if needed";
+use crate::services::mcp_servers::MCP_REVOKE_INSTRUCTION;
 
 /// Lists MCP servers visible to the authenticated caller.
 #[utoipa::path(
@@ -31,7 +30,7 @@ pub async fn list_mcp_servers(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<McpServerListResponse>, ApiError> {
-    let rows = state.mcp_store.list_mcp_servers(&auth).await?;
+    let rows = state.mcp_servers().list(&auth).await?;
     Ok(Json(McpServerListResponse {
         mcp_servers: rows.iter().map(McpServerResponse::from).collect(),
     }))
@@ -54,12 +53,7 @@ pub async fn create_mcp_server(
     Extension(auth): Extension<AuthContext>,
     ApiJson(body): ApiJson<CreateMcpServerRequest>,
 ) -> Result<Response, ApiError> {
-    auth.require_admin("creating MCP servers")?;
-    let new = body.into_domain()?;
-    let row = state
-        .mcp_store
-        .create_mcp_server(&auth, &new, state.clock.now())
-        .await?;
+    let row = state.mcp_servers().create(&auth, body.into()).await?;
     Ok((StatusCode::CREATED, Json(McpServerResponse::from(&row))).into_response())
 }
 
@@ -78,11 +72,7 @@ pub async fn get_mcp_server(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<McpServerResponse>, ApiError> {
-    let row = state
-        .mcp_store
-        .get_mcp_server(&auth, McpServerId(id))
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("MCP server {id} not found")))?;
+    let row = state.mcp_servers().get(&auth, McpServerId(id)).await?;
     Ok(Json(McpServerResponse::from(&row)))
 }
 
@@ -106,11 +96,9 @@ pub async fn patch_mcp_server(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<PatchMcpServerRequest>,
 ) -> Result<Json<McpServerResponse>, ApiError> {
-    auth.require_admin("updating MCP servers")?;
-    let patch = body.into_domain()?;
     let row = state
-        .mcp_store
-        .patch_mcp_server(&auth, McpServerId(id), &patch, state.clock.now())
+        .mcp_servers()
+        .patch(&auth, McpServerId(id), body.into())
         .await?;
     Ok(Json(McpServerResponse::from(&row)))
 }
@@ -131,20 +119,10 @@ pub async fn delete_mcp_server(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<DeleteMcpServerResponse>, ApiError> {
-    auth.require_admin("deleting MCP servers")?;
-    // Existence check gives 404 semantics matching delete_llm_provider.
-    state
-        .mcp_store
-        .get_mcp_server(&auth, McpServerId(id))
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("MCP server {id} not found")))?;
-    let deleted = state
-        .mcp_store
-        .delete_mcp_server(&auth, McpServerId(id), state.clock.now())
-        .await?;
+    state.mcp_servers().delete(&auth, McpServerId(id)).await?;
     Ok(Json(DeleteMcpServerResponse {
-        deleted,
-        revoke_instruction: REVOKE.to_owned(),
+        deleted: true,
+        revoke_instruction: MCP_REVOKE_INSTRUCTION.to_owned(),
     }))
 }
 
@@ -164,19 +142,13 @@ pub async fn clear_mcp_oauth(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<ClearMcpOAuthResponse>, ApiError> {
-    auth.require_admin("clearing MCP OAuth tokens")?;
     state
-        .mcp_store
-        .get_mcp_server(&auth, McpServerId(id))
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("MCP server {id} not found")))?;
-    state
-        .mcp_store
-        .clear_mcp_oauth_tokens(&auth, McpServerId(id), state.clock.now())
+        .mcp_servers()
+        .clear_oauth(&auth, McpServerId(id))
         .await?;
     Ok(Json(ClearMcpOAuthResponse {
         cleared: true,
-        revoke_instruction: REVOKE.to_owned(),
+        revoke_instruction: MCP_REVOKE_INSTRUCTION.to_owned(),
     }))
 }
 
@@ -196,8 +168,8 @@ pub async fn list_workflow_mcp_bindings(
     ApiPath(workflow_id): ApiPath<Uuid>,
 ) -> Result<Json<WorkflowMcpBindingsResponse>, ApiError> {
     let bindings = state
-        .mcp_store
-        .list_workflow_mcp_bindings(&auth, workflow_id)
+        .mcp_servers()
+        .workflow_bindings(&auth, workflow_id)
         .await?;
     Ok(Json(WorkflowMcpBindingsResponse {
         workflow_id,
@@ -224,12 +196,9 @@ pub async fn replace_workflow_mcp_bindings(
     ApiPath(workflow_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<ReplaceWorkflowMcpBindingsRequest>,
 ) -> Result<Json<WorkflowMcpBindingsResponse>, ApiError> {
-    auth.require_admin("binding MCP servers to workflows")?;
-    body.validate()?;
-    let domain = body.into_domain(workflow_id);
     let bindings = state
-        .mcp_store
-        .replace_workflow_mcp_bindings(&auth, workflow_id, &domain, state.clock.now())
+        .mcp_servers()
+        .replace_workflow_bindings(&auth, workflow_id, &body.into_domain(workflow_id))
         .await?;
     Ok(Json(WorkflowMcpBindingsResponse {
         workflow_id,
@@ -259,16 +228,13 @@ pub async fn bind_workflow_mcp_server(
     ApiPath((workflow_id, mcp_server_id)): ApiPath<(Uuid, Uuid)>,
     ApiJson(body): ApiJson<BindMcpServerRequest>,
 ) -> Result<Response, ApiError> {
-    auth.require_admin("binding MCP servers to workflows")?;
-    body.validate()?;
     let binding = state
-        .mcp_store
-        .bind_workflow_mcp_server(
+        .mcp_servers()
+        .bind_workflow(
             &auth,
             workflow_id,
             McpServerId(mcp_server_id),
             body.allowed_tools,
-            state.clock.now(),
         )
         .await?;
     Ok((
@@ -297,15 +263,9 @@ pub async fn unbind_workflow_mcp_server(
     Extension(auth): Extension<AuthContext>,
     ApiPath((workflow_id, mcp_server_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    auth.require_admin("unbinding MCP servers from workflows")?;
     state
-        .mcp_store
-        .unbind_workflow_mcp_server(
-            &auth,
-            workflow_id,
-            McpServerId(mcp_server_id),
-            state.clock.now(),
-        )
+        .mcp_servers()
+        .unbind_workflow(&auth, workflow_id, McpServerId(mcp_server_id))
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

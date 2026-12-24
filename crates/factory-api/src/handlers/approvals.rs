@@ -29,18 +29,9 @@ pub async fn get_plan(
     Extension(auth): Extension<AuthContext>,
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<PlanResponse>, ApiError> {
-    let id = RunId::from_uuid(run_id);
-    let _ = state.run_store.get_run(&auth, id).await?;
-
-    let Some(approval) = state.run_store.get_latest_approval(&auth, id).await? else {
-        return Err(ApiError::not_found(format!(
-            "no approval request / plan found for run {id}"
-        )));
-    };
-
-    let artifact = state
-        .artifact_store
-        .get_artifact(&auth, approval.binding.plan_artifact_id)
+    let (approval, artifact) = state
+        .approvals()
+        .plan(&auth, RunId::from_uuid(run_id))
         .await?;
 
     Ok(Json(PlanResponse {
@@ -84,15 +75,15 @@ pub async fn decide_approval(
     ApiJson(body): ApiJson<DecideApprovalApiRequest>,
 ) -> Result<Json<ApprovalResponse>, ApiError> {
     let approval_id = body.approval_id();
-    let decision = ApprovalDecision::try_from(body)?;
-
-    let id = RunId::from_uuid(run_id);
-    // Existence precheck so nonexistent runs return 404 while decisions on a non-pending approval return 409.
-    let _ = state.run_store.get_run(&auth, id).await?;
-
     let approval = state
-        .run_control
-        .decide_approval_idempotent(&auth, &key, id, approval_id, &decision, state.clock.now())
+        .approvals()
+        .decide(
+            &auth,
+            &key,
+            RunId::from_uuid(run_id),
+            approval_id,
+            ApprovalDecision::from(body),
+        )
         .await?;
 
     Ok(Json(approval.into()))

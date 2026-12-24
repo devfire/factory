@@ -1,14 +1,13 @@
 //! `/v1/skills` endpoints: tenant-scoped `SKILL.md` definitions.
 //! Tenant always comes from the bearer `AuthContext`; cross-tenant ids
-//! 404 via the store's tenant-scoped fetch. Writes enforce tenant-admin
-//! RBAC at the store layer.
+//! 404 via the store's tenant-scoped fetch. Writes require tenant-admin.
 
 use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
-use factory_core::skill::{MAX_SKILLS_PAGE_QUERY, SkillId};
+use factory_core::skill::SkillId;
 use uuid::Uuid;
 
 use crate::ApiState;
@@ -28,10 +27,7 @@ pub async fn list_skills(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<SkillListResponse>, ApiError> {
-    let skills = state
-        .skill_store
-        .list_skills(&auth, MAX_SKILLS_PAGE_QUERY)
-        .await?;
+    let skills = state.skills().list(&auth).await?;
     Ok(Json(SkillListResponse {
         skills: skills.iter().map(SkillResponse::from).collect(),
     }))
@@ -54,11 +50,7 @@ pub async fn create_skill(
     Extension(auth): Extension<AuthContext>,
     ApiJson(body): ApiJson<CreateSkillApiRequest>,
 ) -> Result<Response, ApiError> {
-    let req = body.into_domain()?;
-    let skill = state
-        .skill_store
-        .create_skill(&auth, &req, state.clock.now())
-        .await?;
+    let skill = state.skills().create(&auth, body.markdown).await?;
     Ok((StatusCode::CREATED, Json(SkillResponse::from(&skill))).into_response())
 }
 
@@ -77,10 +69,7 @@ pub async fn get_skill(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<SkillResponse>, ApiError> {
-    let skill = state
-        .skill_store
-        .get_skill(&auth, SkillId::from_uuid(id))
-        .await?;
+    let skill = state.skills().get(&auth, SkillId::from_uuid(id)).await?;
     Ok(Json(SkillResponse::from(&skill)))
 }
 
@@ -103,10 +92,9 @@ pub async fn patch_skill(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<PatchSkillApiRequest>,
 ) -> Result<Json<SkillResponse>, ApiError> {
-    let req = body.into_domain()?;
     let skill = state
-        .skill_store
-        .patch_skill(&auth, SkillId::from_uuid(id), &req, state.clock.now())
+        .skills()
+        .patch(&auth, SkillId::from_uuid(id), body.into())
         .await?;
     Ok(Json(SkillResponse::from(&skill)))
 }
@@ -128,9 +116,6 @@ pub async fn delete_skill(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .skill_store
-        .delete_skill(&auth, SkillId::from_uuid(id), state.clock.now())
-        .await?;
+    state.skills().delete(&auth, SkillId::from_uuid(id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }

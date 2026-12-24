@@ -4,6 +4,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ArtifactId, RunId};
+use factory_core::model::Artifact;
 use uuid::Uuid;
 
 use crate::ApiState;
@@ -31,11 +32,9 @@ pub async fn list_artifacts(
     Extension(auth): Extension<AuthContext>,
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<ArtifactListResponse>, ApiError> {
-    let id = RunId::from_uuid(run_id);
-    let _ = state.run_store.get_run(&auth, id).await?;
     let summaries = state
-        .artifact_store
-        .list_artifact_summaries(&auth, id)
+        .artifacts()
+        .list(&auth, RunId::from_uuid(run_id))
         .await?;
 
     Ok(Json(ArtifactListResponse {
@@ -78,17 +77,20 @@ pub async fn download_artifact(
     Extension(auth): Extension<AuthContext>,
     ApiPath((run_id, artifact_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    let expected_run = RunId::from_uuid(run_id);
-    let aid = ArtifactId::from_uuid(artifact_id);
-    let artifact = state.artifact_store.get_artifact(&auth, aid).await?;
+    let artifact = state
+        .artifacts()
+        .get_for_run(
+            &auth,
+            RunId::from_uuid(run_id),
+            ArtifactId::from_uuid(artifact_id),
+        )
+        .await?;
+    Ok(raw_artifact_response(artifact))
+}
 
-    // Enforce URL/resource consistency: artifact must belong to the requested run.
-    if artifact.run_id != expected_run {
-        return Err(ApiError::not_found(format!(
-            "artifact {aid} not found for run {expected_run}"
-        )));
-    }
-
+/// The raw-download response for an artifact, shared by `/v1` and the Web UI.
+#[must_use]
+pub fn raw_artifact_response(artifact: Artifact) -> Response {
     // Never reflect stored content_type: serve as octet-stream (OpenAPI) so
     // a hostile artifact cannot sniff/execute as HTML/JS in the API origin.
     let content_type = HeaderValue::from_static("application/octet-stream");
@@ -118,7 +120,7 @@ pub async fn download_artifact(
         headers.insert(header::ETAG, val);
     }
 
-    Ok(response)
+    response
 }
 
 /// Extracts the final path component and strips quotes, backslashes, CR/LF, and non-ASCII/control

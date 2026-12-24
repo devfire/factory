@@ -68,8 +68,9 @@
     const d = await res.json().catch(() => ({}));
     if (rev !== S.textRev) return false;
     const valid = res.ok && Boolean(d.valid);
-    S.validErr = valid ? '' : d.error || d.detail || 'Validation failed';
-    if (res.ok && d.def) {
+    S.validErr = valid ? '' : d.detail || 'Validation failed';
+    // An invalid draft's problem document still carries what could be read.
+    if (d.def) {
       S.def = d.def; S.yamlPending = false; pruneLayout(); placeStates();
       syncHeader(); renderInspector();
     }
@@ -83,7 +84,7 @@
     const d = await res.json().catch(() => ({}));
     if (rev !== S.textRev || sent !== JSON.stringify(S.def)) return false;
     const valid = res.ok && Boolean(d.valid);
-    S.validErr = valid ? '' : d.error || d.detail || 'Validation failed';
+    S.validErr = valid ? '' : d.detail || 'Validation failed';
     // A definition too malformed to convert is still shown, as JSON (which is
     // YAML); it stays authoritative so it can be repaired visually.
     S.yaml = d.yaml ?? JSON.stringify(S.def, null, 2);

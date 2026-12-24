@@ -32,7 +32,7 @@ impl PgStore {
         approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
-    ) -> Result<ApprovalRequest, StoreError> {
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
         let scope = approval_idempotency_scope(auth, run_id);
         let fingerprint = fingerprint_json(&serde_json::json!({
             "tenant_id": auth.tenant_id,
@@ -228,9 +228,7 @@ impl PgStore {
             },
         )
         .await?;
-        Ok(match outcome {
-            IdempotentOutcome::Created(a) | IdempotentOutcome::Replayed(a) => a,
-        })
+        Ok(outcome)
     }
 }
 

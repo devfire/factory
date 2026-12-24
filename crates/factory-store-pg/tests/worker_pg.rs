@@ -77,7 +77,7 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         )
         .await
         .unwrap();
-    assert_eq!(rejected.status, ApprovalStatus::Rejected);
+    assert_eq!(rejected.into_inner().status, ApprovalStatus::Rejected);
 
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     {
@@ -117,7 +117,7 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         )
         .await
         .unwrap();
-    assert_eq!(approved.status, ApprovalStatus::Approved);
+    assert_eq!(approved.into_inner().status, ApprovalStatus::Approved);
 
     for _ in 0..3 {
         assert!(worker.step_once(CancellationToken::new()).await.unwrap());

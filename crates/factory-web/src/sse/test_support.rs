@@ -9,20 +9,22 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, Sse};
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::auth::hash_session_token;
+use factory_api::services::runs::RunService;
+use factory_api::services::workflows::WorkflowService;
 use factory_core::error::StoreError;
 use factory_core::events::{BroadcastEventBus, EventBus};
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
 use factory_core::identity_memory::InMemoryIdentityStore;
-use factory_core::ids::{IdempotencyKey, RevisionId, RunId, Sha256Hex, WorkflowId};
+use factory_core::ids::{ApprovalId, IdempotencyKey, RevisionId, RunId, Sha256Hex, WorkflowId};
 use factory_core::model::{
-    ApprovalRequest, CostUsd, CreateWorkflowRequest, CreateWorkflowRevisionRequest,
-    IdempotentOutcome, RunEvent, RunLimits, RunStatus, RunSummary, UpdateWorkflowMetadataRequest,
-    Workflow, WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, WorkflowTask,
-    WorkspaceRevision,
+    ApprovalDecision, ApprovalRequest, CostUsd, CreateRunRequest, CreateWorkflowRequest,
+    CreateWorkflowRevisionRequest, IdempotentOutcome, RunEvent, RunLimits, RunStatus, RunSummary,
+    UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
+    WorkflowRevisionSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
-use factory_core::ports::{Clock, RunQueryStore, WorkflowStore};
+use factory_core::ports::{Clock, RunControlStore, RunQueryStore, WorkflowStore};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -73,6 +75,32 @@ impl FakeStore {
             list_workflows_calls: AtomicUsize::new(0),
             count_snapshot_shas_calls: AtomicUsize::new(0),
         }
+    }
+}
+
+/// Streams only read.
+#[async_trait]
+impl RunControlStore for FakeStore {
+    async fn create_run_idempotent(
+        &self,
+        _: &AuthContext,
+        _: &IdempotencyKey,
+        _: &CreateRunRequest,
+        _: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+        unimplemented!()
+    }
+
+    async fn decide_approval_idempotent(
+        &self,
+        _: &AuthContext,
+        _: &IdempotencyKey,
+        _: RunId,
+        _: ApprovalId,
+        _: &ApprovalDecision,
+        _: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
+        unimplemented!()
     }
 }
 
@@ -366,8 +394,8 @@ pub(crate) async fn build_sse_loop(
         sub: bus.subscribe(),
         cancel,
         identity_store,
-        run_store: store.clone(),
-        workflow_store: store,
+        runs: RunService::new(store.clone(), store.clone(), Arc::new(FixedClock)),
+        workflows: WorkflowService::new(store, Arc::new(FixedClock)),
         clock: Arc::new(FixedClock),
         auth: auth.clone(),
         session_token_sha256: Some(token_sha256),

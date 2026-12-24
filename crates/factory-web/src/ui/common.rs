@@ -6,7 +6,6 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use factory_api::error::ApiError;
-use factory_core::error::StoreError;
 use pulldown_cmark::{Options, Parser, html};
 
 use crate::auth::{CsrfToken, csrf_matches};
@@ -15,7 +14,6 @@ pub(crate) const MAX_UI_RUNS: u32 = 50;
 /// The most runs `PgStore` returns from one run-list query.
 pub(crate) const MAX_UI_WORKFLOW_RUNS: u32 = 500;
 pub(super) const MAX_UI_EVENTS: u32 = 100;
-pub(super) const MAX_COMMENT_BYTES: usize = 4096;
 
 /// HTML that has passed through `ammonia::clean` at render time.
 /// The private inner field makes passing un-sanitized HTML to `|safe` unrepresentable.
@@ -39,10 +37,6 @@ impl SanitizedHtml {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
-
-pub(super) fn store_err(e: StoreError) -> ApiError {
-    ApiError::from_store(e, None)
 }
 
 pub(super) fn fmt_ts(ts: DateTime<Utc>) -> String {

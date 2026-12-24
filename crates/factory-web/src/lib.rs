@@ -18,11 +18,12 @@ use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use factory_api::ApiState;
-use factory_api::middleware::LoginRateLimiter;
+use factory_api::middleware::{LoginRateLimiter, MAX_JSON_BODY_BYTES};
 pub use factory_api::origin;
 use factory_core::events::EventBus;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use tokio_util::sync::CancellationToken;
+use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::middleware::{
     css_asset, js_asset, login_rate_limit, red_metrics_middleware, security_headers_middleware,
@@ -363,7 +364,12 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
                 Router::new()
                     .route("/ui/skills", get(ui::list_skills).post(ui::create_skill))
                     .route("/ui/skills/new", get(ui::skill_new))
-                    .route("/ui/skills/parse", post(ui::parse_skill_import))
+                    // Raw text, so it needs none of the form route's encoding headroom.
+                    .route(
+                        "/ui/skills/parse",
+                        post(ui::parse_skill_import)
+                            .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
+                    )
                     .route("/ui/skills/{id}/delete", post(ui::delete_skill))
                     .route(
                         "/ui/skill-editor.js",
