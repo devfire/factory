@@ -5,7 +5,6 @@ pub mod mcp_auth;
 mod mcp_engine;
 mod middleware;
 pub mod oauth;
-pub mod origin;
 pub mod sse;
 pub mod ui;
 
@@ -19,14 +18,16 @@ use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use factory_api::ApiState;
+use factory_api::middleware::LoginRateLimiter;
+pub use factory_api::origin;
 use factory_core::events::EventBus;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::middleware::{
-    LoginRateLimiter, css_asset, js_asset, login_rate_limit, red_metrics_middleware,
-    security_headers_middleware, with_capacity_limits, with_observability_and_security,
-    with_observability_layers, with_post_guards, with_skill_post_guards,
+    css_asset, js_asset, login_rate_limit, red_metrics_middleware, security_headers_middleware,
+    with_capacity_limits, with_observability_and_security, with_observability_layers,
+    with_post_guards, with_skill_post_guards,
 };
 
 /// Shared state for embedded Web UI and SSE handlers.
@@ -124,7 +125,6 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
             with_post_guards(
                 Router::new()
                     .route("/auth/github", get(oauth::github_authorize))
-                    .route("/auth/device/code", post(oauth::device_code))
                     .route("/ui/login/local", post(auth::local_login))
                     .with_state(auth_state.clone())
                     .layer(axum_mw::from_fn_with_state(
@@ -143,16 +143,13 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
         origin_policy.clone(),
     );
 
-    // Device-flow polling (`/auth/device/token`) is hit every few seconds by
-    // the CLI while a human approves, so it gets its own, more generous
-    // per-IP throttle (30/minute) on a separate limiter instance — sharing
-    // the login-submit bucket would let one polling client exhaust it.
+    // Device approval keeps its own per-IP throttle (30/minute): sharing the
+    // login-submit bucket would let approvals lock users out of signing in.
     let device_routes = with_observability_and_security(
         with_capacity_limits(
             with_post_guards(
                 Router::new()
                     .route("/auth/device/approve", post(oauth::device_approve))
-                    .route("/auth/device/token", post(oauth::device_token))
                     .with_state(auth_state.clone())
                     .layer(axum_mw::from_fn_with_state(
                         origin_policy.clone(),
@@ -182,8 +179,6 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
                     .route("/ui/logout", post(auth::logout))
                     .route("/auth/github/callback", get(oauth::github_callback))
                     .route("/auth/device", get(oauth::device_page))
-                    .route("/auth/logout", post(oauth::bearer_logout))
-                    .route("/auth/tenant/switch", post(oauth::tenant_switch))
                     .route("/auth/llm/{kind}/connect", post(llm_auth::connect))
                     .route(
                         "/auth/llm/connections/{id}/relogin",

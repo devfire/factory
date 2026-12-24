@@ -24,7 +24,9 @@ async fn container_login_prints_public_browser_url() {
     Mock::given(method("POST"))
         .and(path("/auth/device/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "access_token": "session-token"
+            "access_token": "session-token",
+            "token_type": "Bearer",
+            "expires_in": 43200
         })))
         .expect(1)
         .mount(&api)

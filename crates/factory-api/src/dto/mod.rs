@@ -1,3 +1,4 @@
+mod auth;
 mod enums;
 mod identity;
 mod llm;
@@ -11,6 +12,10 @@ mod skills;
 mod task_logs;
 mod workflows;
 
+pub use auth::{
+    DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
+    DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
+};
 pub use enums::{
     ApprovalStatusDto, HealthStatusDto, IdempotencyPolicyDto, McpAuthModeDto, McpAuthStatusDto,
     McpTransportDto, TaskStatusDto, TenantRoleDto,

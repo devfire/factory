@@ -1,14 +1,11 @@
 mod limits;
-mod tenant_switch;
 mod workflow_validate;
 
 use std::sync::Mutex;
-use std::time::Instant;
 
 use super::*;
 use crate::middleware::{
-    CSP_HEADER, MAX_TRACKED_IPS, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, client_ip, loopback_csp,
-    metric_method,
+    CSP_HEADER, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, loopback_csp, metric_method,
 };
 use async_trait::async_trait;
 use axum::extract::Request;

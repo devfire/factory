@@ -10,8 +10,9 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use factory_api::IpCidr;
 use url::Url;
+
+use crate::IpCidr;
 
 /// How the effective authority/scheme of a request is derived.
 ///
@@ -30,7 +31,8 @@ pub struct OriginPolicy {
 }
 
 impl OriginPolicy {
-    pub(crate) fn new(trusted_proxy_cidrs: Vec<IpCidr>, public_base_url: Option<Url>) -> Self {
+    #[must_use]
+    pub fn new(trusted_proxy_cidrs: Vec<IpCidr>, public_base_url: Option<Url>) -> Self {
         Self {
             trusted_proxy_cidrs: Arc::new(trusted_proxy_cidrs),
             public_base_url,
@@ -49,7 +51,8 @@ impl OriginPolicy {
 
     /// The request scheme: the configured public origin's scheme, else the
     /// trusted proxy's forwarded proto, else `http`.
-    pub(crate) fn request_scheme(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> &'static str {
+    #[must_use]
+    pub fn request_scheme(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> &'static str {
         if let Some(base) = &self.public_base_url {
             return if base.scheme() == "https" {
                 "https"
@@ -77,7 +80,7 @@ impl OriginPolicy {
     }
 
     #[must_use]
-    pub(crate) fn request_is_https(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
+    pub fn request_is_https(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
         self.request_scheme(headers, peer) == "https"
     }
 
@@ -85,11 +88,8 @@ impl OriginPolicy {
     /// origin's authority, else (from a trusted proxy) the forwarded host
     /// with `X-Forwarded-Port` re-attached, else the RFC 7239 `Forwarded`
     /// host, else the request `Host`.
-    pub(crate) fn effective_authority(
-        &self,
-        headers: &HeaderMap,
-        peer: Option<IpAddr>,
-    ) -> Option<String> {
+    #[must_use]
+    pub fn effective_authority(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<String> {
         if let Some(base) = &self.public_base_url {
             let host = base.host_str()?;
             let host = if host.contains(':') {
@@ -149,11 +149,8 @@ impl OriginPolicy {
     /// accept any loopback callback, so there is no registered-host reason
     /// to pin the alias (unlike the GitHub sign-in callback). Non-loopback
     /// mismatches keep the anchored/trusted effective authority.
-    pub(crate) fn callback_authority(
-        &self,
-        headers: &HeaderMap,
-        peer: Option<IpAddr>,
-    ) -> Option<String> {
+    #[must_use]
+    pub fn callback_authority(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<String> {
         let effective = self.effective_authority(headers, peer)?;
         let Some(browser) = self.forwarded_or_host_authority(headers, peer) else {
             return Some(effective);
@@ -177,11 +174,7 @@ impl OriginPolicy {
     /// is reachable under several loopback aliases that are distinct
     /// origins to a browser (`localhost:8888` vs `127.0.0.1:8888`).
     #[must_use]
-    pub(crate) fn request_host_is_loopback(
-        &self,
-        headers: &HeaderMap,
-        peer: Option<IpAddr>,
-    ) -> bool {
+    pub fn request_host_is_loopback(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
         let Some(authority) = self.effective_authority(headers, peer) else {
             return false;
         };
@@ -203,7 +196,7 @@ impl OriginPolicy {
     /// Local sign-in has no session to bind a token to, so it additionally
     /// refuses opaque origins (see [`is_opaque_origin`]).
     #[must_use]
-    pub(crate) fn same_origin(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
+    pub fn same_origin(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
         let Some(source) = headers
             .get(header::ORIGIN)
             .or_else(|| headers.get(header::REFERER))
@@ -248,7 +241,7 @@ impl OriginPolicy {
     /// whole browser journey on the registered host. Public (non-loopback)
     /// hosts and non-auth paths are untouched.
     #[must_use]
-    pub(crate) fn canonical_loopback_location(
+    pub fn canonical_loopback_location(
         &self,
         headers: &HeaderMap,
         peer: Option<IpAddr>,
@@ -272,7 +265,7 @@ impl OriginPolicy {
 }
 
 /// TCP peer of the request, when the server was built with connect info.
-pub(crate) fn peer_ip(req: &Request) -> Option<IpAddr> {
+pub fn peer_ip(req: &Request) -> Option<IpAddr> {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip())
@@ -307,13 +300,14 @@ where
 }
 
 /// TCP peer carried by a [`MaybeConnectInfo`] extractor.
-pub(crate) fn connect_peer(peer: MaybeConnectInfo) -> Option<IpAddr> {
+#[must_use]
+pub fn connect_peer(peer: MaybeConnectInfo) -> Option<IpAddr> {
     peer.0.map(|addr| addr.ip())
 }
 
 /// True for the serialized opaque origin `Origin: null`, which a sandboxed
 /// frame sends whatever site embeds it.
-pub(crate) fn is_opaque_origin(headers: &HeaderMap) -> bool {
+pub fn is_opaque_origin(headers: &HeaderMap) -> bool {
     headers
         .get(header::ORIGIN)
         .is_some_and(|origin| origin.as_bytes().trim_ascii().eq_ignore_ascii_case(b"null"))
@@ -348,7 +342,8 @@ fn forwarded_param<'a>(headers: &'a HeaderMap, param: &str) -> Option<&'a str> {
 
 /// Splits `authority` into host (userinfo stripped, IPv6 brackets kept) and
 /// numeric port, when present.
-pub(crate) fn split_authority(authority: &str) -> (String, Option<&str>) {
+#[must_use]
+pub fn split_authority(authority: &str) -> (String, Option<&str>) {
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(v6) = authority.strip_prefix('[') {
         return match v6.split_once(']') {
@@ -426,36 +421,46 @@ pub async fn canonical_loopback_redirect(
     next.run(req).await
 }
 
-/// Middleware applying `OriginPolicy::same_origin` to every non-GET/HEAD request.
+/// Applies [`OriginPolicy::same_origin`] to every non-GET/HEAD request,
+/// logging refusals. Shared by every transport that guards posts.
+pub fn admits_post(policy: &OriginPolicy, req: &mut Request) -> bool {
+    if matches!(req.method(), &Method::GET | &Method::HEAD) {
+        return true;
+    }
+    // Proxies speaking origin-form may omit `Host` and carry the authority
+    // only in the request URI; restore it for the check.
+    if req.headers().get(header::HOST).is_none()
+        && let Some(authority) = req.uri().authority().map(|a| a.as_str().to_owned())
+        && let Ok(host) = HeaderValue::from_str(&authority)
+    {
+        req.headers_mut().insert(header::HOST, host);
+    }
+    if policy.same_origin(req.headers(), peer_ip(req)) {
+        return true;
+    }
+    let headers = req.headers();
+    tracing::warn!(
+        method = %req.method(),
+        path = %req.uri().path(),
+        origin = ?headers.get(header::ORIGIN),
+        referer = ?headers.get(header::REFERER),
+        host = ?headers.get(header::HOST),
+        forwarded_host = ?headers.get("x-forwarded-host"),
+        forwarded_port = ?headers.get("x-forwarded-port"),
+        forwarded = ?headers.get("forwarded"),
+        "rejecting cross-origin state-changing request"
+    );
+    false
+}
+
+/// Middleware form of [`admits_post`] for the browser routes.
 pub async fn reject_cross_origin_post(
     State(policy): State<OriginPolicy>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    if !matches!(req.method(), &Method::GET | &Method::HEAD) {
-        // Proxies speaking origin-form may omit `Host` and carry the
-        // authority only in the request URI; restore it for the check.
-        if req.headers().get(header::HOST).is_none()
-            && let Some(authority) = req.uri().authority().map(|a| a.as_str().to_owned())
-            && let Ok(host) = HeaderValue::from_str(&authority)
-        {
-            req.headers_mut().insert(header::HOST, host);
-        }
-        if !policy.same_origin(req.headers(), peer_ip(&req)) {
-            let headers = req.headers();
-            tracing::warn!(
-                method = %req.method(),
-                path = %req.uri().path(),
-                origin = ?headers.get(header::ORIGIN),
-                referer = ?headers.get(header::REFERER),
-                host = ?headers.get(header::HOST),
-                forwarded_host = ?headers.get("x-forwarded-host"),
-                forwarded_port = ?headers.get("x-forwarded-port"),
-                forwarded = ?headers.get("forwarded"),
-                "rejecting cross-origin state-changing request"
-            );
-            return (StatusCode::FORBIDDEN, "Cross-origin request rejected.").into_response();
-        }
+    if !admits_post(&policy, &mut req) {
+        return (StatusCode::FORBIDDEN, "Cross-origin request rejected.").into_response();
     }
     next.run(req).await
 }

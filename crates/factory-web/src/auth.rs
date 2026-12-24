@@ -7,10 +7,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use factory_api::auth::{LoginAllowlist, extract_bearer_token, hash_session_token};
-use factory_core::identity::{
-    AuthContext, IdentityProvider, IdentityStore, ResolvedSession, SessionKind,
-};
+use factory_api::auth::{LoginAllowlist, hash_session_token};
+use factory_api::auth_service::{AuthService, mint_session_id};
+use factory_core::identity::{AuthContext, IdentityProvider, IdentityStore, SessionKind};
 use factory_core::ids::Sha256Hex;
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
@@ -31,13 +30,7 @@ pub const STATE_COOKIE: &str = "factory_oauth_state";
 pub const LOGIN_CSRF_COOKIE: &str = "factory_login_csrf";
 /// Form field carrying the CSRF token on every state-changing UI POST.
 pub const CSRF_FIELD: &str = "csrf_token";
-/// Session lifetime: long enough for a working shift. Expiry is enforced
-/// server-side via [`IdentityStore::resolve_session`] using the injected
-/// [`Clock`]; a leaked session token stops working at expiry or on revocation.
-pub(crate) const SESSION_MAX_AGE_SECS: u32 = 43_200; // 12h
 pub(crate) const AUTH_REQUEST_TTL_SECS: i64 = 600;
-pub(crate) const DEVICE_CODE_TTL_SECS: i64 = 600;
-pub(crate) const DEVICE_CODE_INTERVAL_SECS: i64 = 5;
 
 /// Shared dependencies for Web UI authentication routes and middleware.
 #[derive(Clone)]
@@ -72,6 +65,10 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    pub(crate) fn service(&self) -> AuthService {
+        AuthService::new(Arc::clone(&self.identity_store), Arc::clone(&self.clock))
+    }
+
     pub(crate) fn origin_policy(&self) -> crate::origin::OriginPolicy {
         crate::origin::OriginPolicy::new(
             (*self.trusted_proxy_cidrs).clone(),
@@ -369,42 +366,6 @@ pub(crate) async fn authenticate_request(
         .then(|| (record.context(), token_sha256.as_str().to_owned()))
 }
 
-/// Resolves either credential kind for `/auth/*` endpoints that both the
-/// browser (cookie) and CLI (Bearer) may call. Returns the resolved session.
-pub(crate) async fn authenticate_any(
-    headers: &HeaderMap,
-    auth: &AuthState,
-) -> Option<ResolvedSession> {
-    let now = auth.clock.now();
-    if let Some(raw) = extract_bearer_token(headers) {
-        if let Ok(Some(record)) = auth
-            .identity_store
-            .resolve_session(&hash_session_token(&raw), now)
-            .await
-        {
-            return (record.kind == SessionKind::Cli).then_some(record);
-        }
-        return None;
-    }
-    let session_id = cookie_session_id(headers)?;
-    let record = auth
-        .identity_store
-        .resolve_session(&hash_session_token(&session_id), now)
-        .await
-        .ok()??;
-    (record.kind == SessionKind::Browser).then_some(record)
-}
-
-/// Mints a 64-hex-char opaque session ID from two `UUIDv4` values (244 bits of
-/// OS CSPRNG entropy, no extra crate dependency).
-pub(crate) fn mint_session_id() -> String {
-    format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    )
-}
-
 /// `GET /ui/csrf` — returns the active session's synchronizer CSRF token.
 pub async fn csrf_endpoint(
     axum::extract::Extension(csrf): axum::extract::Extension<CsrfToken>,
@@ -553,37 +514,34 @@ pub async fn local_login(
                 .into_response();
         }
     };
-    let Some(expires_at) =
-        now.checked_add_signed(chrono::Duration::seconds(i64::from(SESSION_MAX_AGE_SECS)))
-    else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Session expiry out of range.",
+    let session = match auth
+        .service()
+        .create_session(
+            outcome.user_id,
+            outcome.personal_tenant_id,
+            SessionKind::Browser,
         )
-            .into_response();
+        .await
+    {
+        Ok(session) => session,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to persist local browser session");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Sign in unavailable; try again.",
+            )
+                .into_response();
+        }
     };
-    let session_id = mint_session_id();
-    let new_session = factory_core::identity::NewSession {
-        token_sha256: hash_session_token(&session_id),
-        user_id: outcome.user_id,
-        tenant_id: outcome.personal_tenant_id,
-        kind: SessionKind::Browser,
-        expires_at,
-        created_at: now,
-    };
-    if let Err(err) = auth.identity_store.create_session(&new_session).await {
-        tracing::error!(error = %err, "failed to persist local browser session");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Sign in unavailable; try again.",
-        )
-            .into_response();
-    }
     let secure = auth.origin_policy().request_is_https(&headers, peer);
     let mut res = Redirect::to(&next).into_response();
     append_cookie(
         &mut res,
-        &session_cookie_value(&session_id, secure, Some(SESSION_MAX_AGE_SECS)),
+        &session_cookie_value(
+            session.token.expose_secret(),
+            secure,
+            Some(session.expires_in),
+        ),
     );
     res
 }

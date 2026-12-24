@@ -1,48 +1,23 @@
 //! Device-flow bootstrap, identity, and tenant-switch client methods.
 
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::time::Instant;
+use url::Url;
 
 use crate::client::{
     ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, read_bounded_bytes, redacted_url,
     summarize_body,
 };
+use crate::dto::{
+    DeviceCodeResponse as DeviceCodeWire, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
+    DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse,
+};
 use crate::error::ProblemDetails;
-
-#[derive(Deserialize)]
-struct AccessTokenResponse {
-    access_token: String,
-}
-
-#[derive(Deserialize)]
-struct DeviceTokenErrorResponse {
-    error: Option<String>,
-    interval: Option<i64>,
-}
 
 #[derive(Serialize)]
 struct EmptyBody {}
-
-#[derive(Serialize)]
-struct DeviceTokenRequest<'a> {
-    device_code: &'a str,
-}
-
-#[derive(Serialize)]
-struct TenantSwitchRequest<'a> {
-    slug: &'a str,
-}
-
-#[derive(Deserialize)]
-struct DeviceCodeWire {
-    device_code: String,
-    user_code: String,
-    verification_uri: String,
-    expires_in: i64,
-    interval: i64,
-}
 
 /// Response of `POST /auth/device/code`. `device_code` is a
 /// [`SecretString`]: its `Debug` output is redacted.
@@ -73,12 +48,16 @@ impl FactoryClient {
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Api`]/[`ClientError::Transport`] and friends as
-    /// for [`Self::create_run`].
+    /// Returns [`ClientError::DeviceFlow`] for an RFC 8628 error body (for
+    /// example `slow_down` when rate limited), and otherwise as
+    /// [`Self::create_run`]. Never retried.
     pub async fn device_code(&self) -> Result<DeviceCodeResponse, ClientError> {
-        let wire: DeviceCodeWire = self
-            .post_json("auth/device/code", None, &EmptyBody {})
-            .await?;
+        let url = self.join_url("auth/device/code")?;
+        let (status, bytes) = self.post_device(&url, &EmptyBody {}).await?;
+        if !status.is_success() {
+            return Err(device_failure(status, &url, &bytes));
+        }
+        let wire: DeviceCodeWire = serde_json::from_slice(&bytes)?;
         Ok(DeviceCodeResponse {
             device_code: SecretString::from(wire.device_code),
             user_code: wire.user_code,
@@ -88,8 +67,8 @@ impl FactoryClient {
         })
     }
 
-    /// Polls `POST /auth/device/token` once. Non-success RFC 8628 device
-    /// errors are mapped onto [`DeviceTokenOutcome`] instead of [`ClientError`];
+    /// Polls `POST /auth/device/token` once. The polling states of RFC 8628
+    /// are mapped onto [`DeviceTokenOutcome`] instead of [`ClientError`];
     /// non-JSON proxy error pages (e.g. HTML 502/503) surface as
     /// [`ClientError::UnexpectedStatus`] and the entire send + body read is
     /// bounded by `policy.overall_deadline`.
@@ -103,17 +82,52 @@ impl FactoryClient {
         device_code: &str,
     ) -> Result<DeviceTokenOutcome, ClientError> {
         let url = self.join_url("auth/device/token")?;
+        let request = DeviceTokenRequest {
+            device_code: device_code.to_owned(),
+        };
+        let (status, bytes) = self.post_device(&url, &request).await?;
+        if status.is_success() {
+            let ok: DeviceTokenResponse = serde_json::from_slice(&bytes)?;
+            return Ok(DeviceTokenOutcome::Authorized {
+                access_token: SecretString::from(ok.access_token),
+            });
+        }
+        if let Ok(err) = serde_json::from_slice::<DeviceErrorResponse>(&bytes) {
+            match err.error {
+                DeviceErrorCode::AuthorizationPending => return Ok(DeviceTokenOutcome::Pending),
+                DeviceErrorCode::SlowDown => {
+                    return Ok(DeviceTokenOutcome::SlowDown {
+                        interval_secs: err.interval.unwrap_or(5).max(1),
+                    });
+                }
+                DeviceErrorCode::ExpiredToken => return Ok(DeviceTokenOutcome::Expired),
+                DeviceErrorCode::Consumed => return Ok(DeviceTokenOutcome::Consumed),
+                DeviceErrorCode::InvalidGrant => return Ok(DeviceTokenOutcome::InvalidGrant),
+                DeviceErrorCode::InvalidRequest
+                | DeviceErrorCode::ServerError
+                | DeviceErrorCode::TemporarilyUnavailable => {}
+            }
+        }
+        Err(device_failure(status, &url, &bytes))
+    }
+
+    /// One unauthenticated device-flow POST, returning the status and body of
+    /// any response: these endpoints do not answer with problem details.
+    async fn post_device<Req: Serialize + Sync>(
+        &self,
+        url: &Url,
+        body: &Req,
+    ) -> Result<(StatusCode, Vec<u8>), ClientError> {
         if self.policy.overall_deadline.is_zero() {
             return Err(ClientError::DeadlineExceeded);
         }
         let deadline = Instant::now() + self.policy.overall_deadline;
-
-        let (status, bytes) = tokio::time::timeout_at(deadline, async {
+        tokio::time::timeout_at(deadline, async {
             let resp = self
                 .http
                 .post(url.clone())
                 .timeout(self.policy.per_attempt_timeout)
-                .json(&DeviceTokenRequest { device_code })
+                .json(body)
                 .send()
                 .await
                 .map_err(|err| {
@@ -125,45 +139,10 @@ impl FactoryClient {
                 })?;
             let status = resp.status();
             let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
-            Ok::<_, ClientError>((status, bytes))
+            Ok((status, bytes))
         })
         .await
-        .map_err(|_| ClientError::DeadlineExceeded)??;
-
-        if status.is_success() {
-            let ok: AccessTokenResponse = serde_json::from_slice(&bytes)?;
-            return Ok(DeviceTokenOutcome::Authorized {
-                access_token: SecretString::from(ok.access_token),
-            });
-        }
-        if let Ok(err) = serde_json::from_slice::<DeviceTokenErrorResponse>(&bytes) {
-            match err.error.as_deref() {
-                Some("authorization_pending") => return Ok(DeviceTokenOutcome::Pending),
-                Some("slow_down") => {
-                    return Ok(DeviceTokenOutcome::SlowDown {
-                        interval_secs: err.interval.unwrap_or(5).max(1),
-                    });
-                }
-                Some("expired_token") => return Ok(DeviceTokenOutcome::Expired),
-                Some("consumed") => return Ok(DeviceTokenOutcome::Consumed),
-                Some("invalid_grant") => return Ok(DeviceTokenOutcome::InvalidGrant),
-                _ => {}
-            }
-        }
-        if let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&bytes) {
-            return Err(ClientError::Api {
-                status,
-                method: Method::POST.as_str().to_owned(),
-                url: redacted_url(&url),
-                problem: Box::new(problem),
-            });
-        }
-        Err(ClientError::UnexpectedStatus {
-            status,
-            method: Method::POST.as_str().to_owned(),
-            url: redacted_url(&url),
-            body: summarize_body(&bytes),
-        })
+        .map_err(|_| ClientError::DeadlineExceeded)?
     }
 
     /// Fetches `GET /v1/me` for the Bearer session.
@@ -175,27 +154,58 @@ impl FactoryClient {
         self.get_json("v1/me").await
     }
 
-    /// Revokes the Bearer session via `POST /auth/logout`.
+    /// Revokes the Bearer session via `POST /v1/auth/logout`.
     ///
     /// # Errors
     ///
     /// As for [`Self::create_run`].
     pub async fn logout(&self) -> Result<(), ClientError> {
-        self.request_empty::<()>(Method::POST, "auth/logout", None, None)
+        self.request_empty::<()>(Method::POST, "v1/auth/logout", None, None)
             .await
     }
 
     /// Rotates the Bearer session onto another tenant via
-    /// `POST /auth/tenant/switch`; returns the new raw token.
+    /// `POST /v1/auth/tenant/switch`; returns the new raw token.
     ///
     /// # Errors
     ///
     /// As for [`Self::create_run`].
     pub async fn switch_tenant(&self, slug: &str) -> Result<SecretString, ClientError> {
-        let resp: AccessTokenResponse = self
-            .post_json("auth/tenant/switch", None, &TenantSwitchRequest { slug })
+        let request = TenantSwitchRequest {
+            slug: slug.to_owned(),
+        };
+        let resp: TenantSwitchResponse = self
+            .post_json("v1/auth/tenant/switch", None, &request)
             .await?;
         Ok(SecretString::from(resp.access_token))
+    }
+}
+
+/// Error for a failed device-flow request.
+fn device_failure(status: StatusCode, url: &Url, bytes: &[u8]) -> ClientError {
+    let method = Method::POST.as_str().to_owned();
+    let url = redacted_url(url);
+    if let Ok(error) = serde_json::from_slice::<DeviceErrorResponse>(bytes) {
+        return ClientError::DeviceFlow {
+            status,
+            method,
+            url,
+            error: error.error,
+        };
+    }
+    match serde_json::from_slice::<ProblemDetails>(bytes) {
+        Ok(problem) => ClientError::Api {
+            status,
+            method,
+            url,
+            problem: Box::new(problem),
+        },
+        Err(_) => ClientError::UnexpectedStatus {
+            status,
+            method,
+            url,
+            body: summarize_body(bytes),
+        },
     }
 }
 

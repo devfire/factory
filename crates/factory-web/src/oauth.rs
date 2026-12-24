@@ -1,29 +1,24 @@
-//! Browser GitHub OAuth flow, CLI device flow, tenant switch, and CLI
-//! logout (spec-multi-tenancy-identity, phase 1). Cookie/session plumbing
-//! shared with the UI lives in [`crate::auth`].
+//! Browser GitHub OAuth flow and device-flow approval page
+//! (spec-multi-tenancy-identity, phase 1). Cookie/session plumbing shared with
+//! the UI lives in [`crate::auth`]; the machine endpoints and the device-code
+//! state machine live in `factory-api`.
 
 use askama::Template;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Json, Redirect, Response};
-use factory_core::error::StoreError;
-use factory_core::identity::{DevicePoll, NewAuthRequest, NewDeviceCode, NewSession, SessionKind};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use factory_core::identity::{NewAuthRequest, SessionKind};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::auth::{
-    AUTH_REQUEST_TTL_SECS, AuthState, DEVICE_CODE_INTERVAL_SECS, DEVICE_CODE_TTL_SECS, OAuthPkce,
-    SESSION_MAX_AGE_SECS, append_cookie, authenticate_any, authenticate_request,
-    clear_state_cookie_value, cookie_session_id, csrf_token_for, mint_session_id, render_login,
-    safe_next, session_cookie_value, state_cookie_value, tokens_match, verify_state_cookie,
+    AUTH_REQUEST_TTL_SECS, AuthState, OAuthPkce, append_cookie, authenticate_request,
+    clear_state_cookie_value, csrf_token_for, render_login, safe_next, session_cookie_value,
+    state_cookie_value, tokens_match, verify_state_cookie,
 };
 use crate::origin::{MaybeConnectInfo, connect_peer};
-use factory_api::auth::{extract_bearer_token, hash_session_token};
-
-fn session_expiry(now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
-    now.checked_add_signed(chrono::Duration::seconds(i64::from(SESSION_MAX_AGE_SECS)))
-}
+use factory_api::auth::hash_session_token;
+use factory_api::auth_service::AuthError;
 
 #[derive(Debug, Deserialize)]
 pub struct NextQuery {
@@ -176,146 +171,32 @@ pub async fn github_callback(
             return login_error(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    let Some(expires_at) = session_expiry(now) else {
-        return login_error(StatusCode::INTERNAL_SERVER_ERROR);
+    let session = match auth
+        .service()
+        .create_session(
+            outcome.user_id,
+            outcome.personal_tenant_id,
+            SessionKind::Browser,
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to persist browser session");
+            return login_error(StatusCode::SERVICE_UNAVAILABLE);
+        }
     };
-    let session_id = mint_session_id();
-    let new_session = NewSession {
-        token_sha256: hash_session_token(&session_id),
-        user_id: outcome.user_id,
-        tenant_id: outcome.personal_tenant_id,
-        kind: SessionKind::Browser,
-        expires_at,
-        created_at: now,
-    };
-    if let Err(err) = auth.identity_store.create_session(&new_session).await {
-        tracing::error!(error = %err, "failed to persist browser session");
-        return login_error(StatusCode::SERVICE_UNAVAILABLE);
-    }
     let mut res = Redirect::to(&safe_next(Some(&consumed.next))).into_response();
     append_cookie(
         &mut res,
-        &session_cookie_value(&session_id, secure, Some(SESSION_MAX_AGE_SECS)),
+        &session_cookie_value(
+            session.token.expose_secret(),
+            secure,
+            Some(session.expires_in),
+        ),
     );
     append_cookie(&mut res, &clear_state_cookie_value(secure));
     res
-}
-
-const USER_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-
-fn mint_user_code() -> String {
-    let digest = Sha256::digest(uuid::Uuid::new_v4().as_bytes());
-    digest
-        .iter()
-        .take(8)
-        .map(|b| {
-            USER_CODE_ALPHABET
-                .get(usize::from(*b) % USER_CODE_ALPHABET.len())
-                .copied()
-                .unwrap_or(b'Z') as char
-        })
-        .collect()
-}
-
-fn device_error(status: StatusCode, error: &str) -> Response {
-    (status, Json(serde_json::json!({ "error": error }))).into_response()
-}
-
-/// `POST /auth/device/code` — issues a device+user code pair (RFC 8628 §3.1).
-/// Rate-limited by the login throttle in the router (per-IP), unlike polling.
-pub async fn device_code(State(auth): State<AuthState>) -> Response {
-    let now = auth.clock.now();
-    let Some(expires_at) = now.checked_add_signed(chrono::Duration::seconds(DEVICE_CODE_TTL_SECS))
-    else {
-        return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
-    };
-    let device_code = mint_session_id();
-    for _ in 0..5 {
-        let user_code = mint_user_code();
-        let request = NewDeviceCode {
-            device_code_sha256: hash_session_token(&device_code),
-            user_code: user_code.clone(),
-            expires_at,
-            created_at: now,
-            next_poll_at: now,
-            interval_secs: DEVICE_CODE_INTERVAL_SECS,
-        };
-        match auth.identity_store.create_device_code(&request).await {
-            Ok(()) => {
-                return Json(serde_json::json!({
-                    "device_code": device_code,
-                    "user_code": user_code,
-                    "verification_uri": "/auth/device",
-                    "expires_in": DEVICE_CODE_TTL_SECS,
-                    "interval": DEVICE_CODE_INTERVAL_SECS,
-                }))
-                .into_response();
-            }
-            Err(err) => tracing::debug!(error = %err, "device code create retry"),
-        }
-    }
-    device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error")
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DeviceTokenForm {
-    device_code: String,
-}
-
-/// `POST /auth/device/token` — RFC 8628 §3.4 (`device_code` in the body, never
-/// a query string). The raw session token is returned exactly once, on the
-/// first poll after browser approval; repeats get `410`.
-pub async fn device_token(
-    State(auth): State<AuthState>,
-    axum::Json(form): axum::Json<DeviceTokenForm>,
-) -> Response {
-    let now = auth.clock.now();
-    let Some(expires_at) = session_expiry(now) else {
-        return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
-    };
-    let raw_token = mint_session_id();
-    // user/tenant placeholders: the store substitutes the values recorded at
-    // approval time when it consumes the code.
-    let new_session = NewSession {
-        token_sha256: hash_session_token(&raw_token),
-        user_id: uuid::Uuid::nil(),
-        tenant_id: uuid::Uuid::nil(),
-        kind: SessionKind::Cli,
-        expires_at,
-        created_at: now,
-    };
-    let outcome = match auth
-        .identity_store
-        .poll_device_code(&hash_session_token(&form.device_code), &new_session, now)
-        .await
-    {
-        Ok(o) => o,
-        Err(err) => {
-            tracing::error!(error = %err, "device poll failed");
-            return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
-        }
-    };
-    match outcome {
-        DevicePoll::Unknown => device_error(StatusCode::BAD_REQUEST, "invalid_grant"),
-        DevicePoll::Expired => device_error(StatusCode::BAD_REQUEST, "expired_token"),
-        DevicePoll::Consumed => (
-            StatusCode::GONE,
-            Json(serde_json::json!({ "error": "consumed" })),
-        )
-            .into_response(),
-        DevicePoll::Pending => device_error(StatusCode::BAD_REQUEST, "authorization_pending"),
-        DevicePoll::SlowDown { interval_secs } => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "slow_down", "interval": interval_secs })),
-        )
-            .into_response(),
-        DevicePoll::Authorized => Json(serde_json::json!({
-            "access_token": raw_token,
-            "token_type": "Bearer",
-            "expires_in": SESSION_MAX_AGE_SECS,
-        }))
-        .into_response(),
-    }
 }
 
 /// Percent-encodes everything outside the RFC 3986 unreserved set, for
@@ -429,169 +310,31 @@ pub async fn device_approve(
     if !tokens_match(&csrf_token_for(&seed), &form.csrf_token) {
         return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
     }
-    let tenants = match auth.identity_store.list_user_tenants(context.user_id).await {
-        Ok(tenants) => tenants,
-        Err(err) => {
-            tracing::error!(
-                user_id = %context.user_id,
-                error = %err,
-                "device_approve tenant lookup failed"
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed").into_response();
-        }
-    };
-    let Some(tenant) = tenants.iter().find(|t| t.slug == form.tenant) else {
-        return (StatusCode::BAD_REQUEST, "unknown tenant").into_response();
-    };
-    let now = auth.clock.now();
-    let user_code = form.user_code.trim().to_ascii_uppercase();
     match auth
-        .identity_store
-        .authorize_device_code(&user_code, context.user_id, tenant.tenant_id, now)
+        .service()
+        .authorize_device_code(context.user_id, &form.tenant, &form.user_code)
         .await
     {
-        Ok(true) => match DeviceApprovedTemplate.render() {
+        Ok(()) => match DeviceApprovedTemplate.render() {
             Ok(html) => Html(html).into_response(),
             Err(err) => {
                 tracing::error!(error = %err, "failed to render device approved page");
                 (StatusCode::INTERNAL_SERVER_ERROR, "approval failed").into_response()
             }
         },
-        Ok(false) => (
-            StatusCode::BAD_REQUEST,
-            "code unknown, expired, or already used",
-        )
-            .into_response(),
+        Err(AuthError::TenantNotFound) => {
+            (StatusCode::BAD_REQUEST, "unknown tenant").into_response()
+        }
+        Err(err @ AuthError::InvalidUserCode) => {
+            (StatusCode::BAD_REQUEST, err.to_string()).into_response()
+        }
         Err(err) => {
             tracing::error!(
                 user_id = %context.user_id,
-                tenant_id = %tenant.tenant_id,
                 error = %err,
                 "device_approve authorize_device_code failed"
             );
             (StatusCode::INTERNAL_SERVER_ERROR, "approval failed").into_response()
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct TenantSwitchForm {
-    slug: String,
-}
-
-/// `POST /auth/tenant/switch` — rotates the caller's session onto another of
-/// their tenants (Bearer CLI or browser cookie). Browser callers must present
-/// the session-bound `X-CSRF-Token` and receive the rotated session solely
-/// via `Set-Cookie` (never in the JSON body, which would defeat `HttpOnly`);
-/// the raw token is returned in JSON only for `SessionKind::Cli`. The rotated
-/// session keeps the original expiry: only a login starts a new lifetime.
-pub async fn tenant_switch(
-    State(auth): State<AuthState>,
-    peer: MaybeConnectInfo,
-    headers: HeaderMap,
-    axum::Json(form): axum::Json<TenantSwitchForm>,
-) -> Response {
-    let Some(record) = authenticate_any(&headers, &auth).await else {
-        return device_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    };
-    let tenants = match auth.identity_store.list_user_tenants(record.user_id).await {
-        Ok(tenants) => tenants,
-        Err(err) => {
-            tracing::error!(
-                user_id = %record.user_id,
-                error = %err,
-                "tenant_switch tenant lookup failed"
-            );
-            return device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
-        }
-    };
-    let Some(tenant) = tenants
-        .iter()
-        .find(|t| t.slug == form.slug || t.tenant_id.to_string() == form.slug)
-    else {
-        return device_error(StatusCode::NOT_FOUND, "tenant not found");
-    };
-    // Recompute the old token hash from whichever credential was presented.
-    let old_hash = if let Some(raw) = extract_bearer_token(&headers) {
-        hash_session_token(&raw)
-    } else if let Some(session_id) = cookie_session_id(&headers) {
-        hash_session_token(&session_id)
-    } else {
-        return device_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    };
-    // Browser sessions are ambient credentials (the `HttpOnly` cookie rides
-    // along on cross-site requests), so the synchronizer CSRF token bound
-    // to the old session is required before any state change. CLI (Bearer)
-    // callers are not ambient and are exempt.
-    if record.kind == SessionKind::Browser {
-        let provided = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
-        let expected = csrf_token_for(old_hash.as_str());
-        if !provided.is_some_and(|candidate| tokens_match(&expected, candidate)) {
-            return device_error(StatusCode::FORBIDDEN, "CSRF validation failed.");
-        }
-    }
-    let now = auth.clock.now();
-    // Negative once the session has expired since it was authenticated above.
-    let Ok(expires_in) = u32::try_from((record.expires_at - now).num_seconds()) else {
-        return device_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    };
-    let raw_token = mint_session_id();
-    let new_session = NewSession {
-        token_sha256: hash_session_token(&raw_token),
-        user_id: record.user_id,
-        tenant_id: tenant.tenant_id,
-        kind: record.kind,
-        expires_at: record.expires_at,
-        created_at: now,
-    };
-    if let Err(err) = auth
-        .identity_store
-        .rotate_session(&old_hash, &new_session, now)
-        .await
-    {
-        tracing::error!(error = %err, "tenant switch rotate_session failed");
-        return if matches!(err, StoreError::Forbidden { .. }) {
-            device_error(StatusCode::FORBIDDEN, "forbidden")
-        } else {
-            device_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error")
-        };
-    }
-    let mut body = serde_json::json!({
-        "tenant_slug": tenant.slug,
-        "expires_in": expires_in,
-    });
-    if record.kind == SessionKind::Cli
-        && let Some(object) = body.as_object_mut()
-    {
-        object.insert(
-            "access_token".to_owned(),
-            serde_json::Value::String(raw_token.clone()),
-        );
-    }
-    let mut res = Json(body).into_response();
-    if record.kind == SessionKind::Browser {
-        append_cookie(
-            &mut res,
-            &session_cookie_value(
-                &raw_token,
-                auth.origin_policy()
-                    .request_is_https(&headers, connect_peer(peer)),
-                Some(expires_in),
-            ),
-        );
-    }
-    res
-}
-
-/// `POST /auth/logout` — revokes the Bearer CLI session (`factory logout`).
-pub async fn bearer_logout(State(auth): State<AuthState>, headers: HeaderMap) -> Response {
-    if let Some(raw) = extract_bearer_token(&headers)
-        && let Err(err) = auth
-            .identity_store
-            .revoke_session(&hash_session_token(&raw), auth.clock.now())
-            .await
-    {
-        tracing::warn!(error = %err, "cli session revoke failed");
-    }
-    StatusCode::NO_CONTENT.into_response()
 }

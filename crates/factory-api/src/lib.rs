@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod auth_service;
 pub mod client;
 pub mod client_auth;
 mod client_llm;
@@ -6,6 +7,7 @@ mod client_logs;
 mod client_mcp;
 mod client_repositories;
 mod client_workflows;
+mod device_auth;
 pub mod dto;
 pub mod error;
 pub mod forge_connect;
@@ -15,6 +17,7 @@ pub mod llm_openrouter;
 pub mod mcp_oauth_client;
 pub mod middleware;
 pub mod openapi;
+pub mod origin;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -53,10 +56,11 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::{LoginAllowlist, require_bearer_auth};
+use crate::auth_service::AuthService;
 use crate::error::ApiError;
 use crate::handlers::{
-    approvals, artifacts, health, identity, llm_providers, repositories, runs, skills, task_logs,
-    workflow_revisions, workflows,
+    approvals, artifacts, auth as auth_handlers, health, identity, llm_providers, repositories,
+    runs, skills, task_logs, workflow_revisions, workflows,
 };
 use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
@@ -255,6 +259,14 @@ pub struct ApiState {
     pub draining: Arc<AtomicBool>,
 }
 
+impl ApiState {
+    /// Session and device-flow operations over this state's identity store.
+    #[must_use]
+    pub fn auth_service(&self) -> AuthService {
+        AuthService::new(Arc::clone(&self.identity_store), Arc::clone(&self.clock))
+    }
+}
+
 /// Errors returned by [`serve_with_graceful_shutdown`].
 #[derive(Debug, Error)]
 pub enum ServeError {
@@ -265,6 +277,7 @@ pub enum ServeError {
 }
 
 /// Builds the Axum router and the generated `OpenAPI` 3.1.0 specification atomically via `utoipa-axum`.
+#[allow(clippy::too_many_lines)] // One flat route table.
 pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::OpenApi) {
     let auth_state = state.clone();
 
@@ -347,6 +360,15 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             handlers::mcp_servers::unbind_workflow_mcp_server
         ))
         .routes(routes!(workflow_revisions::get_workflow_revision))
+        .routes(routes!(auth_handlers::logout))
+        .routes(routes!(auth_handlers::switch_tenant))
+        .split_for_parts();
+    // Two routers: issuance and polling have different limits.
+    let (code_router, code_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(auth_handlers::device_code))
+        .split_for_parts();
+    let (token_router, token_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(auth_handlers::device_token))
         .split_for_parts();
     let (health_router, health_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(health::healthz))
@@ -355,11 +377,21 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(health::openapi_json))
         .split_for_parts();
     openapi.merge(health_openapi);
+    openapi.merge(code_openapi);
+    openapi.merge(token_openapi);
     document_shared_responses(&mut openapi);
 
     openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;
 
-    let router = assemble_router(state, auth_state, v1_router, health_router, &openapi);
+    let device_router = device_auth::router(&state, code_router, token_router);
+    let router = assemble_router(
+        state,
+        auth_state,
+        v1_router,
+        health_router,
+        device_router,
+        &openapi,
+    );
     (router, openapi)
 }
 
@@ -369,6 +401,7 @@ fn assemble_router(
     auth_state: ApiState,
     v1_router: Router<ApiState>,
     health_router: Router<ApiState>,
+    device_router: Router,
     openapi: &utoipa::openapi::OpenApi,
 ) -> Router {
     let max_concurrency = state.config.max_concurrency.max(1);
@@ -410,6 +443,7 @@ fn assemble_router(
 
     api_router
         .merge(health_router)
+        .merge(device_router)
         .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
         .layer(SetSensitiveRequestHeadersLayer::new([
             header::AUTHORIZATION,

@@ -240,13 +240,19 @@ plane (and future provider decrypt) is tenant-aware.
   outcomes are distinct: unknown code → `400 invalid_grant`; expired → `400
   expired_token`; consumed → `410` (CLI restarts login rather than polling forever).
   The CLI stores the token at `~/.config/factory/credentials` (`0600`).
-  `factory logout` revokes it; `factory whoami` shows user/tenant/role.
+  `factory logout` revokes it (`POST /v1/auth/logout`), `factory tenant use` rotates
+  it (`POST /v1/auth/tenant/switch`); `factory whoami` shows user/tenant/role.
   No `--api-key` flag, no env key. `user_code` is globally `UNIQUE` (generated random
   from an unambiguous alphabet with retry-on-conflict).
-  Poll throttling is **separate from the IP login throttle** (`crates/factory-web/src/lib.rs:78`
-  allows 5/min/IP; a 5 s poll is 12/min and would lock itself and its whole NAT out):
-  per-device_code enforcement via `next_poll_at`/`interval_secs` on the row — early
-  polls get `slow_down` and the interval doubles (RFC 8628 §3.5).
+  `/auth/device/token` is **not throttled per IP** (a 5 s poll is 12/min, so a shared
+  limit would lock out a whole NAT): enforcement is per device_code via
+  `next_poll_at`/`interval_secs` on the row — early polls get `slow_down` and the
+  interval doubles (RFC 8628 §3.5).
+  `/auth/device/*` and `POST /v1/auth/{logout,tenant/switch}` are served by
+  `factory-api` (state machine: `AuthService`) and listed in `api/openapi.yaml`.
+  The device routes answer errors as `{"error": ...}`; `/v1/auth/*` require the
+  Bearer token and answer RFC 9457 problem details. The browser approval page
+  (`/auth/device`, `/auth/device/approve`) is served by `factory-web`.
 - The GitHub access token is used only inside `authenticate()` and is then
   **discarded**, never stored or logged. Forge access is separate: a per-tenant
   GitHub App installation (issue #145, below).
