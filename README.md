@@ -25,6 +25,8 @@ A sample run that failed
 ![skills](<images/Screenshot From 2026-12-23 21-47-28.png>)
 ## LLM Providers
 ![alt text](<images/Screenshot From 2026-12-23 22-42-05.png>)
+## Visual workflow designer
+![alt text](<images/Screenshot From 2026-12-23 22-49-09.png>)
 
 # The "how"
 Believe it or not, this wasn't built via, "Claude build me a software factory make no mistakes let me know when done thanks".
