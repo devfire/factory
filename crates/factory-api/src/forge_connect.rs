@@ -9,10 +9,10 @@ use factory_core::repository::{ForgeConnectRequest, ForgeConnection};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use uuid::Uuid;
 
 use crate::ApiState;
 use crate::auth::hash_session_token;
+use crate::auth_service::mint_session_id;
 use crate::dto::ForgeAuthorizationResponse;
 use crate::error::ApiError;
 
@@ -23,10 +23,6 @@ pub(crate) fn connect_api(state: &ApiState) -> Result<&Arc<dyn ForgeConnectApi>,
     state.forge.as_ref().ok_or_else(|| {
         ApiError::service_unavailable("this deployment has no GitHub App configured")
     })
-}
-
-fn random_token() -> String {
-    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 /// Starts a connect for `account`, remembering who asked.
@@ -41,8 +37,8 @@ pub async fn start(
 ) -> Result<ForgeAuthorizationResponse, ApiError> {
     let forge = connect_api(state)?;
     crate::dto::validate_forge_name(&account, "account")?;
-    let token = random_token();
-    let verifier = random_token();
+    let token = mint_session_id();
+    let verifier = mint_session_id();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let now = state.clock.now();
     let expires_at = now
