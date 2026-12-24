@@ -1,6 +1,8 @@
 //! Runs the real `factory` binary through the device login flow.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::os::unix::fs::PermissionsExt;
+
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -29,6 +31,8 @@ async fn container_login_prints_public_browser_url() {
         .await;
 
     let credentials = tempfile::tempdir().unwrap();
+    // A shared directory the user picked must keep its mode.
+    std::fs::set_permissions(credentials.path(), PermissionsExt::from_mode(0o755)).unwrap();
     let credentials_file = credentials.path().join("credentials");
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_factory"))
         .arg("login")
@@ -55,5 +59,26 @@ async fn container_login_prints_public_browser_url() {
         )
     );
     assert!(credentials_file.is_file());
+    let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(credentials.path()), 0o755);
+    assert_eq!(mode(credentials_file.as_path()), 0o600);
     api.verify().await;
+}
+
+#[tokio::test]
+async fn unreadable_credentials_are_not_reported_as_logged_out() {
+    // A directory at the file's path fails to read even when run as root.
+    let unreadable = tempfile::tempdir().unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_factory"))
+        .arg("whoami")
+        .env_clear()
+        .env("FACTORY_CREDENTIALS_FILE", unreadable.path())
+        .output()
+        .await
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("failed to read stored CLI credentials"));
+    assert!(!stderr.contains("factory login"), "{stderr}");
 }

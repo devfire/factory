@@ -82,6 +82,7 @@ pub(crate) fn resolve_idempotency_key(raw: Option<String>, prefix: &str) -> Resu
 
 pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
     let token = crate::credentials::load()
+        .context("failed to read stored CLI credentials")?
         .context("no stored CLI session token; run `factory login` first")?;
     FactoryClient::new(&api.resolved_api_url(), token)
         .context("failed to initialize control-plane API client")
@@ -108,7 +109,7 @@ pub(crate) async fn cmd_logout(api: &ApiClientArgs) -> Result<()> {
                 );
             }
         }
-        Err(err) => eprintln!("warning: {err}"),
+        Err(err) => eprintln!("warning: {err:#}"),
     }
     crate::credentials::clear();
     println!("Logged out.");

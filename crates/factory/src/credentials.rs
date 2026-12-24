@@ -34,8 +34,9 @@ fn temp_path(dir: &std::path::Path) -> PathBuf {
 }
 
 /// Persists the CLI session token atomically with `0600` permissions:
-/// parent dir `0700`, write to an `O_CREAT | O_EXCL` temp file in the same
-/// directory, `fsync`, then `rename` over the destination. A pre-existing
+/// create missing parent dirs as `0700` (existing ones keep their mode),
+/// write to an `O_CREAT | O_EXCL` temp file in the same directory,
+/// `fsync`, then `rename` over the destination. A pre-existing
 /// credentials file with loose permissions is therefore replaced by a
 /// `0600` one instead of keeping its mode.
 pub(crate) fn save(token: &SecretString) -> std::io::Result<()> {
@@ -47,12 +48,16 @@ pub(crate) fn save(token: &SecretString) -> std::io::Result<()> {
     })?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        std::fs::create_dir_all(parent)?;
+        // The mode applies only to directories created here: an existing
+        // one may be shared, so its permissions are not ours to change.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        builder.create(parent)?;
     }
     let dir = parent.map_or_else(
         || std::path::PathBuf::from("."),
@@ -122,12 +127,24 @@ pub(crate) fn save(token: &SecretString) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Loads the stored token, if any.
-pub(crate) fn load() -> Option<SecretString> {
-    let path = credentials_path()?;
-    let content = std::fs::read_to_string(path).ok()?;
+/// Loads the stored token. `Ok(None)` means none is stored; a file that
+/// exists but cannot be read is an error.
+pub(crate) fn load() -> std::io::Result<Option<SecretString>> {
+    let Some(path) = credentials_path() else {
+        return Ok(None);
+    };
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!("{}: {err}", path.display()),
+            ));
+        }
+    };
     let token = content.trim();
-    (!token.is_empty()).then(|| SecretString::from(token.to_owned()))
+    Ok((!token.is_empty()).then(|| SecretString::from(token.to_owned())))
 }
 
 /// Deletes the credentials file (logout). Missing file is not an error.
