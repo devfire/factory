@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tracing::error;
 use utoipa::ToSchema;
 
+use crate::auth_service::AuthError;
 use crate::dto::ValidationError;
 
 /// Media type of every error body this API emits.
@@ -356,6 +357,18 @@ impl ApiError {
 impl From<StoreError> for ApiError {
     fn from(err: StoreError) -> Self {
         Self::from_store(err, None)
+    }
+}
+
+impl From<AuthError> for ApiError {
+    fn from(err: AuthError) -> Self {
+        match err {
+            AuthError::Unauthenticated => Self::unauthorized("invalid or expired session token"),
+            AuthError::TenantNotFound => Self::not_found("tenant not found"),
+            AuthError::InvalidUserCode => Self::bad_request(err.to_string()),
+            AuthError::ExpiryOutOfRange => Self::internal(err.to_string()),
+            AuthError::Store(err) => err.into(),
+        }
     }
 }
 

@@ -7,6 +7,203 @@ info:
     identifier: LicenseRef-MITNC-1.0
   version: "1.0.0"
 paths:
+  /auth/device/code:
+    post:
+      tags:
+      - auth
+      summary: |-
+        Issue a device and user code pair (RFC 8628 §3.1). Rate limited to 5
+        requests per minute per client address.
+      operationId: device_code
+      responses:
+        "200":
+          description: Device and user codes
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceCodeResponse"
+        "403":
+          description: "`invalid_request`: cross-origin browser request"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "429":
+          description: "`slow_down`: per-address request limit reached"
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+              description: Seconds to wait before retrying
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "500":
+          description: "`server_error`"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "503":
+          description: "`temporarily_unavailable`: overloaded"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "504":
+          description: "`temporarily_unavailable`: timed out"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+      security: []
+  /auth/device/token:
+    post:
+      tags:
+      - auth
+      summary: |-
+        Poll for the session token of an approved device code (RFC 8628 §3.4).
+        Not limited per client address; each device code is throttled on its own
+        and answers `slow_down` when polled early.
+      operationId: device_token
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceTokenRequest"
+        required: true
+      responses:
+        "200":
+          description: Session token, returned exactly once
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceTokenResponse"
+        "400":
+          description: "`authorization_pending`, `slow_down`, `expired_token`, `invalid_grant`, or `invalid_request`"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "403":
+          description: "`invalid_request`: cross-origin browser request"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "410":
+          description: "`consumed`: the token was already returned"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "413":
+          description: "`invalid_request`: body exceeds 256 KiB"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "415":
+          description: "`invalid_request`: body is not `application/json`"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "500":
+          description: "`server_error`"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "503":
+          description: "`temporarily_unavailable`: overloaded"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+        "504":
+          description: "`temporarily_unavailable`: timed out"
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceErrorResponse"
+      security: []
   /healthz:
     get:
       tags:
@@ -90,6 +287,105 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+  /v1/auth/logout:
+    post:
+      tags:
+      - auth
+      summary: Revoke the presented Bearer session.
+      operationId: logout
+      responses:
+        "204":
+          description: Session revoked
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/auth/tenant/switch:
+    post:
+      tags:
+      - auth
+      summary: |-
+        Move the Bearer session to another of the caller's tenants. The presented
+        token is revoked and a new one returned, expiring when the old one would have.
+      operationId: switch_tenant
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TenantSwitchRequest"
+        required: true
+      responses:
+        "200":
+          description: Rotated session
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantSwitchResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Session or membership was revoked during the switch
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Not one of the caller's tenants
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid request body
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   /v1/forge/connections:
     get:
       tags:
@@ -4080,6 +4376,89 @@ components:
           type: boolean
         revoke_instruction:
           type: string
+    DeviceCodeResponse:
+      type: object
+      description: Device/user code pair (RFC 8628 §3.2).
+      required:
+      - device_code
+      - user_code
+      - verification_uri
+      - expires_in
+      - interval
+      properties:
+        device_code:
+          type: string
+          description: Secret the device polls with.
+        expires_in:
+          type: integer
+          format: int64
+          description: Seconds until both codes expire.
+        interval:
+          type: integer
+          format: int64
+          description: Minimum seconds between polls.
+        user_code:
+          type: string
+          description: Code the user types on the verification page.
+        verification_uri:
+          type: string
+          description: Path of the browser approval page, relative to the public origin.
+    DeviceErrorCode:
+      type: string
+      description: "`error` values of the device-flow endpoints."
+      enum:
+      - authorization_pending
+      - slow_down
+      - expired_token
+      - consumed
+      - invalid_grant
+      - invalid_request
+      - server_error
+      - temporarily_unavailable
+    DeviceErrorResponse:
+      type: object
+      description: RFC 8628 / RFC 6749 error body used by `/auth/device/*`.
+      required:
+      - error
+      properties:
+        error:
+          $ref: "#/components/schemas/DeviceErrorCode"
+        error_description:
+          type:
+          - string
+          - "null"
+        interval:
+          type:
+          - integer
+          - "null"
+          format: int64
+          description: New minimum polling interval, sent with `slow_down` on the token endpoint.
+    DeviceTokenRequest:
+      type: object
+      description: Body of one device-token poll. Unknown members are ignored (RFC 6749 §3.2).
+      required:
+      - device_code
+      properties:
+        device_code:
+          type: string
+          maxLength: 128
+    DeviceTokenResponse:
+      type: object
+      description: Successful device-token response (RFC 6749 §5.1).
+      required:
+      - access_token
+      - token_type
+      - expires_in
+      properties:
+        access_token:
+          type: string
+        expires_in:
+          type: integer
+          format: int32
+          description: Seconds until the session expires.
+          minimum: 0
+        token_type:
+          $ref: "#/components/schemas/TokenType"
     DisconnectLlmProviderResponse:
       type: object
       description: |-
@@ -5275,6 +5654,43 @@ components:
           type: integer
           format: int32
           minimum: 0
+    TenantSwitchRequest:
+      type: object
+      description: Body of `POST /v1/auth/tenant/switch`.
+      required:
+      - slug
+      properties:
+        slug:
+          type: string
+          description: Slug or UUID of one of the caller's tenants.
+          maxLength: 128
+          minLength: 1
+      additionalProperties: false
+    TenantSwitchResponse:
+      type: object
+      description: The rotated session. The previous token is revoked.
+      required:
+      - tenant_slug
+      - access_token
+      - token_type
+      - expires_in
+      properties:
+        access_token:
+          type: string
+        expires_in:
+          type: integer
+          format: int32
+          description: Seconds until expiry, inherited from the previous session.
+          minimum: 0
+        tenant_slug:
+          type: string
+        token_type:
+          $ref: "#/components/schemas/TokenType"
+    TokenType:
+      type: string
+      description: Token type of every issued session.
+      enum:
+      - Bearer
     UpdateRepositoryRequest:
       type: object
       description: |-
@@ -5626,6 +6042,8 @@ components:
       bearerFormat: CLI session token
       description: "Bearer CLI session token from `factory login` (`Authorization: Bearer <token>`). Browser cookies never authenticate `/v1/*`."
 tags:
+- name: auth
+  description: Device authorization flow (RFC 8628) and Bearer session operations
 - name: health
   description: Liveness/readiness probes and API specification
 - name: runs

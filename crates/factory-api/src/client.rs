@@ -91,6 +91,14 @@ pub enum ClientError {
         url: String,
         body: String,
     },
+    /// An RFC 8628 error from `/auth/device/*`.
+    #[error("API returned HTTP {status} for {method} {url}: {}", .error.as_str())]
+    DeviceFlow {
+        status: StatusCode,
+        method: String,
+        url: String,
+        error: crate::dto::DeviceErrorCode,
+    },
     #[error("HTTP transport error: {0}")]
     Transport(#[from] reqwest::Error),
     #[error("response exceeded maximum allowed size of {max_bytes} bytes")]

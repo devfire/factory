@@ -32,6 +32,10 @@ use crate::dto::{
     RepositoryListResponse, RepositoryResponse, RunAccessDto, UpdateRepositoryRequest,
     WorkflowPolicyDto,
 };
+use crate::dto::{
+    DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
+    DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
+};
 use crate::error::{PROBLEM_JSON, ProblemDetails};
 
 /// Adds the HTTP Bearer security scheme to the generated `OpenAPI` 3.1.0 document.
@@ -333,8 +337,17 @@ fn add_retry_after(response: &mut Response, description: &str) {
         WorkflowMcpBindingsResponse,
         ReplaceWorkflowMcpBindingsRequest,
         BindMcpServerRequest,
+        DeviceCodeResponse,
+        DeviceTokenRequest,
+        DeviceTokenResponse,
+        DeviceErrorCode,
+        DeviceErrorResponse,
+        TenantSwitchRequest,
+        TenantSwitchResponse,
+        TokenType,
     )),
     tags(
+        (name = "auth", description = "Device authorization flow (RFC 8628) and Bearer session operations"),
         (name = "health", description = "Liveness/readiness probes and API specification"),
         (name = "runs", description = "Workflow run submission, inspection, and event pagination"),
         (name = "repositories", description = "GitHub App connections and registered repositories"),

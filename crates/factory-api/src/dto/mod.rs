@@ -1,3 +1,4 @@
+mod auth;
 mod identity;
 mod llm;
 pub mod mcp;
@@ -9,6 +10,10 @@ mod skills;
 mod task_logs;
 mod workflows;
 
+pub use auth::{
+    DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
+    DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
+};
 pub use identity::{MeResponse, MembershipAuditEventResponse, RevokeSessionsResponse};
 pub use llm::{
     DisconnectLlmProviderResponse, EnrollLlmProviderRequest, LlmProviderBindingResponse,

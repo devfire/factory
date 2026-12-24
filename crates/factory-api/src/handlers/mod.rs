@@ -4,6 +4,7 @@
 
 pub mod approvals;
 pub mod artifacts;
+pub mod auth;
 pub mod health;
 pub mod identity;
 pub mod llm_enroll;

@@ -1,21 +1,16 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self as axum_mw, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
-use factory_api::IpCidr;
 use factory_api::middleware::{
-    MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
+    LoginRateLimiter, MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span,
+    request_id_middleware,
 };
 use tower::ServiceBuilder;
 use tower::limit::ConcurrencyLimitLayer;
@@ -194,134 +189,13 @@ pub(crate) fn css_asset<S: Clone + Send + Sync + 'static>(body: &'static str) ->
     })
 }
 
-/// Hard cap on tracked client IPs per limiter instance. Legitimate login
-/// traffic is far below this (each tracked IP gets at most `limit` requests
-/// per minute), so a flood of distinct source IPs cannot grow the map beyond
-/// it; excess new IPs evict an arbitrary existing entry (its owner simply
-/// gets a fresh window) instead of allocating unboundedly.
-pub(crate) const MAX_TRACKED_IPS: usize = 4096;
-/// Full expired-window sweeps run once per this many `allowed` calls
-/// (amortized O(N/interval)) rather than on every request.
-const CLEANUP_INTERVAL: u64 = 256;
-
-/// Fixed-window, **per-pod** login throttle: at most `limit` submits per
-/// client key per minute. The key is derived from the client IP (see
-/// [`client_ip`]: `unknown` when the connection has no peer info, e.g.
-/// in-process tests).
-/// State is in-memory per process/router (not shared across replicas behind
-/// a load balancer), hard-capped at [`MAX_TRACKED_IPS`] entries.
-#[derive(Clone)]
-pub(crate) struct LoginRateLimiter {
-    pub(crate) attempts: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
-    limit: u32,
-    trusted_proxy_cidrs: Arc<Vec<IpCidr>>,
-    calls: Arc<AtomicU64>,
-}
-
-impl LoginRateLimiter {
-    pub(crate) fn new(limit: u32, trusted_proxy_cidrs: Vec<IpCidr>) -> Self {
-        Self {
-            attempts: Arc::new(Mutex::new(HashMap::new())),
-            limit: limit.max(1),
-            trusted_proxy_cidrs: Arc::new(trusted_proxy_cidrs),
-            calls: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    pub(crate) fn allowed(&self, key: &str) -> bool {
-        let now = Instant::now();
-        let mut attempts = self
-            .attempts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Amortized sweep of expired windows; the hard cap below — not this
-        // sweep — is what bounds the map, so a flood cannot force an O(N)
-        // scan on every request.
-        if self
-            .calls
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(CLEANUP_INTERVAL)
-        {
-            attempts
-                .retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(60));
-        }
-        if !attempts.contains_key(key) && attempts.len() >= MAX_TRACKED_IPS {
-            // Evict one arbitrary entry so a new IP is still tracked without
-            // growing the map; `keys().next()` is O(1).
-            if let Some(evict) = attempts.keys().next().cloned() {
-                attempts.remove(&evict);
-            }
-        }
-        let entry = attempts.entry(key.to_owned()).or_insert((now, 0));
-        // A stale window for this key restarts instead of counting forever.
-        if now.duration_since(entry.0) >= Duration::from_secs(60) {
-            *entry = (now, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
-        entry.1 <= self.limit
-    }
-}
-
-/// Maps a client address to its rate-limit bucket. One IPv6 client commonly
-/// controls a whole /64 and can rotate through it, so IPv6 is keyed by that
-/// prefix. IPv4-mapped addresses are keyed as their IPv4 form, both so they
-/// share the native bucket and so they do not all collapse into `::/64`.
-fn bucket_key(ip: IpAddr) -> String {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => {
-            let prefix = Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64));
-            format!("{prefix}/64")
-        }
-    }
-}
-
-/// Resolves the client's rate-limit key (see [`bucket_key`]). The TCP peer is
-/// authoritative:
-/// `X-Forwarded-For` is only consulted when the peer is inside a configured
-/// trusted-proxy CIDR (otherwise any client could spoof its identity, or —
-/// behind a proxy — every client would collapse into the proxy's single
-/// bucket and one client could lock out all of them). When trusted, the
-/// chain is walked right-to-left past trusted hops and the first untrusted
-/// address is the client; if every hop is trusted, the leftmost is.
-pub(crate) fn client_ip(req: &Request, trusted_proxy_cidrs: &[IpCidr]) -> String {
-    let Some(peer) = req
-        .extensions()
-        .get::<ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| info.0.ip())
-    else {
-        return "unknown".to_owned();
-    };
-    if trusted_proxy_cidrs.is_empty()
-        || !trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(&peer))
-    {
-        return bucket_key(peer);
-    }
-    let forwarded: Vec<IpAddr> = req
-        .headers()
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
-        .collect();
-    for ip in forwarded.iter().rev() {
-        if !trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(ip)) {
-            return bucket_key(*ip);
-        }
-    }
-    bucket_key(forwarded.first().copied().unwrap_or(peer))
-}
-
+/// Plain-text `429` flavor of the shared [`LoginRateLimiter`] for browser routes.
 pub(crate) async fn login_rate_limit(
     State(limiter): State<LoginRateLimiter>,
     req: Request,
     next: Next,
 ) -> Response {
-    // Key by address only: `SocketAddr::to_string()` includes the ephemeral
-    // source port, which would give every connection its own bucket.
-    let key = client_ip(&req, &limiter.trusted_proxy_cidrs);
-    if limiter.allowed(&key) {
+    if limiter.admits(&req) {
         next.run(req).await
     } else {
         (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests").into_response()
