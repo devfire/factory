@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use chrono::{DateTime, Utc};
-use factory_api::build_router;
 use factory_api::mcp_oauth_client::{
     HttpMcpTokenRefresher, McpOAuthHttpClient, exchange_authorization_code, register_dynamic_client,
 };
@@ -284,7 +283,7 @@ fn create_body() -> serde_json::Value {
 #[tokio::test]
 async fn mcp_crud_clear_and_redaction() {
     let fake = Arc::new(FakeMcp::default());
-    let app = build_router(state(fake.clone()));
+    let app = common::build_router(state(fake.clone()));
     let (st, v) = req(&app, "POST", "/v1/mcp-servers", Some(create_body())).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     let id = v["id"].as_str().unwrap().to_owned();
@@ -335,7 +334,7 @@ async fn mcp_crud_clear_and_redaction() {
 
 #[tokio::test]
 async fn mcp_create_validation_422_and_unknown_field() {
-    let app = build_router(state(Arc::new(FakeMcp::default())));
+    let app = common::build_router(state(Arc::new(FakeMcp::default())));
     let (st, _) = req(&app, "POST", "/v1/mcp-servers", Some(serde_json::json!({"name":"bad name!","transport":"http","endpoint_url":"https://example.com/mcp","auth_mode":"oauth2"}))).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     let (st, _) = req(&app, "POST", "/v1/mcp-servers", Some(serde_json::json!({"name":"ok","transport":"stdio","endpoint_url":"https://example.com/mcp","auth_mode":"none"}))).await;
@@ -352,7 +351,7 @@ async fn mcp_create_validation_422_and_unknown_field() {
 #[tokio::test]
 async fn patch_scopes_only_does_not_reset_but_endpoint_does() {
     let fake = Arc::new(FakeMcp::default());
-    let app = build_router(state(fake.clone()));
+    let app = common::build_router(state(fake.clone()));
     let (_, v) = req(&app, "POST", "/v1/mcp-servers", Some(create_body())).await;
     let id = v["id"].as_str().unwrap().to_owned();
     let (st, v) = req(
@@ -378,7 +377,7 @@ async fn patch_scopes_only_does_not_reset_but_endpoint_does() {
 #[tokio::test]
 async fn binding_ceiling_422_and_bind_flow() {
     let fake = Arc::new(FakeMcp::default());
-    let app = build_router(state(fake.clone()));
+    let app = common::build_router(state(fake.clone()));
     let (_, v) = req(&app, "POST", "/v1/mcp-servers", Some(create_body())).await;
     let id = v["id"].as_str().unwrap().to_owned();
     let wf = Uuid::new_v4();

@@ -1,11 +1,15 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod conformance;
 pub mod delay_store;
+pub mod driver;
+pub mod fakes;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use axum::Router;
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
@@ -17,6 +21,18 @@ use factory_store_pg::PgStore;
 use secrecy::SecretString;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+
+/// `factory_api::build_router`, with every response checked against the spec.
+/// Tests must build routers through here, or their responses go unchecked.
+pub fn build_router(state: ApiState) -> Router {
+    conformance::conforming(factory_api::build_router(state))
+}
+
+/// [`build_router`] that also returns the generated document.
+pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::OpenApi) {
+    let (router, openapi) = factory_api::build_router_and_openapi(state);
+    (conformance::conforming(router), openapi)
+}
 
 pub struct FixedClock;
 impl Clock for FixedClock {

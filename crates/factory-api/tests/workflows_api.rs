@@ -4,7 +4,6 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use factory_api::build_router;
 use factory_api::client::ClientError;
 use factory_api::dto::{
     CreateRunApiRequest, CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest,
@@ -70,7 +69,7 @@ fn create_run_dto_enforces_mutual_exclusion_and_backward_compat() {
 
 #[tokio::test]
 async fn patch_rejects_name_field_and_post_requires_idempotency_key() {
-    let app = build_router(common::api_state(common::lazy_store(), false));
+    let app = common::build_router(common::api_state(common::lazy_store(), false));
     let auth = "Bearer alice-secret-token-12345678";
 
     let patch_resp = app
@@ -108,7 +107,7 @@ async fn patch_rejects_name_field_and_post_requires_idempotency_key() {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn workflows_end_to_end_via_client(pool: PgPool) {
     let store = Arc::new(PgStore::new(pool));
-    let router = build_router(common::api_state_pg(store, false).await);
+    let router = common::build_router(common::api_state_pg(store, false).await);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

@@ -7,88 +7,14 @@ mod common;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use factory_api::{ApiState, build_router, forge_connect};
-use factory_core::forge::{
-    ForgeAccountType, ForgeConnectApi, ForgeError, ForgeRepository, RepositoryGrant,
-    VerifiedInstallation,
-};
+use common::fakes::FakeForge;
+use factory_api::{ApiState, forge_connect};
 use factory_core::identity::{NewSession, SessionKind};
-use factory_core::ids::CommitSha;
 use sqlx::PgPool;
 use tower::ServiceExt;
 use url::Url;
-
-/// `code` "admin" proves admin rights over the account; anything else fails.
-#[derive(Debug)]
-struct FakeForge;
-
-#[async_trait]
-impl ForgeConnectApi for FakeForge {
-    fn host(&self) -> &'static str {
-        "github.com"
-    }
-
-    fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url {
-        Url::parse_with_params(
-            "https://github.com/login/oauth/authorize",
-            [("state", state), ("code_challenge", pkce_challenge)],
-        )
-        .unwrap()
-    }
-
-    fn install_url(&self) -> Url {
-        Url::parse("https://github.com/apps/factory/installations/new").unwrap()
-    }
-
-    async fn verify_installation(
-        &self,
-        code: &str,
-        _pkce_verifier: &str,
-        account: &str,
-    ) -> Result<VerifiedInstallation, ForgeError> {
-        if code != "admin" {
-            return Err(ForgeError::NotAdministrator);
-        }
-        Ok(VerifiedInstallation {
-            installation_id: 42,
-            account_id: 7,
-            account_login: account.to_owned(),
-            account_type: ForgeAccountType::Organization,
-        })
-    }
-
-    async fn find_repository(
-        &self,
-        _installation_id: i64,
-        owner: &str,
-        name: &str,
-    ) -> Result<ForgeRepository, ForgeError> {
-        if name == "missing" {
-            return Err(ForgeError::RepositoryNotAccessible);
-        }
-        Ok(ForgeRepository {
-            forge_repository_id: 1000,
-            owner: owner.to_owned(),
-            name: name.to_owned(),
-            clone_url: format!("https://github.com/{owner}/{name}.git"),
-        })
-    }
-
-    async fn resolve_commit(
-        &self,
-        grant: &RepositoryGrant,
-        reference: &str,
-    ) -> Result<CommitSha, ForgeError> {
-        assert_eq!(grant.forge_repository_id, 1000);
-        match reference {
-            "HEAD" | "main" | "heads/main" => Ok(CommitSha::parse(&"a".repeat(40)).unwrap()),
-            _ => Err(ForgeError::RefNotFound),
-        }
-    }
-}
 
 async fn request(
     app: &axum::Router,
@@ -156,7 +82,7 @@ async fn authorize(app: &axum::Router, token: &str) -> String {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn connect_register_and_run_stay_inside_one_tenant(pool: PgPool) {
     let state = state(pool).await;
-    let app = build_router(state.clone());
+    let app = common::build_router(state.clone());
     let alice = common::seeded_auth_for(&state, "111", "alice").await;
     let bob = common::seeded_auth_for(&state, "222", "bob").await;
 
@@ -277,7 +203,7 @@ async fn connect_register_and_run_stay_inside_one_tenant(pool: PgPool) {
 async fn without_a_github_app_connecting_is_unavailable(pool: PgPool) {
     let mut state = state(pool).await;
     state.forge = None;
-    let app = build_router(state);
+    let app = common::build_router(state);
     let (status, content_type, _) = request(
         &app,
         "POST",
@@ -313,7 +239,7 @@ async fn registered(app: &axum::Router, state: &ApiState) -> String {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn refs_resolve_only_for_callers_who_may_run_the_repository(pool: PgPool) {
     let state = state(pool.clone()).await;
-    let app = build_router(state.clone());
+    let app = common::build_router(state.clone());
     let id = registered(&app, &state).await;
     let uri = |reference: &str| format!("/v1/repositories/{id}/commit?ref={reference}");
 
@@ -381,7 +307,7 @@ async fn refs_resolve_only_for_callers_who_may_run_the_repository(pool: PgPool) 
     let mut without_app = state.clone();
     without_app.forge = None;
     let (status, _, _) = request(
-        &build_router(without_app),
+        &common::build_router(without_app),
         "GET",
         &uri("main"),
         common::ALICE_TOKEN,

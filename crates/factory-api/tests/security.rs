@@ -5,7 +5,6 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use factory_api::auth::LoginAllowlist;
-use factory_api::build_router;
 use factory_api::client::FactoryClient;
 use factory_api::dto::{RunResponse, validate_base_commit_sha, validate_repo_url};
 use factory_api::error::ProblemDetails;
@@ -69,7 +68,7 @@ fn repo_url_and_base_commit_validation_enforces_trust_boundary() {
 
 #[tokio::test]
 async fn auth_unknown_fields_and_oversize_body_are_rejected() {
-    let router = build_router(common::api_state(common::lazy_store(), false));
+    let router = common::build_router(common::api_state(common::lazy_store(), false));
 
     for auth_header in [None, Some("Basic dXNlcjpwYXNz"), Some("Bearer wrong-token")] {
         let mut req = Request::builder().uri("/v1/runs");
@@ -158,7 +157,7 @@ async fn auth_unknown_fields_and_oversize_body_are_rejected() {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool) {
     // Actor labels (alice/bob logins from seeded CLI sessions) scope idempotency.
-    let router = build_router(common::api_state_pg(common::pg_store(pool), false).await);
+    let router = common::build_router(common::api_state_pg(common::pg_store(pool), false).await);
 
     let payload = serde_json::json!({
         "repo_url": "https://github.com/org/repo.git",
@@ -218,7 +217,7 @@ async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool
 /// vice versa — every read/action path answers 404 (no existence oracle).
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn cross_tenant_run_access_returns_404_both_ways(pool: PgPool) {
-    let router = build_router(common::api_state_pg(common::pg_store(pool), false).await);
+    let router = common::build_router(common::api_state_pg(common::pg_store(pool), false).await);
 
     let mut payload = serde_json::json!({
         "repo_url": "https://github.com/org/repo.git",
@@ -363,7 +362,7 @@ async fn cross_tenant_run_access_returns_404_both_ways(pool: PgPool) {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn membership_audit_is_an_admin_only_tenant_scoped_envelope(pool: PgPool) {
     let store = common::pg_store(pool);
-    let router = build_router(common::api_state_pg(store.clone(), false).await);
+    let router = common::build_router(common::api_state_pg(store.clone(), false).await);
     let alice = common::seeded_auth(&store, "111", "alice").await;
     let bob = common::seeded_auth(&store, "222", "bob").await;
     let get = async |tenant: uuid::Uuid, query: &str, token: &str| {

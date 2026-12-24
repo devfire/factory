@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use factory_api::ApiState;
 use factory_api::auth::hash_session_token;
 use factory_api::client::{ClientError, ConvertOutcome, FactoryClient, RunStreamMessage};
 use factory_api::dto::{ConvertWorkflowApiRequest, CreateRunApiRequest, CreateWorkflowApiRequest};
 use factory_api::services::stream::{SSE_REVALIDATE_INTERVAL, SessionRef, StreamHub};
-use factory_api::{ApiState, build_router};
 use factory_core::events::{BroadcastEventBus, ChangeEvent};
 use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex};
 use secrecy::SecretString;
@@ -38,7 +38,7 @@ impl Server {
         configure(&mut state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let router = build_router(state.clone());
+        let router = common::build_router(state.clone());
         tokio::spawn(async move { axum::serve(listener, router).await });
         Self {
             url,
