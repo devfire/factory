@@ -10,6 +10,7 @@ mod rows;
 mod run_detail;
 mod run_start;
 mod runs;
+mod schedules;
 mod skills;
 mod snapshot;
 mod states;
@@ -27,11 +28,11 @@ pub use mcp_servers::{
 pub use run_detail::{UiDecisionForm, decide_approval, run_detail};
 pub use run_start::{UiCreateRunForm, create_run, run_new};
 pub use runs::index;
+pub use schedules::{create_schedule, delete_schedule, list_schedules, set_schedule_enabled};
 pub use skills::{create_skill, delete_skill, list_skills, parse_skill_import, skill_new};
 pub use task_logs::download_task_log;
 pub use work_items::{
-    cancel_work_item, list_work_items, retry_work_item, update_work_item_priority,
-    work_item_detail,
+    cancel_work_item, list_work_items, retry_work_item, update_work_item_priority, work_item_detail,
 };
 pub use workflow_validate::workflow_validate;
 pub use workflows::{

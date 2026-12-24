@@ -153,6 +153,7 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         repository_store: lazy_pg.clone(),
         work_item_store: lazy_pg.clone(),
         intake_rule_store: lazy_pg.clone(),
+        schedule_store: lazy_pg.clone(),
         webhook_store: lazy_pg.clone(),
         status_outbox_store: lazy_pg.clone(),
         forge: None,

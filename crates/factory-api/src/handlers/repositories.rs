@@ -208,7 +208,11 @@ pub async fn resolve_repository_ref(
 ) -> Result<Json<ResolvedRefResponse>, ApiError> {
     let sha = state
         .repositories()
-        .resolve_ref(&auth, RepositoryId::from_uuid(repository_id), &query.git_ref)
+        .resolve_ref(
+            &auth,
+            RepositoryId::from_uuid(repository_id),
+            &query.git_ref,
+        )
         .await?;
     Ok(Json(ResolvedRefResponse {
         git_ref: query.git_ref,
@@ -238,7 +242,11 @@ pub async fn update_repository(
 ) -> Result<Json<RepositoryResponse>, ApiError> {
     let updated = state
         .repositories()
-        .update(&auth, RepositoryId::from_uuid(repository_id), body.into_patch()?)
+        .update(
+            &auth,
+            RepositoryId::from_uuid(repository_id),
+            body.into_patch()?,
+        )
         .await?;
     Ok(Json(updated.into()))
 }

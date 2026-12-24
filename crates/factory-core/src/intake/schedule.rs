@@ -1,0 +1,179 @@
+//! Recurring schedule domain types and persistence port (issue #146 Phase 3).
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use uuid::Uuid;
+
+use crate::error::StoreError;
+use crate::identity::AuthContext;
+use crate::ids::{RepositoryId, ScheduleId, WorkItemId, WorkflowId};
+use crate::model::LimitCeiling;
+
+use super::types::WorkPriority;
+
+/// Consecutive permanent firing failures after which a schedule is disabled.
+pub const MAX_CONSECUTIVE_SCHEDULE_FAILURES: u32 = 5;
+/// Lateness beyond which [`MisfirePolicy::Skip`] drops a firing.
+pub const SCHEDULE_MISFIRE_GRACE: TimeDelta = TimeDelta::minutes(5);
+/// Largest page returned when listing schedules.
+pub const MAX_SCHEDULES_PAGE: u32 = 200;
+
+/// What to do when a firing finds the previous one still active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverlapPolicy {
+    /// Drop the firing.
+    #[default]
+    Skip,
+    /// Add another item to the backlog.
+    Queue,
+}
+
+db_enum!(OverlapPolicy, parse_opt {
+    Skip => "skip",
+    Queue => "queue",
+});
+
+/// What to do with a firing that is overdue, for example after downtime.
+/// Either way missed firings are never replayed one by one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MisfirePolicy {
+    /// Fire once to catch up.
+    #[default]
+    FireOnce,
+    /// Drop it if later than [`SCHEDULE_MISFIRE_GRACE`].
+    Skip,
+}
+
+db_enum!(MisfirePolicy, parse_opt {
+    FireOnce => "fire_once",
+    Skip => "skip",
+});
+
+/// The caller-supplied settings of a schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleSpec {
+    pub repository_id: RepositoryId,
+    pub name: String,
+    pub enabled: bool,
+    pub cron_expr: String,
+    pub target_ref: String,
+    pub prompt: String,
+    pub workflow_id: Option<WorkflowId>,
+    pub verify_command: Vec<String>,
+    pub limits: LimitCeiling,
+    pub priority: WorkPriority,
+    pub overlap_policy: OverlapPolicy,
+    pub misfire_policy: MisfirePolicy,
+}
+
+/// Partial update of a [`Schedule`]; the repository cannot change.
+#[allow(clippy::option_option)]
+#[derive(Debug, Clone, Default)]
+pub struct SchedulePatch {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub cron_expr: Option<String>,
+    pub target_ref: Option<String>,
+    pub prompt: Option<String>,
+    /// `Some(None)` clears the explicit workflow.
+    pub workflow_id: Option<Option<WorkflowId>>,
+    pub verify_command: Option<Vec<String>>,
+    pub limits: Option<LimitCeiling>,
+    pub priority: Option<WorkPriority>,
+    pub overlap_policy: Option<OverlapPolicy>,
+    pub misfire_policy: Option<MisfirePolicy>,
+}
+
+/// A durable recurring schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    pub id: ScheduleId,
+    pub tenant_id: Uuid,
+    pub spec: ScheduleSpec,
+    pub created_by_user_id: Option<Uuid>,
+    pub next_fire_at: DateTime<Utc>,
+    pub last_fired_at: Option<DateTime<Utc>>,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A due schedule found by the lock-free scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueSchedule {
+    pub schedule_id: ScheduleId,
+    pub tenant_id: Uuid,
+    pub repository_id: RepositoryId,
+    /// The occurrence observed; firing is a no-op once it has moved on.
+    pub scheduled_for: DateTime<Utc>,
+}
+
+/// Result of firing one [`DueSchedule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FireOutcome {
+    Enqueued(WorkItemId),
+    SkippedOverlap,
+    SkippedMisfire,
+    /// Another replica handled it, or the schedule changed meanwhile.
+    NotDue,
+    /// A permanent error was recorded against the schedule.
+    Failed {
+        reason: String,
+        disabled: bool,
+    },
+}
+
+/// Schedule administration and firing port.
+#[async_trait]
+pub trait ScheduleStore: Send + Sync + 'static {
+    async fn create_schedule(
+        &self,
+        auth: &AuthContext,
+        spec: &ScheduleSpec,
+        now: DateTime<Utc>,
+    ) -> Result<Schedule, StoreError>;
+
+    async fn list_schedules(
+        &self,
+        auth: &AuthContext,
+        repository_id: Option<RepositoryId>,
+        limit: u32,
+    ) -> Result<Vec<Schedule>, StoreError>;
+
+    async fn get_schedule(
+        &self,
+        auth: &AuthContext,
+        id: ScheduleId,
+    ) -> Result<Schedule, StoreError>;
+
+    async fn update_schedule(
+        &self,
+        auth: &AuthContext,
+        id: ScheduleId,
+        patch: &SchedulePatch,
+        now: DateTime<Utc>,
+    ) -> Result<Schedule, StoreError>;
+
+    async fn archive_schedule(
+        &self,
+        auth: &AuthContext,
+        id: ScheduleId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Lock-free scan of enabled schedules due at `now`, oldest first.
+    async fn list_due_schedules(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<DueSchedule>, StoreError>;
+
+    /// Fires one schedule in its own transaction, at most once per occurrence
+    /// across all replicas. `Err` means a transient failure worth retrying.
+    async fn fire_schedule(
+        &self,
+        due: &DueSchedule,
+        now: DateTime<Utc>,
+    ) -> Result<FireOutcome, StoreError>;
+}

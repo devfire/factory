@@ -201,7 +201,10 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
             println!("{}", serde_json::to_string_pretty(&list)?);
         }
         WorkItemCommand::Get { id } => {
-            let item = client.get_work_item(id).await.context("failed to get work item")?;
+            let item = client
+                .get_work_item(id)
+                .await
+                .context("failed to get work item")?;
             println!("{}", serde_json::to_string_pretty(&item)?);
         }
         WorkItemCommand::Priority { id, priority } => {

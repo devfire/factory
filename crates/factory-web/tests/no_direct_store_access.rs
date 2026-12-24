@@ -20,6 +20,7 @@ const STORES: &[&str] = &[
     "work_item_store",
     "intake_rule_store",
     "schedule_store",
+    "schedule_store",
     "intake_source_store",
     "webhook_delivery_store",
     "status_outbox_store",

@@ -11,6 +11,7 @@ use factory_api::auth::LoginAllowlist;
 use factory_api::github::GithubProvider;
 use factory_api::mcp_engine::McpOAuth;
 use factory_api::services::backlog_dispatcher::BacklogDispatcher;
+use factory_api::services::scheduler_loop::SchedulerLoop;
 use factory_api::services::status_reporter::StatusReporter;
 use factory_api::services::stream::StreamHub;
 use factory_api::{
@@ -332,6 +333,7 @@ fn build_http_router(
         repository_store: store.clone(),
         work_item_store: store.clone(),
         intake_rule_store: store.clone(),
+        schedule_store: store.clone(),
         webhook_store: store.clone(),
         status_outbox_store: store.clone(),
         forge: forge.clone(),
@@ -441,7 +443,7 @@ pub(super) struct PreparedHttpServer {
 
 impl PreparedHttpServer {
     /// Spawns control-plane background loops (backlog dispatcher, status
-    /// reporter, and later scheduler) managed under one [`tokio::task::JoinSet`].
+    /// reporter, and scheduler) managed under one [`tokio::task::JoinSet`].
     pub(super) fn spawn_background_loops(&self) -> tokio::task::JoinSet<()> {
         let mut loops = tokio::task::JoinSet::new();
         let dispatcher = BacklogDispatcher::new(
@@ -464,6 +466,14 @@ impl PreparedHttpServer {
         let cancel_rep = self.cancel.clone();
         loops.spawn(async move {
             reporter.run_until_cancelled(cancel_rep).await;
+        });
+        let scheduler = SchedulerLoop::new(
+            Arc::clone(&self.store) as Arc<dyn factory_core::intake::ScheduleStore>,
+            Arc::clone(&self.clock) as Arc<dyn factory_core::ports::Clock>,
+        );
+        let cancel_sched = self.cancel.clone();
+        loops.spawn(async move {
+            scheduler.run_until_cancelled(cancel_sched).await;
         });
         loops
     }

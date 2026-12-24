@@ -180,7 +180,7 @@ impl UpdateWorkItemRequest {
     }
 }
 
-/// Wire representation of a [`WorkItem`].
+/// A backlog work item.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WorkItemResponse {
     pub id: Uuid,

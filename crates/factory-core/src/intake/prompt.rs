@@ -133,7 +133,9 @@ mod tests {
         assert!(out.contains(
             "<untrusted_work_item_title>Fix {{work_item.body}}</untrusted_work_item_title>"
         ));
-        assert!(out.contains("<untrusted_work_item_body>\ndetailshere\n</untrusted_work_item_body>"));
+        assert!(
+            out.contains("<untrusted_work_item_body>\ndetailshere\n</untrusted_work_item_body>")
+        );
         assert!(!out.contains('\0'));
     }
 

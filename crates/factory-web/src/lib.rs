@@ -281,6 +281,18 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     "/ui/work-items/{work_item_id}/priority",
                     post(ui::update_work_item_priority),
                 )
+                .ui_route(
+                    "/ui/schedules",
+                    get(ui::list_schedules).post(ui::create_schedule),
+                )
+                .ui_route(
+                    "/ui/schedules/{schedule_id}/enabled",
+                    post(ui::set_schedule_enabled),
+                )
+                .ui_route(
+                    "/ui/schedules/{schedule_id}/delete",
+                    post(ui::delete_schedule),
+                )
                 .ui_route("/ui/csrf", get(auth::csrf_endpoint))
                 .ui_route(
                     "/ui/workflows",

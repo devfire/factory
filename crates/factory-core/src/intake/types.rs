@@ -5,7 +5,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ids::{IntakeRuleId, IntakeSourceId, RepositoryId, RunId, ScheduleId, WorkItemId, WorkflowId};
+use crate::ids::{
+    IntakeRuleId, IntakeSourceId, RepositoryId, RunId, ScheduleId, WorkItemId, WorkflowId,
+};
 use crate::model::LimitCeiling;
 
 /// Maximum active (non-terminal) work items permitted per tenant.
@@ -129,7 +131,9 @@ impl WorkItemStatus {
 }
 
 /// Closed backlog priority tier mapped to a sortable integer score.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkPriority {
     Low,
@@ -351,7 +355,9 @@ pub enum DispatchOutcome {
     /// Work item was concurrently cancelled, updated, or dispatched by another replica.
     Skipped,
     /// Work item failed permanently during dispatch (e.g., revoked authorization).
-    FailedPermanent { reason: String },
+    FailedPermanent {
+        reason: String,
+    },
 }
 
 /// Status of an entry in `intake_status_outbox`.

@@ -26,6 +26,8 @@ pub mod mcp_servers;
 pub mod repositories;
 pub mod run_stream;
 pub mod runs;
+pub mod scheduler_loop;
+pub mod schedules;
 pub mod skills;
 pub mod status_reporter;
 pub mod stream;
@@ -133,6 +135,12 @@ impl ApiState {
             Arc::clone(&self.intake_rule_store),
             Arc::clone(&self.clock),
         )
+    }
+
+    /// Recurring schedules.
+    #[must_use]
+    pub fn schedules(&self) -> schedules::ScheduleService {
+        schedules::ScheduleService::new(Arc::clone(&self.schedule_store), Arc::clone(&self.clock))
     }
 
     /// Inbound GitHub webhook ingestion service.

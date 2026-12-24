@@ -1,5 +1,5 @@
 //! `OpenAPI` route registration for work intake (`/v1/work-items*`,
-//! `/v1/intake-rules*`, and subsequent phases' `/v1/schedules*` &
+//! `/v1/intake-rules*`, `/v1/schedules*`, and a later phase's
 //! `/v1/intake-sources*`), keeping `lib.rs` concise.
 
 use axum::Router;
@@ -8,7 +8,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::ApiState;
-use crate::handlers::{intake_rules, work_items};
+use crate::handlers::{intake_rules, schedules, work_items};
 use crate::openapi::ApiDoc;
 
 /// Builds the authenticated `/v1` intake router and its `OpenAPI` fragment.
@@ -32,6 +32,15 @@ pub(crate) fn router() -> (Router<ApiState>, utoipa::openapi::OpenApi) {
             intake_rules::get_intake_rule,
             intake_rules::update_intake_rule,
             intake_rules::delete_intake_rule
+        ))
+        .routes(routes!(
+            schedules::create_schedule,
+            schedules::list_schedules
+        ))
+        .routes(routes!(
+            schedules::get_schedule,
+            schedules::update_schedule,
+            schedules::delete_schedule
         ))
         .split_for_parts()
 }

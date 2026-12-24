@@ -110,9 +110,7 @@ impl PgStore {
         {
             IdempotencyClaim::Replay(cached) => Ok(cached),
             IdempotencyClaim::Claimed => {
-                let run = self
-                    .insert_run_in_tx(tx, creator, req, origin, now)
-                    .await?;
+                let run = self.insert_run_in_tx(tx, creator, req, origin, now).await?;
                 complete_idempotency_tx(tx, scope, idempotency_key, &run, "run").await?;
                 Ok(run)
             }

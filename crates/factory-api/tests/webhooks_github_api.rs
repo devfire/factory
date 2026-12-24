@@ -19,9 +19,7 @@ use factory_core::forge::{
 };
 use factory_core::identity::{AuthContext, ExternalIdentity, IdentityStore, TenantRole};
 use factory_core::ids::{CommitSha, WorkItemId};
-use factory_core::intake::{
-    DispatchOutcome, StatusOutboxStore, WorkItemStore,
-};
+use factory_core::intake::{DispatchOutcome, StatusOutboxStore, WorkItemStore};
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore, RunAccess};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -313,9 +311,8 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     let (st, accepted) = send_webhook(r, "d-retryable", "issues", &payload_1, true).await;
     assert_eq!(st, 200, "{accepted}");
     assert_eq!(accepted["outcome"], "accepted");
-    let item_id: WorkItemId = WorkItemId::from_uuid(
-        accepted["work_item_id"].as_str().unwrap().parse().unwrap(),
-    );
+    let item_id: WorkItemId =
+        WorkItemId::from_uuid(accepted["work_item_id"].as_str().unwrap().parse().unwrap());
 
     // 5. Done-When #2: Exact redelivery AND body-hash replay under a rotated delivery_id both deduplicate!
     let (st, dup1) = send_webhook(r, "d-retryable", "issues", &payload_1, true).await;
@@ -326,7 +323,10 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     assert_eq!(dup2["outcome"], "duplicate_delivery");
 
     // Dispatch the work item -> verify RunWorkOrigin & neutralized PR link trailer.
-    let candidates = store.list_dispatch_candidates(common::fixed_now(), 10).await.unwrap();
+    let candidates = store
+        .list_dispatch_candidates(common::fixed_now(), 10)
+        .await
+        .unwrap();
     assert_eq!(candidates.len(), 1);
     let sha = CommitSha::parse(&"b".repeat(40)).unwrap();
     let run_id = match store
@@ -367,7 +367,11 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     {
         let comments = issues_fake.comments.lock().unwrap();
         assert_eq!(comments.len(), 1);
-        assert!(comments[0].body.contains(&format!("<!-- factory:work-item:{item_id} -->")));
+        assert!(
+            comments[0]
+                .body
+                .contains(&format!("<!-- factory:work-item:{item_id} -->"))
+        );
         assert!(comments[0].body.contains("Factory Status: Running"));
     }
     assert_eq!(

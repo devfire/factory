@@ -138,6 +138,7 @@ fn app(store: &Arc<PgStore>) -> Router {
         repository_store: store.clone(),
         work_item_store: store.clone(),
         intake_rule_store: store.clone(),
+        schedule_store: store.clone(),
         webhook_store: store.clone(),
         status_outbox_store: store.clone(),
         forge: None,
@@ -986,8 +987,27 @@ async fn successful_operations_match(pool: PgPool) {
     both(
         &router,
         StatusCode::NOT_FOUND,
-        v1(&admin, Method::GET, &format!("/v1/work-items/{missing_item}"), None),
+        v1(
+            &admin,
+            Method::GET,
+            &format!("/v1/work-items/{missing_item}"),
+            None,
+        ),
         ui_get(&admin, &format!("/ui/work-items/{missing_item}")),
+    )
+    .await;
+
+    // Schedules share the /v1 DTO validation and tenant scoping.
+    let missing_schedule = format!("/v1/schedules/{}", Uuid::new_v4());
+    both(
+        &router,
+        StatusCode::NOT_FOUND,
+        v1(&admin, Method::DELETE, &missing_schedule, None),
+        ui_form(
+            &admin,
+            &format!("/ui{}/delete", &missing_schedule["/v1".len()..]),
+            "",
+        ),
     )
     .await;
 

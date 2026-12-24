@@ -15,6 +15,7 @@ pub mod mcp_oauth;
 pub mod mcp_servers;
 pub mod repositories;
 pub mod runs;
+pub mod schedules;
 pub mod skills;
 pub mod task_logs;
 pub mod webhooks_github;

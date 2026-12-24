@@ -154,7 +154,15 @@ async fn backlog_dedup_concurrency_trigger_retry_and_outbox(pool: PgPool) {
     // 1. Active dedup + priority ordering.
     let low = match store
         .enqueue_work_item(
-            &new_item(&auth, repo_id, wf_id, "low", WorkPriority::Low, Some("k:1"), None),
+            &new_item(
+                &auth,
+                repo_id,
+                wf_id,
+                "low",
+                WorkPriority::Low,
+                Some("k:1"),
+                None,
+            ),
             t0(),
         )
         .await
@@ -165,7 +173,15 @@ async fn backlog_dedup_concurrency_trigger_retry_and_outbox(pool: PgPool) {
     };
     let dup = store
         .enqueue_work_item(
-            &new_item(&auth, repo_id, wf_id, "dup", WorkPriority::Urgent, Some("k:1"), None),
+            &new_item(
+                &auth,
+                repo_id,
+                wf_id,
+                "dup",
+                WorkPriority::Urgent,
+                Some("k:1"),
+                None,
+            ),
             t0(),
         )
         .await
@@ -174,7 +190,15 @@ async fn backlog_dedup_concurrency_trigger_retry_and_outbox(pool: PgPool) {
 
     let urgent = match store
         .enqueue_work_item(
-            &new_item(&auth, repo_id, wf_id, "urgent", WorkPriority::Urgent, None, Some(19)),
+            &new_item(
+                &auth,
+                repo_id,
+                wf_id,
+                "urgent",
+                WorkPriority::Urgent,
+                None,
+                Some(19),
+            ),
             t0() + Duration::seconds(1),
         )
         .await
@@ -213,7 +237,11 @@ async fn backlog_dedup_concurrency_trigger_retry_and_outbox(pool: PgPool) {
             dispatched.push((pair[idx], run_id));
         }
     }
-    assert_eq!(dispatched.len(), 1, "max_concurrent_runs=1 must dispatch at most one");
+    assert_eq!(
+        dispatched.len(),
+        1,
+        "max_concurrent_runs=1 must dispatch at most one"
+    );
     let (first_item_id, run_id) = dispatched[0];
 
     // 3. AFTER UPDATE trigger syncs terminal status + preserves change_request_url via COALESCE.
@@ -238,7 +266,10 @@ async fn backlog_dedup_concurrency_trigger_retry_and_outbox(pool: PgPool) {
             .fetch_one(store.pool())
             .await
             .unwrap();
-    assert_eq!(pr_url.as_deref(), Some("https://github.com/acme/demo/pull/9"));
+    assert_eq!(
+        pr_url.as_deref(),
+        Some("https://github.com/acme/demo/pull/9")
+    );
 
     // 4. Retry works on failed item and blocks active-dedup conflict with WorkItemConflict.
     let retried = store
@@ -255,7 +286,15 @@ async fn backlog_dedup_concurrency_trigger_retry_and_outbox(pool: PgPool) {
             .unwrap();
         let _fresh = store
             .enqueue_work_item(
-                &new_item(&auth, repo_id, wf_id, "fresh", WorkPriority::Normal, Some("k:1"), None),
+                &new_item(
+                    &auth,
+                    repo_id,
+                    wf_id,
+                    "fresh",
+                    WorkPriority::Normal,
+                    Some("k:1"),
+                    None,
+                ),
                 t0() + Duration::seconds(7),
             )
             .await
@@ -264,7 +303,10 @@ async fn backlog_dedup_concurrency_trigger_retry_and_outbox(pool: PgPool) {
             .retry_work_item(&auth, low.id, t0() + Duration::seconds(8))
             .await
             .unwrap_err();
-        assert!(matches!(err, StoreError::WorkItemConflict { .. }), "got {err:?}");
+        assert!(
+            matches!(err, StoreError::WorkItemConflict { .. }),
+            "got {err:?}"
+        );
     }
 
     // 5. Generation-fenced coalesced outbox: `urgent` is a GitHub issue so it has an outbox row.

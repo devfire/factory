@@ -1,0 +1,303 @@
+//! PostgreSQL [`ScheduleStore`]: tenant-admin CRUD and the due scan. Firing
+//! lives in `schedule_fire`.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
+use factory_core::ids::{RepositoryId, ScheduleId};
+use factory_core::intake::{
+    CronSchedule, DueSchedule, FireOutcome, MAX_SCHEDULES_PAGE, MAX_SCHEDULES_PER_TENANT, Schedule,
+    SchedulePatch, ScheduleSpec, ScheduleStore, validate_work_item_run_inputs,
+};
+use uuid::Uuid;
+
+use crate::PgStore;
+use crate::db::map_sqlx_err;
+use crate::intake::rules::{encode_json, is_unique_violation, validate_workflow_ref_tx};
+use crate::intake::schedule_rows::{SCHEDULE_COLUMNS, ScheduleRow};
+use crate::repositories::lock_repository_tx;
+
+/// The first occurrence of `cron_expr` after `now`.
+fn first_fire(cron_expr: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, StoreError> {
+    CronSchedule::parse(cron_expr)
+        .map_err(|e| e.to_string())
+        .and_then(|cron| {
+            cron.next_after(now)
+                .ok_or_else(|| "cron never fires".to_owned())
+        })
+        .map_err(|reason| StoreError::InvalidIntakeRequest { reason })
+}
+
+fn write_error(err: sqlx::Error, name: &str) -> StoreError {
+    if is_unique_violation(&err) {
+        StoreError::ScheduleConflict {
+            reason: format!("a schedule named `{name}` already exists for this repository"),
+        }
+    } else {
+        map_sqlx_err(err)
+    }
+}
+
+fn apply(mut spec: ScheduleSpec, patch: &SchedulePatch) -> ScheduleSpec {
+    // Destructured so a new patch field cannot be silently ignored.
+    let SchedulePatch {
+        name,
+        enabled,
+        cron_expr,
+        target_ref,
+        prompt,
+        workflow_id,
+        verify_command,
+        limits,
+        priority,
+        overlap_policy,
+        misfire_policy,
+    } = patch.clone();
+    spec.name = name.unwrap_or(spec.name);
+    spec.enabled = enabled.unwrap_or(spec.enabled);
+    spec.cron_expr = cron_expr.unwrap_or(spec.cron_expr);
+    spec.target_ref = target_ref.unwrap_or(spec.target_ref);
+    spec.prompt = prompt.unwrap_or(spec.prompt);
+    spec.workflow_id = workflow_id.unwrap_or(spec.workflow_id);
+    spec.verify_command = verify_command.unwrap_or(spec.verify_command);
+    spec.limits = limits.unwrap_or(spec.limits);
+    spec.priority = priority.unwrap_or(spec.priority);
+    spec.overlap_policy = overlap_policy.unwrap_or(spec.overlap_policy);
+    spec.misfire_policy = misfire_policy.unwrap_or(spec.misfire_policy);
+    spec
+}
+
+#[async_trait]
+impl ScheduleStore for PgStore {
+    async fn create_schedule(
+        &self,
+        auth: &AuthContext,
+        spec: &ScheduleSpec,
+        now: DateTime<Utc>,
+    ) -> Result<Schedule, StoreError> {
+        auth.require_admin("creating schedules")?;
+        validate_work_item_run_inputs(&spec.prompt, &spec.verify_command, &spec.limits)?;
+        let next_fire_at = first_fire(&spec.cron_expr, now)?;
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        lock_repository_tx(&mut tx, auth.tenant_id, spec.repository_id).await?;
+        validate_workflow_ref_tx(&mut tx, auth.tenant_id, spec.workflow_id).await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM schedules WHERE tenant_id = $1 AND archived_at IS NULL",
+        )
+        .bind(auth.tenant_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if u64::try_from(count).unwrap_or(u64::MAX) >= MAX_SCHEDULES_PER_TENANT {
+            return Err(StoreError::ScheduleConflict {
+                reason: format!("tenant reached max {MAX_SCHEDULES_PER_TENANT} schedules"),
+            });
+        }
+        let row = sqlx::query_as::<_, ScheduleRow>(&format!(
+            "INSERT INTO schedules ( \
+                id, tenant_id, repository_id, workflow_id, name, enabled, cron_expr, target_ref, \
+                prompt, verify_command_json, limits_json, priority, overlap_policy, \
+                misfire_policy, created_by_user_id, created_by_login, next_fire_at, \
+                created_at, updated_at \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                       $17, $18, $18) \
+             RETURNING {SCHEDULE_COLUMNS}"
+        ))
+        .bind(ScheduleId::new().as_uuid())
+        .bind(auth.tenant_id)
+        .bind(spec.repository_id.as_uuid())
+        .bind(spec.workflow_id.map(|w| w.as_uuid()))
+        .bind(&spec.name)
+        .bind(spec.enabled)
+        .bind(&spec.cron_expr)
+        .bind(&spec.target_ref)
+        .bind(&spec.prompt)
+        .bind(encode_json(&spec.verify_command)?)
+        .bind(encode_json(&spec.limits)?)
+        .bind(spec.priority.as_score())
+        .bind(spec.overlap_policy.as_str())
+        .bind(spec.misfire_policy.as_str())
+        .bind(auth.user_id)
+        .bind(&auth.login)
+        .bind(next_fire_at)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| write_error(e, &spec.name))?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_domain()
+    }
+
+    async fn list_schedules(
+        &self,
+        auth: &AuthContext,
+        repository_id: Option<RepositoryId>,
+        limit: u32,
+    ) -> Result<Vec<Schedule>, StoreError> {
+        let rows = sqlx::query_as::<_, ScheduleRow>(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules \
+             WHERE tenant_id = $1 AND archived_at IS NULL \
+               AND ($2::uuid IS NULL OR repository_id = $2) \
+             ORDER BY created_at DESC, id DESC LIMIT $3"
+        ))
+        .bind(auth.tenant_id)
+        .bind(repository_id.map(|r| r.as_uuid()))
+        .bind(i64::from(limit.clamp(1, MAX_SCHEDULES_PAGE)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter().map(ScheduleRow::into_domain).collect()
+    }
+
+    async fn get_schedule(
+        &self,
+        auth: &AuthContext,
+        id: ScheduleId,
+    ) -> Result<Schedule, StoreError> {
+        sqlx::query_as::<_, ScheduleRow>(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules \
+             WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::ScheduleNotFound(id))?
+        .into_domain()
+    }
+
+    async fn update_schedule(
+        &self,
+        auth: &AuthContext,
+        id: ScheduleId,
+        patch: &SchedulePatch,
+        now: DateTime<Utc>,
+    ) -> Result<Schedule, StoreError> {
+        auth.require_admin("updating schedules")?;
+        // The repository is immutable, so it can be read before locking and
+        // then locked first, matching the canonical lock order.
+        let repository_id = self.get_schedule(auth, id).await?.spec.repository_id;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        lock_repository_tx(&mut tx, auth.tenant_id, repository_id).await?;
+        let current = sqlx::query_as::<_, ScheduleRow>(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules \
+             WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL FOR UPDATE"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::ScheduleNotFound(id))?
+        .into_domain()?;
+
+        let was_enabled = current.spec.enabled;
+        let old_cron = current.spec.cron_expr.clone();
+        let spec = apply(current.spec, patch);
+        validate_work_item_run_inputs(&spec.prompt, &spec.verify_command, &spec.limits)?;
+        // Disabling must work even when the workflow has since been archived.
+        let re_enabled = spec.enabled && !was_enabled;
+        if re_enabled || patch.workflow_id.is_some() {
+            validate_workflow_ref_tx(&mut tx, auth.tenant_id, spec.workflow_id).await?;
+        }
+        let reschedule = re_enabled || spec.cron_expr != old_cron;
+        let next_fire_at = if reschedule {
+            first_fire(&spec.cron_expr, now)?
+        } else {
+            current.next_fire_at
+        };
+
+        let row = sqlx::query_as::<_, ScheduleRow>(&format!(
+            "UPDATE schedules SET \
+                workflow_id = $1, name = $2, enabled = $3, cron_expr = $4, target_ref = $5, \
+                prompt = $6, verify_command_json = $7, limits_json = $8, priority = $9, \
+                overlap_policy = $10, misfire_policy = $11, next_fire_at = $12, \
+                consecutive_failures = CASE WHEN $13 THEN 0 ELSE consecutive_failures END, \
+                last_error = CASE WHEN $13 THEN NULL ELSE last_error END, updated_at = $14 \
+             WHERE tenant_id = $15 AND id = $16 RETURNING {SCHEDULE_COLUMNS}"
+        ))
+        .bind(spec.workflow_id.map(|w| w.as_uuid()))
+        .bind(&spec.name)
+        .bind(spec.enabled)
+        .bind(&spec.cron_expr)
+        .bind(&spec.target_ref)
+        .bind(&spec.prompt)
+        .bind(encode_json(&spec.verify_command)?)
+        .bind(encode_json(&spec.limits)?)
+        .bind(spec.priority.as_score())
+        .bind(spec.overlap_policy.as_str())
+        .bind(spec.misfire_policy.as_str())
+        .bind(next_fire_at)
+        .bind(reschedule)
+        .bind(now)
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| write_error(e, &spec.name))?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_domain()
+    }
+
+    async fn archive_schedule(
+        &self,
+        auth: &AuthContext,
+        id: ScheduleId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        auth.require_admin("deleting schedules")?;
+        let res = sqlx::query(
+            "UPDATE schedules SET archived_at = $1, enabled = false, updated_at = $1 \
+             WHERE tenant_id = $2 AND id = $3 AND archived_at IS NULL",
+        )
+        .bind(now)
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::ScheduleNotFound(id));
+        }
+        Ok(())
+    }
+
+    async fn list_due_schedules(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<DueSchedule>, StoreError> {
+        let rows: Vec<(Uuid, Uuid, Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, tenant_id, repository_id, next_fire_at FROM schedules \
+             WHERE enabled = true AND archived_at IS NULL AND next_fire_at <= $1 \
+             ORDER BY next_fire_at ASC, id ASC LIMIT $2",
+        )
+        .bind(now)
+        .bind(i64::from(limit.clamp(1, MAX_SCHEDULES_PAGE)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, tenant_id, repository_id, scheduled_for)| DueSchedule {
+                    schedule_id: ScheduleId::from_uuid(id),
+                    tenant_id,
+                    repository_id: RepositoryId::from_uuid(repository_id),
+                    scheduled_for,
+                },
+            )
+            .collect())
+    }
+
+    async fn fire_schedule(
+        &self,
+        due: &DueSchedule,
+        now: DateTime<Utc>,
+    ) -> Result<FireOutcome, StoreError> {
+        self.fire_schedule_impl(due, now).await
+    }
+}

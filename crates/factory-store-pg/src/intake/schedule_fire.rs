@@ -1,0 +1,212 @@
+//! Fires one due schedule per transaction, so a broken schedule never rolls
+//! back a healthy one. Canonical lock order: `repositories (FOR SHARE)` ->
+//! `schedules (FOR UPDATE SKIP LOCKED)` -> `work_items`.
+
+use chrono::{DateTime, TimeDelta, Utc};
+use factory_core::error::StoreError;
+use factory_core::intake::{
+    CronSchedule, DueSchedule, EnqueueOutcome, FireOutcome, MAX_CONSECUTIVE_SCHEDULE_FAILURES,
+    MisfirePolicy, NewWorkItem, OverlapPolicy, SCHEDULE_MISFIRE_GRACE, Schedule, WorkItemCreator,
+    WorkItemStatus, WorkSourceKind, truncate_utf8_bytes,
+};
+
+use crate::PgStore;
+use crate::db::map_sqlx_err;
+use crate::intake::schedule_rows::{SCHEDULE_COLUMNS, ScheduleRow};
+use crate::intake::work_item_rows::enqueue_work_item_tx;
+use crate::repositories::lock_repository_tx;
+
+const MAX_LAST_ERROR_BYTES: usize = 512;
+
+fn work_item_for(schedule: &Schedule) -> NewWorkItem {
+    let spec = &schedule.spec;
+    NewWorkItem {
+        tenant_id: schedule.tenant_id,
+        repository_id: spec.repository_id,
+        rule_id: None,
+        schedule_id: Some(schedule.id),
+        source_id: None,
+        source_kind: WorkSourceKind::Schedule,
+        // The active-dedup index is what makes `Skip` hold under concurrency.
+        external_dedup_key: match spec.overlap_policy {
+            OverlapPolicy::Skip => Some(format!("schedule:{}", schedule.id)),
+            OverlapPolicy::Queue => None,
+        },
+        external_id: None,
+        external_url: None,
+        external_issue_number: None,
+        trigger_comment_id: None,
+        title: format!("Scheduled: {}", spec.name),
+        body: String::new(),
+        prompt: spec.prompt.clone(),
+        target_ref: spec.target_ref.clone(),
+        workflow_id: spec.workflow_id,
+        verify_command: spec.verify_command.clone(),
+        limits: spec.limits.clone(),
+        priority: spec.priority,
+        initial_status: WorkItemStatus::Queued,
+        triage_required: false,
+        creator: WorkItemCreator::System {
+            label: format!("schedule:{}", spec.name),
+            sod_blocked_user_id: schedule.created_by_user_id,
+        },
+    }
+}
+
+impl PgStore {
+    pub(super) async fn fire_schedule_impl(
+        &self,
+        due: &DueSchedule,
+        now: DateTime<Utc>,
+    ) -> Result<FireOutcome, StoreError> {
+        match self.try_fire(due, now).await {
+            Err(err) if !err.is_transient() => self.record_fire_failure(due, &err, now).await,
+            other => other,
+        }
+    }
+
+    async fn try_fire(
+        &self,
+        due: &DueSchedule,
+        now: DateTime<Utc>,
+    ) -> Result<FireOutcome, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        lock_repository_tx(&mut tx, due.tenant_id, due.repository_id).await?;
+        let row = sqlx::query_as::<_, ScheduleRow>(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules \
+             WHERE tenant_id = $1 AND id = $2 AND next_fire_at = $3 \
+               AND enabled = true AND archived_at IS NULL \
+             FOR UPDATE SKIP LOCKED"
+        ))
+        .bind(due.tenant_id)
+        .bind(due.schedule_id.as_uuid())
+        .bind(due.scheduled_for)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some(row) = row else {
+            return Ok(FireOutcome::NotDue);
+        };
+        let schedule = row.into_domain()?;
+        let next = CronSchedule::parse(&schedule.spec.cron_expr)
+            .ok()
+            .and_then(|cron| cron.next_after(now))
+            .ok_or_else(|| StoreError::InvalidIntakeRequest {
+                reason: "stored cron expression never fires".to_owned(),
+            })?;
+
+        let lateness = now.signed_duration_since(due.scheduled_for);
+        let misfired = match schedule.spec.misfire_policy {
+            MisfirePolicy::FireOnce => false,
+            MisfirePolicy::Skip => lateness > SCHEDULE_MISFIRE_GRACE,
+        };
+        let outcome = if misfired {
+            FireOutcome::SkippedMisfire
+        } else {
+            match enqueue_work_item_tx(&mut tx, &work_item_for(&schedule), now).await? {
+                EnqueueOutcome::Enqueued(item) => FireOutcome::Enqueued(item.id),
+                EnqueueOutcome::Deduplicated(_) => FireOutcome::SkippedOverlap,
+            }
+        };
+        let (label, work_item_id) = match &outcome {
+            FireOutcome::Enqueued(id) => ("enqueued", Some(id.as_uuid())),
+            FireOutcome::SkippedMisfire => ("skipped_misfire", None),
+            FireOutcome::SkippedOverlap | FireOutcome::NotDue | FireOutcome::Failed { .. } => {
+                ("skipped_overlap", None)
+            }
+        };
+        let recorded = sqlx::query(
+            "INSERT INTO schedule_firings \
+                (schedule_id, scheduled_for, tenant_id, work_item_id, outcome, fired_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+        )
+        .bind(schedule.id.as_uuid())
+        .bind(due.scheduled_for)
+        .bind(schedule.tenant_id)
+        .bind(work_item_id)
+        .bind(label)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if recorded.rows_affected() == 0 {
+            // Already handled: drop this attempt's work item with the tx.
+            tx.rollback().await.map_err(map_sqlx_err)?;
+            return Ok(FireOutcome::NotDue);
+        }
+        sqlx::query(
+            "UPDATE schedules SET next_fire_at = $1, \
+                last_fired_at = CASE WHEN $2 THEN $3 ELSE last_fired_at END, \
+                consecutive_failures = 0, last_error = NULL, updated_at = $3 \
+             WHERE tenant_id = $4 AND id = $5",
+        )
+        .bind(next)
+        .bind(work_item_id.is_some())
+        .bind(now)
+        .bind(schedule.tenant_id)
+        .bind(schedule.id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(outcome)
+    }
+
+    /// Backs a broken schedule off and disables it after repeated failures.
+    /// Guarded on the observed occurrence so replicas count a failure once.
+    /// A full tenant backlog backs off without counting toward disabling.
+    async fn record_fire_failure(
+        &self,
+        due: &DueSchedule,
+        err: &StoreError,
+        now: DateTime<Utc>,
+    ) -> Result<FireOutcome, StoreError> {
+        let counts = !matches!(err, StoreError::WorkItemConflict { .. });
+        let current: Option<(String, i32)> = sqlx::query_as(
+            "SELECT cron_expr, consecutive_failures FROM schedules WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(due.tenant_id)
+        .bind(due.schedule_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        let Some((cron_expr, failures)) = current else {
+            return Ok(FireOutcome::NotDue);
+        };
+        // 2, 4, 8, ... minutes, then the next cron occurrence after that.
+        let delay = TimeDelta::minutes(1 << (u32::try_from(failures).unwrap_or(0).min(8) + 1));
+        let earliest = now.checked_add_signed(delay).unwrap_or(now);
+        let next = CronSchedule::parse(&cron_expr)
+            .ok()
+            .and_then(|cron| cron.next_after(earliest))
+            .unwrap_or(earliest);
+        let reason = err.to_string();
+        let limit = i32::try_from(MAX_CONSECUTIVE_SCHEDULE_FAILURES).unwrap_or(i32::MAX);
+        let enabled: Option<bool> = sqlx::query_scalar(
+            "UPDATE schedules SET \
+                consecutive_failures = consecutive_failures + $1, \
+                enabled = consecutive_failures + $1 < $2, \
+                last_error = $3, next_fire_at = $4, updated_at = $5 \
+             WHERE tenant_id = $6 AND id = $7 AND next_fire_at = $8 \
+               AND enabled = true AND archived_at IS NULL \
+             RETURNING enabled",
+        )
+        .bind(i32::from(counts))
+        .bind(limit)
+        .bind(truncate_utf8_bytes(&reason, MAX_LAST_ERROR_BYTES))
+        .bind(next)
+        .bind(now)
+        .bind(due.tenant_id)
+        .bind(due.schedule_id.as_uuid())
+        .bind(due.scheduled_for)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(
+            enabled.map_or(FireOutcome::NotDue, |enabled| FireOutcome::Failed {
+                reason,
+                disabled: !enabled,
+            }),
+        )
+    }
+}

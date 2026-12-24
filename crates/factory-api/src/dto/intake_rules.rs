@@ -5,7 +5,7 @@ use factory_core::ids::{IntakeSourceId, RepositoryId, WorkflowId};
 use factory_core::intake::{
     IntakeRule, IntakeRulePatch, NewIntakeRule, TriggerFilter, TriggerKind, WorkPriority,
 };
-use factory_core::model::CostUsd;
+use factory_core::model::{CostUsd, LimitCeiling};
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -23,7 +23,7 @@ pub const MAX_FILTER_TOKEN_BYTES: usize = 128;
 
 // Outer `None`: field omitted. `Some(None)`: explicit `null`.
 #[allow(clippy::option_option)]
-fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(super) fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -53,7 +53,7 @@ impl From<TriggerKind> for TriggerKindDto {
     }
 }
 
-/// Typed trigger filter matching one [`TriggerKindDto`].
+/// Typed trigger filter; its `kind` matches the rule trigger kind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TriggerFilterDto {
@@ -302,10 +302,7 @@ impl UpdateIntakeRuleRequest {
         Ok(IntakeRulePatch {
             name: self.name.as_deref().map(validate_rule_name).transpose()?,
             enabled: self.enabled,
-            filter: self
-                .filter
-                .map(TriggerFilterDto::into_domain)
-                .transpose()?,
+            filter: self.filter.map(TriggerFilterDto::into_domain).transpose()?,
             workflow_id: self.workflow_id.map(|opt| opt.map(WorkflowId::from_uuid)),
             target_ref: self.target_ref,
             priority: self.priority.map(WorkPriority::from),
@@ -321,7 +318,7 @@ impl UpdateIntakeRuleRequest {
     }
 }
 
-/// Wire representation of an [`IntakeRule`].
+/// An intake rule.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct IntakeRuleResponse {
     pub id: Uuid,
@@ -341,6 +338,17 @@ pub struct IntakeRuleResponse {
     pub updated_at: DateTime<Utc>,
 }
 
+pub(super) fn ceiling_dto(limits: &LimitCeiling) -> RunLimitsApiDto {
+    RunLimitsApiDto {
+        max_transitions: limits.max_transitions,
+        max_agent_invocations: limits.max_agent_invocations,
+        max_repair_iterations: limits.max_repair_iterations,
+        max_cost_micros_usd: limits.max_cost_usd.map(CostUsd::as_micros),
+        max_active_seconds: limits.max_active_seconds,
+        max_wall_clock_seconds: limits.max_wall_clock_seconds,
+    }
+}
+
 impl From<IntakeRule> for IntakeRuleResponse {
     fn from(rule: IntakeRule) -> Self {
         Self {
@@ -355,14 +363,7 @@ impl From<IntakeRule> for IntakeRuleResponse {
             priority: rule.priority.into(),
             prompt_template: rule.prompt_template,
             verify_command: rule.verify_command,
-            limits: RunLimitsApiDto {
-                max_transitions: rule.limits.max_transitions,
-                max_agent_invocations: rule.limits.max_agent_invocations,
-                max_repair_iterations: rule.limits.max_repair_iterations,
-                max_cost_micros_usd: rule.limits.max_cost_usd.map(CostUsd::as_micros),
-                max_active_seconds: rule.limits.max_active_seconds,
-                max_wall_clock_seconds: rule.limits.max_wall_clock_seconds,
-            },
+            limits: ceiling_dto(&rule.limits),
             created_at: rule.created_at,
             updated_at: rule.updated_at,
         }

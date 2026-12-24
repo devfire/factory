@@ -114,7 +114,7 @@ pub fn valid_body(operation_id: &str) -> Value {
         "local_token" => json!({ "username": "admin", "password": PASSWORD }),
         "switch_tenant" => json!({ "slug": "no-such-tenant" }),
         "authorize_forge_connection" => json!({ "account": "acme" }),
-        "patch_llm_provider" | "patch_mcp_server" | "update_intake_rule" => {
+        "patch_llm_provider" | "patch_mcp_server" | "update_intake_rule" | "update_schedule" => {
             json!({ "enabled": true })
         }
         "enroll_llm_provider" => json!({ "config": {
@@ -165,6 +165,13 @@ pub fn valid_body(operation_id: &str) -> Value {
             "repository_id": id,
             "workflow_id": id,
             "filter": { "kind": "github_issue_labeled", "label": "factory" },
+        }),
+        "create_schedule" => json!({
+            "name": "sweep-schedule",
+            "repository_id": id,
+            "workflow_id": id,
+            "cron_expr": "0 3 * * *",
+            "prompt": "sweep prompt",
         }),
         "github_webhook" => json!({
             "action": "labeled",

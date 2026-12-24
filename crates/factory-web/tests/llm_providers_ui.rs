@@ -182,6 +182,7 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         repository_store: store.clone(),
         work_item_store: store.clone(),
         intake_rule_store: store.clone(),
+        schedule_store: store.clone(),
         webhook_store: store.clone(),
         status_outbox_store: store.clone(),
         forge: None,

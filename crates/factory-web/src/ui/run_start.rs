@@ -189,10 +189,10 @@ pub async fn create_run(
         return Ok(Redirect::to("/ui/work-items").into_response());
     }
 
-    let raw_key = opt_non_empty(&form.idempotency_key)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let key = IdempotencyKey::parse(&raw_key)
-        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let raw_key =
+        opt_non_empty(&form.idempotency_key).unwrap_or_else(|| Uuid::new_v4().to_string());
+    let key =
+        IdempotencyKey::parse(&raw_key).map_err(|e| ApiError::unprocessable(e.to_string()))?;
 
     let base_commit_sha = match (repository_id, opt_non_empty(&form.base_commit_sha)) {
         (_, Some(sha)) => sha,

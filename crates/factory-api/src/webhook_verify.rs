@@ -29,7 +29,12 @@ pub fn body_sha256_hex(body: &[u8]) -> String {
 /// Verifies a hex-encoded HMAC-SHA256 signature header (e.g. `sha256=<hex>`)
 /// against `body` using constant-time verification (`ring::hmac::verify`).
 #[must_use]
-pub fn verify_hmac_sha256_hex(secret: &[u8], body: &[u8], header_value: &str, prefix: &str) -> bool {
+pub fn verify_hmac_sha256_hex(
+    secret: &[u8],
+    body: &[u8],
+    header_value: &str,
+    prefix: &str,
+) -> bool {
     if secret.is_empty() {
         return false;
     }
@@ -137,7 +142,12 @@ mod tests {
             "sha256="
         ));
         assert!(!verify_hmac_sha256_hex(b"", body, &header, "sha256="));
-        assert!(!verify_hmac_sha256_hex(secret, body, "sha1=deadbeef", "sha256="));
+        assert!(!verify_hmac_sha256_hex(
+            secret,
+            body,
+            "sha1=deadbeef",
+            "sha256="
+        ));
     }
 
     #[test]

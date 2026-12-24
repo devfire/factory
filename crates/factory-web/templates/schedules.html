@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}Schedules{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">Schedules</h1>
+        </div>
+      </header>
+
+      <section class="table-card" aria-label="Recurring schedules">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Cron (UTC)</th><th>State</th><th>Next</th><th>Last fired</th><th>Actions</th></tr></thead>
+            <tbody>
+              {% for s in schedules %}
+              <tr>
+                <td>{{ s.name }}{% if let Some(err) = s.last_error %}<div class="detail-sub">{{ err }}</div>{% endif %}</td>
+                <td class="font-mono">{{ s.cron_expr }}</td>
+                <td>{% if s.enabled %}enabled{% else %}disabled{% endif %}</td>
+                <td class="created-cell">{% if s.enabled %}{{ s.next_fire }}{% else %}—{% endif %}</td>
+                <td class="created-cell">{% if let Some(last) = s.last_fired %}{{ last }}{% else %}—{% endif %}</td>
+                <td>
+                  {% if is_admin %}
+                  <form method="post" action="/ui/schedules/{{ s.id }}/enabled" style="display:inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="enabled" value="{% if s.enabled %}false{% else %}true{% endif %}" />
+                    <button class="btn btn-ghost" type="submit">{% if s.enabled %}Disable{% else %}Enable{% endif %}</button>
+                  </form>
+                  <form method="post" action="/ui/schedules/{{ s.id }}/delete" style="display:inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Delete</button>
+                  </form>
+                  {% endif %}
+                </td>
+              </tr>
+              {% endfor %}
+              {% if schedules.is_empty() %}
+              <tr><td colspan="6" class="empty-state">No schedules yet.</td></tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {% if is_admin %}
+      <section class="table-card" aria-label="New schedule">
+        <form method="post" action="/ui/schedules">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <div class="form-section">
+            <div class="form-section-head">
+              <div>
+                <h2 class="form-title">New schedule</h2>
+                <p class="form-sub">Adds a work item to the backlog on a UTC cron.</p>
+              </div>
+            </div>
+            <div class="form-section-body">
+              <div class="form-row">
+                <div class="form-field">
+                  <label class="form-label" for="name">Name</label>
+                  <input class="form-input" id="name" name="name" type="text" maxlength="128" required />
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="cron_expr">Cron <span class="form-optional">(minute hour day month weekday)</span></label>
+                  <input class="form-input font-mono" id="cron_expr" name="cron_expr" type="text" maxlength="128" placeholder="0 3 * * 1" required />
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="repository_id">Registered repository <span class="form-optional">(uses its default workflow)</span></label>
+                <span class="form-select-wrap">
+                  <select class="form-input" id="repository_id" name="repository_id" required>
+                    {% for repo in repositories %}
+                    <option value="{{ repo.id }}">{{ repo.label }}</option>
+                    {% endfor %}
+                  </select>
+                </span>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="prompt">Prompt</label>
+                <textarea class="form-input" id="prompt" name="prompt" rows="4" required></textarea>
+              </div>
+              <div class="form-row">
+                <div class="form-field">
+                  <label class="form-label" for="priority">Priority</label>
+                  <span class="form-select-wrap">
+                    <select class="form-input" id="priority" name="priority">
+                      <option value="low">Low</option>
+                      <option value="normal" selected>Normal</option>
+                      <option value="high">High</option>
+                      <option value="urgent">Urgent</option>
+                    </select>
+                  </span>
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="overlap_policy">If the previous run is still active</label>
+                  <span class="form-select-wrap">
+                    <select class="form-input" id="overlap_policy" name="overlap_policy">
+                      <option value="skip">Skip this firing</option>
+                      <option value="queue">Queue another</option>
+                    </select>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="form-foot">
+            <button class="btn btn-primary" type="submit">Create schedule</button>
+          </div>
+        </form>
+      </section>
+      {% endif %}
+{% endblock %}

@@ -242,8 +242,8 @@ impl WebhookDeliveryStore for PgStore {
                 message: format!("unknown workflow_policy `{}`", row.workflow_policy),
                 source: None,
             })?;
-        let environment: BTreeMap<String, String> =
-            serde_json::from_value(row.environment_json).map_err(|e| StoreError::Decode {
+        let environment: BTreeMap<String, String> = serde_json::from_value(row.environment_json)
+            .map_err(|e| StoreError::Decode {
                 entity: "repository.environment",
                 message: e.to_string(),
                 source: Some(Box::new(e)),
@@ -423,7 +423,9 @@ impl WebhookDeliveryStore for PgStore {
             }
         }
         let count = u64::try_from(cancelled_ids.len()).unwrap_or(0);
-        let first_id = cancelled_ids.first().map(|(id, _, _)| WorkItemId::from_uuid(*id));
+        let first_id = cancelled_ids
+            .first()
+            .map(|(id, _, _)| WorkItemId::from_uuid(*id));
         let final_outcome = if count > 0 {
             WebhookOutcome::CancelledQueued
         } else {

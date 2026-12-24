@@ -206,11 +206,18 @@ impl BacklogDispatcher {
             return;
         }
         let delay = jittered_backoff(candidate.dispatch_error_count);
-        let next_at = now + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::seconds(30));
+        let next_at =
+            now + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::seconds(30));
         metrics::counter!("factory_backlog_dispatched_total", "outcome" => "deferred").increment(1);
         if let Err(err) = self
             .work_items
-            .defer_dispatch_retry(candidate.tenant_id, candidate.work_item_id, next_at, reason, now)
+            .defer_dispatch_retry(
+                candidate.tenant_id,
+                candidate.work_item_id,
+                next_at,
+                reason,
+                now,
+            )
             .await
         {
             warn!(work_item_id = %candidate.work_item_id, error = %err, "failed to defer dispatch retry");

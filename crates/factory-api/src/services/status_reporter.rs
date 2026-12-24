@@ -96,7 +96,13 @@ impl StatusReporter {
             Ok(None) => {
                 if let Err(err) = self
                     .outbox
-                    .mark_delivered(item.work_item_id, item.claim_token, item.generation, None, now)
+                    .mark_delivered(
+                        item.work_item_id,
+                        item.claim_token,
+                        item.generation,
+                        None,
+                        now,
+                    )
                     .await
                 {
                     warn!(work_item_id = %item.work_item_id, error = %err, "failed to clear missing outbox item");
@@ -153,10 +159,20 @@ impl StatusReporter {
         }
     }
 
-    async fn clear_non_deliverable(&self, item: &ClaimedOutboxItem, now: chrono::DateTime<chrono::Utc>) {
+    async fn clear_non_deliverable(
+        &self,
+        item: &ClaimedOutboxItem,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
         if let Err(err) = self
             .outbox
-            .mark_delivered(item.work_item_id, item.claim_token, item.generation, None, now)
+            .mark_delivered(
+                item.work_item_id,
+                item.claim_token,
+                item.generation,
+                None,
+                now,
+            )
             .await
         {
             warn!(work_item_id = %item.work_item_id, error = %err, "failed to clear non-deliverable outbox item");
@@ -246,7 +262,9 @@ pub fn render_status_comment(ctx: &OutboxRenderContext, public_base_url: Option<
     if let Some(run_id) = item.run_id {
         if let Some(base) = public_base_url {
             let trimmed = base.as_str().trim_end_matches('/');
-            lines.push(format!("- **Run**: [`{run_id}`]({trimmed}/ui/runs/{run_id})"));
+            lines.push(format!(
+                "- **Run**: [`{run_id}`]({trimmed}/ui/runs/{run_id})"
+            ));
         } else {
             lines.push(format!("- **Run**: `{run_id}`"));
         }
@@ -259,12 +277,22 @@ pub fn render_status_comment(ctx: &OutboxRenderContext, public_base_url: Option<
         lines.push(format!("- **Pull Request**: {pr_url}"));
     }
     if item.status == WorkItemStatus::WaitingApproval {
-        lines.push("- **Action needed**: Plan approval is required in Factory before changes are applied.".to_owned());
+        lines.push(
+            "- **Action needed**: Plan approval is required in Factory before changes are applied."
+                .to_owned(),
+        );
     }
-    if let Some(reason) = item.decline_reason.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(reason) = item
+        .decline_reason
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         let safe = truncate_chars(&neutralize_forge_text(reason), 500);
         lines.push(format!("- **Reason**: {safe}"));
-    } else if let Some(detail) = item.status_detail.as_deref().filter(|s| !s.trim().is_empty())
+    } else if let Some(detail) = item
+        .status_detail
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
         && matches!(
             item.status,
             WorkItemStatus::Failed | WorkItemStatus::TimedOut | WorkItemStatus::Cancelled

@@ -7,7 +7,7 @@ use factory_core::events::ChangeEvent;
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::{CommitSha, IdempotencyKey, RepositoryId, WorkItemId};
 use factory_core::intake::{
-    DispatchCandidate, DispatchOutcome, WorkItemCreator, WorkSourceKind,
+    DispatchCandidate, DispatchOutcome, WorkItem, WorkItemCreator, WorkSourceKind,
     validate_work_item_run_inputs,
 };
 use factory_core::model::{CreateRunRequest, RunCreator, RunTarget, RunWorkflowSource};
@@ -178,61 +178,46 @@ impl PgStore {
                 }
             }
             WorkItemCreator::System { .. } => {
-                if let Some(rule_id) = item.rule_id {
-                    let rule_active: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM intake_rules \
-                         WHERE tenant_id = $1 AND id = $2 AND enabled = true AND archived_at IS NULL)",
+                if let Some(reason) = inactive_automation_tx(&mut tx, &item).await? {
+                    fail_locked_item_tx(
+                        &mut tx,
+                        item.tenant_id,
+                        item.id,
+                        item.source_kind,
+                        item.external_issue_number,
+                        reason,
+                        now,
                     )
-                    .bind(item.tenant_id)
-                    .bind(rule_id.as_uuid())
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(map_sqlx_err)?;
-                    if !rule_active {
-                        let reason = "intake rule was disabled or archived before dispatch";
-                        fail_locked_item_tx(
-                            &mut tx,
-                            item.tenant_id,
-                            item.id,
-                            item.source_kind,
-                            item.external_issue_number,
-                            reason,
-                            now,
-                        )
-                        .await?;
-                        tx.commit().await.map_err(map_sqlx_err)?;
-                        return Ok(DispatchOutcome::FailedPermanent {
-                            reason: reason.to_owned(),
-                        });
-                    }
+                    .await?;
+                    tx.commit().await.map_err(map_sqlx_err)?;
+                    return Ok(DispatchOutcome::FailedPermanent {
+                        reason: reason.to_owned(),
+                    });
                 }
                 None
             }
         };
 
         // 5. Build and validate CreateRunRequest from the locked item.
-        let limits = match validate_work_item_run_inputs(
-            &item.prompt,
-            &item.verify_command,
-            &item.limits,
-        ) {
-            Ok(limits) => limits,
-            Err(err) => {
-                let reason = err.to_string();
-                fail_locked_item_tx(
-                    &mut tx,
-                    item.tenant_id,
-                    item.id,
-                    item.source_kind,
-                    item.external_issue_number,
-                    &reason,
-                    now,
-                )
-                .await?;
-                tx.commit().await.map_err(map_sqlx_err)?;
-                return Ok(DispatchOutcome::FailedPermanent { reason });
-            }
-        };
+        let limits =
+            match validate_work_item_run_inputs(&item.prompt, &item.verify_command, &item.limits) {
+                Ok(limits) => limits,
+                Err(err) => {
+                    let reason = err.to_string();
+                    fail_locked_item_tx(
+                        &mut tx,
+                        item.tenant_id,
+                        item.id,
+                        item.source_kind,
+                        item.external_issue_number,
+                        &reason,
+                        now,
+                    )
+                    .await?;
+                    tx.commit().await.map_err(map_sqlx_err)?;
+                    return Ok(DispatchOutcome::FailedPermanent { reason });
+                }
+            };
         let workflow = match item.workflow_id {
             Some(workflow_id) => RunWorkflowSource::Saved {
                 workflow_id,
@@ -252,7 +237,10 @@ impl PgStore {
         };
         let origin = item.to_run_origin();
         let scope = format!("dispatch_work_item:{}", item.tenant_id);
-        let key = IdempotencyKey::parse(&format!("work-item:{}:a{}", item.id, item.dispatch_attempts))?;
+        let key = IdempotencyKey::parse(&format!(
+            "work-item:{}:a{}",
+            item.id, item.dispatch_attempts
+        ))?;
         let creator = match (&live_user_auth, &item.creator) {
             (Some(auth), _) => RunCreator::User(auth),
             (
@@ -371,6 +359,43 @@ impl PgStore {
         }
         tx.commit().await.map_err(map_sqlx_err)
     }
+}
+
+/// Why the rule or schedule that created a system item no longer permits it
+/// to run, if it does not.
+async fn inactive_automation_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    item: &WorkItem,
+) -> Result<Option<&'static str>, StoreError> {
+    let checks = [
+        (
+            item.rule_id.map(|id| id.as_uuid()),
+            "SELECT EXISTS(SELECT 1 FROM intake_rules \
+             WHERE tenant_id = $1 AND id = $2 AND enabled = true AND archived_at IS NULL)",
+            "intake rule was disabled or archived before dispatch",
+        ),
+        (
+            item.schedule_id.map(|id| id.as_uuid()),
+            "SELECT EXISTS(SELECT 1 FROM schedules \
+             WHERE tenant_id = $1 AND id = $2 AND enabled = true AND archived_at IS NULL)",
+            "schedule was disabled or deleted before dispatch",
+        ),
+    ];
+    for (id, query, reason) in checks {
+        let Some(id) = id else {
+            continue;
+        };
+        let active: bool = sqlx::query_scalar(query)
+            .bind(item.tenant_id)
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        if !active {
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
 }
 
 async fn fail_locked_item_tx(

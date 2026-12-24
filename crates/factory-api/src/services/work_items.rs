@@ -81,8 +81,7 @@ impl WorkItemService {
             Some(explicit) => explicit,
             None => render_work_item_prompt("", &input.title, &input.body, None),
         };
-        let _limits =
-            validate_work_item_run_inputs(&prompt, &input.verify_command, &input.limits)?;
+        let _limits = validate_work_item_run_inputs(&prompt, &input.verify_command, &input.limits)?;
 
         let new_item = NewWorkItem {
             tenant_id: auth.tenant_id,

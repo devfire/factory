@@ -56,7 +56,11 @@ pub(crate) fn router(
         .with_state(state.clone())
 }
 
-fn guarded(router: Router<ApiState>, max_concurrency: usize, timeout: Duration) -> Router<ApiState> {
+fn guarded(
+    router: Router<ApiState>,
+    max_concurrency: usize,
+    timeout: Duration,
+) -> Router<ApiState> {
     router
         .route_layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .route_layer(

@@ -51,6 +51,10 @@ use crate::dto::{
     WorkItemStatusDto, WorkPriorityDto, WorkSourceKindDto,
 };
 use crate::dto::{
+    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, ScheduleListResponse,
+    ScheduleResponse, UpdateScheduleRequest,
+};
+use crate::dto::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
     DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
 };
@@ -481,6 +485,12 @@ fn add_retry_after(response: &mut Response, description: &str) {
         IntakeRuleListResponse,
         WebhookOutcomeDto,
         WebhookAckResponse,
+        OverlapPolicyDto,
+        MisfirePolicyDto,
+        CreateScheduleRequest,
+        UpdateScheduleRequest,
+        ScheduleResponse,
+        ScheduleListResponse,
     )),
     tags(
         (name = "auth", description = "Device authorization flow (RFC 8628) and Bearer session operations"),
@@ -489,6 +499,7 @@ fn add_retry_after(response: &mut Response, description: &str) {
         (name = "repositories", description = "GitHub App connections and registered repositories"),
         (name = "work-items", description = "Prioritised work backlog feeding automated and manual workflow runs"),
         (name = "intake-rules", description = "Repository rules mapping external triggers into work items"),
+        (name = "schedules", description = "Recurring UTC cron schedules that enqueue work items"),
         (name = "webhooks", description = "Signed inbound webhook receivers authenticated via HMAC"),
         (name = "approvals", description = "Plan inspection and human-in-the-loop approval decisions"),
         (name = "artifacts", description = "Artifact metadata listing and raw downloads"),

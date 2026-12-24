@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::dto::{
     CreateWorkItemRequest, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT, UpdateWorkItemRequest,
-    WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto,
-    validate_ceiling, validate_work_item_text,
+    WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto, validate_ceiling,
+    validate_work_item_text,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, ApiPath, ApiQuery, validate_limit};
@@ -82,11 +82,9 @@ pub async fn create_work_item(
     };
     let outcome = state.work_items().submit_manual(&auth, input).await?;
     match outcome {
-        EnqueueOutcome::Enqueued(item) => Ok((
-            StatusCode::CREATED,
-            Json(WorkItemResponse::from(*item)),
-        )
-            .into_response()),
+        EnqueueOutcome::Enqueued(item) => {
+            Ok((StatusCode::CREATED, Json(WorkItemResponse::from(*item))).into_response())
+        }
         EnqueueOutcome::Deduplicated(existing_id) => {
             let existing = state.work_items().get(&auth, existing_id).await?;
             Ok((StatusCode::OK, Json(WorkItemResponse::from(existing))).into_response())
@@ -170,7 +168,11 @@ pub async fn update_work_item(
 ) -> Result<Json<WorkItemResponse>, ApiError> {
     let updated = state
         .work_items()
-        .update(&auth, WorkItemId::from_uuid(work_item_id), &body.into_patch())
+        .update(
+            &auth,
+            WorkItemId::from_uuid(work_item_id),
+            &body.into_patch(),
+        )
         .await?;
     Ok(Json(updated.into()))
 }

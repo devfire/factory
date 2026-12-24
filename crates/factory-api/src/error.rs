@@ -217,7 +217,9 @@ impl ApiError {
             ),
             StoreError::InvalidRepositoryRequest { reason }
             | StoreError::InvalidIntakeRequest { reason } => Self::unprocessable(reason),
-            StoreError::WorkItemNotFound(id) => Self::not_found(format!("work item {id} not found")),
+            StoreError::WorkItemNotFound(id) => {
+                Self::not_found(format!("work item {id} not found"))
+            }
             StoreError::WorkItemConflict { reason } => Self::conflict(
                 "urn:factory:error:work-item-conflict",
                 "Work Item Conflict",
@@ -229,6 +231,12 @@ impl ApiError {
             StoreError::IntakeRuleConflict { reason } => Self::conflict(
                 "urn:factory:error:intake-rule-conflict",
                 "Intake Rule Conflict",
+                reason,
+            ),
+            StoreError::ScheduleNotFound(id) => Self::not_found(format!("schedule {id} not found")),
+            StoreError::ScheduleConflict { reason } => Self::conflict(
+                "urn:factory:error:schedule-conflict",
+                "Schedule Conflict",
                 reason,
             ),
             StoreError::LlmProviderConflict { reason } => Self::conflict(

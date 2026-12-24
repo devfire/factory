@@ -1,4 +1,4 @@
-use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, TaskId, WorkflowId};
+use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, ScheduleId, TaskId, WorkflowId};
 use crate::ids::{ForgeConnectionId, IntakeRuleId, RepositoryId, WorkItemId};
 use crate::model::CostUsd;
 use crate::skill::SkillId;
@@ -70,6 +70,10 @@ pub enum StoreError {
     IntakeRuleNotFound(IntakeRuleId),
     #[error("intake rule conflict: {reason}")]
     IntakeRuleConflict { reason: String },
+    #[error("schedule {0} not found")]
+    ScheduleNotFound(ScheduleId),
+    #[error("schedule conflict: {reason}")]
+    ScheduleConflict { reason: String },
     #[error("{reason}")]
     InvalidIntakeRequest { reason: String },
     #[error("workflow run {0} not found")]
@@ -213,6 +217,8 @@ impl StoreError {
             | Self::IntakeRuleNotFound(_)
             | Self::IntakeRuleConflict { .. }
             | Self::InvalidIntakeRequest { .. }
+            | Self::ScheduleNotFound(_)
+            | Self::ScheduleConflict { .. }
             | Self::Decode { .. } => false,
         }
     }

@@ -19,7 +19,10 @@ use crate::webhook_verify::{
 
 pub(crate) fn router(state: &ApiState) -> OpenApiRouter<ApiState> {
     let timeout = state.config.request_timeout.min(WEBHOOK_REQUEST_TIMEOUT);
-    let concurrency = state.config.max_concurrency.clamp(1, WEBHOOK_MAX_CONCURRENCY);
+    let concurrency = state
+        .config
+        .max_concurrency
+        .clamp(1, WEBHOOK_MAX_CONCURRENCY);
     let bulkhead = ServiceBuilder::new()
         .layer(HandleErrorLayer::new(handle_tower_error))
         .layer(LoadShedLayer::new())

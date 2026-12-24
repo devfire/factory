@@ -50,11 +50,12 @@ impl IntakeRuleRow {
             .map_err(|e| decode_err("verify_command_json", e))?;
         let limits: LimitCeiling =
             serde_json::from_value(self.limits_json).map_err(|e| decode_err("limits_json", e))?;
-        let priority = WorkPriority::from_score(self.priority).ok_or_else(|| StoreError::Decode {
-            entity: "intake_rule",
-            message: format!("unknown priority score {}", self.priority),
-            source: None,
-        })?;
+        let priority =
+            WorkPriority::from_score(self.priority).ok_or_else(|| StoreError::Decode {
+                entity: "intake_rule",
+                message: format!("unknown priority score {}", self.priority),
+                source: None,
+            })?;
         Ok(IntakeRule {
             id: IntakeRuleId::from_uuid(self.id),
             tenant_id: self.tenant_id,
@@ -80,14 +81,14 @@ const RULE_COLUMNS: &str = "id, tenant_id, repository_id, name, enabled, filter_
     workflow_id, target_ref, priority, prompt_template, verify_command_json, \
     limits_json, triage_config_json, created_by_user_id, created_at, updated_at";
 
-fn encode_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
+pub(crate) fn encode_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
     serde_json::to_value(value).map_err(|e| StoreError::Backend {
         message: format!("intake rule serialize failed: {e}"),
         source: Some(Box::new(e)),
     })
 }
 
-fn is_unique_violation(err: &sqlx::Error) -> bool {
+pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {
     err.as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
         .is_some_and(|code| code == PG_UNIQUE_VIOLATION)
@@ -108,7 +109,7 @@ fn check_triage_supported(triage_config_json: &serde_json::Value) -> Result<(), 
     Ok(())
 }
 
-async fn validate_workflow_ref_tx(
+pub(crate) async fn validate_workflow_ref_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     workflow_id: Option<WorkflowId>,
@@ -156,7 +157,9 @@ impl IntakeRuleStore for PgStore {
         .map_err(map_sqlx_err)?;
         if u64::try_from(active_count).unwrap_or(u64::MAX) >= MAX_INTAKE_RULES_PER_TENANT {
             return Err(StoreError::IntakeRuleConflict {
-                reason: format!("tenant reached max {MAX_INTAKE_RULES_PER_TENANT} active intake rules"),
+                reason: format!(
+                    "tenant reached max {MAX_INTAKE_RULES_PER_TENANT} active intake rules"
+                ),
             });
         }
 

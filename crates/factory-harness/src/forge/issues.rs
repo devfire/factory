@@ -74,9 +74,7 @@ impl ForgeIssueApi for GitHubApp {
             "/repos/{}/{}/collaborators/{username}/permission",
             grant.owner, grant.name
         );
-        let request = self
-            .request(Method::GET, &path)
-            .bearer_auth(token.expose());
+        let request = self.request(Method::GET, &path).bearer_auth(token.expose());
         let answer = send(request).await;
         self.revoke_token(&token).await;
         match answer {

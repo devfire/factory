@@ -10,6 +10,7 @@ mod repo_url;
 mod repositories;
 mod requests;
 mod responses;
+mod schedules;
 mod schema;
 mod skills;
 mod task_logs;
@@ -39,12 +40,6 @@ pub use intake_rules::{
     CreateIntakeRuleRequest, IntakeRuleListResponse, IntakeRuleResponse, TriggerFilterDto,
     TriggerKindDto, UpdateIntakeRuleRequest,
 };
-pub use webhooks::{WebhookAckResponse, WebhookOutcomeDto};
-pub use work_items::{
-    CreateWorkItemRequest, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT, UpdateWorkItemRequest,
-    WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto, WorkSourceKindDto,
-};
-pub(crate) use work_items::validate_work_item_text;
 pub use llm::{
     DisconnectLlmProviderResponse, EnrollLlmProviderRequest, LlmProviderBindingResponse,
     LlmProviderListResponse, LlmProviderResponse, MAX_DISPLAY_NAME_BYTES, PatchLlmProviderRequest,
@@ -56,9 +51,19 @@ pub use mcp::{
     McpServerListResponse, McpServerResponse, PatchMcpServerRequest,
     ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
 };
+pub use schedules::{
+    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, ScheduleListResponse,
+    ScheduleResponse, UpdateScheduleRequest,
+};
 pub use skills::{
     CreateSkillApiRequest, ParseSkillApiRequest, ParsedSkillResponse, PatchSkillApiRequest,
     SkillListResponse, SkillResponse,
+};
+pub use webhooks::{WebhookAckResponse, WebhookOutcomeDto};
+pub(crate) use work_items::validate_work_item_text;
+pub use work_items::{
+    CreateWorkItemRequest, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT, UpdateWorkItemRequest,
+    WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto, WorkSourceKindDto,
 };
 
 pub use oauth::OAuthAuthorizationResponse;

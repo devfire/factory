@@ -9,6 +9,7 @@ mod client_llm;
 mod client_logs;
 mod client_mcp;
 mod client_repositories;
+mod client_schedules;
 mod client_skills;
 mod client_stream;
 mod client_workflows;
@@ -50,7 +51,7 @@ use factory_core::error::StoreError;
 use factory_core::forge::{ForgeConnectApi, ForgeIssueApi};
 use factory_core::identity::{IdentityProvider, IdentityStore};
 use factory_core::intake::{
-    IntakeRuleStore, StatusOutboxStore, WebhookDeliveryStore, WorkItemStore,
+    IntakeRuleStore, ScheduleStore, StatusOutboxStore, WebhookDeliveryStore, WorkItemStore,
 };
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
@@ -285,6 +286,7 @@ pub struct ApiState {
     pub repository_store: Arc<dyn RepositoryStore>,
     pub work_item_store: Arc<dyn WorkItemStore>,
     pub intake_rule_store: Arc<dyn IntakeRuleStore>,
+    pub schedule_store: Arc<dyn ScheduleStore>,
     pub webhook_store: Arc<dyn WebhookDeliveryStore>,
     pub status_outbox_store: Arc<dyn StatusOutboxStore>,
     /// The deployment's GitHub App; `None` when unconfigured, in which case

@@ -112,8 +112,12 @@ impl WorkItemRow {
             },
             other => return Err(dec(format!("unknown creator_kind {other:?}"))),
         };
-        let dispatch_attempts = u32::try_from(self.dispatch_attempts)
-            .map_err(|_| dec(format!("negative dispatch_attempts {}", self.dispatch_attempts)))?;
+        let dispatch_attempts = u32::try_from(self.dispatch_attempts).map_err(|_| {
+            dec(format!(
+                "negative dispatch_attempts {}",
+                self.dispatch_attempts
+            ))
+        })?;
         let dispatch_error_count = u32::try_from(self.dispatch_error_count).map_err(|_| {
             dec(format!(
                 "negative dispatch_error_count {}",

@@ -24,9 +24,7 @@ use crate::dto::webhooks::{
     GithubIssuePayload, GithubUserRef, GithubWebhookPayload, WebhookAckResponse, WebhookOutcomeDto,
 };
 use crate::error::ApiError;
-use crate::webhook_verify::{
-    WebhookTriggerRateLimiter, body_sha256_hex, verify_hmac_sha256_hex,
-};
+use crate::webhook_verify::{WebhookTriggerRateLimiter, body_sha256_hex, verify_hmac_sha256_hex};
 
 /// Inputs extracted from an inbound `POST /webhooks/github` HTTP request.
 pub struct GithubWebhookInput<'a> {
@@ -45,7 +43,11 @@ struct DeliveryMeta {
 }
 
 impl DeliveryMeta {
-    fn record(&self, outcome: WebhookOutcome, tenant_id: Option<uuid::Uuid>) -> WebhookDeliveryRecord {
+    fn record(
+        &self,
+        outcome: WebhookOutcome,
+        tenant_id: Option<uuid::Uuid>,
+    ) -> WebhookDeliveryRecord {
         WebhookDeliveryRecord {
             source_scope: self.source_scope.clone(),
             delivery_id: self.delivery_id.clone(),
@@ -91,7 +93,10 @@ impl GithubIntakeService {
     }
 
     /// Processes a signed GitHub webhook delivery end to end.
-    pub async fn handle(&self, input: GithubWebhookInput<'_>) -> Result<WebhookAckResponse, ApiError> {
+    pub async fn handle(
+        &self,
+        input: GithubWebhookInput<'_>,
+    ) -> Result<WebhookAckResponse, ApiError> {
         let secret = self.webhook_secret.as_ref().ok_or_else(|| {
             ApiError::unauthorized("GitHub webhook secret is not configured on this server")
         })?;
@@ -104,8 +109,8 @@ impl GithubIntakeService {
             return Err(ApiError::unauthorized("invalid GitHub webhook signature"));
         }
 
-        let (delivery_id, event) =
-            validate_github_headers(input.delivery_id, input.event).ok_or_else(|| {
+        let (delivery_id, event) = validate_github_headers(input.delivery_id, input.event)
+            .ok_or_else(|| {
                 ApiError::bad_request(
                     "missing or malformed X-GitHub-Delivery / X-GitHub-Event header",
                 )
@@ -156,7 +161,10 @@ impl GithubIntakeService {
         if !target.host.eq_ignore_ascii_case("github.com") {
             return self
                 .record_ignored(
-                    &meta.record(WebhookOutcome::IgnoredUnsupportedHost, Some(target.tenant_id)),
+                    &meta.record(
+                        WebhookOutcome::IgnoredUnsupportedHost,
+                        Some(target.tenant_id),
+                    ),
                     now,
                 )
                 .await;
@@ -306,7 +314,8 @@ impl GithubIntakeService {
                 )
                 .await;
         }
-        let (Some(issue), Some(comment)) = (payload.issue.as_ref(), payload.comment.as_ref()) else {
+        let (Some(issue), Some(comment)) = (payload.issue.as_ref(), payload.comment.as_ref())
+        else {
             return self
                 .record_ignored(
                     &meta.record(WebhookOutcome::RejectedInvalid, Some(target.tenant_id)),
@@ -314,9 +323,7 @@ impl GithubIntakeService {
                 )
                 .await;
         };
-        if issue.pull_request.is_some()
-            || is_payload_too_old(comment.updated_at.as_deref(), now)
-        {
+        if issue.pull_request.is_some() || is_payload_too_old(comment.updated_at.as_deref(), now) {
             return self
                 .record_ignored(
                     &meta.record(WebhookOutcome::IgnoredUnsupported, Some(target.tenant_id)),
@@ -324,10 +331,7 @@ impl GithubIntakeService {
                 )
                 .await;
         }
-        let default_slug = self
-            .forge
-            .as_deref()
-            .map_or("", ForgeConnectApi::app_slug);
+        let default_slug = self.forge.as_deref().map_or("", ForgeConnectApi::app_slug);
         let rules = self
             .rule_store
             .match_rules_for_repository(
@@ -382,8 +386,14 @@ impl GithubIntakeService {
             return Ok(WebhookAckResponse::simple(WebhookOutcomeDto::RateLimited));
         }
 
-        let new_item =
-            build_github_issue_work_item(target, auth, issue, trigger_comment_id, rule, default_branch);
+        let new_item = build_github_issue_work_item(
+            target,
+            auth,
+            issue,
+            trigger_comment_id,
+            rule,
+            default_branch,
+        );
         let outcome = self
             .webhook_store
             .record_webhook_and_enqueue(
@@ -465,7 +475,9 @@ impl GithubIntakeService {
             return Ok(None);
         }
         let Some(issues_api) = &self.forge_issues else {
-            warn!("rejecting GitHub webhook trigger: ForgeIssueApi unavailable for live write check");
+            warn!(
+                "rejecting GitHub webhook trigger: ForgeIssueApi unavailable for live write check"
+            );
             return Ok(None);
         };
         match issues_api

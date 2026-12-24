@@ -42,6 +42,7 @@ impl PgStore {
             .await?;
         report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
         self.prune_webhook_deliveries(now, limit).await?;
+        self.prune_schedule_firings(now, limit).await?;
         report.pruned_skill_blobs = self.prune_skill_blobs(batch_limit).await?;
 
         Ok(report)
@@ -78,6 +79,31 @@ impl PgStore {
         .bind(completed_before)
         .bind(abandoned_before)
         .bind(clamped)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+
+    /// Prunes `schedule_firings` older than 30 days in bounded batches. A
+    /// schedule's `next_fire_at` only moves forward, so old rows guard nothing.
+    async fn prune_schedule_firings(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<u64, StoreError> {
+        let Some(cutoff) = now.checked_sub_signed(chrono::TimeDelta::days(30)) else {
+            return Ok(0);
+        };
+        let res = sqlx::query(
+            "DELETE FROM schedule_firings \
+             WHERE (schedule_id, scheduled_for) IN ( \
+                 SELECT schedule_id, scheduled_for FROM schedule_firings \
+                 WHERE fired_at <= $1 ORDER BY fired_at ASC LIMIT $2 \
+             )",
+        )
+        .bind(cutoff)
+        .bind(limit.clamp(1, 500))
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

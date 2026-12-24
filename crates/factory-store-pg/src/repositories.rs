@@ -110,13 +110,12 @@ impl RepositoryRow {
         let environment: BTreeMap<String, String> =
             decode_json(self.environment_json, "environment_json")?;
         let limits: LimitCeiling = decode_json(self.limits_json, "limits_json")?;
-        let max_concurrent_runs = u32::try_from(self.max_concurrent_runs).map_err(|_| {
-            StoreError::Decode {
+        let max_concurrent_runs =
+            u32::try_from(self.max_concurrent_runs).map_err(|_| StoreError::Decode {
                 entity: "repository",
                 message: format!("invalid max_concurrent_runs {}", self.max_concurrent_runs),
                 source: None,
-            }
-        })?;
+            })?;
         Ok(Repository {
             id: RepositoryId::from_uuid(self.id),
             connection_id: ForgeConnectionId::from_uuid(self.connection_id),
@@ -176,16 +175,14 @@ pub(crate) async fn lock_repository_for_no_key_update_tx(
     tenant_id: Uuid,
     id: RepositoryId,
 ) -> Result<Option<Repository>, StoreError> {
-    sqlx::query_as::<_, RepositoryRow>(select_repository!(
-        "AND r.id = $2 FOR NO KEY UPDATE OF r"
-    ))
-    .bind(tenant_id)
-    .bind(id.as_uuid())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?
-    .map(RepositoryRow::into_domain)
-    .transpose()
+    sqlx::query_as::<_, RepositoryRow>(select_repository!("AND r.id = $2 FOR NO KEY UPDATE OF r"))
+        .bind(tenant_id)
+        .bind(id.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .map(RepositoryRow::into_domain)
+        .transpose()
 }
 
 /// Writes the settings that live outside the repository row, after checking

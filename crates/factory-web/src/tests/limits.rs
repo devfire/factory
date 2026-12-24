@@ -158,6 +158,7 @@ fn mounted_test_app(
         repository_store: pg.clone(),
         work_item_store: pg.clone(),
         intake_rule_store: pg.clone(),
+        schedule_store: pg.clone(),
         webhook_store: pg.clone(),
         status_outbox_store: pg.clone(),
         forge: None,

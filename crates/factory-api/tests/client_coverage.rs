@@ -195,6 +195,20 @@ async fn call(c: &FactoryClient, operation: &str) -> bool {
         "get_intake_rule" => drop(c.get_intake_rule(id).await),
         "update_intake_rule" => drop(c.update_intake_rule(id, &body(json!({}))).await),
         "delete_intake_rule" => drop(c.delete_intake_rule(id).await),
+        "create_schedule" => drop(
+            c.create_schedule(&body(json!({
+                "name": "s",
+                "repository_id": id,
+                "workflow_id": other,
+                "cron_expr": "0 3 * * *",
+                "prompt": "p",
+            })))
+            .await,
+        ),
+        "list_schedules" => drop(c.list_schedules(Some(id), Some(1)).await),
+        "get_schedule" => drop(c.get_schedule(id).await),
+        "update_schedule" => drop(c.update_schedule(id, &body(json!({}))).await),
+        "delete_schedule" => drop(c.delete_schedule(id).await),
         "github_webhook" => drop(
             c.deliver_github_webhook("del-1", "ping", "sha256=00", b"{}".to_vec())
                 .await,

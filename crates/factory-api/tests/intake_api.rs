@@ -89,7 +89,14 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
     let r = &w.router;
 
     // Active workflow + archived workflow.
-    let (st, wf) = send(r, Method::POST, "/v1/workflows", &w.admin, Some(json!({ "workflow_yaml": WORKFLOW }))).await;
+    let (st, wf) = send(
+        r,
+        Method::POST,
+        "/v1/workflows",
+        &w.admin,
+        Some(json!({ "workflow_yaml": WORKFLOW })),
+    )
+    .await;
     assert_eq!(st, 201, "{wf}");
     let wf_id: Uuid = wf["workflow"]["id"].as_str().unwrap().parse().unwrap();
 
@@ -103,18 +110,48 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
     .await;
     assert_eq!(st, 201, "{arch}");
     let arch_id: Uuid = arch["workflow"]["id"].as_str().unwrap().parse().unwrap();
-    assert_eq!(send(r, Method::DELETE, &format!("/v1/workflows/{arch_id}"), &w.admin, None).await.0, 204);
+    assert_eq!(
+        send(
+            r,
+            Method::DELETE,
+            &format!("/v1/workflows/{arch_id}"),
+            &w.admin,
+            None
+        )
+        .await
+        .0,
+        204
+    );
 
     // Repo + max_concurrent_runs validation.
-    let repo_id = seed_repo(&store, w.admin_tenant, w.admin_user, 501, RunAccess::Members).await;
+    let repo_id = seed_repo(
+        &store,
+        w.admin_tenant,
+        w.admin_user,
+        501,
+        RunAccess::Members,
+    )
+    .await;
     let (st, updated_repo) = send(
-        r, Method::PATCH, &format!("/v1/repositories/{repo_id}"), &w.admin,
+        r,
+        Method::PATCH,
+        &format!("/v1/repositories/{repo_id}"),
+        &w.admin,
         Some(json!({ "max_concurrent_runs": 4 })),
-    ).await;
+    )
+    .await;
     assert_eq!(st, 200, "{updated_repo}");
     assert_eq!(updated_repo["max_concurrent_runs"], 4);
     assert_eq!(
-        send(r, Method::PATCH, &format!("/v1/repositories/{repo_id}"), &w.admin, Some(json!({ "max_concurrent_runs": 0 }))).await.0,
+        send(
+            r,
+            Method::PATCH,
+            &format!("/v1/repositories/{repo_id}"),
+            &w.admin,
+            Some(json!({ "max_concurrent_runs": 0 }))
+        )
+        .await
+        .0,
         422
     );
 
@@ -124,7 +161,14 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
         "title": "Fix flaky job", "prompt": "Investigate and fix",
         "priority": "high", "external_dedup_key": "manual:flaky-1",
     });
-    let (st, created) = send(r, Method::POST, "/v1/work-items", &w.admin, Some(payload.clone())).await;
+    let (st, created) = send(
+        r,
+        Method::POST,
+        "/v1/work-items",
+        &w.admin,
+        Some(payload.clone()),
+    )
+    .await;
     assert_eq!(st, 201, "{created}");
     let item_id = created["id"].as_str().unwrap().to_owned();
 
@@ -133,39 +177,128 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
     assert_eq!(deduped["id"], item_id);
 
     assert_eq!(
-        send(r, Method::POST, "/v1/work-items", &w.admin, Some(json!({
-            "repository_id": repo_id, "workflow_id": arch_id, "title": "Valid", "prompt": "Run",
-        }))).await.0,
+        send(
+            r,
+            Method::POST,
+            "/v1/work-items",
+            &w.admin,
+            Some(json!({
+                "repository_id": repo_id, "workflow_id": arch_id, "title": "Valid", "prompt": "Run",
+            }))
+        )
+        .await
+        .0,
         409
     );
     assert_eq!(
-        send(r, Method::POST, "/v1/work-items", &w.admin, Some(json!({
-            "repository_id": repo_id, "workflow_id": wf_id, "title": "   ", "prompt": "Run",
-        }))).await.0,
+        send(
+            r,
+            Method::POST,
+            "/v1/work-items",
+            &w.admin,
+            Some(json!({
+                "repository_id": repo_id, "workflow_id": wf_id, "title": "   ", "prompt": "Run",
+            }))
+        )
+        .await
+        .0,
         422
     );
 
-    let (st, listed) = send(r, Method::GET, "/v1/work-items?status=queued&priority=high&limit=10", &w.admin, None).await;
+    let (st, listed) = send(
+        r,
+        Method::GET,
+        "/v1/work-items?status=queued&priority=high&limit=10",
+        &w.admin,
+        None,
+    )
+    .await;
     assert_eq!(st, 200, "{listed}");
     assert_eq!(listed["work_items"].as_array().unwrap().len(), 1);
-    assert_eq!(send(r, Method::GET, "/v1/work-items?limit=0", &w.admin, None).await.0, 422);
-    assert_eq!(send(r, Method::GET, &format!("/v1/work-items/{item_id}"), &w.admin, None).await.0, 200);
+    assert_eq!(
+        send(r, Method::GET, "/v1/work-items?limit=0", &w.admin, None)
+            .await
+            .0,
+        422
+    );
+    assert_eq!(
+        send(
+            r,
+            Method::GET,
+            &format!("/v1/work-items/{item_id}"),
+            &w.admin,
+            None
+        )
+        .await
+        .0,
+        200
+    );
 
-    let (st, patched) = send(r, Method::PATCH, &format!("/v1/work-items/{item_id}"), &w.admin, Some(json!({ "priority": "urgent" }))).await;
+    let (st, patched) = send(
+        r,
+        Method::PATCH,
+        &format!("/v1/work-items/{item_id}"),
+        &w.admin,
+        Some(json!({ "priority": "urgent" })),
+    )
+    .await;
     assert_eq!(st, 200, "{patched}");
     assert_eq!(patched["priority"], "urgent");
 
-    assert_eq!(send(r, Method::POST, &format!("/v1/work-items/{item_id}/retry"), &w.admin, None).await.0, 409);
-    let (st, cancelled) = send(r, Method::POST, &format!("/v1/work-items/{item_id}/cancel"), &w.admin, None).await;
+    assert_eq!(
+        send(
+            r,
+            Method::POST,
+            &format!("/v1/work-items/{item_id}/retry"),
+            &w.admin,
+            None
+        )
+        .await
+        .0,
+        409
+    );
+    let (st, cancelled) = send(
+        r,
+        Method::POST,
+        &format!("/v1/work-items/{item_id}/cancel"),
+        &w.admin,
+        None,
+    )
+    .await;
     assert_eq!(st, 200, "{cancelled}");
     assert_eq!(cancelled["status"], "cancelled");
-    assert_eq!(send(r, Method::POST, &format!("/v1/work-items/{item_id}/cancel"), &w.admin, None).await.0, 409);
-    let (st, retried) = send(r, Method::POST, &format!("/v1/work-items/{item_id}/retry"), &w.admin, None).await;
+    assert_eq!(
+        send(
+            r,
+            Method::POST,
+            &format!("/v1/work-items/{item_id}/cancel"),
+            &w.admin,
+            None
+        )
+        .await
+        .0,
+        409
+    );
+    let (st, retried) = send(
+        r,
+        Method::POST,
+        &format!("/v1/work-items/{item_id}/retry"),
+        &w.admin,
+        None,
+    )
+    .await;
     assert_eq!(st, 200, "{retried}");
     assert_eq!(retried["status"], "queued");
 
     // Repo run_access=Admins blocks regular member with 403 on all mutations.
-    let org_repo_id = seed_repo(&store, w.member_tenant, w.member_user, 502, RunAccess::Admins).await;
+    let org_repo_id = seed_repo(
+        &store,
+        w.member_tenant,
+        w.member_user,
+        502,
+        RunAccess::Admins,
+    )
+    .await;
     let org_item_id = match store
         .enqueue_work_item(
             &NewWorkItem {
@@ -204,15 +337,35 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
         EnqueueOutcome::Deduplicated(id) => id,
     };
     assert_eq!(
-        send(r, Method::POST, "/v1/work-items", &w.member, Some(json!({
-            "repository_id": org_repo_id, "title": "Blocked", "prompt": "Blocked",
-        }))).await.0,
+        send(
+            r,
+            Method::POST,
+            "/v1/work-items",
+            &w.member,
+            Some(json!({
+                "repository_id": org_repo_id, "title": "Blocked", "prompt": "Blocked",
+            }))
+        )
+        .await
+        .0,
         403
     );
     for (method, uri, body) in [
-        (Method::PATCH, format!("/v1/work-items/{org_item_id}"), Some(json!({ "priority": "low" }))),
-        (Method::POST, format!("/v1/work-items/{org_item_id}/cancel"), None),
-        (Method::POST, format!("/v1/work-items/{org_item_id}/retry"), None),
+        (
+            Method::PATCH,
+            format!("/v1/work-items/{org_item_id}"),
+            Some(json!({ "priority": "low" })),
+        ),
+        (
+            Method::POST,
+            format!("/v1/work-items/{org_item_id}/cancel"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/v1/work-items/{org_item_id}/retry"),
+            None,
+        ),
     ] {
         assert_eq!(send(r, method, &uri, &w.member, body).await.0, 403, "{uri}");
     }
@@ -222,35 +375,125 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
         "name": "bug-triage", "repository_id": repo_id, "workflow_id": wf_id,
         "filter": { "kind": "github_issue_labeled", "label": "factory" }, "priority": "high",
     });
-    let (st, rule) = send(r, Method::POST, "/v1/intake-rules", &w.admin, Some(rule_body.clone())).await;
+    let (st, rule) = send(
+        r,
+        Method::POST,
+        "/v1/intake-rules",
+        &w.admin,
+        Some(rule_body.clone()),
+    )
+    .await;
     assert_eq!(st, 201, "{rule}");
     let rule_id = rule["id"].as_str().unwrap().to_owned();
-    assert_eq!(send(r, Method::POST, "/v1/intake-rules", &w.admin, Some(rule_body)).await.0, 409);
     assert_eq!(
-        send(r, Method::POST, "/v1/intake-rules", &w.admin, Some(json!({
-            "name": "   ", "repository_id": repo_id, "workflow_id": wf_id,
-            "filter": { "kind": "github_issue_labeled", "label": "factory" },
-        }))).await.0,
+        send(
+            r,
+            Method::POST,
+            "/v1/intake-rules",
+            &w.admin,
+            Some(rule_body)
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        send(
+            r,
+            Method::POST,
+            "/v1/intake-rules",
+            &w.admin,
+            Some(json!({
+                "name": "   ", "repository_id": repo_id, "workflow_id": wf_id,
+                "filter": { "kind": "github_issue_labeled", "label": "factory" },
+            }))
+        )
+        .await
+        .0,
         422
     );
     assert_eq!(
-        send(r, Method::POST, "/v1/intake-rules", &w.admin, Some(json!({
-            "name": "other-rule", "repository_id": repo_id, "workflow_id": wf_id,
-            "filter": { "kind": "github_issue_assigned" },
-        }))).await.0,
+        send(
+            r,
+            Method::POST,
+            "/v1/intake-rules",
+            &w.admin,
+            Some(json!({
+                "name": "other-rule", "repository_id": repo_id, "workflow_id": wf_id,
+                "filter": { "kind": "github_issue_assigned" },
+            }))
+        )
+        .await
+        .0,
         201
     );
 
     let (st, rules) = send(r, Method::GET, "/v1/intake-rules?limit=10", &w.admin, None).await;
     assert_eq!(st, 200, "{rules}");
     assert_eq!(rules["rules"].as_array().unwrap().len(), 2);
-    assert_eq!(send(r, Method::GET, "/v1/intake-rules?limit=0", &w.admin, None).await.0, 422);
-    assert_eq!(send(r, Method::GET, &format!("/v1/intake-rules/{rule_id}"), &w.admin, None).await.0, 200);
+    assert_eq!(
+        send(r, Method::GET, "/v1/intake-rules?limit=0", &w.admin, None)
+            .await
+            .0,
+        422
+    );
+    assert_eq!(
+        send(
+            r,
+            Method::GET,
+            &format!("/v1/intake-rules/{rule_id}"),
+            &w.admin,
+            None
+        )
+        .await
+        .0,
+        200
+    );
 
-    let (st, patched) = send(r, Method::PATCH, &format!("/v1/intake-rules/{rule_id}"), &w.admin, Some(json!({ "enabled": false }))).await;
+    let (st, patched) = send(
+        r,
+        Method::PATCH,
+        &format!("/v1/intake-rules/{rule_id}"),
+        &w.admin,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
     assert_eq!(st, 200, "{patched}");
     assert_eq!(patched["enabled"], false);
-    assert_eq!(send(r, Method::PATCH, &format!("/v1/intake-rules/{rule_id}"), &w.admin, Some(json!({ "name": "other-rule" }))).await.0, 409);
-    assert_eq!(send(r, Method::PATCH, &format!("/v1/intake-rules/{rule_id}"), &w.admin, Some(json!({ "name": "  " }))).await.0, 422);
-    assert_eq!(send(r, Method::DELETE, &format!("/v1/intake-rules/{rule_id}"), &w.admin, None).await.0, 204);
+    assert_eq!(
+        send(
+            r,
+            Method::PATCH,
+            &format!("/v1/intake-rules/{rule_id}"),
+            &w.admin,
+            Some(json!({ "name": "other-rule" }))
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        send(
+            r,
+            Method::PATCH,
+            &format!("/v1/intake-rules/{rule_id}"),
+            &w.admin,
+            Some(json!({ "name": "  " }))
+        )
+        .await
+        .0,
+        422
+    );
+    assert_eq!(
+        send(
+            r,
+            Method::DELETE,
+            &format!("/v1/intake-rules/{rule_id}"),
+            &w.admin,
+            None
+        )
+        .await
+        .0,
+        204
+    );
 }

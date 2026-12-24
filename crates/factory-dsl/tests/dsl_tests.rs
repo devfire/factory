@@ -200,7 +200,10 @@ states:
         )
     };
     // Explicit list and explicit opt-out both validate.
-    let def = parse_and_validate(&with_skills(r#"["rust-testing", "rust-defensive-programming"]"#)).unwrap();
+    let def = parse_and_validate(&with_skills(
+        r#"["rust-testing", "rust-defensive-programming"]"#,
+    ))
+    .unwrap();
     let factory_dsl::StateDef::Task(task) = &def.states["Plan"] else {
         panic!("Plan must be a task");
     };
@@ -210,7 +213,13 @@ states:
     };
     assert_eq!(
         skills.as_deref(),
-        Some(["rust-testing".to_owned(), "rust-defensive-programming".to_owned()].as_slice())
+        Some(
+            [
+                "rust-testing".to_owned(),
+                "rust-defensive-programming".to_owned()
+            ]
+            .as_slice()
+        )
     );
     assert!(parse_and_validate(&with_skills("[]")).is_ok());
 
@@ -227,7 +236,10 @@ states:
     assert_eq!(skills, &None);
 
     // Duplicates, path-escaping names, and overlong lists are rejected.
-    let err = parse_and_validate(&with_skills(r#"["rust-defensive-programming", "rust-defensive-programming"]"#)).unwrap_err();
+    let err = parse_and_validate(&with_skills(
+        r#"["rust-defensive-programming", "rust-defensive-programming"]"#,
+    ))
+    .unwrap_err();
     assert!(err.to_string().contains("duplicate"), "{err}");
     let err = parse_and_validate(&with_skills(r#"["../etc"]"#)).unwrap_err();
     assert!(err.to_string().contains("not a valid"), "{err}");

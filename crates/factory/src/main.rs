@@ -11,6 +11,7 @@ mod ops;
 mod repo_cmds;
 mod run_cmds;
 mod sandbox_args;
+mod schedule_cmds;
 mod secret_input;
 mod skill_cmds;
 mod terminal;
@@ -494,6 +495,13 @@ enum Commands {
         #[command(subcommand)]
         command: intake_cmds::IntakeRuleCommand,
     },
+    /// Manage recurring schedules (tenant admin for mutations).
+    Schedule {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: schedule_cmds::ScheduleCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -681,5 +689,6 @@ async fn main() -> Result<()> {
         Commands::Mcp { api, command } => mcp_cmds::cmd_mcp(&api, command).await,
         Commands::WorkItem { api, command } => intake_cmds::cmd_work_item(&api, command).await,
         Commands::IntakeRule { api, command } => intake_cmds::cmd_intake_rule(&api, command).await,
+        Commands::Schedule { api, command } => schedule_cmds::cmd_schedule(&api, command).await,
     }
 }

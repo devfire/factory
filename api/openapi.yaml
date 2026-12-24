@@ -3833,6 +3833,342 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/schedules:
+    get:
+      tags:
+      - schedules
+      summary: List active schedules in the tenant.
+      operationId: list_schedules
+      parameters:
+      - name: repository_id
+        in: query
+        description: Filter by registered repository UUID.
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: limit
+        in: query
+        description: Maximum number of schedules to return (1..=200, default 50).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 200
+          minimum: 1
+      responses:
+        "200":
+          description: Schedules list
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduleListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - schedules
+      summary: Create a recurring schedule for a registered repository (tenant admin only).
+      operationId: create_schedule
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateScheduleRequest"
+        required: true
+      responses:
+        "201":
+          description: Schedule created
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduleResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Repository or workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Name already exists, workflow archived, or tenant cap reached
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/schedules/{schedule_id}":
+    get:
+      tags:
+      - schedules
+      summary: Fetch a single schedule by UUID.
+      operationId: get_schedule
+      parameters:
+      - name: schedule_id
+        in: path
+        description: Schedule UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Schedule
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduleResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Schedule not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - schedules
+      summary: Archive an schedule (tenant admin only).
+      operationId: delete_schedule
+      parameters:
+      - name: schedule_id
+        in: path
+        description: Schedule UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Schedule archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Schedule not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - schedules
+      summary: Update an schedule's settings (tenant admin only).
+      operationId: update_schedule
+      parameters:
+      - name: schedule_id
+        in: path
+        description: Schedule UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateScheduleRequest"
+        required: true
+      responses:
+        "200":
+          description: Updated schedule
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduleResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Schedule or workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Name already exists or workflow archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   /v1/skills:
     get:
       tags:
@@ -6985,6 +7321,61 @@ components:
           maxLength: 65536
           minLength: 1
       additionalProperties: false
+    CreateScheduleRequest:
+      type: object
+      description: Request body for `POST /v1/schedules`.
+      required:
+      - repository_id
+      - name
+      - cron_expr
+      - prompt
+      properties:
+        cron_expr:
+          type: string
+          description: "Five-field UTC cron expression: minute hour day month weekday."
+          example: 0 3 * * 1
+          maxLength: 128
+          minLength: 9
+        enabled:
+          type: boolean
+        limits:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunLimitsApiDto"
+        misfire_policy:
+          $ref: "#/components/schemas/MisfirePolicyDto"
+        name:
+          type: string
+          maxLength: 128
+          minLength: 1
+        overlap_policy:
+          $ref: "#/components/schemas/OverlapPolicyDto"
+        priority:
+          $ref: "#/components/schemas/WorkPriorityDto"
+        prompt:
+          type: string
+          maxLength: 65536
+          minLength: 1
+        repository_id:
+          type: string
+          format: uuid
+        target_ref:
+          type: string
+          maxLength: 255
+          minLength: 1
+        verify_command:
+          type: array
+          items:
+            type: string
+            maxLength: 1024
+            minLength: 1
+          maxItems: 64
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+      additionalProperties: false
     CreateSkillApiRequest:
       type: object
       description: "Create-skill request: the raw `SKILL.md` document."
@@ -7413,7 +7804,7 @@ components:
             $ref: "#/components/schemas/IntakeRuleResponse"
     IntakeRuleResponse:
       type: object
-      description: Wire representation of an [`IntakeRule`].
+      description: An intake rule.
       required:
       - id
       - repository_id
@@ -7902,6 +8293,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/MembershipAuditEventResponse"
+    MisfirePolicyDto:
+      type: string
+      enum:
+      - fire_once
+      - skip
     NodePositionDto:
       type: object
       description: 2D node position in the visual workflow editor.
@@ -7934,6 +8330,11 @@ components:
           type: string
           format: date-time
           description: When the link stops working.
+    OverlapPolicyDto:
+      type: string
+      enum:
+      - skip
+      - queue
     ParseSkillApiRequest:
       type: object
       description: Request body for `POST /v1/skills/parse`.
@@ -8542,6 +8943,91 @@ components:
           type: integer
           format: int64
           description: Sequence number of the last event delivered.
+    ScheduleListResponse:
+      type: object
+      required:
+      - schedules
+      properties:
+        schedules:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScheduleResponse"
+    ScheduleResponse:
+      type: object
+      description: A recurring schedule.
+      required:
+      - id
+      - repository_id
+      - name
+      - enabled
+      - cron_expr
+      - target_ref
+      - prompt
+      - verify_command
+      - limits
+      - priority
+      - overlap_policy
+      - misfire_policy
+      - next_fire_at
+      - consecutive_failures
+      - created_at
+      - updated_at
+      properties:
+        consecutive_failures:
+          type: integer
+          format: int32
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+        cron_expr:
+          type: string
+        enabled:
+          type: boolean
+        id:
+          type: string
+          format: uuid
+        last_error:
+          type:
+          - string
+          - "null"
+        last_fired_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        limits:
+          $ref: "#/components/schemas/RunLimitsApiDto"
+        misfire_policy:
+          $ref: "#/components/schemas/MisfirePolicyDto"
+        name:
+          type: string
+        next_fire_at:
+          type: string
+          format: date-time
+        overlap_policy:
+          $ref: "#/components/schemas/OverlapPolicyDto"
+        priority:
+          $ref: "#/components/schemas/WorkPriorityDto"
+        prompt:
+          type: string
+        repository_id:
+          type: string
+          format: uuid
+        target_ref:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        verify_command:
+          type: array
+          items:
+            type: string
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
     SetLocalPasswordRequest:
       type: object
       required:
@@ -8956,7 +9442,7 @@ components:
             type: string
             format: uuid
         additionalProperties: false
-      description: Typed trigger filter matching one [`TriggerKindDto`].
+      description: Typed trigger filter; its `kind` matches the rule trigger kind.
     TriggerKindDto:
       type: string
       enum:
@@ -9063,6 +9549,69 @@ components:
           oneOf:
           - type: "null"
           - $ref: "#/components/schemas/WorkflowPolicyDto"
+      additionalProperties: false
+    UpdateScheduleRequest:
+      type: object
+      description: Request body for `PATCH /v1/schedules/{schedule_id}`.
+      properties:
+        cron_expr:
+          type:
+          - string
+          - "null"
+          maxLength: 128
+          minLength: 9
+        enabled:
+          type:
+          - boolean
+          - "null"
+          description: Re-enabling clears the failure count and schedules from now.
+        limits:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunLimitsApiDto"
+        misfire_policy:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/MisfirePolicyDto"
+        name:
+          type:
+          - string
+          - "null"
+          maxLength: 128
+          minLength: 1
+        overlap_policy:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/OverlapPolicyDto"
+        priority:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/WorkPriorityDto"
+        prompt:
+          type:
+          - string
+          - "null"
+          maxLength: 65536
+          minLength: 1
+        target_ref:
+          type:
+          - string
+          - "null"
+          maxLength: 255
+          minLength: 1
+        verify_command:
+          type: array
+          items:
+            type: string
+            maxLength: 1024
+            minLength: 1
+          maxItems: 64
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+          description: "`null` clears the explicit workflow so the repository default is used."
       additionalProperties: false
     UpdateTenantMemberRequest:
       type: object
@@ -9195,7 +9744,7 @@ components:
             $ref: "#/components/schemas/WorkItemResponse"
     WorkItemResponse:
       type: object
-      description: Wire representation of a [`WorkItem`].
+      description: A backlog work item.
       required:
       - id
       - repository_id
@@ -9622,6 +10171,8 @@ tags:
   description: Prioritised work backlog feeding automated and manual workflow runs
 - name: intake-rules
   description: Repository rules mapping external triggers into work items
+- name: schedules
+  description: Recurring UTC cron schedules that enqueue work items
 - name: webhooks
   description: Signed inbound webhook receivers authenticated via HMAC
 - name: approvals
