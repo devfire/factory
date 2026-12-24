@@ -92,8 +92,12 @@ Everything else (database, encryption keys, the coding agent, sandboxes) is insi
 # Screenshots
 Everyone loves these.
 ## Main menu
-![alt text](image.png)
-## Previous runs
+![alt text](<images/Screenshot From 2026-12-23 21-45-35.png>)
+## Failed run
+A sample run that failed
+![failed_run](<images/Screenshot From 2026-12-23 21-42-23.png>)
+## Skills menu
+![skills](<images/Screenshot From 2026-12-23 21-47-28.png>)
 
 # Slooooowstart (advanced)
 
