@@ -445,7 +445,15 @@ impl GitHubApp {
             .and_then(Value::as_str)
             .filter(|token| !token.is_empty())
             .map(|token| ForgeToken::new(token.to_owned()))
-            .ok_or(ForgeError::Authorization)
+            .ok_or_else(|| {
+                // Only GitHub's error code: the rest of the body is not ours to log.
+                let code = body.get("error").and_then(Value::as_str);
+                tracing::warn!(
+                    github_error = code.unwrap_or("none"),
+                    "GitHub refused the App sign-in code exchange"
+                );
+                ForgeError::Authorization
+            })
     }
 }
 
