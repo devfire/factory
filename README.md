@@ -27,6 +27,10 @@ A sample run that failed
 ![alt text](<images/Screenshot From 2026-12-23 22-42-05.png>)
 ## Visual workflow designer
 ![alt text](<images/Screenshot From 2026-12-23 22-49-09.png>)
+## New workflow run 
+![alt text](workflow_run.png)
+## Scheduled run 
+![alt text](schedules.png)
 
 # The "how"
 Believe it or not, this wasn't built via, "Claude build me a software factory make no mistakes let me know when done thanks".
