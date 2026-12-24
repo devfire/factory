@@ -2,12 +2,14 @@ mod api_args;
 mod client_cmds;
 mod credentials;
 mod git_args;
+mod identity_cmds;
 mod llm_cmds;
 mod login;
 mod mcp_cmds;
 mod ops;
 mod repo_cmds;
 mod sandbox_args;
+mod secret_input;
 mod terminal;
 mod workflow_cmds;
 
@@ -258,7 +260,8 @@ enum Commands {
         #[arg(long, default_value = "v1", value_parser = factory_core::llm_crypto::parse_key_id)]
         key_id: String,
     },
-    /// Log in via the OAuth device flow and store the CLI session token.
+    /// Log in and store the CLI session token: the OAuth device flow, or
+    /// with `--local` a local username and password (no browser).
     Login {
         #[command(flatten)]
         api: ApiClientArgs,
@@ -266,6 +269,28 @@ enum Commands {
         /// `FACTORY_PUBLIC_BASE_URL`). Defaults to the API URL.
         #[arg(long, env = "FACTORY_PUBLIC_BASE_URL")]
         public_base_url: Option<String>,
+        /// Sign in with a local account. The password is prompted for on a
+        /// terminal and otherwise read from the first line of stdin.
+        #[arg(long)]
+        local: bool,
+        /// Local account name.
+        #[arg(long, requires = "local", default_value = "admin")]
+        username: String,
+    },
+    /// Change your local account's password; signs out all of its sessions.
+    ///
+    /// Reads the current then the new password from a terminal prompt, or one
+    /// per line from stdin.
+    Password {
+        #[command(flatten)]
+        api: ApiClientArgs,
+    },
+    /// Manage local accounts (the deployment's local operator account only).
+    User {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: identity_cmds::UserCommand,
     },
     /// Revoke the stored CLI session and delete the credentials file.
     Logout {
@@ -277,7 +302,7 @@ enum Commands {
         #[command(flatten)]
         api: ApiClientArgs,
     },
-    /// Tenant administration (offline grant, tenant switching).
+    /// Tenant administration (members, tenant switching, offline grant).
     Tenant {
         #[command(subcommand)]
         command: TenantCommand,
@@ -407,19 +432,31 @@ enum Commands {
 #[derive(Debug, Subcommand)]
 pub(crate) enum TenantCommand {
     /// Offline break-glass grant (DB-only, no HTTP): grant a GitHub user id
-    /// a role in a tenant, before any login exists. In an organisation tenant
-    /// the grant overrides the provider's role and stays after later logins.
+    /// or local username a role in a tenant, for bootstrap or recovery when no
+    /// admin can use `tenant members`. In an organisation tenant the grant
+    /// overrides the provider's role and stays after later logins.
+    #[command(group(clap::ArgGroup::new("subject").required(true)))]
     Grant {
         #[command(flatten)]
         db: DbArgs,
         /// Tenant slug or UUID (e.g. `legacy`).
         tenant: String,
         /// Immutable numeric GitHub user id (never a login).
-        #[arg(long)]
-        github_user_id: String,
+        #[arg(long, group = "subject")]
+        github_user_id: Option<String>,
+        /// Local account username.
+        #[arg(long, group = "subject")]
+        local_username: Option<String>,
         /// Tenant role: owner, admin, or member.
         #[arg(long, default_value = "owner")]
         role: String,
+    },
+    /// Manage the active tenant's members (tenant admin).
+    Members {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: identity_cmds::MemberCommand,
     },
     /// Switch the stored CLI session to another tenant you belong to.
     Use {
@@ -431,6 +468,7 @@ pub(crate) enum TenantCommand {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)] // One flat command dispatch.
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .json()
@@ -505,7 +543,17 @@ async fn main() -> Result<()> {
         Commands::Login {
             api,
             public_base_url,
-        } => login::cmd_login(&api, public_base_url.as_deref()).await,
+            local,
+            username,
+        } => {
+            if local {
+                login::cmd_login_local(&api, &username).await
+            } else {
+                login::cmd_login(&api, public_base_url.as_deref()).await
+            }
+        }
+        Commands::Password { api } => identity_cmds::cmd_password(&api).await,
+        Commands::User { api, command } => identity_cmds::cmd_user(&api, command).await,
         Commands::Logout { api } => client_cmds::cmd_logout(&api).await,
         Commands::Whoami { api } => client_cmds::cmd_whoami(&api).await,
         Commands::Tenant { command } => match command {
@@ -513,6 +561,7 @@ async fn main() -> Result<()> {
                 db,
                 tenant,
                 github_user_id,
+                local_username,
                 role,
             } => {
                 let auto_migrate = !db.skip_migrations;
@@ -520,10 +569,14 @@ async fn main() -> Result<()> {
                     &db.database_url,
                     auto_migrate,
                     &tenant,
-                    &github_user_id,
+                    github_user_id.as_deref(),
+                    local_username.as_deref(),
                     &role,
                 )
                 .await
+            }
+            TenantCommand::Members { api, command } => {
+                identity_cmds::cmd_members(&api, command).await
             }
             TenantCommand::Use { api, slug } => client_cmds::cmd_tenant_use(&api, &slug).await,
         },

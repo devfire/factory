@@ -26,6 +26,7 @@ factory-store-pg.workspace = true
 factory-web.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+nix = { workspace = true, features = ["term"] }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
