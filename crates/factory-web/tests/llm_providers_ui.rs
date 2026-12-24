@@ -185,6 +185,7 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         skill_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),
+        mcp_oauth: None,
         llm_enrollments: enrollments,
         secret_sealer: None,
         clock: Arc::new(FixedClock),

@@ -6,17 +6,13 @@ use axum::extract::{Form, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use factory_api::ApiState;
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::auth_service::{AuthService, mint_session_id};
+use factory_api::error::ApiError;
 use factory_core::identity::{AuthContext, IdentityProvider, IdentityStore, SessionKind};
-use factory_core::ids::Sha256Hex;
-use factory_core::llm_crypto::SecretEncryption;
-use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
-use factory_core::mcp::{McpAdminStore, McpOAuthFlowStore};
-use factory_core::mcp_oauth::OperatorOAuthClientRegistry;
 use factory_core::ports::Clock;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -39,24 +35,10 @@ pub struct AuthState {
     pub identity_provider: Arc<dyn IdentityProvider>,
     pub allowlist: Arc<LoginAllowlist>,
     pub clock: Arc<dyn Clock>,
-    pub llm_provider_store: Option<Arc<dyn LlmProviderStore>>,
-    pub llm_enrollments: Arc<LlmEnrollmentRegistry>,
-    /// MCP admin store (from `ApiState::mcp_store`); `None` disables MCP UI actions.
-    pub mcp_admin_store: Option<Arc<dyn McpAdminStore>>,
-    /// MCP OAuth flow store; set only by composition roots that can supply
-    /// the flow port distinct from the admin port. `None` disables connect.
-    pub mcp_oauth_flow_store: Option<Arc<dyn McpOAuthFlowStore>>,
-    /// In-memory operator OAuth client profiles (secrets never persisted).
-    pub mcp_operator_clients: Arc<OperatorOAuthClientRegistry>,
-    /// Discovery/DCR/exchange engine; `None` disables MCP connect.
-    pub mcp_oauth_engine: Option<Arc<dyn crate::mcp_auth::McpOAuthEngine>>,
     /// Local username/password login is enabled (`POST /ui/login/local`).
     pub local_login_enabled: bool,
     /// GitHub OAuth login is enabled (a real provider is configured).
     pub github_login_enabled: bool,
-    /// Serve-side HPKE sealer (public key only); `None` disables the
-    /// `/auth/llm/*` routes with 503.
-    pub secret_sealer: Option<SecretEncryption>,
     /// Trusted reverse-proxy CIDRs gating every forwarding header (see
     /// `crate::origin::OriginPolicy`).
     pub trusted_proxy_cidrs: Arc<Vec<factory_api::IpCidr>>,
@@ -275,28 +257,6 @@ pub(crate) fn append_cookie(res: &mut Response, value: &str) {
     }
 }
 
-pub(crate) struct OAuthPkce {
-    pub(crate) state: String,
-    pub(crate) state_sha256: Sha256Hex,
-    pub(crate) verifier: SecretString,
-    pub(crate) challenge: String,
-}
-
-impl OAuthPkce {
-    pub(crate) fn generate() -> Self {
-        let state = mint_session_id();
-        let verifier = SecretString::from(mint_session_id());
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose_secret().as_bytes()));
-        let state_sha256 = hash_session_token(&state);
-        Self {
-            state,
-            state_sha256,
-            verifier,
-            challenge,
-        }
-    }
-}
-
 pub(crate) fn verify_state_cookie(
     headers: &HeaderMap,
     code: Option<String>,
@@ -364,6 +324,64 @@ pub(crate) async fn authenticate_request(
     };
     (record.kind == SessionKind::Browser)
         .then(|| (record.context(), token_sha256.as_str().to_owned()))
+}
+
+/// State of the browser half of a connect flow that `factory-api` runs.
+#[derive(Clone)]
+pub struct BrowserFlowState {
+    pub auth: AuthState,
+    pub api: ApiState,
+}
+
+/// A failed flow as the browser shows it.
+pub(crate) fn error_page(err: ApiError) -> Response {
+    (err.status, err.detail).into_response()
+}
+
+/// Gate of a connect form: live session, its CSRF token, tenant admin.
+pub(crate) async fn require_admin_form(
+    auth: &AuthState,
+    headers: &HeaderMap,
+    csrf_token: &str,
+    action: &str,
+) -> Result<AuthContext, Response> {
+    let Some((context, seed)) = authenticate_request(headers, auth).await else {
+        return Err((StatusCode::UNAUTHORIZED, "Unauthorized").into_response());
+    };
+    if !tokens_match(&csrf_token_for(&seed), csrf_token) {
+        return Err((StatusCode::FORBIDDEN, "CSRF validation failed.").into_response());
+    }
+    context
+        .require_admin(action)
+        .map_err(|_| (StatusCode::FORBIDDEN, "Tenant admin role required.").into_response())?;
+    Ok(context)
+}
+
+/// The session a provider callback acts as. Checked before the state is
+/// consumed, so signing in and reopening the link still works.
+pub(crate) async fn callback_session(
+    auth: &AuthState,
+    headers: &HeaderMap,
+) -> Result<AuthContext, Response> {
+    authenticate_request(headers, auth)
+        .await
+        .map(|(context, _)| context)
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Sign in to Factory as the user who started this connect, then open the link \
+                 again.",
+            )
+                .into_response()
+        })
+}
+
+/// Sends a zero-JS `<form method="POST">` on to the provider.
+pub(crate) fn see_other(location: &str) -> Response {
+    let Ok(location) = HeaderValue::try_from(location) else {
+        return (StatusCode::BAD_GATEWAY, "Invalid authorization URL.").into_response();
+    };
+    (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response()
 }
 
 /// `GET /ui/csrf` — returns the active session's synchronizer CSRF token.

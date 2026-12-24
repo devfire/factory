@@ -462,14 +462,14 @@ async fn pg_llm_consume_reverifies_admin_and_relogin_preserves_spent(pool: PgPoo
     .unwrap();
     assert!(
         store
-            .consume_llm_auth_request(&state, now())
+            .consume_llm_auth_request(&alice, &state, now())
             .await
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .consume_llm_auth_request(&state, now())
+            .consume_llm_auth_request(&alice, &state, now())
             .await
             .unwrap()
             .is_none()

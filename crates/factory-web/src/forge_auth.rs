@@ -6,10 +6,9 @@
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use factory_api::ApiState;
 use serde::Deserialize;
 
-use crate::auth::{AuthState, authenticate_request};
+use crate::auth::{BrowserFlowState, callback_session, error_page};
 
 #[derive(Debug, Deserialize)]
 pub struct ForgeCallbackQuery {
@@ -17,29 +16,18 @@ pub struct ForgeCallbackQuery {
     state: Option<String>,
 }
 
-#[derive(Clone)]
-pub(crate) struct ForgeCallbackState {
-    pub(crate) auth: AuthState,
-    pub(crate) api: ApiState,
-}
-
 fn text(status: StatusCode, body: String) -> Response {
     (status, body).into_response()
 }
 
 pub(crate) async fn callback(
-    State(state): State<ForgeCallbackState>,
+    State(state): State<BrowserFlowState>,
     headers: HeaderMap,
     Query(query): Query<ForgeCallbackQuery>,
 ) -> Response {
-    // Checked before the state is consumed, so signing in and reopening the
-    // link still works.
-    let Some((context, _)) = authenticate_request(&headers, &state.auth).await else {
-        return text(
-            StatusCode::UNAUTHORIZED,
-            "Sign in to Factory as the user who started this connect, then open the link again."
-                .to_owned(),
-        );
+    let context = match callback_session(&state.auth, &headers).await {
+        Ok(context) => context,
+        Err(res) => return res,
     };
     let (Some(code), Some(oauth_state)) = (query.code, query.state) else {
         return text(StatusCode::BAD_REQUEST, "Missing code or state.".to_owned());
@@ -53,6 +41,6 @@ pub(crate) async fn callback(
                 connection.account_login, connection.id
             ),
         ),
-        Err(err) => text(err.status, err.detail),
+        Err(err) => error_page(err),
     }
 }

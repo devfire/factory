@@ -139,7 +139,7 @@ pub struct LlmProviderBinding {
     pub kind: LlmProviderKind,
 }
 
-/// Transient PKCE state for `POST /auth/llm/{kind}/connect` (10-min rows,
+/// Transient PKCE state of an interactive provider login (10-min rows,
 /// atomically consumed at callback).
 #[derive(Debug, Clone)]
 pub struct NewLlmAuthRequest {
@@ -197,12 +197,15 @@ pub mod audit {
 pub trait LlmProviderStore: Send + Sync + 'static {
     async fn create_llm_auth_request(&self, request: &NewLlmAuthRequest) -> Result<(), StoreError>;
 
-    /// Atomically deletes and returns the auth request iff it is unexpired
-    /// AND `user_id` is still an owner/admin of `tenant_id` at `now`
-    /// (callback role-revocation fails closed; the row is consumed either
-    /// way, so a replay is impossible).
+    /// Atomically deletes and returns the auth request iff it is unexpired,
+    /// was started by `auth`'s user in `auth`'s tenant, and that user is still
+    /// an owner/admin there. Anyone else's state is left untouched, so a
+    /// forwarded link attaches nothing and does not cancel the owner's login.
+    /// The owner's row is consumed even when the role check fails, so a replay
+    /// is impossible.
     async fn consume_llm_auth_request(
         &self,
+        auth: &AuthContext,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
     ) -> Result<Option<ConsumedLlmAuthRequest>, StoreError>;

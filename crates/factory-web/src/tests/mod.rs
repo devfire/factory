@@ -104,17 +104,8 @@ fn test_auth_state(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> 
         identity_provider: Arc::new(FakeProvider),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         clock,
-        llm_provider_store: None,
-        llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
-        mcp_admin_store: None,
-        mcp_oauth_flow_store: None,
-        mcp_operator_clients: Arc::new(
-            factory_core::mcp_oauth::OperatorOAuthClientRegistry::empty(),
-        ),
-        mcp_oauth_engine: None,
         local_login_enabled: true,
         github_login_enabled: true,
-        secret_sealer: None,
         trusted_proxy_cidrs: Arc::new(Vec::new()),
         public_base_url: None,
     }

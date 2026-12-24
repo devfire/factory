@@ -228,7 +228,7 @@ async fn pg_mcp_login_in_flight_across_endpoint_change_is_refused(pool: PgPool) 
         .await
         .unwrap();
     let login = store
-        .consume_mcp_oauth_request("state", now())
+        .consume_mcp_oauth_request(&alice, "state", now())
         .await
         .unwrap()
         .unwrap();

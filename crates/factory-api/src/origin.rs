@@ -167,6 +167,30 @@ impl OriginPolicy {
         }
     }
 
+    /// `scheme://authority/` to build a provider callback on, for a flow the
+    /// browser itself started. `None` when the request's authority would
+    /// smuggle anything beyond a host and port into the URL.
+    #[must_use]
+    pub fn callback_origin(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<Url> {
+        let scheme = self.request_scheme(headers, peer);
+        let authority = self.callback_authority(headers, peer);
+        bare_origin(&format!(
+            "{scheme}://{}/",
+            authority.as_deref().unwrap_or("127.0.0.1")
+        ))
+    }
+
+    /// [`Self::callback_origin`] for a flow started by an API client but
+    /// finished in a browser: a `localhost` alias becomes `127.0.0.1`, where
+    /// sign-in puts the session cookie the callback needs.
+    #[must_use]
+    pub fn api_callback_origin(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<Url> {
+        match self.canonical_loopback_location(headers, peer, "/") {
+            Some(canonical) => bare_origin(&canonical),
+            None => self.callback_origin(headers, peer),
+        }
+    }
+
     /// True when the effective authority names a loopback host: `localhost`
     /// (or a `*.localhost` subdomain, which browsers resolve to loopback),
     /// or a loopback IP literal (`127.0.0.0/8`, `::1`). Used to widen the
@@ -311,6 +335,16 @@ pub fn is_opaque_origin(headers: &HeaderMap) -> bool {
     headers
         .get(header::ORIGIN)
         .is_some_and(|origin| origin.as_bytes().trim_ascii().eq_ignore_ascii_case(b"null"))
+}
+
+fn bare_origin(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    (url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
 }
 
 /// First comma-separated value of a forwarding header, trimmed.
@@ -866,5 +900,143 @@ mod tests {
             );
         }
         assert!(!plain.request_host_is_loopback(&HeaderMap::new(), None));
+    }
+}
+
+#[cfg(test)]
+mod callback_origin_tests {
+    use super::*;
+    use axum::http::HeaderName;
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn trusted_policy() -> OriginPolicy {
+        OriginPolicy::new(vec![IpCidr::parse("198.51.100.0/24").unwrap()], None)
+    }
+
+    const TRUSTED_PEER: Option<IpAddr> = Some(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7)));
+    const UNTRUSTED_PEER: Option<IpAddr> =
+        Some(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9)));
+
+    #[test]
+    fn callback_origin_uses_effective_authority_and_rejects_injection() {
+        let trusted = trusted_policy();
+        let forwarded_host = trusted.callback_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "factory.example.com"),
+                ("x-forwarded-port", "8443"),
+                ("x-forwarded-proto", "https"),
+            ]),
+            TRUSTED_PEER,
+        );
+        assert_eq!(
+            forwarded_host.as_ref().map(Url::as_str),
+            Some("https://factory.example.com:8443/")
+        );
+
+        let rfc7239 = trusted.callback_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("forwarded", "for=203.0.113.1;host=\"proxy.example.com\""),
+                ("x-forwarded-proto", "https"),
+            ]),
+            TRUSTED_PEER,
+        );
+        assert_eq!(
+            rfc7239.as_ref().map(Url::as_str),
+            Some("https://proxy.example.com/")
+        );
+
+        // The same forwarding headers from an untrusted peer are ignored:
+        // the callback stays on the Host authority over http.
+        let spoofed = trusted.callback_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "attacker.example"),
+                ("x-forwarded-proto", "https"),
+            ]),
+            UNTRUSTED_PEER,
+        );
+        assert_eq!(
+            spoofed.as_ref().map(Url::as_str),
+            Some("http://127.0.0.1:8888/")
+        );
+
+        // The configured anchor wins over spoofed headers from any peer.
+        let anchored = OriginPolicy::new(
+            Vec::new(),
+            Some(Url::parse("https://factory.example.com").unwrap()),
+        );
+        let anchored_url = anchored.callback_origin(
+            &headers_with(&[
+                ("host", "127.0.0.1:8888"),
+                ("x-forwarded-host", "attacker.example"),
+            ]),
+            UNTRUSTED_PEER,
+        );
+        assert_eq!(
+            anchored_url.as_ref().map(Url::as_str),
+            Some("https://factory.example.com/")
+        );
+
+        let raw_host = trusted.callback_origin(&headers_with(&[("host", "localhost:8888")]), None);
+        assert_eq!(
+            raw_host.as_ref().map(Url::as_str),
+            Some("http://localhost:8888/")
+        );
+
+        let default_host = trusted.callback_origin(&HeaderMap::new(), None);
+        assert_eq!(
+            default_host.as_ref().map(Url::as_str),
+            Some("http://127.0.0.1/")
+        );
+
+        for bad in ["evil.example/path?", "user@evil.example"] {
+            assert!(
+                trusted
+                    .callback_origin(&headers_with(&[("x-forwarded-host", bad)]), TRUSTED_PEER)
+                    .is_none(),
+                "must reject smuggled authority {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn callback_origin_follows_browser_loopback_alias_when_anchored() {
+        // Anchored to 127.0.0.1 but browsed as localhost: the callback
+        // follows the browser alias, else the host-only state cookie is
+        // not sent to it ("Missing state cookie.").
+        let anchored_loopback = OriginPolicy::new(
+            Vec::new(),
+            Some(Url::parse("http://127.0.0.1:8888").unwrap()),
+        );
+        let aliased =
+            anchored_loopback.callback_origin(&headers_with(&[("host", "localhost:8888")]), None);
+        assert_eq!(
+            aliased.as_ref().map(Url::as_str),
+            Some("http://localhost:8888/")
+        );
+    }
+
+    #[test]
+    fn api_callback_origin_moves_localhost_to_the_ip_literal() {
+        for (host, expected) in [
+            ("localhost:8888", "http://127.0.0.1:8888/"),
+            ("factory.example.com", "http://factory.example.com/"),
+        ] {
+            let origin =
+                trusted_policy().api_callback_origin(&headers_with(&[("host", host)]), None);
+            assert_eq!(origin.as_ref().map(Url::as_str), Some(expected));
+        }
     }
 }

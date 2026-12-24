@@ -35,6 +35,7 @@ impl McpOAuthFlowStore for PgStore {
 
     async fn consume_mcp_oauth_request(
         &self,
+        auth: &AuthContext,
         state_sha256: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError> {
@@ -56,11 +57,11 @@ impl McpOAuthFlowStore for PgStore {
             oauth_config_generation: i64,
         }
         let row = sqlx::query_as::<_, Row>(
-            "WITH consumed AS (DELETE FROM mcp_oauth_auth_requests WHERE state_sha256=$1 AND expires_at>$2 \
+            "WITH consumed AS (DELETE FROM mcp_oauth_auth_requests WHERE state_sha256=$1 AND tenant_id=$2 AND user_id=$3 AND expires_at>$4 \
              RETURNING tenant_id, mcp_server_id, user_id, code_verifier, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested, oauth_config_generation) \
              SELECT c.tenant_id, c.mcp_server_id, c.user_id, c.code_verifier, c.issuer, c.resource, c.authorization_endpoint, c.token_endpoint, c.registration_endpoint, c.client_id, c.client_profile, c.token_endpoint_auth_method, c.scopes_requested, c.oauth_config_generation \
              FROM consumed c WHERE EXISTS (SELECT 1 FROM tenant_memberships m WHERE m.user_id=c.user_id AND m.tenant_id=c.tenant_id AND m.role IN ('owner','admin'))")
-            .bind(state_sha256).bind(now).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
+            .bind(state_sha256).bind(auth.tenant_id).bind(auth.user_id).bind(now).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(row.map(|r| ConsumedMcpOAuthRequest {
             tenant_id: r.tenant_id,
             mcp_server_id: McpServerId(r.mcp_server_id),

@@ -347,10 +347,12 @@ impl LlmProviderStore for PgStore {
 
     async fn consume_llm_auth_request(
         &self,
+        auth: &AuthContext,
         state_sha256: &factory_core::ids::Sha256Hex,
         now: DateTime<Utc>,
     ) -> Result<Option<factory_core::llm_provider::ConsumedLlmAuthRequest>, StoreError> {
-        self.consume_llm_auth_request_impl(state_sha256, now).await
+        self.consume_llm_auth_request_impl(auth, state_sha256, now)
+            .await
     }
 
     async fn purge_expired_llm_auth_requests(

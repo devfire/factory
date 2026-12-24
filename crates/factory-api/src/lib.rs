@@ -13,11 +13,15 @@ pub mod error;
 pub mod forge_connect;
 pub mod github;
 pub mod handlers;
+pub mod llm_connect;
 pub mod llm_openrouter;
+pub mod mcp_connect;
+pub mod mcp_engine;
 pub mod mcp_oauth_client;
 pub mod middleware;
 pub mod openapi;
 pub mod origin;
+pub mod pkce;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -248,6 +252,8 @@ pub struct ApiState {
     pub skill_store: Arc<dyn SkillStore>,
     pub llm_provider_store: Arc<dyn LlmProviderStore>,
     pub mcp_store: Arc<dyn factory_core::mcp::McpAdminStore>,
+    /// MCP server OAuth wiring; `None` makes authorizing answer `503`.
+    pub mcp_oauth: Option<mcp_engine::McpOAuth>,
     pub llm_enrollments: Arc<LlmEnrollmentRegistry>,
     /// Serve-side HPKE sealer (public key only). `None` when
     /// `FACTORY_SECRET_ENCRYPTION_PUBKEY` is unset: connect/callback
@@ -260,6 +266,15 @@ pub struct ApiState {
 }
 
 impl ApiState {
+    /// How this deployment derives its public origin from a request.
+    #[must_use]
+    pub fn origin_policy(&self) -> origin::OriginPolicy {
+        origin::OriginPolicy::new(
+            self.config.trusted_proxy_cidrs.clone(),
+            self.config.public_base_url.clone(),
+        )
+    }
+
     /// Session and device-flow operations over this state's identity store.
     #[must_use]
     pub fn auth_service(&self) -> AuthService {
@@ -327,6 +342,9 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             skills::delete_skill
         ))
         .routes(routes!(handlers::llm_enroll::enroll_llm_provider))
+        .routes(routes!(handlers::llm_enroll::authorize_llm_provider))
+        .routes(routes!(handlers::llm_enroll::relogin_llm_provider))
+        .routes(routes!(handlers::mcp_oauth::authorize_mcp_oauth))
         .routes(routes!(llm_providers::list_llm_providers))
         .routes(routes!(llm_providers::get_llm_provider))
         .routes(routes!(

@@ -33,8 +33,8 @@ use crate::dto::{
 use crate::dto::{
     AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAccountTypeDto,
     ForgeAuthorizationResponse, ForgeConnectionListResponse, ForgeConnectionResponse,
-    RepositoryListResponse, RepositoryResponse, RunAccessDto, UpdateRepositoryRequest,
-    WorkflowPolicyDto,
+    OAuthAuthorizationResponse, RepositoryListResponse, RepositoryResponse, RunAccessDto,
+    UpdateRepositoryRequest, WorkflowPolicyDto,
 };
 use crate::dto::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
@@ -346,6 +346,7 @@ fn add_retry_after(response: &mut Response, description: &str) {
         ProblemDetails,
         AuthorizeForgeConnectionRequest,
         ForgeAuthorizationResponse,
+        OAuthAuthorizationResponse,
         ForgeAccountTypeDto,
         ForgeConnectionResponse,
         ForgeConnectionListResponse,

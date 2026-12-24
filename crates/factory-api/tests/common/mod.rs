@@ -183,6 +183,7 @@ pub fn api_state_with_readiness(
         skill_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store,
+        mcp_oauth: None,
         llm_enrollments: std::sync::Arc::new(
             factory_core::llm_provider::LlmEnrollmentRegistry::new()
                 .register(Arc::new(

@@ -155,6 +155,7 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         skill_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),
+        mcp_oauth: None,
         llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
         secret_sealer: None,
         clock: Arc::new(FixedClock),
