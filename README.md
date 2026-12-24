@@ -14,6 +14,20 @@ This is an answer to that question.
 
 NOTE: there are a large number of use cases where a software factory does not make sense and that's ok! This is for all the other use cases.
 
+# Screenshots
+Everyone loves these.
+## Main menu
+![alt text](<images/Screenshot From 2026-12-23 21-45-35.png>)
+## Failed run
+A sample run that failed
+![failed_run](<images/Screenshot From 2026-12-23 21-42-23.png>)
+## Skills menu
+![skills](<images/Screenshot From 2026-12-23 21-47-28.png>)
+## LLM Providers
+![alt text](<images/Screenshot From 2026-12-23 22-42-05.png>)
+## Visual workflow designer
+![alt text](<images/Screenshot From 2026-12-23 22-49-09.png>)
+
 # The "how"
 Believe it or not, this wasn't built via, "Claude build me a software factory make no mistakes let me know when done thanks".
 
@@ -88,16 +102,6 @@ So, either paste `OPENROUTER_API_KEY=...` into your shell before `docker compose
 or enroll a provider in the UI under **LLM Providers** (SUPER STRONGLY RECOMMENDED!). 
 
 Everything else (database, encryption keys, the coding agent, sandboxes) is inside the Compose stack and persists in Docker volumes.
-
-# Screenshots
-Everyone loves these.
-## Main menu
-![alt text](<images/Screenshot From 2026-12-23 21-45-35.png>)
-## Failed run
-A sample run that failed
-![failed_run](<images/Screenshot From 2026-12-23 21-42-23.png>)
-## Skills menu
-![skills](<images/Screenshot From 2026-12-23 21-47-28.png>)
 
 # Slooooowstart (advanced)
 

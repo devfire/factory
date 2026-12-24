@@ -29,9 +29,6 @@ use super::workflow::{Pipeline, preview_pipeline};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
-const STARTER_YAML: &str =
-    "version: \"1\"\nname: my-workflow\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
-
 /// JSON escaped for safe embedding inside `<script type="application/json">`.
 pub struct SafeScriptJson(String);
 
@@ -649,7 +646,7 @@ pub async fn workflow_snapshot(
     })
 }
 
-/// `GET /ui/workflows/new` — editor initialized with a starter template or inline run snapshot.
+/// `GET /ui/workflows/new` — editor initialized blank or from an inline run snapshot.
 ///
 /// # Errors
 ///
@@ -660,22 +657,29 @@ pub async fn workflow_new(
     Extension(csrf): Extension<CsrfToken>,
     Query(q): Query<NewWorkflowQuery>,
 ) -> Result<Response, ApiError> {
-    let (yaml, from_snapshot) = match &q.from_snapshot {
+    let (snapshot_yaml, from_snapshot) = match &q.from_snapshot {
         Some(raw) => {
             let run = find_snapshot_runs(&state, &auth, raw)
                 .await?
                 .into_iter()
                 .next()
-                .map_or_else(|| STARTER_YAML.to_owned(), |r| r.workflow_yaml);
-            (run, Some(raw.clone()))
+                .ok_or_else(|| ApiError::not_found("snapshot not found"))?;
+            (Some(run.workflow_yaml), Some(raw.clone()))
         }
-        None => (STARTER_YAML.to_owned(), None),
+        None => (None, None),
     };
     // Existing definitions (snapshot, older revision) parse leniently:
-    // they were valid when written and must stay openable.
-    let parsed = factory_dsl::parse_and_validate_existing(&yaml);
-    let def = parsed.as_ref().ok();
-    let def_error = parsed.as_ref().err().map(ToString::to_string);
+    // they were valid when written and must stay openable. A new workflow
+    // has nothing to parse: the canvas starts blank.
+    let parsed = snapshot_yaml
+        .as_deref()
+        .map(factory_dsl::parse_and_validate_existing);
+    let def = parsed.as_ref().and_then(|p| p.as_ref().ok());
+    let def_error = parsed
+        .as_ref()
+        .and_then(|p| p.as_ref().err())
+        .map(ToString::to_string);
+    let yaml = snapshot_yaml.unwrap_or_default();
     let name = def.map_or("", |d| d.name.as_str());
     let (title, back_href) = match &from_snapshot {
         Some(sha) => (

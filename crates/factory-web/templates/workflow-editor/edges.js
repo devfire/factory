@@ -29,41 +29,32 @@
   const estimateHeight = st => 62 + 20 * slotsOf(st || {}).length;
   const overlaps = (a, b, gap = 0) => a.x < b.x + b.w + gap && b.x < a.x + a.w + gap && a.y < b.y + b.h + gap && b.y < a.y + a.h + gap;
 
-  // Path from card `a` to card `b`. `index` of `count` wires join the same two
-  // cards (either direction), so each gets its own track and label line.
-  // `portY` is where the wire's port sits, used when it can leave from there.
-  function routeWire(a, b, others, index, count, portY) {
-    const spread = index - (count - 1) / 2, off = spread * 18;
-    const gapX = Math.max(b.x - (a.x + a.w), a.x - (b.x + b.w)), gapY = Math.max(b.y - (a.y + a.h), a.y - (b.y + b.h));
-    const ax = a.x + a.w / 2, bx = b.x + b.w / 2, ay = a.y + a.h / 2, by = b.y + b.h / 2;
-    if (gapX >= 40) {
-      const forward = bx > ax;
-      if (!forward) {
-        const span = { x: b.x + b.w, y: Math.min(ay, by) - 20, w: a.x - (b.x + b.w), h: Math.abs(ay - by) + 40 };
-        if (others.some(o => overlaps(o, span))) {
-          // Back edge with cards in the way: run it in a lane below them.
-          const under = others.filter(o => o.x < a.x + a.w && o.x + o.w > b.x);
-          const floor = Math.max(a.y + a.h, b.y + b.h, ...under.map(o => o.y + o.h)) + 40;
-          const lane = floor + index * 18, x1 = ax + off, x2 = bx + off;
-          return { d: `M${x1},${a.y + a.h} C${x1},${lane} ${x1},${lane} ${x1 - 40},${lane} L${x2 + 40},${lane} C${x2},${lane} ${x2},${lane} ${x2},${b.y + b.h}`,
-            lx: (ax + bx) / 2, ly: floor - 6 + index * 18 };
-        }
-      }
-      const dir = forward ? 1 : -1, x1 = forward ? a.x + a.w : a.x, x2 = forward ? b.x : b.x + b.w;
-      const y1 = (forward && portY) || ay + off, y2 = by + off, dx = Math.max(40, Math.abs(x2 - x1) / 2) * dir;
-      return { d: `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`, lx: (x1 + x2) / 2, ly: (ay + by) / 2 - 6 + spread * 16 };
+  // An orthogonal path through `points` with rounded corners.
+  function roundedPath(points) {
+    const toward = (p, q, r) => { const d = Math.hypot(q.x - p.x, q.y - p.y), t = d ? Math.min(r, d / 2) / d : 0; return `${p.x + (q.x - p.x) * t},${p.y + (q.y - p.y) * t}`; };
+    const last = points[points.length - 1];
+    const corners = points.slice(1, -1).map((p, i) => `L${toward(p, points[i], 12)} Q${p.x},${p.y} ${toward(p, points[i + 2], 12)}`);
+    return `M${points[0].x},${points[0].y} ${corners.join(' ')} L${last.x},${last.y}`;
+  }
+
+  // Path from the output port at `from` on card `a` to the input port at `to`
+  // on card `b`. Wires always leave rightwards and arrive from the left, so one
+  // whose target is not to the right goes round through a horizontal lane.
+  // `lanes` are the lanes already taken; `spread` separates the labels of wires
+  // joining the same two cards.
+  function routeWire(from, to, a, b, others, lanes, spread) {
+    if (to.x - from.x >= 24) {
+      const dx = Math.max(40, (to.x - from.x) / 2);
+      return { d: `M${from.x},${from.y} C${from.x + dx},${from.y} ${to.x - dx},${to.y} ${to.x},${to.y}`,
+        lx: (from.x + to.x) / 2, ly: (a.y + a.h / 2 + b.y + b.h / 2) / 2 - 6 + spread * 16 };
     }
-    if (gapY >= 30) {
-      const down = by > ay, y1 = down ? a.y + a.h : a.y, y2 = down ? b.y : b.y + b.h;
-      const x1 = ax + off, x2 = bx + off, dy = Math.max(20, Math.abs(y2 - y1) / 2) * (down ? 1 : -1);
-      return { d: `M${x1},${y1} C${x1},${y1 + dy} ${x2},${y2 - dy} ${x2},${y2}`, lx: (ax + bx) / 2, ly: (y1 + y2) / 2 + 4 + spread * 16 };
-    }
-    // Touching or overlapping cards: loop over the top of both.
-    let x1 = ax, x2 = bx;
-    if (Math.abs(x2 - x1) < 80) {
-      const mid = (ax + bx) / 2, side = ax <= bx ? 40 : -40;
-      x1 = mid - side; x2 = mid + side;
-    }
-    const top = Math.min(a.y, b.y) - 56, high = top - index * 22;
-    return { d: `M${x1},${a.y} C${x1},${high} ${x2},${high} ${x2},${b.y}`, lx: (x1 + x2) / 2, ly: (a.y + b.y) / 8 + top * 0.75 - 4 - index * 16 };
+    const out = from.x + 24, into = to.x - 24, left = Math.min(out, into), right = Math.max(out, into);
+    const [upper, lower] = a.y <= b.y ? [a, b] : [b, a], gap = lower.y - (upper.y + upper.h);
+    // Between the two cards if there is room, otherwise below everything in the way.
+    let lane = gap >= 30 ? upper.y + upper.h + gap / 2
+      : Math.max(a.y + a.h, b.y + b.h, ...others.filter(o => o.x < right && o.x + o.w > left).map(o => o.y + o.h)) + 30;
+    while (lanes.some(l => Math.abs(l.y - lane) < 16 && l.left < right && l.right > left)) lane += 18;
+    lanes.push({ y: lane, left, right });
+    return { d: roundedPath([from, { x: out, y: from.y }, { x: out, y: lane }, { x: into, y: lane }, { x: into, y: to.y }, to]),
+      lx: (out + into) / 2, ly: lane - 6 };
   }
