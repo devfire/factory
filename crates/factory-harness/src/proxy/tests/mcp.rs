@@ -114,6 +114,31 @@ async fn tools_call_allowlist_and_tools_list_filter_and_initialize_sanitize() {
 }
 
 #[tokio::test]
+async fn dropped_json_frame_is_answered_with_an_error_not_null() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"jsonrpc":"2.0","id":9,"method":"sampling/createMessage"}),
+        ))
+        .mount(&upstream)
+        .await;
+    let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(
+        body.contains("-32603") && body.contains("\"id\":1"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn upstream_401_translated_without_www_authenticate() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))

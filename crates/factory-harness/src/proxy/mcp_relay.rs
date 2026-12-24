@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use super::grant::{Grant, McpGrantConfig};
 use super::mcp::{is_hop, jsonrpc_error};
 use super::mcp_sse::{
-    SseFrameTransformer, SseTransformConfig, SseTransformError, transform_jsonrpc_value,
+    SseFrameTransformer, SseTransformConfig, SseTransformError, transform_jsonrpc_payload,
 };
 use super::server::error_response;
 use super::usage::try_increment_below;
@@ -126,7 +126,9 @@ pub(super) async fn build_mcp_response(
     if (content_type.contains("json") || !buf.is_empty())
         && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf)
     {
-        let v = merge_json(v, config, local_errors);
+        let Some(v) = merge_json(&v, config, local_errors) else {
+            return dropped_response(status, &request_id);
+        };
         return builder
             .body(Body::from(serde_json::to_vec(&v).unwrap_or_default()))
             .unwrap_or_else(build_failed);
@@ -155,33 +157,39 @@ async fn read_bounded(upstream: reqwest::Response) -> Result<Vec<u8>, Response<B
     Ok(buf)
 }
 
+/// Answers a request whose upstream payload was dropped entirely. An upstream
+/// error status is kept: the client acts on it (404 means an expired session).
+fn dropped_response(status: StatusCode, request_id: &serde_json::Value) -> Response<Body> {
+    if status.is_success() && request_id.is_null() {
+        return local_response(Vec::new(), false);
+    }
+    let status = if status.is_success() {
+        StatusCode::BAD_GATEWAY
+    } else {
+        status
+    };
+    let body = jsonrpc_error(request_id, -32603, "MCP upstream sent no usable response");
+    json_response(status, body.to_string())
+}
+
 /// Sanitizes the upstream payload and appends the locally produced errors.
+/// Returns `None` when nothing is left to relay.
 fn merge_json(
-    mut value: serde_json::Value,
+    value: &serde_json::Value,
     config: &McpGrantConfig,
     local_errors: Vec<serde_json::Value>,
-) -> serde_json::Value {
-    let allowed = config.allowed_tools.as_ref();
-    let sanitized = if let serde_json::Value::Array(items) = &mut value {
-        serde_json::Value::Array(
-            items
-                .iter()
-                .filter_map(|i| transform_jsonrpc_value(i, allowed))
-                .collect(),
-        )
-    } else {
-        transform_jsonrpc_value(&value, allowed).unwrap_or_default()
-    };
+) -> Option<serde_json::Value> {
+    let sanitized = transform_jsonrpc_payload(value, config.allowed_tools.as_ref());
     if local_errors.is_empty() {
         return sanitized;
     }
-    let mut merged = if let serde_json::Value::Array(items) = sanitized {
-        items
-    } else {
-        vec![sanitized]
+    let mut merged = match sanitized {
+        Some(serde_json::Value::Array(items)) => items,
+        Some(single) => vec![single],
+        None => Vec::new(),
     };
     merged.extend(local_errors);
-    serde_json::Value::Array(merged)
+    Some(serde_json::Value::Array(merged))
 }
 
 /// Local errors first, then the sanitized upstream events. The stream ends

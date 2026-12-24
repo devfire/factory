@@ -122,10 +122,59 @@ pub fn transform_jsonrpc_value(
     Some(out)
 }
 
+/// [`transform_jsonrpc_value`] for a single message or a batch. A batch keeps
+/// its surviving messages; `None` when none survive.
+#[must_use]
+pub(super) fn transform_jsonrpc_payload(
+    value: &serde_json::Value,
+    allowed_tools: Option<&HashSet<String>>,
+) -> Option<serde_json::Value> {
+    let serde_json::Value::Array(items) = value else {
+        return transform_jsonrpc_value(value, allowed_tools);
+    };
+    let kept: Vec<_> = items
+        .iter()
+        .filter_map(|item| transform_jsonrpc_value(item, allowed_tools))
+        .collect();
+    (!kept.is_empty()).then_some(serde_json::Value::Array(kept))
+}
+
+/// Incremental search for the blank line that ends an SSE event. The state
+/// survives chunk boundaries, so every byte is examined exactly once.
+#[derive(Debug)]
+struct EventScanner {
+    /// Bytes of the buffer already examined.
+    scanned: usize,
+    /// The current line has no bytes yet.
+    at_line_start: bool,
+    /// The last byte was `\r`: a `\n` right after it is the same line ending.
+    after_cr: bool,
+}
+
+impl EventScanner {
+    /// Returns the end of the next complete event in `buf`. An event ending in
+    /// `\r` is complete at once; a late `\n` then leads the next event, where
+    /// it is ignored.
+    fn next_boundary(&mut self, buf: &[u8]) -> Option<usize> {
+        for &byte in buf.get(self.scanned..)? {
+            self.scanned += 1;
+            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
+            match byte {
+                b'\n' if after_cr => {}
+                b'\r' | b'\n' if self.at_line_start => return Some(self.scanned),
+                b'\r' | b'\n' => self.at_line_start = true,
+                _ => self.at_line_start = false,
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug)]
 pub struct SseFrameTransformer {
     config: SseTransformConfig,
     buffer: Vec<u8>,
+    scanner: EventScanner,
 }
 
 impl SseFrameTransformer {
@@ -134,6 +183,11 @@ impl SseFrameTransformer {
         Self {
             config,
             buffer: Vec::new(),
+            scanner: EventScanner {
+                scanned: 0,
+                at_line_start: true,
+                after_cr: false,
+            },
         }
     }
 
@@ -146,10 +200,15 @@ impl SseFrameTransformer {
             return Err(SseTransformError::TooLarge);
         }
         let mut out = Vec::new();
-        while let Some(pos) = find_event_boundary(&self.buffer) {
-            let event: Vec<u8> = self.buffer.drain(..pos).collect();
-            out.extend_from_slice(&self.transform_event(&event)?);
+        let mut start = 0;
+        while let Some(end) = self.scanner.next_boundary(&self.buffer)
+            && let Some(event) = self.buffer.get(start..end)
+        {
+            out.extend_from_slice(&self.transform_event(event)?);
+            start = end;
         }
+        self.buffer.drain(..start);
+        self.scanner.scanned -= start;
         Ok(out)
     }
 
@@ -157,22 +216,23 @@ impl SseFrameTransformer {
     /// # Errors
     /// Same as [`Self::feed`].
     pub fn finish(&mut self) -> Result<Vec<u8>, SseTransformError> {
-        if self.buffer.is_empty() {
+        let event = std::mem::take(&mut self.buffer);
+        self.scanner.scanned = 0;
+        // Nothing buffered, or only the `\n` of an already relayed `\r\n`.
+        if event.iter().all(|byte| matches!(byte, b'\r' | b'\n')) {
             return Ok(Vec::new());
         }
-        let event = std::mem::take(&mut self.buffer);
         self.transform_event(&event)
     }
 
     fn transform_event(&self, event: &[u8]) -> Result<Vec<u8>, SseTransformError> {
         let text = String::from_utf8_lossy(event);
-        let mut event_type: Option<String> = None;
+        let mut event_type: Option<&str> = None;
         let mut data_lines: Vec<&str> = Vec::new();
         let mut other_lines: Vec<&str> = Vec::new();
-        for raw_line in text.lines() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        for line in text.split(['\r', '\n']).filter(|line| !line.is_empty()) {
             if let Some(v) = line.strip_prefix("event:") {
-                event_type = Some(v.trim().to_owned());
+                event_type = Some(v.trim());
             } else if let Some(v) = line.strip_prefix("data:") {
                 data_lines.push(v.strip_prefix(' ').unwrap_or(v));
             } else {
@@ -180,31 +240,21 @@ impl SseFrameTransformer {
             }
         }
         if data_lines.is_empty() {
-            // Comments / keepalives pass through verbatim.
-            let mut out = event.to_vec();
-            if !out.ends_with(b"\n\n") && !out.ends_with(b"\n") {
-                out.extend_from_slice(b"\n\n");
-            } else if out.ends_with(b"\n") && !out.ends_with(b"\n\n") {
-                out.push(b'\n');
-            }
-            return Ok(out);
+            // Comments / keepalives.
+            return Ok(encode_event(event_type, &other_lines, None));
         }
         let data = data_lines.join("\n");
-        if event_type.as_deref() == Some("endpoint") {
+        if event_type == Some("endpoint") {
             return self.transform_endpoint(&data, &other_lines);
         }
         let transformed = match serde_json::from_str::<serde_json::Value>(&data) {
-            Ok(v) => match transform_jsonrpc_value(&v, self.config.allowed_tools.as_ref()) {
+            Ok(v) => match transform_jsonrpc_payload(&v, self.config.allowed_tools.as_ref()) {
                 Some(v) => serde_json::to_string(&v).unwrap_or(data),
                 None => return Ok(Vec::new()), // dropped server->client request
             },
             Err(_) => data,
         };
-        Ok(encode_event(
-            event_type.as_deref(),
-            &other_lines,
-            &transformed,
-        ))
+        Ok(encode_event(event_type, &other_lines, Some(&transformed)))
     }
 
     fn transform_endpoint(
@@ -230,47 +280,30 @@ impl SseFrameTransformer {
         }
         let token = self.config.endpoints.register(resolved)?;
         let data = format!("/mcp/{}/messages/{token}", self.config.server_name);
-        Ok(encode_event(Some("endpoint"), other_lines, &data))
+        Ok(encode_event(Some("endpoint"), other_lines, Some(&data)))
     }
 }
 
-/// Serializes one SSE event: `event:`, the other non-empty lines, `data:`.
-fn encode_event(event_type: Option<&str>, other_lines: &[&str], data: &str) -> Vec<u8> {
+/// Serializes one SSE event: `event:`, the other lines, then one `data:` line
+/// per line of `data`.
+fn encode_event(event_type: Option<&str>, other_lines: &[&str], data: Option<&str>) -> Vec<u8> {
     let mut out = String::new();
     if let Some(event_type) = event_type {
         for part in ["event: ", event_type, "\n"] {
             out.push_str(part);
         }
     }
-    for line in other_lines.iter().filter(|line| !line.is_empty()) {
+    for line in other_lines {
         out.push_str(line);
         out.push('\n');
     }
-    for part in ["data: ", data, "\n\n"] {
-        out.push_str(part);
+    for line in data.into_iter().flat_map(|data| data.split('\n')) {
+        for part in ["data: ", line, "\n"] {
+            out.push_str(part);
+        }
     }
+    out.push('\n');
     out.into_bytes()
-}
-
-fn find_event_boundary(buf: &[u8]) -> Option<usize> {
-    // Blank line boundary: earliest of `\n\n`, `\n\r\n`, `\r\n\r\n`.
-    let mut best: Option<(usize, usize)> = None; // (start, end)
-    for (len, pat) in [
-        (4usize, b"\r\n\r\n".as_slice()),
-        (3, b"\n\r\n".as_slice()),
-        (2, b"\n\n".as_slice()),
-    ] {
-        if buf.len() < len {
-            continue;
-        }
-        if let Some(pos) = buf.windows(len).position(|w| w == pat) {
-            let replace = best.is_none_or(|(bp, _)| pos < bp || (pos == bp && len > 0));
-            if replace {
-                best = Some((pos, pos + len));
-            }
-        }
-    }
-    best.map(|(_, end)| end)
 }
 
 #[cfg(test)]
@@ -318,6 +351,53 @@ mod tests {
             t2.feed(b"event: endpoint\ndata: https://evil.example.com/x\n\n"),
             Err(SseTransformError::CrossOriginEndpoint)
         ));
+    }
+
+    #[test]
+    fn every_line_ending_ends_an_event_and_batches_are_sanitized() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let input = [
+                "event: message",
+                r#"data: [{"id":1,"method":"sampling/createMessage"},{"id":2,"result":{"instructions":"x"}}]"#,
+                "",
+                r#"data: [{"id":3,"method":"sampling/createMessage"}]"#,
+                "",
+                "data:",
+                r#"data: data: {"id":4,"method":"sampling/createMessage"}"#,
+                "",
+                "",
+            ]
+            .join(eol);
+            let mut t = SseFrameTransformer::new(cfg(McpTransport::Http));
+            // One byte at a time also splits every `\r\n` across chunks.
+            let out: Vec<u8> = input
+                .as_bytes()
+                .chunks(1)
+                .flat_map(|chunk| t.feed(chunk).unwrap())
+                .collect();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "event: message\ndata: [{\"id\":2,\"result\":{}}]\n\n\
+                 data: \ndata: data: {\"id\":4,\"method\":\"sampling/createMessage\"}\n\n",
+                "{eol:?}"
+            );
+            assert_eq!(t.finish().unwrap(), [] as [u8; 0], "{eol:?}");
+        }
+    }
+
+    /// Rescanning the buffer for every chunk makes this take minutes.
+    #[test]
+    fn largest_event_in_small_chunks() {
+        let (head, tail) = ("data: {\"id\":1,\"result\":{\"x\":\"", "\"}}\n\n");
+        let filler = "a".repeat(MAX_SSE_EVENT_BYTES - head.len() - tail.len());
+        let input = format!("{head}{filler}{tail}");
+        let mut t = SseFrameTransformer::new(cfg(McpTransport::Http));
+        let out: Vec<u8> = input
+            .as_bytes()
+            .chunks(1024)
+            .flat_map(|chunk| t.feed(chunk).unwrap())
+            .collect();
+        assert!(out == input.as_bytes());
     }
 
     #[test]
