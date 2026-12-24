@@ -94,8 +94,18 @@ struct FakeMcp {
     requests: Mutex<HashMap<String, NewMcpOAuthRequest>>,
     admins: Mutex<HashSet<Uuid>>,
     stored: Mutex<Option<StoreMcpOAuthTokens>>,
+    failing_list: Mutex<Option<&'static str>>,
 }
 impl FakeMcp {
+    fn check_list(&self, list: &str) -> Result<(), StoreError> {
+        if *self.failing_list.lock().unwrap() == Some(list) {
+            return Err(StoreError::Backend {
+                message: "database unavailable".to_owned(),
+                source: None,
+            });
+        }
+        Ok(())
+    }
     fn insert(&self, r: McpServerRecord) {
         self.servers.lock().unwrap().insert(r.id.0, r);
     }
@@ -176,6 +186,7 @@ impl McpAdminStore for FakeMcp {
         &self,
         auth: &AuthContext,
     ) -> Result<Vec<McpServerRecord>, StoreError> {
+        self.check_list("servers")?;
         let mut v: Vec<_> = self
             .servers
             .lock()
@@ -229,6 +240,7 @@ impl McpAdminStore for FakeMcp {
         _a: &AuthContext,
         wf: Uuid,
     ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+        self.check_list("bindings")?;
         Ok(self
             .bindings
             .lock()
@@ -894,6 +906,40 @@ async fn ui_pages_status_ceiling_and_xss_escaping() {
         "{body}"
     );
     assert!(body.contains("github-mcp"), "{body}");
+}
+
+#[tokio::test]
+async fn workflow_pages_fail_when_mcp_data_cannot_be_loaded() {
+    let s = setup().await;
+    let ws = web_state(&s);
+    let wf_id = s.fake.bindings.lock().unwrap()[0].workflow_id;
+    let router = axum::Router::new()
+        .route("/ui/workflows/new", get(ui::workflow_new))
+        .route("/ui/workflows/{id}", get(ui::workflow_detail))
+        .route("/ui/workflows/{id}/edit", get(ui::workflow_edit))
+        .layer(Extension(s.ctx.clone()))
+        .layer(Extension(CsrfToken(csrf())))
+        .with_state(ws);
+    let detail = format!("/ui/workflows/{wf_id}");
+    let edit = format!("{detail}/edit");
+    for (failing, uri) in [
+        ("servers", "/ui/workflows/new"),
+        ("servers", &detail),
+        ("bindings", &detail),
+        ("servers", &edit),
+        ("bindings", &edit),
+    ] {
+        *s.fake.failing_list.lock().unwrap() = None;
+        let (st, _, body) = req(&router, "GET", uri, None, None).await;
+        assert_eq!(st, StatusCode::OK, "{uri}: {body}");
+        *s.fake.failing_list.lock().unwrap() = Some(failing);
+        let (st, _, body) = req(&router, "GET", uri, None, None).await;
+        assert_eq!(
+            st,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{failing} {uri}: {body}"
+        );
+    }
 }
 
 #[tokio::test]

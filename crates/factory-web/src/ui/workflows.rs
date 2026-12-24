@@ -13,6 +13,7 @@ use factory_api::handlers::ApiJson;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
+use factory_core::mcp::{McpServerRecord, WorkflowMcpBinding};
 use factory_core::model::{
     IdempotentOutcome, Workflow, WorkflowDetail, WorkflowRevision, WorkflowRun,
 };
@@ -382,59 +383,56 @@ pub fn ceiling_copy(allowed_tools: Option<&[String]>) -> String {
     }
 }
 
+/// Loads the tenant's MCP servers and the bindings of `workflow_id` (none for
+/// an unsaved workflow). Store failures propagate: rendered as empty lists
+/// they would tell an admin that nothing is bound.
+async fn load_mcp(
+    state: &WebState,
+    auth: &AuthContext,
+    workflow_id: Option<Uuid>,
+) -> Result<(Vec<WorkflowMcpBinding>, Vec<McpServerRecord>), ApiError> {
+    let store = &state.api.mcp_store;
+    let bindings = match workflow_id {
+        Some(id) => store
+            .list_workflow_mcp_bindings(auth, id)
+            .await
+            .map_err(store_err)?,
+        None => Vec::new(),
+    };
+    let servers = store.list_mcp_servers(auth).await.map_err(store_err)?;
+    Ok((bindings, servers))
+}
+
 async fn load_mcp_bindings(
     state: &WebState,
     auth: &AuthContext,
     workflow_id: Uuid,
-) -> (Vec<McpBindingRow>, Vec<McpServerOption>) {
-    let bindings = state
-        .api
-        .mcp_store
-        .list_workflow_mcp_bindings(auth, workflow_id)
-        .await
-        .unwrap_or_default()
-        .iter()
+) -> Result<(Vec<McpBindingRow>, Vec<McpServerOption>), ApiError> {
+    let (bindings, servers) = load_mcp(state, auth, Some(workflow_id)).await?;
+    let bindings = bindings
+        .into_iter()
         .map(|b| McpBindingRow {
             server_id: b.mcp_server_id.to_string(),
-            name: b.name.clone(),
             ceiling: ceiling_copy(b.allowed_tools.as_deref()),
+            name: b.name,
         })
         .collect();
-    let servers = state
-        .api
-        .mcp_store
-        .list_mcp_servers(auth)
-        .await
-        .unwrap_or_default()
+    let servers = servers
         .iter()
         .map(|s| McpServerOption {
             id: s.id.to_string(),
             name: s.name.as_str().to_owned(),
         })
         .collect();
-    (bindings, servers)
+    Ok((bindings, servers))
 }
 
 async fn editor_mcp_payload(
     state: &WebState,
     auth: &AuthContext,
     workflow_id: Option<Uuid>,
-) -> Value {
-    let bindings = match workflow_id {
-        Some(id) => state
-            .api
-            .mcp_store
-            .list_workflow_mcp_bindings(auth, id)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let servers = state
-        .api
-        .mcp_store
-        .list_mcp_servers(auth)
-        .await
-        .unwrap_or_default();
+) -> Result<Value, ApiError> {
+    let (bindings, servers) = load_mcp(state, auth, workflow_id).await?;
     let list: Vec<Value> = servers
         .iter()
         .map(|s| {
@@ -448,7 +446,7 @@ async fn editor_mcp_payload(
             })
         })
         .collect();
-    Value::Array(list)
+    Ok(Value::Array(list))
 }
 
 #[derive(Debug, Deserialize)]
@@ -581,7 +579,7 @@ pub async fn workflow_detail(
         .map(RunRow::from)
         .collect();
     let (schema, start_at, preview, state_table) = fill_from_yaml(&rev.workflow_yaml);
-    let (mcp_bindings, mcp_servers) = load_mcp_bindings(&state, &auth, id).await;
+    let (mcp_bindings, mcp_servers) = load_mcp_bindings(&state, &auth, id).await?;
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
         is_admin: auth.role.is_admin(),
@@ -691,7 +689,7 @@ pub async fn workflow_new(
         ),
         None => ("New Workflow".to_owned(), "/ui/workflows".to_owned()),
     };
-    let mcp_servers = editor_mcp_payload(&state, &auth, None).await;
+    let mcp_servers = editor_mcp_payload(&state, &auth, None).await?;
     let payload = json!({ "mode": "new", "csrfToken": csrf.0, "yaml": yaml, "def": def, "defError": def_error, "layout": null, "name": name, "description": "", "archived": false, "fromSnapshot": from_snapshot, "mcpServers": mcp_servers });
     editor_page(csrf.0, title, back_href, &payload)
 }
@@ -712,7 +710,7 @@ pub async fn workflow_edit(
     let parsed = factory_dsl::parse_and_validate_existing(&rev.workflow_yaml);
     let def = parsed.as_ref().ok();
     let def_error = parsed.as_ref().err().map(ToString::to_string);
-    let mcp_servers = editor_mcp_payload(&state, &auth, Some(id)).await;
+    let mcp_servers = editor_mcp_payload(&state, &auth, Some(id)).await?;
     let payload = json!({ "mode": "edit", "workflowId": id, "csrfToken": csrf.0, "name": detail.workflow.name, "description": detail.workflow.description, "editingRevision": rev.revision, "latestRevision": detail.workflow.latest_revision, "latestSha256": detail.revision.workflow_sha256.as_str(), "archived": detail.workflow.archived_at.is_some(), "yaml": rev.workflow_yaml, "def": def, "defError": def_error, "layout": rev.layout.map(WorkflowLayoutDto::from), "mcpServers": mcp_servers });
     editor_page(
         csrf.0,
