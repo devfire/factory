@@ -266,13 +266,35 @@ pub(crate) fn verify_state_cookie(
     state: Option<String>,
 ) -> Result<(String, String), &'static str> {
     let (Some(code), Some(query_state)) = (code, state) else {
-        return Err("Missing code or state.");
+        return Err(
+            "Missing code or state: the provider callback URL did not carry both the \
+             `code` and `state` query parameters, so there is nothing to verify or \
+             exchange. Restart the connection from Factory and let the provider \
+             redirect back without editing the callback URL.",
+        );
     };
     let Some(cookie_state) = cookie_named(headers, STATE_COOKIE) else {
-        return Err("Missing state cookie.");
+        return Err(
+            "Missing state cookie: the browser did not send the `factory_oauth_state` \
+             cookie that Factory set when this login started, so the callback cannot \
+             be tied to the login attempt and was rejected before any credential was \
+             exchanged. This usually means the callback arrived on a different host \
+             than the page you started from (for example starting on `localhost` but \
+             returning to `127.0.0.1` — cookies are not shared between those hosts), \
+             the cookie expired (logins must finish within 10 minutes), it was \
+             cleared, or the browser blocked it. Restart the connection from the \
+             same address you will return to, in the same browser and window, and \
+             complete the provider sign-in promptly.",
+        );
     };
     if !tokens_match(&cookie_state, &query_state) {
-        return Err("State mismatch.");
+        return Err(
+            "State mismatch: the `state` in the provider callback URL does not match \
+             the `factory_oauth_state` cookie set when this login started, so the \
+             callback was rejected as a possible forgery or mix-up between two \
+             login attempts (starting a new attempt replaces the cookie). Restart \
+             the connection and authorize only the most recent provider page.",
+        );
     }
     Ok((code, query_state))
 }

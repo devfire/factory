@@ -54,7 +54,7 @@ fn wants_json(headers: &HeaderMap) -> bool {
 
 fn callback_url(policy: &OriginPolicy, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<Url> {
     let scheme = policy.request_scheme(headers, peer);
-    let authority = policy.effective_authority(headers, peer);
+    let authority = policy.callback_authority(headers, peer);
     let host = authority.as_deref().unwrap_or("127.0.0.1");
     let url = Url::parse(&format!("{scheme}://{host}/auth/mcp/callback")).ok()?;
     if url.path() != "/auth/mcp/callback"
@@ -248,7 +248,10 @@ pub async fn callback(
     };
     let (code, query_state) = match verify_state_cookie(&headers, query.code, query.state) {
         Ok(pair) => pair,
-        Err(reason) => return fail(StatusCode::BAD_REQUEST, reason),
+        Err(reason) => {
+            tracing::warn!(reason, "mcp callback state check failed");
+            return fail(StatusCode::BAD_REQUEST, reason);
+        }
     };
     let now = auth.clock.now();
     let state_hash = hash_session_token(&query_state);

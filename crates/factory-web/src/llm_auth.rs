@@ -64,7 +64,7 @@ fn callback_url(
     kind: &str,
 ) -> Option<Url> {
     let scheme = policy.request_scheme(headers, peer);
-    let authority = policy.effective_authority(headers, peer);
+    let authority = policy.callback_authority(headers, peer);
     let host = authority.as_deref().unwrap_or("127.0.0.1");
     let expected_path = format!("/auth/llm/{kind}/callback");
     let url = Url::parse(&format!("{scheme}://{host}{expected_path}")).ok()?;
@@ -302,7 +302,10 @@ pub async fn callback(
     };
     let (code, query_state) = match verify_state_cookie(&headers, query.code, query.state) {
         Ok(pair) => pair,
-        Err(reason) => return fail(StatusCode::BAD_REQUEST, reason),
+        Err(reason) => {
+            tracing::warn!(reason, kind, "llm callback state check failed");
+            return fail(StatusCode::BAD_REQUEST, reason);
+        }
     };
     let now = auth.clock.now();
     let consumed = match store
@@ -561,5 +564,26 @@ mod tests {
                 "must reject smuggled authority {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn callback_url_follows_browser_loopback_alias_when_anchored() {
+        // Anchored to 127.0.0.1 but browsed as localhost: the callback
+        // follows the browser alias, else the host-only state cookie is
+        // not sent to it ("Missing state cookie.").
+        let anchored_loopback = OriginPolicy::new(
+            Vec::new(),
+            Some(Url::parse("http://127.0.0.1:8888").unwrap()),
+        );
+        let aliased = callback_url(
+            &anchored_loopback,
+            &headers_with(&[("host", "localhost:8888")]),
+            None,
+            "openrouter",
+        );
+        assert_eq!(
+            aliased.as_ref().map(Url::as_str),
+            Some("http://localhost:8888/auth/llm/openrouter/callback")
+        );
     }
 }
