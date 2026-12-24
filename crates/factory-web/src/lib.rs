@@ -18,7 +18,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use factory_api::{ApiState, handlers::health};
+use factory_api::ApiState;
 use factory_core::events::EventBus;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use tokio_util::sync::CancellationToken;
@@ -56,7 +56,7 @@ pub fn metrics_router(handle: PrometheusHandle) -> Router {
         .with_state(handle)
 }
 
-/// Mounts the embedded Web UI, SSE event stream, `/health/live`, `/health/ready`,
+/// Mounts the embedded Web UI, SSE event stream,
 /// and low-cardinality RED metrics middleware onto `api_router`.
 #[allow(clippy::too_many_lines)]
 pub fn mount_web_and_metrics(
@@ -72,7 +72,7 @@ pub fn mount_web_and_metrics(
 /// the `/auth/mcp/*` browser connect/callback routes are live instead of
 /// refusing with 503. Composition roots holding a store that implements both
 /// MCP ports (e.g. `PgStore`) must use this variant.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub fn mount_web_and_metrics_with_mcp_oauth(
     api_router: Router,
     api_state: ApiState,
@@ -387,10 +387,7 @@ pub fn mount_web_and_metrics_with_mcp_oauth(
         auth::require_ui_auth,
     ));
 
-    let misc_routes = Router::new()
-        .route("/", get(|| async { Redirect::to("/ui") }))
-        .route("/health/live", get(health::healthz))
-        .route("/health/ready", get(health::readyz).with_state(api_state));
+    let misc_routes = Router::new().route("/", get(|| async { Redirect::to("/ui") }));
     let misc_routes = with_observability_and_security(misc_routes, origin_policy);
 
     api_router

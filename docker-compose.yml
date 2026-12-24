@@ -90,7 +90,7 @@ services:
       - seccomp=unconfined
       - apparmor=unconfined
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${FACTORY_PORT:-8888}/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${FACTORY_PORT:-8888}/healthz"]
       interval: 5s
       timeout: 5s
       retries: 12

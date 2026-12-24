@@ -91,7 +91,7 @@ impl PgStore {
             .map_err(map_sqlx_err)
     }
 
-    /// Lightweight connectivity check for `/health/ready`.
+    /// Lightweight connectivity check for `/readyz`.
     ///
     /// # Errors
     ///
