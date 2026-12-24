@@ -151,6 +151,9 @@ mod tests {
             workflow_yaml: String::new(),
             workflow_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
             repo_url: "https://example.com/repo.git".to_owned(),
+            repository_id: None,
+            environment: std::collections::BTreeMap::new(),
+            requested_by: "alice".to_owned(),
             base_commit_sha: factory_core::ids::CommitSha::parse(
                 "abc0000000000000000000000000000000000000",
             )

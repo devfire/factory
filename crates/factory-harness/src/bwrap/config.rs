@@ -1,8 +1,8 @@
 use super::hardening::SandboxHardening;
 use super::limits::SandboxLimits;
-use crate::forge::HttpForgeBroker;
 use crate::git::RemoteGuard;
 use crate::proxy::{EgressHost, GrantLimits, Provider, ProviderConfig};
+use factory_core::forge::ForgeTaskApi;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,10 +35,9 @@ pub struct BubblewrapConfig {
     /// every grant. Request-body size is capped inside the proxy; USD
     /// enforcement there is soft/post-hoc (provider-reported cost only).
     pub proxy_grant_limits: GrantLimits,
-    /// Host-side forge broker (issue #11). `None` disables brokered git
-    /// credentials and change-request creation; workflows requesting a
-    /// change request then fail closed.
-    pub forge: Option<Arc<HttpForgeBroker>>,
+    /// The deployment's GitHub App. Without it, runs on connected
+    /// repositories fail closed and no run can open a change request.
+    pub forge: Option<Arc<dyn ForgeTaskApi>>,
     /// Which addresses host git may reach for a tenant's `repo_url`. The
     /// default allows public addresses only.
     pub remote_guard: RemoteGuard,

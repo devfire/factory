@@ -783,6 +783,8 @@ fn web_state(s: &Setup) -> WebState {
         ),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: Arc::new(FakeWorkflowStore { detail }),
+        repository_store: pg.clone(),
+        forge: None,
         skill_store: pg.clone(),
         llm_provider_store: pg.clone(),
         mcp_store: s.fake.clone(),

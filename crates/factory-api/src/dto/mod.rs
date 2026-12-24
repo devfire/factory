@@ -2,6 +2,7 @@ mod identity;
 mod llm;
 pub mod mcp;
 mod repo_url;
+mod repositories;
 mod requests;
 mod responses;
 mod skills;
@@ -23,6 +24,13 @@ pub use mcp::{
 pub use skills::{CreateSkillApiRequest, PatchSkillApiRequest, SkillListResponse, SkillResponse};
 
 pub use repo_url::{MAX_REPO_URL_BYTES, validate_base_commit_sha, validate_repo_url};
+pub(crate) use repositories::validate_forge_name;
+pub use repositories::{
+    AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAccountTypeDto,
+    ForgeAuthorizationResponse, ForgeConnectionListResponse, ForgeConnectionResponse,
+    MAX_FORGE_NAME_BYTES, MAX_RUN_ACCESS_USERS, RepositoryListResponse, RepositoryResponse,
+    RunAccessDto, UpdateRepositoryRequest, WorkflowPolicyDto,
+};
 pub use requests::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT,
     DecideApprovalApiRequest, MAX_EVENTS_LIST_LIMIT, MAX_FEEDBACK_BYTES, MAX_PROMPT_BYTES,

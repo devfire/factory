@@ -10,6 +10,7 @@ use crate::forge::GitAuth;
 use crate::path::{read_bounded_async, read_bounded_file};
 use askpass::apply_askpass;
 use factory_core::error::{HarnessError, HarnessErrorKind};
+use factory_core::forge::CommitAuthor;
 use factory_core::ids::CommitSha;
 use nested::assert_no_nested_repository;
 use redact::{git_config_has_credentialed_remote, git_stderr, url_embeds_credentials};
@@ -215,6 +216,7 @@ pub async fn publish_revision(
     repo_url: &str,
     target_ref: &str,
     commit_message: &str,
+    author: &CommitAuthor,
     auth: Option<&GitAuth>,
     guard: &RemoteGuard,
 ) -> Result<CommitSha, HarnessError> {
@@ -235,13 +237,15 @@ pub async fn publish_revision(
     .await?;
     if !status.trim().is_empty() {
         run_git(Some(worktree), &["add", "-A"]).await?;
+        let user_name = format!("user.name={}", author.name);
+        let user_email = format!("user.email={}", author.email);
         run_git(
             Some(worktree),
             &[
                 "-c",
-                "user.name=Dark Software Factory",
+                &user_name,
                 "-c",
-                "user.email=factory@local",
+                &user_email,
                 "commit",
                 "--quiet",
                 "--no-verify",

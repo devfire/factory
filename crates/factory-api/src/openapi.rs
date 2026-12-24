@@ -20,6 +20,12 @@ use crate::dto::{
     WorkflowMcpBindingsResponse, WorkflowResponse, WorkflowRevisionListResponse,
     WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
 };
+use crate::dto::{
+    AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAccountTypeDto,
+    ForgeAuthorizationResponse, ForgeConnectionListResponse, ForgeConnectionResponse,
+    RepositoryListResponse, RepositoryResponse, RunAccessDto, UpdateRepositoryRequest,
+    WorkflowPolicyDto,
+};
 use crate::error::ProblemDetails;
 
 /// Adds the HTTP Bearer security scheme to the generated `OpenAPI` 3.1.0 document.
@@ -90,6 +96,17 @@ impl Modify for SecurityAddon {
         WorkflowRevisionResponse,
         WorkflowDetailResponse,
         ProblemDetails,
+        AuthorizeForgeConnectionRequest,
+        ForgeAuthorizationResponse,
+        ForgeAccountTypeDto,
+        ForgeConnectionResponse,
+        ForgeConnectionListResponse,
+        CreateRepositoryRequest,
+        UpdateRepositoryRequest,
+        RepositoryResponse,
+        RepositoryListResponse,
+        RunAccessDto,
+        WorkflowPolicyDto,
         EnrollLlmProviderRequest,
         CreateSkillApiRequest,
         PatchSkillApiRequest,
@@ -121,6 +138,7 @@ impl Modify for SecurityAddon {
     tags(
         (name = "health", description = "Liveness/readiness probes and API specification"),
         (name = "runs", description = "Workflow run submission, inspection, and event pagination"),
+        (name = "repositories", description = "GitHub App connections and registered repositories"),
         (name = "approvals", description = "Plan inspection and human-in-the-loop approval decisions"),
         (name = "artifacts", description = "Artifact metadata listing and raw downloads"),
         (name = "workflows", description = "First-class revisioned workflows, DSL validation, and canonical hashing"),

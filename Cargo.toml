@@ -58,6 +58,8 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 proptest = "1.6"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+ring = "0.17"
+rustls-pki-types = { version = "1", features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 seccompiler = "0.5.0"
 futures-util = "0.3"

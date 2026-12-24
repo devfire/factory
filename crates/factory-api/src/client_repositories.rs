@@ -1,0 +1,107 @@
+//! Typed client helpers for `/v1/forge/connections` and `/v1/repositories`.
+
+use reqwest::Method;
+use uuid::Uuid;
+
+use crate::client::{ClientError, FactoryClient};
+use crate::dto::{
+    AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAuthorizationResponse,
+    ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse,
+    UpdateRepositoryRequest,
+};
+
+impl FactoryClient {
+    /// Starts connecting a GitHub App installation (tenant admin only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn authorize_forge_connection(
+        &self,
+        req: &AuthorizeForgeConnectionRequest,
+    ) -> Result<ForgeAuthorizationResponse, ClientError> {
+        self.post_json("v1/forge/connections/authorize", None, req)
+            .await
+    }
+
+    /// Lists connected installations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn list_forge_connections(&self) -> Result<ForgeConnectionListResponse, ClientError> {
+        self.get_json("v1/forge/connections").await
+    }
+
+    /// Disconnects an installation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or transport failure.
+    pub async fn delete_forge_connection(&self, id: Uuid) -> Result<(), ClientError> {
+        self.delete_empty(&format!("v1/forge/connections/{id}"))
+            .await
+    }
+
+    /// Registers a repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn create_repository(
+        &self,
+        req: &CreateRepositoryRequest,
+    ) -> Result<RepositoryResponse, ClientError> {
+        self.post_json("v1/repositories", None, req).await
+    }
+
+    /// Lists repositories.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn list_repositories(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<RepositoryListResponse, ClientError> {
+        let mut url = self.join_url("v1/repositories")?;
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        self.get_json_url(&url).await
+    }
+
+    /// Fetches one repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn get_repository(&self, id: Uuid) -> Result<RepositoryResponse, ClientError> {
+        self.get_json(&format!("v1/repositories/{id}")).await
+    }
+
+    /// Changes a repository's settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn update_repository(
+        &self,
+        id: Uuid,
+        req: &UpdateRepositoryRequest,
+    ) -> Result<RepositoryResponse, ClientError> {
+        let path = format!("v1/repositories/{id}");
+        self.request_json(Method::PATCH, &path, None, Some(req))
+            .await
+    }
+
+    /// Removes a repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or transport failure.
+    pub async fn delete_repository(&self, id: Uuid) -> Result<(), ClientError> {
+        self.delete_empty(&format!("v1/repositories/{id}")).await
+    }
+}

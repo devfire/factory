@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{
-    ApprovalId, ArtifactId, CommitSha, LeaseEpoch, RelativeArtifactPath, RevisionId, RunId,
-    Sha256Hex, StateName, TaskId, WorkerId, WorkflowId,
+    ApprovalId, ArtifactId, CommitSha, LeaseEpoch, RelativeArtifactPath, RepositoryId, RevisionId,
+    RunId, Sha256Hex, StateName, TaskId, WorkerId, WorkflowId,
 };
 use factory_core::model::{
     ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, CostUsd,
@@ -130,6 +130,9 @@ pub(crate) struct RunRow {
     workflow_yaml: String,
     workflow_sha256: String,
     repo_url: String,
+    repository_id: Option<Uuid>,
+    environment_json: serde_json::Value,
+    requested_by: String,
     base_commit_sha: String,
     prompt: String,
     verify_command_json: serde_json::Value,
@@ -185,6 +188,15 @@ impl RunRow {
             workflow_yaml: r.workflow_yaml,
             workflow_sha256: Sha256Hex::parse(&r.workflow_sha256)?,
             repo_url: r.repo_url,
+            repository_id: r.repository_id.map(RepositoryId::from_uuid),
+            environment: serde_json::from_value(r.environment_json).map_err(|e| {
+                StoreError::Decode {
+                    entity: "workflow_run",
+                    message: format!("invalid environment_json: {e}"),
+                    source: Some(Box::new(e)),
+                }
+            })?,
+            requested_by: r.requested_by,
             base_commit_sha: CommitSha::parse(&r.base_commit_sha)?,
             prompt: r.prompt,
             verify_command,

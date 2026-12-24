@@ -61,14 +61,18 @@ services:
       FACTORY_ALLOWED_GITHUB_USER_IDS: "${FACTORY_ALLOWED_GITHUB_USER_IDS:-}"
       FACTORY_ALLOWED_GITHUB_ORG_IDS: "${FACTORY_ALLOWED_GITHUB_ORG_IDS:-}"
       FACTORY_ALLOW_ANY_GITHUB_USER: "${FACTORY_ALLOW_ANY_GITHUB_USER:-false}"
-      # Single-operator box: trust env-provided LLM/forge keys for all runs.
+      # Single-operator box: trust env-provided LLM keys for all runs.
       FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED: "true"
-      FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED: "true"
       # Optional: bring your own keys (or enroll providers in the UI instead).
       OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
-      FACTORY_FORGE_TOKEN_GITHUB_COM: "${FACTORY_FORGE_TOKEN_GITHUB_COM:-}"
+      # Optional GitHub App, needed to push and open pull requests (see README).
+      FACTORY_GITHUB_APP_ID: "${FACTORY_GITHUB_APP_ID:-}"
+      FACTORY_GITHUB_APP_SLUG: "${FACTORY_GITHUB_APP_SLUG:-}"
+      FACTORY_GITHUB_APP_PRIVATE_KEY: "${FACTORY_GITHUB_APP_PRIVATE_KEY:-}"
+      FACTORY_GITHUB_APP_CLIENT_ID: "${FACTORY_GITHUB_APP_CLIENT_ID:-}"
+      FACTORY_GITHUB_APP_CLIENT_SECRET: "${FACTORY_GITHUB_APP_CLIENT_SECRET:-}"
       # No systemd user session and no /proc mounting inside a container:
       # sandbox CPU/memory limits and seccomp hardening are disabled.
       # Tasks still run under bwrap namespaces; the container itself is

@@ -8,6 +8,12 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     repo_url TEXT NOT NULL,
     base_commit_sha TEXT NOT NULL,
     prompt TEXT NOT NULL,
+    -- Set for runs against a registered repository (FK added once
+    -- `repositories` exists), with its environment snapshotted.
+    repository_id UUID NULL,
+    environment_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- Login of whoever started the run, for commit and PR attribution.
+    requested_by TEXT NOT NULL,
     verify_command_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     model TEXT,
     status TEXT NOT NULL,

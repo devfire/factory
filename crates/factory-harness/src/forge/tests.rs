@@ -1,0 +1,266 @@
+use super::*;
+use wiremock::matchers::{body_json, header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// A throwaway key, generated per test run so none is committed.
+fn test_key() -> String {
+    let output = std::process::Command::new("openssl")
+        .args(["genrsa", "2048"])
+        .output()
+        .expect("openssl is available");
+    String::from_utf8(output.stdout).expect("PEM is UTF-8")
+}
+
+fn app(server: &MockServer) -> GitHubApp {
+    let mut app = GitHubApp::new(GitHubAppConfig {
+        app_id: 42,
+        slug: "factory-test".to_owned(),
+        private_key_pem: SecretString::from(test_key()),
+        host: "github.com".to_owned(),
+        oauth: Some(GitHubAppOAuth {
+            client_id: "client".to_owned(),
+            client_secret: SecretString::from("secret".to_owned()),
+        }),
+    })
+    .unwrap();
+    app.api_base = server.uri();
+    app.web_base = server.uri();
+    app
+}
+
+fn grant() -> RepositoryGrant {
+    RepositoryGrant {
+        host: "github.com".to_owned(),
+        installation_id: 7,
+        forge_repository_id: 99,
+        owner: "o".to_owned(),
+        name: "r".to_owned(),
+    }
+}
+
+async fn respond(server: &MockServer, verb: &str, at: &str, status: u16, body: Value) {
+    Mock::given(method(verb))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn tokens_are_limited_to_one_repository_and_the_scope() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/7/access_tokens"))
+        .and(body_json(json!({
+            "repository_ids": [99],
+            "permissions": { "contents": "read" },
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "token": "ghs_x" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let token = app(&server)
+        .mint_token(&grant(), TokenScope::Read)
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), "ghs_x");
+    let requests = server.received_requests().await.unwrap();
+    let jwt = requests[0].headers["authorization"].to_str().unwrap();
+    assert_eq!(jwt.trim_start_matches("Bearer ").split('.').count(), 3);
+}
+
+#[tokio::test]
+async fn an_uninstalled_app_stops_access_and_is_not_retried() {
+    let server = MockServer::start().await;
+    respond(
+        &server,
+        "POST",
+        "/app/installations/7/access_tokens",
+        404,
+        json!({}),
+    )
+    .await;
+    let err = app(&server)
+        .mint_token(&grant(), TokenScope::Push)
+        .await
+        .unwrap_err();
+    assert_eq!(err, ForgeError::AccessRevoked);
+    assert!(!err.is_transient());
+}
+
+#[tokio::test]
+async fn server_errors_and_rate_limits_are_transient() {
+    for (status, limit_header) in [(502, None), (429, None), (403, Some("0"))] {
+        let server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(status);
+        if let Some(remaining) = limit_header {
+            response = response.insert_header("x-ratelimit-remaining", remaining);
+        }
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let err = app(&server)
+            .mint_token(&grant(), TokenScope::Read)
+            .await
+            .unwrap_err();
+        assert!(err.is_transient(), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_grant_for_another_host_mints_nothing() {
+    let server = MockServer::start().await;
+    let mut other = grant();
+    other.host = "ghes.example.com".to_owned();
+    assert!(
+        app(&server)
+            .mint_token(&other, TokenScope::Read)
+            .await
+            .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+async fn connect_server(account_kind: &str, account_id: i64, role: &str) -> MockServer {
+    let server = MockServer::start().await;
+    respond(
+        &server,
+        "POST",
+        "/login/oauth/access_token",
+        200,
+        json!({ "access_token": "ghu_user" }),
+    )
+    .await;
+    respond(
+        &server,
+        "GET",
+        "/orgs/acme/installation",
+        200,
+        json!({
+            "id": 7,
+            "account": { "id": account_id, "login": "acme", "type": account_kind },
+            "suspended_at": null,
+        }),
+    )
+    .await;
+    respond(
+        &server,
+        "GET",
+        "/user",
+        200,
+        json!({ "id": 1, "login": "me", "type": "User" }),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/user/memberships/orgs/acme"))
+        .and(header("authorization", "Bearer ghu_user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "state": "active", "role": role })),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn only_an_administrator_can_claim_an_installation() {
+    for (kind, id, role, allowed) in [
+        ("Organization", 5, "admin", true),
+        ("Organization", 5, "member", false),
+        ("User", 1, "admin", true),
+        ("User", 2, "admin", false),
+    ] {
+        let server = connect_server(kind, id, role).await;
+        let result = app(&server)
+            .verify_installation("code", "verifier", "acme")
+            .await;
+        if allowed {
+            assert_eq!(result.unwrap().installation_id, 7, "{kind} {role}");
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                ForgeError::NotAdministrator,
+                "{kind} {role}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_repository_outside_the_installation_is_refused() {
+    let server = MockServer::start().await;
+    respond(
+        &server,
+        "POST",
+        "/app/installations/7/access_tokens",
+        422,
+        json!({}),
+    )
+    .await;
+    let err = app(&server).find_repository(7, "o", "r").await.unwrap_err();
+    assert_eq!(err, ForgeError::RepositoryNotAccessible);
+}
+
+#[tokio::test]
+async fn change_requests_are_attributed_and_reused() {
+    let server = MockServer::start().await;
+    let pull = json!({ "html_url": "https://github.com/o/r/pull/3", "number": 3 });
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls"))
+        .and(query_param("head", "o:factory/run-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/pulls"))
+        .and(body_json(json!({
+            "title": "t",
+            "body": "b\n\n---\nRequested-by: alice",
+            "head": "factory/run-1",
+            "base": "main",
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(pull.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    respond(&server, "GET", "/repos/o/r/pulls", 200, json!([pull])).await;
+    let app = app(&server);
+    let input = ChangeRequestInput::new(
+        "factory/run-1".into(),
+        "main".into(),
+        "t".into(),
+        "b".into(),
+    )
+    .unwrap();
+    let token = ForgeToken::new("ghs_x".to_owned());
+    let created = app
+        .create_change_request(&token, &grant(), &input, "Requested-by: alice")
+        .await
+        .unwrap();
+    let reused = app
+        .create_change_request(&token, &grant(), &input, "Requested-by: alice")
+        .await
+        .unwrap();
+    assert_eq!(created, reused);
+}
+
+#[test]
+fn partial_app_configuration_is_an_error() {
+    let config = |vars: &[(&str, &str)]| {
+        GitHubAppConfig::from_vars(|name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+    };
+    assert!(config(&[]).unwrap().is_none());
+    assert!(config(&[("FACTORY_GITHUB_APP_ID", "1")]).is_err());
+    let full = [
+        ("FACTORY_GITHUB_APP_ID", "1"),
+        ("FACTORY_GITHUB_APP_SLUG", "f"),
+        ("FACTORY_GITHUB_APP_PRIVATE_KEY", "pem"),
+    ];
+    assert_eq!(config(&full).unwrap().unwrap().host, "github.com");
+}

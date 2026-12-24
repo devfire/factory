@@ -92,15 +92,19 @@ Everything else (database, encryption keys, the coding agent, sandboxes) is insi
 # Screenshots
 Everyone loves these.
 ## Main menu
-![alt text](image.png)
-## Previous runs
+![alt text](<images/Screenshot From 2026-12-23 21-45-35.png>)
+## Failed run
+A sample run that failed
+![failed_run](<images/Screenshot From 2026-12-23 21-42-23.png>)
+## Skills menu
+![skills](<images/Screenshot From 2026-12-23 21-47-28.png>)
 
 # Slooooowstart (advanced)
 
 You need Linux, Rust 1.89+, Docker, Bubblewrap, a systemd (254+) user session and [`omp`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.8) 19.8.8 at `~/.local/bin/omp`.
 
 Either use local login (`FACTORY_LOCAL_LOGIN=true`, same auto-provisioned
-account as above), or create a [GitHub OAuth app](https://github.com/settings/developers) with device flow enabled and callback URL `http://127.0.0.1:8080/auth/github/callback`.
+account as above), or create a [GitHub OAuth app](https://github.com/settings/developers) with device flow enabled and callback URL `http://127.0.0.1:8888/auth/github/callback`.
 
 Start the server, web UI and worker:
 
@@ -114,26 +118,89 @@ export FACTORY_GITHUB_CLIENT_ID=...
 export FACTORY_GITHUB_CLIENT_SECRET=...
 export FACTORY_ALLOWED_GITHUB_USER_IDS=...   # gh api user --jq .id
 export OPENROUTER_API_KEY=...
-export FACTORY_FORGE_TOKEN_GITHUB_COM=...    # to push and open PRs
-export FACTORY_GLOBAL_FORGE_TOKENS_TRUSTED=true  # single-user setups only
+# to push and open PRs: the GitHub App below
+export FACTORY_GITHUB_APP_ID=...
+export FACTORY_GITHUB_APP_SLUG=...
+export FACTORY_GITHUB_APP_PRIVATE_KEY_FILE=/path/to/app.private-key.pem
+export FACTORY_GITHUB_APP_CLIENT_ID=...
+export FACTORY_GITHUB_APP_CLIENT_SECRET=...
 
 ./target/release/factory dev
 ```
+NOTE: you have to list the whole pem file in there. Like so:
+`printf 'FACTORY_GITHUB_APP_PRIVATE_KEY="%s"\n' "$(cat /path/to/your-app.private-key.pem)" >> .env`
 
-In a second terminal, run plan → review → implement → pull request on a repo of yours:
+## GitHub App
+
+Factory pushes and opens pull requests only through a GitHub App. It mints a
+short-lived token for one repository when a task needs it, and stores no forge
+token. [Create the App](https://github.com/settings/apps/new) with:
+
+- Callback URL `http://127.0.0.1:8888/auth/forge/github/callback` (use your
+  `FACTORY_PUBLIC_BASE_URL` origin if set)
+- Webhook disabled
+- Repository permissions: Contents (read and write), Pull requests (read and write)
+- Organization permissions: Members (read), to check that whoever connects an
+  organization is one of its admins
+
+Then generate a private key and a client secret, and set the variables above.
+`FACTORY_GITHUB_APP_HOST` selects a GitHub Enterprise Server host.
+
+## Run
+
+In a second terminal, connect the App to your tenant (tenant admin only):
 
 ```sh
-./target/release/factory login
+docker compose exec factory factory login
+docker compose exec factory factory forge connect whatever_account_name_you_want
+```
 
-REPO=https://github.com/you/your-repo
-./target/release/factory run \
-  --repo "$REPO" \
-  --base-commit "$(git ls-remote "$REPO" HEAD | cut -f1)" \
+Install the App from `install_url` if you have not, then open `authorize_url` in
+a browser signed in to Factory as the same user. Register a repository and run
+plan → review → implement → pull request on it:
+
+NOTE: You'll get back the connection ID - that's important for subsequent stages!
+
+```sh
+docker compose exec factory forge list                       # connection id
+docker compose exec factory repo add --connection <id> your-repo
+docker compose exec factory run \
+  --repository <repository-id> \
+  --base-commit "$(git ls-remote https://github.com/your-account/your-repo HEAD | cut -f1)" \
   --prompt "Describe the change you want" \
   --workflow-file examples/plan-review-implement.yaml
 ```
 
-Watch it at <http://127.0.0.1:8080/ui>.
+`factory repo update --help` lists per-repository settings: default workflow,
+environment, budget ceilings, who may start runs, and whether inline workflows
+are accepted. `--repo <url>` still runs against an unregistered repository, with
+no forge credential. GitLab repositories cannot be connected yet.
+
+Watch it at <http://127.0.0.1:8888/ui>.
+
+## Local repo support
+### On the host
+On the host, you only need the flag:
+
+```bash
+./target/release/factory dev --allow-local-repos
+./target/release/factory run --repo /path/to/repo --base-commit HEAD \
+  --prompt "..." --workflow-file <workflow.yaml>
+```
+Done!
+### In Docker
+Eh... too painful but might (?) work, untested.
+
+Put this in `docker-compose.override.yml`:
+
+```
+services:
+  factory:
+    command: ["dev", "--allow-local-repos"]
+    volumes:
+      - /path/to/repo:/repos/myrepo:ro
+```
+Then run `docker compose up -d` and use `--repo /repos/myrepo`.
 
 # More
 

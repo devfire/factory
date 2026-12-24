@@ -100,6 +100,9 @@ pub async fn build_task_harness_request(
         task_id: claimed.task.id,
         external_id: external_id.clone(),
         repo_url: claimed.run.repo_url.clone(),
+        // Resolved by the worker, which holds the repository store.
+        repository: None,
+        requested_by: claimed.run.requested_by.clone(),
         input_commit,
         input_ref,
         workspace_mode: prepared.workspace_mode,
@@ -217,6 +220,9 @@ async fn prepare_command_action(
 
     let mut input_files = Vec::new();
     load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
+    // The repository's environment underlies the step's own.
+    let mut merged_env = claimed.run.environment.clone();
+    merged_env.extend(env.clone());
     let resolved_argv = if !argv.is_empty() {
         argv.clone()
     } else if !claimed.run.verify_command.is_empty() {
@@ -230,7 +236,7 @@ async fn prepare_command_action(
         network_access: map_network(*network),
         command: HarnessCommand::Command {
             argv: resolved_argv,
-            env: env.clone(),
+            env: merged_env,
             max_output_bytes: resolve_max_output_bytes(
                 *step_max_output_bytes,
                 default_max_output_bytes,

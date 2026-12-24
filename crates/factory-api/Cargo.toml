@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 factory-core.workspace = true
 factory-dsl.workspace = true

@@ -1,5 +1,8 @@
 use super::repo_url::{validate_base_commit_sha, validate_repo_url};
-use factory_core::model::{ApprovalDecision, CostUsd, CreateRunRequest, RunLimits};
+use factory_core::ids::RepositoryId;
+use factory_core::model::{
+    ApprovalDecision, CostUsd, CreateRunRequest, RunLimits, RunTarget, RunWorkflowSource,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
@@ -60,7 +63,15 @@ pub struct RunLimitsApiDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRunApiRequest {
-    pub repo_url: String,
+    /// Registered repository to work on. Exactly one of `repository_id` and
+    /// `repo_url` is required; only a registered repository gets forge
+    /// credentials, so only it can be pushed to privately or opened a pull
+    /// request against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<Uuid>,
+    /// Bare repository URL, reached without any forge credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_url: Option<String>,
     pub base_commit_sha: String,
     pub prompt: String,
     /// Saved workflow ID (mutually exclusive with `workflow_name` + `workflow_yaml`).
@@ -101,7 +112,18 @@ impl CreateRunApiRequest {
     /// parsing/validation, if any `verify_command` argument is empty or oversized, or if
     /// any supplied run limit is out of range.
     pub fn into_domain(self, allow_local_repos: bool) -> Result<CreateRunRequest, ValidationError> {
-        validate_repo_url(&self.repo_url, allow_local_repos)?;
+        let target = match (self.repository_id, self.repo_url) {
+            (Some(id), None) => RunTarget::Repository(RepositoryId::from_uuid(id)),
+            (None, Some(url)) => {
+                validate_repo_url(&url, allow_local_repos)?;
+                RunTarget::Url(url)
+            }
+            _ => {
+                return Err(ValidationError::Invalid(
+                    "exactly one of repository_id and repo_url is required".to_owned(),
+                ));
+            }
+        };
         let base_commit_sha = validate_base_commit_sha(&self.base_commit_sha)?;
 
         reject_nul(&self.prompt, "prompt")?;
@@ -116,12 +138,20 @@ impl CreateRunApiRequest {
             )));
         }
 
-        let workflow = resolve_run_workflow_source(
-            self.workflow_id,
-            self.workflow_revision,
-            self.workflow_name,
-            self.workflow_yaml,
-        )?;
+        let names_no_workflow = self.workflow_id.is_none()
+            && self.workflow_revision.is_none()
+            && self.workflow_name.is_none()
+            && self.workflow_yaml.is_none();
+        let workflow = if names_no_workflow && matches!(target, RunTarget::Repository(_)) {
+            RunWorkflowSource::RepositoryDefault
+        } else {
+            resolve_run_workflow_source(
+                self.workflow_id,
+                self.workflow_revision,
+                self.workflow_name,
+                self.workflow_yaml,
+            )?
+        };
 
         if self.verify_command.len() > MAX_VERIFY_ARGS {
             return Err(ValidationError::Invalid(format!(
@@ -140,7 +170,7 @@ impl CreateRunApiRequest {
 
         Ok(CreateRunRequest {
             workflow,
-            repo_url: self.repo_url,
+            target,
             base_commit_sha,
             prompt: self.prompt,
             verify_command: self.verify_command,

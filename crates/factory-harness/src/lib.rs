@@ -9,7 +9,7 @@ pub mod proxy;
 
 pub use bedrock::BedrockFederatedSource;
 pub use bwrap::{BubblewrapConfig, BubblewrapRunner, SandboxHardening, SandboxLimits};
-pub use forge::{GitAuth, HttpForgeBroker};
+pub use forge::{GitAuth, GitHubApp, GitHubAppConfig, GitHubAppOAuth};
 pub use git::{HostResolver, RemoteGuard, SystemResolver};
 pub use proxy::{
     BedrockAuth, CredentialProxy, EgressHost, GrantLimits, GrantUsageSnapshot, McpLimits, Provider,

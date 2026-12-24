@@ -181,6 +181,18 @@ impl ApiError {
             StoreError::LlmProviderNotFound(id) => {
                 Self::not_found(format!("LLM provider connection {id} not found"))
             }
+            StoreError::RepositoryNotFound(id) => {
+                Self::not_found(format!("repository {id} not found"))
+            }
+            StoreError::ForgeConnectionNotFound(id) => {
+                Self::not_found(format!("forge connection {id} not found"))
+            }
+            StoreError::RepositoryConflict { reason } => Self::conflict(
+                "urn:factory:error:repository-conflict",
+                "Repository Conflict",
+                reason,
+            ),
+            StoreError::InvalidRepositoryRequest { reason } => Self::unprocessable(reason),
             StoreError::LlmProviderConflict { reason } => Self::conflict(
                 "urn:factory:error:llm-provider-conflict",
                 "LLM Provider Conflict",

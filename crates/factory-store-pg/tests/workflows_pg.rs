@@ -215,7 +215,7 @@ async fn archive_preserves_lineage_blocks_mutations_and_frees_name(pool: PgPool)
             workflow_id: wf.id,
             revision: None,
         },
-        repo_url: "/tmp/repo".to_owned(),
+        target: factory_core::model::RunTarget::Url("/tmp/repo".to_owned()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "abc1234000000000000000000000000000000000",
         )
@@ -394,7 +394,7 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
             workflow_id: wf_id,
             revision: None,
         },
-        repo_url: "/tmp/repo".to_owned(),
+        target: factory_core::model::RunTarget::Url("/tmp/repo".to_owned()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "abc1234000000000000000000000000000000000",
         )
@@ -521,7 +521,7 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
             workflow_id: wf_id,
             revision: None,
         },
-        repo_url: "/tmp/repo".to_owned(),
+        target: factory_core::model::RunTarget::Url("/tmp/repo".to_owned()),
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "abc1234000000000000000000000000000000000",
         )
@@ -615,8 +615,8 @@ async fn composite_tenant_fk_rejects_cross_tenant_references(pool: PgPool) {
 
     // A run in bob's tenant cannot reference alice's workflow revision.
     let bad_run = sqlx::query(
-        "INSERT INTO workflow_runs (id, tenant_id, workflow_id, workflow_revision, workflow_name, workflow_yaml, workflow_sha256, repo_url, base_commit_sha, prompt, status, limits_json, created_at, updated_at, wall_clock_deadline_at) \
-         VALUES ($1, $2, $3, 1, 'demo-wf', 'y', 'a', '/tmp/r', 'abc', 'p', 'pending', '{}'::jsonb, now(), now(), now() + interval '1 hour')",
+        "INSERT INTO workflow_runs (id, tenant_id, workflow_id, workflow_revision, workflow_name, workflow_yaml, workflow_sha256, repo_url, base_commit_sha, prompt, requested_by, status, limits_json, created_at, updated_at, wall_clock_deadline_at) \
+         VALUES ($1, $2, $3, 1, 'demo-wf', 'y', 'a', '/tmp/r', 'abc', 'p', 'bob', 'pending', '{}'::jsonb, now(), now(), now() + interval '1 hour')",
     )
     .bind(uuid::Uuid::new_v4())
     .bind(bob.tenant_id)

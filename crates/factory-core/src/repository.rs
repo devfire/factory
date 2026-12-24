@@ -1,0 +1,242 @@
+//! Tenant-owned forge connections and repositories (issue #145).
+
+use crate::error::StoreError;
+use crate::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
+use crate::identity::AuthContext;
+use crate::ids::{ForgeConnectionId, RepositoryId, Sha256Hex, WorkflowId};
+use crate::model::LimitCeiling;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use secrecy::SecretString;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+/// Largest page of connections or repositories a list returns.
+pub const MAX_REPOSITORIES_PAGE: u32 = 500;
+
+/// Who may start runs against a repository. Tenant admins and owners always
+/// may.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunAccess {
+    Members,
+    Admins,
+    /// Admins, plus these members of the tenant.
+    Users(BTreeSet<Uuid>),
+}
+
+impl RunAccess {
+    #[must_use]
+    pub const fn mode_str(&self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Admins => "admins",
+            Self::Users(_) => "users",
+        }
+    }
+
+    #[must_use]
+    pub fn permits(&self, auth: &AuthContext) -> bool {
+        auth.role.is_admin()
+            || match self {
+                Self::Members => true,
+                Self::Admins => false,
+                Self::Users(users) => users.contains(&auth.user_id),
+            }
+    }
+}
+
+/// Which workflows may run against a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowPolicy {
+    /// Saved and inline workflows.
+    Any,
+    /// Only saved workflows, which the tenant can review.
+    SavedOnly,
+}
+
+db_enum!(WorkflowPolicy, parse_opt {
+    Any => "any",
+    SavedOnly => "saved_only",
+});
+
+/// Admin-controlled settings of a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositorySettings {
+    pub default_workflow_id: Option<WorkflowId>,
+    /// Non-secret environment for `command` steps; a step's own `env` wins.
+    pub environment: BTreeMap<String, String>,
+    pub limits: LimitCeiling,
+    pub run_access: RunAccess,
+    pub workflow_policy: WorkflowPolicy,
+}
+
+impl Default for RepositorySettings {
+    fn default() -> Self {
+        Self {
+            default_workflow_id: None,
+            environment: BTreeMap::new(),
+            limits: LimitCeiling::default(),
+            run_access: RunAccess::Members,
+            workflow_policy: WorkflowPolicy::Any,
+        }
+    }
+}
+
+/// A connected GitHub App installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeConnection {
+    pub id: ForgeConnectionId,
+    pub host: String,
+    pub installation_id: i64,
+    pub account_id: i64,
+    pub account_login: String,
+    pub account_type: ForgeAccountType,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A registered repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repository {
+    pub id: RepositoryId,
+    pub connection_id: ForgeConnectionId,
+    pub forge_repository_id: i64,
+    pub owner: String,
+    pub name: String,
+    pub clone_url: String,
+    pub settings: RepositorySettings,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A pending connect: who asked, for which account.
+#[derive(Debug, Clone)]
+pub struct ForgeConnectRequest {
+    pub state_sha256: Sha256Hex,
+    pub code_verifier: SecretString,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub account: String,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewRepository {
+    pub connection_id: ForgeConnectionId,
+    pub forge_repository_id: i64,
+    pub owner: String,
+    pub name: String,
+    pub clone_url: String,
+    pub settings: RepositorySettings,
+}
+
+/// Tenant-scoped persistence of connections and repositories. A row of
+/// another tenant behaves as if it did not exist, and every write requires a
+/// tenant admin.
+#[async_trait]
+pub trait RepositoryStore: Send + Sync + 'static {
+    async fn create_connect_request(
+        &self,
+        auth: &AuthContext,
+        request: &ForgeConnectRequest,
+    ) -> Result<(), StoreError>;
+
+    /// Deletes and returns the unexpired request for `state_sha256`, only if
+    /// `auth` is the user and tenant that started it.
+    async fn consume_connect_request(
+        &self,
+        auth: &AuthContext,
+        state_sha256: &Sha256Hex,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ForgeConnectRequest>, StoreError>;
+
+    /// Connects an installation. One already connected to any tenant is a
+    /// conflict.
+    async fn insert_connection(
+        &self,
+        auth: &AuthContext,
+        host: &str,
+        installation: &VerifiedInstallation,
+        now: DateTime<Utc>,
+    ) -> Result<ForgeConnection, StoreError>;
+
+    async fn list_connections(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<Vec<ForgeConnection>, StoreError>;
+
+    async fn get_connection(
+        &self,
+        auth: &AuthContext,
+        id: ForgeConnectionId,
+    ) -> Result<ForgeConnection, StoreError>;
+
+    /// Disconnects and archives the connection's repositories.
+    async fn disconnect(
+        &self,
+        auth: &AuthContext,
+        id: ForgeConnectionId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    async fn create_repository(
+        &self,
+        auth: &AuthContext,
+        repository: &NewRepository,
+        now: DateTime<Utc>,
+    ) -> Result<Repository, StoreError>;
+
+    async fn list_repositories(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<Repository>, StoreError>;
+
+    async fn get_repository(
+        &self,
+        auth: &AuthContext,
+        id: RepositoryId,
+    ) -> Result<Repository, StoreError>;
+
+    async fn update_repository(
+        &self,
+        auth: &AuthContext,
+        id: RepositoryId,
+        settings: &RepositorySettings,
+        now: DateTime<Utc>,
+    ) -> Result<Repository, StoreError>;
+
+    async fn archive_repository(
+        &self,
+        auth: &AuthContext,
+        id: RepositoryId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Worker plane: the grant for a claimed task's repository. Fails once
+    /// the repository is archived or its connection removed.
+    async fn repository_grant(
+        &self,
+        tenant_id: Uuid,
+        id: RepositoryId,
+    ) -> Result<RepositoryGrant, StoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::TenantRole;
+
+    #[test]
+    fn run_access_always_admits_admins() {
+        let mut auth = AuthContext::system_for_tenant(Uuid::nil());
+        auth.user_id = Uuid::from_u128(7);
+        assert!(RunAccess::Members.permits(&auth));
+        assert!(!RunAccess::Admins.permits(&auth));
+        assert!(!RunAccess::Users(BTreeSet::new()).permits(&auth));
+        assert!(RunAccess::Users(BTreeSet::from([auth.user_id])).permits(&auth));
+        auth.role = TenantRole::Admin;
+        assert!(RunAccess::Admins.permits(&auth));
+        assert!(RunAccess::Users(BTreeSet::new()).permits(&auth));
+    }
+}

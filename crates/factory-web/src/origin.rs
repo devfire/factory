@@ -102,6 +102,18 @@ impl OriginPolicy {
                 None => host,
             });
         }
+        self.forwarded_or_host_authority(headers, peer)
+    }
+
+    /// Authority the browser actually addressed, ignoring any configured
+    /// `public_base_url` anchor: (from a trusted proxy) the forwarded host
+    /// with `X-Forwarded-Port` re-attached, else the RFC 7239 `Forwarded`
+    /// host, else the request `Host`.
+    fn forwarded_or_host_authority(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Option<String> {
         if self.trusts(peer) {
             if let Some(forwarded_host) = first_header_value(headers, "x-forwarded-host") {
                 let (_, port) = split_authority(forwarded_host);
@@ -126,6 +138,38 @@ impl OriginPolicy {
             .map(str::to_owned)
     }
 
+    /// Authority for dynamically generated provider callback URLs
+    /// (`/auth/llm/{kind}/callback`, `/auth/mcp/callback`): normally the
+    /// [`Self::effective_authority`], but when the browser addressed the
+    /// app under a different loopback alias than the effective authority
+    /// (`localhost:8888` vs an anchored `127.0.0.1:8888`, same port), the
+    /// browser's own authority wins. Cookies are host-only, so a callback
+    /// pinned to the other alias arrives without the state (and session)
+    /// cookie and fails with "Missing state cookie." — these providers
+    /// accept any loopback callback, so there is no registered-host reason
+    /// to pin the alias (unlike the GitHub sign-in callback). Non-loopback
+    /// mismatches keep the anchored/trusted effective authority.
+    pub(crate) fn callback_authority(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Option<String> {
+        let effective = self.effective_authority(headers, peer)?;
+        let Some(browser) = self.forwarded_or_host_authority(headers, peer) else {
+            return Some(effective);
+        };
+        let (browser_host, browser_port) = split_authority(&browser);
+        let (effective_host, effective_port) = split_authority(&effective);
+        if browser_port == effective_port
+            && authority_host_is_loopback(&browser_host)
+            && authority_host_is_loopback(&effective_host)
+        {
+            Some(browser)
+        } else {
+            Some(effective)
+        }
+    }
+
     /// True when the effective authority names a loopback host: `localhost`
     /// (or a `*.localhost` subdomain, which browsers resolve to loopback),
     /// or a loopback IP literal (`127.0.0.0/8`, `::1`). Used to widen the
@@ -142,14 +186,7 @@ impl OriginPolicy {
             return false;
         };
         let (host, _port) = split_authority(&authority);
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(&host);
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        host == "localhost"
-            || host.ends_with(".localhost")
-            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        authority_host_is_loopback(&host)
     }
 
     /// Rejects cross-origin state-changing requests. If `Origin` (preferred)
@@ -320,6 +357,20 @@ pub(crate) fn split_authority(authority: &str) -> (String, Option<&str>) {
 
 fn is_numeric_port(port: &str) -> bool {
     !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True when a bare host (no port, IPv6 brackets kept) is a loopback alias:
+/// `localhost` (or a `*.localhost` subdomain, which browsers resolve to
+/// loopback) or a loopback IP literal (`127.0.0.0/8`, `::1`).
+fn authority_host_is_loopback(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Lowercases `authority`, strips userinfo/trailing dot, and drops `port`
@@ -509,6 +560,56 @@ mod tests {
                 "/ui/login"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn callback_authority_prefers_browser_loopback_alias() {
+        // Anchored to 127.0.0.1 (docker-compose default) but the browser is
+        // on localhost: the callback must stay on localhost or the
+        // host-only state cookie never reaches it.
+        let anchored_loopback = OriginPolicy::new(
+            Vec::new(),
+            Some(Url::parse("http://127.0.0.1:8888").unwrap()),
+        );
+        assert_eq!(
+            anchored_loopback
+                .callback_authority(&headers_with(&[("host", "localhost:8888")]), None)
+                .as_deref(),
+            Some("localhost:8888")
+        );
+        assert_eq!(
+            anchored_loopback
+                .callback_authority(&headers_with(&[("host", "127.0.0.1:8888")]), None)
+                .as_deref(),
+            Some("127.0.0.1:8888")
+        );
+        // Port mismatch or a non-loopback browser host keeps the anchor.
+        assert_eq!(
+            anchored_loopback
+                .callback_authority(&headers_with(&[("host", "localhost:9999")]), None)
+                .as_deref(),
+            Some("127.0.0.1:8888")
+        );
+        assert_eq!(
+            anchored_loopback
+                .callback_authority(&headers_with(&[("host", "factory.example.com:8888")]), None)
+                .as_deref(),
+            Some("127.0.0.1:8888")
+        );
+        // A public anchor is never overridden by a loopback Host.
+        assert_eq!(
+            anchored()
+                .callback_authority(&headers_with(&[("host", "localhost:8888")]), None)
+                .as_deref(),
+            Some("factory.example.com")
+        );
+        // No anchor: the browser authority is already effective.
+        assert_eq!(
+            plain()
+                .callback_authority(&headers_with(&[("host", "localhost:8888")]), None)
+                .as_deref(),
+            Some("localhost:8888")
         );
     }
 

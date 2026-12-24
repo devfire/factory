@@ -4,9 +4,11 @@ pub mod client_auth;
 mod client_llm;
 mod client_logs;
 mod client_mcp;
+mod client_repositories;
 mod client_workflows;
 pub mod dto;
 pub mod error;
+pub mod forge_connect;
 pub mod github;
 pub mod handlers;
 pub mod llm_openrouter;
@@ -28,12 +30,14 @@ use axum::http::header;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
+use factory_core::forge::ForgeConnectApi;
 use factory_core::identity::{IdentityProvider, IdentityStore};
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
 use factory_core::ports::{
     ArtifactStore, Clock, RunControlStore, RunQueryStore, SkillStore, WorkflowStore,
 };
+use factory_core::repository::RepositoryStore;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -52,7 +56,7 @@ use utoipa_axum::routes;
 use crate::auth::{LoginAllowlist, require_bearer_auth};
 use crate::error::ApiError;
 use crate::handlers::{
-    approvals, artifacts, health, identity, llm_providers, runs, skills, task_logs,
+    approvals, artifacts, health, identity, llm_providers, repositories, runs, skills, task_logs,
     workflow_revisions, workflows,
 };
 use crate::middleware::{
@@ -233,6 +237,10 @@ pub struct ApiState {
     pub identity_provider: Arc<dyn IdentityProvider>,
     pub allowlist: Arc<LoginAllowlist>,
     pub workflow_store: Arc<dyn WorkflowStore>,
+    pub repository_store: Arc<dyn RepositoryStore>,
+    /// The deployment's GitHub App; `None` when unconfigured, in which case
+    /// connecting and registering answer `503`.
+    pub forge: Option<Arc<dyn ForgeConnectApi>>,
     pub skill_store: Arc<dyn SkillStore>,
     pub llm_provider_store: Arc<dyn LlmProviderStore>,
     pub mcp_store: Arc<dyn factory_core::mcp::McpAdminStore>,
@@ -262,6 +270,18 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
 
     let (v1_router, mut openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(runs::create_run, runs::list_runs))
+        .routes(routes!(repositories::authorize_forge_connection))
+        .routes(routes!(repositories::list_forge_connections))
+        .routes(routes!(repositories::delete_forge_connection))
+        .routes(routes!(
+            repositories::create_repository,
+            repositories::list_repositories
+        ))
+        .routes(routes!(
+            repositories::get_repository,
+            repositories::update_repository,
+            repositories::delete_repository
+        ))
         .routes(routes!(runs::get_run_detail))
         .routes(routes!(runs::list_events))
         .routes(routes!(approvals::get_plan))

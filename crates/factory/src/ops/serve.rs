@@ -13,6 +13,7 @@ use factory_api::{
 };
 use factory_core::error::StoreError;
 use factory_core::events::EventBus;
+use factory_core::forge::ForgeConnectApi;
 use factory_core::identity::{
     AuthenticatedIdentity, IdentityError, IdentityProvider, IdentityStore, ProviderKind,
 };
@@ -301,6 +302,8 @@ fn build_http_router(
         identity_provider,
         allowlist,
         workflow_store: store.clone(),
+        repository_store: store.clone(),
+        forge: connect_github_app()?,
         skill_store: store.clone(),
         clock,
         readiness: Arc::new(PgStoreReadiness(store.clone())),
@@ -316,6 +319,21 @@ fn build_http_router(
         cancel,
         Some(mcp_oauth),
     ))
+}
+
+/// The GitHub App as the server uses it: connecting installations needs its
+/// OAuth client, so a configuration without one is an error here.
+fn connect_github_app() -> Result<Option<Arc<dyn ForgeConnectApi>>> {
+    let Some(app) = super::worker::configure_github_app()? else {
+        return Ok(None);
+    };
+    if !app.can_connect() {
+        anyhow::bail!(
+            "serve needs FACTORY_GITHUB_APP_CLIENT_ID and FACTORY_GITHUB_APP_CLIENT_SECRET \
+             to verify who connects a GitHub App installation"
+        );
+    }
+    Ok(Some(app))
 }
 
 /// `--allow-local-repos` is a deployment-trusted escape hatch: with more

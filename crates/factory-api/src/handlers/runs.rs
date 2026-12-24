@@ -54,7 +54,8 @@ pub struct ListEventsQuery {
         (status = 200, description = "Idempotent replay of an existing workflow run", body = RunResponse),
         (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
-        (status = 404, description = "Referenced saved workflow or revision not found", body = ProblemDetails),
+        (status = 403, description = "Not permitted to run against this repository", body = ProblemDetails),
+        (status = 404, description = "Referenced repository, saved workflow or revision not found", body = ProblemDetails),
         (
             status = 409,
             description = "Idempotency payload conflict, request in progress, or referenced workflow is archived",
@@ -80,7 +81,7 @@ pub async fn create_run(
 
     if !domain_req.llm_provider_ids.is_empty() || !domain_req.mcp_server_ids.is_empty() {
         use factory_core::model::RunWorkflowSource;
-        if matches!(domain_req.workflow, RunWorkflowSource::Saved { .. }) {
+        if !matches!(domain_req.workflow, RunWorkflowSource::Inline { .. }) {
             return Err(ApiError::unprocessable(
                 "llm_provider_ids/mcp_server_ids are only valid on inline runs",
             ));

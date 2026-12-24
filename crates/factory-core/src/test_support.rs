@@ -43,6 +43,9 @@ pub fn test_claimed_task(now: DateTime<Utc>) -> ClaimedTask {
         workflow_yaml,
         workflow_sha256,
         repo_url: "https://example.invalid/repo.git".to_owned(),
+        repository_id: None,
+        environment: std::collections::BTreeMap::new(),
+        requested_by: "alice".to_owned(),
         base_commit_sha: crate::ids::CommitSha::parse("deadbeef00000000000000000000000000000000")
             .unwrap(),
         prompt: "noop".to_owned(),

@@ -1,4 +1,4 @@
-use crate::forge::ChangeRequestInput;
+use crate::forge::{ChangeRequestInput, RepositoryGrant};
 use crate::ids::CommitSha;
 use crate::ids::{ExternalExecutionId, RelativeArtifactPath, RunId, TaskId};
 use crate::llm_enrollment::{CredentialMaterial, LlmProviderKind};
@@ -59,6 +59,11 @@ pub struct HarnessRequest {
     pub task_id: TaskId,
     pub external_id: ExternalExecutionId,
     pub repo_url: String,
+    /// Set for runs on a registered repository: the only source of forge
+    /// credentials.
+    pub repository: Option<RepositoryGrant>,
+    /// Login of the user who started the run, for commit attribution.
+    pub requested_by: String,
     /// Commit the workspace is checked out at.
     pub input_commit: CommitSha,
     /// Ref to fetch so `input_commit` is present; never checked out itself.

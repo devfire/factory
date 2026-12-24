@@ -1,10 +1,9 @@
 use super::capture::{StdoutMode, run_bwrap_and_capture};
 use super::command::{SandboxPaths, build_bwrap_command, resolve_sandbox_command};
 use super::config::BubblewrapConfig;
-use super::outcome::{
-    PostCapture, finish_after_capture, maybe_create_change_request, provider_debits,
-};
+use super::outcome::{PostCapture, finish_after_capture, provider_debits};
 use super::providers::push_unique_secrets;
+use super::publish::{Publication, mint_auth, revoke_auth};
 use super::quota::DiskQuotaDirs;
 use super::{cancellable, launch_err, ws_err};
 use crate::forge::GitAuth;
@@ -13,6 +12,7 @@ use crate::path::write_input_file;
 use crate::proxy::{CredentialProxy, Provider};
 use async_trait::async_trait;
 use factory_core::error::{HarnessError, HarnessErrorKind};
+use factory_core::forge::TokenScope;
 use factory_core::model::{HarnessCommand, HarnessRequest, TaskOutcome};
 use factory_core::ports::HarnessRunner;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -122,24 +122,8 @@ impl BubblewrapRunner {
             .map(Path::to_path_buf)
             .unwrap_or_default();
 
-        // Brokered credentials (issue #11): host git authenticates with a
-        // repo-scoped token via GIT_ASKPASS env; the sandbox never sees it.
-        // Forge tokens join the redaction set (same discipline as proxy
-        // secrets) so they cannot leak via captured output/artifacts.
-        let git_auth = self
-            .config
-            .forge
-            .as_ref()
-            .and_then(|b| b.git_auth_for(&req.repo_url));
         cancellable(
-            prepare_sandbox_dirs_and_checkout(
-                &req,
-                &workspace_dir,
-                &in_dir,
-                &out_dir,
-                git_auth.as_ref(),
-                &self.config.remote_guard,
-            ),
+            self.checkout(&req, &workspace_dir, &in_dir, &out_dir),
             deadline,
             &cancel,
         )
@@ -147,7 +131,7 @@ impl BubblewrapRunner {
 
         let (inner_argv, max_output_bytes) = if matches!(req.command, HarnessCommand::GitPublish) {
             return self
-                .execute_git_publish(&req, &workspace_dir, git_auth.as_ref(), deadline, cancel)
+                .execute_git_publish(&req, &workspace_dir, deadline, cancel)
                 .await;
         } else {
             resolve_sandbox_command(&req)?
@@ -212,7 +196,6 @@ impl BubblewrapRunner {
             req: &req,
             workspace_dir: &workspace_dir,
             out_dir: &out_dir,
-            git_auth: git_auth.as_ref(),
             remote_guard: &self.config.remote_guard,
             deadline,
             cancel: &cancel,
@@ -225,44 +208,51 @@ impl BubblewrapRunner {
 }
 
 impl BubblewrapRunner {
+    /// Host git authenticates a connected repository with a read-only,
+    /// single-repository token that is revoked right after checkout; the
+    /// sandbox never sees it.
+    async fn checkout(
+        &self,
+        req: &HarnessRequest,
+        workspace_dir: &Path,
+        in_dir: &Path,
+        out_dir: &Path,
+    ) -> Result<(), HarnessError> {
+        let forge = self.config.forge.as_deref();
+        let git_auth = mint_auth(forge, req, TokenScope::Read).await?;
+        let checkout = prepare_sandbox_dirs_and_checkout(
+            req,
+            workspace_dir,
+            in_dir,
+            out_dir,
+            git_auth.as_ref(),
+            &self.config.remote_guard,
+        )
+        .await;
+        revoke_auth(forge, git_auth).await;
+        checkout
+    }
+
     async fn execute_git_publish(
         &self,
         req: &HarnessRequest,
         workspace_dir: &Path,
-        git_auth: Option<&GitAuth>,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<TaskOutcome, HarnessError> {
-        let Some(target_ref) = &req.publish_revision_ref else {
+        if req.publish_revision_ref.is_none() {
             return Err(launch_err(
                 "git_publish requires publish_revision_ref",
                 false,
             ));
+        }
+        let publication = Publication {
+            req,
+            workspace_dir,
+            forge: self.config.forge.as_deref(),
+            remote_guard: &self.config.remote_guard,
         };
-        let commit_msg = format!("factory: run {} task {}", req.run_id, req.task_id);
-        let publish_fut = async {
-            let sha = git::publish_revision(
-                workspace_dir,
-                &req.repo_url,
-                target_ref,
-                &commit_msg,
-                git_auth,
-                &self.config.remote_guard,
-            )
-            .await?;
-            let change_request_url =
-                maybe_create_change_request(self.config.forge.as_deref(), req, 0, None).await?;
-            Ok::<_, HarnessError>((sha, change_request_url))
-        };
-        let (sha, change_request_url) = tokio::select! {
-            () = cancel.cancelled() => {
-                return Err(HarnessError::new(HarnessErrorKind::Cancelled));
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                return Err(HarnessError::new(HarnessErrorKind::Timeout));
-            }
-            res = publish_fut => res?,
-        };
+        let published = cancellable(publication.run(None), deadline, &cancel).await?;
         Ok(TaskOutcome {
             exit_code: 0,
             stdout: String::new(),
@@ -270,18 +260,15 @@ impl BubblewrapRunner {
             cost_usd: None,
             structured_output: None,
             collected_artifacts: Vec::new(),
-            published_revision: Some(factory_core::model::PublishedRevision {
-                revision_ref: target_ref.clone(),
-                commit: sha,
-            }),
-            change_request_url,
+            published_revision: published.revision,
+            change_request_url: published.change_request_url,
             llm_provider_costs: Vec::new(),
             llm_provider_id: None,
         })
     }
 
-    /// Defence in depth: also scrub configured/env provider keys and
-    /// forge tokens from captured output.
+    /// Defence in depth: also scrub configured/env provider keys from
+    /// captured output. Forge tokens never enter the sandbox.
     pub(super) fn add_own_redaction_secrets(&self, redaction_secrets: &mut Vec<String>) {
         if let Some(providers) = &self.config.proxy_providers {
             for provider in providers {
@@ -293,9 +280,6 @@ impl BubblewrapRunner {
             redaction_secrets,
             env_secrets.map(|v| v.expose_secret().to_owned()),
         );
-        if let Some(broker) = &self.config.forge {
-            push_unique_secrets(redaction_secrets, broker.token_values());
-        }
     }
 }
 
@@ -427,6 +411,8 @@ mod tests {
             task_id: factory_core::ids::TaskId::new(),
             external_id: factory_core::ids::ExternalExecutionId::parse("publish-test").unwrap(),
             repo_url: src.to_string_lossy().into_owned(),
+            repository: None,
+            requested_by: "alice".to_owned(),
             input_commit: CommitSha::parse(&head_sha).unwrap(),
             input_ref: None,
             workspace_mode: WorkspaceMode::WritableWorktree,

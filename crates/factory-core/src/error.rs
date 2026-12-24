@@ -1,4 +1,5 @@
 use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, TaskId, WorkflowId};
+use crate::ids::{ForgeConnectionId, RepositoryId};
 use crate::model::CostUsd;
 use crate::skill::SkillId;
 use thiserror::Error;
@@ -46,6 +47,14 @@ pub struct ParseEnumError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StoreError {
+    #[error("repository {0} not found")]
+    RepositoryNotFound(RepositoryId),
+    #[error("forge connection {0} not found")]
+    ForgeConnectionNotFound(ForgeConnectionId),
+    #[error("{reason}")]
+    RepositoryConflict { reason: String },
+    #[error("{reason}")]
+    InvalidRepositoryRequest { reason: String },
     #[error("workflow run {0} not found")]
     RunNotFound(RunId),
     #[error("workflow task {0} not found")]
