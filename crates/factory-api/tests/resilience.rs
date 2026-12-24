@@ -13,7 +13,7 @@ use factory_api::client::{ClientError, ClientRetryPolicy, FactoryClient};
 use factory_api::dto::{ArtifactListResponse, CreateRunApiRequest, EventListResponse, RunResponse};
 use factory_api::error::ProblemDetails;
 use factory_api::middleware::{handle_tower_error, request_id_middleware};
-use factory_api::{ApiConfig, ApiState, ServeError, build_router, serve_with_graceful_shutdown};
+use factory_api::{ApiConfig, ApiState, ServeError, serve_with_graceful_shutdown};
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, RunId};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{
@@ -32,7 +32,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 #[tokio::test]
 async fn healthz_stays_200_when_readyz_is_503() {
     let ready_flag = Arc::new(AtomicBool::new(false));
-    let router = build_router(common::api_state_with_readiness(
+    let router = common::build_router(common::api_state_with_readiness(
         common::lazy_store(),
         false,
         Arc::clone(&ready_flag),
@@ -80,9 +80,13 @@ async fn healthz_stays_200_when_readyz_is_503() {
     assert_eq!(r2.status(), StatusCode::OK);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a fake server, not a product route"
+)]
 #[tokio::test]
 async fn identity_and_tower_errors_stamp_request_id() {
-    let router = build_router(common::api_state(common::lazy_store(), false));
+    let router = common::build_router(common::api_state(common::lazy_store(), false));
     let other_tenant = uuid::Uuid::new_v4();
     let target_user = uuid::Uuid::new_v4();
 
@@ -150,7 +154,7 @@ async fn identity_and_tower_errors_stamp_request_id() {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
     let store = common::pg_store(pool);
-    let router = build_router(common::api_state_pg(store.clone(), false).await);
+    let router = common::build_router(common::api_state_pg(store.clone(), false).await);
     let auth = common::seeded_auth(&store, "111", "alice").await;
 
     let payload = serde_json::to_vec(&serde_json::json!({
@@ -431,7 +435,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let draining = Arc::new(AtomicBool::new(false));
-    let router = build_router(ApiState {
+    let router = common::build_router(ApiState {
         run_control: inner.clone(),
         run_store: Arc::new(DelayStore {
             inner: inner.clone(),
@@ -494,7 +498,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
     let entered2 = Arc::new(Notify::new());
     let release2 = Arc::new(Notify::new());
     let draining2 = Arc::new(AtomicBool::new(false));
-    let router2 = build_router(ApiState {
+    let router2 = common::build_router(ApiState {
         run_control: inner.clone(),
         run_store: Arc::new(DelayStore {
             inner: inner.clone(),

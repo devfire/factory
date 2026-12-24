@@ -8,7 +8,6 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use factory_api::build_router_and_openapi;
 use factory_api::client::FactoryClient;
 use factory_core::ids::{IdempotencyKey, Sha256Hex};
 use secrecy::SecretString;
@@ -179,7 +178,7 @@ fn matches_template(template: &str, path: &str) -> bool {
 #[tokio::test]
 async fn every_documented_operation_has_a_client_method() {
     let (_router, openapi) =
-        build_router_and_openapi(common::api_state(common::lazy_store(), false));
+        common::build_router_and_openapi(common::api_state(common::lazy_store(), false));
     let spec = serde_json::to_value(&openapi).unwrap();
 
     let mut problems = Vec::new();

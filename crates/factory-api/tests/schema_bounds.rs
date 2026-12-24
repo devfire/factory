@@ -4,7 +4,6 @@
 
 mod common;
 
-use factory_api::build_router_and_openapi;
 use factory_api::dto::*;
 use factory_core::identity::TenantRole;
 use factory_core::llm_provider::{LlmProviderKind, MAX_LLM_PROVIDER_IDS};
@@ -14,7 +13,8 @@ use factory_core::skill;
 use serde_json::{Value, json};
 
 fn document() -> Value {
-    let (_, openapi) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
+    let (_, openapi) =
+        common::build_router_and_openapi(common::api_state(common::lazy_store(), false));
     serde_json::to_value(openapi).unwrap()
 }
 

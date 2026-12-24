@@ -1,3 +1,15 @@
 allow-indexing-slicing-in-tests = true
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+
+# Routes are registered only in ways the API contract can see: `factory-api`
+# through `OpenApiRouter::routes(routes!(..))`, which documents them, and
+# `factory-web` through `ui_route`, which only accepts browser paths.
+disallowed-methods = [
+    { path = "axum::Router::route", reason = "use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
+    { path = "axum::Router::route_service", reason = "use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
+    { path = "axum::Router::nest_service", reason = "use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
+    { path = "utoipa_axum::router::OpenApiRouter::route", reason = "undocumented: use `.routes(routes!(..))`" },
+    { path = "utoipa_axum::router::OpenApiRouter::route_service", reason = "undocumented: use `.routes(routes!(..))`" },
+    { path = "utoipa_axum::router::OpenApiRouter::nest_service", reason = "undocumented: use `.routes(routes!(..))`" },
+]

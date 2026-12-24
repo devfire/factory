@@ -57,7 +57,7 @@ pub async fn openapi_yaml(Extension(yaml): Extension<OpenApiYaml>) -> Response {
     let mut response = (StatusCode::OK, (*yaml.0).clone()).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/yaml; charset=utf-8"),
+        HeaderValue::from_static("application/yaml"),
     );
     response
 }
@@ -68,7 +68,7 @@ pub async fn openapi_json(Extension(json): Extension<OpenApiJson>) -> Response {
     let mut response = (StatusCode::OK, (*json.0).clone()).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
+        HeaderValue::from_static("application/json"),
     );
     response
 }

@@ -4,7 +4,6 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use factory_api::build_router;
 use factory_core::identity::{IdentityStore, NewSession, SessionKind};
 use factory_core::ids::{IdempotencyKey, Sha256Hex};
 use factory_core::llm_provider::{LlmProviderKind, LlmProviderStore, NewLlmProviderConnection};
@@ -74,7 +73,7 @@ async fn request(
 async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPool) {
     let store = common::pg_store(pool);
     let state = common::api_state_pg(store.clone(), false).await;
-    let app = build_router(state);
+    let app = common::build_router(state);
     let alice = common::seeded_auth(&store, "111", "alice").await;
     let bob = common::seeded_auth(&store, "222", "bob").await;
     let now = common::fixed_now();

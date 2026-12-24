@@ -300,6 +300,33 @@ per line, until the run finishes. It uses
 live views (8 per session, 32 per tenant, 128 in total), and end when the
 session ends.
 
+# Changing the API
+
+`api/openapi.yaml` is the contract, generated from the handler annotations; CI
+keeps the server and the document in step.
+
+```sh
+# Regenerate after changing a route, DTO or annotation.
+UPDATE_OPENAPI=1 cargo test -p factory-api --test contract
+
+# Lint it (rules: api/spectral.yaml).
+docker run --rm -v "$PWD:/work:ro" -w /work \
+  stoplight/spectral:6.15.0@sha256:b3d5a530f83c4a72df69e682c5ac928bc9821b5ca3c42529e81d926c80fa50ab \
+  lint api/openapi.yaml --ruleset api/spectral.yaml --fail-severity=warn
+
+# Check that tests produced every documented (operationId, status), and that
+# each response matched the document. Needs DATABASE_URL.
+export CONFORMANCE_DIR=$(mktemp -d)
+cargo test --workspace
+cargo test -p factory-api --test conformance_coverage -- --ignored
+```
+
+- A new operation or status needs a test that provokes it. Build test routers
+  with `common::build_router`, which checks every response.
+- Add routes with `OpenApiRouter::routes(routes!(..))` in `factory-api`, or
+  `ui_route` for browser pages in `factory-web`. `clippy.toml` bans the raw
+  router methods.
+
 # More
 
 - Example workflows: [`examples/`](examples/)

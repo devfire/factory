@@ -6,56 +6,24 @@ mod common;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use common::fakes::FakeEngine;
+use factory_api::ApiState;
 use factory_api::client::FactoryClient;
 use factory_api::error::ProblemDetails;
-use factory_api::mcp_engine::{McpOAuth, McpOAuthEngine, ResolvedMcpOAuth};
-use factory_api::mcp_oauth_client::ExchangedTokens;
-use factory_api::{ApiState, build_router};
+use factory_api::mcp_engine::McpOAuth;
 use factory_core::identity::{AuthContext, IdentityStore, NewSession, SessionKind};
 use factory_core::llm_crypto::{SecretEncryption, generate_keypair};
 use factory_core::llm_provider::{LlmProviderKind, LlmProviderStore, NewLlmProviderConnection};
 use factory_core::mcp::{
-    McpAuthMode, McpEndpointUrl, McpOAuthMetadata, McpServerId, McpServerName, McpServerRecord,
-    McpTransport, NewMcpServer,
+    McpAuthMode, McpEndpointUrl, McpServerId, McpServerName, McpTransport, NewMcpServer,
 };
 use factory_core::mcp_oauth::OperatorOAuthClientRegistry;
 use secrecy::SecretString;
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
-
-struct FakeEngine;
-
-#[async_trait]
-impl McpOAuthEngine for FakeEngine {
-    async fn resolve_plan(
-        &self,
-        _server: &McpServerRecord,
-        _callback_url: &str,
-    ) -> Result<ResolvedMcpOAuth, String> {
-        Ok(ResolvedMcpOAuth {
-            authorization_endpoint: "https://auth.example/authorize".to_owned(),
-            metadata: McpOAuthMetadata {
-                client_id: Some("cid".to_owned()),
-                ..serde_json::from_str("{}").unwrap()
-            },
-        })
-    }
-
-    async fn exchange(
-        &self,
-        _metadata: &McpOAuthMetadata,
-        _code: &str,
-        _redirect_uri: &str,
-        _code_verifier: &str,
-        _profile_secret: Option<&SecretString>,
-    ) -> Result<ExchangedTokens, String> {
-        Err("not exchanged by these tests".to_owned())
-    }
-}
 
 const MEMBER_TOKEN: &str = "member-secret-token-12345678";
 
@@ -171,7 +139,7 @@ async fn post(state: &ApiState, path: &str, token: Option<&str>, host: &str) -> 
     if let Some(token) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
-    let resp = build_router(state.clone())
+    let resp = common::build_router(state.clone())
         .oneshot(builder.body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -287,7 +255,7 @@ async fn typed_client_starts_every_flow(pool: PgPool) {
     let f = fixture(pool).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let router = build_router(f.state.clone());
+    let router = common::build_router(f.state.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let client = FactoryClient::new(&base, SecretString::from(common::ALICE_TOKEN)).unwrap();
 

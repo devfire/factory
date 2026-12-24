@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use factory_api::auth::hash_session_token;
 use factory_api::client::{ClientError, DeviceTokenOutcome, FactoryClient};
 use factory_api::dto::DeviceErrorCode;
-use factory_api::{ApiState, IpCidr, build_router};
+use factory_api::{ApiState, IpCidr};
 use factory_core::identity::{ExternalIdentity, GroupSync, SessionKind, TenantRole};
 use factory_core::ports::Clock;
 use secrecy::{ExposeSecret, SecretString};
@@ -88,7 +88,7 @@ async fn alice_id(state: &ApiState) -> uuid::Uuid {
 #[tokio::test]
 async fn device_flow_runs_on_the_standalone_router() {
     let (state, clock) = state();
-    let router = build_router(state.clone());
+    let router = common::build_router(state.clone());
 
     let (status, headers, code) = new_code(&router, "203.0.113.1").await;
     assert_eq!(status, StatusCode::OK, "{code}");
@@ -130,7 +130,7 @@ async fn device_flow_runs_on_the_standalone_router() {
 #[tokio::test]
 async fn device_code_approval_is_scoped_to_the_approvers_tenants() {
     let (state, _) = state();
-    let router = build_router(state.clone());
+    let router = common::build_router(state.clone());
     let (_, _, code) = new_code(&router, "203.0.113.1").await;
     let err = state
         .auth_service()
@@ -149,7 +149,7 @@ async fn device_code_approval_is_scoped_to_the_approvers_tenants() {
 #[tokio::test]
 async fn device_token_rejections_keep_the_rfc8628_shape() {
     let (state, clock) = state();
-    let router = build_router(state);
+    let router = common::build_router(state);
     let (_, _, code) = new_code(&router, "203.0.113.1").await;
     clock.advance_secs(601);
     let (status, _, body) = poll(&router, &code["device_code"]).await;
@@ -183,7 +183,7 @@ async fn device_token_rejections_keep_the_rfc8628_shape() {
 #[tokio::test]
 async fn polling_is_never_limited_per_address() {
     let (state, _) = state();
-    let router = build_router(state.clone());
+    let router = common::build_router(state.clone());
     for _ in 0..100 {
         let code = state.auth_service().create_device_code().await.unwrap();
         let (status, _, body) = poll(&router, &json!(code.device_code.expose_secret())).await;
@@ -195,7 +195,7 @@ async fn polling_is_never_limited_per_address() {
 #[tokio::test]
 async fn code_issuance_is_limited_per_client_address() {
     let (state, _) = state();
-    let router = build_router(state);
+    let router = common::build_router(state);
     for _ in 0..5 {
         assert_eq!(new_code(&router, "203.0.113.1").await.0, StatusCode::OK);
     }
@@ -216,7 +216,7 @@ async fn code_issuance_is_limited_per_client_address() {
 async fn code_issuance_keys_by_the_client_behind_a_trusted_proxy() {
     let (mut state, _) = state();
     state.config.trusted_proxy_cidrs = vec![IpCidr::parse("10.0.0.0/8").unwrap()];
-    let router = build_router(state);
+    let router = common::build_router(state);
     let via_proxy = |client: &str| {
         request("POST", "/auth/device/code", "10.0.0.1")
             .header("x-forwarded-for", client)
@@ -242,7 +242,7 @@ async fn code_issuance_keys_by_the_client_behind_a_trusted_proxy() {
 #[tokio::test]
 async fn device_routes_reject_cross_origin_browsers() {
     let (state, _) = state();
-    let router = build_router(state);
+    let router = common::build_router(state);
     for uri in ["/auth/device/code", "/auth/device/token"] {
         let req = request("POST", uri, "203.0.113.1")
             .header(header::HOST, "factory.internal")
@@ -276,7 +276,7 @@ async fn session_routes_require_a_live_cli_bearer_token() {
         .await
         .unwrap();
     let browser = session.token.expose_secret().to_owned();
-    let router = build_router(state.clone());
+    let router = common::build_router(state.clone());
     let body = json!({ "slug": "github-user-111" });
     for uri in ["/v1/auth/logout", "/v1/auth/tenant/switch"] {
         for token in [None, Some("nope"), Some(browser.as_str())] {
@@ -305,7 +305,7 @@ async fn session_routes_require_a_live_cli_bearer_token() {
 #[tokio::test]
 async fn logout_revokes_only_the_presented_session() {
     let (state, _) = state();
-    let router = build_router(state);
+    let router = common::build_router(state);
     let logout = || bearer_post("/v1/auth/logout", Some(ALICE_TOKEN), &json!({}));
     assert_eq!(send(&router, logout()).await.0, StatusCode::NO_CONTENT);
     assert_eq!(me(&router, ALICE_TOKEN).await, StatusCode::UNAUTHORIZED);
@@ -341,7 +341,7 @@ async fn tenant_switch_rotates_within_the_callers_tenants_only() {
         .list_user_tenants(bob.user_id)
         .await
         .unwrap();
-    let router = build_router(state.clone());
+    let router = common::build_router(state.clone());
     let switch = |token: &str, slug: &str| {
         bearer_post(
             "/v1/auth/tenant/switch",
@@ -385,7 +385,7 @@ async fn tenant_switch_rotates_within_the_callers_tenants_only() {
 #[tokio::test]
 async fn old_shadow_paths_are_gone() {
     let (state, _) = state();
-    let router = build_router(state);
+    let router = common::build_router(state);
     for uri in ["/auth/logout", "/auth/tenant/switch"] {
         let req = bearer_post(uri, Some(ALICE_TOKEN), &json!({ "slug": "x" }));
         assert_eq!(send(&router, req).await.0, StatusCode::NOT_FOUND, "{uri}");
@@ -397,7 +397,7 @@ async fn client_parses_both_error_shapes() {
     let (state, _) = state();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let service = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let service = common::build_router(state).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
 
     let anonymous = FactoryClient::anonymous(&url).unwrap();

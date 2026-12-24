@@ -7,15 +7,15 @@ use std::path::Path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use factory_api::ApiDoc;
 use factory_api::error::ProblemDetails;
-use factory_api::{ApiDoc, build_router_and_openapi};
 use tower::ServiceExt;
 use utoipa::OpenApi;
 
 #[tokio::test]
 async fn openapi_yaml_snapshot_matches_generated_spec() {
     let (_router, openapi) =
-        build_router_and_openapi(common::api_state(common::lazy_store(), false));
+        common::build_router_and_openapi(common::api_state(common::lazy_store(), false));
 
     let apidoc = ApiDoc::openapi();
     let apidoc_schemas: BTreeSet<&str> = apidoc
@@ -100,7 +100,8 @@ async fn openapi_yaml_snapshot_matches_generated_spec() {
 
 #[tokio::test]
 async fn unmatched_route_404_names_method_and_path() {
-    let (router, _) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
+    let (router, _) =
+        common::build_router_and_openapi(common::api_state(common::lazy_store(), false));
 
     let resp = router
         .oneshot(
@@ -132,7 +133,8 @@ async fn unmatched_route_404_names_method_and_path() {
 
 #[tokio::test]
 async fn rejected_requests_answer_with_problem_details() {
-    let (router, _) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
+    let (router, _) =
+        common::build_router_and_openapi(common::api_state(common::lazy_store(), false));
     let json = "application/json";
     let oversize_yaml = serde_json::json!({ "workflow_yaml": "a".repeat(64 * 1024 + 1) });
 
@@ -189,7 +191,8 @@ async fn rejected_requests_answer_with_problem_details() {
 
 #[tokio::test]
 async fn workflow_validate_endpoint_and_invalid_run_yaml() {
-    let (router, _) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
+    let (router, _) =
+        common::build_router_and_openapi(common::api_state(common::lazy_store(), false));
 
     let valid_body = serde_json::json!({
         "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
@@ -256,4 +259,39 @@ async fn workflow_validate_endpoint_and_invalid_run_yaml() {
         .await
         .unwrap();
     assert_eq!(bad_run_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn documents_probes_and_authentication_answer_without_storage() {
+    let (router, openapi) =
+        common::build_router_and_openapi(common::api_state(common::lazy_store(), false));
+    let alice = Some(format!("Bearer {}", common::ALICE_TOKEN));
+
+    for (uri, authorization, expected) in [
+        ("/openapi.yaml", None, 200),
+        ("/openapi.json", None, 200),
+        ("/healthz", None, 200),
+        ("/v1/me", None, 401),
+        ("/v1/me", alice, 200),
+    ] {
+        let mut request = Request::builder().uri(uri);
+        if let Some(value) = &authorization {
+            request = request.header(header::AUTHORIZATION, value);
+        }
+        let resp = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), expected, "{uri}");
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let served: Option<serde_json::Value> = match uri {
+            "/openapi.json" => Some(serde_json::from_slice(&body).unwrap()),
+            "/openapi.yaml" => Some(serde_saphyr::from_slice(&body).unwrap()),
+            _ => None,
+        };
+        if let Some(served) = served {
+            assert_eq!(served, serde_json::to_value(&openapi).unwrap(), "{uri}");
+        }
+    }
 }

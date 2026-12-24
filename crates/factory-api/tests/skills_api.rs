@@ -4,7 +4,6 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use factory_api::build_router;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
@@ -49,7 +48,7 @@ async fn request(
 async fn skills_api_crud_and_tenant_isolation(pool: PgPool) {
     let store = common::pg_store(pool);
     let state = common::api_state_pg(store.clone(), false).await;
-    let app = build_router(state);
+    let app = common::build_router(state);
 
     // Create (owner of personal tenant is admin).
     let (status, body) = request(

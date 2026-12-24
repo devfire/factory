@@ -129,6 +129,8 @@ fn close_tagged_unions(openapi: &mut utoipa::openapi::OpenApi) {
 #[derive(Clone, Copy)]
 enum AppliesTo {
     Every,
+    /// Every operation except those in [`INFALLIBLE`].
+    Fallible,
     WithParametersOrBody,
     WithBody,
 }
@@ -170,7 +172,7 @@ const SHARED_RESPONSES: [SharedResponse; 7] = [
         status: "500",
         name: "InternalServerError",
         description: "Unexpected server or storage failure",
-        applies_to: AppliesTo::Every,
+        applies_to: AppliesTo::Fallible,
     },
     SharedResponse {
         status: "503",
@@ -185,6 +187,10 @@ const SHARED_RESPONSES: [SharedResponse; 7] = [
         applies_to: AppliesTo::Every,
     },
 ];
+
+/// Operations that compute their answer from the request and the session
+/// alone, so nothing in them can fail on the server's side.
+const INFALLIBLE: [&str; 4] = ["me", "convert_workflow", "parse_skill", "validate_workflow"];
 
 const LOAD_SHED_RETRY: &str = "Seconds to wait when the server shed the request under load";
 
@@ -251,6 +257,10 @@ fn add_shared_errors(operation: &mut Operation) {
     for shared in &SHARED_RESPONSES {
         let applies = match shared.applies_to {
             AppliesTo::Every => true,
+            AppliesTo::Fallible => !operation
+                .operation_id
+                .as_deref()
+                .is_some_and(|id| INFALLIBLE.contains(&id)),
             AppliesTo::WithParametersOrBody => has_input,
             AppliesTo::WithBody => has_body,
         };

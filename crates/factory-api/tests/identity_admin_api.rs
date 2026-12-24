@@ -11,8 +11,8 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
+use factory_api::ApiState;
 use factory_api::middleware::LoginRateLimiter;
-use factory_api::{ApiState, build_router};
 use factory_core::identity::{ExternalIdentity, GroupSync, IdentityStore, TenantRole};
 use factory_core::identity_admin::IdentityAdminStore;
 use factory_core::local_auth::hash_password;
@@ -45,7 +45,7 @@ async fn app_with(pool: PgPool, attempts: u32, local_login: bool) -> App {
         .await
         .unwrap();
     App {
-        router: build_router(state),
+        router: common::build_router(state),
         store,
         pool,
     }
