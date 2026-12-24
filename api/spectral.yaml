@@ -1,0 +1,81 @@
+# Contract rules for api/openapi.yaml, run by the `openapi-lint` CI job. The
+# spec is generated: fix findings in the `utoipa` annotations, not the YAML.
+extends: [["spectral:oas", recommended]]
+
+rules:
+  # The project publishes no support contact, and a self-hosted deployment has
+  # no fixed server URL.
+  info-contact: off
+  oas3-api-servers: off
+  # Replaced by factory-operation-documented: a doc comment of one line
+  # becomes the summary alone.
+  operation-description: off
+
+  factory-operation-id:
+    description: Every operation has an operationId.
+    severity: error
+    given: "$.paths[*][get,put,post,delete,patch,head,options,trace]"
+    then: { field: operationId, function: truthy }
+
+  factory-operation-documented:
+    description: Every operation has a non-empty summary or description.
+    severity: error
+    given: "$.paths[*][get,put,post,delete,patch,head,options,trace]"
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          anyOf:
+            - { required: [summary], properties: { summary: { pattern: '\S' } } }
+            - { required: [description], properties: { description: { pattern: '\S' } } }
+
+  factory-response-documented:
+    description: Every response has a non-empty description.
+    severity: error
+    given: "$.paths[*][*].responses[*]"
+    then: { field: description, function: pattern, functionOptions: { match: '\S' } }
+
+  factory-v1-security:
+    description: Every /v1 operation declares its security requirement.
+    severity: error
+    given: "$.paths[?(@property.startsWith('/v1/'))][get,put,post,delete,patch,head,options,trace]"
+    then:
+      field: security
+      function: schema
+      functionOptions:
+        # Present and not empty: `[]` or `[{}]` would declare it public.
+        schema: { type: array, minItems: 1, items: { type: object, minProperties: 1 } }
+
+  factory-problem-json:
+    description: 4xx and 5xx responses are application/problem+json only (RFC 9457).
+    severity: error
+    # /auth/device/* answers in the RFC 8628 error shape instead.
+    given: "$.paths[?(!@property.startsWith('/auth/device/'))][get,put,post,delete,patch,head,options,trace].responses[?(@property.match(/^[45]/))]"
+    then:
+      field: content
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [application/problem+json]
+          maxProperties: 1
+
+  factory-no-rustdoc:
+    description: Descriptions carry no Rust documentation syntax.
+    severity: error
+    given: "$..[description,summary]"
+    then:
+      function: pattern
+      functionOptions:
+        notMatch: '/(^|\n)\s*#+\s*(Errors|Panics|Safety|Examples)\b|\[`|`\]|\bcrate::|\bSelf::/'
+
+overrides:
+  # An unready probe reports its health document, not a problem.
+  - files: ["**/openapi.yaml#/paths/~1readyz/get/responses/503"]
+    rules:
+      factory-problem-json: off
+  # The `done` event of the run stream: clients decode it, but an event stream
+  # body cannot reference its frames' schemas.
+  - files: ["**/openapi.yaml#/components/schemas/RunStreamDoneResponse"]
+    rules:
+      oas3-unused-component: off
