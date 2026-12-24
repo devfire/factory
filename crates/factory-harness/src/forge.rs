@@ -682,6 +682,54 @@ impl ForgeConnectApi for GitHubApp {
         })
     }
 
+    async fn list_installation_repositories(
+        &self,
+        installation_id: i64,
+    ) -> Result<Vec<ForgeRepository>, ForgeError> {
+        #[derive(Deserialize)]
+        struct InstallationRepositories {
+            repositories: Vec<Repo>,
+        }
+        // Mint an installation token scoped to everything the installation can
+        // reach; /installation/repositories rejects the App JWT. GitHub
+        // paginates at 100/page; 10 pages bounds the crawl at 1000 repos.
+        let minted = self
+            .access_token(installation_id, &json!({}), ForgeError::AccessRevoked)
+            .await?;
+        let token = minted.token;
+        let mut collected = Vec::new();
+        for page in 1..=10u32 {
+            let request = self
+                .request(Method::GET, "/installation/repositories")
+                .bearer_auth(&token)
+                .query(&[("per_page", "100"), ("page", &page.to_string())]);
+            let listed: InstallationRepositories = decode(
+                &send(request)
+                    .await
+                    .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
+            )?;
+            let count = listed.repositories.len();
+            collected.extend(listed.repositories.into_iter().filter_map(|r| {
+                (is_path_segment(&r.name) && is_path_segment(&r.owner.login)).then_some(
+                    ForgeRepository {
+                        forge_repository_id: r.id,
+                        clone_url: format!(
+                            "{}/{}/{}.git",
+                            self.web_base, r.owner.login, r.name
+                        ),
+                        owner: r.owner.login,
+                        name: r.name,
+                    },
+                )
+            }));
+            if count < 100 {
+                break;
+            }
+        }
+        self.revoke_token(&ForgeToken::new(token)).await;
+        Ok(collected)
+    }
+
     async fn resolve_commit(
         &self,
         grant: &RepositoryGrant,

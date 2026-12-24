@@ -286,6 +286,10 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     get(ui::list_schedules).post(ui::create_schedule),
                 )
                 .ui_route(
+                    "/ui/repositories",
+                    get(ui::list_repositories).post(ui::register_repositories),
+                )
+                .ui_route(
                     "/ui/schedules/{schedule_id}/enabled",
                     post(ui::set_schedule_enabled),
                 )

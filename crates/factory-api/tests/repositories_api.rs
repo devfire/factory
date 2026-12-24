@@ -316,3 +316,57 @@ async fn refs_resolve_only_for_callers_who_may_run_the_repository(pool: PgPool) 
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn available_repositories_discover_and_pick(pool: PgPool) {
+    let state = state(pool).await;
+    let app = common::build_router(state.clone());
+    let alice = common::seeded_auth_for(&state, "111", "alice").await;
+    let oauth_state = authorize(&app, common::ALICE_TOKEN).await;
+    let connection = forge_connect::complete(&state, &alice, "admin", &oauth_state)
+        .await
+        .unwrap();
+    let uri = format!(
+        "/v1/forge/connections/{}/available-repositories",
+        connection.id.as_uuid()
+    );
+
+    let (status, _, available) = request(&app, "GET", &uri, common::ALICE_TOKEN, None).await;
+    assert_eq!(status, StatusCode::OK, "{available}");
+    assert_eq!(available["repositories"][0]["name"], "listed");
+
+    let (status, _, created) = request(
+        &app,
+        "POST",
+        "/v1/repositories/bulk",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "connection_id": connection.id.as_uuid(),
+            "names": ["listed"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["repositories"].as_array().unwrap().len(), 1);
+
+    // Registered repos no longer appear as available.
+    let (_, _, available) = request(&app, "GET", &uri, common::ALICE_TOKEN, None).await;
+    assert_eq!(available["repositories"].as_array().unwrap().len(), 0);
+
+    let (status, _, _) = request(
+        &app,
+        "POST",
+        "/v1/repositories/bulk",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "connection_id": connection.id.as_uuid(),
+            "names": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Bob is admin of his own tenant, not alice's: cross-tenant ids 404.
+    let (status, _, _) = request(&app, "GET", &uri, common::BOB_TOKEN, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

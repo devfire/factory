@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Repositories{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">Repositories</h1>
+        </div>
+      </header>
+
+      <section class="table-card" aria-label="Registered repositories">
+        <div class="form-section-head">
+          <div>
+            <h2 class="form-title">Registered</h2>
+            <p class="form-sub">Only registered repositories appear in run and schedule pickers.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Repository</th><th>Registered</th></tr></thead>
+            <tbody>
+              {% for repo in registered %}
+              <tr>
+                <td>{{ repo.label }}</td>
+                <td>{{ repo.created }}</td>
+              </tr>
+              {% endfor %}
+              {% if registered.is_empty() %}
+              <tr><td colspan="2" class="empty-state">No repositories registered yet. Pick them from a connected installation below.</td></tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {% if is_admin %}
+      <section class="table-card" aria-label="Connected installations">
+        <div class="form-section-head">
+          <div>
+            <h2 class="form-title">Connected installations</h2>
+            <p class="form-sub">Choose an installation to see what it can reach.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Account</th><th>Actions</th></tr></thead>
+            <tbody>
+              {% for connection in connections %}
+              <tr>
+                <td>{{ connection.label }}{% if connection.selected %} (selected){% endif %}</td>
+                <td><a class="btn btn-ghost" href="/ui/repositories?connection={{ connection.id }}">Pick repositories</a></td>
+              </tr>
+              {% endfor %}
+              {% if connections.is_empty() %}
+              <tr><td colspan="2" class="empty-state">No installations connected. Connect one with <code>factory forge connect &lt;account&gt;</code>.</td></tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      {% endif %}
+
+      {% if can_discover %}
+      <section class="table-card" aria-label="Available repositories">
+        <form method="post" action="/ui/repositories">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <input type="hidden" name="connection_id" value="{{ selected_connection.unwrap() }}" />
+          <div class="form-section-head">
+            <div>
+              <h2 class="form-title">Available</h2>
+              <p class="form-sub">Check the repositories to register under default settings.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th></th><th>Repository</th></tr></thead>
+              <tbody>
+                {% for repo in available %}
+                <tr>
+                  <td><input type="checkbox" name="names" value="{{ repo.name }}" /></td>
+                  <td>{{ repo.label }}</td>
+                </tr>
+                {% endfor %}
+                {% if available.is_empty() %}
+                <tr><td colspan="2" class="empty-state">Everything this installation can reach is already registered.</td></tr>
+                {% endif %}
+              </tbody>
+            </table>
+          </div>
+          <div class="form-foot">
+            <button class="btn btn-primary" type="submit" {% if available.is_empty() %}disabled{% endif %}>Register checked</button>
+          </div>
+        </form>
+      </section>
+      {% endif %}
+{% endblock %}

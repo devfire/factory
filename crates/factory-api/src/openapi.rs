@@ -39,7 +39,8 @@ use crate::dto::{
     McpTransportDto, MembershipAuditListResponse, TaskStatusDto, TenantRoleDto,
 };
 use crate::dto::{
-    AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAccountTypeDto,
+    AuthorizeForgeConnectionRequest, AvailableRepositoriesResponse, AvailableRepositoryResponse,
+    BulkCreateRepositoriesRequest, CreateRepositoryRequest, ForgeAccountTypeDto,
     ForgeAuthorizationResponse, ForgeConnectionListResponse, ForgeConnectionResponse,
     OAuthAuthorizationResponse, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
     RunAccessDto, UpdateRepositoryRequest, WorkflowPolicyDto,
@@ -404,6 +405,9 @@ fn add_retry_after(response: &mut Response, description: &str) {
         RepositoryResponse,
         ResolvedRefResponse,
         RepositoryListResponse,
+        AvailableRepositoryResponse,
+        AvailableRepositoriesResponse,
+        BulkCreateRepositoriesRequest,
         RunAccessDto,
         WorkflowPolicyDto,
         EnrollLlmProviderRequest,

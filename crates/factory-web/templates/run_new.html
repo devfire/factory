@@ -37,6 +37,9 @@
                       {% endfor %}
                     </select>
                   </span>
+                  {% if repositories.is_empty() %}
+                  <span class="form-note">No repositories registered. <a href="/ui/repositories">Register one</a>, or use the bare URL below.</span>
+                  {% endif %}
                 </div>
                 <div class="form-field">
                   <label class="form-label" for="git_ref">Git ref <span class="form-optional">(registered repository, default HEAD)</span></label>

@@ -5,9 +5,9 @@ use uuid::Uuid;
 
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::{
-    AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAuthorizationResponse,
-    ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
-    UpdateRepositoryRequest,
+    AuthorizeForgeConnectionRequest, AvailableRepositoriesResponse, BulkCreateRepositoriesRequest,
+    CreateRepositoryRequest, ForgeAuthorizationResponse, ForgeConnectionListResponse,
+    RepositoryListResponse, RepositoryResponse, ResolvedRefResponse, UpdateRepositoryRequest,
 };
 
 impl FactoryClient {
@@ -53,6 +53,34 @@ impl FactoryClient {
         req: &CreateRepositoryRequest,
     ) -> Result<RepositoryResponse, ClientError> {
         self.post_json("v1/repositories", None, req).await
+    }
+
+    /// Repositories a connection's installation can reach that are not
+    /// registered yet (tenant admin only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn list_available_repositories(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<AvailableRepositoriesResponse, ClientError> {
+        self.get_json(&format!(
+            "v1/forge/connections/{connection_id}/available-repositories"
+        ))
+        .await
+    }
+
+    /// Registers several repositories at once (tenant admin only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn create_repositories_bulk(
+        &self,
+        req: &BulkCreateRepositoriesRequest,
+    ) -> Result<RepositoryListResponse, ClientError> {
+        self.post_json("v1/repositories/bulk", None, req).await
     }
 
     /// Lists repositories.

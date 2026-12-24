@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use factory_core::forge::ForgeConnectApi;
+use factory_core::forge::{ForgeConnectApi, ForgeRepository};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{CommitSha, ForgeConnectionId, RepositoryId};
 use factory_core::ports::Clock;
@@ -83,6 +83,51 @@ impl RepositoryService {
 
     pub async fn list(&self, auth: &AuthContext, limit: u32) -> Result<Vec<Repository>, ApiError> {
         Ok(self.store.list_repositories(auth, limit).await?)
+    }
+
+    /// Repositories the connection's installation can reach that the tenant
+    /// has not registered yet (tenant admin only).
+    pub async fn available_repositories(
+        &self,
+        auth: &AuthContext,
+        connection_id: ForgeConnectionId,
+    ) -> Result<Vec<ForgeRepository>, ApiError> {
+        auth.require_admin("listing available repositories")?;
+        let connection = self.store.get_connection(auth, connection_id).await?;
+        let forge = self.forge_api()?;
+        let accessible = forge
+            .list_installation_repositories(connection.installation_id)
+            .await?;
+        let registered = self.store.list_repositories(auth, 500).await?;
+        Ok(accessible
+            .into_iter()
+            .filter(|repo| {
+                !registered.iter().any(|existing| {
+                    existing.forge_repository_id == repo.forge_repository_id
+                        || (existing.owner.eq_ignore_ascii_case(&repo.owner)
+                            && existing.name.eq_ignore_ascii_case(&repo.name))
+                })
+            })
+            .collect())
+    }
+
+    /// Registers several repositories under default settings (tenant admin
+    /// only). The first failure aborts; earlier entries stay registered.
+    pub async fn create_many(
+        &self,
+        auth: &AuthContext,
+        connection_id: ForgeConnectionId,
+        names: Vec<String>,
+    ) -> Result<Vec<Repository>, ApiError> {
+        auth.require_admin("registering repositories")?;
+        let mut created = Vec::with_capacity(names.len());
+        for name in names {
+            created.push(
+                self.create(auth, connection_id, &name, RepositorySettings::default())
+                    .await?,
+            );
+        }
+        Ok(created)
     }
 
     pub async fn get(&self, auth: &AuthContext, id: RepositoryId) -> Result<Repository, ApiError> {

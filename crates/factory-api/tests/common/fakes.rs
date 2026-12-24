@@ -102,6 +102,18 @@ impl ForgeConnectApi for FakeForge {
         })
     }
 
+    async fn list_installation_repositories(
+        &self,
+        _installation_id: i64,
+    ) -> Result<Vec<ForgeRepository>, ForgeError> {
+        Ok(vec![ForgeRepository {
+            forge_repository_id: 1000,
+            owner: "owner".to_owned(),
+            name: "listed".to_owned(),
+            clone_url: "https://github.com/owner/listed.git".to_owned(),
+        }])
+    }
+
     async fn resolve_commit(
         &self,
         grant: &RepositoryGrant,

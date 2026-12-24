@@ -382,6 +382,12 @@ pub trait ForgeConnectApi: fmt::Debug + Send + Sync + 'static {
         name: &str,
     ) -> Result<ForgeRepository, ForgeError>;
 
+    /// Every repository the installation can reach (at most 1,000).
+    async fn list_installation_repositories(
+        &self,
+        installation_id: i64,
+    ) -> Result<Vec<ForgeRepository>, ForgeError>;
+
     /// The commit `reference` (`HEAD`, a branch or tag name, `heads/...` or
     /// `tags/...`) currently points at in `grant`'s repository, read with a
     /// token limited to that repository.

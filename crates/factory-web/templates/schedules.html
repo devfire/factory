@@ -73,6 +73,9 @@
                     {% endfor %}
                   </select>
                 </span>
+                {% if repositories.is_empty() %}
+                <span class="form-note">No repositories registered. <a href="/ui/repositories">Register one</a> to schedule work.</span>
+                {% endif %}
               </div>
               <div class="form-field">
                 <label class="form-label" for="prompt">Prompt</label>

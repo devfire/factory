@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use factory_api::client::FactoryClient;
 use factory_api::dto::{
-    AuthorizeForgeConnectionRequest, CreateRepositoryRequest, RunAccessDto, RunLimitsApiDto,
-    UpdateRepositoryRequest, WorkflowPolicyDto,
+    AuthorizeForgeConnectionRequest, BulkCreateRepositoriesRequest, CreateRepositoryRequest,
+    RunAccessDto, RunLimitsApiDto, UpdateRepositoryRequest, WorkflowPolicyDto,
 };
 use factory_core::model::CostUsd;
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,14 +118,23 @@ async fn settings(client: &FactoryClient, args: SettingsArgs) -> Result<UpdateRe
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum RepoCommand {
-    /// Register a repository of a connected installation.
+    /// Register a repository of a connected installation. With settings flags
+    /// only one name may be given; otherwise registers all names with default
+    /// settings.
     Add {
         #[arg(long)]
         connection: Uuid,
-        /// Repository name, without the owner.
-        name: String,
+        /// Repository name(s), without the owner.
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
         #[command(flatten)]
         settings: SettingsArgs,
+    },
+    /// List repositories a connected installation can reach that are not
+    /// registered yet.
+    Available {
+        #[arg(long)]
+        connection: Uuid,
     },
     /// List registered repositories.
     List {
@@ -177,9 +186,12 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
     match command {
         RepoCommand::Add {
             connection,
-            name,
+            names,
             settings: args,
         } => {
+            if names.is_empty() {
+                bail!("at least one repository name is required");
+            }
             let UpdateRepositoryRequest {
                 default_workflow_id,
                 environment,
@@ -188,17 +200,40 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
                 workflow_policy,
                 max_concurrent_runs,
             } = settings(&client, args).await?;
-            let request = CreateRepositoryRequest {
-                connection_id: connection,
-                name,
-                default_workflow_id: default_workflow_id.flatten(),
-                environment: environment.unwrap_or_default(),
-                limits,
-                run_access,
-                workflow_policy,
-                max_concurrent_runs,
-            };
-            print_json(&client.create_repository(&request).await?)
+            let has_settings = default_workflow_id.is_some()
+                || environment.is_some()
+                || limits.is_some()
+                || run_access.is_some()
+                || workflow_policy.is_some()
+                || max_concurrent_runs.is_some();
+            if has_settings {
+                let [name] = names.as_slice() else {
+                    bail!("settings flags apply to a single repository name");
+                };
+                let request = CreateRepositoryRequest {
+                    connection_id: connection,
+                    name: name.clone(),
+                    default_workflow_id: default_workflow_id.flatten(),
+                    environment: environment.unwrap_or_default(),
+                    limits,
+                    run_access,
+                    workflow_policy,
+                    max_concurrent_runs,
+                };
+                print_json(&client.create_repository(&request).await?)
+            } else {
+                print_json(
+                    &client
+                        .create_repositories_bulk(&BulkCreateRepositoriesRequest {
+                            connection_id: connection,
+                            names,
+                        })
+                        .await?,
+                )
+            }
+        }
+        RepoCommand::Available { connection } => {
+            print_json(&client.list_available_repositories(connection).await?)
         }
         RepoCommand::List { limit } => print_json(&client.list_repositories(limit).await?),
         RepoCommand::Resolve {

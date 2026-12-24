@@ -702,6 +702,81 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  "/v1/forge/connections/{connection_id}/available-repositories":
+    get:
+      tags:
+      - repositories
+      summary: |-
+        List repositories a connection's installation can reach that are not
+        registered yet (tenant admin only).
+      operationId: list_available_repositories
+      parameters:
+      - name: connection_id
+        in: path
+        description: Connection UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Available repositories
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AvailableRepositoriesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Connection not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: GitHub unavailable or no App configured
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   /v1/intake-rules:
     get:
       tags:
@@ -2585,6 +2660,106 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Already registered, access revoked, or workflow archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Validation error or repository not accessible
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: GitHub unavailable or no App configured
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/repositories/bulk:
+    post:
+      tags:
+      - repositories
+      summary: |-
+        Register several repositories of a connected installation at once
+        (tenant admin only). The first failure aborts; earlier entries stay
+        registered.
+      operationId: create_repositories_bulk
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkCreateRepositoriesRequest"
+        required: true
+      responses:
+        "201":
+          description: Registered repositories
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Connection not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Already registered or access revoked
           headers:
             X-Request-Id:
               schema:
@@ -6991,6 +7166,29 @@ components:
           minLength: 1
           pattern: ^[A-Za-z0-9._-]+$
       additionalProperties: false
+    AvailableRepositoriesResponse:
+      type: object
+      required:
+      - repositories
+      properties:
+        repositories:
+          type: array
+          items:
+            $ref: "#/components/schemas/AvailableRepositoryResponse"
+    AvailableRepositoryResponse:
+      type: object
+      description: A repository an installation can reach that is not registered yet.
+      required:
+      - owner
+      - name
+      - clone_url
+      properties:
+        clone_url:
+          type: string
+        name:
+          type: string
+        owner:
+          type: string
     BindMcpServerRequest:
       type: object
       properties:
@@ -7007,6 +7205,25 @@ components:
           maxItems: 128
           minItems: 1
           uniqueItems: true
+      additionalProperties: false
+    BulkCreateRepositoriesRequest:
+      type: object
+      description: Request body for `POST /v1/repositories/bulk`.
+      required:
+      - connection_id
+      - names
+      properties:
+        connection_id:
+          type: string
+          format: uuid
+        names:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            minLength: 1
+          description: Repository names within the connection's account.
+          maxItems: 100
       additionalProperties: false
     ChangePasswordRequest:
       type: object

@@ -354,6 +354,8 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             repositories::create_repository,
             repositories::list_repositories
         ))
+        .routes(routes!(repositories::list_available_repositories))
+        .routes(routes!(repositories::create_repositories_bulk))
         .routes(routes!(
             repositories::get_repository,
             repositories::update_repository,

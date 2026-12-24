@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{
-    AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAuthorizationResponse,
+    AuthorizeForgeConnectionRequest, AvailableRepositoriesResponse, BulkCreateRepositoriesRequest,
+    CreateRepositoryRequest, ForgeAuthorizationResponse,
     ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
     UpdateRepositoryRequest,
 };
@@ -126,6 +127,69 @@ pub async fn create_repository(
     Ok((
         StatusCode::CREATED,
         Json(RepositoryResponse::from(repository)),
+    )
+        .into_response())
+}
+
+/// List repositories a connection's installation can reach that are not
+/// registered yet (tenant admin only).
+#[utoipa::path(
+    get, path = "/v1/forge/connections/{connection_id}/available-repositories", tag = "repositories",
+    security(("bearer" = [])),
+    params(("connection_id" = Uuid, Path, description = "Connection UUID")),
+    responses(
+        (status = 200, description = "Available repositories", body = AvailableRepositoriesResponse),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Connection not found", body = ProblemDetails),
+        (status = 503, description = "GitHub unavailable or no App configured", body = ProblemDetails),
+    )
+)]
+pub async fn list_available_repositories(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<AvailableRepositoriesResponse>, ApiError> {
+    let repositories = state
+        .repositories()
+        .available_repositories(&auth, ForgeConnectionId::from_uuid(connection_id))
+        .await?;
+    Ok(Json(AvailableRepositoriesResponse {
+        repositories: repositories.into_iter().map(Into::into).collect(),
+    }))
+}
+
+/// Register several repositories of a connected installation at once
+/// (tenant admin only). The first failure aborts; earlier entries stay
+/// registered.
+#[utoipa::path(
+    post, path = "/v1/repositories/bulk", tag = "repositories",
+    security(("bearer" = [])),
+    request_body = BulkCreateRepositoriesRequest,
+    responses(
+        (status = 201, description = "Registered repositories", body = RepositoryListResponse),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Connection not found", body = ProblemDetails),
+        (status = 409, description = "Already registered or access revoked", body = ProblemDetails),
+        (status = 422, description = "Validation error or repository not accessible", body = ProblemDetails),
+        (status = 503, description = "GitHub unavailable or no App configured", body = ProblemDetails),
+    )
+)]
+pub async fn create_repositories_bulk(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiJson(body): ApiJson<BulkCreateRepositoriesRequest>,
+) -> Result<Response, ApiError> {
+    auth.require_admin("registering repositories")?;
+    let (connection_id, names) = body.into_parts()?;
+    let repositories = state
+        .repositories()
+        .create_many(&auth, connection_id, names)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(RepositoryListResponse {
+            repositories: repositories.into_iter().map(Into::into).collect(),
+        }),
     )
         .into_response())
 }

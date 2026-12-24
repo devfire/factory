@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use factory_core::forge::ForgeAccountType;
+use factory_core::forge::{ForgeAccountType, ForgeRepository};
 use factory_core::ids::{ForgeConnectionId, WorkflowId};
 use factory_core::model::{CostUsd, LimitCeiling, RunLimits};
 use factory_core::repository::{
@@ -445,6 +445,68 @@ impl From<Repository> for RepositoryResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RepositoryListResponse {
     pub repositories: Vec<RepositoryResponse>,
+}
+
+/// A repository an installation can reach that is not registered yet.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AvailableRepositoryResponse {
+    pub owner: String,
+    pub name: String,
+    pub clone_url: String,
+}
+
+impl From<ForgeRepository> for AvailableRepositoryResponse {
+    fn from(repository: ForgeRepository) -> Self {
+        let ForgeRepository {
+            owner,
+            name,
+            clone_url,
+            ..
+        } = repository;
+        Self {
+            owner,
+            name,
+            clone_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AvailableRepositoriesResponse {
+    pub repositories: Vec<AvailableRepositoryResponse>,
+}
+
+/// Most repositories one bulk request may register.
+pub const MAX_BULK_REGISTRATIONS: usize = 100;
+
+/// Request body for `POST /v1/repositories/bulk`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BulkCreateRepositoriesRequest {
+    pub connection_id: Uuid,
+    /// Repository names within the connection's account.
+    #[schema(min_length = 1, max_length = 100, max_items = 100)]
+    pub names: Vec<String>,
+}
+
+impl BulkCreateRepositoriesRequest {
+    /// Splits the request into its target and validated names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] for an empty or oversized list, or an
+    /// invalid name.
+    pub fn into_parts(self) -> Result<(ForgeConnectionId, Vec<String>), ValidationError> {
+        if self.names.is_empty() || self.names.len() > MAX_BULK_REGISTRATIONS {
+            return Err(ValidationError::Invalid(format!(
+                "names must hold 1..={MAX_BULK_REGISTRATIONS} entries"
+            )));
+        }
+        for name in &self.names {
+            validate_forge_name(name, "names")?;
+        }
+        Ok((ForgeConnectionId::from_uuid(self.connection_id), self.names))
+    }
 }
 
 #[cfg(test)]
