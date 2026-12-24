@@ -702,6 +702,342 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/intake-rules:
+    get:
+      tags:
+      - intake-rules
+      summary: List active intake rules in the tenant.
+      operationId: list_intake_rules
+      parameters:
+      - name: repository_id
+        in: query
+        description: Filter by registered repository UUID.
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: limit
+        in: query
+        description: Maximum number of intake rules to return (1..=200, default 50).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 200
+          minimum: 1
+      responses:
+        "200":
+          description: Intake rules list
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntakeRuleListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - intake-rules
+      summary: Create a new intake rule for a registered repository (tenant admin only).
+      operationId: create_intake_rule
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateIntakeRuleRequest"
+        required: true
+      responses:
+        "201":
+          description: Intake rule created
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntakeRuleResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Repository or workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Rule name already exists, workflow archived, or tenant cap reached
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/intake-rules/{rule_id}":
+    get:
+      tags:
+      - intake-rules
+      summary: Fetch a single intake rule by UUID.
+      operationId: get_intake_rule
+      parameters:
+      - name: rule_id
+        in: path
+        description: Intake rule UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Intake rule
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntakeRuleResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Intake rule not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - intake-rules
+      summary: Archive an intake rule (tenant admin only).
+      operationId: delete_intake_rule
+      parameters:
+      - name: rule_id
+        in: path
+        description: Intake rule UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Intake rule archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Intake rule not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - intake-rules
+      summary: Update an intake rule's settings (tenant admin only).
+      operationId: update_intake_rule
+      parameters:
+      - name: rule_id
+        in: path
+        description: Intake rule UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateIntakeRuleRequest"
+        required: true
+      responses:
+        "200":
+          description: Updated intake rule
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntakeRuleResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Intake rule or workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Rule name already exists or workflow archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   /v1/llm-providers:
     get:
       tags:
@@ -4318,6 +4654,436 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/work-items:
+    get:
+      tags:
+      - work-items
+      summary: List work items in the active tenant's backlog, ordered by priority and age.
+      operationId: list_work_items
+      parameters:
+      - name: status
+        in: query
+        description: Filter by current work item status.
+        required: false
+        schema:
+          $ref: "#/components/schemas/WorkItemStatusDto"
+      - name: repository_id
+        in: query
+        description: Filter by registered repository UUID.
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: priority
+        in: query
+        description: Filter by priority tier.
+        required: false
+        schema:
+          $ref: "#/components/schemas/WorkPriorityDto"
+      - name: limit
+        in: query
+        description: Maximum number of work items to return (1..=200, default 50).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 200
+          minimum: 1
+      responses:
+        "200":
+          description: Work items list
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - work-items
+      summary: Enqueue a new work item into the prioritised backlog.
+      description: |-
+        When `external_dedup_key` matches an already-active work item on the same
+        repository, returns `200 OK` with that existing active item instead of
+        creating a duplicate.
+      operationId: create_work_item
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWorkItemRequest"
+        required: true
+      responses:
+        "200":
+          description: Deduplicated against an existing active work item
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemResponse"
+        "201":
+          description: Work item enqueued
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not permitted to enqueue work on this repository
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Repository or workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Workflow archived or tenant active backlog cap reached
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/work-items/{work_item_id}":
+    get:
+      tags:
+      - work-items
+      summary: Fetch a single work item by UUID.
+      operationId: get_work_item
+      parameters:
+      - name: work_item_id
+        in: path
+        description: Work item UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Work item
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Work item not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - work-items
+      summary: Update editable fields of a work item (such as priority).
+      operationId: update_work_item
+      parameters:
+      - name: work_item_id
+        in: path
+        description: Work item UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateWorkItemRequest"
+        required: true
+      responses:
+        "200":
+          description: Updated work item
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not permitted to modify this work item
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Work item not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/work-items/{work_item_id}/cancel":
+    post:
+      tags:
+      - work-items
+      summary: Cancel a queued or pending-triage work item before a run starts.
+      operationId: cancel_work_item
+      parameters:
+      - name: work_item_id
+        in: path
+        description: Work item UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Cancelled work item
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not permitted to cancel this work item
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Work item not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Work item cannot be cancelled in its current status
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/work-items/{work_item_id}/retry":
+    post:
+      tags:
+      - work-items
+      summary: Re-enqueue a failed, timed-out, or cancelled work item.
+      operationId: retry_work_item
+      parameters:
+      - name: work_item_id
+        in: path
+        description: Work item UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Re-enqueued work item
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkItemResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not permitted to retry this work item
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Work item not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: >-
+            Work item is not retryable or another active item holds the same deduplication
+            key
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   /v1/workflows:
     get:
       tags:
@@ -5647,6 +6413,98 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /webhooks/github:
+    post:
+      tags:
+      - webhooks
+      summary: Receive a signed GitHub App webhook event (`issues`, `issue_comment`, `ping`).
+      description: |-
+        Authenticates exclusively via constant-time HMAC-SHA256 verification of the
+        raw body using `X-Hub-Signature-256`. Redeliveries with the same
+        `X-GitHub-Delivery` or body hash never create a second work item or run.
+      operationId: github_webhook
+      parameters:
+      - name: X-GitHub-Delivery
+        in: header
+        description: Unique GitHub webhook delivery UUID
+        required: true
+        schema:
+          type: string
+      - name: X-GitHub-Event
+        in: header
+        description: GitHub event name (e.g. issues, issue_comment, ping)
+        required: true
+        schema:
+          type: string
+      - name: X-Hub-Signature-256
+        in: header
+        description: HMAC-SHA256 signature (`sha256=<hex>`)
+        required: true
+        schema:
+          type: string
+      requestBody:
+        description: Raw GitHub webhook JSON payload
+        content:
+          application/json:
+            schema:
+              type: string
+        required: true
+      responses:
+        "200":
+          description: Webhook delivery processed or deduplicated
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookAckResponse"
+        "400":
+          description: Malformed headers or JSON payload
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Missing or invalid HMAC-SHA256 webhook signature
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+              description: Always `Bearer`
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          description: Internal storage error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security: []
 components:
   schemas:
     AddTenantMemberRequest:
@@ -5877,6 +6735,51 @@ components:
           - string
           - "null"
           description: YAML generated from a `def` request.
+    CreateIntakeRuleRequest:
+      type: object
+      description: Request body for `POST /v1/intake-rules`.
+      required:
+      - repository_id
+      - name
+      - filter
+      properties:
+        enabled:
+          type: boolean
+        filter:
+          $ref: "#/components/schemas/TriggerFilterDto"
+        limits:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunLimitsApiDto"
+        name:
+          type: string
+          maxLength: 128
+          minLength: 1
+        priority:
+          $ref: "#/components/schemas/WorkPriorityDto"
+        prompt_template:
+          type: string
+          maxLength: 16384
+        repository_id:
+          type: string
+          format: uuid
+        target_ref:
+          type: string
+          maxLength: 255
+          minLength: 1
+        verify_command:
+          type: array
+          items:
+            type: string
+            maxLength: 1024
+            minLength: 1
+          maxItems: 64
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+      additionalProperties: false
     CreateLocalUserRequest:
       type: object
       required:
@@ -5957,6 +6860,14 @@ components:
           - type: "null"
           - $ref: "#/components/schemas/RunLimitsApiDto"
             description: Ceiling on every run's budgets.
+        max_concurrent_runs:
+          type:
+          - integer
+          - "null"
+          format: int32
+          description: Maximum active runs before backlog dispatch pauses (`1..=50`, default `1`).
+          maximum: 50
+          minimum: 1
         name:
           type: string
           description: Repository name within the connection's account.
@@ -6085,6 +6996,62 @@ components:
           description: At most 131072 bytes.
           maxLength: 131072
           minLength: 1
+      additionalProperties: false
+    CreateWorkItemRequest:
+      type: object
+      description: Request body for `POST /v1/work-items`.
+      required:
+      - repository_id
+      - title
+      properties:
+        body:
+          type: string
+          maxLength: 65536
+        external_dedup_key:
+          type:
+          - string
+          - "null"
+          description: Optional caller-defined deduplication key within the repository.
+          maxLength: 255
+          minLength: 1
+        limits:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunLimitsApiDto"
+        priority:
+          $ref: "#/components/schemas/WorkPriorityDto"
+        prompt:
+          type:
+          - string
+          - "null"
+          description: Optional explicit run prompt; when omitted, rendered from `title` and `body`.
+          maxLength: 65536
+          minLength: 1
+        repository_id:
+          type: string
+          format: uuid
+        target_ref:
+          type: string
+          description: Git ref resolved at dispatch time (`HEAD`, branch/tag, `refs/heads/...`).
+          maxLength: 255
+          minLength: 1
+        title:
+          type: string
+          maxLength: 512
+          minLength: 1
+        verify_command:
+          type: array
+          items:
+            type: string
+            maxLength: 1024
+            minLength: 1
+          maxItems: 64
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+          description: Saved workflow UUID; omit to use the repository's default workflow.
       additionalProperties: false
     CreateWorkflowApiRequest:
       type: object
@@ -6435,6 +7402,70 @@ components:
       - github
       - gitlab
       - local
+    IntakeRuleListResponse:
+      type: object
+      required:
+      - rules
+      properties:
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/IntakeRuleResponse"
+    IntakeRuleResponse:
+      type: object
+      description: Wire representation of an [`IntakeRule`].
+      required:
+      - id
+      - repository_id
+      - name
+      - enabled
+      - trigger_kind
+      - filter
+      - target_ref
+      - priority
+      - prompt_template
+      - verify_command
+      - limits
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        enabled:
+          type: boolean
+        filter:
+          $ref: "#/components/schemas/TriggerFilterDto"
+        id:
+          type: string
+          format: uuid
+        limits:
+          $ref: "#/components/schemas/RunLimitsApiDto"
+        name:
+          type: string
+        priority:
+          $ref: "#/components/schemas/WorkPriorityDto"
+        prompt_template:
+          type: string
+        repository_id:
+          type: string
+          format: uuid
+        target_ref:
+          type: string
+        trigger_kind:
+          $ref: "#/components/schemas/TriggerKindDto"
+        updated_at:
+          type: string
+          format: date-time
+        verify_command:
+          type: array
+          items:
+            type: string
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
     JsonPreviewResponse:
       type: object
       description: >-
@@ -7126,6 +8157,7 @@ components:
       - limits
       - run_access
       - workflow_policy
+      - max_concurrent_runs
       - created_at
       - updated_at
       properties:
@@ -7153,6 +8185,10 @@ components:
           format: uuid
         limits:
           $ref: "#/components/schemas/RunLimitsApiDto"
+        max_concurrent_runs:
+          type: integer
+          format: int32
+          minimum: 0
         name:
           type: string
         owner:
@@ -7360,6 +8396,10 @@ components:
           minimum: 0
         base_commit_sha:
           type: string
+        change_request_url:
+          type:
+          - string
+          - "null"
         cost_micros_usd:
           type: integer
           format: int64
@@ -7399,6 +8439,11 @@ components:
         wall_clock_deadline_at:
           type: string
           format: date-time
+        work_item_id:
+          type:
+          - string
+          - "null"
+          format: uuid
         workflow_id:
           type:
           - string
@@ -7838,6 +8883,139 @@ components:
       description: Token type of every issued session.
       enum:
       - Bearer
+    TriggerFilterDto:
+      oneOf:
+      - type: object
+        required:
+        - label
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - github_issue_labeled
+          label:
+            type: string
+            maxLength: 128
+            minLength: 1
+        additionalProperties: false
+      - type: object
+        required:
+        - kind
+        properties:
+          assignee:
+            type:
+            - string
+            - "null"
+            maxLength: 128
+            minLength: 1
+          kind:
+            type: string
+            enum:
+            - github_issue_assigned
+        additionalProperties: false
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - github_issue_comment_mention
+          mention_handle:
+            type:
+            - string
+            - "null"
+            maxLength: 128
+            minLength: 1
+        additionalProperties: false
+      - type: object
+        required:
+        - kind
+        properties:
+          alert_types:
+            type: array
+            items:
+              type: string
+            maxItems: 8
+          kind:
+            type: string
+            enum:
+            - github_security_alert
+        additionalProperties: false
+      - type: object
+        required:
+        - source_id
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - external_source
+          source_id:
+            type: string
+            format: uuid
+        additionalProperties: false
+      description: Typed trigger filter matching one [`TriggerKindDto`].
+    TriggerKindDto:
+      type: string
+      enum:
+      - github_issue_labeled
+      - github_issue_assigned
+      - github_issue_comment_mention
+      - github_security_alert
+      - external_source
+    UpdateIntakeRuleRequest:
+      type: object
+      description: Request body for `PATCH /v1/intake-rules/{rule_id}`.
+      properties:
+        enabled:
+          type:
+          - boolean
+          - "null"
+        filter:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/TriggerFilterDto"
+        limits:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RunLimitsApiDto"
+        name:
+          type:
+          - string
+          - "null"
+          maxLength: 128
+          minLength: 1
+        priority:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/WorkPriorityDto"
+        prompt_template:
+          type:
+          - string
+          - "null"
+          maxLength: 16384
+        target_ref:
+          type:
+          - string
+          - "null"
+          maxLength: 255
+          minLength: 1
+        verify_command:
+          type: array
+          items:
+            type: string
+            maxLength: 1024
+            minLength: 1
+          maxItems: 64
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+          description: "`null` clears the explicit workflow so the repository default is used."
+      additionalProperties: false
     UpdateRepositoryRequest:
       type: object
       description: |-
@@ -7869,6 +9047,14 @@ components:
           - type: "null"
           - $ref: "#/components/schemas/RunLimitsApiDto"
             description: Replaces the whole ceiling.
+        max_concurrent_runs:
+          type:
+          - integer
+          - "null"
+          format: int32
+          description: Maximum active runs before backlog dispatch pauses (`1..=50`).
+          maximum: 50
+          minimum: 1
         run_access:
           oneOf:
           - type: "null"
@@ -7885,6 +9071,15 @@ components:
       properties:
         role:
           $ref: "#/components/schemas/TenantRoleDto"
+      additionalProperties: false
+    UpdateWorkItemRequest:
+      type: object
+      description: Request body for `PATCH /v1/work-items/{work_item_id}`.
+      properties:
+        priority:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/WorkPriorityDto"
       additionalProperties: false
     UpdateWorkflowMetadataApiRequest:
       type: object
@@ -7956,6 +9151,170 @@ components:
           maximum: 4
           minimum: 0.1
       additionalProperties: false
+    WebhookAckResponse:
+      type: object
+      description: Standard `200 OK` acknowledgement returned by inbound webhook receivers.
+      required:
+      - outcome
+      - duplicate
+      properties:
+        duplicate:
+          type: boolean
+        outcome:
+          $ref: "#/components/schemas/WebhookOutcomeDto"
+        work_item_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+    WebhookOutcomeDto:
+      type: string
+      description: Outcome classification returned by inbound webhook endpoints.
+      enum:
+      - accepted
+      - deduplicated
+      - duplicate_delivery
+      - cancelled_queued
+      - pong
+      - rate_limited
+      - ignored_unregistered
+      - ignored_unsupported_host
+      - ignored_unauthorized
+      - ignored_unmatched
+      - ignored_bot
+      - ignored_unsupported
+      - rejected_invalid
+    WorkItemListResponse:
+      type: object
+      required:
+      - work_items
+      properties:
+        work_items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkItemResponse"
+    WorkItemResponse:
+      type: object
+      description: Wire representation of a [`WorkItem`].
+      required:
+      - id
+      - repository_id
+      - source_kind
+      - title
+      - target_ref
+      - priority
+      - status
+      - requested_by
+      - dispatch_attempts
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        decline_reason:
+          type:
+          - string
+          - "null"
+        dispatch_attempts:
+          type: integer
+          format: int32
+          minimum: 0
+        external_dedup_key:
+          type:
+          - string
+          - "null"
+        external_issue_number:
+          type:
+          - integer
+          - "null"
+          format: int64
+          minimum: 0
+        external_url:
+          type:
+          - string
+          - "null"
+        id:
+          type: string
+          format: uuid
+        priority:
+          $ref: "#/components/schemas/WorkPriorityDto"
+        repository_id:
+          type: string
+          format: uuid
+        requested_by:
+          type: string
+        rule_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        run_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        schedule_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        source_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        source_kind:
+          $ref: "#/components/schemas/WorkSourceKindDto"
+        status:
+          $ref: "#/components/schemas/WorkItemStatusDto"
+        status_detail:
+          type:
+          - string
+          - "null"
+        target_ref:
+          type: string
+        title:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+    WorkItemStatusDto:
+      type: string
+      enum:
+      - pending_triage
+      - triaging
+      - queued
+      - running
+      - waiting_approval
+      - succeeded
+      - failed
+      - timed_out
+      - cancelled
+      - declined
+    WorkPriorityDto:
+      type: string
+      enum:
+      - low
+      - normal
+      - high
+      - urgent
+    WorkSourceKindDto:
+      type: string
+      enum:
+      - manual
+      - github_issue
+      - github_security_alert
+      - schedule
+      - linear
+      - jira
+      - sentry
+      - generic_webhook
     WorkflowDetailResponse:
       type: object
       description: Response body for `POST /v1/workflows` and `GET /v1/workflows/{workflow_id}`.
@@ -8259,6 +9618,12 @@ tags:
   description: Workflow run submission, inspection, and event pagination
 - name: repositories
   description: GitHub App connections and registered repositories
+- name: work-items
+  description: Prioritised work backlog feeding automated and manual workflow runs
+- name: intake-rules
+  description: Repository rules mapping external triggers into work items
+- name: webhooks
+  description: Signed inbound webhook receivers authenticated via HMAC
 - name: approvals
   description: Plan inspection and human-in-the-loop approval decisions
 - name: artifacts

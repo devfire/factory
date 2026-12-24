@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% block title %}New Run{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">Start Workflow Run</h1>
+        </div>
+        <div class="topbar-actions">
+          <a class="btn" href="/ui">Back to Runs</a>
+        </div>
+      </header>
+
+      <section class="table-card" aria-label="New workflow run">
+        <form method="post" action="/ui/runs" class="stack-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}" />
+
+          <div class="form-row">
+            <label for="repository_id">Registered Repository</label>
+            <select id="repository_id" name="repository_id">
+              <option value="">-- Use raw repo URL below --</option>
+              {% for repo in repositories %}
+              <option value="{{ repo.id }}">{{ repo.label }}{% if repo.has_default_workflow %} (has default workflow){% endif %}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="form-row">
+            <label for="git_ref">Git Ref (for registered repository, default HEAD)</label>
+            <input id="git_ref" name="git_ref" type="text" value="HEAD" placeholder="HEAD or branch name" />
+          </div>
+
+          <div class="form-row">
+            <label for="repo_url">Or Bare Repo URL (no forge credentials)</label>
+            <input id="repo_url" name="repo_url" type="text" placeholder="https://github.com/org/repo.git" />
+          </div>
+
+          <div class="form-row">
+            <label for="base_commit_sha">Base Commit SHA (required for bare URL; optional override for registered repo)</label>
+            <input id="base_commit_sha" name="base_commit_sha" type="text" placeholder="40- or 64-character hex commit SHA" />
+          </div>
+
+          <div class="form-row">
+            <label for="workflow_id">Saved Workflow (leave blank for repository default)</label>
+            <select id="workflow_id" name="workflow_id">
+              <option value="">-- Repository default / inline YAML --</option>
+              {% for wf in workflows %}
+              <option value="{{ wf.id }}">{{ wf.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="form-row">
+            <label for="prompt">Prompt</label>
+            <textarea id="prompt" name="prompt" rows="6" required placeholder="Describe the task to execute..."></textarea>
+          </div>
+
+          <div class="form-row">
+            <label for="priority">Backlog Priority (used when enqueued to backlog)</label>
+            <select id="priority" name="priority">
+              <option value="normal" selected>Normal</option>
+              <option value="low">Low</option>
+              <option value="high">High</option>
+              <option value="urgent">Urgent</option>
+            </select>
+          </div>
+
+          <div class="form-row">
+            <label>
+              <input type="checkbox" name="enqueue_backlog" value="1" />
+              Enqueue to prioritised backlog (respects repository concurrency limit)
+            </label>
+          </div>
+
+          <div class="form-actions">
+            <button class="btn btn-primary" type="submit">Start Run</button>
+          </div>
+        </form>
+      </section>
+{% endblock %}

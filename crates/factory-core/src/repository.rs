@@ -13,6 +13,10 @@ use uuid::Uuid;
 
 /// Largest page of connections or repositories a list returns.
 pub const MAX_REPOSITORIES_PAGE: u32 = 500;
+/// Default backlog dispatch concurrency limit for a repository.
+pub const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 1;
+/// Hard ceiling for a repository's backlog dispatch concurrency limit.
+pub const MAX_CONCURRENT_RUNS_CAP: u32 = 50;
 
 /// Who may start runs against a repository. Tenant admins and owners always
 /// may.
@@ -68,6 +72,10 @@ pub struct RepositorySettings {
     pub limits: LimitCeiling,
     pub run_access: RunAccess,
     pub workflow_policy: WorkflowPolicy,
+    /// Maximum active runs permitted before backlog dispatch pauses for this
+    /// repository (`1..=50`, default `1`). Manual `POST /v1/runs` may bypass
+    /// this cap, while still counting toward active runs when dispatching.
+    pub max_concurrent_runs: u32,
 }
 
 impl Default for RepositorySettings {
@@ -78,6 +86,7 @@ impl Default for RepositorySettings {
             limits: LimitCeiling::default(),
             run_access: RunAccess::Members,
             workflow_policy: WorkflowPolicy::Any,
+            max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
         }
     }
 }
@@ -92,6 +101,7 @@ pub struct RepositorySettingsPatch {
     pub limits: Option<LimitCeiling>,
     pub run_access: Option<RunAccess>,
     pub workflow_policy: Option<WorkflowPolicy>,
+    pub max_concurrent_runs: Option<u32>,
 }
 
 impl RepositorySettingsPatch {
@@ -103,6 +113,7 @@ impl RepositorySettingsPatch {
             limits,
             run_access,
             workflow_policy,
+            max_concurrent_runs,
         } = self;
         RepositorySettings {
             default_workflow_id: default_workflow_id.unwrap_or(current.default_workflow_id),
@@ -110,6 +121,7 @@ impl RepositorySettingsPatch {
             limits: limits.unwrap_or(current.limits),
             run_access: run_access.unwrap_or(current.run_access),
             workflow_policy: workflow_policy.unwrap_or(current.workflow_policy),
+            max_concurrent_runs: max_concurrent_runs.unwrap_or(current.max_concurrent_runs),
         }
     }
 }

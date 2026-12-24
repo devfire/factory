@@ -7,6 +7,7 @@ mod failures;
 mod identity;
 mod identity_admin;
 mod identity_helpers;
+mod intake;
 mod leases;
 mod llm_bindings;
 mod llm_oauth;

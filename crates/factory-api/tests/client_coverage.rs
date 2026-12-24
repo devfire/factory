@@ -160,6 +160,45 @@ async fn call(c: &FactoryClient, operation: &str) -> bool {
         ),
         "bind_workflow_mcp_server" => drop(c.bind_workflow_mcp_server(id, other, None).await),
         "unbind_workflow_mcp_server" => drop(c.unbind_workflow_mcp_server(id, other).await),
+        "create_work_item" => drop(
+            c.create_work_item(&body(json!({
+                "repository_id": id,
+                "workflow_id": other,
+                "title": "t",
+                "prompt": "p",
+            })))
+            .await,
+        ),
+        "list_work_items" => drop(
+            c.list_work_items(&factory_api::client_intake::ListWorkItemsParams {
+                status: Some(factory_api::dto::WorkItemStatusDto::Queued),
+                repository_id: Some(id),
+                priority: Some(factory_api::dto::WorkPriorityDto::Normal),
+                limit: Some(1),
+            })
+            .await,
+        ),
+        "get_work_item" => drop(c.get_work_item(id).await),
+        "update_work_item" => drop(c.update_work_item(id, &body(json!({}))).await),
+        "cancel_work_item" => drop(c.cancel_work_item(id).await),
+        "retry_work_item" => drop(c.retry_work_item(id).await),
+        "create_intake_rule" => drop(
+            c.create_intake_rule(&body(json!({
+                "name": "r",
+                "repository_id": id,
+                "workflow_id": other,
+                "filter": { "kind": "github_issue_labeled", "label": "factory" },
+            })))
+            .await,
+        ),
+        "list_intake_rules" => drop(c.list_intake_rules(Some(id), Some(1)).await),
+        "get_intake_rule" => drop(c.get_intake_rule(id).await),
+        "update_intake_rule" => drop(c.update_intake_rule(id, &body(json!({}))).await),
+        "delete_intake_rule" => drop(c.delete_intake_rule(id).await),
+        "github_webhook" => drop(
+            c.deliver_github_webhook("del-1", "ping", "sha256=00", b"{}".to_vec())
+                .await,
+        ),
         _ => return false,
     }
     true

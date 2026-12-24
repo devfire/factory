@@ -47,6 +47,9 @@ pub fn test_claimed_task(now: DateTime<Utc>) -> ClaimedTask {
         repository_id: None,
         environment: std::collections::BTreeMap::new(),
         requested_by: "alice".to_owned(),
+        work_item_id: None,
+        origin: None,
+        change_request_url: None,
         base_commit_sha: crate::ids::CommitSha::parse("deadbeef00000000000000000000000000000000")
             .unwrap(),
         prompt: "noop".to_owned(),

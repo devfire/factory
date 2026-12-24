@@ -60,6 +60,9 @@ pub(crate) struct SettingsArgs {
     /// Refuse inline workflows (`true`) or accept them (`false`).
     #[arg(long)]
     saved_workflows_only: Option<bool>,
+    /// Maximum active runs before backlog dispatch pauses (`1..=50`).
+    #[arg(long)]
+    max_concurrent_runs: Option<u32>,
 }
 
 fn parse_env(raw: &str) -> Result<(String, String), String> {
@@ -109,6 +112,7 @@ async fn settings(client: &FactoryClient, args: SettingsArgs) -> Result<UpdateRe
                 WorkflowPolicyDto::Any
             }
         }),
+        max_concurrent_runs: args.max_concurrent_runs,
     })
 }
 
@@ -182,6 +186,7 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
                 limits,
                 run_access,
                 workflow_policy,
+                max_concurrent_runs,
             } = settings(&client, args).await?;
             let request = CreateRepositoryRequest {
                 connection_id: connection,
@@ -191,6 +196,7 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
                 limits,
                 run_access,
                 workflow_policy,
+                max_concurrent_runs,
             };
             print_json(&client.create_repository(&request).await?)
         }
@@ -220,6 +226,7 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
                 && request.limits.is_none()
                 && request.run_access.is_none()
                 && request.workflow_policy.is_none()
+                && request.max_concurrent_runs.is_none()
             {
                 bail!("nothing to update");
             }

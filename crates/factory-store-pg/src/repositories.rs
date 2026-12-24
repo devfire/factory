@@ -20,6 +20,9 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
+use crate::intake::work_item_rows::{
+    cancel_pending_for_connection_tx, cancel_pending_for_repository_tx,
+};
 
 #[derive(FromRow)]
 struct ConnectionRow {
@@ -65,6 +68,7 @@ pub(crate) struct RepositoryRow {
     limits_json: serde_json::Value,
     run_access: String,
     workflow_policy: String,
+    max_concurrent_runs: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     run_users: Vec<Uuid>,
@@ -106,6 +110,13 @@ impl RepositoryRow {
         let environment: BTreeMap<String, String> =
             decode_json(self.environment_json, "environment_json")?;
         let limits: LimitCeiling = decode_json(self.limits_json, "limits_json")?;
+        let max_concurrent_runs = u32::try_from(self.max_concurrent_runs).map_err(|_| {
+            StoreError::Decode {
+                entity: "repository",
+                message: format!("invalid max_concurrent_runs {}", self.max_concurrent_runs),
+                source: None,
+            }
+        })?;
         Ok(Repository {
             id: RepositoryId::from_uuid(self.id),
             connection_id: ForgeConnectionId::from_uuid(self.connection_id),
@@ -119,6 +130,7 @@ impl RepositoryRow {
                 limits,
                 run_access,
                 workflow_policy,
+                max_concurrent_runs,
             },
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -131,7 +143,7 @@ macro_rules! select_repository {
         concat!(
             "SELECT r.id, r.connection_id, r.forge_repository_id, r.owner, r.name, r.clone_url, \
                     r.default_workflow_id, r.environment_json, r.limits_json, r.run_access, \
-                    r.workflow_policy, r.created_at, r.updated_at, \
+                    r.workflow_policy, r.max_concurrent_runs, r.created_at, r.updated_at, \
                     ARRAY(SELECT u.user_id FROM repository_run_users u \
                           WHERE u.tenant_id = r.tenant_id AND u.repository_id = r.id) AS run_users \
              FROM repositories r WHERE r.tenant_id = $1 AND r.archived_at IS NULL ",
@@ -154,6 +166,26 @@ pub(crate) async fn lock_repository_tx(
         .map_err(map_sqlx_err)?
         .ok_or(StoreError::RepositoryNotFound(id))?
         .into_domain()
+}
+
+/// Locks an active repository `FOR NO KEY UPDATE` during backlog dispatch so
+/// concurrent dispatchers serialize on `max_concurrent_runs` without blocking
+/// foreign-key checks from unrelated inserts.
+pub(crate) async fn lock_repository_for_no_key_update_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    id: RepositoryId,
+) -> Result<Option<Repository>, StoreError> {
+    sqlx::query_as::<_, RepositoryRow>(select_repository!(
+        "AND r.id = $2 FOR NO KEY UPDATE OF r"
+    ))
+    .bind(tenant_id)
+    .bind(id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?
+    .map(RepositoryRow::into_domain)
+    .transpose()
 }
 
 /// Writes the settings that live outside the repository row, after checking
@@ -390,6 +422,14 @@ impl RepositoryStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        cancel_pending_for_connection_tx(
+            &mut tx,
+            auth.tenant_id,
+            id.as_uuid(),
+            "forge connection disconnected",
+            now,
+        )
+        .await?;
         tx.commit().await.map_err(map_sqlx_err)
     }
 
@@ -423,12 +463,17 @@ impl RepositoryStore for PgStore {
         if connected.is_none() {
             return Err(StoreError::ForgeConnectionNotFound(*connection_id));
         }
+        let max_concurrent_runs = i32::try_from(settings.max_concurrent_runs).map_err(|_| {
+            StoreError::InvalidRepositoryRequest {
+                reason: "max_concurrent_runs out of range".to_owned(),
+            }
+        })?;
         let inserted = sqlx::query(
             "INSERT INTO repositories \
              (id, tenant_id, connection_id, forge_repository_id, owner, name, clone_url, \
               default_workflow_id, environment_json, limits_json, run_access, workflow_policy, \
-              created_by_user_id, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10, $11, $12, $13, $13)",
+              max_concurrent_runs, created_by_user_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10, $11, $12, $13, $14, $14)",
         )
         .bind(id.as_uuid())
         .bind(auth.tenant_id)
@@ -441,6 +486,7 @@ impl RepositoryStore for PgStore {
         .bind(encode_json(&settings.limits)?)
         .bind(settings.run_access.mode_str())
         .bind(settings.workflow_policy.as_str())
+        .bind(max_concurrent_runs)
         .bind(auth.user_id)
         .bind(now)
         .execute(&mut *tx)
@@ -525,16 +571,23 @@ impl RepositoryStore for PgStore {
         let current = lock_repository_tx(&mut tx, auth.tenant_id, id).await?;
         let settings = patch.apply(current.settings);
         write_references_tx(&mut tx, auth.tenant_id, id.as_uuid(), &settings).await?;
+        let max_concurrent_runs = i32::try_from(settings.max_concurrent_runs).map_err(|_| {
+            StoreError::InvalidRepositoryRequest {
+                reason: "max_concurrent_runs out of range".to_owned(),
+            }
+        })?;
         sqlx::query(
             "UPDATE repositories SET default_workflow_id = $1, environment_json = $2, \
-                    limits_json = $3, run_access = $4, workflow_policy = $5, updated_at = $6 \
-             WHERE tenant_id = $7 AND id = $8",
+                    limits_json = $3, run_access = $4, workflow_policy = $5, \
+                    max_concurrent_runs = $6, updated_at = $7 \
+             WHERE tenant_id = $8 AND id = $9",
         )
         .bind(settings.default_workflow_id.map(|w| w.as_uuid()))
         .bind(encode_json(&settings.environment)?)
         .bind(encode_json(&settings.limits)?)
         .bind(settings.run_access.mode_str())
         .bind(settings.workflow_policy.as_str())
+        .bind(max_concurrent_runs)
         .bind(now)
         .bind(auth.tenant_id)
         .bind(id.as_uuid())
@@ -553,6 +606,7 @@ impl RepositoryStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         auth.require_admin("removing repositories")?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let updated = sqlx::query(
             "UPDATE repositories SET archived_at = $1, updated_at = $1 \
              WHERE tenant_id = $2 AND id = $3 AND archived_at IS NULL",
@@ -560,13 +614,15 @@ impl RepositoryStore for PgStore {
         .bind(now)
         .bind(auth.tenant_id)
         .bind(id.as_uuid())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
         if updated.rows_affected() == 0 {
             return Err(StoreError::RepositoryNotFound(id));
         }
-        Ok(())
+        cancel_pending_for_repository_tx(&mut tx, auth.tenant_id, id, "repository archived", now)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_err)
     }
 
     async fn repository_grant(

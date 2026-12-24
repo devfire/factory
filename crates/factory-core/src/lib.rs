@@ -63,6 +63,7 @@ pub mod identity_admin;
 #[cfg(any(test, feature = "test-support"))]
 pub mod identity_memory;
 pub mod ids;
+pub mod intake;
 pub mod llm_bedrock;
 pub mod llm_crypto;
 pub mod llm_enrollment;

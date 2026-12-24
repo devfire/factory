@@ -118,6 +118,27 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
+        // Persist change_request_url only when this step produced a non-empty URL
+        // (`COALESCE` ensures subsequent tasks after `git_publish` never erase it).
+        let published_cr_url = transition
+            .output_json
+            .get("change_request_url")
+            .and_then(serde_json::Value::as_str)
+            .filter(|url| !url.trim().is_empty());
+        if let Some(cr_url) = published_cr_url {
+            sqlx::query(
+                "UPDATE workflow_runs \
+                 SET change_request_url = COALESCE($1, change_request_url), updated_at = $2 \
+                 WHERE id = $3",
+            )
+            .bind(cr_url)
+            .bind(now)
+            .bind(run_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
         push_event_tx(
             &mut tx,
             run_id,

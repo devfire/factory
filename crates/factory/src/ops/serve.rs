@@ -10,13 +10,15 @@ use chrono::{DateTime, Utc};
 use factory_api::auth::LoginAllowlist;
 use factory_api::github::GithubProvider;
 use factory_api::mcp_engine::McpOAuth;
+use factory_api::services::backlog_dispatcher::BacklogDispatcher;
+use factory_api::services::status_reporter::StatusReporter;
 use factory_api::services::stream::StreamHub;
 use factory_api::{
     ApiConfig, ApiState, IpCidr, ReadinessCheck, build_router, serve_with_graceful_shutdown,
 };
 use factory_core::error::StoreError;
 use factory_core::events::EventBus;
-use factory_core::forge::ForgeConnectApi;
+use factory_core::forge::{ForgeConnectApi, ForgeIssueApi};
 use factory_core::identity::{
     AuthenticatedIdentity, IdentityError, IdentityProvider, IdentityStore, ProviderKind,
 };
@@ -216,7 +218,7 @@ fn resolve_identity(
     Ok((identity_provider, allowlist, github_configured))
 }
 
-#[allow(clippy::too_many_lines)] // One flat state assembly.
+#[allow(clippy::too_many_lines, clippy::type_complexity)] // One flat state assembly.
 fn build_http_router(
     opts: &ServeArgs,
     store: Arc<PgStore>,
@@ -224,7 +226,12 @@ fn build_http_router(
     clock: Arc<SystemClock>,
     draining: Arc<AtomicBool>,
     cancel: CancellationToken,
-) -> Result<axum::Router> {
+) -> Result<(
+    axum::Router,
+    Option<Arc<dyn ForgeConnectApi>>,
+    Option<Arc<dyn ForgeIssueApi>>,
+    Option<url::Url>,
+)> {
     let (identity_provider, allowlist, github_configured) = resolve_identity(opts)?;
     if !opts.bind.ip().is_loopback() {
         warn!(bind = %opts.bind, "binding plaintext HTTP server to non-loopback; terminate TLS in front");
@@ -283,6 +290,10 @@ fn build_http_router(
             .local_login
             .then(|| local_auth::normalize_username(&opts.local_username))
             .flatten(),
+        github_webhook_secret: opts
+            .github_app_webhook_secret
+            .clone()
+            .filter(|s| !s.expose_secret().trim().is_empty()),
         ..ApiConfig::default()
     };
     let secret_sealer = match (
@@ -303,6 +314,8 @@ fn build_http_router(
     }
     let llm_enrollments = llm_enrollments()?;
     let mcp_oauth = configure_mcp_oauth(opts, store.clone())?;
+    let (forge, forge_issues) = connect_github_app()?;
+    let public_base_url = config.public_base_url.clone();
     let state = ApiState {
         run_control: store.clone(),
         run_store: store.clone(),
@@ -317,7 +330,13 @@ fn build_http_router(
         allowlist,
         workflow_store: store.clone(),
         repository_store: store.clone(),
-        forge: connect_github_app()?,
+        work_item_store: store.clone(),
+        intake_rule_store: store.clone(),
+        webhook_store: store.clone(),
+        status_outbox_store: store.clone(),
+        forge: forge.clone(),
+        forge_issues: forge_issues.clone(),
+        webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: store.clone(),
         clock,
         readiness: Arc::new(PgStoreReadiness(store)),
@@ -325,9 +344,11 @@ fn build_http_router(
         streams: StreamHub::new(event_bus, cancel),
         draining,
     };
-    Ok(factory_web::mount_web_and_metrics(
-        build_router(state.clone()),
-        state,
+    Ok((
+        factory_web::mount_web_and_metrics(build_router(state.clone()), state),
+        forge,
+        forge_issues,
+        public_base_url,
     ))
 }
 
@@ -359,11 +380,16 @@ fn configure_mcp_oauth(opts: &ServeArgs, store: Arc<PgStore>) -> Result<McpOAuth
     McpOAuth::new(store, mcp_config).context("invalid MCP OAuth HTTP client configuration")
 }
 
+type ConnectedForge = (
+    Option<Arc<dyn ForgeConnectApi>>,
+    Option<Arc<dyn ForgeIssueApi>>,
+);
+
 /// The GitHub App as the server uses it: connecting installations needs its
 /// OAuth client, so a configuration without one is an error here.
-fn connect_github_app() -> Result<Option<Arc<dyn ForgeConnectApi>>> {
+fn connect_github_app() -> Result<ConnectedForge> {
     let Some(app) = super::worker::configure_github_app()? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if !app.can_connect() {
         anyhow::bail!(
@@ -371,7 +397,9 @@ fn connect_github_app() -> Result<Option<Arc<dyn ForgeConnectApi>>> {
              to verify who connects a GitHub App installation"
         );
     }
-    Ok(Some(app))
+    let connect: Arc<dyn ForgeConnectApi> = app.clone();
+    let issues: Arc<dyn ForgeIssueApi> = app;
+    Ok((Some(connect), Some(issues)))
 }
 
 /// `--allow-local-repos` is a deployment-trusted escape hatch: with more
@@ -400,12 +428,45 @@ async fn warn_if_local_repos_multi_tenant(store: &PgStore, allow_local_repos: bo
 pub(super) struct PreparedHttpServer {
     pub(super) store: Arc<PgStore>,
     pub(super) clock: Arc<SystemClock>,
+    pub(super) forge: Option<Arc<dyn ForgeConnectApi>>,
+    pub(super) forge_issues: Option<Arc<dyn ForgeIssueApi>>,
+    pub(super) public_base_url: Option<url::Url>,
     pub(super) draining: Arc<AtomicBool>,
     pub(super) drain_timeout: Duration,
     pub(super) cancel: CancellationToken,
     pub(super) router: axum::Router,
     pub(super) listener: TcpListener,
     pub(super) metrics: MetricsListener,
+}
+
+impl PreparedHttpServer {
+    /// Spawns control-plane background loops (backlog dispatcher, status
+    /// reporter, and later scheduler) managed under one [`tokio::task::JoinSet`].
+    pub(super) fn spawn_background_loops(&self) -> tokio::task::JoinSet<()> {
+        let mut loops = tokio::task::JoinSet::new();
+        let dispatcher = BacklogDispatcher::new(
+            Arc::clone(&self.store) as Arc<dyn factory_core::intake::WorkItemStore>,
+            Arc::clone(&self.store) as Arc<dyn factory_core::repository::RepositoryStore>,
+            self.forge.clone(),
+            Arc::clone(&self.clock) as Arc<dyn factory_core::ports::Clock>,
+        );
+        let cancel = self.cancel.clone();
+        loops.spawn(async move {
+            dispatcher.run_until_cancelled(cancel).await;
+        });
+        let reporter = StatusReporter::new(
+            Arc::clone(&self.store) as Arc<dyn factory_core::intake::StatusOutboxStore>,
+            Arc::clone(&self.store) as Arc<dyn factory_core::intake::WebhookDeliveryStore>,
+            self.forge_issues.clone(),
+            self.public_base_url.clone(),
+            Arc::clone(&self.clock) as Arc<dyn factory_core::ports::Clock>,
+        );
+        let cancel_rep = self.cancel.clone();
+        loops.spawn(async move {
+            reporter.run_until_cancelled(cancel_rep).await;
+        });
+        loops
+    }
 }
 
 pub(super) async fn prepare_http_server(
@@ -429,7 +490,7 @@ pub(super) async fn prepare_http_server(
     let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
         .await
         .context("failed to start PostgreSQL event listener")?;
-    let router = build_http_router(
+    let (router, forge, forge_issues, public_base_url) = build_http_router(
         opts,
         Arc::clone(&store),
         event_bus,
@@ -444,6 +505,9 @@ pub(super) async fn prepare_http_server(
     Ok(PreparedHttpServer {
         store,
         clock,
+        forge,
+        forge_issues,
+        public_base_url,
         draining,
         drain_timeout,
         cancel,
@@ -463,6 +527,7 @@ pub(crate) async fn run_serve(
         .listener
         .local_addr()
         .context("failed to read the server address")?;
+    let mut bg_loops = srv.spawn_background_loops();
     let metrics_server = srv.metrics.start(srv.store, srv.clock)?;
     info!(%bind, "starting factory control-plane HTTP API & Web UI server");
     let served = serve_with_graceful_shutdown(
@@ -470,9 +535,15 @@ pub(crate) async fn run_serve(
         srv.router,
         srv.draining,
         srv.drain_timeout,
-        srv.cancel,
+        srv.cancel.clone(),
     )
     .await;
+    srv.cancel.cancel();
+    while let Some(res) = bg_loops.join_next().await {
+        if let Err(err) = res {
+            error!(error = %err, "control-plane background loop panicked");
+        }
+    }
     metrics_server.shutdown().await;
     served.context("control-plane HTTP server exited with error")
 }

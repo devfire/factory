@@ -8,6 +8,7 @@ pub mod auth;
 pub mod health;
 pub mod identity;
 pub mod identity_admin;
+pub mod intake_rules;
 pub mod llm_enroll;
 pub mod llm_providers;
 pub mod mcp_oauth;
@@ -16,6 +17,8 @@ pub mod repositories;
 pub mod runs;
 pub mod skills;
 pub mod task_logs;
+pub mod webhooks_github;
+pub mod work_items;
 pub mod workflow_revisions;
 pub mod workflows;
 

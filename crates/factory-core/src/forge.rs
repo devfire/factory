@@ -45,6 +45,8 @@ pub enum TokenScope {
     Push,
     /// Push refs and open pull requests.
     ChangeRequest,
+    /// Read and write issue comments (status reporting).
+    IssueComment,
 }
 
 /// Whether an installation belongs to a user or an organization account.
@@ -112,6 +114,98 @@ impl Default for CommitAuthor {
 pub fn attribution_trailer(requested_by: &str, run_id: RunId) -> String {
     let login: String = requested_by.chars().filter(|c| !c.is_control()).collect();
     format!("Requested-by: {login}\nFactory-Run: {run_id}")
+}
+
+/// UTF-8 char-boundary-safe truncation to at most `max_chars` scalar values.
+#[must_use]
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars > 3 {
+        let head: String = truncated.chars().take(max_chars - 3).collect();
+        format!("{head}...")
+    } else {
+        truncated
+    }
+}
+
+/// Neutralizes untrusted forge text (issue titles, LLM decline reasons) so
+/// posting it into a GitHub PR body or issue comment cannot trigger accidental
+/// `@mentions`, markdown image tracking beacons `![...](...)`, or GitHub
+/// auto-close/cross-reference links (`#N`, `owner/repo#N`, `GH-N`, or issue
+/// URLs).
+#[must_use]
+pub fn neutralize_forge_text(text: &str) -> String {
+    // 1. Strip control characters except newline and tab.
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    // 2. Defang markdown image embeds `![...](...)` -> `[image: ...](...)`.
+    let no_images = cleaned.replace("![", "[image: ");
+    // 3. Defang GitHub issue/PR URLs so they cannot auto-close or cross-link.
+    let no_gh_urls = no_images
+        .replace("/issues/", "/\u{200B}issues/")
+        .replace("/pull/", "/\u{200B}pull/");
+    // 4. Single-pass scan for `@mention`, `#123` (covers `owner/repo#123` too),
+    //    and `GH-123` / `gh-123`.
+    let bytes = no_gh_urls.as_bytes();
+    let mut out = String::with_capacity(no_gh_urls.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = no_gh_urls[i..].chars().next().unwrap_or('\0');
+        let clen = ch.len_utf8();
+        let prev_is_word = i > 0
+            && no_gh_urls[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+        let next_byte = bytes.get(i + clen).copied();
+        if ch == '@' && !prev_is_word && next_byte.is_some_and(|b| b.is_ascii_alphanumeric()) {
+            out.push('@');
+            out.push('\u{200B}');
+            i += clen;
+            continue;
+        }
+        if ch == '#' && next_byte.is_some_and(|b| b.is_ascii_digit()) {
+            out.push('#');
+            out.push('\u{200B}');
+            i += clen;
+            continue;
+        }
+        if !prev_is_word
+            && (ch == 'G' || ch == 'g')
+            && let Some(&h_byte) = bytes.get(i + 1).filter(|b| matches!(b, b'H' | b'h'))
+            && bytes.get(i + 2) == Some(&b'-')
+            && bytes.get(i + 3).is_some_and(u8::is_ascii_digit)
+        {
+            out.push(ch);
+            out.push(char::from(h_byte));
+            out.push('-');
+            out.push('\u{200B}');
+            i += 3;
+            continue;
+        }
+        out.push(ch);
+        i += clen;
+    }
+    out
+}
+
+/// Produces the automatic change-request linking trailer (`Closes #<n>` for
+/// same-repository GitHub issues, or `Refs: <https://...>` for external links).
+#[must_use]
+pub fn change_request_link_trailer(origin: &crate::intake::RunWorkOrigin) -> Option<String> {
+    if origin.same_repository_issue
+        && let Some(number) = origin.external_issue_number
+    {
+        return Some(format!("Closes #{number}"));
+    }
+    origin
+        .external_url
+        .as_deref()
+        .filter(|raw| Url::parse(raw).is_ok_and(|u| u.scheme() == "https"))
+        .map(|url| format!("Refs: {url}"))
 }
 
 /// Bounded inputs for a host-side change-request creation.
@@ -262,6 +356,9 @@ pub trait ForgeConnectApi: fmt::Debug + Send + Sync + 'static {
     /// Forge host the App lives on (e.g. `github.com`).
     fn host(&self) -> &str;
 
+    /// GitHub App slug (used to match `@<slug>` comment mentions).
+    fn app_slug(&self) -> &str;
+
     /// Where a person authorizes the App so their rights can be checked.
     fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url;
 
@@ -293,6 +390,33 @@ pub trait ForgeConnectApi: fmt::Debug + Send + Sync + 'static {
         grant: &RepositoryGrant,
         reference: &str,
     ) -> Result<CommitSha, ForgeError>;
+}
+
+/// Server-side port for forge issue comments and live collaborator permission
+/// checks (issue #146 Phase 2).
+#[async_trait]
+pub trait ForgeIssueApi: fmt::Debug + Send + Sync + 'static {
+    /// Creates or updates the single Factory status comment for `work_item_id`
+    /// on `issue_number`, adopting an existing marker comment ONLY when
+    /// authored by this GitHub App. Returns the comment's numeric GitHub ID.
+    async fn upsert_issue_comment(
+        &self,
+        grant: &RepositoryGrant,
+        issue_number: u64,
+        work_item_id: crate::ids::WorkItemId,
+        existing_comment_id: Option<i64>,
+        body: &str,
+    ) -> Result<i64, ForgeError>;
+
+    /// Verifies live repository collaborator write permission
+    /// (`admin | maintain | write`) for `username` on `grant`'s repository.
+    /// Used on webhook triggers so users removed from a GitHub org between
+    /// Factory logins cannot trigger runs on public repositories.
+    async fn sender_has_repo_write_access(
+        &self,
+        grant: &RepositoryGrant,
+        username: &str,
+    ) -> Result<bool, ForgeError>;
 }
 
 /// Replace every occurrence of `secret` in `text` (git errors notoriously

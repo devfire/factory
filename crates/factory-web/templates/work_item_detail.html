@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Work Item {{ item.display_id }}{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">{{ item.title }}</h1>
+          <span class="status-pill status-{{ item.status_class }}"><span class="status-dot"></span>{{ item.status }}</span>
+        </div>
+        <div class="topbar-actions">
+          <a class="btn" href="/ui/work-items">Back to Backlog</a>
+          {% if let Some(run_id) = item.run_id %}
+          <a class="btn btn-primary" href="/ui/runs/{{ run_id }}">Open Run</a>
+          {% endif %}
+        </div>
+      </header>
+
+      <section class="table-card" aria-label="Work item details">
+        <dl>
+          <dt>ID</dt><dd>{{ item.id }}</dd>
+          <dt>Source</dt><dd>{{ item.source_kind }}</dd>
+          <dt>Requested by</dt><dd>{{ item.requested_by }}</dd>
+          <dt>Target Ref</dt><dd>{{ target_ref }}</dd>
+          <dt>Priority</dt><dd>{{ item.priority }}</dd>
+          <dt>Dispatch Attempts</dt><dd>{{ dispatch_attempts }}</dd>
+          {% if let Some(url) = item.external_url %}
+          <dt>External Link</dt><dd><a href="{{ url }}" rel="noopener noreferrer">{{ url }}</a></dd>
+          {% endif %}
+          {% if let Some(detail) = status_detail %}
+          <dt>Status Detail</dt><dd>{{ detail }}</dd>
+          {% endif %}
+          {% if let Some(reason) = decline_reason %}
+          <dt>Decline Reason</dt><dd>{{ reason }}</dd>
+          {% endif %}
+        </dl>
+
+        <h3>Prompt</h3>
+        <pre>{{ prompt }}</pre>
+
+        <form method="post" action="/ui/work-items/{{ item.id }}/priority" style="display:inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <select name="priority" aria-label="Priority">
+            <option value="low" {% if item.priority == "low" %}selected{% endif %}>low</option>
+            <option value="normal" {% if item.priority == "normal" %}selected{% endif %}>normal</option>
+            <option value="high" {% if item.priority == "high" %}selected{% endif %}>high</option>
+            <option value="urgent" {% if item.priority == "urgent" %}selected{% endif %}>urgent</option>
+          </select>
+          <button class="btn" type="submit">Update Priority</button>
+        </form>
+
+        {% if item.cancellable %}
+        <form method="post" action="/ui/work-items/{{ item.id }}/cancel" style="display:inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <button class="btn" type="submit">Cancel</button>
+        </form>
+        {% endif %}
+        {% if item.retryable %}
+        <form method="post" action="/ui/work-items/{{ item.id }}/retry" style="display:inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <button class="btn" type="submit">Retry</button>
+        </form>
+        {% endif %}
+      </section>
+{% endblock %}

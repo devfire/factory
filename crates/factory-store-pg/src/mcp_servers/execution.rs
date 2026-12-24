@@ -237,7 +237,8 @@ fn collect_refs(workflow: &WorkflowDef) -> Vec<(String, Option<Vec<String>>)> {
 }
 
 pub(crate) struct RunMcpSnapshotParams<'a> {
-    pub auth: &'a AuthContext,
+    pub tenant_id: Uuid,
+    pub caller: Option<&'a AuthContext>,
     pub workflow_id: Option<Uuid>,
     pub workflow: &'a WorkflowDef,
     pub run_id: Uuid,
@@ -253,7 +254,8 @@ impl PgStore {
         params: &RunMcpSnapshotParams<'_>,
     ) -> Result<(), StoreError> {
         let RunMcpSnapshotParams {
-            auth,
+            tenant_id,
+            caller,
             workflow_id,
             workflow,
             run_id,
@@ -267,7 +269,15 @@ impl PgStore {
         }
         // Inline attachments (and any explicit ids on saved runs) are admin-gated.
         if !mcp_server_ids.is_empty() || !is_saved {
-            auth.require_admin("attaching MCP servers to inline runs")?;
+            match caller {
+                Some(auth) => auth.require_admin("attaching MCP servers to inline runs")?,
+                None => {
+                    return Err(StoreError::Forbidden {
+                        reason: "system-originated runs cannot attach inline MCP servers"
+                            .to_owned(),
+                    });
+                }
+            }
         }
         let bound_rows = match workflow_id {
             Some(wf_id) if !refs.is_empty() => {
@@ -275,7 +285,7 @@ impl PgStore {
                     "SELECT s.id AS mcp_server_id, s.name, s.transport, s.endpoint_url, s.auth_mode, s.secret_encrypted IS NOT NULL AS has_secret, s.enabled, s.connected_by_user_id, s.oauth_config_json, b.allowed_tools_json \
                      FROM workflow_mcp_servers b JOIN mcp_servers s ON s.tenant_id=b.tenant_id AND s.id=b.mcp_server_id \
                      WHERE b.tenant_id=$1 AND b.workflow_id=$2 FOR SHARE OF s")
-                    .bind(auth.tenant_id).bind(wf_id).fetch_all(&mut **tx).await.map_err(map_sqlx_err)?
+                    .bind(tenant_id).bind(wf_id).fetch_all(&mut **tx).await.map_err(map_sqlx_err)?
             }
             Some(_) | None => Vec::new(),
         };
@@ -319,7 +329,7 @@ impl PgStore {
             sqlx::query_as::<_, BoundRow>(
                 "SELECT s.id AS mcp_server_id, s.name, s.transport, s.endpoint_url, s.auth_mode, s.secret_encrypted IS NOT NULL AS has_secret, s.enabled, s.connected_by_user_id, s.oauth_config_json, NULL::jsonb AS allowed_tools_json \
                  FROM mcp_servers s WHERE s.tenant_id=$1 AND s.id = ANY($2) FOR SHARE OF s")
-                .bind(auth.tenant_id).bind(mcp_server_ids).fetch_all(&mut **tx).await.map_err(map_sqlx_err)?
+                .bind(tenant_id).bind(mcp_server_ids).fetch_all(&mut **tx).await.map_err(map_sqlx_err)?
         };
         for id in mcp_server_ids {
             let Some(row) = attached_rows.iter().find(|r| &r.mcp_server_id == id) else {
@@ -341,7 +351,7 @@ impl PgStore {
             });
         }
         for s in &snapshots {
-            s.insert_snapshot(tx, auth.tenant_id, run_id, now).await?;
+            s.insert_snapshot(tx, tenant_id, run_id, now).await?;
         }
         Ok(())
     }

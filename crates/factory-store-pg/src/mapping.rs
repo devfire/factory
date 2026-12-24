@@ -4,8 +4,9 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{
     ApprovalId, ArtifactId, CommitSha, LeaseEpoch, RelativeArtifactPath, RepositoryId, RevisionId,
-    RunId, Sha256Hex, StateName, TaskId, WorkerId, WorkflowId,
+    RunId, Sha256Hex, StateName, TaskId, WorkItemId, WorkerId, WorkflowId,
 };
+use factory_core::intake::RunWorkOrigin;
 use factory_core::model::{
     ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, CostUsd,
     IdempotencyPolicy, RunEvent, RunLimits, RunStatus, RunSummary, TaskStatus, WorkflowRun,
@@ -135,6 +136,9 @@ pub(crate) struct RunRow {
     repository_id: Option<Uuid>,
     environment_json: serde_json::Value,
     requested_by: String,
+    work_item_id: Option<Uuid>,
+    source_issue_json: Option<serde_json::Value>,
+    change_request_url: Option<String>,
     base_commit_sha: String,
     prompt: String,
     verify_command_json: serde_json::Value,
@@ -199,6 +203,18 @@ impl RunRow {
                 }
             })?,
             requested_by: r.requested_by,
+            work_item_id: r.work_item_id.map(WorkItemId::from_uuid),
+            origin: r
+                .source_issue_json
+                .map(|val| {
+                    serde_json::from_value::<RunWorkOrigin>(val).map_err(|e| StoreError::Decode {
+                        entity: "workflow_run",
+                        message: format!("invalid source_issue_json: {e}"),
+                        source: Some(Box::new(e)),
+                    })
+                })
+                .transpose()?,
+            change_request_url: r.change_request_url,
             base_commit_sha: CommitSha::parse(&r.base_commit_sha)?,
             prompt: r.prompt,
             verify_command,

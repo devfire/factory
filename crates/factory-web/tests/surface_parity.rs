@@ -136,7 +136,13 @@ fn app(store: &Arc<PgStore>) -> Router {
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         repository_store: store.clone(),
+        work_item_store: store.clone(),
+        intake_rule_store: store.clone(),
+        webhook_store: store.clone(),
+        status_outbox_store: store.clone(),
         forge: None,
+        forge_issues: None,
+        webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),
@@ -943,6 +949,47 @@ async fn successful_operations_match(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(approved(), 2);
+
+    // Phase 1 Web UI run-start & work-item parity checks:
+    // Local file path / loopback rejected with 422; backlog mode rejects inline YAML with 422.
+    problem(
+        &router,
+        ui_form(
+            &admin,
+            "/ui/runs",
+            &format!(
+                "mode=run&repo_url={}&base_commit_sha={}&prompt=hi&workflow_id={}",
+                encode("/etc/passwd"),
+                "a".repeat(40),
+                f.workflow
+            ),
+        ),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    problem(
+        &router,
+        ui_form(
+            &admin,
+            "/ui/runs",
+            &format!(
+                "enqueue_backlog=1&repository_id={}&prompt=hi&workflow_yaml={}",
+                Uuid::new_v4(),
+                encode(YAML)
+            ),
+        ),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    // Cross-tenant work item fetch returns 404 on both /v1 and /ui.
+    let missing_item = Uuid::new_v4();
+    both(
+        &router,
+        StatusCode::NOT_FOUND,
+        v1(&admin, Method::GET, &format!("/v1/work-items/{missing_item}"), None),
+        ui_get(&admin, &format!("/ui/work-items/{missing_item}")),
+    )
+    .await;
 
     let mcp = &f.mcp;
     for action in ["clear-oauth", "delete"] {

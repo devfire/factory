@@ -1,6 +1,7 @@
 use crate::forge::{ChangeRequestInput, RepositoryGrant};
 use crate::ids::CommitSha;
 use crate::ids::{ExternalExecutionId, RelativeArtifactPath, RunId, TaskId};
+use crate::intake::RunWorkOrigin;
 use crate::llm_enrollment::{CredentialMaterial, LlmProviderKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,6 +65,8 @@ pub struct HarnessRequest {
     pub repository: Option<RepositoryGrant>,
     /// Login of the user who started the run, for commit attribution.
     pub requested_by: String,
+    /// Originating work item metadata, if the run came from the intake backlog.
+    pub work_origin: Option<RunWorkOrigin>,
     /// Commit the workspace is checked out at.
     pub input_commit: CommitSha,
     /// Ref to fetch so `input_commit` is present; never checked out itself.

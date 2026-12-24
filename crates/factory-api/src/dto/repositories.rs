@@ -7,8 +7,8 @@ use factory_core::forge::ForgeAccountType;
 use factory_core::ids::{ForgeConnectionId, WorkflowId};
 use factory_core::model::{CostUsd, LimitCeiling, RunLimits};
 use factory_core::repository::{
-    ForgeConnection, Repository, RepositorySettings, RepositorySettingsPatch, RunAccess,
-    WorkflowPolicy,
+    ForgeConnection, MAX_CONCURRENT_RUNS_CAP, Repository, RepositorySettings,
+    RepositorySettingsPatch, RunAccess, WorkflowPolicy,
 };
 use factory_dsl::{MAX_ENV_VARS, is_valid_env_name, is_valid_env_value};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -178,6 +178,10 @@ pub struct CreateRepositoryRequest {
     pub run_access: Option<RunAccessDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_policy: Option<WorkflowPolicyDto>,
+    /// Maximum active runs before backlog dispatch pauses (`1..=50`, default `1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1, maximum = 50)]
+    pub max_concurrent_runs: Option<u32>,
 }
 
 // Outer `None`: field omitted. `Some(None)`: explicit `null`.
@@ -214,6 +218,10 @@ pub struct UpdateRepositoryRequest {
     pub run_access: Option<RunAccessDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_policy: Option<WorkflowPolicyDto>,
+    /// Maximum active runs before backlog dispatch pauses (`1..=50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1, maximum = 50)]
+    pub max_concurrent_runs: Option<u32>,
 }
 
 fn validate_environment(
@@ -232,7 +240,7 @@ fn validate_environment(
 }
 
 /// Checks a ceiling against the same bounds as a run's own limits.
-fn validate_ceiling(dto: &RunLimitsApiDto) -> Result<LimitCeiling, ValidationError> {
+pub(crate) fn validate_ceiling(dto: &RunLimitsApiDto) -> Result<LimitCeiling, ValidationError> {
     let RunLimitsApiDto {
         max_transitions,
         max_agent_invocations,
@@ -316,13 +324,22 @@ impl UpdateRepositoryRequest {
             limits,
             run_access: access,
             workflow_policy: policy,
+            max_concurrent_runs,
         } = self;
+        if let Some(cap) = max_concurrent_runs
+            && !(1..=MAX_CONCURRENT_RUNS_CAP).contains(&cap)
+        {
+            return Err(ValidationError::Invalid(format!(
+                "max_concurrent_runs must be in 1..={MAX_CONCURRENT_RUNS_CAP}"
+            )));
+        }
         Ok(RepositorySettingsPatch {
             default_workflow_id: default_workflow_id.map(|id| id.map(WorkflowId::from_uuid)),
             environment: environment.map(validate_environment).transpose()?,
             limits: limits.as_ref().map(validate_ceiling).transpose()?,
             run_access: access.map(run_access).transpose()?,
             workflow_policy: policy.map(workflow_policy),
+            max_concurrent_runs,
         })
     }
 }
@@ -343,6 +360,7 @@ impl CreateRepositoryRequest {
             limits: self.limits,
             run_access: self.run_access,
             workflow_policy: self.workflow_policy,
+            max_concurrent_runs: self.max_concurrent_runs,
         };
         Ok((
             ForgeConnectionId::from_uuid(self.connection_id),
@@ -366,6 +384,7 @@ pub struct RepositoryResponse {
     pub limits: RunLimitsApiDto,
     pub run_access: RunAccessDto,
     pub workflow_policy: WorkflowPolicyDto,
+    pub max_concurrent_runs: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -389,6 +408,7 @@ impl From<Repository> for RepositoryResponse {
             limits,
             run_access,
             workflow_policy,
+            max_concurrent_runs,
         } = settings;
         Self {
             id: id.as_uuid(),
@@ -415,6 +435,7 @@ impl From<Repository> for RepositoryResponse {
                 WorkflowPolicy::Any => WorkflowPolicyDto::Any,
                 WorkflowPolicy::SavedOnly => WorkflowPolicyDto::SavedOnly,
             },
+            max_concurrent_runs,
             created_at,
             updated_at,
         }

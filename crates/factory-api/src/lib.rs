@@ -4,6 +4,7 @@ pub mod client;
 pub mod client_auth;
 mod client_health;
 mod client_identity;
+pub mod client_intake;
 mod client_llm;
 mod client_logs;
 mod client_mcp;
@@ -17,6 +18,7 @@ pub mod error;
 pub mod forge_connect;
 pub mod github;
 pub mod handlers;
+mod intake_routes;
 pub mod llm_connect;
 pub mod llm_openrouter;
 mod local_auth_routes;
@@ -28,6 +30,8 @@ pub mod openapi;
 pub mod origin;
 pub mod pkce;
 pub mod services;
+mod webhook_routes;
+pub mod webhook_verify;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -43,8 +47,11 @@ use axum::http::header;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
-use factory_core::forge::ForgeConnectApi;
+use factory_core::forge::{ForgeConnectApi, ForgeIssueApi};
 use factory_core::identity::{IdentityProvider, IdentityStore};
+use factory_core::intake::{
+    IntakeRuleStore, StatusOutboxStore, WebhookDeliveryStore, WorkItemStore,
+};
 use factory_core::llm_crypto::SecretEncryption;
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
 use factory_core::ports::{
@@ -229,6 +236,10 @@ pub struct ApiConfig {
     /// Attempt budget of the password routes and the browser sign-in; clones
     /// share it. Use [`Self::login_rate_limiter`].
     pub login_limiter: LoginRateLimiter,
+    /// Shared HMAC-SHA256 secret verifying inbound GitHub App webhooks
+    /// (`FACTORY_GITHUB_APP_WEBHOOK_SECRET`). Lives strictly on `serve`, never
+    /// on workers. `None` causes `/webhooks/github` to fail closed with `401`.
+    pub github_webhook_secret: Option<secrecy::SecretString>,
 }
 
 impl ApiConfig {
@@ -254,6 +265,7 @@ impl Default for ApiConfig {
             github_login_enabled: true,
             local_operator: None,
             login_limiter: LoginRateLimiter::new(LOGIN_ATTEMPTS_PER_MINUTE, Vec::new()),
+            github_webhook_secret: None,
         }
     }
 }
@@ -271,9 +283,17 @@ pub struct ApiState {
     pub allowlist: Arc<LoginAllowlist>,
     pub workflow_store: Arc<dyn WorkflowStore>,
     pub repository_store: Arc<dyn RepositoryStore>,
+    pub work_item_store: Arc<dyn WorkItemStore>,
+    pub intake_rule_store: Arc<dyn IntakeRuleStore>,
+    pub webhook_store: Arc<dyn WebhookDeliveryStore>,
+    pub status_outbox_store: Arc<dyn StatusOutboxStore>,
     /// The deployment's GitHub App; `None` when unconfigured, in which case
     /// connecting and registering answer `503`.
     pub forge: Option<Arc<dyn ForgeConnectApi>>,
+    /// GitHub App issue-comment and live collaborator-permission adapter.
+    pub forge_issues: Option<Arc<dyn ForgeIssueApi>>,
+    /// Per-sender webhook trigger rate limiter shared across requests.
+    pub webhook_limiter: webhook_verify::WebhookTriggerRateLimiter,
     pub skill_store: Arc<dyn SkillStore>,
     pub llm_provider_store: Arc<dyn LlmProviderStore>,
     pub mcp_store: Arc<dyn factory_core::mcp::McpAdminStore>,
@@ -431,7 +451,10 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
     let (password_router, password_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(identity_admin::change_password))
         .split_for_parts();
-    let v1_router = v1_router.merge(local_auth_routes::rate_limited(&state, password_router));
+    let (intake_router, intake_openapi) = intake_routes::router();
+    let v1_router = v1_router
+        .merge(intake_router)
+        .merge(local_auth_routes::rate_limited(&state, password_router));
     let (local_token_router, local_token_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(identity_admin::local_token))
         .split_for_parts();
@@ -448,23 +471,28 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(health::openapi_yaml))
         .routes(routes!(health::openapi_json))
         .split_for_parts();
+    let (webhook_router, webhook_openapi) = webhook_routes::router(&state).split_for_parts();
     openapi.merge(health_openapi);
     openapi.merge(code_openapi);
     openapi.merge(token_openapi);
     openapi.merge(password_openapi);
+    openapi.merge(intake_openapi);
     openapi.merge(local_token_openapi);
+    openapi.merge(webhook_openapi);
     document_shared_responses(&mut openapi);
 
     openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;
 
     let device_router = device_auth::router(&state, code_router, token_router)
         .merge(local_auth_routes::token_router(&state, local_token_router));
+    let webhook_router = webhook_router.with_state(state.clone());
     let router = assemble_router(
         state,
         auth_state,
         v1_router,
         health_router,
         device_router,
+        webhook_router,
         &openapi,
     );
     (router, openapi)
@@ -477,6 +505,7 @@ fn assemble_router(
     v1_router: Router<ApiState>,
     health_router: Router<ApiState>,
     device_router: Router,
+    webhook_router: Router,
     openapi: &utoipa::openapi::OpenApi,
 ) -> Router {
     let max_concurrency = state.config.max_concurrency.max(1);
@@ -523,6 +552,7 @@ fn assemble_router(
     api_router
         .merge(health_router)
         .merge(device_router)
+        .merge(webhook_router)
         .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
         .layer(SetSensitiveRequestHeadersLayer::new([
             header::AUTHORIZATION,

@@ -2,6 +2,7 @@ mod auth;
 mod enums;
 mod identity;
 mod identity_admin;
+mod intake_rules;
 mod llm;
 pub mod mcp;
 mod oauth;
@@ -12,6 +13,8 @@ mod responses;
 mod schema;
 mod skills;
 mod task_logs;
+pub mod webhooks;
+mod work_items;
 mod workflows;
 
 pub use auth::{
@@ -32,6 +35,16 @@ pub use identity_admin::{
     SetLocalPasswordRequest, TenantMemberListResponse, TenantMemberResponse,
     UpdateTenantMemberRequest,
 };
+pub use intake_rules::{
+    CreateIntakeRuleRequest, IntakeRuleListResponse, IntakeRuleResponse, TriggerFilterDto,
+    TriggerKindDto, UpdateIntakeRuleRequest,
+};
+pub use webhooks::{WebhookAckResponse, WebhookOutcomeDto};
+pub use work_items::{
+    CreateWorkItemRequest, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT, UpdateWorkItemRequest,
+    WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto, WorkSourceKindDto,
+};
+pub(crate) use work_items::validate_work_item_text;
 pub use llm::{
     DisconnectLlmProviderResponse, EnrollLlmProviderRequest, LlmProviderBindingResponse,
     LlmProviderListResponse, LlmProviderResponse, MAX_DISPLAY_NAME_BYTES, PatchLlmProviderRequest,
@@ -56,7 +69,7 @@ pub use repositories::{
     MAX_FORGE_NAME_BYTES, MAX_RUN_ACCESS_USERS, RepositoryListResponse, RepositoryResponse,
     ResolvedRefResponse, RunAccessDto, UpdateRepositoryRequest, WorkflowPolicyDto,
 };
-pub(crate) use repositories::{forge_git_ref, validate_forge_name};
+pub(crate) use repositories::{forge_git_ref, validate_ceiling, validate_forge_name};
 pub(crate) use requests::reject_nul;
 pub use requests::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT,

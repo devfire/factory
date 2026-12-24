@@ -82,6 +82,7 @@ mod tests {
             repo_url: "https://example.com/repo.git".to_owned(),
             repository: None,
             requested_by: "alice".to_owned(),
+            work_origin: None,
             input_commit: factory_core::ids::CommitSha::parse(&"a".repeat(40)).unwrap(),
             input_ref: None,
             workspace_mode: WorkspaceMode::WritableWorktree,

@@ -6,7 +6,7 @@ use tokio::sync::broadcast;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::ids::{RunId, WorkflowId};
+use crate::ids::{RunId, WorkItemId, WorkflowId};
 
 /// Default bounded capacity of the in-process broadcast fan-out channel.
 ///
@@ -32,6 +32,11 @@ pub enum ChangeEvent {
     Workflow {
         tenant_id: Uuid,
         workflow_id: WorkflowId,
+    },
+    /// A work item in the backlog changed state or priority.
+    WorkItem {
+        tenant_id: Uuid,
+        work_item_id: WorkItemId,
     },
     /// The underlying listener reconnected or this subscriber lagged;
     /// consumers should resync their view from the store.

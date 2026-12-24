@@ -101,8 +101,16 @@ impl Publication<'_> {
         if let (Some(input), Some(grant), Some(forge), Some(auth)) =
             (&req.change_request, &req.repository, self.forge, auth)
         {
+            let pr_trailer = match req
+                .work_origin
+                .as_ref()
+                .and_then(factory_core::forge::change_request_link_trailer)
+            {
+                Some(link) if !input.body().contains(&link) => format!("{link}\n\n{trailer}"),
+                _ => trailer.clone(),
+            };
             let created = forge
-                .create_change_request(auth.forge_token(), grant, input, &trailer)
+                .create_change_request(auth.forge_token(), grant, input, &pr_trailer)
                 .await
                 .map_err(|e| forge_err("pull request creation failed", &e))?;
             published.change_request_url = Some(created.url);

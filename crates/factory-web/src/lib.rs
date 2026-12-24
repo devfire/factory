@@ -265,6 +265,22 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
         with_post_guards(
             Router::new()
                 .ui_route("/ui", get(ui::index))
+                .ui_route("/ui/runs", post(ui::create_run))
+                .ui_route("/ui/runs/new", get(ui::run_new))
+                .ui_route("/ui/work-items", get(ui::list_work_items))
+                .ui_route("/ui/work-items/{work_item_id}", get(ui::work_item_detail))
+                .ui_route(
+                    "/ui/work-items/{work_item_id}/cancel",
+                    post(ui::cancel_work_item),
+                )
+                .ui_route(
+                    "/ui/work-items/{work_item_id}/retry",
+                    post(ui::retry_work_item),
+                )
+                .ui_route(
+                    "/ui/work-items/{work_item_id}/priority",
+                    post(ui::update_work_item_priority),
+                )
                 .ui_route("/ui/csrf", get(auth::csrf_endpoint))
                 .ui_route(
                     "/ui/workflows",

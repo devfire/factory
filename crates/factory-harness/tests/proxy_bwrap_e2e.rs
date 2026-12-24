@@ -107,6 +107,7 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
         repo_url: repo.to_string_lossy().into_owned(),
         repository: None,
         requested_by: "alice".to_owned(),
+        work_origin: None,
         input_commit: head_commit(repo),
         input_ref: None,
         workspace_mode: WorkspaceMode::ReadOnly,

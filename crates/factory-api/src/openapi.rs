@@ -45,6 +45,12 @@ use crate::dto::{
     RunAccessDto, UpdateRepositoryRequest, WorkflowPolicyDto,
 };
 use crate::dto::{
+    CreateIntakeRuleRequest, CreateWorkItemRequest, IntakeRuleListResponse, IntakeRuleResponse,
+    TriggerFilterDto, TriggerKindDto, UpdateIntakeRuleRequest, UpdateWorkItemRequest,
+    WebhookAckResponse, WebhookOutcomeDto, WorkItemListResponse, WorkItemResponse,
+    WorkItemStatusDto, WorkPriorityDto, WorkSourceKindDto,
+};
+use crate::dto::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
     DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
 };
@@ -113,7 +119,11 @@ fn close_tagged_unions(openapi: &mut utoipa::openapi::OpenApi) {
     let Some(components) = openapi.components.as_mut() else {
         return;
     };
-    for name in [DecideApprovalApiRequest::name(), RunAccessDto::name()] {
+    for name in [
+        DecideApprovalApiRequest::name(),
+        RunAccessDto::name(),
+        TriggerFilterDto::name(),
+    ] {
         if let Some(RefOr::T(Schema::OneOf(union))) = components.schemas.get_mut(name.as_ref()) {
             for variant in &mut union.items {
                 if let RefOr::T(Schema::Object(object)) = variant {
@@ -209,6 +219,8 @@ pub(crate) fn document_shared_responses(openapi: &mut utoipa::openapi::OpenApi) 
         for operation in operations.into_iter().flatten() {
             if path.starts_with("/v1/") {
                 add_shared_errors(operation);
+            } else if path.starts_with("/webhooks/") {
+                add_webhook_shared_errors(operation);
             }
             for (status, response) in &mut operation.responses.responses {
                 if let RefOr::T(response) = response {
@@ -269,6 +281,21 @@ fn add_shared_errors(operation: &mut Operation) {
                 .entry(shared.status.to_owned())
                 .or_insert_with(|| Ref::from_response_name(shared.name).into());
         }
+    }
+}
+
+/// Adds the shared middleware error `$ref`s (`413`, `503`, `504`) to `/webhooks/*`
+/// routes, which run outside Bearer auth with their own bulkhead and body limit.
+fn add_webhook_shared_errors(operation: &mut Operation) {
+    let responses = &mut operation.responses.responses;
+    for (status, name) in [
+        ("413", "PayloadTooLarge"),
+        ("503", "ServiceUnavailable"),
+        ("504", "GatewayTimeout"),
+    ] {
+        responses
+            .entry(status.to_owned())
+            .or_insert_with(|| Ref::from_response_name(name).into());
     }
 }
 
@@ -439,12 +466,30 @@ fn add_retry_after(response: &mut Response, description: &str) {
         SetLocalPasswordRequest,
         ChangePasswordRequest,
         LocalTokenRequest,
+        WorkSourceKindDto,
+        WorkItemStatusDto,
+        WorkPriorityDto,
+        TriggerKindDto,
+        TriggerFilterDto,
+        CreateWorkItemRequest,
+        UpdateWorkItemRequest,
+        WorkItemResponse,
+        WorkItemListResponse,
+        CreateIntakeRuleRequest,
+        UpdateIntakeRuleRequest,
+        IntakeRuleResponse,
+        IntakeRuleListResponse,
+        WebhookOutcomeDto,
+        WebhookAckResponse,
     )),
     tags(
         (name = "auth", description = "Device authorization flow (RFC 8628) and Bearer session operations"),
         (name = "health", description = "Liveness/readiness probes and API specification"),
         (name = "runs", description = "Workflow run submission, inspection, and event pagination"),
         (name = "repositories", description = "GitHub App connections and registered repositories"),
+        (name = "work-items", description = "Prioritised work backlog feeding automated and manual workflow runs"),
+        (name = "intake-rules", description = "Repository rules mapping external triggers into work items"),
+        (name = "webhooks", description = "Signed inbound webhook receivers authenticated via HMAC"),
         (name = "approvals", description = "Plan inspection and human-in-the-loop approval decisions"),
         (name = "artifacts", description = "Artifact metadata listing and raw downloads"),
         (name = "workflows", description = "First-class revisioned workflows, DSL validation, and canonical hashing"),

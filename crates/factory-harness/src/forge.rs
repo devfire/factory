@@ -292,6 +292,7 @@ fn permissions(scope: TokenScope) -> Value {
         TokenScope::Read => json!({ "contents": "read" }),
         TokenScope::Push => json!({ "contents": "write" }),
         TokenScope::ChangeRequest => json!({ "contents": "write", "pull_requests": "write" }),
+        TokenScope::IssueComment => json!({ "issues": "write" }),
     }
 }
 
@@ -560,6 +561,10 @@ impl ForgeConnectApi for GitHubApp {
         &self.host
     }
 
+    fn app_slug(&self) -> &str {
+        &self.slug
+    }
+
     fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url {
         // The host was validated as a bare host name, so this parses.
         #[allow(clippy::expect_used)]
@@ -720,6 +725,8 @@ impl ForgeConnectApi for GitHubApp {
             .ok_or(ForgeError::UnexpectedResponse)
     }
 }
+
+mod issues;
 
 #[cfg(test)]
 mod tests;

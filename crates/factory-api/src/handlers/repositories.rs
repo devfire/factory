@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ForgeConnectionId, RepositoryId};
-use factory_core::repository::{MAX_REPOSITORIES_PAGE, NewRepository};
+use factory_core::repository::MAX_REPOSITORIES_PAGE;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -17,7 +17,7 @@ use crate::ApiState;
 use crate::dto::{
     AuthorizeForgeConnectionRequest, CreateRepositoryRequest, ForgeAuthorizationResponse,
     ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
-    UpdateRepositoryRequest, forge_git_ref,
+    UpdateRepositoryRequest,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::forge_connect;
@@ -68,7 +68,7 @@ pub async fn list_forge_connections(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<ForgeConnectionListResponse>, ApiError> {
-    let connections = state.repository_store.list_connections(&auth).await?;
+    let connections = state.repositories().list_connections(&auth).await?;
     Ok(Json(ForgeConnectionListResponse {
         connections: connections.into_iter().map(Into::into).collect(),
     }))
@@ -91,12 +91,8 @@ pub async fn delete_forge_connection(
     ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     state
-        .repository_store
-        .disconnect(
-            &auth,
-            ForgeConnectionId::from_uuid(connection_id),
-            state.clock.now(),
-        )
+        .repositories()
+        .disconnect(&auth, ForgeConnectionId::from_uuid(connection_id))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -123,28 +119,9 @@ pub async fn create_repository(
     // Refused before any call to the forge; the store checks again.
     auth.require_admin("registering repositories")?;
     let (connection_id, name, settings) = body.into_parts()?;
-    let connection = state
-        .repository_store
-        .get_connection(&auth, connection_id)
-        .await?;
-    let forge = forge_connect::connect_api(&state)?;
-    let found = forge
-        .find_repository(connection.installation_id, &connection.account_login, &name)
-        .await?;
     let repository = state
-        .repository_store
-        .create_repository(
-            &auth,
-            &NewRepository {
-                connection_id,
-                forge_repository_id: found.forge_repository_id,
-                owner: found.owner,
-                name: found.name,
-                clone_url: found.clone_url,
-                settings,
-            },
-            state.clock.now(),
-        )
+        .repositories()
+        .create(&auth, connection_id, &name, settings)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -169,10 +146,7 @@ pub async fn list_repositories(
     ApiQuery(query): ApiQuery<ListRepositoriesQuery>,
 ) -> Result<Json<RepositoryListResponse>, ApiError> {
     let limit = validate_limit(query.limit, 100, MAX_REPOSITORIES_PAGE)?;
-    let repositories = state
-        .repository_store
-        .list_repositories(&auth, limit)
-        .await?;
+    let repositories = state.repositories().list(&auth, limit).await?;
     Ok(Json(RepositoryListResponse {
         repositories: repositories.into_iter().map(Into::into).collect(),
     }))
@@ -194,8 +168,8 @@ pub async fn get_repository(
     ApiPath(repository_id): ApiPath<Uuid>,
 ) -> Result<Json<RepositoryResponse>, ApiError> {
     let repository = state
-        .repository_store
-        .get_repository(&auth, RepositoryId::from_uuid(repository_id))
+        .repositories()
+        .get(&auth, RepositoryId::from_uuid(repository_id))
         .await?;
     Ok(Json(repository.into()))
 }
@@ -232,20 +206,10 @@ pub async fn resolve_repository_ref(
     ApiPath(repository_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<ResolveRefQuery>,
 ) -> Result<Json<ResolvedRefResponse>, ApiError> {
-    let id = RepositoryId::from_uuid(repository_id);
-    let repository = state.repository_store.get_repository(&auth, id).await?;
-    if !repository.settings.run_access.permits(&auth) {
-        return Err(ApiError::forbidden(
-            "you may not start runs against this repository",
-        ));
-    }
-    let reference = forge_git_ref(&query.git_ref)?;
-    let forge = forge_connect::connect_api(&state)?;
-    let grant = state
-        .repository_store
-        .repository_grant(auth.tenant_id, id)
+    let sha = state
+        .repositories()
+        .resolve_ref(&auth, RepositoryId::from_uuid(repository_id), &query.git_ref)
         .await?;
-    let sha = forge.resolve_commit(&grant, &reference).await?;
     Ok(Json(ResolvedRefResponse {
         git_ref: query.git_ref,
         base_commit_sha: sha.to_string(),
@@ -273,13 +237,8 @@ pub async fn update_repository(
     ApiJson(body): ApiJson<UpdateRepositoryRequest>,
 ) -> Result<Json<RepositoryResponse>, ApiError> {
     let updated = state
-        .repository_store
-        .update_repository(
-            &auth,
-            RepositoryId::from_uuid(repository_id),
-            body.into_patch()?,
-            state.clock.now(),
-        )
+        .repositories()
+        .update(&auth, RepositoryId::from_uuid(repository_id), body.into_patch()?)
         .await?;
     Ok(Json(updated.into()))
 }
@@ -301,12 +260,8 @@ pub async fn delete_repository(
     ApiPath(repository_id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     state
-        .repository_store
-        .archive_repository(
-            &auth,
-            RepositoryId::from_uuid(repository_id),
-            state.clock.now(),
-        )
+        .repositories()
+        .delete(&auth, RepositoryId::from_uuid(repository_id))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

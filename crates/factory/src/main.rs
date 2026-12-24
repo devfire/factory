@@ -3,6 +3,7 @@ mod client_cmds;
 mod credentials;
 mod git_args;
 mod identity_cmds;
+mod intake_cmds;
 mod llm_cmds;
 mod login;
 mod mcp_cmds;
@@ -142,6 +143,16 @@ pub(crate) struct ServeArgs {
         hide_env_values = true
     )]
     pub mcp_oauth_clients: Option<SecretString>,
+    /// Shared HMAC-SHA256 secret for verifying inbound GitHub App webhooks
+    /// (`FACTORY_GITHUB_APP_WEBHOOK_SECRET`). Serve-only — never passed to
+    /// workers. Unset: `/webhooks/github` fails closed with `401`.
+    #[arg(
+        long,
+        env = "FACTORY_GITHUB_APP_WEBHOOK_SECRET",
+        hide = true,
+        hide_env_values = true
+    )]
+    pub github_app_webhook_secret: Option<SecretString>,
     #[command(flatten)]
     pub metrics: ops::ServeMetricsArgs,
 }
@@ -469,6 +480,20 @@ enum Commands {
         #[command(subcommand)]
         command: mcp_cmds::McpCommand,
     },
+    /// Manage work items in the prioritised backlog.
+    WorkItem {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: intake_cmds::WorkItemCommand,
+    },
+    /// Manage repository intake rules (tenant admin for mutations).
+    IntakeRule {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: intake_cmds::IntakeRuleCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -654,5 +679,7 @@ async fn main() -> Result<()> {
         Commands::Skill { api, command } => skill_cmds::cmd_skill(&api, command).await,
         Commands::Llm { api, command } => llm_cmds::cmd_llm(&api, command).await,
         Commands::Mcp { api, command } => mcp_cmds::cmd_mcp(&api, command).await,
+        Commands::WorkItem { api, command } => intake_cmds::cmd_work_item(&api, command).await,
+        Commands::IntakeRule { api, command } => intake_cmds::cmd_intake_rule(&api, command).await,
     }
 }

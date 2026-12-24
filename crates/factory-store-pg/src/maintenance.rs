@@ -17,6 +17,8 @@ use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow};
 const IDEMPOTENCY_COMPLETED_RETENTION: chrono::Duration = chrono::Duration::days(30);
 /// An `in_progress` claim this old never completed; prune it so the key frees up.
 const IDEMPOTENCY_ABANDONED_RETENTION: chrono::Duration = chrono::Duration::days(1);
+/// Recorded webhook deliveries are retained for 180 days before batched pruning.
+const WEBHOOK_DELIVERY_RETENTION: chrono::Duration = chrono::Duration::days(180);
 
 impl PgStore {
     pub(crate) async fn sweep_maintenance_impl(
@@ -39,6 +41,7 @@ impl PgStore {
         self.purge_expired_mcp_oauth_requests(now, batch_limit)
             .await?;
         report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
+        self.prune_webhook_deliveries(now, limit).await?;
         report.pruned_skill_blobs = self.prune_skill_blobs(batch_limit).await?;
 
         Ok(report)
@@ -74,6 +77,33 @@ impl PgStore {
         )
         .bind(completed_before)
         .bind(abandoned_before)
+        .bind(clamped)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+
+    /// Prunes `webhook_deliveries` older than 180 days in bounded batches.
+    async fn prune_webhook_deliveries(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<u64, StoreError> {
+        let Some(cutoff) = now.checked_sub_signed(WEBHOOK_DELIVERY_RETENTION) else {
+            return Ok(0);
+        };
+        let clamped = limit.clamp(1, 500);
+        let res = sqlx::query(
+            "DELETE FROM webhook_deliveries \
+             WHERE (source_scope, delivery_id) IN ( \
+                 SELECT source_scope, delivery_id FROM webhook_deliveries \
+                 WHERE received_at <= $1 \
+                 ORDER BY received_at ASC \
+                 LIMIT $2 \
+             )",
+        )
+        .bind(cutoff)
         .bind(clamped)
         .execute(&self.pool)
         .await

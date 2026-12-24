@@ -1,5 +1,5 @@
 use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, TaskId, WorkflowId};
-use crate::ids::{ForgeConnectionId, RepositoryId};
+use crate::ids::{ForgeConnectionId, IntakeRuleId, RepositoryId, WorkItemId};
 use crate::model::CostUsd;
 use crate::skill::SkillId;
 use thiserror::Error;
@@ -62,6 +62,16 @@ pub enum StoreError {
     RepositoryConflict { reason: String },
     #[error("{reason}")]
     InvalidRepositoryRequest { reason: String },
+    #[error("work item {0} not found")]
+    WorkItemNotFound(WorkItemId),
+    #[error("work item conflict: {reason}")]
+    WorkItemConflict { reason: String },
+    #[error("intake rule {0} not found")]
+    IntakeRuleNotFound(IntakeRuleId),
+    #[error("intake rule conflict: {reason}")]
+    IntakeRuleConflict { reason: String },
+    #[error("{reason}")]
+    InvalidIntakeRequest { reason: String },
     #[error("workflow run {0} not found")]
     RunNotFound(RunId),
     #[error("workflow task {0} not found")]
@@ -198,6 +208,11 @@ impl StoreError {
             | Self::ForgeConnectionNotFound(_)
             | Self::RepositoryConflict { .. }
             | Self::InvalidRepositoryRequest { .. }
+            | Self::WorkItemNotFound(_)
+            | Self::WorkItemConflict { .. }
+            | Self::IntakeRuleNotFound(_)
+            | Self::IntakeRuleConflict { .. }
+            | Self::InvalidIntakeRequest { .. }
             | Self::Decode { .. } => false,
         }
     }

@@ -103,6 +103,7 @@ pub async fn build_task_harness_request(
         // Resolved by the worker, which holds the repository store.
         repository: None,
         requested_by: claimed.run.requested_by.clone(),
+        work_origin: claimed.run.origin.clone(),
         input_commit,
         input_ref,
         workspace_mode: prepared.workspace_mode,
@@ -267,19 +268,37 @@ fn prepare_git_publish_action(
         change_request_title,
         change_request_body,
     ) {
-        (Some(base), Some(title), Some(body)) => Some(
-            crate::forge::ChangeRequestInput::new(
-                format!("factory/{}", claimed.run.id),
-                base.clone(),
-                title.clone(),
-                body.clone(),
+        (Some(base), Some(title), Some(body)) => {
+            let rendered_title = crate::forge::truncate_chars(
+                &render_work_item_placeholders(title, claimed.run.origin.as_ref())
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>(),
+                200,
+            );
+            let mut rendered_body =
+                render_work_item_placeholders(body, claimed.run.origin.as_ref());
+            if rendered_body.len() > 16_000 {
+                let mut end = 16_000;
+                while end > 0 && !rendered_body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                rendered_body.truncate(end);
+            }
+            Some(
+                crate::forge::ChangeRequestInput::new(
+                    format!("factory/{}", claimed.run.id),
+                    base.clone(),
+                    rendered_title,
+                    rendered_body,
+                )
+                .map_err(|e| {
+                    StoreError::Domain(DomainError::InvalidWorkflow {
+                        reason: e.to_string(),
+                    })
+                })?,
             )
-            .map_err(|e| {
-                StoreError::Domain(DomainError::InvalidWorkflow {
-                    reason: e.to_string(),
-                })
-            })?,
-        ),
+        }
         (None, None, None) => None,
         _ => {
             return Err(StoreError::Domain(DomainError::InvalidWorkflow {
@@ -414,26 +433,28 @@ fn parse_artifact_paths(paths: &[String]) -> Result<Vec<RelativeArtifactPath>, S
         .collect()
 }
 
-fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
-    let feedback_raw = claimed
-        .task
-        .input_json
-        .get("approval_feedback")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let feedback_section = if feedback_raw.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nReviewer feedback on previous plan:\n{feedback_raw}")
-    };
-    // Single pass over the template: substituted values are never
-    // re-scanned, so a literal placeholder inside run.prompt or feedback
-    // cannot be expanded a second time.
-    let placeholders: [(&str, &str); 3] = [
-        ("{{run.prompt}}", &claimed.run.prompt),
-        ("{{input.approval_feedback_section}}", &feedback_section),
-        ("{{input.approval_feedback}}", feedback_raw),
-    ];
+fn work_item_template_values(
+    origin: Option<&crate::intake::RunWorkOrigin>,
+) -> (String, String, String, String) {
+    match origin {
+        Some(orig) => {
+            let title = crate::forge::truncate_chars(
+                &crate::forge::neutralize_forge_text(&orig.title),
+                140,
+            );
+            let url = orig.external_url.clone().unwrap_or_default();
+            let issue_num = orig
+                .external_issue_number
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            let close_kw = crate::forge::change_request_link_trailer(orig).unwrap_or_default();
+            (title, url, issue_num, close_kw)
+        }
+        None => (String::new(), String::new(), String::new(), String::new()),
+    }
+}
+
+fn single_pass_replace(template: &str, placeholders: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while !rest.is_empty() {
@@ -451,6 +472,49 @@ fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
         }
     }
     out
+}
+
+fn render_work_item_placeholders(
+    template: &str,
+    origin: Option<&crate::intake::RunWorkOrigin>,
+) -> String {
+    let (wi_title, wi_url, wi_num, wi_close) = work_item_template_values(origin);
+    let placeholders: [(&str, &str); 4] = [
+        ("{{work_item.title}}", &wi_title),
+        ("{{work_item.url}}", &wi_url),
+        ("{{work_item.issue_number}}", &wi_num),
+        ("{{work_item.close_keyword}}", &wi_close),
+    ];
+    single_pass_replace(template, &placeholders)
+}
+
+fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
+    let feedback_raw = claimed
+        .task
+        .input_json
+        .get("approval_feedback")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let feedback_section = if feedback_raw.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nReviewer feedback on previous plan:\n{feedback_raw}")
+    };
+    let (wi_title, wi_url, wi_num, wi_close) =
+        work_item_template_values(claimed.run.origin.as_ref());
+    // Single pass over the template: substituted values are never
+    // re-scanned, so a literal placeholder inside run.prompt, feedback, or
+    // work item title cannot be expanded a second time.
+    let placeholders: [(&str, &str); 7] = [
+        ("{{run.prompt}}", &claimed.run.prompt),
+        ("{{input.approval_feedback_section}}", &feedback_section),
+        ("{{input.approval_feedback}}", feedback_raw),
+        ("{{work_item.title}}", &wi_title),
+        ("{{work_item.url}}", &wi_url),
+        ("{{work_item.issue_number}}", &wi_num),
+        ("{{work_item.close_keyword}}", &wi_close),
+    ];
+    single_pass_replace(template, &placeholders)
 }
 
 const fn map_workspace(mode: WorkspaceAccess) -> WorkspaceMode {

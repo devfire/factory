@@ -72,6 +72,9 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
             repository_id: None,
             environment: std::collections::BTreeMap::new(),
             requested_by: "alice".to_owned(),
+            work_item_id: None,
+            origin: None,
+            change_request_url: None,
             base_commit_sha: factory_core::ids::CommitSha::parse(
                 "deadbeef00000000000000000000000000000000",
             )
@@ -148,7 +151,13 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: lazy_pg.clone(),
         repository_store: lazy_pg.clone(),
+        work_item_store: lazy_pg.clone(),
+        intake_rule_store: lazy_pg.clone(),
+        webhook_store: lazy_pg.clone(),
+        status_outbox_store: lazy_pg.clone(),
         forge: None,
+        forge_issues: None,
+        webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: lazy_pg.clone(),
         llm_provider_store: lazy_pg.clone(),
         mcp_store: lazy_pg,

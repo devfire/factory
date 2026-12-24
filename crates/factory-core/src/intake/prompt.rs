@@ -1,0 +1,150 @@
+//! Prompt rendering and shared run-input validation for work items.
+
+use crate::error::DomainError;
+use crate::model::{LimitCeiling, RunLimits};
+
+use super::types::{
+    MAX_VERIFY_COMMAND_ARG_BYTES, MAX_VERIFY_COMMAND_ARGS, MAX_WORK_ITEM_PROMPT_BYTES,
+};
+
+/// Truncates `text` to at most `max_bytes` along a valid UTF-8 char boundary.
+#[must_use]
+pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or("")
+}
+
+/// Renders a work item's run prompt from `template` and untrusted external data
+/// in a single pass, clearly delimiting untrusted title/body segments and
+/// stripping NUL bytes while bounding total size to [`MAX_WORK_ITEM_PROMPT_BYTES`].
+#[must_use]
+pub fn render_work_item_prompt(
+    template: &str,
+    title: &str,
+    body: &str,
+    external_url: Option<&str>,
+) -> String {
+    let clean_title: String = title.chars().filter(|c| *c != '\0').collect();
+    let clean_body: String = body.chars().filter(|c| *c != '\0').collect();
+    let clean_url: String = external_url
+        .unwrap_or("")
+        .chars()
+        .filter(|c| *c != '\0')
+        .collect();
+    let delimited_title =
+        format!("<untrusted_work_item_title>{clean_title}</untrusted_work_item_title>");
+    let delimited_body =
+        format!("<untrusted_work_item_body>\n{clean_body}\n</untrusted_work_item_body>");
+
+    let effective_template = if template.trim().is_empty() {
+        "Address the following external work item.\n\n{{work_item.title}}\n\n{{work_item.body}}"
+    } else {
+        template
+    };
+
+    let placeholders: [(&str, &str); 3] = [
+        ("{{work_item.title}}", &delimited_title),
+        ("{{work_item.body}}", &delimited_body),
+        ("{{work_item.url}}", &clean_url),
+    ];
+    let mut rendered =
+        String::with_capacity(effective_template.len().min(MAX_WORK_ITEM_PROMPT_BYTES));
+    let mut rest = effective_template;
+    while !rest.is_empty() {
+        let next = placeholders
+            .iter()
+            .filter_map(|(pat, val)| rest.find(pat).map(|idx| (idx, *pat, *val)))
+            .min_by_key(|(idx, _, _)| *idx);
+        if let Some((idx, pat, val)) = next {
+            rendered.push_str(rest.get(..idx).unwrap_or(""));
+            rendered.push_str(val);
+            rest = rest.get(idx + pat.len()..).unwrap_or("");
+        } else {
+            rendered.push_str(rest);
+            break;
+        }
+    }
+    truncate_utf8_bytes(&rendered, MAX_WORK_ITEM_PROMPT_BYTES).to_owned()
+}
+
+/// Validates prompt, `verify_command`, and `LimitCeiling` bounds shared by
+/// work-item enqueue and backlog dispatch so dispatched runs cannot bypass
+/// `CreateRunApiRequest` invariants.
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidWorkflow`] or [`DomainError::InvalidRunLimits`]
+/// when any bound is violated.
+pub fn validate_work_item_run_inputs(
+    prompt: &str,
+    verify_command: &[String],
+    limits: &LimitCeiling,
+) -> Result<RunLimits, DomainError> {
+    if prompt.contains('\0') {
+        return Err(DomainError::InvalidWorkflow {
+            reason: "prompt must not contain NUL bytes".to_owned(),
+        });
+    }
+    if prompt.trim().is_empty() {
+        return Err(DomainError::InvalidWorkflow {
+            reason: "prompt must not be empty".to_owned(),
+        });
+    }
+    if prompt.len() > MAX_WORK_ITEM_PROMPT_BYTES {
+        return Err(DomainError::InvalidWorkflow {
+            reason: format!("prompt exceeds max size of {MAX_WORK_ITEM_PROMPT_BYTES} bytes"),
+        });
+    }
+    if verify_command.len() > MAX_VERIFY_COMMAND_ARGS {
+        return Err(DomainError::InvalidWorkflow {
+            reason: format!("verify_command exceeds max {MAX_VERIFY_COMMAND_ARGS} arguments"),
+        });
+    }
+    for arg in verify_command {
+        if arg.is_empty() || arg.len() > MAX_VERIFY_COMMAND_ARG_BYTES || arg.contains('\0') {
+            return Err(DomainError::InvalidWorkflow {
+                reason: format!(
+                    "verify_command argument must be 1..={MAX_VERIFY_COMMAND_ARG_BYTES} non-NUL bytes"
+                ),
+            });
+        }
+    }
+    limits.clamp(&RunLimits::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_prompt_delimit_and_single_pass() {
+        let out = render_work_item_prompt(
+            "",
+            "Fix {{work_item.body}}",
+            "details\0here",
+            Some("https://github.com/a/b/issues/1"),
+        );
+        assert!(out.contains(
+            "<untrusted_work_item_title>Fix {{work_item.body}}</untrusted_work_item_title>"
+        ));
+        assert!(out.contains("<untrusted_work_item_body>\ndetailshere\n</untrusted_work_item_body>"));
+        assert!(!out.contains('\0'));
+    }
+
+    #[test]
+    fn validate_run_inputs_rejects_blank_nul_and_oversized() {
+        let ceiling = LimitCeiling::default();
+        assert!(validate_work_item_run_inputs("  \n ", &[], &ceiling).is_err());
+        assert!(validate_work_item_run_inputs("bad\0prompt", &[], &ceiling).is_err());
+        let big = "a".repeat(MAX_WORK_ITEM_PROMPT_BYTES + 1);
+        assert!(validate_work_item_run_inputs(&big, &[], &ceiling).is_err());
+        assert!(validate_work_item_run_inputs("ok", &[String::new()], &ceiling).is_err());
+        assert!(validate_work_item_run_inputs("ok", &["cargo".into()], &ceiling).is_ok());
+    }
+}

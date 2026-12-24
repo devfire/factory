@@ -8,11 +8,13 @@ mod llm_providers;
 pub mod mcp_servers;
 mod rows;
 mod run_detail;
+mod run_start;
 mod runs;
 mod skills;
 mod snapshot;
 mod states;
 mod task_logs;
+mod work_items;
 mod workflow;
 mod workflow_validate;
 mod workflows;
@@ -23,9 +25,14 @@ pub use mcp_servers::{
     clear_mcp_oauth, create_mcp_server, delete_mcp_server, list_mcp_servers, set_mcp_server_enabled,
 };
 pub use run_detail::{UiDecisionForm, decide_approval, run_detail};
+pub use run_start::{UiCreateRunForm, create_run, run_new};
 pub use runs::index;
 pub use skills::{create_skill, delete_skill, list_skills, parse_skill_import, skill_new};
 pub use task_logs::download_task_log;
+pub use work_items::{
+    cancel_work_item, list_work_items, retry_work_item, update_work_item_priority,
+    work_item_detail,
+};
 pub use workflow_validate::workflow_validate;
 pub use workflows::{
     SafeScriptJson, bind_workflow_mcp, create_workflow, create_workflow_revision, delete_workflow,

@@ -52,22 +52,26 @@ impl PgStore {
             async |tx| {
 
         // Cross-tenant runs are indistinguishable from missing runs.
-        let run_row: Option<(uuid::Uuid, Option<uuid::Uuid>)> =
-            sqlx::query_as("SELECT tenant_id, created_by_user_id FROM workflow_runs WHERE id = $1")
-                .bind(run_id.as_uuid())
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(map_sqlx_err)?;
-        let Some((run_tenant, run_creator)) = run_row else {
+        let run_row: Option<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>)> =
+            sqlx::query_as(
+                "SELECT tenant_id, created_by_user_id, sod_blocked_user_id \
+                 FROM workflow_runs WHERE id = $1",
+            )
+            .bind(run_id.as_uuid())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        let Some((run_tenant, run_creator, sod_blocked)) = run_row else {
             return Err(StoreError::RunNotFound(run_id));
         };
         if run_tenant != auth.tenant_id {
             return Err(StoreError::RunNotFound(run_id));
         }
-        // Separation of duties (phase 3): the run's creator may not decide
-        // its approval gate when another tenant member could review instead.
+        // Separation of duties (phase 3): the run's creator (or the owner of
+        // the schedule/rule that created a system run) may not decide its
+        // approval gate when another tenant member could review instead.
         // Single-member tenants (personal) are exempt — nobody else can review.
-        if run_creator == Some(auth.user_id) {
+        if run_creator == Some(auth.user_id) || sod_blocked == Some(auth.user_id) {
             let other_member: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tenant_memberships WHERE tenant_id = $1 AND user_id <> $2)").bind(auth.tenant_id).bind(auth.user_id).fetch_one(&mut **tx).await.map_err(map_sqlx_err)?;
             if other_member {
                 return Err(StoreError::Forbidden {

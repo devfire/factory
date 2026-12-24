@@ -215,7 +215,22 @@ impl ApiError {
                 "Repository Conflict",
                 reason,
             ),
-            StoreError::InvalidRepositoryRequest { reason } => Self::unprocessable(reason),
+            StoreError::InvalidRepositoryRequest { reason }
+            | StoreError::InvalidIntakeRequest { reason } => Self::unprocessable(reason),
+            StoreError::WorkItemNotFound(id) => Self::not_found(format!("work item {id} not found")),
+            StoreError::WorkItemConflict { reason } => Self::conflict(
+                "urn:factory:error:work-item-conflict",
+                "Work Item Conflict",
+                reason,
+            ),
+            StoreError::IntakeRuleNotFound(id) => {
+                Self::not_found(format!("intake rule {id} not found"))
+            }
+            StoreError::IntakeRuleConflict { reason } => Self::conflict(
+                "urn:factory:error:intake-rule-conflict",
+                "Intake Rule Conflict",
+                reason,
+            ),
             StoreError::LlmProviderConflict { reason } => Self::conflict(
                 "urn:factory:error:llm-provider-conflict",
                 "LLM Provider Conflict",
@@ -391,6 +406,12 @@ impl From<AuthError> for ApiError {
 
 impl From<ValidationError> for ApiError {
     fn from(err: ValidationError) -> Self {
+        Self::unprocessable(err.to_string())
+    }
+}
+
+impl From<factory_core::error::DomainError> for ApiError {
+    fn from(err: factory_core::error::DomainError) -> Self {
         Self::unprocessable(err.to_string())
     }
 }

@@ -20,11 +20,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Refusals that only an existing resource provokes; the scenarios cover them.
-const NEEDS_A_RESOURCE: [(&str, u16); 4] = [
+const NEEDS_A_RESOURCE: [(&str, u16); 8] = [
     ("switch_tenant", 403),
     ("resolve_repository_ref", 403),
     ("create_run", 403),
     ("decide_approval", 403),
+    ("create_work_item", 403),
+    ("update_work_item", 403),
+    ("cancel_work_item", 403),
+    ("retry_work_item", 403),
 ];
 
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
@@ -65,9 +69,28 @@ async fn every_documented_refusal(pool: PgPool) {
                     segments[index] = "%FF";
                     request.uri = format!("{}?{query}", segments.join("/"));
                 }
+                400 if op.id == "github_webhook" => {
+                    let bad = "{".to_owned();
+                    request.headers = vec![
+                        ("x-github-delivery", Uuid::new_v4().to_string()),
+                        ("x-github-event", "issues".to_owned()),
+                        (
+                            "x-hub-signature-256",
+                            common::driver::sign_github_webhook(bad.as_bytes()),
+                        ),
+                    ];
+                    request.body = Some(bad);
+                }
                 400 if request.body.is_some() => request.body = Some("{".to_owned()),
                 400 => request.uri.push_str("?bogus=1"),
-                // Both public routes answer 401 to bad credentials.
+                // Public routes answer 401 to bad credentials / bad HMAC.
+                401 if op.id == "github_webhook" => {
+                    request.headers = vec![
+                        ("x-github-delivery", Uuid::new_v4().to_string()),
+                        ("x-github-event", "issues".to_owned()),
+                        ("x-hub-signature-256", "sha256=00".to_owned()),
+                    ];
+                }
                 401 if public => {
                     request.body = Some(
                         json!({ "username": "admin", "password": "wrong password!" }).to_string(),
@@ -119,6 +142,10 @@ async fn every_documented_refusal(pool: PgPool) {
                     request.body = Some(body.to_string());
                 }
                 404 => {}
+                413 if op.path.starts_with("/webhooks/") => {
+                    request.body =
+                        Some("a".repeat(factory_api::webhook_verify::MAX_WEBHOOK_BODY_BYTES + 1));
+                }
                 413 => request.body = Some("a".repeat(256 * 1024 + 1)),
                 _ => request
                     .headers

@@ -1,8 +1,10 @@
+use crate::identity::AuthContext;
 use crate::ids::CommitSha;
 use crate::ids::{
     AttemptId, ExternalExecutionId, LeaseEpoch, RepositoryId, RevisionId, RunId, Sha256Hex,
-    StateName, TaskId, WorkerId, WorkflowId,
+    StateName, TaskId, WorkItemId, WorkerId, WorkflowId,
 };
+use crate::intake::RunWorkOrigin;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -35,6 +37,15 @@ pub struct WorkflowRun {
     pub environment: BTreeMap<String, String>,
     /// Login of the user who started the run.
     pub requested_by: String,
+    /// Work item that dispatched this run, when started from the intake backlog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<WorkItemId>,
+    /// External issue/source metadata carried onto the run for templates and PR links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RunWorkOrigin>,
+    /// Change request (PR) URL created by a `git_publish` step, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_request_url: Option<String>,
     pub base_commit_sha: CommitSha,
     pub prompt: String,
     pub verify_command: Vec<String>,
@@ -126,6 +137,64 @@ pub enum RunTarget {
     Repository(RepositoryId),
     /// A bare URL, reached with no forge credential.
     Url(String),
+}
+
+/// Actor creating a workflow run: either a human Factory user or an
+/// admin-configured system automation (schedule, security alert, external source).
+#[derive(Debug, Clone)]
+pub enum RunCreator<'a> {
+    User(&'a AuthContext),
+    System {
+        tenant_id: uuid::Uuid,
+        actor_label: &'a str,
+        /// Optional rule/schedule owner blocked from self-approving runs.
+        sod_blocked_user_id: Option<uuid::Uuid>,
+    },
+}
+
+impl<'a> RunCreator<'a> {
+    #[must_use]
+    pub const fn tenant_id(&self) -> uuid::Uuid {
+        match self {
+            Self::User(auth) => auth.tenant_id,
+            Self::System { tenant_id, .. } => *tenant_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn created_by_user_id(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::User(auth) => Some(auth.user_id),
+            Self::System { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn actor_label(&self) -> &str {
+        match self {
+            Self::User(auth) => auth.actor_label(),
+            Self::System { actor_label, .. } => actor_label,
+        }
+    }
+
+    #[must_use]
+    pub const fn sod_blocked_user_id(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::User(auth) => Some(auth.user_id),
+            Self::System {
+                sod_blocked_user_id,
+                ..
+            } => *sod_blocked_user_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn user_auth(&self) -> Option<&'a AuthContext> {
+        match self {
+            Self::User(auth) => Some(auth),
+            Self::System { .. } => None,
+        }
+    }
 }
 
 /// Request to create a new workflow run.

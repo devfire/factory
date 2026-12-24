@@ -1,0 +1,377 @@
+//! PostgreSQL implementation of [`IntakeRuleStore`].
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use factory_core::error::StoreError;
+use factory_core::identity::AuthContext;
+use factory_core::ids::{IntakeRuleId, RepositoryId, WorkflowId};
+use factory_core::intake::{
+    IntakeRule, IntakeRulePatch, IntakeRuleStore, MAX_INTAKE_RULES_PER_TENANT, NewIntakeRule,
+    TriggerFilter, TriggerKind, WorkPriority,
+};
+use factory_core::model::LimitCeiling;
+use sqlx::{FromRow, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::PgStore;
+use crate::db::{PG_UNIQUE_VIOLATION, map_sqlx_err};
+use crate::repositories::lock_repository_tx;
+
+#[derive(FromRow)]
+struct IntakeRuleRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    repository_id: Uuid,
+    name: String,
+    enabled: bool,
+    filter_json: serde_json::Value,
+    workflow_id: Option<Uuid>,
+    target_ref: String,
+    priority: i16,
+    prompt_template: String,
+    verify_command_json: serde_json::Value,
+    limits_json: serde_json::Value,
+    triage_config_json: serde_json::Value,
+    created_by_user_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl IntakeRuleRow {
+    fn into_domain(self) -> Result<IntakeRule, StoreError> {
+        let decode_err = |col: &str, err: serde_json::Error| StoreError::Decode {
+            entity: "intake_rule",
+            message: format!("invalid {col}: {err}"),
+            source: Some(Box::new(err)),
+        };
+        let filter: TriggerFilter =
+            serde_json::from_value(self.filter_json).map_err(|e| decode_err("filter_json", e))?;
+        let verify_command: Vec<String> = serde_json::from_value(self.verify_command_json)
+            .map_err(|e| decode_err("verify_command_json", e))?;
+        let limits: LimitCeiling =
+            serde_json::from_value(self.limits_json).map_err(|e| decode_err("limits_json", e))?;
+        let priority = WorkPriority::from_score(self.priority).ok_or_else(|| StoreError::Decode {
+            entity: "intake_rule",
+            message: format!("unknown priority score {}", self.priority),
+            source: None,
+        })?;
+        Ok(IntakeRule {
+            id: IntakeRuleId::from_uuid(self.id),
+            tenant_id: self.tenant_id,
+            repository_id: RepositoryId::from_uuid(self.repository_id),
+            name: self.name,
+            enabled: self.enabled,
+            filter,
+            workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
+            target_ref: self.target_ref,
+            priority,
+            prompt_template: self.prompt_template,
+            verify_command,
+            limits,
+            triage_config_json: self.triage_config_json,
+            created_by_user_id: self.created_by_user_id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+const RULE_COLUMNS: &str = "id, tenant_id, repository_id, name, enabled, filter_json, \
+    workflow_id, target_ref, priority, prompt_template, verify_command_json, \
+    limits_json, triage_config_json, created_by_user_id, created_at, updated_at";
+
+fn encode_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
+    serde_json::to_value(value).map_err(|e| StoreError::Backend {
+        message: format!("intake rule serialize failed: {e}"),
+        source: Some(Box::new(e)),
+    })
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code == PG_UNIQUE_VIOLATION)
+}
+
+/// Phase 1–3 guard: rejects non-`none` triage configs until Phase 4 lands so
+/// work items cannot become stranded in `pending_triage`.
+fn check_triage_supported(triage_config_json: &serde_json::Value) -> Result<(), StoreError> {
+    let mode = triage_config_json
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("none");
+    if mode != "none" {
+        return Err(StoreError::InvalidIntakeRequest {
+            reason: "triage mode must be `none` until triage execution is enabled".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+async fn validate_workflow_ref_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    workflow_id: Option<WorkflowId>,
+) -> Result<(), StoreError> {
+    let Some(workflow_id) = workflow_id else {
+        return Ok(());
+    };
+    let active: Option<bool> = sqlx::query_scalar(
+        "SELECT archived_at IS NULL FROM workflows WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant_id)
+    .bind(workflow_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    match active {
+        None => Err(StoreError::WorkflowNotFound(workflow_id)),
+        Some(false) => Err(StoreError::WorkflowArchived(workflow_id)),
+        Some(true) => Ok(()),
+    }
+}
+
+#[async_trait]
+impl IntakeRuleStore for PgStore {
+    async fn create_intake_rule(
+        &self,
+        auth: &AuthContext,
+        rule: &NewIntakeRule,
+        now: DateTime<Utc>,
+    ) -> Result<IntakeRule, StoreError> {
+        auth.require_admin("creating intake rules")?;
+        check_triage_supported(&rule.triage_config_json)?;
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Canonical lock order: repositories FOR SHARE first.
+        let _repo = lock_repository_tx(&mut tx, auth.tenant_id, rule.repository_id).await?;
+        validate_workflow_ref_tx(&mut tx, auth.tenant_id, rule.workflow_id).await?;
+
+        let active_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM intake_rules WHERE tenant_id = $1 AND archived_at IS NULL",
+        )
+        .bind(auth.tenant_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if u64::try_from(active_count).unwrap_or(u64::MAX) >= MAX_INTAKE_RULES_PER_TENANT {
+            return Err(StoreError::IntakeRuleConflict {
+                reason: format!("tenant reached max {MAX_INTAKE_RULES_PER_TENANT} active intake rules"),
+            });
+        }
+
+        let id = IntakeRuleId::new();
+        let inserted = sqlx::query_as::<_, IntakeRuleRow>(&format!(
+            "INSERT INTO intake_rules ( \
+                id, tenant_id, repository_id, name, enabled, trigger_kind, filter_json, \
+                workflow_id, target_ref, priority, prompt_template, verify_command_json, \
+                limits_json, triage_config_json, created_by_user_id, created_at, updated_at \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16) \
+             RETURNING {RULE_COLUMNS}"
+        ))
+        .bind(id.as_uuid())
+        .bind(auth.tenant_id)
+        .bind(rule.repository_id.as_uuid())
+        .bind(&rule.name)
+        .bind(rule.enabled)
+        .bind(rule.filter.trigger_kind().as_str())
+        .bind(encode_json(&rule.filter)?)
+        .bind(rule.workflow_id.map(|w| w.as_uuid()))
+        .bind(&rule.target_ref)
+        .bind(rule.priority.as_score())
+        .bind(&rule.prompt_template)
+        .bind(encode_json(&rule.verify_command)?)
+        .bind(encode_json(&rule.limits)?)
+        .bind(&rule.triage_config_json)
+        .bind(auth.user_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await;
+
+        let row = match inserted {
+            Ok(row) => row,
+            Err(err) if is_unique_violation(&err) => {
+                return Err(StoreError::IntakeRuleConflict {
+                    reason: format!(
+                        "an active intake rule named `{}` already exists for this repository",
+                        rule.name
+                    ),
+                });
+            }
+            Err(err) => return Err(map_sqlx_err(err)),
+        };
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_domain()
+    }
+
+    async fn list_intake_rules(
+        &self,
+        auth: &AuthContext,
+        repository_id: Option<RepositoryId>,
+        limit: u32,
+    ) -> Result<Vec<IntakeRule>, StoreError> {
+        let limit = i64::from(limit.clamp(1, 200));
+        let rows = sqlx::query_as::<_, IntakeRuleRow>(&format!(
+            "SELECT {RULE_COLUMNS} FROM intake_rules \
+             WHERE tenant_id = $1 AND archived_at IS NULL \
+               AND ($2::uuid IS NULL OR repository_id = $2) \
+             ORDER BY created_at DESC, id DESC LIMIT $3"
+        ))
+        .bind(auth.tenant_id)
+        .bind(repository_id.map(|r| r.as_uuid()))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter().map(IntakeRuleRow::into_domain).collect()
+    }
+
+    async fn get_intake_rule(
+        &self,
+        auth: &AuthContext,
+        id: IntakeRuleId,
+    ) -> Result<IntakeRule, StoreError> {
+        sqlx::query_as::<_, IntakeRuleRow>(&format!(
+            "SELECT {RULE_COLUMNS} FROM intake_rules \
+             WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::IntakeRuleNotFound(id))?
+        .into_domain()
+    }
+
+    async fn update_intake_rule(
+        &self,
+        auth: &AuthContext,
+        id: IntakeRuleId,
+        patch: &IntakeRulePatch,
+        now: DateTime<Utc>,
+    ) -> Result<IntakeRule, StoreError> {
+        auth.require_admin("updating intake rules")?;
+        if let Some(triage) = &patch.triage_config_json {
+            check_triage_supported(triage)?;
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let current = sqlx::query_as::<_, IntakeRuleRow>(&format!(
+            "SELECT {RULE_COLUMNS} FROM intake_rules \
+             WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL FOR UPDATE"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::IntakeRuleNotFound(id))?
+        .into_domain()?;
+
+        let name = patch.name.clone().unwrap_or(current.name);
+        let enabled = patch.enabled.unwrap_or(current.enabled);
+        let filter = patch.filter.clone().unwrap_or(current.filter);
+        let workflow_id = patch.workflow_id.unwrap_or(current.workflow_id);
+        let target_ref = patch.target_ref.clone().unwrap_or(current.target_ref);
+        let priority = patch.priority.unwrap_or(current.priority);
+        let prompt_template = patch
+            .prompt_template
+            .clone()
+            .unwrap_or(current.prompt_template);
+        let verify_command = patch
+            .verify_command
+            .clone()
+            .unwrap_or(current.verify_command);
+        let limits = patch.limits.clone().unwrap_or(current.limits);
+        let triage_config_json = patch
+            .triage_config_json
+            .clone()
+            .unwrap_or(current.triage_config_json);
+
+        validate_workflow_ref_tx(&mut tx, auth.tenant_id, workflow_id).await?;
+
+        let updated = sqlx::query_as::<_, IntakeRuleRow>(&format!(
+            "UPDATE intake_rules \
+             SET name = $1, enabled = $2, trigger_kind = $3, filter_json = $4, \
+                 workflow_id = $5, target_ref = $6, priority = $7, prompt_template = $8, \
+                 verify_command_json = $9, limits_json = $10, triage_config_json = $11, \
+                 updated_at = $12 \
+             WHERE tenant_id = $13 AND id = $14 \
+             RETURNING {RULE_COLUMNS}"
+        ))
+        .bind(&name)
+        .bind(enabled)
+        .bind(filter.trigger_kind().as_str())
+        .bind(encode_json(&filter)?)
+        .bind(workflow_id.map(|w| w.as_uuid()))
+        .bind(&target_ref)
+        .bind(priority.as_score())
+        .bind(&prompt_template)
+        .bind(encode_json(&verify_command)?)
+        .bind(encode_json(&limits)?)
+        .bind(&triage_config_json)
+        .bind(now)
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await;
+
+        let row = match updated {
+            Ok(row) => row,
+            Err(err) if is_unique_violation(&err) => {
+                return Err(StoreError::IntakeRuleConflict {
+                    reason: format!(
+                        "an active intake rule named `{name}` already exists for this repository"
+                    ),
+                });
+            }
+            Err(err) => return Err(map_sqlx_err(err)),
+        };
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row.into_domain()
+    }
+
+    async fn archive_intake_rule(
+        &self,
+        auth: &AuthContext,
+        id: IntakeRuleId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        auth.require_admin("deleting intake rules")?;
+        let res = sqlx::query(
+            "UPDATE intake_rules SET archived_at = $1, enabled = false, updated_at = $1 \
+             WHERE tenant_id = $2 AND id = $3 AND archived_at IS NULL",
+        )
+        .bind(now)
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::IntakeRuleNotFound(id));
+        }
+        Ok(())
+    }
+
+    async fn match_rules_for_repository(
+        &self,
+        tenant_id: Uuid,
+        repository_id: RepositoryId,
+        trigger_kind: TriggerKind,
+    ) -> Result<Vec<IntakeRule>, StoreError> {
+        let rows = sqlx::query_as::<_, IntakeRuleRow>(&format!(
+            "SELECT {RULE_COLUMNS} FROM intake_rules \
+             WHERE tenant_id = $1 AND repository_id = $2 AND trigger_kind = $3 \
+               AND enabled = true AND archived_at IS NULL \
+             ORDER BY priority DESC, created_at ASC, id ASC"
+        ))
+        .bind(tenant_id)
+        .bind(repository_id.as_uuid())
+        .bind(trigger_kind.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter().map(IntakeRuleRow::into_domain).collect()
+    }
+}

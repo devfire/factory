@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// `ApiState` fields behind the services, and `AuthState`'s copy of one.
-const STORES: [&str; 8] = [
+const STORES: &[&str] = &[
     "run_store",
     "run_control",
     "workflow_store",
@@ -16,6 +16,13 @@ const STORES: [&str; 8] = [
     "llm_provider_store",
     "mcp_store",
     "mcp_admin_store",
+    "repository_store",
+    "work_item_store",
+    "intake_rule_store",
+    "schedule_store",
+    "intake_source_store",
+    "webhook_delivery_store",
+    "status_outbox_store",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

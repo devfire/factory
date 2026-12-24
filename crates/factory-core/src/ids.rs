@@ -49,6 +49,10 @@ uuid_newtype!(ArtifactId);
 uuid_newtype!(WorkflowId);
 uuid_newtype!(RepositoryId);
 uuid_newtype!(ForgeConnectionId);
+uuid_newtype!(WorkItemId);
+uuid_newtype!(IntakeRuleId);
+uuid_newtype!(ScheduleId);
+uuid_newtype!(IntakeSourceId);
 
 /// Monotonically increasing lease fencing token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

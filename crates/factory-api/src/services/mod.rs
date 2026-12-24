@@ -16,13 +16,20 @@
 
 pub mod approvals;
 pub mod artifacts;
+pub mod backlog_dispatcher;
+pub mod github_intake;
+mod github_intake_match;
 pub mod identity_admin;
+pub mod intake_rules;
 pub mod llm_providers;
 pub mod mcp_servers;
+pub mod repositories;
 pub mod run_stream;
 pub mod runs;
 pub mod skills;
+pub mod status_reporter;
 pub mod stream;
+pub mod work_items;
 pub mod workflows;
 
 use std::sync::Arc;
@@ -97,5 +104,48 @@ impl ApiState {
     #[must_use]
     pub fn mcp_servers(&self) -> mcp_servers::McpServerService {
         mcp_servers::McpServerService::new(Arc::clone(&self.mcp_store), Arc::clone(&self.clock))
+    }
+
+    /// Forge connections, registered repositories, and ref resolution.
+    #[must_use]
+    pub fn repositories(&self) -> repositories::RepositoryService {
+        repositories::RepositoryService::new(
+            Arc::clone(&self.repository_store),
+            self.forge.clone(),
+            Arc::clone(&self.clock),
+        )
+    }
+
+    /// Prioritised work-item backlog.
+    #[must_use]
+    pub fn work_items(&self) -> work_items::WorkItemService {
+        work_items::WorkItemService::new(
+            Arc::clone(&self.work_item_store),
+            Arc::clone(&self.repository_store),
+            Arc::clone(&self.clock),
+        )
+    }
+
+    /// Repository intake rules.
+    #[must_use]
+    pub fn intake_rules(&self) -> intake_rules::IntakeRuleService {
+        intake_rules::IntakeRuleService::new(
+            Arc::clone(&self.intake_rule_store),
+            Arc::clone(&self.clock),
+        )
+    }
+
+    /// Inbound GitHub webhook ingestion service.
+    #[must_use]
+    pub fn github_intake(&self) -> github_intake::GithubIntakeService {
+        github_intake::GithubIntakeService::new(
+            self.config.github_webhook_secret.clone(),
+            Arc::clone(&self.webhook_store),
+            Arc::clone(&self.intake_rule_store),
+            self.forge.clone(),
+            self.forge_issues.clone(),
+            self.webhook_limiter.clone(),
+            Arc::clone(&self.clock),
+        )
     }
 }

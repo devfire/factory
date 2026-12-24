@@ -1,0 +1,312 @@
+//! CLI subcommands for `/v1/work-items` and `/v1/intake-rules`.
+
+use anyhow::{Context, Result};
+use clap::{Subcommand, ValueEnum};
+use factory_api::client_intake::ListWorkItemsParams;
+use factory_api::dto::{
+    CreateIntakeRuleRequest, CreateWorkItemRequest, TriggerFilterDto, UpdateIntakeRuleRequest,
+    UpdateWorkItemRequest, WorkItemStatusDto, WorkPriorityDto,
+};
+use uuid::Uuid;
+
+use crate::api_args::ApiClientArgs;
+use crate::client_cmds::build_client;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliPriority {
+    Low,
+    Normal,
+    High,
+    Urgent,
+}
+
+impl From<CliPriority> for WorkPriorityDto {
+    fn from(p: CliPriority) -> Self {
+        match p {
+            CliPriority::Low => Self::Low,
+            CliPriority::Normal => Self::Normal,
+            CliPriority::High => Self::High,
+            CliPriority::Urgent => Self::Urgent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliWorkItemStatus {
+    PendingTriage,
+    Triaging,
+    Queued,
+    Running,
+    WaitingApproval,
+    Succeeded,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Declined,
+}
+
+impl From<CliWorkItemStatus> for WorkItemStatusDto {
+    fn from(s: CliWorkItemStatus) -> Self {
+        match s {
+            CliWorkItemStatus::PendingTriage => Self::PendingTriage,
+            CliWorkItemStatus::Triaging => Self::Triaging,
+            CliWorkItemStatus::Queued => Self::Queued,
+            CliWorkItemStatus::Running => Self::Running,
+            CliWorkItemStatus::WaitingApproval => Self::WaitingApproval,
+            CliWorkItemStatus::Succeeded => Self::Succeeded,
+            CliWorkItemStatus::Failed => Self::Failed,
+            CliWorkItemStatus::TimedOut => Self::TimedOut,
+            CliWorkItemStatus::Cancelled => Self::Cancelled,
+            CliWorkItemStatus::Declined => Self::Declined,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum WorkItemCommand {
+    /// Enqueue a new work item into the prioritised backlog.
+    Create {
+        #[arg(long)]
+        repository: Uuid,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long, default_value = "HEAD")]
+        target_ref: String,
+        #[arg(long)]
+        workflow: Option<Uuid>,
+        #[arg(long, value_enum, default_value_t = CliPriority::Normal)]
+        priority: CliPriority,
+        #[arg(long)]
+        dedup_key: Option<String>,
+    },
+    /// List work items in the active tenant's backlog.
+    List {
+        #[arg(long, value_enum)]
+        status: Option<CliWorkItemStatus>,
+        #[arg(long)]
+        repository: Option<Uuid>,
+        #[arg(long, value_enum)]
+        priority: Option<CliPriority>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Show a single work item.
+    Get { id: Uuid },
+    /// Change a work item's priority.
+    Priority {
+        id: Uuid,
+        #[arg(value_enum)]
+        priority: CliPriority,
+    },
+    /// Cancel a queued or pending-triage work item.
+    Cancel { id: Uuid },
+    /// Retry a failed, timed-out, or cancelled work item.
+    Retry { id: Uuid },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum IntakeRuleCommand {
+    /// Create a GitHub issue-label intake rule (tenant admin).
+    Create {
+        #[arg(long)]
+        repository: Uuid,
+        #[arg(long)]
+        name: String,
+        /// Trigger on GitHub issue label.
+        #[arg(long)]
+        label: Option<String>,
+        /// Trigger on GitHub issue assignment (optional assignee filter).
+        #[arg(long)]
+        on_assign: bool,
+        /// Trigger on `@bot` comment mention.
+        #[arg(long)]
+        on_mention: bool,
+        #[arg(long)]
+        workflow: Option<Uuid>,
+        #[arg(long, default_value = "HEAD")]
+        target_ref: String,
+        #[arg(long, value_enum, default_value_t = CliPriority::Normal)]
+        priority: CliPriority,
+        #[arg(long, default_value = "")]
+        prompt_template: String,
+    },
+    /// List active intake rules.
+    List {
+        #[arg(long)]
+        repository: Option<Uuid>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Show one intake rule.
+    Get { id: Uuid },
+    /// Enable or disable an intake rule (tenant admin).
+    SetEnabled {
+        id: Uuid,
+        #[arg(long)]
+        enabled: bool,
+    },
+    /// Archive an intake rule (tenant admin).
+    Delete { id: Uuid },
+}
+
+pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand) -> Result<()> {
+    let client = build_client(api)?;
+    match command {
+        WorkItemCommand::Create {
+            repository,
+            title,
+            body,
+            prompt,
+            target_ref,
+            workflow,
+            priority,
+            dedup_key,
+        } => {
+            let item = client
+                .create_work_item(&CreateWorkItemRequest {
+                    repository_id: repository,
+                    title,
+                    body,
+                    prompt,
+                    target_ref,
+                    workflow_id: workflow,
+                    verify_command: Vec::new(),
+                    limits: None,
+                    priority: priority.into(),
+                    external_dedup_key: dedup_key,
+                })
+                .await
+                .context("failed to enqueue work item")?;
+            println!("{}", serde_json::to_string_pretty(&item)?);
+        }
+        WorkItemCommand::List {
+            status,
+            repository,
+            priority,
+            limit,
+        } => {
+            let list = client
+                .list_work_items(&ListWorkItemsParams {
+                    status: status.map(Into::into),
+                    repository_id: repository,
+                    priority: priority.map(Into::into),
+                    limit,
+                })
+                .await
+                .context("failed to list work items")?;
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        WorkItemCommand::Get { id } => {
+            let item = client.get_work_item(id).await.context("failed to get work item")?;
+            println!("{}", serde_json::to_string_pretty(&item)?);
+        }
+        WorkItemCommand::Priority { id, priority } => {
+            let item = client
+                .update_work_item(
+                    id,
+                    &UpdateWorkItemRequest {
+                        priority: Some(priority.into()),
+                    },
+                )
+                .await
+                .context("failed to update work item priority")?;
+            println!("{}", serde_json::to_string_pretty(&item)?);
+        }
+        WorkItemCommand::Cancel { id } => {
+            let item = client
+                .cancel_work_item(id)
+                .await
+                .context("failed to cancel work item")?;
+            println!("{}", serde_json::to_string_pretty(&item)?);
+        }
+        WorkItemCommand::Retry { id } => {
+            let item = client
+                .retry_work_item(id)
+                .await
+                .context("failed to retry work item")?;
+            println!("{}", serde_json::to_string_pretty(&item)?);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleCommand) -> Result<()> {
+    let client = build_client(api)?;
+    match command {
+        IntakeRuleCommand::Create {
+            repository,
+            name,
+            label,
+            on_assign,
+            on_mention,
+            workflow,
+            target_ref,
+            priority,
+            prompt_template,
+        } => {
+            let filter = match (label, on_assign, on_mention) {
+                (Some(label), false, false) => TriggerFilterDto::GithubIssueLabeled { label },
+                (None, true, false) => TriggerFilterDto::GithubIssueAssigned { assignee: None },
+                (None, false, true) => TriggerFilterDto::GithubIssueCommentMention {
+                    mention_handle: None,
+                },
+                _ => anyhow::bail!("specify exactly one of --label, --on-assign, or --on-mention"),
+            };
+            let rule = client
+                .create_intake_rule(&CreateIntakeRuleRequest {
+                    repository_id: repository,
+                    name,
+                    enabled: true,
+                    filter,
+                    workflow_id: workflow,
+                    target_ref,
+                    priority: priority.into(),
+                    prompt_template,
+                    verify_command: Vec::new(),
+                    limits: None,
+                })
+                .await
+                .context("failed to create intake rule")?;
+            println!("{}", serde_json::to_string_pretty(&rule)?);
+        }
+        IntakeRuleCommand::List { repository, limit } => {
+            let list = client
+                .list_intake_rules(repository, limit)
+                .await
+                .context("failed to list intake rules")?;
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        IntakeRuleCommand::Get { id } => {
+            let rule = client
+                .get_intake_rule(id)
+                .await
+                .context("failed to get intake rule")?;
+            println!("{}", serde_json::to_string_pretty(&rule)?);
+        }
+        IntakeRuleCommand::SetEnabled { id, enabled } => {
+            let rule = client
+                .update_intake_rule(
+                    id,
+                    &UpdateIntakeRuleRequest {
+                        enabled: Some(enabled),
+                        ..UpdateIntakeRuleRequest::default()
+                    },
+                )
+                .await
+                .context("failed to update intake rule")?;
+            println!("{}", serde_json::to_string_pretty(&rule)?);
+        }
+        IntakeRuleCommand::Delete { id } => {
+            client
+                .delete_intake_rule(id)
+                .await
+                .context("failed to archive intake rule")?;
+            println!("archived intake rule {id}");
+        }
+    }
+    Ok(())
+}

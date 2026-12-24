@@ -26,8 +26,16 @@ use super::conformance::Operation;
 use super::fakes::{FakeEngine, FakeForge};
 
 pub const PASSWORD: &str = "correct horse battery";
+pub const WEBHOOK_SECRET: &str = "test-github-webhook-secret-32bytes";
 pub const WORKFLOW: &str =
     "version: \"1\"\nname: sweep\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+
+/// Signs a raw webhook payload using `WEBHOOK_SECRET` in `sha256=<hex>` format.
+pub fn sign_github_webhook(body: &[u8]) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, WEBHOOK_SECRET.as_bytes());
+    let tag = ring::hmac::sign(&key, body);
+    format!("sha256={}", hex::encode(tag.as_ref()))
+}
 
 /// A request as the sweep sends it: a JSON body unless `raw` replaces it.
 #[derive(Clone)]
@@ -106,7 +114,9 @@ pub fn valid_body(operation_id: &str) -> Value {
         "local_token" => json!({ "username": "admin", "password": PASSWORD }),
         "switch_tenant" => json!({ "slug": "no-such-tenant" }),
         "authorize_forge_connection" => json!({ "account": "acme" }),
-        "patch_llm_provider" | "patch_mcp_server" => json!({ "enabled": true }),
+        "patch_llm_provider" | "patch_mcp_server" | "update_intake_rule" => {
+            json!({ "enabled": true })
+        }
         "enroll_llm_provider" => json!({ "config": {
             "role_arn": "arn:aws:iam::123456789012:role/factory",
             "region": "us-east-1",
@@ -143,6 +153,27 @@ pub fn valid_body(operation_id: &str) -> Value {
         "replace_workflow_llm_bindings" => json!({ "llm_provider_ids": [] }),
         "replace_workflow_mcp_bindings" => json!({ "bindings": [] }),
         "bind_workflow_mcp_server" => json!({}),
+        "create_work_item" => json!({
+            "repository_id": id,
+            "workflow_id": id,
+            "title": "sweep item",
+            "prompt": "sweep prompt",
+        }),
+        "update_work_item" => json!({ "priority": "high" }),
+        "create_intake_rule" => json!({
+            "name": "sweep-rule",
+            "repository_id": id,
+            "workflow_id": id,
+            "filter": { "kind": "github_issue_labeled", "label": "factory" },
+        }),
+        "github_webhook" => json!({
+            "action": "labeled",
+            "installation": { "id": 1 },
+            "repository": { "id": 1 },
+            "sender": { "id": 1, "login": "alice", "type": "User" },
+            "issue": { "id": 1, "number": 1, "title": "Sweep" },
+            "label": { "name": "factory" },
+        }),
         other => panic!("no example request body for `{other}`; add one"),
     }
 }
@@ -177,6 +208,15 @@ pub fn call(op: &Operation<'_>, token: &str, tenant: Uuid, user: Uuid, id: Uuid)
     if !op.value["requestBody"].is_null() {
         call.body = Some(valid_body(op.id).to_string());
     }
+    if op.id == "github_webhook" {
+        let raw = call.body.as_deref().unwrap_or("{}").as_bytes();
+        call.token = None;
+        call.headers = vec![
+            ("x-github-delivery", Uuid::new_v4().to_string()),
+            ("x-github-event", "issues".to_owned()),
+            ("x-hub-signature-256", sign_github_webhook(raw)),
+        ];
+    }
     call
 }
 
@@ -204,6 +244,8 @@ pub async fn world(pool: PgPool, configure: impl FnOnce(&mut ApiState)) -> World
     state.config.local_login_enabled = true;
     state.config.local_operator = Some("admin".to_owned());
     state.config.login_limiter = LoginRateLimiter::new(1000, Vec::new());
+    state.config.github_webhook_secret =
+        Some(secrecy::SecretString::from(WEBHOOK_SECRET.to_owned()));
     let (public_key, _) = generate_keypair();
     state.secret_sealer = Some(SecretEncryption::from_base64("v1", &public_key).unwrap());
     state.mcp_oauth = Some(McpOAuth::with_engine(

@@ -52,6 +52,10 @@ impl ForgeConnectApi for FakeForge {
         "github.com"
     }
 
+    fn app_slug(&self) -> &'static str {
+        "factory"
+    }
+
     fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url {
         Url::parse_with_params(
             "https://github.com/login/oauth/authorize",

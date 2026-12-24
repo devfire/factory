@@ -1,0 +1,228 @@
+//! `/v1/work-items` endpoints for the prioritised work backlog.
+
+use axum::Json;
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use factory_core::identity::AuthContext;
+use factory_core::ids::{RepositoryId, WorkItemId, WorkflowId};
+use factory_core::intake::{EnqueueOutcome, WorkItemFilter, WorkItemStatus, WorkPriority};
+use serde::Deserialize;
+use utoipa::IntoParams;
+use uuid::Uuid;
+
+use crate::ApiState;
+use crate::dto::{
+    CreateWorkItemRequest, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT, UpdateWorkItemRequest,
+    WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto,
+    validate_ceiling, validate_work_item_text,
+};
+use crate::error::{ApiError, ProblemDetails};
+use crate::handlers::{ApiJson, ApiPath, ApiQuery, validate_limit};
+use crate::services::work_items::ManualWorkItemInput;
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ListWorkItemsQuery {
+    /// Filter by current work item status.
+    pub status: Option<WorkItemStatusDto>,
+    /// Filter by registered repository UUID.
+    pub repository_id: Option<Uuid>,
+    /// Filter by priority tier.
+    pub priority: Option<WorkPriorityDto>,
+    /// Maximum number of work items to return (1..=200, default 50).
+    #[param(minimum = 1, maximum = 200)]
+    pub limit: Option<u32>,
+}
+
+/// Enqueue a new work item into the prioritised backlog.
+///
+/// When `external_dedup_key` matches an already-active work item on the same
+/// repository, returns `200 OK` with that existing active item instead of
+/// creating a duplicate.
+#[utoipa::path(
+    post,
+    path = "/v1/work-items",
+    tag = "work-items",
+    security(("bearer" = [])),
+    request_body = CreateWorkItemRequest,
+    responses(
+        (status = 201, description = "Work item enqueued", body = WorkItemResponse),
+        (status = 200, description = "Deduplicated against an existing active work item", body = WorkItemResponse),
+        (status = 403, description = "Not permitted to enqueue work on this repository", body = ProblemDetails),
+        (status = 404, description = "Repository or workflow not found", body = ProblemDetails),
+        (status = 409, description = "Workflow archived or tenant active backlog cap reached", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
+    )
+)]
+pub async fn create_work_item(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiJson(body): ApiJson<CreateWorkItemRequest>,
+) -> Result<Response, ApiError> {
+    validate_work_item_text(&body.title, &body.body)?;
+    let limits = body
+        .limits
+        .as_ref()
+        .map(validate_ceiling)
+        .transpose()?
+        .unwrap_or_default();
+    let input = ManualWorkItemInput {
+        repository_id: RepositoryId::from_uuid(body.repository_id),
+        title: body.title,
+        body: body.body,
+        prompt: body.prompt,
+        target_ref: body.target_ref,
+        workflow_id: body.workflow_id.map(WorkflowId::from_uuid),
+        verify_command: body.verify_command,
+        limits,
+        priority: body.priority.into(),
+        external_dedup_key: body.external_dedup_key,
+    };
+    let outcome = state.work_items().submit_manual(&auth, input).await?;
+    match outcome {
+        EnqueueOutcome::Enqueued(item) => Ok((
+            StatusCode::CREATED,
+            Json(WorkItemResponse::from(*item)),
+        )
+            .into_response()),
+        EnqueueOutcome::Deduplicated(existing_id) => {
+            let existing = state.work_items().get(&auth, existing_id).await?;
+            Ok((StatusCode::OK, Json(WorkItemResponse::from(existing))).into_response())
+        }
+    }
+}
+
+/// List work items in the active tenant's backlog, ordered by priority and age.
+#[utoipa::path(
+    get,
+    path = "/v1/work-items",
+    tag = "work-items",
+    security(("bearer" = [])),
+    params(ListWorkItemsQuery),
+    responses(
+        (status = 200, description = "Work items list", body = WorkItemListResponse),
+        (status = 422, description = "Invalid query parameter", body = ProblemDetails),
+    )
+)]
+pub async fn list_work_items(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiQuery(query): ApiQuery<ListWorkItemsQuery>,
+) -> Result<Json<WorkItemListResponse>, ApiError> {
+    let limit = validate_limit(query.limit, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT)?;
+    let filter = WorkItemFilter {
+        status: query.status.map(WorkItemStatus::from),
+        repository_id: query.repository_id.map(RepositoryId::from_uuid),
+        priority: query.priority.map(WorkPriority::from),
+        limit,
+    };
+    let items = state.work_items().list(&auth, &filter).await?;
+    Ok(Json(WorkItemListResponse {
+        work_items: items.into_iter().map(WorkItemResponse::from).collect(),
+    }))
+}
+
+/// Fetch a single work item by UUID.
+#[utoipa::path(
+    get,
+    path = "/v1/work-items/{work_item_id}",
+    tag = "work-items",
+    security(("bearer" = [])),
+    params(("work_item_id" = Uuid, Path, description = "Work item UUID")),
+    responses(
+        (status = 200, description = "Work item", body = WorkItemResponse),
+        (status = 404, description = "Work item not found", body = ProblemDetails),
+    )
+)]
+pub async fn get_work_item(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiPath(work_item_id): ApiPath<Uuid>,
+) -> Result<Json<WorkItemResponse>, ApiError> {
+    let item = state
+        .work_items()
+        .get(&auth, WorkItemId::from_uuid(work_item_id))
+        .await?;
+    Ok(Json(item.into()))
+}
+
+/// Update editable fields of a work item (such as priority).
+#[utoipa::path(
+    patch,
+    path = "/v1/work-items/{work_item_id}",
+    tag = "work-items",
+    security(("bearer" = [])),
+    params(("work_item_id" = Uuid, Path, description = "Work item UUID")),
+    request_body = UpdateWorkItemRequest,
+    responses(
+        (status = 200, description = "Updated work item", body = WorkItemResponse),
+        (status = 403, description = "Not permitted to modify this work item", body = ProblemDetails),
+        (status = 404, description = "Work item not found", body = ProblemDetails),
+    )
+)]
+pub async fn update_work_item(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiPath(work_item_id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<UpdateWorkItemRequest>,
+) -> Result<Json<WorkItemResponse>, ApiError> {
+    let updated = state
+        .work_items()
+        .update(&auth, WorkItemId::from_uuid(work_item_id), &body.into_patch())
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+/// Cancel a queued or pending-triage work item before a run starts.
+#[utoipa::path(
+    post,
+    path = "/v1/work-items/{work_item_id}/cancel",
+    tag = "work-items",
+    security(("bearer" = [])),
+    params(("work_item_id" = Uuid, Path, description = "Work item UUID")),
+    responses(
+        (status = 200, description = "Cancelled work item", body = WorkItemResponse),
+        (status = 403, description = "Not permitted to cancel this work item", body = ProblemDetails),
+        (status = 404, description = "Work item not found", body = ProblemDetails),
+        (status = 409, description = "Work item cannot be cancelled in its current status", body = ProblemDetails),
+    )
+)]
+pub async fn cancel_work_item(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiPath(work_item_id): ApiPath<Uuid>,
+) -> Result<Json<WorkItemResponse>, ApiError> {
+    let cancelled = state
+        .work_items()
+        .cancel(&auth, WorkItemId::from_uuid(work_item_id))
+        .await?;
+    Ok(Json(cancelled.into()))
+}
+
+/// Re-enqueue a failed, timed-out, or cancelled work item.
+#[utoipa::path(
+    post,
+    path = "/v1/work-items/{work_item_id}/retry",
+    tag = "work-items",
+    security(("bearer" = [])),
+    params(("work_item_id" = Uuid, Path, description = "Work item UUID")),
+    responses(
+        (status = 200, description = "Re-enqueued work item", body = WorkItemResponse),
+        (status = 403, description = "Not permitted to retry this work item", body = ProblemDetails),
+        (status = 404, description = "Work item not found", body = ProblemDetails),
+        (status = 409, description = "Work item is not retryable or another active item holds the same deduplication key", body = ProblemDetails),
+    )
+)]
+pub async fn retry_work_item(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiPath(work_item_id): ApiPath<Uuid>,
+) -> Result<Json<WorkItemResponse>, ApiError> {
+    let retried = state
+        .work_items()
+        .retry(&auth, WorkItemId::from_uuid(work_item_id))
+        .await?;
+    Ok(Json(retried.into()))
+}

@@ -269,6 +269,7 @@ mod tests {
                 name: "app".to_owned(),
             }),
             requested_by: "alice".to_owned(),
+            work_origin: None,
             input_commit: factory_core::ids::CommitSha::parse(&"a".repeat(40)).unwrap(),
             input_ref: None,
             workspace_mode: WorkspaceMode::WritableWorktree,

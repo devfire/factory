@@ -323,6 +323,9 @@ pub(crate) fn make_run(tenant_id: Uuid, id: RunId, status: RunStatus) -> Workflo
         repository_id: None,
         environment: std::collections::BTreeMap::new(),
         requested_by: "alice".to_owned(),
+        work_item_id: None,
+        origin: None,
+        change_request_url: None,
         base_commit_sha: factory_core::ids::CommitSha::parse(
             "0123456789abcdef0123456789abcdef01234567",
         )

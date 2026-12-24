@@ -530,6 +530,44 @@ impl FactoryClient {
             .await
     }
 
+    pub(crate) async fn post_raw_json<Resp: DeserializeOwned>(
+        &self,
+        rel_path: &str,
+        headers: &[(&str, &str)],
+        raw_body: Vec<u8>,
+    ) -> Result<Resp, ClientError> {
+        let url = self.join_url(rel_path)?;
+        let mut req = self
+            .http
+            .post(url.clone())
+            .timeout(self.policy.per_attempt_timeout)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(raw_body);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let resp = req.send().await.map_err(ClientError::Transport)?;
+        let status = resp.status();
+        let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+        if status.is_success() {
+            Ok(serde_json::from_slice(&bytes)?)
+        } else if let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&bytes) {
+            Err(ClientError::Api {
+                status,
+                method: "POST".to_owned(),
+                url: url.to_string(),
+                problem: Box::new(problem),
+            })
+        } else {
+            Err(ClientError::UnexpectedStatus {
+                status,
+                method: "POST".to_owned(),
+                url: url.to_string(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            })
+        }
+    }
+
     pub(crate) async fn request_empty<Req>(
         &self,
         method: Method,

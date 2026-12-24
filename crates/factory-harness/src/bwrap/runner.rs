@@ -419,6 +419,7 @@ mod tests {
             repo_url: src.to_string_lossy().into_owned(),
             repository: None,
             requested_by: "alice".to_owned(),
+            work_origin: None,
             input_commit: CommitSha::parse(&head_sha).unwrap(),
             input_ref: None,
             workspace_mode: WorkspaceMode::WritableWorktree,
