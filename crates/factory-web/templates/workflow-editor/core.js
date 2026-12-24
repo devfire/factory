@@ -19,7 +19,7 @@
   const init = JSON.parse($('workflow-initial-data')?.textContent || 'null');
   if (!init) return;
   const draftKey = `factory:wf-draft:${init.workflowId || (init.fromSnapshot ? `snapshot:${init.fromSnapshot}` : 'new')}`, isEdit = init.mode === 'edit';
-  let csrf = init.csrfToken || '', draftWire = null, yamlTimer;
+  let csrf = init.csrfToken || '', draftWire = null, linkMenu = null, yamlTimer;
   const S = {
     mode: 'visual', yaml: init.yaml || '', def: init.def || { version: '1', name: init.name || '', start_at: '', states: {} },
     layout: init.layout || { nodes: {}, viewport: { x: 40, y: 40, zoom: 1 } }, description: init.description || '',

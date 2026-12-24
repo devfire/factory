@@ -60,10 +60,16 @@
     markSelected(); renderEdges(); renderInspector();
   }
 
-  // World height of a slot's port, or nothing while the card is not on screen.
-  function portY(name, slot) {
-    const card = cards.get(name), row = card?.querySelector(`[data-slot="${slot}"]`)?.parentElement;
-    return card?.offsetHeight && row ? S.layout.nodes[name].y + card.clientTop + row.offsetTop + row.offsetHeight / 2 : undefined;
+  // World point where a wire meets a port of a state's card: the right rim of an
+  // output, the left rim of the input. `side` is +1 or -1 accordingly; a card
+  // that is not on screen answers with the middle of that side.
+  function portPoint(name, selector, side) {
+    const card = cards.get(name), port = card.querySelector(selector), rect = cardRect(name);
+    if (!card.offsetHeight || !port) return { x: rect.x + (side > 0 ? rect.w : 0), y: rect.y + rect.h / 2 };
+    // A port is centred on its `top` by a transform, which offsets ignore.
+    let x = port.offsetWidth * (1 + side) / 2, y = 0;
+    for (let n = port; n !== card; n = n.offsetParent) { x += n.offsetLeft; y += n.offsetTop; }
+    return { x: rect.x + card.clientLeft + x, y: rect.y + card.clientTop + y };
   }
 
   function renderEdges() {
@@ -82,10 +88,12 @@
       pairs.get(pair).push(e);
     }
     const rects = new Map([...cards.keys()].map(n => [n, cardRect(n)]));
+    const lanes = [];
     let tools = null;
     for (const group of pairs.values()) group.forEach((e, i) => {
       const others = [...rects].filter(([n]) => n !== e.from && n !== e.to).map(([, r]) => r);
-      const route = routeWire(rects.get(e.from), rects.get(e.to), others, i, group.length, portY(e.from, e.slot));
+      const route = routeWire(portPoint(e.from, `[data-slot="${e.slot}"]`, 1), portPoint(e.to, '.wfe-port.in', -1),
+        rects.get(e.from), rects.get(e.to), others, lanes, i - (group.length - 1) / 2);
       const selected = S.selEdge === e.id, data = { 'data-from': e.from, 'data-to': e.to, 'data-slot': e.slot };
       const wire = svg('g', { class: `wfe-wire${selected ? ' selected' : ''}` });
       const tip = svg('title'); tip.textContent = `${e.from} → ${e.to} (${e.label}) — click to select`;
@@ -103,8 +111,9 @@
         tools.addEventListener('click', () => deleteEdge(e));
       }
     });
-    if (draftWire) {
-      const { x1, y1, x2, y2 } = draftWire, dx = Math.max(40, Math.abs(x2 - x1) / 2);
+    const draft = draftWire || linkMenu?.wire;
+    if (draft) {
+      const { x1, y1, x2, y2 } = draft, dx = Math.max(40, Math.abs(x2 - x1) / 2);
       edgesSvg.append(svg('path', { class: 'edge draft', d: `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}` }));
     }
     if (tools) edgesSvg.append(tools);
@@ -156,8 +165,41 @@
     if (focused) cards.get(focused)?.focus({ preventScroll: true });
   }
 
+  // Asks where a wire dropped on empty canvas should go. Offers every state the
+  // slot can newly point at: not its own, not the one it already points at.
+  function openLinkMenu(wire, clientX, clientY) {
+    const { from, slot } = wire;
+    const current = slotsOf(S.def.states[from]).find(s => s.key === slot);
+    const targets = Object.keys(S.def.states).filter(n => n !== from && n !== current.to);
+    const choose = to => { closeLinkMenu(); wireSlot(from, slot, to); canvas.focus({ preventScroll: true }); };
+    const cancel = () => { closeLinkMenu(); canvas.focus({ preventScroll: true }); };
+    const item = (text, onClick, data) => el('button', { type: 'button', text, onClick, 'data-target': data });
+    const title = `Connect ${from} (${current.label}) to`;
+    const menu = el('div', { class: 'wfe-link-menu', role: 'dialog', 'aria-label': title, tabindex: -1 },
+      el('strong', { text: title }),
+      ...targets.map(n => item(`${ICONS[S.def.states[n].type] || '•'} ${n}`, () => choose(n), n)),
+      targets.length ? null : el('p', { text: 'No other state to connect to. Add a state first.' }),
+      item('Cancel', cancel));
+    menu.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Escape') { e.preventDefault(); cancel(); } });
+    menu.addEventListener('focusout', e => { if (!menu.contains(e.relatedTarget)) closeLinkMenu(); });
+    linkMenu = { node: menu, wire };
+    canvas.append(menu);
+    const r = canvas.getBoundingClientRect();
+    menu.style.left = `${Math.max(4, Math.min(clientX - r.left, r.width - menu.offsetWidth - 4))}px`;
+    menu.style.top = `${Math.max(4, Math.min(clientY - r.top, r.height - menu.offsetHeight - 4))}px`;
+    menu.querySelector('button').focus({ preventScroll: true });
+    renderEdges();
+  }
+  function closeLinkMenu() {
+    if (!linkMenu) return;
+    const { node } = linkMenu;
+    linkMenu = null; // first: removing a focused node fires focusout
+    node.remove(); renderEdges();
+  }
+  window.addEventListener('pointerdown', e => { if (linkMenu && !linkMenu.node.contains(e.target)) closeLinkMenu(); }, true);
+
   canvas.addEventListener('pointerdown', ev => {
-    if (ev.target.closest('.wfe-node,.wfe-zoom,.wfe-wire,.wfe-wire-delete')) return;
+    if (ev.target.closest('.wfe-link-menu,.wfe-node,.wfe-zoom,.wfe-wire,.wfe-wire-delete')) return;
     if (S.selEdge) { S.selEdge = null; renderEdges(); }
     const sx = ev.clientX, sy = ev.clientY, ox = S.layout.viewport.x, oy = S.layout.viewport.y;
     const mv = e => { S.layout.viewport.x = ox + e.clientX - sx; S.layout.viewport.y = oy + e.clientY - sy; applyViewport(); };
@@ -170,9 +212,12 @@
     Object.assign(draftWire, { x2: at.x, y2: at.y }); renderEdges();
   });
   window.addEventListener('pointerup', e => {
-    if (!draftWire) return; const { from, slot } = draftWire; draftWire = null;
+    if (!draftWire) return; const wire = draftWire; draftWire = null;
     const target = document.elementsFromPoint(e.clientX, e.clientY).map(n => n.closest('.wfe-node')).find(Boolean)?.dataset.name;
-    if (target) wireSlot(from, slot, target); else renderEdges();
+    if (target) { wireSlot(wire.from, wire.slot, target); return; }
+    const over = document.elementFromPoint(e.clientX, e.clientY);
+    if (canvas.contains(over) && !over.closest('.wfe-zoom')) openLinkMenu(wire, e.clientX, e.clientY);
+    else renderEdges();
   });
 
   $('btnAdd').addEventListener('click', () => {

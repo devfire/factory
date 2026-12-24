@@ -33,7 +33,7 @@
   canvas.append(el('div', { class: 'wfe-zoom' },
     zoomButton('out', '−', 'Zoom out', () => zoomBy(1 / 1.2)), zoomLabel,
     zoomButton('in', '+', 'Zoom in', () => zoomBy(1.2)), zoomButton('fit', 'Fit', 'Fit to view', fitView)));
-  canvas.addEventListener('wheel', e => { e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY); }, { passive: false });
+  canvas.addEventListener('wheel', e => { if (e.target.closest('.wfe-link-menu')) return; e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY); }, { passive: false });
 
   function deleteSelection() {
     const edge = edgesOf(S.def).find(e => e.id === S.selEdge);

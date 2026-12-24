@@ -11,7 +11,8 @@
     || (!isEdit && S.description !== saved.description)
     || Object.entries(saved.nodes).some(([n, p]) => { const q = S.layout.nodes[n]; return q && (q.x !== p.x || q.y !== p.y); });
   // A new workflow, or an older revision being restored, is publishable as is.
-  const canSave = () => !init.archived && (!isEdit || init.editingRevision !== init.latestRevision || isDirty());
+  const isBlank = () => !S.yaml.trim() && !Object.keys(S.def.states || {}).length;
+  const canSave = () => !init.archived && !isBlank() && (!isEdit || init.editingRevision !== init.latestRevision || isDirty());
   const snap = () => ({ def: clone(S.def), layout: clone(S.layout), yaml: S.yaml, visualDirty: S.visualDirty, yamlDirty: S.yamlDirty, yamlPending: S.yamlPending });
   // Each older revision opened for editing has its own draft. The latest one is
   // not numbered, so its draft still turns up (as a conflict) after a publish.

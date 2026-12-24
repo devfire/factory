@@ -188,3 +188,58 @@ test('the workspace fits in the window', async t => {
   assert.ok(await page.evaluate("document.documentElement.scrollHeight <= innerHeight"));
   assert.ok(await page.evaluate("q('#wfeWorkspace').getBoundingClientRect().bottom <= innerHeight"));
 });
+
+test('a new workflow opens on a blank canvas that cannot be saved yet', async t => {
+  const server = await startEditorServer({ def: null, yaml: '', name: '' });
+  t.after(() => server.close());
+  const page = await browser.newPage(server.url);
+  t.after(async () => { await page.evaluate('sessionStorage.clear()'); await page.close(); });
+  await page.waitFor("document.querySelector('#btnSave').disabled");
+  assert.equal(await page.evaluate("document.querySelectorAll('.wfe-node').length"), 0);
+  await page.evaluate("document.getElementById('btnAdd').click()");
+  assert.equal(await page.evaluate("document.querySelector('#btnSave').disabled"), false);
+  assert.equal(await page.evaluate("document.querySelector('.wfe-badge').closest('.wfe-node').dataset.name"), 'State1');
+});
+
+test('a wire dropped on empty canvas asks which state to link', async t => {
+  const def = workflow({ A: task({ next: 'B' }), B: task({ end: true }), C: { type: 'succeed' } });
+  const layout = { nodes: { A: { x: 40, y: 40 }, B: { x: 300, y: 40 }, C: { x: 560, y: 40 } }, viewport: { x: 0, y: 0, zoom: 1 } };
+  const page = await open(t, { def, layout });
+  const drop = (from, slot) => page.evaluate(`(() => {
+    const c = q('#wfeCanvas').getBoundingClientRect();
+    drag(q('[data-name=${from}] .out[data-slot="${slot}"]'), { x: c.left + 100, y: Math.min(c.bottom, innerHeight) - 40 });
+  })()`);
+  const offered = () => page.evaluate("[...document.querySelectorAll('.wfe-link-menu [data-target]')].map(b => b.dataset.target)");
+  await drop('A', 'next');
+  assert.deepEqual(await offered(), ['C']); // not itself, not its current target
+  assert.ok(await page.evaluate("Boolean(q('path.edge.draft'))"));
+  await page.evaluate("key('Escape')");
+  assert.ok(await page.evaluate("!q('.wfe-link-menu') && !q('path.edge.draft')"));
+  await drop('B', 'next');
+  assert.deepEqual(await offered(), ['A', 'C']);
+  await page.evaluate("click(q('.wfe-link-menu [data-target=C]'))");
+  assert.equal(await page.evaluate('stored().def.states.B.next'), 'C');
+  assert.equal(await page.evaluate("q('.wfe-link-menu')"), null);
+});
+
+test('every wire runs from its output port to the target input port', async t => {
+  const def = workflow({
+    C: { type: 'choice', choices: [{ condition: { is_present: { variable: '$.a', value: true } }, next: 'D' }], default: 'E' },
+    D: task({ next: 'C', catch: [{ error_equals: ['States.ALL'], next: 'E' }] }),
+    E: { type: 'succeed' },
+  });
+  // Forward, backward and stacked targets.
+  const layout = { nodes: { C: { x: 60, y: 60 }, D: { x: 400, y: 200 }, E: { x: 60, y: 320 } }, viewport: { x: 0, y: 0, zoom: 1 } };
+  const page = await open(t, { def, layout });
+  const wires = await page.evaluate(`[...document.querySelectorAll('.wfe-wire path.edge')].map(p => {
+    const { from, to, slot } = p.dataset, m = p.getScreenCTM();
+    const touches = (at, port) => {
+      const s = p.getPointAtLength(at).matrixTransform(m), r = port.getBoundingClientRect();
+      return s.x >= r.left - 1.5 && s.x <= r.right + 1.5 && s.y >= r.top - 1.5 && s.y <= r.bottom + 1.5;
+    };
+    return { from, to, start: touches(0, card(from).querySelector('[data-slot="' + slot + '"]')),
+      end: touches(p.getTotalLength(), card(to).querySelector('.wfe-port.in')) };
+  })`);
+  assert.equal(wires.length, 4);
+  for (const w of wires) assert.ok(w.start && w.end, JSON.stringify(w));
+});
