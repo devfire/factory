@@ -200,9 +200,10 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                 .get("candidates")
                 .and_then(serde_json::Value::as_array)
                 .is_none_or(|candidates| {
-                    candidates
-                        .iter()
-                        .any(|c| c.get("finishReason").is_some_and(serde_json::Value::is_string))
+                    candidates.iter().any(|c| {
+                        c.get("finishReason")
+                            .is_some_and(serde_json::Value::is_string)
+                    })
                 }),
         };
     }

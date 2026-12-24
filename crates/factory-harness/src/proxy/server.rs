@@ -124,8 +124,7 @@ fn prepare_upstream_body(
         }
         None => raw,
     };
-    let estimate =
-        RequestEstimate::for_request(provider, method, rest, &body, body_json.as_ref());
+    let estimate = RequestEstimate::for_request(provider, method, rest, &body, body_json.as_ref());
     Ok((body, estimate))
 }
 
