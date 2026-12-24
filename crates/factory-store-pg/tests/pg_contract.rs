@@ -177,7 +177,9 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
         .unwrap();
 
     let waiting = store.get_run(&auth, run.id).await.unwrap();
-    assert!(matches!(waiting.status, RunStatus::WaitingApproval { .. }));
+    let RunStatus::WaitingApproval { approval_id } = waiting.status else {
+        panic!("run must wait for approval, got {:?}", waiting.status);
+    };
 
     // SoD (phase 3): once another member exists, the creator cannot self-approve.
     let bob_id = store
@@ -195,6 +197,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
             &auth,
             &IdempotencyKey::parse("approve-self").unwrap(),
             run.id,
+            approval_id,
             &ApprovalDecision::Approve { comment: None },
             now,
         )
@@ -212,6 +215,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
             &bob,
             &approve_key,
             run.id,
+            approval_id,
             &ApprovalDecision::Approve { comment: None },
             now,
         )

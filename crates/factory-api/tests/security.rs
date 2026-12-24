@@ -304,7 +304,9 @@ async fn cross_tenant_run_access_returns_404_both_ways(pool: PgPool) {
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("idempotency-key", "xt-decide")
-                    .body(Body::from(r#"{"decision":"approve"}"#))
+                    .body(Body::from(format!(
+                        r#"{{"decision":"approve","approval_id":"{foreign}"}}"#
+                    )))
                     .unwrap(),
             )
             .await

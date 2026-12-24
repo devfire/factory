@@ -9,7 +9,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{ArtifactId, IdempotencyKey, RunId};
+use factory_core::ids::{ApprovalId, ArtifactId, IdempotencyKey, RunId};
 use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -59,6 +59,7 @@ struct RunTemplate {
     plan_html: Option<SanitizedHtml>,
     plan_truncated: bool,
     plan_artifact_id: Option<String>,
+    approval_id: String,
     approval_status: Option<ApprovalStatus>,
     approval_plan_sha256: String,
     steps: Vec<StepRow>,
@@ -68,6 +69,8 @@ struct RunTemplate {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiDecisionForm {
+    /// The approval rendered next to the plan the reviewer saw.
+    pub approval_id: Uuid,
     pub decision: String,
     #[serde(default)]
     pub comment: String,
@@ -225,6 +228,10 @@ pub async fn run_detail(
         plan_html,
         plan_truncated,
         plan_artifact_id,
+        approval_id: approval
+            .as_ref()
+            .map(|req| req.id.to_string())
+            .unwrap_or_default(),
         approval_status,
         approval_plan_sha256,
         steps,
@@ -347,6 +354,7 @@ pub async fn decide_approval(
             &auth,
             &key,
             RunId::from_uuid(run_id),
+            ApprovalId::from_uuid(form.approval_id),
             &decision,
             state.api.clock.now(),
         )

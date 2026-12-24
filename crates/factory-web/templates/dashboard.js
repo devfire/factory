@@ -747,9 +747,12 @@
     if (!target && !inPipeline) return;
 
     // Preserve in-progress approval comment, active tab, and scroll across
-    // the swap; the refetched page knows nothing of them.
+    // the swap; the refetched page knows nothing of them. A comment belongs
+    // to the plan it was typed under, so a new approval starts empty.
     const savedWheels = captureWheels(workflow);
     if (target) for (const [stage, state] of captureWheels(target)) savedWheels.set(stage, state);
+    const approvalId = root => root?.querySelector('#approval input[name="approval_id"]')?.value;
+    const sameApproval = approvalId(target) === approvalId(newDetails);
     const comment = target?.querySelector('#approval input[name="comment"]')?.value ?? '';
     const activeTab = target?.dataset.section || target?.querySelector('.detail-tab.active')?.hash;
     const body = target?.querySelector('.detail-body');
@@ -761,7 +764,7 @@
       if (inDrawer) newDetails.querySelector('#liveStatus')?.remove();
       target.replaceChildren(...newDetails.children);
       const input = target.querySelector('#approval input[name="comment"]');
-      if (input && comment) input.value = comment;
+      if (input && comment && sameApproval) input.value = comment;
       showSection(target, activeTab || location.hash);
       const newBody = target.querySelector('.detail-body');
       if (newBody) newBody.scrollTop = scrollTop;

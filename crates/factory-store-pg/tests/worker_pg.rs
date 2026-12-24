@@ -2,7 +2,8 @@
 
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use factory_core::error::StoreError;
-use factory_core::ids::{IdempotencyKey, WorkerId};
+use factory_core::identity::AuthContext;
+use factory_core::ids::{ApprovalId, IdempotencyKey, RunId, WorkerId};
 use factory_core::model::{
     ApprovalDecision, ApprovalStatus, CostUsd, RetryPolicy, RunLimits, RunStatus, TaskStatus,
 };
@@ -20,6 +21,14 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio_util::sync::CancellationToken;
+
+async fn pending_approval(store: &PgStore, auth: &AuthContext, run_id: RunId) -> ApprovalId {
+    let status = store.get_run(auth, run_id).await.unwrap().status;
+    let RunStatus::WaitingApproval { approval_id } = status else {
+        panic!("run must wait for approval, got {status:?}");
+    };
+    approval_id
+}
 
 #[sqlx::test(migrations = "./migrations")]
 async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
@@ -51,10 +60,7 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
 
     // DraftPlan -> pauses at WaitForApproval
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
-    assert!(matches!(
-        store.get_run(&auth, run.id).await.unwrap().status,
-        RunStatus::WaitingApproval { .. }
-    ));
+    let plan_v1 = pending_approval(&store, &auth, run.id).await;
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
 
     // Reject with feedback -> re-runs DraftPlan with feedback
@@ -63,6 +69,7 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
             &auth,
             &IdempotencyKey::parse("reject-1").unwrap(),
             run.id,
+            plan_v1,
             &ApprovalDecision::Reject {
                 feedback: "Include readiness check too".to_owned(),
             },
@@ -79,12 +86,32 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         assert!(prompts[1].contains("Include readiness check too"));
     }
 
+    // A reviewer still looking at v1 cannot approve v2 unseen.
+    let plan_v2 = pending_approval(&store, &auth, run.id).await;
+    let stale = store
+        .decide_approval_idempotent(
+            &auth,
+            &IdempotencyKey::parse("approve-stale").unwrap(),
+            run.id,
+            plan_v1,
+            &ApprovalDecision::Approve { comment: None },
+            clock.now(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale, StoreError::InvalidTransition { .. }),
+        "{stale:?}"
+    );
+    assert_eq!(pending_approval(&store, &auth, run.id).await, plan_v2);
+
     // Approve -> Implement -> Verify -> Publish -> Succeeded
     let approved = store
         .decide_approval_idempotent(
             &auth,
             &IdempotencyKey::parse("approve-1").unwrap(),
             run.id,
+            plan_v2,
             &ApprovalDecision::Approve { comment: None },
             clock.now(),
         )
@@ -454,16 +481,14 @@ states:
         .unwrap()
         .into_inner();
     assert!(worker.step_once(CancellationToken::new()).await.unwrap()); // DraftPlan: 40s -> WaitingApproval
-    assert!(matches!(
-        store.get_run(&auth, r_act.id).await.unwrap().status,
-        RunStatus::WaitingApproval { .. }
-    ));
+    let approval_id = pending_approval(&store, &auth, r_act.id).await;
     *clock_cell.lock().unwrap() += ChronoDuration::seconds(3600); // WaitingApproval time excluded
     store
         .decide_approval_idempotent(
             &auth,
             &IdempotencyKey::parse("b-act-approve").unwrap(),
             r_act.id,
+            approval_id,
             &ApprovalDecision::Approve { comment: None },
             clock.now(),
         )

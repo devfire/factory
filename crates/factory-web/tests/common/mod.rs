@@ -9,7 +9,7 @@ use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind,
 };
 use factory_core::identity_memory::InMemoryIdentityStore;
-use factory_core::ids::{ArtifactId, IdempotencyKey, RevisionId, RunId, Sha256Hex};
+use factory_core::ids::{ApprovalId, ArtifactId, IdempotencyKey, RevisionId, RunId, Sha256Hex};
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, CreateRunRequest,
     IdempotentOutcome, RunEvent, RunSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
@@ -69,6 +69,7 @@ impl RunControlStore for FixtureStore {
         _: &AuthContext,
         _: &IdempotencyKey,
         _: RunId,
+        _: ApprovalId,
         _: &ApprovalDecision,
         _: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError> {

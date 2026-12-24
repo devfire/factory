@@ -1083,16 +1083,19 @@ paths:
     post:
       tags:
       - approvals
-      summary: Approve or reject the pending approval gate for a workflow run.
+      summary: Approve or reject the reviewed approval gate of a workflow run.
       description: |-
+        `approval_id` names the approval whose plan was reviewed. If it is no longer the pending
+        one, the decision is refused with `409` and the current plan stays undecided.
+
         The reviewer identity is always derived from the authenticated Bearer principal.
 
         # Errors
 
         Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
         `422` if the decision body cannot be converted, `404` if the run is not found, or the
-        store-mapped status (including `409` for no pending gate or an idempotency conflict and
-        `500` for storage failures) if recording the decision fails.
+        store-mapped status (including `409` when the approval is not pending or the idempotency
+        key conflicts, and `500` for storage failures) if recording the decision fails.
       operationId: decide_approval
       parameters:
       - name: run_id
@@ -1140,7 +1143,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
-          description: No pending approval gate, idempotency conflict, or request in progress
+          description: Approval is not pending, idempotency conflict, or request in progress
           headers:
             Retry-After:
               schema:
@@ -3091,8 +3094,13 @@ components:
       oneOf:
       - type: object
         required:
+        - approval_id
         - decision
         properties:
+          approval_id:
+            type: string
+            format: uuid
+            description: Approval whose plan was reviewed, from `GET /v1/runs/{run_id}/plan`.
           comment:
             type:
             - string
@@ -3103,9 +3111,14 @@ components:
             - approve
       - type: object
         required:
+        - approval_id
         - feedback
         - decision
         properties:
+          approval_id:
+            type: string
+            format: uuid
+            description: Approval whose plan was reviewed, from `GET /v1/runs/{run_id}/plan`.
           decision:
             type: string
             enum:

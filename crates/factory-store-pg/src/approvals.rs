@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{IdempotencyKey, RunId, TaskId};
+use factory_core::ids::{ApprovalId, IdempotencyKey, RunId, TaskId};
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotentOutcome, TaskStatus,
 };
@@ -29,6 +29,7 @@ impl PgStore {
         auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
+        approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError> {
@@ -37,6 +38,7 @@ impl PgStore {
             "tenant_id": auth.tenant_id,
             "user_id": auth.user_id,
             "run_id": run_id,
+            "approval_id": approval_id,
             "reviewer": auth.login,
             "decision": decision,
         }))?;
@@ -75,12 +77,14 @@ impl PgStore {
             }
         }
 
+        // Decide only the approval the reviewer named: another reviewer may
+        // have rejected it since, leaving a newer plan pending.
         let approval_row = sqlx::query_as::<_, ApprovalRow>(
             "SELECT * FROM approval_requests \
-             WHERE run_id = $1 AND status = 'pending' \
-             ORDER BY created_at DESC LIMIT 1 \
+             WHERE id = $1 AND run_id = $2 AND status = 'pending' \
              FOR UPDATE",
         )
+        .bind(approval_id.as_uuid())
         .bind(run_id.as_uuid())
         .fetch_optional(&mut **tx)
         .await
@@ -88,7 +92,10 @@ impl PgStore {
 
         let Some(approval_row) = approval_row else {
             return Err(StoreError::InvalidTransition {
-                reason: format!("no pending approval for run {run_id}"),
+                reason: format!(
+                    "approval {approval_id} is not pending for run {run_id}; \
+                     review the run's current plan"
+                ),
             });
         };
 

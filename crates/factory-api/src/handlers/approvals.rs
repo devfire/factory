@@ -58,7 +58,10 @@ pub async fn get_plan(
     }))
 }
 
-/// Approve or reject the pending approval gate for a workflow run.
+/// Approve or reject the reviewed approval gate of a workflow run.
+///
+/// `approval_id` names the approval whose plan was reviewed. If it is no longer the pending
+/// one, the decision is refused with `409` and the current plan stays undecided.
 ///
 /// The reviewer identity is always derived from the authenticated Bearer principal.
 ///
@@ -66,8 +69,8 @@ pub async fn get_plan(
 ///
 /// Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
 /// `422` if the decision body cannot be converted, `404` if the run is not found, or the
-/// store-mapped status (including `409` for no pending gate or an idempotency conflict and
-/// `500` for storage failures) if recording the decision fails.
+/// store-mapped status (including `409` when the approval is not pending or the idempotency
+/// key conflicts, and `500` for storage failures) if recording the decision fails.
 #[utoipa::path(
     post,
     path = "/v1/runs/{run_id}/approvals/decision",
@@ -85,7 +88,7 @@ pub async fn get_plan(
         (status = 404, description = "Workflow run not found", body = ProblemDetails),
         (
             status = 409,
-            description = "No pending approval gate, idempotency conflict, or request in progress",
+            description = "Approval is not pending, idempotency conflict, or request in progress",
             body = ProblemDetails,
             headers(
                 ("Retry-After" = Option<u64>, description = "Seconds to wait when an identical idempotency key is still in progress")
@@ -101,15 +104,16 @@ pub async fn decide_approval(
     IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<DecideApprovalApiRequest>,
 ) -> Result<Json<ApprovalResponse>, ApiError> {
+    let approval_id = body.approval_id();
     let decision = ApprovalDecision::try_from(body)?;
 
     let id = RunId::from_uuid(run_id);
-    // Existence precheck so nonexistent runs return 404 while existing runs without a pending gate return 409.
+    // Existence precheck so nonexistent runs return 404 while decisions on a non-pending approval return 409.
     let _ = state.run_store.get_run(&auth, id).await?;
 
     let approval = state
         .run_control
-        .decide_approval_idempotent(&auth, &key, id, &decision, state.clock.now())
+        .decide_approval_idempotent(&auth, &key, id, approval_id, &decision, state.clock.now())
         .await?;
 
     Ok(Json(approval.into()))

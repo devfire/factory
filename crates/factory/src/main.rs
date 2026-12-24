@@ -324,6 +324,9 @@ enum Commands {
         #[command(flatten)]
         api: ApiClientArgs,
         run_id: Uuid,
+        /// Approval whose plan you reviewed, as printed by `factory plan`.
+        #[arg(long)]
+        approval_id: Uuid,
         #[arg(long)]
         comment: Option<String>,
         /// Client idempotency key (pass explicitly in resumable CI/automation).
@@ -335,6 +338,9 @@ enum Commands {
         #[command(flatten)]
         api: ApiClientArgs,
         run_id: Uuid,
+        /// Approval whose plan you reviewed, as printed by `factory plan`.
+        #[arg(long)]
+        approval_id: Uuid,
         #[arg(long)]
         feedback: String,
         /// Client idempotency key (pass explicitly in resumable CI/automation).
@@ -448,13 +454,17 @@ async fn main() -> Result<()> {
         Commands::Approve {
             api,
             run_id,
+            approval_id,
             comment,
             idempotency_key,
         } => {
             client_cmds::cmd_decide_approval(
                 &api,
                 run_id,
-                factory_api::dto::DecideApprovalApiRequest::Approve { comment },
+                factory_api::dto::DecideApprovalApiRequest::Approve {
+                    approval_id,
+                    comment,
+                },
                 idempotency_key,
             )
             .await
@@ -462,13 +472,17 @@ async fn main() -> Result<()> {
         Commands::Reject {
             api,
             run_id,
+            approval_id,
             feedback,
             idempotency_key,
         } => {
             client_cmds::cmd_decide_approval(
                 &api,
                 run_id,
-                factory_api::dto::DecideApprovalApiRequest::Reject { feedback },
+                factory_api::dto::DecideApprovalApiRequest::Reject {
+                    approval_id,
+                    feedback,
+                },
                 idempotency_key,
             )
             .await

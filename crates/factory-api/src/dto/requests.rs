@@ -1,5 +1,5 @@
 use super::repo_url::{validate_base_commit_sha, validate_repo_url};
-use factory_core::ids::RepositoryId;
+use factory_core::ids::{ApprovalId, RepositoryId};
 use factory_core::model::{
     ApprovalDecision, CostUsd, CreateRunRequest, RunLimits, RunTarget, RunWorkflowSource,
 };
@@ -263,12 +263,28 @@ fn resolve_limits(dto: Option<RunLimitsApiDto>) -> Result<RunLimits, ValidationE
 #[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DecideApprovalApiRequest {
     Approve {
+        /// Approval whose plan was reviewed, from `GET /v1/runs/{run_id}/plan`.
+        approval_id: Uuid,
         #[serde(default)]
         comment: Option<String>,
     },
     Reject {
+        /// Approval whose plan was reviewed, from `GET /v1/runs/{run_id}/plan`.
+        approval_id: Uuid,
         feedback: String,
     },
+}
+
+impl DecideApprovalApiRequest {
+    /// The approval this decision applies to.
+    #[must_use]
+    pub const fn approval_id(&self) -> ApprovalId {
+        match self {
+            Self::Approve { approval_id, .. } | Self::Reject { approval_id, .. } => {
+                ApprovalId::from_uuid(*approval_id)
+            }
+        }
+    }
 }
 
 impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
@@ -276,7 +292,7 @@ impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
 
     fn try_from(value: DecideApprovalApiRequest) -> Result<Self, Self::Error> {
         match value {
-            DecideApprovalApiRequest::Approve { comment } => {
+            DecideApprovalApiRequest::Approve { comment, .. } => {
                 if let Some(c) = &comment {
                     reject_nul(c, "comment")?;
                 }
@@ -289,7 +305,7 @@ impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
                 }
                 Ok(Self::Approve { comment })
             }
-            DecideApprovalApiRequest::Reject { feedback } => {
+            DecideApprovalApiRequest::Reject { feedback, .. } => {
                 reject_nul(&feedback, "feedback")?;
                 if feedback.trim().is_empty() {
                     return Err(ValidationError::Invalid(
@@ -323,12 +339,14 @@ mod tests {
         );
         assert!(matches!(
             ApprovalDecision::try_from(DecideApprovalApiRequest::Reject {
+                approval_id: uuid::Uuid::nil(),
                 feedback: "bad\0feedback".to_owned(),
             }),
             Err(ValidationError::Invalid(_))
         ));
         assert!(matches!(
             ApprovalDecision::try_from(DecideApprovalApiRequest::Approve {
+                approval_id: uuid::Uuid::nil(),
                 comment: Some("bad\0comment".to_owned()),
             }),
             Err(ValidationError::Invalid(_))

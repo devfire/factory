@@ -278,7 +278,9 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
         (
             Method::POST,
             format!("/v1/runs/{missing}/approvals/decision"),
-            Body::from(r#"{"decision":"approve"}"#),
+            Body::from(format!(
+                r#"{{"decision":"approve","approval_id":"{missing}"}}"#
+            )),
         ),
     ] {
         let resp = router
@@ -329,7 +331,9 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
                 .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", "k-no-gate")
-                .body(Body::from(r#"{"decision":"approve"}"#))
+                .body(Body::from(format!(
+                    r#"{{"decision":"approve","approval_id":"{missing}"}}"#
+                )))
                 .unwrap(),
         )
         .await

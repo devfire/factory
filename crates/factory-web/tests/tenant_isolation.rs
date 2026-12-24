@@ -15,9 +15,11 @@ use factory_core::events::{BroadcastEventBus, EventBus};
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
-use factory_core::ids::IdempotencyKey;
+use factory_core::ids::{ApprovalId, IdempotencyKey, RelativeArtifactPath};
 use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{Clock, RunControlStore, WorkflowStore};
+use factory_core::ports::{
+    ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore, WorkflowStore,
+};
 use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::SecretString;
 use sqlx::PgPool;
@@ -368,6 +370,119 @@ async fn ui_and_sse_cross_tenant_access_returns_404(pool: PgPool) {
         String::from_utf8_lossy(&body).contains("savedWorkflowsBody"),
         "workflows page must mount the live table the SSE snapshot renders into"
     );
+}
+
+/// Issue #182: a decision made on a superseded plan gets 409 from the UI form
+/// and `/v1`, and the pending plan stays undecided until its own form is used.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn decision_on_a_superseded_plan_conflicts(pool: PgPool) {
+    const ALICE_CLI: &str = "alice-cli-token-1234567890";
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let now = FixedClock.now();
+    store
+        .create_session(&NewSession {
+            token_sha256: hash_session_token(ALICE_CLI),
+            user_id: alice.user_id,
+            tenant_id: alice.tenant_id,
+            kind: SessionKind::Cli,
+            expires_at: now + chrono::Duration::days(30),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    let router = build_app(
+        &store,
+        Arc::new(BroadcastEventBus::default()),
+        CancellationToken::new(),
+    );
+
+    // Park the run at its gate with a rejected plan v1 and a pending plan v2.
+    let run = create_run(&store, &alice).await;
+    let task_id = store.list_tasks(&alice, run.id).await.unwrap()[0].id;
+    let plan = store
+        .put_artifact(
+            &alice,
+            PutArtifactRequest {
+                run_id: run.id,
+                task_id,
+                logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
+                content_type: "text/markdown".to_owned(),
+                body: b"# Plan".to_vec(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE workflow_tasks SET state_name = 'WaitForApproval', status = 'waiting_approval' \
+         WHERE id = $1",
+    )
+    .bind(task_id.as_uuid())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let (v1, v2) = (ApprovalId::new(), ApprovalId::new());
+    for (id, status, age_secs) in [(v1, "rejected", 60), (v2, "pending", 0)] {
+        sqlx::query(
+            "INSERT INTO approval_requests (id, run_id, task_id, plan_artifact_id, plan_sha256, \
+                 base_commit_sha, workflow_sha256, prompt, status, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Approve?', $8, $9, $10)",
+        )
+        .bind(id.as_uuid())
+        .bind(run.id.as_uuid())
+        .bind(task_id.as_uuid())
+        .bind(plan.id.as_uuid())
+        .bind(plan.sha256.as_str())
+        .bind(run.base_commit_sha.as_str())
+        .bind(run.workflow_sha256.as_str())
+        .bind(status)
+        .bind(now - chrono::Duration::seconds(age_secs))
+        .bind(now + chrono::Duration::hours(1))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+
+    let csrf = factory_web::auth::csrf_token_for(hash_session_token(ALICE_BROWSER).as_str());
+    let ui_approve = |id: ApprovalId| {
+        Request::post(format!("/ui/runs/{}/decision", run.id))
+            .header(header::COOKIE, format!("factory_session={ALICE_BROWSER}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "csrf_token={csrf}&decision=approve&approval_id={id}"
+            )))
+            .unwrap()
+    };
+    let api_approve = Request::post(format!("/v1/runs/{}/approvals/decision", run.id))
+        .header(header::AUTHORIZATION, format!("Bearer {ALICE_CLI}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "stale-approve")
+        .body(Body::from(format!(
+            r#"{{"decision":"approve","approval_id":"{v1}"}}"#
+        )))
+        .unwrap();
+    for stale in [ui_approve(v1), api_approve] {
+        let uri = stale.uri().clone();
+        let resp = router.clone().oneshot(stale).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{uri}");
+    }
+
+    // Still undecided: the page offers v2, and submitting that form works.
+    let page = router
+        .clone()
+        .oneshot(browser_request(
+            &format!("/ui/runs/{}", run.id),
+            ALICE_BROWSER,
+        ))
+        .await
+        .unwrap();
+    let html = to_bytes(page.into_body(), 1024 * 1024).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&html).contains(&format!(r#"name="approval_id" value="{v2}""#))
+    );
+    let resp = router.oneshot(ui_approve(v2)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 }
 
 async fn first_snapshot(router: &axum::Router, uri: &str, raw: &str) -> String {

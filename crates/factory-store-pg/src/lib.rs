@@ -30,8 +30,8 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{
-    AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId, Sha256Hex,
-    TaskId, WorkerId,
+    ApprovalId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId,
+    Sha256Hex, TaskId, WorkerId,
 };
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ClaimedTask, CostUsd, CreateRunRequest, IdempotentOutcome,
@@ -124,11 +124,19 @@ impl RunControlStore for PgStore {
         auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
+        approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError> {
-        self.decide_approval_idempotent_impl(auth, idempotency_key, run_id, decision, now)
-            .await
+        self.decide_approval_idempotent_impl(
+            auth,
+            idempotency_key,
+            run_id,
+            approval_id,
+            decision,
+            now,
+        )
+        .await
     }
 }
 

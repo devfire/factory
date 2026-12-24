@@ -488,6 +488,7 @@ async fn cross_tenant_isolation_both_ways(pool: PgPool) {
                 &bob,
                 &IdempotencyKey::parse("x-decide").unwrap(),
                 run.id,
+                factory_core::ids::ApprovalId::new(),
                 &factory_core::model::ApprovalDecision::Approve { comment: None },
                 t0
             )

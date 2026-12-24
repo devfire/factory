@@ -2,7 +2,7 @@
 
 use crate::error::StoreError;
 use crate::identity::AuthContext;
-use crate::ids::{IdempotencyKey, RevisionId, RunId, Sha256Hex};
+use crate::ids::{ApprovalId, IdempotencyKey, RevisionId, RunId, Sha256Hex};
 use crate::model::{
     ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary,
     WorkflowRun, WorkflowTask, WorkspaceRevision,
@@ -36,16 +36,21 @@ pub trait RunControlStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError>;
 
-    /// Atomically resolves a pending approval gate under
+    /// Atomically resolves the approval gate `approval_id` under
     /// `(approval:{tenant_id}:{user_id}:{run_id}, key)` and schedules either
     /// `Implement` (on approve) or a new `DraftPlan` visit with feedback
     /// (on reject). A run outside `auth.tenant_id` behaves as if it did
     /// not exist.
+    ///
+    /// `approval_id` names the plan the reviewer saw. Implementations must
+    /// return `InvalidTransition` when it is not the run's pending approval,
+    /// never fall back to whichever gate is pending now.
     async fn decide_approval_idempotent(
         &self,
         auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
+        approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRequest, StoreError>;

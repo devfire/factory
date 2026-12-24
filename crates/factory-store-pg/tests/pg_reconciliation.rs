@@ -148,11 +148,14 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
 
     let t_exp = t1 + chrono::Duration::seconds(60);
     let approve_key = IdempotencyKey::parse("race-approve").unwrap();
+    let gate = store.get_latest_approval(&auth, run.id).await.unwrap();
+    let approval_id = gate.unwrap().id;
     let (dec_res, sweep_res) = tokio::join!(
         store.decide_approval_idempotent(
             &auth,
             &approve_key,
             run.id,
+            approval_id,
             &ApprovalDecision::Approve { comment: None },
             t_exp
         ),
