@@ -131,13 +131,6 @@ impl MintedCredential {
         self.secret.expose_secret()
     }
 
-    /// Consumes the credential and hands the plaintext to the sealer; the
-    /// `SecretString` wrapper zeroizes its buffer on drop.
-    #[must_use]
-    pub fn into_expose(self) -> SecretString {
-        self.secret
-    }
-
     /// Seals the minted secret under `sealer` with row-bound `aad`,
     /// consuming (and zeroizing) the plaintext wrapper.
     ///
