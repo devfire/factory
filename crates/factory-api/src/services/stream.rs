@@ -1,54 +1,63 @@
+//! Transport-free machinery shared by every live stream: the connection
+//! bulkheads, periodic session revalidation and the change-driven read loop.
+//! The HTTP layers own only the SSE framing.
+
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::HeaderMap;
-use axum::response::sse::Event;
-use factory_api::auth::hash_session_token;
-use factory_api::error::ApiError;
-use factory_api::services::runs::RunService;
-use factory_api::services::workflows::WorkflowService;
-use factory_core::events::{ChangeEvent, ChangeSubscription, TryRecvEvent};
+use axum::http::StatusCode;
+use factory_core::events::{ChangeEvent, ChangeSubscription, EventBus, TryRecvEvent};
 use factory_core::identity::{AuthContext, IdentityStore};
 use factory_core::ids::{RunId, Sha256Hex};
 use factory_core::ports::Clock;
-use tokio::sync::OwnedSemaphorePermit;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::revalidation::{RevalidationSchedule, StreamAccess, check_stream_access};
-use crate::WebState;
+use crate::error::ApiError;
+use crate::services::runs::RunService;
 
-pub(crate) const SSE_CHANNEL_CAPACITY: usize = 32;
-pub(crate) const SSE_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
-pub(crate) const SSE_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(5);
+pub const SSE_CHANNEL_CAPACITY: usize = 32;
+pub const SSE_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+pub const SSE_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// Fallback re-read interval when no matching notification arrives.
 /// Recovers from a silently dead `LISTEN` connection or missed wake-up
 /// without waiting on event-bus traffic.
-pub(crate) const SSE_RESYNC_INTERVAL: Duration = Duration::from_secs(20);
+pub const SSE_RESYNC_INTERVAL: Duration = Duration::from_secs(20);
 /// Minimum gap between consecutive list reads on tenant-wide streams
 /// (`stream_runs`, `stream_workflows`), bounding query rate under busy
 /// tenants even when notifications arrive continuously.
-pub(crate) const SSE_MIN_READ_GAP: Duration = Duration::from_millis(500);
+pub const SSE_MIN_READ_GAP: Duration = Duration::from_millis(500);
 /// Global cap on concurrent SSE streams.
-pub(crate) const MAX_SSE_CONNECTIONS: usize = 128;
+pub const MAX_SSE_CONNECTIONS: usize = 128;
 /// Per-tenant cap on concurrent SSE streams: one tenant cannot starve
 /// every other tenant of the shared global pool (bulkhead).
-pub(crate) const MAX_SSE_PER_TENANT: usize = 32;
+pub const MAX_SSE_PER_TENANT: usize = 32;
 /// Per-session cap on concurrent SSE streams: one authenticated session
 /// (e.g. one browser tab family / scripted client) cannot hold the whole
 /// per-tenant quota either.
-pub(crate) const MAX_SSE_PER_SESSION: usize = 8;
-/// Slow-consumer bound for [`SseLoop::send`]: a client that stops reading
+pub const MAX_SSE_PER_SESSION: usize = 8;
+/// Slow-consumer bound for [`StreamLoop::send`]: a client that stops reading
 /// disconnects within this long instead of blocking the send loop (and
 /// holding its permit) indefinitely past the session-revocation check.
-pub(crate) const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) struct ActiveSseGuard;
+pub const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a live stream re-validates its session and tenant binding.
+/// A revoked/expired session or a tenant change terminates the stream, so
+/// staleness after revocation is bounded at 60 s while the store answers.
+pub const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a stream outlives checks that fail without an answer (store
+/// errors). Short outages do not disconnect every client at once, yet a
+/// revocation still takes effect when the store stays unreachable.
+pub const SSE_REVALIDATE_GRACE: Duration = Duration::from_secs(60);
+
+/// Counts a live stream in `factory_sse_connections_active` while held.
+pub struct ActiveSseGuard;
 impl ActiveSseGuard {
-    pub(crate) fn enter() -> Self {
+    #[must_use]
+    pub fn enter() -> Self {
         metrics::gauge!("factory_sse_connections_active").increment(1.0);
         Self
     }
@@ -59,14 +68,29 @@ impl Drop for ActiveSseGuard {
     }
 }
 
-/// Identity of one SSE quota holder for per-session accounting: the
-/// session-token hash when a browser session is present, otherwise the
-/// authenticated user (CLI/device sessions have no cookie to hash).
-pub(crate) fn sse_session_key(auth: &AuthContext, headers: &HeaderMap) -> String {
-    crate::auth::cookie_session_id(headers).map_or_else(
-        || format!("user:{auth_user}", auth_user = auth.user_id),
-        |raw| format!("session:{}", hash_session_token(&raw).as_str()),
-    )
+/// The browser or CLI session a stream was opened with; revalidated while the
+/// stream is live. Holds only the token hash.
+#[derive(Debug, Clone)]
+pub struct SessionRef(pub Sha256Hex);
+
+/// What live streams share across `/v1` and the Web UI: the change bus, one
+/// admission budget, and the shutdown signal that ends them.
+#[derive(Clone)]
+pub struct StreamHub {
+    pub bus: Arc<dyn EventBus>,
+    pub quota: Arc<SseQuota>,
+    pub shutdown: CancellationToken,
+}
+
+impl StreamHub {
+    #[must_use]
+    pub fn new(bus: Arc<dyn EventBus>, shutdown: CancellationToken) -> Self {
+        Self {
+            bus,
+            quota: Arc::new(SseQuota::new()),
+            shutdown,
+        }
+    }
 }
 
 fn quota_err(detail: &'static str) -> ApiError {
@@ -122,9 +146,9 @@ impl SseQuota {
     pub fn try_acquire(
         self: &Arc<Self>,
         auth: &AuthContext,
-        headers: &HeaderMap,
+        session: &SessionRef,
     ) -> Result<SsePermit, ApiError> {
-        let session_key = sse_session_key(auth, headers);
+        let session_key = session.0.as_str().to_owned();
         let global = self
             .global
             .clone()
@@ -210,59 +234,176 @@ impl Drop for SsePermit {
     }
 }
 
+/// Outcome of one re-validation of a live stream.
+#[derive(Debug)]
+enum StreamAccess {
+    Authorized,
+    /// The store answered: the session or run is no longer accessible.
+    Denied,
+    /// The store could not answer, which says nothing about the session.
+    Unknown(ApiError),
+}
+
+/// Checks that the session still resolves to the same user/tenant the
+/// stream was opened with, and — for a per-run stream (`run_id` present) —
+/// that the run is still visible in that tenant.
+async fn check_stream_access(
+    identity_store: &dyn IdentityStore,
+    session: &SessionRef,
+    auth: &AuthContext,
+    clock: &dyn Clock,
+    runs: &RunService,
+    run_id: Option<RunId>,
+) -> StreamAccess {
+    match identity_store
+        .resolve_session(&session.0, clock.now())
+        .await
+    {
+        Ok(Some(session))
+            if session.user_id == auth.user_id && session.tenant_id == auth.tenant_id => {}
+        Ok(_) => return StreamAccess::Denied,
+        Err(err) => return StreamAccess::Unknown(err.into()),
+    }
+    let Some(run_id) = run_id else {
+        return StreamAccess::Authorized;
+    };
+    match runs.get(auth, run_id).await {
+        Ok(_) => StreamAccess::Authorized,
+        Err(err) if err.status == StatusCode::NOT_FOUND => StreamAccess::Denied,
+        Err(err) => StreamAccess::Unknown(err),
+    }
+}
+
+/// Consecutive [`StreamAccess::Unknown`] outcomes.
+struct Outage {
+    since: Instant,
+    retry_in: Duration,
+}
+
+/// When the next re-validation is due. Separate from the query backoff,
+/// which resets on every successful read.
+struct RevalidationSchedule {
+    next_at: Instant,
+    outage: Option<Outage>,
+}
+
+impl RevalidationSchedule {
+    /// Schedule for a stream whose request was authorized just now.
+    fn new() -> Self {
+        Self {
+            next_at: Instant::now() + SSE_REVALIDATE_INTERVAL,
+            outage: None,
+        }
+    }
+
+    fn next_at(&self) -> Instant {
+        self.next_at
+    }
+
+    fn is_due(&self) -> bool {
+        Instant::now() >= self.next_at
+    }
+
+    /// Schedules the check after `access` and returns whether the stream may
+    /// stay open: unknown outcomes retry with backoff until
+    /// [`SSE_REVALIDATE_GRACE`] has passed since the first of them.
+    #[must_use = "the stream must stop when this returns false"]
+    fn record(&mut self, access: &StreamAccess) -> bool {
+        let now = Instant::now();
+        match access {
+            StreamAccess::Authorized => {
+                self.next_at = now + SSE_REVALIDATE_INTERVAL;
+                self.outage = None;
+                true
+            }
+            StreamAccess::Denied => false,
+            StreamAccess::Unknown(_) => {
+                let outage = self.outage.get_or_insert(Outage {
+                    since: now,
+                    retry_in: SSE_ERROR_BACKOFF_INITIAL,
+                });
+                self.next_at = now + outage.retry_in;
+                outage.retry_in = outage.retry_in.saturating_mul(2).min(SSE_ERROR_BACKOFF_MAX);
+                now.duration_since(outage.since) < SSE_REVALIDATE_GRACE
+            }
+        }
+    }
+}
+
+/// Why [`StreamLoop::wait_for_change`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WaitOutcome {
+pub enum WaitOutcome {
     Changed,
     Stopped,
 }
 
-pub(crate) struct SseLoop {
-    pub(crate) tx: mpsc::Sender<Result<Event, Infallible>>,
-    pub(crate) sub: ChangeSubscription,
-    pub(crate) cancel: CancellationToken,
-    pub(crate) identity_store: Arc<dyn IdentityStore>,
-    pub(crate) runs: RunService,
-    pub(crate) workflows: WorkflowService,
-    pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) auth: AuthContext,
-    pub(crate) session_token_sha256: Option<Sha256Hex>,
-    pub(crate) run_id: Option<RunId>,
-    pub(crate) min_read_gap: Duration,
-    pub(crate) backoff: Duration,
-    pub(crate) revalidation: RevalidationSchedule,
+/// One live stream: its subscription, pacing, backoff and periodic session
+/// revalidation. `T` is the item handed to the HTTP layer, which owns the
+/// wire framing.
+pub struct StreamLoop<T> {
+    tx: mpsc::Sender<T>,
+    sub: ChangeSubscription,
+    cancel: CancellationToken,
+    identity_store: Arc<dyn IdentityStore>,
+    runs: RunService,
+    clock: Arc<dyn Clock>,
+    auth: AuthContext,
+    session: SessionRef,
+    run_id: Option<RunId>,
+    min_read_gap: Duration,
+    backoff: Duration,
+    revalidation: RevalidationSchedule,
 }
 
-impl SseLoop {
-    /// Creates a new stream loop and subscribes to `state.event_bus`
-    /// immediately — before any initial store read — so changes committed
-    /// during the initial read are never missed.
-    pub(crate) fn new(
-        state: &WebState,
-        auth: AuthContext,
-        headers: &HeaderMap,
-        run_id: Option<RunId>,
-        min_read_gap: Duration,
-    ) -> (Self, ReceiverStream<Result<Event, Infallible>>) {
-        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
-        let sub = state.event_bus.subscribe();
-        let session_token_sha256 =
-            crate::auth::cookie_session_id(headers).map(|raw| hash_session_token(&raw));
-        let sse = Self {
+/// Whose stream it is and what it watches.
+pub struct StreamScope {
+    pub auth: AuthContext,
+    pub session: SessionRef,
+    /// Set for a per-run stream: the run must stay visible.
+    pub run_id: Option<RunId>,
+    /// Minimum gap between consecutive reads.
+    pub min_read_gap: Duration,
+}
+
+impl<T: Send> StreamLoop<T> {
+    /// Creates a stream loop and subscribes to the event bus immediately —
+    /// before any initial store read — so changes committed during the
+    /// initial read are never missed.
+    #[must_use]
+    pub fn new(
+        hub: &StreamHub,
+        identity_store: Arc<dyn IdentityStore>,
+        runs: RunService,
+        clock: Arc<dyn Clock>,
+        scope: StreamScope,
+    ) -> (Self, ReceiverStream<T>) {
+        let (tx, rx) = mpsc::channel::<T>(SSE_CHANNEL_CAPACITY);
+        let sub = hub.bus.subscribe();
+        let stream = Self {
             tx,
             sub,
-            cancel: state.cancel.clone(),
-            identity_store: state.api.identity_store.clone(),
-            runs: state.api.runs(),
-            workflows: state.api.workflows(),
-            clock: state.api.clock.clone(),
-            auth,
-            session_token_sha256,
-            run_id,
-            min_read_gap,
+            cancel: hub.shutdown.clone(),
+            identity_store,
+            runs,
+            clock,
+            auth: scope.auth,
+            session: scope.session,
+            run_id: scope.run_id,
+            min_read_gap: scope.min_read_gap,
             backoff: SSE_ERROR_BACKOFF_INITIAL,
             revalidation: RevalidationSchedule::new(),
         };
-        (sse, ReceiverStream::new(rx))
+        (stream, ReceiverStream::new(rx))
+    }
+
+    #[must_use]
+    pub fn auth(&self) -> &AuthContext {
+        &self.auth
+    }
+
+    #[must_use]
+    pub fn runs(&self) -> &RunService {
+        &self.runs
     }
 
     /// Sends one event, bounded by [`SSE_SEND_TIMEOUT`]: a slow consumer
@@ -271,7 +412,7 @@ impl SseLoop {
     /// the session-revocation check. Re-validation is also re-checked
     /// before each send, so a revocation that lands while a large batch
     /// is being sent terminates the stream before the next event.
-    pub(crate) async fn send(&mut self, event: Event) -> bool {
+    pub async fn send(&mut self, item: T) -> bool {
         if !self.revalidate_if_due().await {
             return false;
         }
@@ -279,7 +420,7 @@ impl SseLoop {
             biased;
             () = self.cancel.cancelled() => false,
             () = self.tx.closed() => false,
-            res = tokio::time::timeout(SSE_SEND_TIMEOUT, self.tx.send(Ok(event))) => {
+            res = tokio::time::timeout(SSE_SEND_TIMEOUT, self.tx.send(item)) => {
                 matches!(res, Ok(Ok(())))
             }
         }
@@ -293,14 +434,15 @@ impl SseLoop {
         }
     }
 
-    pub(crate) fn reset_backoff(&mut self) {
+    pub fn reset_backoff(&mut self) {
         self.backoff = SSE_ERROR_BACKOFF_INITIAL;
     }
 
     /// Tells the client to back off, sleeps, and doubles the backoff up to
     /// `SSE_ERROR_BACKOFF_MAX`. Returns `false` when the stream should stop.
-    pub(crate) async fn backoff_and_sleep(&mut self) -> bool {
-        if !self.send(Event::default().retry(self.backoff)).await {
+    /// `retry` builds the item announcing the delay.
+    pub async fn backoff_and_sleep(&mut self, retry: impl FnOnce(Duration) -> T + Send) -> bool {
+        if !self.send(retry(self.backoff)).await {
             return false;
         }
         if !self.sleep(self.backoff).await {
@@ -315,7 +457,7 @@ impl SseLoop {
     async fn revalidate_now(&mut self) -> bool {
         let access = check_stream_access(
             &*self.identity_store,
-            self.session_token_sha256.as_ref(),
+            &self.session,
             &self.auth,
             &*self.clock,
             &self.runs,
@@ -334,7 +476,7 @@ impl SseLoop {
         keep_open
     }
 
-    pub(crate) async fn revalidate_if_due(&mut self) -> bool {
+    pub async fn revalidate_if_due(&mut self) -> bool {
         if !self.revalidation.is_due() {
             return true;
         }
@@ -357,7 +499,7 @@ impl SseLoop {
     /// `SSE_RESYNC_INTERVAL` elapses, enforcing `self.min_read_gap` before
     /// returning, periodically re-validating the session, and exiting
     /// promptly on disconnect, shutdown, or event-bus closure.
-    pub(crate) async fn wait_for_change(
+    pub async fn wait_for_change(
         &mut self,
         mut matches: impl FnMut(&ChangeEvent) -> bool,
     ) -> WaitOutcome {
@@ -429,22 +571,20 @@ impl SseLoop {
         }
     }
 
-    pub(crate) fn is_stopped(&self) -> bool {
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
         self.cancel.is_cancelled() || self.tx.is_closed()
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::*;
-    use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use factory_core::events::BroadcastEventBus;
+    use axum::http::StatusCode;
     use factory_core::identity::TenantRole;
-    use tokio_util::sync::CancellationToken;
 
-    use crate::sse::test_support::FakeStore;
-    use crate::sse::test_support::build_sse_loop;
+    use super::*;
+    use crate::auth::hash_session_token;
 
     fn auth_for(tenant_id: Uuid) -> AuthContext {
         AuthContext {
@@ -456,27 +596,22 @@ mod tests {
         }
     }
 
-    fn headers_for(session: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::COOKIE,
-            HeaderValue::from_str(&format!("factory_session={session}")).unwrap(),
-        );
-        headers
+    fn session_for(token: &str) -> SessionRef {
+        SessionRef(hash_session_token(token))
     }
 
     #[test]
     fn sse_per_session_cap_rejects_additional_streams_with_503() {
         let quota = Arc::new(SseQuota::new());
         let auth = auth_for(Uuid::new_v4());
-        let headers = headers_for("session-a");
+        let session = session_for("session-a");
         let _held: Vec<_> = (0..MAX_SSE_PER_SESSION)
-            .map(|_| quota.try_acquire(&auth, &headers).unwrap())
+            .map(|_| quota.try_acquire(&auth, &session).unwrap())
             .collect();
-        let err = quota.try_acquire(&auth, &headers).unwrap_err();
+        let err = quota.try_acquire(&auth, &session).unwrap_err();
         assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
         // A different session in the same tenant is unaffected.
-        let other = headers_for("session-b");
+        let other = session_for("session-b");
         assert!(quota.try_acquire(&auth, &other).is_ok());
     }
 
@@ -491,22 +626,22 @@ mod tests {
         for i in 0..MAX_SSE_PER_TENANT {
             held.push(
                 quota
-                    .try_acquire(&auth_a, &headers_for(&format!("a-{i}")))
+                    .try_acquire(&auth_a, &session_for(&format!("a-{i}")))
                     .unwrap(),
             );
         }
         let err = quota
-            .try_acquire(&auth_a, &headers_for("a-overflow"))
+            .try_acquire(&auth_a, &session_for("a-overflow"))
             .unwrap_err();
         assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
         // Another tenant still gets service (no cross-tenant starvation).
         let auth_b = auth_for(tenant_b);
-        assert!(quota.try_acquire(&auth_b, &headers_for("b-0")).is_ok());
+        assert!(quota.try_acquire(&auth_b, &session_for("b-0")).is_ok());
         // Dropping one permit frees the tenant slot again.
         drop(held.pop().unwrap());
         assert!(
             quota
-                .try_acquire(&auth_a, &headers_for("a-overflow"))
+                .try_acquire(&auth_a, &session_for("a-overflow"))
                 .is_ok()
         );
     }
@@ -521,33 +656,16 @@ mod tests {
             for i in 0..MAX_SSE_PER_TENANT {
                 held.push(
                     quota
-                        .try_acquire(&auth, &headers_for(&format!("t{t}-s{i}")))
+                        .try_acquire(&auth, &session_for(&format!("t{t}-s{i}")))
                         .unwrap(),
                 );
             }
         }
         let auth = auth_for(Uuid::new_v4());
         let err = quota
-            .try_acquire(&auth, &headers_for("overflow"))
+            .try_acquire(&auth, &session_for("overflow"))
             .unwrap_err();
         assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
         drop(held);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn sse_send_times_out_for_slow_consumer() {
-        let bus = BroadcastEventBus::default();
-        let cancel = CancellationToken::new();
-        let store = Arc::new(FakeStore::new(vec![], vec![]));
-        let (mut sse, _body, _auth) =
-            build_sse_loop(store, &bus, cancel, None, Duration::ZERO).await;
-        // Fill the bounded channel without polling the body stream:
-        // the consumer is stalled.
-        for _ in 0..SSE_CHANNEL_CAPACITY {
-            assert!(sse.send(Event::default().data("x")).await);
-        }
-        // The next send must disconnect within SSE_SEND_TIMEOUT rather
-        // than blocking indefinitely.
-        assert!(!sse.send(Event::default().data("overflow")).await);
     }
 }

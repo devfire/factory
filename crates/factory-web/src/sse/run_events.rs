@@ -1,40 +1,66 @@
-use std::time::Duration;
+use std::convert::Infallible;
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::error::ApiError;
-use factory_api::services::runs::validate_event_cursor;
-use factory_core::events::ChangeEvent;
+use factory_api::services::run_stream::{RunStreamItem, initial_cursor};
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
-use factory_core::model::RunEvent;
 use serde::Deserialize;
+use tokio_stream::StreamExt;
 use uuid::Uuid;
 
-use super::stream_loop::{ActiveSseGuard, SseLoop, WaitOutcome};
+use super::session_ref;
 use crate::WebState;
-
-const SSE_BATCH_LIMIT: u32 = 100;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SseEventsQuery {
     pub after_seq: Option<i64>,
 }
-/// Initial event cursor: `Last-Event-ID` header wins over `after_seq`.
-fn initial_cursor(headers: &HeaderMap, query: &SseEventsQuery) -> Result<i64, ApiError> {
-    let cursor = match headers.get("last-event-id") {
-        Some(val) => val
-            .to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .ok_or_else(|| ApiError::unprocessable("Last-Event-ID must be an integer"))?,
-        None => query.after_seq.unwrap_or(0),
+
+/// The browser framing of one stream item. Named domain events cannot be
+/// wildcard-listened to from `EventSource`, so each batch is followed by one
+/// `change` event that tells the page to refetch the run fragment.
+pub(super) fn frame(run_id: RunId, item: RunStreamItem) -> Option<Event> {
+    let (seq, name, data) = match item {
+        RunStreamItem::Event(ev) => (ev.seq, ev.event_type, ev.payload_json),
+        RunStreamItem::BatchEnd { seq, event_type } => (
+            seq,
+            "change".to_owned(),
+            serde_json::json!({
+                "seq": seq,
+                "event_type": event_type,
+                "run_id": run_id.as_uuid(),
+            }),
+        ),
+        RunStreamItem::Done { seq } => (
+            seq,
+            "done".to_owned(),
+            serde_json::json!({ "seq": seq, "run_id": run_id.as_uuid() }),
+        ),
+        RunStreamItem::Retry(delay) => return Some(Event::default().retry(delay)),
     };
-    validate_event_cursor(cursor)
+    match Event::default()
+        .id(seq.to_string())
+        .event(name)
+        .json_data(data)
+    {
+        Ok(event) => Some(event),
+        Err(err) => {
+            tracing::warn!(
+                run_id = %run_id,
+                seq,
+                error = %err,
+                "sse run events stream failed to serialize an event"
+            );
+            None
+        }
+    }
 }
+
 /// Streams append-only `run_events` over SSE, replaying from `Last-Event-ID` or `after_seq`.
 ///
 /// # Errors
@@ -51,222 +77,14 @@ pub async fn stream_run_events(
     headers: HeaderMap,
     Query(query): Query<SseEventsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cursor = initial_cursor(&headers, &query)?;
-
-    let permit = state.sse_quota.try_acquire(&auth, &headers)?;
-
+    let cursor = initial_cursor(headers.get("last-event-id"), query.after_seq)?;
     let id = RunId::from_uuid(run_id);
-    state.api.runs().get(&auth, id).await?;
-    let (sse, stream) = SseLoop::new(&state, auth, &headers, Some(id), Duration::ZERO);
-
-    tokio::spawn(async move {
-        let _permit = permit;
-        let _guard = ActiveSseGuard::enter();
-        drive_run_events_stream(sse, id, cursor).await;
-    });
-
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
-}
-
-enum ChangeSend {
-    Sent,
-    Break,
-    Return,
-}
-
-/// Sends one batch of domain events, advancing the cursor per event.
-/// None means the sink closed (caller returns); Some(last) carries
-/// the batch tail for the normalized change event.
-async fn send_domain_events(
-    sse: &mut SseLoop,
-    id: RunId,
-    my_tenant: Uuid,
-    events: Vec<RunEvent>,
-    cursor: &mut i64,
-) -> Option<Option<(i64, String)>> {
-    let mut last_event: Option<(i64, String)> = None;
-    for ev in events {
-        *cursor = ev.seq;
-        last_event = Some((ev.seq, ev.event_type.clone()));
-        let sse_ev = match Event::default()
-            .id(ev.seq.to_string())
-            .event(ev.event_type)
-            .json_data(ev.payload_json)
-        {
-            Ok(sse_ev) => sse_ev,
-            Err(err) => {
-                tracing::warn!(
-                    tenant_id = %my_tenant,
-                    run_id = %id,
-                    seq = ev.seq,
-                    error = %err,
-                    "sse run events stream failed to serialize event payload"
-                );
-                continue;
-            }
-        };
-        if !sse.send(sse_ev).await {
-            return None;
-        }
-    }
-    Some(last_event)
-}
-
-/// Sends the normalized per-batch change wake-up event.
-async fn send_change_event(
-    sse: &mut SseLoop,
-    id: RunId,
-    my_tenant: Uuid,
-    seq: i64,
-    event_type: &str,
-) -> ChangeSend {
-    let change_ev = match Event::default()
-        .id(seq.to_string())
-        .event("change")
-        .json_data(serde_json::json!({
-            "seq": seq,
-            "event_type": event_type,
-            "run_id": id.as_uuid(),
-        })) {
-        Ok(change_ev) => change_ev,
-        Err(err) => {
-            tracing::warn!(
-                tenant_id = %my_tenant,
-                run_id = %id,
-                seq,
-                error = %err,
-                "sse run events stream failed to serialize change event"
-            );
-            return ChangeSend::Break;
-        }
-    };
-    if sse.send(change_ev).await {
-        ChangeSend::Sent
-    } else {
-        ChangeSend::Return
-    }
-}
-
-/// Sends the terminal done event (serialize failures only log).
-async fn send_done_event(sse: &mut SseLoop, id: RunId, my_tenant: Uuid, cursor: i64) {
-    match Event::default()
-        .id(cursor.to_string())
-        .event("done")
-        .json_data(serde_json::json!({
-            "seq": cursor,
-            "run_id": id.as_uuid(),
-        })) {
-        Ok(done_ev) => {
-            sse.send(done_ev).await;
-        }
-        Err(err) => {
-            tracing::warn!(
-                tenant_id = %my_tenant,
-                run_id = %id,
-                seq = cursor,
-                error = %err,
-                "sse run events stream failed to serialize done event"
-            );
-        }
-    }
-}
-
-async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
-    let my_tenant = sse.auth.tenant_id;
-    loop {
-        if !sse.revalidate_if_due().await {
-            break;
-        }
-        // Read run status *before* listing events: if the run is already
-        // terminal now, every final event was committed before `list_events`
-        // runs, so once we drain a non-full batch we cannot miss any trailing
-        // events. Conversely, if it finishes while we are listing or sending,
-        // `already_terminal` is false and we loop again to fetch the rest
-        // before emitting `done`.
-        let run = match sse.runs.get(&sse.auth, id).await {
-            Ok(run) => run,
-            Err(err) => {
-                tracing::warn!(
-                    tenant_id = %my_tenant,
-                    run_id = %id,
-                    error = %err.detail,
-                    "sse run events stream get_run failed"
-                );
-                if !sse.backoff_and_sleep().await {
-                    break;
-                }
-                continue;
-            }
-        };
-        let already_terminal = run.status.is_terminal();
-        let events = match sse
-            .runs
-            .events_after(&sse.auth, id, cursor, SSE_BATCH_LIMIT)
-            .await
-        {
-            Ok(events) => events,
-            Err(err) => {
-                tracing::warn!(
-                    tenant_id = %my_tenant,
-                    run_id = %id,
-                    cursor,
-                    error = %err.detail,
-                    "sse run events stream list_events failed"
-                );
-                if !sse.backoff_and_sleep().await {
-                    break;
-                }
-                continue;
-            }
-        };
-        sse.reset_backoff();
-        let full_batch = events.len() >= usize::try_from(SSE_BATCH_LIMIT).unwrap_or(usize::MAX);
-        let Some(last_event) =
-            send_domain_events(&mut sse, id, my_tenant, events, &mut cursor).await
-        else {
-            return;
-        };
-        // Normalized wake-up for UI clients: named domain events cannot
-        // be wildcard-listened to from `EventSource`, so one `change`
-        // per batch tells the page to refetch the run fragment. Raw
-        // domain events above stay for existing stream consumers.
-        if let Some((seq, event_type)) = last_event {
-            match send_change_event(&mut sse, id, my_tenant, seq, &event_type).await {
-                ChangeSend::Sent => {}
-                ChangeSend::Break => break,
-                ChangeSend::Return => return,
-            }
-        }
-        if full_batch {
-            if sse.is_stopped() {
-                break;
-            }
-            continue;
-        }
-        if already_terminal {
-            // Terminal + drained: tell the client to close instead
-            // of auto-reconnecting into an immediately-closing
-            // stream.
-            send_done_event(&mut sse, id, my_tenant, cursor).await;
-            break;
-        }
-        let current_cursor = cursor;
-        match sse
-            .wait_for_change(|ev| match ev {
-                ChangeEvent::Run {
-                    tenant_id,
-                    run_id,
-                    seq,
-                } => *tenant_id == my_tenant && *run_id == id && *seq >= current_cursor,
-                ChangeEvent::Resync => true,
-                ChangeEvent::Workflow { .. } => false,
-            })
-            .await
-        {
-            WaitOutcome::Changed => {}
-            WaitOutcome::Stopped => break,
-        }
-    }
+    let items = state
+        .api
+        .follow_run(auth, session_ref(&headers)?, id, cursor)
+        .await?;
+    let events = items.filter_map(move |item| frame(id, item).map(Ok::<_, Infallible>));
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 #[cfg(test)]
@@ -274,14 +92,16 @@ async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use factory_core::events::BroadcastEventBus;
     use factory_core::model::{RunEvent, RunStatus};
     use tokio_stream::StreamExt;
     use tokio_util::sync::CancellationToken;
 
-    use crate::sse::stream_loop::SSE_RESYNC_INTERVAL;
     use crate::sse::test_support::*;
+    use factory_api::services::run_stream::{RUN_STREAM_BATCH_LIMIT, drive_run_events};
+    use factory_api::services::stream::SSE_RESYNC_INTERVAL;
 
     #[tokio::test(start_paused = true)]
     async fn run_stream_does_not_drop_final_events_when_run_finishes_mid_batch() {
@@ -292,14 +112,8 @@ mod tests {
             vec![],
             vec![make_event(run_id, 1, "run_started")],
         ));
-        let (sse, body, auth) = build_sse_loop(
-            store.clone(),
-            &bus,
-            cancel.clone(),
-            Some(run_id),
-            Duration::ZERO,
-        )
-        .await;
+        let (sse, body, auth) =
+            build_run_loop(store.clone(), &bus, cancel.clone(), run_id, Duration::ZERO).await;
         {
             let mut st = store.state.lock().unwrap();
             st.runs
@@ -310,7 +124,7 @@ mod tests {
                 Some((run_id, make_event(run_id, 2, "run_succeeded")));
         }
 
-        let driver = tokio::spawn(drive_run_events_stream(sse, run_id, 0));
+        let driver = tokio::spawn(drive_run_events(sse, run_id, 0));
         let output = drain_stream_to_string(body).await;
         driver.await.unwrap();
 
@@ -333,26 +147,20 @@ mod tests {
         let run_id = RunId::new();
         let bus = BroadcastEventBus::default();
         let cancel = CancellationToken::new();
-        let total = i64::from(SSE_BATCH_LIMIT) + 5;
+        let total = i64::from(RUN_STREAM_BATCH_LIMIT) + 5;
         let events: Vec<RunEvent> = (1..=total)
             .map(|seq| make_event(run_id, seq, "step_logged"))
             .collect();
         let store = Arc::new(FakeStore::new(vec![], events));
-        let (sse, body, auth) = build_sse_loop(
-            store.clone(),
-            &bus,
-            cancel.clone(),
-            Some(run_id),
-            Duration::ZERO,
-        )
-        .await;
+        let (sse, body, auth) =
+            build_run_loop(store.clone(), &bus, cancel.clone(), run_id, Duration::ZERO).await;
         store.state.lock().unwrap().runs.push(make_run(
             auth.tenant_id,
             run_id,
             RunStatus::Succeeded,
         ));
 
-        let driver = tokio::spawn(drive_run_events_stream(sse, run_id, 0));
+        let driver = tokio::spawn(drive_run_events(sse, run_id, 0));
         let output = drain_stream_to_string(body).await;
         driver.await.unwrap();
 
@@ -375,14 +183,8 @@ mod tests {
             vec![],
             vec![make_event(run_id, 1, "run_started")],
         ));
-        let (sse, mut body, auth) = build_sse_loop(
-            store.clone(),
-            &bus,
-            cancel.clone(),
-            Some(run_id),
-            Duration::ZERO,
-        )
-        .await;
+        let (sse, mut body, auth) =
+            build_run_loop(store.clone(), &bus, cancel.clone(), run_id, Duration::ZERO).await;
         store
             .state
             .lock()
@@ -390,7 +192,7 @@ mod tests {
             .runs
             .push(make_run(auth.tenant_id, run_id, RunStatus::Running));
 
-        let driver = tokio::spawn(drive_run_events_stream(sse, run_id, 0));
+        let driver = tokio::spawn(drive_run_events(sse, run_id, 0));
 
         // Read initial batch (`run_started` + `change`) so the stream parks.
         let mut buf = String::new();
@@ -433,14 +235,8 @@ mod tests {
             vec![],
             vec![make_event(run_id, 1, "run_succeeded")],
         ));
-        let (sse, body, auth) = build_sse_loop(
-            store.clone(),
-            &bus,
-            cancel.clone(),
-            Some(run_id),
-            Duration::ZERO,
-        )
-        .await;
+        let (sse, body, auth) =
+            build_run_loop(store.clone(), &bus, cancel.clone(), run_id, Duration::ZERO).await;
         {
             let mut st = store.state.lock().unwrap();
             st.runs
@@ -448,7 +244,7 @@ mod tests {
             st.fail_get_run_times = 1;
         }
 
-        let driver = tokio::spawn(drive_run_events_stream(sse, run_id, 0));
+        let driver = tokio::spawn(drive_run_events(sse, run_id, 0));
         let output = drain_stream_to_string(body).await;
         driver.await.unwrap();
 

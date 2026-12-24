@@ -27,6 +27,7 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tokio-util.workspace = true
 tower.workspace = true
 tower-http.workspace = true
@@ -40,6 +41,7 @@ uuid.workspace = true
 test-support = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 factory-core = { workspace = true, features = ["test-support"] }
 factory-api = { path = ".", features = ["test-support"] }
 factory-store-pg.workspace = true

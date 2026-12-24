@@ -26,7 +26,6 @@ use factory_core::ports::Clock;
 use factory_store_pg::PgStore;
 use secrecy::SecretString;
 use sqlx::PgPool;
-use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -191,14 +190,13 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         clock: Arc::new(FixedClock),
         readiness: Arc::new(ReadyNow),
         config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(
+            Arc::new(factory_core::events::BroadcastEventBus::default()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
         draining: Arc::new(AtomicBool::new(false)),
     };
-    let router = factory_web::mount_web_and_metrics(
-        build_router(state.clone()),
-        state,
-        Arc::new(factory_core::events::BroadcastEventBus::default()),
-        CancellationToken::new(),
-    );
+    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
 
     // Alice (owner) sees her connection and the connect/relogin/disconnect forms.
     let (status, body) = get_page(&router, ALICE_BROWSER).await;

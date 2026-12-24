@@ -15,6 +15,35 @@ pub struct CreateSkillApiRequest {
     pub markdown: String,
 }
 
+/// Request body for `POST /v1/skills/parse`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParseSkillApiRequest {
+    /// At most 131072 bytes.
+    #[schema(min_length = 1, max_length = 131_072)]
+    pub markdown: String,
+}
+
+/// A parsed `SKILL.md` with its canonical rendering; nothing is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ParsedSkillResponse {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub markdown: String,
+}
+
+impl From<(ParsedSkill, String)> for ParsedSkillResponse {
+    fn from((parsed, markdown): (ParsedSkill, String)) -> Self {
+        Self {
+            name: parsed.name,
+            description: parsed.description,
+            body: parsed.body,
+            markdown,
+        }
+    }
+}
+
 /// Patch-skill request: `description` replaces the description, `markdown`
 /// replaces the document (its frontmatter name must stay the same).
 #[derive(Debug, Clone, Deserialize, ToSchema)]

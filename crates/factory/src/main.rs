@@ -357,6 +357,10 @@ enum Commands {
         after_seq: i64,
         #[arg(long, default_value_t = 100)]
         limit: u32,
+        /// Stream events as they happen, one JSON object per line, until the
+        /// run finishes.
+        #[arg(long, conflicts_with = "limit")]
+        follow: bool,
     },
     /// Validate a workflow DSL YAML file locally and print its canonical SHA-256 hash.
     Validate {
@@ -431,6 +435,7 @@ pub(crate) enum TenantCommand {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)] // One flat command dispatch.
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .json()
@@ -501,7 +506,8 @@ async fn main() -> Result<()> {
             run_id,
             after_seq,
             limit,
-        } => client_cmds::cmd_events(&api, run_id, after_seq, limit).await,
+            follow,
+        } => client_cmds::cmd_events(&api, run_id, after_seq, (!follow).then_some(limit)).await,
         Commands::Login {
             api,
             public_base_url,

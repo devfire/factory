@@ -7,6 +7,7 @@
 //! authenticate `/ui/*` and `/auth/*` via the `factory_session` cookie only
 //! (see `factory-web`).
 
+use crate::services::stream::SessionRef;
 use std::collections::HashSet;
 
 use axum::extract::{Request, State};
@@ -183,6 +184,8 @@ pub async fn require_bearer_auth(
     };
     match resolve_bearer_session(state.identity_store.as_ref(), &token, state.clock.now()).await {
         Ok(Some(context)) => {
+            req.extensions_mut()
+                .insert(SessionRef(hash_session_token(&token)));
             req.extensions_mut().insert(context);
             next.run(req).await
         }

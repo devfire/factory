@@ -2,7 +2,7 @@
 
 use crate::error::StoreError;
 use crate::identity::AuthContext;
-use crate::ids::{ApprovalId, IdempotencyKey, RevisionId, RunId, Sha256Hex};
+use crate::ids::{ApprovalId, IdempotencyKey, RevisionId, RunId, Sha256Hex, WorkflowId};
 use crate::model::{
     ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary,
     WorkflowRun, WorkflowTask, WorkspaceRevision,
@@ -64,6 +64,16 @@ pub trait RunQueryStore: Send + Sync + 'static {
     async fn list_runs(
         &self,
         auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError>;
+
+    /// The newest runs started from one saved workflow, newest first.
+    /// Returns [`StoreError::WorkflowNotFound`] for a workflow the tenant
+    /// does not have.
+    async fn list_workflow_runs(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
         limit: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError>;
 

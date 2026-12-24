@@ -31,7 +31,7 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{
     ApprovalId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId,
-    Sha256Hex, TaskId, WorkerId,
+    Sha256Hex, TaskId, WorkerId, WorkflowId,
 };
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ClaimedTask, CostUsd, CreateRunRequest, IdempotentOutcome,
@@ -152,6 +152,15 @@ impl RunQueryStore for PgStore {
         limit: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         self.list_runs_impl(auth, limit).await
+    }
+
+    async fn list_workflow_runs(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        self.list_workflow_runs_impl(auth, workflow_id, limit).await
     }
 
     async fn list_run_summaries(

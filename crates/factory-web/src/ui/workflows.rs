@@ -10,12 +10,11 @@ use factory_api::dto::{
 };
 use factory_api::error::ApiError;
 use factory_api::handlers::{ApiJson, idempotency_key};
+use factory_api::services::runs::WorkflowSnapshot;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{Sha256Hex, WorkflowId};
+use factory_core::ids::WorkflowId;
 use factory_core::mcp::{McpServerId, McpServerRecord, WorkflowMcpBinding};
-use factory_core::model::{
-    IdempotentOutcome, RunSummary, Workflow, WorkflowDetail, WorkflowRevision, WorkflowRun,
-};
+use factory_core::model::{IdempotentOutcome, Workflow, WorkflowDetail, WorkflowRevision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -239,24 +238,6 @@ async fn load_revision(
         Some(n) => workflows.revision(auth, wf_id, n).await?,
     };
     Ok((detail, rev))
-}
-
-/// The newest `limit` runs of the definition hashed `raw`, newest first, with
-/// the newest one in full for its YAML.
-async fn load_snapshot(
-    state: &WebState,
-    auth: &AuthContext,
-    raw: &str,
-    limit: u32,
-) -> Result<(WorkflowRun, Vec<RunSummary>), ApiError> {
-    let sha = Sha256Hex::parse(raw).map_err(|_| ApiError::not_found("snapshot not found"))?;
-    let service = state.api.runs();
-    let runs = service.list_by_workflow_sha(auth, &sha, limit).await?;
-    let Some(latest) = runs.first() else {
-        return Err(ApiError::not_found("snapshot not found"));
-    };
-    let run = service.get(auth, latest.id).await?;
-    Ok((run, runs))
 }
 
 fn editor_page(
@@ -560,10 +541,16 @@ pub async fn workflow_snapshot(
     Extension(csrf): Extension<CsrfToken>,
     Path(sha256): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (latest, runs) = load_snapshot(&state, &auth, &sha256, MAX_UI_WORKFLOW_RUNS).await?;
-    let yaml = latest.workflow_yaml;
-    let name =
-        factory_dsl::parse_and_validate_existing(&yaml).map_or(latest.workflow_name, |d| d.name);
+    let WorkflowSnapshot {
+        name,
+        workflow_yaml: yaml,
+        runs,
+        ..
+    } = state
+        .api
+        .runs()
+        .snapshot(&auth, &sha256, MAX_UI_WORKFLOW_RUNS)
+        .await?;
     let (schema, start_at, preview, state_table) = fill_from_yaml(&yaml);
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
@@ -601,8 +588,8 @@ pub async fn workflow_new(
 ) -> Result<Response, ApiError> {
     let (snapshot_yaml, from_snapshot) = match &q.from_snapshot {
         Some(raw) => {
-            let (run, _) = load_snapshot(&state, &auth, raw, 1).await?;
-            (Some(run.workflow_yaml), Some(raw.clone()))
+            let snapshot = state.api.runs().snapshot(&auth, raw, 1).await?;
+            (Some(snapshot.workflow_yaml), Some(raw.clone()))
         }
         None => (None, None),
     };

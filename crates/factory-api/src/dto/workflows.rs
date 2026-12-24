@@ -2,16 +2,22 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use factory_core::ids::WorkflowId;
+use factory_core::model::RunSummary;
 use factory_core::model::{
     MAX_WORKFLOWS_PAGE_QUERY, NodePosition, RunWorkflowSource, Viewport, Workflow, WorkflowDetail,
     WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary,
 };
+use factory_dsl::WorkflowDef;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::dto::RunStatusResponse;
 use crate::dto::requests::reject_nul;
 use crate::dto::{MAX_WORKFLOW_NAME_BYTES, MAX_WORKFLOW_YAML_BYTES, ValidationError};
+use crate::error::ProblemDetails;
+use crate::services::runs::WorkflowSnapshot;
 use crate::services::workflows::{RevisionDraft, WorkflowDraft};
 
 pub const DEFAULT_WORKFLOWS_LIST_LIMIT: u32 = 50;
@@ -311,6 +317,102 @@ impl From<WorkflowDetail> for WorkflowDetailResponse {
         Self {
             workflow: WorkflowResponse::from(d.workflow),
             revision: WorkflowRevisionResponse::from(d.revision),
+        }
+    }
+}
+
+/// Request body for `POST /v1/workflows/convert`: exactly one of the two
+/// representations of a draft.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConvertWorkflowApiRequest {
+    /// Workflow YAML, at most 65536 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min_length = 1, max_length = 65_536)]
+    pub yaml: Option<String>,
+    /// Workflow definition as a JSON object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub def: Option<Value>,
+}
+
+/// A draft that passed every check, in its other representation.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ConvertWorkflowApiResponse {
+    pub valid: bool,
+    /// The parsed definition.
+    #[schema(value_type = Object)]
+    pub def: WorkflowDef,
+    /// YAML generated from a `def` request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yaml: Option<String>,
+    pub canonical_sha256: String,
+}
+
+/// Problem details of a refused draft plus whatever representation could still
+/// be derived from it, so an editor can stay in step with a half-built
+/// workflow.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowDraftProblem {
+    #[serde(flatten)]
+    pub problem: ProblemDetails,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub def: Option<WorkflowDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yaml: Option<String>,
+}
+
+/// One run of an inline workflow snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SnapshotRunResponse {
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Uuid>,
+    pub workflow_name: String,
+    pub status: RunStatusResponse,
+    pub transitions_count: u32,
+    pub cost_micros_usd: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<RunSummary> for SnapshotRunResponse {
+    fn from(run: RunSummary) -> Self {
+        Self {
+            id: run.id.as_uuid(),
+            workflow_id: run.workflow_id.map(|id| id.as_uuid()),
+            workflow_name: run.workflow_name,
+            status: run.status.into(),
+            transitions_count: run.transitions_count,
+            cost_micros_usd: run.cost_usd.as_micros(),
+            created_at: run.created_at,
+            updated_at: run.updated_at,
+        }
+    }
+}
+
+/// An inline workflow definition as recorded by the runs that used it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowSnapshotResponse {
+    pub workflow_sha256: String,
+    pub name: String,
+    pub workflow_yaml: String,
+    /// Runs of this definition, newest first.
+    pub runs: Vec<SnapshotRunResponse>,
+}
+
+impl From<WorkflowSnapshot> for WorkflowSnapshotResponse {
+    fn from(snapshot: WorkflowSnapshot) -> Self {
+        Self {
+            workflow_sha256: snapshot.sha256.as_str().to_owned(),
+            name: snapshot.name,
+            workflow_yaml: snapshot.workflow_yaml,
+            runs: snapshot
+                .runs
+                .into_iter()
+                .map(SnapshotRunResponse::from)
+                .collect(),
         }
     }
 }

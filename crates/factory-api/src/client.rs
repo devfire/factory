@@ -14,12 +14,15 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::dto::{
-    ApprovalResponse, ArtifactListResponse, CreateRunApiRequest, DecideApprovalApiRequest,
-    EventListResponse, PlanResponse, RunDetailResponse, RunListResponse, RunResponse,
-    ValidateWorkflowApiRequest, ValidateWorkflowApiResponse,
+    ApprovalResponse, ArtifactListResponse, ConvertWorkflowApiRequest, ConvertWorkflowApiResponse,
+    CreateRunApiRequest, DecideApprovalApiRequest, EventListResponse, ParseSkillApiRequest,
+    ParsedSkillResponse, PlanResponse, RunDetailResponse, RunListResponse, RunResponse,
+    ValidateWorkflowApiRequest, ValidateWorkflowApiResponse, WorkflowDraftProblem,
+    WorkflowSnapshotResponse,
 };
 use crate::error::ProblemDetails;
 use crate::middleware::IDEMPOTENCY_KEY_HEADER;
+use factory_core::ids::Sha256Hex;
 
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on `GET /v1/runs/{run_id}/plan` JSON responses: a legitimate
@@ -107,15 +110,25 @@ pub enum ClientError {
     Decode(#[from] serde_json::Error),
     #[error("overall request deadline exceeded")]
     DeadlineExceeded,
+    #[error("event stream closed before the run finished")]
+    StreamClosed,
 }
 
 pub use crate::client_auth::{DeviceCodeResponse, DeviceTokenOutcome};
+pub use crate::client_stream::{RunEventStream, RunStreamMessage};
+
+/// Result of `POST /v1/workflows/convert`.
+#[derive(Debug)]
+pub enum ConvertOutcome {
+    Converted(Box<ConvertWorkflowApiResponse>),
+    Rejected(Box<WorkflowDraftProblem>),
+}
 
 /// Typed HTTP client for the Dark Software Factory control plane, reusing [`crate::dto`] wire types.
 pub struct FactoryClient {
     pub(crate) http: reqwest::Client,
     pub(crate) base_url: Url,
-    api_key: Option<SecretString>,
+    pub(crate) api_key: Option<SecretString>,
     pub(crate) policy: ClientRetryPolicy,
 }
 
@@ -231,10 +244,18 @@ impl FactoryClient {
     /// [`ClientError::ResponseTooLarge`] or [`ClientError::Decode`] for an oversized or
     /// undecodable body, [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
     /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
-    pub async fn list_runs(&self, limit: Option<u32>) -> Result<RunListResponse, ClientError> {
+    pub async fn list_runs(
+        &self,
+        limit: Option<u32>,
+        workflow_id: Option<Uuid>,
+    ) -> Result<RunListResponse, ClientError> {
         let mut url = self.join_url("v1/runs")?;
         if let Some(l) = limit {
             url.query_pairs_mut().append_pair("limit", &l.to_string());
+        }
+        if let Some(id) = workflow_id {
+            url.query_pairs_mut()
+                .append_pair("workflow_id", &id.to_string());
         }
         self.get_json_url(&url).await
     }
@@ -369,6 +390,75 @@ impl FactoryClient {
     ) -> Result<ValidateWorkflowApiResponse, ClientError> {
         let req = ValidateWorkflowApiRequest { workflow_yaml };
         self.post_json("v1/workflows/validate", None, &req).await
+    }
+
+    /// Converts a draft between YAML and definition JSON via
+    /// `POST /v1/workflows/convert`. An invalid draft is an outcome, not an
+    /// error: it carries what could still be derived from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a
+    /// non-success response other than `422`, and [`ClientError::Transport`],
+    /// [`ClientError::ResponseTooLarge`], [`ClientError::Decode`] or
+    /// [`ClientError::InvalidUrl`] as for any request.
+    pub async fn convert_workflow(
+        &self,
+        req: &ConvertWorkflowApiRequest,
+    ) -> Result<ConvertOutcome, ClientError> {
+        let url = self.join_url("v1/workflows/convert")?;
+        let mut request = self
+            .http
+            .post(url.clone())
+            .timeout(self.policy.per_attempt_timeout)
+            .json(req);
+        if let Some(api_key) = &self.api_key {
+            request = request.header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        let body = read_bounded_bytes(response, MAX_JSON_RESPONSE_BYTES).await?;
+        if status.is_success() {
+            Ok(ConvertOutcome::Converted(Box::new(serde_json::from_slice(
+                &body,
+            )?)))
+        } else if status == StatusCode::UNPROCESSABLE_ENTITY
+            && let Ok(problem) = serde_json::from_slice(&body)
+        {
+            Ok(ConvertOutcome::Rejected(Box::new(problem)))
+        } else {
+            Err(status_error(status, &Method::POST, &url, &body))
+        }
+    }
+
+    /// Reads an inline workflow definition via
+    /// `GET /v1/workflows/snapshots/{sha256}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] (for example `404` when no run used the
+    /// definition) and the other errors of any `GET`.
+    pub async fn get_workflow_snapshot(
+        &self,
+        sha256: &Sha256Hex,
+        limit: Option<u32>,
+    ) -> Result<WorkflowSnapshotResponse, ClientError> {
+        let mut url = self.join_url(&format!("v1/workflows/snapshots/{}", sha256.as_str()))?;
+        if let Some(l) = limit {
+            url.query_pairs_mut().append_pair("limit", &l.to_string());
+        }
+        self.get_json_url(&url).await
+    }
+
+    /// Parses a `SKILL.md` via `POST /v1/skills/parse`, storing nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] (for example `422` for an invalid
+    /// document) and the other errors of any `POST`.
+    pub async fn parse_skill(&self, markdown: String) -> Result<ParsedSkillResponse, ClientError> {
+        let req = ParseSkillApiRequest { markdown };
+        self.post_json("v1/skills/parse", None, &req).await
     }
 
     pub(crate) fn join_url(&self, rel_path: &str) -> Result<Url, ClientError> {
@@ -539,20 +629,7 @@ impl FactoryClient {
                         continue;
                     }
 
-                    return match problem {
-                        Some(p) => Err(ClientError::Api {
-                            status,
-                            method: method.as_str().to_owned(),
-                            url: redacted_url(url),
-                            problem: Box::new(p),
-                        }),
-                        None => Err(ClientError::UnexpectedStatus {
-                            status,
-                            method: method.as_str().to_owned(),
-                            url: redacted_url(url),
-                            body: summarize_body(&bytes),
-                        }),
-                    };
+                    return Err(status_error(status, &method, url, &bytes));
                 }
                 Err(err) => {
                     // Only retry transient connect/timeout errors — never
@@ -572,6 +649,29 @@ impl FactoryClient {
         }
 
         Err(ClientError::DeadlineExceeded)
+    }
+}
+
+/// The error for a non-success response with `body`.
+pub(crate) fn status_error(
+    status: StatusCode,
+    method: &Method,
+    url: &Url,
+    body: &[u8],
+) -> ClientError {
+    match serde_json::from_slice::<ProblemDetails>(body) {
+        Ok(problem) => ClientError::Api {
+            status,
+            method: method.as_str().to_owned(),
+            url: redacted_url(url),
+            problem: Box::new(problem),
+        },
+        Err(_) => ClientError::UnexpectedStatus {
+            status,
+            method: method.as_str().to_owned(),
+            url: redacted_url(url),
+            body: summarize_body(body),
+        },
     }
 }
 
@@ -620,7 +720,7 @@ fn is_retryable_status(status: StatusCode, problem: Option<&ProblemDetails>) -> 
     false
 }
 
-fn parse_retry_after(resp: &Response) -> Option<Duration> {
+pub(crate) fn parse_retry_after(resp: &Response) -> Option<Duration> {
     let raw = resp.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
     let secs = raw.parse::<u64>().ok()?;
     Some(Duration::from_secs(secs))

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Args;
+use factory_api::client::RunStreamMessage;
 use factory_api::client::{ClientError, FactoryClient};
 use factory_api::dto::{CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto};
 use factory_core::ids::IdempotencyKey;
@@ -8,6 +9,7 @@ use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::fs::File;
 use std::io::Read;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
@@ -270,14 +272,37 @@ pub(crate) async fn cmd_events(
     api: &ApiClientArgs,
     run_id: Uuid,
     after_seq: i64,
-    limit: u32,
+    limit: Option<u32>,
 ) -> Result<()> {
+    let Some(limit) = limit else {
+        return follow_events(api, run_id, after_seq).await;
+    };
     let client = build_client(api)?;
     let events = client
         .list_events(run_id, Some(after_seq), Some(limit))
         .await
         .context("failed to fetch run events")?;
     print_json(&events)
+}
+
+/// `factory events --follow`.
+async fn follow_events(api: &ApiClientArgs, run_id: Uuid, after_seq: i64) -> Result<()> {
+    let client = build_client(api)?;
+    let mut stream = client
+        .stream_run_events(run_id, Some(after_seq))
+        .await
+        .context("failed to follow run events")?;
+    while let Some(message) = stream.next().await.context("run event stream failed")? {
+        let RunStreamMessage::Event(event) = message else {
+            continue;
+        };
+        let line = serde_json::to_string(&event).context("failed to encode run event")?;
+        // A closed pipe (`| head`) ends the follow.
+        if writeln!(std::io::stdout(), "{line}").is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_validate(path: &Path) -> Result<()> {

@@ -7,17 +7,39 @@ use factory_core::ids::{IdempotencyKey, WorkflowId};
 use factory_core::model::{
     CreateWorkflowRequest, CreateWorkflowRevisionRequest, IdempotentOutcome,
     MAX_WORKFLOWS_PAGE_QUERY, RunSummary, UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail,
-    WorkflowRevision, WorkflowRevisionSummary, validate_workflow_description,
+    WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, validate_workflow_description,
 };
 use factory_core::ports::WorkflowStore;
 
 use crate::PgStore;
 use crate::db::{fingerprint_json, map_sqlx_err, notify_change_tx, run_idempotent_tx};
-use crate::mapping::{RunSummaryRow, run_summary_query};
+use crate::mapping::{RunRow, RunSummaryRow, run_summary_query};
 use crate::workflow_rows::{
     RevisionRow, RevisionSummaryRow, WorkflowRow, encode_layout, ensure_workflow_exists,
     is_active_name_conflict,
 };
+
+impl PgStore {
+    pub(crate) async fn list_workflow_runs_impl(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
+        let rows = sqlx::query_as::<_, RunRow>(
+            "SELECT * FROM workflow_runs WHERE tenant_id = $1 AND workflow_id = $2 \
+             ORDER BY created_at DESC LIMIT $3",
+        )
+        .bind(auth.tenant_id)
+        .bind(workflow_id.as_uuid())
+        .bind(i64::from(limit.min(500)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter().map(RunRow::into_domain).collect()
+    }
+}
 
 #[async_trait]
 impl WorkflowStore for PgStore {

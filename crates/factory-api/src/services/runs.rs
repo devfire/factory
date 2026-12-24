@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use factory_core::identity::AuthContext;
-use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex};
+use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, WorkflowId};
 use factory_core::mcp::MAX_MCP_SERVERS_PER_SET;
 use factory_core::model::{
     ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary, RunWorkflowSource,
@@ -27,6 +27,15 @@ pub fn validate_event_cursor(after_seq: i64) -> Result<i64, ApiError> {
         return Err(ApiError::unprocessable("after_seq must be >= 0"));
     }
     Ok(after_seq)
+}
+
+/// An inline workflow definition as recorded by the runs that used it.
+pub struct WorkflowSnapshot {
+    pub sha256: Sha256Hex,
+    pub name: String,
+    pub workflow_yaml: String,
+    /// Newest first.
+    pub runs: Vec<RunSummary>,
 }
 
 #[derive(Clone)]
@@ -85,6 +94,43 @@ impl RunService {
 
     pub async fn list(&self, auth: &AuthContext, limit: u32) -> Result<Vec<WorkflowRun>, ApiError> {
         Ok(self.runs.list_runs(auth, limit).await?)
+    }
+
+    /// Newest runs started from one saved workflow; `404` if the tenant has
+    /// no such workflow.
+    pub async fn list_for_workflow(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, ApiError> {
+        Ok(self
+            .runs
+            .list_workflow_runs(auth, workflow_id, limit)
+            .await?)
+    }
+
+    /// The newest `limit` runs of the definition hashed `sha256`, with the
+    /// newest one's YAML. `404` when the tenant has no such run.
+    pub async fn snapshot(
+        &self,
+        auth: &AuthContext,
+        sha256: &str,
+        limit: u32,
+    ) -> Result<WorkflowSnapshot, ApiError> {
+        let not_found = || ApiError::not_found("snapshot not found");
+        let sha = Sha256Hex::parse(sha256).map_err(|_| not_found())?;
+        let runs = self.list_by_workflow_sha(auth, &sha, limit).await?;
+        let latest = runs.first().ok_or_else(not_found)?;
+        let latest = self.get(auth, latest.id).await?;
+        let name = factory_dsl::parse_and_validate_existing(&latest.workflow_yaml)
+            .map_or(latest.workflow_name, |def| def.name);
+        Ok(WorkflowSnapshot {
+            sha256: sha,
+            name,
+            workflow_yaml: latest.workflow_yaml,
+            runs,
+        })
     }
 
     pub async fn list_summaries(

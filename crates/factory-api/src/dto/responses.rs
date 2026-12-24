@@ -323,6 +323,19 @@ pub struct EventListResponse {
     pub has_more: bool,
 }
 
+/// Data of the `done` event closing a run's event stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RunStreamDoneResponse {
+    pub run_id: Uuid,
+    /// Sequence number of the last event delivered.
+    pub seq: i64,
+}
+
+/// Name of the SSE events carrying an [`EventResponse`].
+pub const RUN_STREAM_EVENT: &str = "run_event";
+/// Name of the SSE event carrying a [`RunStreamDoneResponse`].
+pub const RUN_STREAM_DONE: &str = "done";
+
 /// Health probe response body for `/healthz` and `/readyz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct HealthResponse {

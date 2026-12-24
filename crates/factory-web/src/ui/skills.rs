@@ -5,12 +5,12 @@ use askama::Template;
 use axum::extract::{Extension, Form, Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Json, Redirect, Response};
+use factory_api::dto::ParsedSkillResponse;
 use factory_api::error::ApiError;
 use factory_api::services::skills::parse_import;
 use factory_core::identity::AuthContext;
 use factory_core::skill::{Skill, SkillId};
 use serde::Deserialize;
-use serde_json::json;
 use uuid::Uuid;
 
 use super::common::{render_html, require_csrf};
@@ -131,12 +131,5 @@ pub async fn parse_skill_import(
         &csrf,
         headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
     )?;
-    let (parsed, markdown) = parse_import(&body)?;
-    Ok(Json(json!({
-        "name": parsed.name,
-        "description": parsed.description,
-        "body": parsed.body,
-        "markdown": markdown,
-    }))
-    .into_response())
+    Ok(Json(ParsedSkillResponse::from(parse_import(&body)?)).into_response())
 }
