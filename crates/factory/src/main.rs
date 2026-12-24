@@ -2,6 +2,7 @@ mod api_args;
 mod client_cmds;
 mod credentials;
 mod git_args;
+mod llm_cmds;
 mod login;
 mod mcp_cmds;
 mod ops;
@@ -107,7 +108,7 @@ pub(crate) struct ServeArgs {
     pub drain_timeout_secs: NonZeroU64,
     /// HPKE public key (base64 raw X25519) for sealing LLM provider secrets
     /// at rest (issue #52). Serve never holds the private key. Unset:
-    /// `/auth/llm/*` routes refuse with 503.
+    /// LLM provider login and MCP OAuth answer `503`.
     #[arg(long, env = "FACTORY_SECRET_ENCRYPTION_PUBKEY", hide_env_values = true)]
     pub secret_encryption_pubkey: Option<String>,
     /// Key id paired with `--secret-encryption-pubkey` (e.g. `v1`).
@@ -383,6 +384,14 @@ enum Commands {
         #[command(subcommand)]
         command: repo_cmds::RepoCommand,
     },
+    /// Connect LLM provider accounts that log in through a browser (tenant
+    /// admin).
+    Llm {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: llm_cmds::LlmCommand,
+    },
     /// Manage tenant remote MCP servers via the control-plane API
     /// (tenant admin for mutations). MCP OAuth Apps must register
     /// `https://<factory>/auth/mcp/callback` exactly — a dedicated app,
@@ -522,6 +531,7 @@ async fn main() -> Result<()> {
         Commands::Workflow { api, command } => workflow_cmds::cmd_workflow(&api, command).await,
         Commands::Forge { api, command } => repo_cmds::cmd_forge(&api, command).await,
         Commands::Repo { api, command } => repo_cmds::cmd_repo(&api, command).await,
+        Commands::Llm { api, command } => llm_cmds::cmd_llm(&api, command).await,
         Commands::Mcp { api, command } => mcp_cmds::cmd_mcp(&api, command).await,
     }
 }

@@ -147,7 +147,10 @@ pub(crate) async fn resolve_workflow_id(client: &FactoryClient, target: &str) ->
 /// Resolves a `--provider` argument (UUID, provider ref, or unique enabled
 /// kind) to a connection id in the caller's tenant, listing what exists
 /// when the argument matches nothing (or too much).
-async fn resolve_llm_provider_id(client: &FactoryClient, provider: &str) -> Result<Uuid> {
+pub(crate) async fn resolve_llm_provider_id(
+    client: &FactoryClient,
+    provider: &str,
+) -> Result<Uuid> {
     let resp = client
         .list_llm_providers()
         .await
@@ -187,7 +190,7 @@ async fn resolve_llm_provider_id(client: &FactoryClient, provider: &str) -> Resu
         [conn] => Ok(conn.id),
         [] => bail!(
             "no enabled LLM provider connection matching `{provider}`; \
-             connect one at /ui/llm-providers first. Available: {described}"
+             connect one with `factory llm connect <kind>` first. Available: {described}"
         ),
         many => bail!(
             "multiple enabled `{provider}` connections; pass a UUID or provider ref. \

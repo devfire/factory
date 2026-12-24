@@ -6,8 +6,8 @@ use uuid::Uuid;
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::{
     BindMcpServerRequest, ClearMcpOAuthResponse, CreateMcpServerRequest, DeleteMcpServerResponse,
-    McpBindingResponse, McpServerListResponse, McpServerResponse, PatchMcpServerRequest,
-    ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
+    McpBindingResponse, McpServerListResponse, McpServerResponse, OAuthAuthorizationResponse,
+    PatchMcpServerRequest, ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
 };
 
 impl FactoryClient {
@@ -53,6 +53,22 @@ impl FactoryClient {
     ) -> Result<DeleteMcpServerResponse, ClientError> {
         self.request_json::<(), _>(Method::DELETE, &format!("v1/mcp-servers/{id}"), None, None)
             .await
+    }
+    /// Starts OAuth for a server (admin only).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn authorize_mcp_server(
+        &self,
+        id: Uuid,
+    ) -> Result<OAuthAuthorizationResponse, ClientError> {
+        self.request_json::<(), _>(
+            Method::POST,
+            &format!("v1/mcp-servers/{id}/oauth/authorize"),
+            None,
+            None,
+        )
+        .await
     }
     /// # Errors
     /// Returns [`ClientError`] on HTTP or decode failure.
