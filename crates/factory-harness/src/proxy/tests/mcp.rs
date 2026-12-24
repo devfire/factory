@@ -227,7 +227,7 @@ async fn production_resolver_rejects_loopback() {
     use reqwest::dns::Resolve as _;
     use std::str::FromStr as _;
     let resolver =
-        crate::proxy::PinnedEgressResolver::new(crate::proxy::EgressNetworkPolicy::default());
+        crate::proxy::PinnedEgressResolver::new(factory_core::egress::AddressScope::PrivateAllowed);
     let name = reqwest::dns::Name::from_str("127.0.0.1").expect("name");
     assert!(resolver.resolve(name).await.is_err());
     // test-support overrides pin exact host, production has none (above).

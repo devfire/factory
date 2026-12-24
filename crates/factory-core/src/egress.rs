@@ -223,8 +223,31 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
     ip.is_private() || (a == 100 && (64..=127).contains(&b))
 }
 
-/// Egress policy: public addresses allowed; private only for allowlisted hosts;
-/// always-blocked never.
+/// Which resolved addresses a destination may use. Always-blocked addresses
+/// are refused in every scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressScope {
+    /// Public addresses only.
+    Public,
+    /// Public and private addresses: the destination's `host:port` is allowlisted.
+    PrivateAllowed,
+}
+
+impl AddressScope {
+    #[must_use]
+    pub fn allows(self, ip: IpAddr) -> bool {
+        if is_always_blocked_ip(ip) {
+            return false;
+        }
+        match self {
+            Self::Public => !is_private_ip(ip),
+            Self::PrivateAllowed => true,
+        }
+    }
+}
+
+/// Egress policy: public addresses allowed; private only for allowlisted
+/// `host:port`s; always-blocked never.
 #[derive(Debug, Clone, Default)]
 pub struct EgressNetworkPolicy {
     pub private_allowlist: Vec<EgressHost>,
@@ -236,32 +259,38 @@ impl EgressNetworkPolicy {
         Self { private_allowlist }
     }
 
+    /// Addresses `host` may use when dialed on `port`.
     #[must_use]
-    pub fn allows_ip_for_host(&self, host: &str, port: u16, ip: IpAddr) -> bool {
-        if is_always_blocked_ip(ip) {
-            return false;
+    pub fn scope_for(&self, host: &str, port: u16) -> AddressScope {
+        if self.private_allowlist.iter().any(|e| e.matches(host, port)) {
+            AddressScope::PrivateAllowed
+        } else {
+            AddressScope::Public
         }
-        if is_private_ip(ip) {
-            return self.private_allowlist.iter().any(|e| e.matches(host, port));
-        }
-        true
     }
 
-    /// Applies the policy to a URL whose host is an IP literal. HTTP clients
-    /// never consult their DNS resolver for literals, so call this before
-    /// every request. Hostnames pass: the pinned resolver checks them.
+    #[must_use]
+    pub fn allows_ip_for_host(&self, host: &str, port: u16, ip: IpAddr) -> bool {
+        self.scope_for(host, port).allows(ip)
+    }
+
+    /// Applies the policy to a request URL; call this before every request.
+    /// DNS resolvers in HTTP clients never learn the port, so the caller must
+    /// resolve the host in the returned scope. IP literals skip the resolver
+    /// altogether and are checked here.
     /// # Errors
     /// [`EgressResolveError::Blocked`] for a refused literal,
     /// [`EgressResolveError::InvalidHost`] for a URL without a host.
-    pub fn check_ip_literal(&self, url: &url::Url) -> Result<(), EgressResolveError> {
+    pub fn scope_for_url(&self, url: &url::Url) -> Result<AddressScope, EgressResolveError> {
+        let port = url.port_or_known_default().unwrap_or(443);
         let ip = match url.host().ok_or(EgressResolveError::InvalidHost)? {
             url::Host::Ipv4(v4) => IpAddr::V4(v4),
             url::Host::Ipv6(v6) => IpAddr::V6(v6),
-            url::Host::Domain(_) => return Ok(()),
+            url::Host::Domain(host) => return Ok(self.scope_for(host, port)),
         };
-        let port = url.port_or_known_default().unwrap_or(443);
-        if self.allows_ip_for_host(&ip.to_string(), port, ip) {
-            Ok(())
+        let scope = self.scope_for(&ip.to_string(), port);
+        if scope.allows(ip) {
+            Ok(scope)
         } else {
             Err(EgressResolveError::Blocked)
         }
@@ -281,12 +310,12 @@ pub enum EgressResolveError {
     InvalidHost,
 }
 
-/// Resolves `host:port`, filtering every address through `policy`.
+/// Resolves `host:port`, keeping only addresses that `scope` allows.
 /// IP literals are checked without DNS. Deduped in resolver order.
 /// # Errors
 /// [`EgressResolveError::Blocked`] if no allowed addresses remain.
 pub async fn resolve_validated_addrs(
-    policy: &EgressNetworkPolicy,
+    scope: AddressScope,
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, EgressResolveError> {
@@ -307,7 +336,7 @@ pub async fn resolve_validated_addrs(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for addr in candidates {
-        if policy.allows_ip_for_host(&normalized, port, addr.ip()) && seen.insert(addr) {
+        if scope.allows(addr.ip()) && seen.insert(addr) {
             out.push(addr);
         }
     }
@@ -375,12 +404,11 @@ mod tests {
 
     #[tokio::test]
     async fn ip_literal_resolution_filters_blocked() {
-        let policy = EgressNetworkPolicy::default();
         assert!(matches!(
-            resolve_validated_addrs(&policy, "127.0.0.1", 443).await,
+            resolve_validated_addrs(AddressScope::Public, "127.0.0.1", 443).await,
             Err(EgressResolveError::Blocked)
         ));
-        let ok = resolve_validated_addrs(&policy, "93.184.216.34", 443)
+        let ok = resolve_validated_addrs(AddressScope::Public, "93.184.216.34", 443)
             .await
             .unwrap();
         assert_eq!(ok, vec![SocketAddr::new(ip("93.184.216.34"), 443)]);
@@ -389,7 +417,7 @@ mod tests {
     #[test]
     fn url_ip_literals_follow_policy() {
         let policy = EgressNetworkPolicy::new(parse_egress_allowlist("10.0.0.5").unwrap());
-        let check = |u: &str| policy.check_ip_literal(&url::Url::parse(u).unwrap());
+        let check = |u: &str| policy.scope_for_url(&url::Url::parse(u).unwrap());
         for u in [
             "https://127.0.0.1/",
             "https://[::1]/",
@@ -409,6 +437,28 @@ mod tests {
             "https://example.com/",
         ] {
             assert!(check(u).is_ok(), "{u}");
+        }
+    }
+
+    #[test]
+    fn dns_names_reach_private_addresses_only_on_their_allowlisted_port() {
+        let policy = EgressNetworkPolicy::new(
+            parse_egress_allowlist("default.corp.example, custom.corp.example:8443").unwrap(),
+        );
+        for (url, scope) in [
+            (
+                "https://default.corp.example/",
+                AddressScope::PrivateAllowed,
+            ),
+            ("https://default.corp.example:8443/", AddressScope::Public),
+            (
+                "https://custom.corp.example:8443/",
+                AddressScope::PrivateAllowed,
+            ),
+            ("https://custom.corp.example/", AddressScope::Public),
+        ] {
+            let url = url::Url::parse(url).unwrap();
+            assert_eq!(policy.scope_for_url(&url).unwrap(), scope, "{url}");
         }
     }
 

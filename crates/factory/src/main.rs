@@ -113,8 +113,8 @@ pub(crate) struct ServeArgs {
     /// Key id paired with `--secret-encryption-pubkey` (e.g. `v1`).
     #[arg(long, env = "FACTORY_SECRET_ENCRYPTION_KEY_ID")]
     pub secret_encryption_key_id: Option<String>,
-    /// Comma-separated private-network MCP hosts (host[:port], `*.suffix`
-    /// wildcards) allowed to resolve to RFC1918/CGNAT/ULA addresses (or
+    /// Comma-separated private-network MCP hosts (host[:port], default port
+    /// 443, `*.suffix` wildcards) allowed to resolve to RFC1918/CGNAT/ULA addresses (or
     /// `FACTORY_MCP_PRIVATE_ALLOWLIST`). Loopback, link-local/cloud
     /// metadata, unspecified, and multicast remain always blocked.
     /// Never retire an HPKE private key from

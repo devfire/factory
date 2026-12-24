@@ -12,6 +12,7 @@ use super::{ProxyError, ProxyState};
 
 pub(crate) type SharedOverrides = Arc<Mutex<HashMap<(String, u16), SocketAddr>>>;
 
+use factory_core::egress::AddressScope;
 pub use factory_core::egress::{EgressHost, EgressNetworkPolicy};
 
 /// Parses a comma-separated egress allowlist (`host[:port]` entries).
@@ -23,18 +24,20 @@ pub fn parse_egress_allowlist(csv: &str) -> Result<Vec<EgressHost>, ProxyError> 
 
 /// `reqwest::dns::Resolve` pinning connections to addresses validated by
 /// `factory_core::egress::resolve_validated_addrs` (SSRF / DNS-rebinding).
+/// It never learns the port, so the caller picks `scope` from the request URL
+/// (`EgressNetworkPolicy::scope_for_url`).
 /// Production construction carries no overrides.
 #[derive(Debug)]
 pub struct PinnedEgressResolver {
-    policy: EgressNetworkPolicy,
+    scope: AddressScope,
     overrides: Option<SharedOverrides>,
 }
 
 impl PinnedEgressResolver {
     #[must_use]
-    pub fn new(policy: EgressNetworkPolicy) -> Self {
+    pub fn new(scope: AddressScope) -> Self {
         Self {
-            policy,
+            scope,
             overrides: None,
         }
     }
@@ -43,22 +46,19 @@ impl PinnedEgressResolver {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn with_test_overrides(
-        policy: EgressNetworkPolicy,
+        scope: AddressScope,
         overrides: HashMap<(String, u16), SocketAddr>,
     ) -> Self {
         Self {
-            policy,
+            scope,
             overrides: Some(Arc::new(Mutex::new(overrides))),
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_shared_overrides(
-        policy: EgressNetworkPolicy,
-        overrides: SharedOverrides,
-    ) -> Self {
+    pub(crate) fn with_shared_overrides(scope: AddressScope, overrides: SharedOverrides) -> Self {
         Self {
-            policy,
+            scope,
             overrides: Some(overrides),
         }
     }
@@ -67,7 +67,7 @@ impl PinnedEgressResolver {
 impl reqwest::dns::Resolve for PinnedEgressResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
-        let policy = self.policy.clone();
+        let scope = self.scope;
         let overrides = self.overrides.clone();
         Box::pin(async move {
             if let Some(map) = &overrides {
@@ -83,8 +83,8 @@ impl reqwest::dns::Resolve for PinnedEgressResolver {
                     return Ok(Box::new(pinned.into_iter()) as reqwest::dns::Addrs);
                 }
             }
-            // reqwest overrides the port from the URL; validate on 443.
-            let addrs = factory_core::egress::resolve_validated_addrs(&policy, &host, 443)
+            // Port 0: reqwest fills in the port from the URL.
+            let addrs = factory_core::egress::resolve_validated_addrs(scope, &host, 0)
                 .await
                 .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
@@ -264,8 +264,8 @@ enum ResolveFailure {
     Lookup,
 }
 
-/// Resolves via `factory_core::egress::resolve_validated_addrs` (default
-/// policy: private/loopback/metadata all blocked). Test dial seam first.
+/// Resolves via `factory_core::egress::resolve_validated_addrs` (public
+/// scope: private/loopback/metadata all blocked). Test dial seam first.
 async fn validated_addrs(
     state: &ProxyState,
     host: &str,
@@ -283,7 +283,7 @@ async fn validated_addrs(
     }
     #[cfg(not(test))]
     let _ = state;
-    factory_core::egress::resolve_validated_addrs(&EgressNetworkPolicy::default(), host, port)
+    factory_core::egress::resolve_validated_addrs(AddressScope::Public, host, port)
         .await
         .map_err(|e| match e {
             factory_core::egress::EgressResolveError::Blocked => ResolveFailure::Blocked,

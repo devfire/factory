@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use factory_core::egress::EgressNetworkPolicy;
+use factory_core::egress::{AddressScope, EgressNetworkPolicy};
 use factory_core::mcp_oauth::TokenEndpointAuthMethod;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -24,9 +24,10 @@ use serde::Deserialize;
 pub const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Pinned DNS resolver delegating to `factory_core::egress::resolve_validated_addrs`.
+/// It never learns the port, so the caller picks `scope` from the request URL.
 #[derive(Debug)]
 pub struct PinnedEgressResolver {
-    policy: EgressNetworkPolicy,
+    scope: AddressScope,
     #[cfg(any(test, feature = "test-support"))]
     overrides: Option<HashMap<(String, u16), SocketAddr>>,
     #[cfg(not(any(test, feature = "test-support")))]
@@ -36,9 +37,9 @@ pub struct PinnedEgressResolver {
 
 impl PinnedEgressResolver {
     #[must_use]
-    pub fn new(policy: EgressNetworkPolicy) -> Self {
+    pub fn new(scope: AddressScope) -> Self {
         Self {
-            policy,
+            scope,
             overrides: None,
         }
     }
@@ -46,11 +47,11 @@ impl PinnedEgressResolver {
     #[must_use]
     #[allow(clippy::expect_used)]
     pub fn with_test_overrides(
-        policy: EgressNetworkPolicy,
+        scope: AddressScope,
         overrides: HashMap<(String, u16), SocketAddr>,
     ) -> Self {
         Self {
-            policy,
+            scope,
             overrides: Some(overrides),
         }
     }
@@ -59,7 +60,7 @@ impl PinnedEgressResolver {
 impl reqwest::dns::Resolve for PinnedEgressResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
-        let policy = self.policy.clone();
+        let scope = self.scope;
         #[cfg(any(test, feature = "test-support"))]
         let overrides = self.overrides.clone();
         Box::pin(async move {
@@ -74,7 +75,8 @@ impl reqwest::dns::Resolve for PinnedEgressResolver {
                     return Ok(Box::new(pinned.into_iter()) as reqwest::dns::Addrs);
                 }
             }
-            let addrs = factory_core::egress::resolve_validated_addrs(&policy, &host, 443)
+            // Port 0: reqwest fills in the port from the URL.
+            let addrs = factory_core::egress::resolve_validated_addrs(scope, &host, 0)
                 .await
                 .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
@@ -126,7 +128,10 @@ impl std::fmt::Debug for ExchangedTokens {
 
 #[derive(Clone)]
 pub struct McpOAuthHttpClient {
-    http: reqwest::Client,
+    /// Resolves to public addresses only.
+    public_http: reqwest::Client,
+    /// May resolve to private addresses; only for allowlisted `host:port`s.
+    private_http: reqwest::Client,
     policy: EgressNetworkPolicy,
     allow_http_for_tests: bool,
     /// Test pins: literal `host:port`s listed here stand in for public endpoints.
@@ -145,7 +150,7 @@ impl McpOAuthHttpClient {
     /// # Errors
     /// [`McpOAuthError::Config`] if the HTTP client cannot be built.
     pub fn new(policy: EgressNetworkPolicy) -> Result<Self, McpOAuthError> {
-        Self::build(PinnedEgressResolver::new(policy), false)
+        Self::build(policy, false, PinnedEgressResolver::new)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -158,30 +163,32 @@ impl McpOAuthHttpClient {
         overrides: HashMap<(String, u16), SocketAddr>,
     ) -> Self {
         let test_pins = overrides.keys().cloned().collect();
-        let mut client = Self::build(
-            PinnedEgressResolver::with_test_overrides(policy, overrides),
-            true,
-        )
+        let mut client = Self::build(policy, true, move |scope| {
+            PinnedEgressResolver::with_test_overrides(scope, overrides.clone())
+        })
         .expect("test http client builds");
         client.test_pins = test_pins;
         client
     }
 
     fn build(
-        resolver: PinnedEgressResolver,
+        policy: EgressNetworkPolicy,
         allow_http_for_tests: bool,
+        resolver: impl Fn(AddressScope) -> PinnedEgressResolver,
     ) -> Result<Self, McpOAuthError> {
-        let policy = resolver.policy.clone();
-        let http = reqwest::Client::builder()
-            .dns_resolver(Arc::new(resolver))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| McpOAuthError::Config(e.to_string()))?;
+        let http = |scope| {
+            reqwest::Client::builder()
+                .dns_resolver(Arc::new(resolver(scope)))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| McpOAuthError::Config(e.to_string()))
+        };
         Ok(Self {
-            http,
+            public_http: http(AddressScope::Public)?,
+            private_http: http(AddressScope::PrivateAllowed)?,
             policy,
             allow_http_for_tests,
             #[cfg(any(test, feature = "test-support"))]
@@ -189,7 +196,8 @@ impl McpOAuthHttpClient {
         })
     }
 
-    pub(crate) fn check_url(&self, url: &url::Url) -> Result<(), McpOAuthError> {
+    /// Validates `url` and returns the only client that may send to it.
+    pub(crate) fn check_url(&self, url: &url::Url) -> Result<&reqwest::Client, McpOAuthError> {
         let ok = url.scheme() == "https" || (self.allow_http_for_tests && url.scheme() == "http");
         if !ok || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
         {
@@ -201,18 +209,18 @@ impl McpOAuthHttpClient {
         if self.test_pins.iter().any(|(host, port)| {
             url.host_str() == Some(host.as_str()) && url.port_or_known_default() == Some(*port)
         }) {
-            return Ok(());
+            return Ok(&self.public_http);
         }
-        // The pinned resolver never sees IP literals; check them here.
-        self.policy
-            .check_ip_literal(url)
-            .map_err(|e| McpOAuthError::Discovery(format!("oauth url refused: {e}")))
+        match self.policy.scope_for_url(url) {
+            Ok(AddressScope::Public) => Ok(&self.public_http),
+            Ok(AddressScope::PrivateAllowed) => Ok(&self.private_http),
+            Err(e) => Err(McpOAuthError::Discovery(format!("oauth url refused: {e}"))),
+        }
     }
 
     /// GET whose body is left unread: callers that need it use [`read_capped`].
     pub(crate) async fn get(&self, url: &url::Url) -> Result<reqwest::Response, McpOAuthError> {
-        self.check_url(url)?;
-        self.http
+        self.check_url(url)?
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
@@ -225,9 +233,8 @@ impl McpOAuthHttpClient {
         url: &url::Url,
         body: &T,
     ) -> Result<(reqwest::StatusCode, Vec<u8>), McpOAuthError> {
-        self.check_url(url)?;
         let resp = self
-            .http
+            .check_url(url)?
             .post(url.clone())
             .json(body)
             .send()
@@ -246,10 +253,9 @@ impl McpOAuthHttpClient {
         client_secret: Option<&'a SecretString>,
         auth_method: TokenEndpointAuthMethod,
     ) -> Result<TokenResponse, TokenCallError> {
-        self.check_url(token_endpoint)
-            .map_err(|e| TokenCallError::Transient(e.to_string()))?;
         let mut req = self
-            .http
+            .check_url(token_endpoint)
+            .map_err(|e| TokenCallError::Transient(e.to_string()))?
             .post(token_endpoint.clone())
             .header(reqwest::header::ACCEPT, "application/json");
         match auth_method {

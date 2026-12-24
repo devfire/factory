@@ -3,16 +3,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use factory_core::egress::{EgressNetworkPolicy, EgressResolveError};
+use factory_core::egress::{AddressScope, EgressNetworkPolicy, EgressResolveError};
 use url::Url;
 
 use super::egress::{PinnedEgressResolver, SharedOverrides};
 
 /// Pinned client for MCP upstreams (preflight and proxy share it). The inner
-/// `reqwest::Client` stays private so no caller can skip the IP-literal check.
+/// `reqwest::Client`s stay private so no caller can skip the URL check.
 #[derive(Debug)]
 pub struct McpHttpClient {
-    http: reqwest::Client,
+    /// Resolves to public addresses only.
+    public_http: reqwest::Client,
+    /// May resolve to private addresses; only for allowlisted `host:port`s.
+    private_http: reqwest::Client,
     policy: EgressNetworkPolicy,
     /// Test pins: literal hosts listed here stand in for public upstreams.
     #[cfg(any(test, feature = "test-support"))]
@@ -27,26 +30,30 @@ impl McpHttpClient {
         #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
         overrides: &SharedOverrides,
     ) -> Result<Self, reqwest::Error> {
-        #[cfg(any(test, feature = "test-support"))]
-        let resolver =
-            PinnedEgressResolver::with_shared_overrides(policy.clone(), Arc::clone(overrides));
-        #[cfg(not(any(test, feature = "test-support")))]
-        let resolver = PinnedEgressResolver::new(policy.clone());
-        let http = reqwest::Client::builder()
-            .dns_resolver(Arc::new(resolver))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
+        let http = |scope: AddressScope| {
+            #[cfg(any(test, feature = "test-support"))]
+            let resolver =
+                PinnedEgressResolver::with_shared_overrides(scope, Arc::clone(overrides));
+            #[cfg(not(any(test, feature = "test-support")))]
+            let resolver = PinnedEgressResolver::new(scope);
+            reqwest::Client::builder()
+                .dns_resolver(Arc::new(resolver))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        };
         Ok(Self {
-            http,
+            public_http: http(AddressScope::Public)?,
+            private_http: http(AddressScope::PrivateAllowed)?,
             policy,
             #[cfg(any(test, feature = "test-support"))]
             overrides: Arc::clone(overrides),
         })
     }
 
-    /// Starts a request to `url`, refusing blocked IP literals before connect.
+    /// Starts a request to `url`. Refuses blocked IP literals here; host names
+    /// may resolve to private addresses only if allowlisted for the URL's port.
     pub(crate) fn request(
         &self,
         method: reqwest::Method,
@@ -61,10 +68,13 @@ impl McpHttpClient {
                 .keys()
                 .any(|(host, _)| url.host_str() == Some(host.as_str()));
             if pinned {
-                return Ok(self.http.request(method, url));
+                return Ok(self.public_http.request(method, url));
             }
         }
-        self.policy.check_ip_literal(&url)?;
-        Ok(self.http.request(method, url))
+        let http = match self.policy.scope_for_url(&url)? {
+            AddressScope::Public => &self.public_http,
+            AddressScope::PrivateAllowed => &self.private_http,
+        };
+        Ok(http.request(method, url))
     }
 }
