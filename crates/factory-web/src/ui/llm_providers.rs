@@ -1,8 +1,7 @@
 //! `GET /ui/llm-providers` plus the disconnect / enable-toggle form
 //! posts (issue #52 UI): tenant LLM provider connections at a glance.
 //!
-//! API-first: every read/write goes through the same
-//! [`LlmProviderStore`] port as `/v1/llm-providers` — no parallel logic.
+//! Every read and write goes through the service `/v1/llm-providers` uses.
 //! Connect/relogin reuse the browser endpoints in `crate::llm_auth`
 //! (`POST /auth/llm/{kind}/connect`, `POST /auth/llm/connections/{id}/relogin`);
 //! this module only renders the forms that target them.
@@ -17,7 +16,7 @@ use factory_core::llm_provider::{LlmProviderConnection, LlmProviderPatch};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{fmt_ts, render_html, require_csrf, store_err};
+use super::common::{fmt_ts, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -176,12 +175,7 @@ pub async fn list_llm_providers(
             label: kind_label(kind),
         })
         .collect();
-    let conns = state
-        .api
-        .llm_provider_store
-        .list_connections(&auth)
-        .await
-        .map_err(store_err)?;
+    let conns = state.api.llm_providers().list(&auth).await?;
     let now = state.api.clock.now();
     let providers = conns
         .iter()
@@ -217,27 +211,8 @@ pub async fn disconnect_llm_provider(
     Form(form): Form<DisconnectProviderForm>,
 ) -> Result<Redirect, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    auth.require_admin("disconnecting LLM provider connections")
-        .map_err(store_err)?;
-    let existing = state
-        .api
-        .llm_provider_store
-        .get_connection(&auth, id)
-        .await
-        .map_err(store_err)?
-        .ok_or_else(|| ApiError::not_found(format!("LLM provider connection {id} not found")))?;
-    let deleted = state
-        .api
-        .llm_provider_store
-        .delete_connection(&auth, id, state.api.clock.now())
-        .await
-        .map_err(store_err)?;
-    if !deleted {
-        return Err(ApiError::not_found(format!(
-            "LLM provider connection {id} not found"
-        )));
-    }
-    let redirect = match existing.key_label.as_deref().filter(|s| !s.is_empty()) {
+    let gone = state.api.llm_providers().disconnect(&auth, id).await?;
+    let redirect = match gone.key_label.as_deref().filter(|s| !s.is_empty()) {
         Some(label) => format!(
             "/ui/llm-providers?disconnected=1&key_label={}",
             crate::oauth::percent_encode(label)
@@ -262,8 +237,8 @@ pub async fn set_llm_provider_enabled(
     Form(form): Form<EnabledProviderForm>,
 ) -> Result<Redirect, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    auth.require_admin("updating LLM provider connections")
-        .map_err(store_err)?;
+    // Before the value check, so a non-admin gets `403` whatever was sent.
+    auth.require_admin("updating LLM provider connections")?;
     let enabled = match form.enabled.as_str() {
         "true" => true,
         "false" => false,
@@ -280,12 +255,7 @@ pub async fn set_llm_provider_enabled(
         local_expires_at: None,
         spend_ceiling_micros_usd: None,
     };
-    state
-        .api
-        .llm_provider_store
-        .patch_connection(&auth, id, &patch, state.api.clock.now())
-        .await
-        .map_err(store_err)?;
+    state.api.llm_providers().patch(&auth, id, patch).await?;
     Ok(Redirect::to("/ui/llm-providers"))
 }
 

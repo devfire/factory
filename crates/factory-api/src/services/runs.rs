@@ -1,0 +1,186 @@
+//! Workflow runs: idempotent submission and tenant-scoped reads.
+
+use std::sync::Arc;
+
+use factory_core::identity::AuthContext;
+use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex};
+use factory_core::mcp::MAX_MCP_SERVERS_PER_SET;
+use factory_core::model::{
+    ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary, RunWorkflowSource,
+    WorkflowRun, WorkflowTask,
+};
+use factory_core::ports::{Clock, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunQueryStore};
+
+use crate::error::ApiError;
+
+/// One page of a run's events.
+pub struct EventPage {
+    pub events: Vec<RunEvent>,
+    /// Cursor for the next page.
+    pub next_after_seq: i64,
+    pub has_more: bool,
+}
+
+/// Rejects a negative event cursor.
+pub fn validate_event_cursor(after_seq: i64) -> Result<i64, ApiError> {
+    if after_seq < 0 {
+        return Err(ApiError::unprocessable("after_seq must be >= 0"));
+    }
+    Ok(after_seq)
+}
+
+#[derive(Clone)]
+pub struct RunService {
+    control: Arc<dyn RunControlStore>,
+    runs: Arc<dyn RunQueryStore>,
+    clock: Arc<dyn Clock>,
+}
+
+impl RunService {
+    #[must_use]
+    pub fn new(
+        control: Arc<dyn RunControlStore>,
+        runs: Arc<dyn RunQueryStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            control,
+            runs,
+            clock,
+        }
+    }
+
+    /// Creates a run under `(principal, key)`, or replays the earlier one.
+    pub async fn create(
+        &self,
+        auth: &AuthContext,
+        key: &IdempotencyKey,
+        request: &CreateRunRequest,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, ApiError> {
+        if request.mcp_server_ids.len() > MAX_MCP_SERVERS_PER_SET {
+            return Err(ApiError::unprocessable(format!(
+                "mcp_server_ids exceeds max {MAX_MCP_SERVERS_PER_SET}"
+            )));
+        }
+        let attaches = !request.llm_provider_ids.is_empty() || !request.mcp_server_ids.is_empty();
+        if attaches && !matches!(request.workflow, RunWorkflowSource::Inline { .. }) {
+            return Err(ApiError::unprocessable(
+                "llm_provider_ids/mcp_server_ids are only valid on inline runs",
+            ));
+        }
+        // The attachments are not pre-validated here: the store validates
+        // same-tenant / enabled / ≤1-per-kind inside the idempotent creation
+        // transaction, after the replay lookup. A pre-check would break
+        // idempotent retries (404) if a provider was deleted or disabled
+        // after the original creation, and races with concurrent deletion.
+        Ok(self
+            .control
+            .create_run_idempotent(auth, key, request, self.clock.now())
+            .await?)
+    }
+
+    pub async fn get(&self, auth: &AuthContext, id: RunId) -> Result<WorkflowRun, ApiError> {
+        Ok(self.runs.get_run(auth, id).await?)
+    }
+
+    pub async fn list(&self, auth: &AuthContext, limit: u32) -> Result<Vec<WorkflowRun>, ApiError> {
+        Ok(self.runs.list_runs(auth, limit).await?)
+    }
+
+    pub async fn list_summaries(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, ApiError> {
+        Ok(self.runs.list_run_summaries(auth, limit).await?)
+    }
+
+    /// Newest runs of one workflow definition.
+    pub async fn list_by_workflow_sha(
+        &self,
+        auth: &AuthContext,
+        sha: &Sha256Hex,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>, ApiError> {
+        Ok(self
+            .runs
+            .list_runs_by_workflow_sha(auth, sha, limit)
+            .await?)
+    }
+
+    /// Distinct inline definitions among the newest `window` runs.
+    pub async fn count_inline_snapshots(
+        &self,
+        auth: &AuthContext,
+        window: u32,
+    ) -> Result<u64, ApiError> {
+        Ok(self
+            .runs
+            .count_distinct_inline_snapshot_shas(auth, window)
+            .await?)
+    }
+
+    pub async fn tasks(
+        &self,
+        auth: &AuthContext,
+        id: RunId,
+    ) -> Result<Vec<WorkflowTask>, ApiError> {
+        Ok(self.runs.list_tasks(auth, id).await?)
+    }
+
+    pub async fn latest_approval(
+        &self,
+        auth: &AuthContext,
+        id: RunId,
+    ) -> Result<Option<ApprovalRequest>, ApiError> {
+        Ok(self.runs.get_latest_approval(auth, id).await?)
+    }
+
+    /// The newest events of a run, oldest first.
+    pub async fn recent_events(
+        &self,
+        auth: &AuthContext,
+        id: RunId,
+    ) -> Result<Vec<RunEvent>, ApiError> {
+        Ok(self
+            .runs
+            .list_recent_events(auth, id, MAX_RECENT_EVENTS_QUERY)
+            .await?)
+    }
+
+    /// Up to `limit` events with `seq > after_seq`, oldest first. For
+    /// streams, which have already established that the run is visible.
+    pub async fn events_after(
+        &self,
+        auth: &AuthContext,
+        id: RunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<RunEvent>, ApiError> {
+        Ok(self.runs.list_events(auth, id, after_seq, limit).await?)
+    }
+
+    /// One page of events; `404` for an unknown run rather than an empty page.
+    pub async fn event_page(
+        &self,
+        auth: &AuthContext,
+        id: RunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<EventPage, ApiError> {
+        let after_seq = validate_event_cursor(after_seq)?;
+        self.get(auth, id).await?;
+        // limit + 1 (the port allows 501) keeps `has_more` exact at limit 500.
+        let mut events = self
+            .events_after(auth, id, after_seq, limit.saturating_add(1))
+            .await?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let has_more = events.len() > limit;
+        events.truncate(limit);
+        Ok(EventPage {
+            next_after_seq: events.last().map_or(after_seq, |e| e.seq),
+            events,
+            has_more,
+        })
+    }
+}

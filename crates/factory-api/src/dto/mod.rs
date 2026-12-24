@@ -47,6 +47,7 @@ pub use repositories::{
     MAX_FORGE_NAME_BYTES, MAX_RUN_ACCESS_USERS, RepositoryListResponse, RepositoryResponse,
     RunAccessDto, UpdateRepositoryRequest, WorkflowPolicyDto,
 };
+pub(crate) use requests::reject_nul;
 pub use requests::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT,
     DecideApprovalApiRequest, MAX_EVENTS_LIST_LIMIT, MAX_FEEDBACK_BYTES, MAX_PROMPT_BYTES,

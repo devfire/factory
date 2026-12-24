@@ -40,11 +40,17 @@
     try {
       const res = await fetch('/ui/skills/parse', {
         method: 'POST',
-        headers: { 'content-type': 'text/plain; charset=utf-8' },
+        headers: {
+          'content-type': 'text/plain; charset=utf-8',
+          'x-csrf-token': area.form.elements.csrf_token.value,
+        },
         body: text,
       });
       if (!res.ok) {
-        if (err) err.textContent = 'Could not parse that SKILL.md (invalid frontmatter?).';
+        const problem = await res.json().catch(() => ({}));
+        if (err) err.textContent = `Could not parse that SKILL.md: ${problem.detail || res.status}`;
+        // Choosing the same file again only fires `change` if the input is empty.
+        fileInput.value = '';
         return;
       }
       const parsed = await res.json();

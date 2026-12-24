@@ -298,7 +298,8 @@ async fn ui_auth_and_security_headers_enforced() {
     let js_body = axum::body::to_bytes(js.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert_eq!(js_body.as_ref(), b"Unauthorized");
+    let problem: serde_json::Value = serde_json::from_slice(&js_body).unwrap();
+    assert_eq!(problem["type"], "urn:factory:error:unauthorized");
 
     // Non-page requests get a bare 401, still with no challenge header.
     let unauth_post = app

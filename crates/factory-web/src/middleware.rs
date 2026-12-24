@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::{self as axum_mw, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
+use factory_api::error::ApiError;
 use factory_api::middleware::{
     LoginRateLimiter, MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span,
     request_id_middleware,
@@ -95,6 +96,22 @@ pub(crate) fn with_post_guards<S: Clone + Send + Sync + 'static>(
             auth::reject_cross_origin_post,
         ))
         .route_layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
+        .route_layer(axum_mw::map_response(problem_payload_too_large))
+}
+
+/// Gives the body-limit layer's plain-text `413` the problem details `/v1`
+/// answers with.
+async fn problem_payload_too_large(res: Response) -> Response {
+    if res.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        return res;
+    }
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "urn:factory:error:payload-too-large",
+        "Payload Too Large",
+        "request body exceeds maximum allowed size",
+    )
+    .into_response()
 }
 
 /// Body limit for skill form/import POST routes. A valid skill is up to
@@ -116,6 +133,7 @@ pub(crate) fn with_skill_post_guards<S: Clone + Send + Sync + 'static>(
             auth::reject_cross_origin_post,
         ))
         .route_layer(RequestBodyLimitLayer::new(MAX_SKILL_FORM_BODY_BYTES))
+        .route_layer(axum_mw::map_response(problem_payload_too_large))
 }
 
 pub(crate) fn with_capacity_limits<S: Clone + Send + Sync + 'static>(

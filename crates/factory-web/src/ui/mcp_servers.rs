@@ -1,18 +1,18 @@
 //! `/ui/mcp-servers`: tenant MCP servers, admin connect/enable/clear/delete.
 
 use askama::Template;
-use axum::extract::{Extension, Form, Path, State};
+use axum::extract::{Extension, Form, Path, Query, State};
 use axum::response::{Redirect, Response};
 use factory_api::error::ApiError;
-use factory_core::identity::AuthContext;
-use factory_core::mcp::{
-    McpAuthMode, McpAuthStatus, McpEndpointUrl, McpServerId, McpServerName, McpServerPatch,
-    McpServerRecord, McpTransport, NewMcpServer,
+use factory_api::services::mcp_servers::{
+    MCP_REVOKE_INSTRUCTION, McpServerChanges, McpServerDraft,
 };
+use factory_core::identity::AuthContext;
+use factory_core::mcp::{McpAuthMode, McpAuthStatus, McpServerId, McpServerRecord, McpTransport};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{fmt_ts, render_html, require_csrf, store_err};
+use super::common::{fmt_ts, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -35,7 +35,25 @@ pub struct McpServerRow {
 struct McpServersTemplate {
     csrf_token: String,
     is_admin: bool,
+    notice: Option<String>,
     servers: Vec<McpServerRow>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListMcpServersQuery {
+    /// `deleted` or `cleared`, after the matching form post.
+    #[serde(default)]
+    notice: Option<String>,
+}
+
+/// The revocation reminder `/v1` returns, for the action just taken.
+fn notice_for(query: &ListMcpServersQuery) -> Option<String> {
+    let done = match query.notice.as_deref()? {
+        "deleted" => "MCP server deleted.",
+        "cleared" => "OAuth tokens cleared.",
+        _ => return None,
+    };
+    Some(format!("{done} {MCP_REVOKE_INSTRUCTION}."))
 }
 
 /// Maps a record to display status copy. `has_refresh_token=false` is a
@@ -110,12 +128,7 @@ pub struct CreateMcpServerForm {
 
 fn admin(csrf: &CsrfToken, form_token: &str, auth: &AuthContext) -> Result<(), ApiError> {
     require_csrf(csrf, Some(form_token))?;
-    auth.require_admin("managing MCP servers")
-        .map_err(store_err)
-}
-
-fn trimmed(v: Option<String>) -> Option<String> {
-    v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    Ok(auth.require_admin("managing MCP servers")?)
 }
 
 /// `POST /ui/mcp-servers` — create a remote MCP server (admin).
@@ -130,8 +143,6 @@ pub async fn create_mcp_server(
     Form(form): Form<CreateMcpServerForm>,
 ) -> Result<Redirect, ApiError> {
     admin(&csrf, &form.csrf_token, &auth)?;
-    let name = McpServerName::parse(form.name.trim())
-        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let transport = match form.transport.as_str() {
         "http" => McpTransport::Http,
         "sse" => McpTransport::Sse,
@@ -150,26 +161,21 @@ pub async fn create_mcp_server(
             ));
         }
     };
-    let endpoint_url = McpEndpointUrl::parse(form.endpoint_url.trim())
-        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
     state
         .api
-        .mcp_store
-        .create_mcp_server(
+        .mcp_servers()
+        .create(
             &auth,
-            &NewMcpServer {
-                id: McpServerId::new(),
-                name,
+            McpServerDraft {
+                name: form.name,
                 transport,
-                endpoint_url,
+                endpoint_url: form.endpoint_url,
                 auth_mode,
-                oauth_scopes: trimmed(form.oauth_scopes),
-                oauth_client_profile: trimmed(form.oauth_client_profile),
+                oauth_scopes: form.oauth_scopes,
+                oauth_client_profile: form.oauth_client_profile,
             },
-            state.api.clock.now(),
         )
-        .await
-        .map_err(store_err)?;
+        .await?;
     Ok(Redirect::to("/ui/mcp-servers"))
 }
 
@@ -195,20 +201,15 @@ pub async fn set_mcp_server_enabled(
             ));
         }
     };
-    let patch = McpServerPatch {
-        name: None,
-        endpoint_url: None,
-        transport: None,
-        oauth_client_profile: None,
-        oauth_scopes: None,
+    let changes = McpServerChanges {
         enabled: Some(enabled),
+        ..McpServerChanges::default()
     };
     state
         .api
-        .mcp_store
-        .patch_mcp_server(&auth, McpServerId(id), &patch, state.api.clock.now())
-        .await
-        .map_err(store_err)?;
+        .mcp_servers()
+        .patch(&auth, McpServerId(id), changes)
+        .await?;
     Ok(Redirect::to("/ui/mcp-servers"))
 }
 
@@ -227,11 +228,10 @@ pub async fn clear_mcp_oauth(
     admin(&csrf, &form.csrf_token, &auth)?;
     state
         .api
-        .mcp_store
-        .clear_mcp_oauth_tokens(&auth, McpServerId(id), state.api.clock.now())
-        .await
-        .map_err(store_err)?;
-    Ok(Redirect::to("/ui/mcp-servers"))
+        .mcp_servers()
+        .clear_oauth(&auth, McpServerId(id))
+        .await?;
+    Ok(Redirect::to("/ui/mcp-servers?notice=cleared"))
 }
 
 /// `POST /ui/mcp-servers/{id}/delete`
@@ -247,16 +247,12 @@ pub async fn delete_mcp_server(
     Form(form): Form<CsrfForm>,
 ) -> Result<Redirect, ApiError> {
     admin(&csrf, &form.csrf_token, &auth)?;
-    let deleted = state
+    state
         .api
-        .mcp_store
-        .delete_mcp_server(&auth, McpServerId(id), state.api.clock.now())
-        .await
-        .map_err(store_err)?;
-    if !deleted {
-        return Err(ApiError::not_found(format!("MCP server {id} not found")));
-    }
-    Ok(Redirect::to("/ui/mcp-servers"))
+        .mcp_servers()
+        .delete(&auth, McpServerId(id))
+        .await?;
+    Ok(Redirect::to("/ui/mcp-servers?notice=deleted"))
 }
 
 /// `GET /ui/mcp-servers`
@@ -268,16 +264,13 @@ pub async fn list_mcp_servers(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
+    Query(query): Query<ListMcpServersQuery>,
 ) -> Result<Response, ApiError> {
-    let records = state
-        .api
-        .mcp_store
-        .list_mcp_servers(&auth)
-        .await
-        .map_err(store_err)?;
+    let records = state.api.mcp_servers().list(&auth).await?;
     render_html(&McpServersTemplate {
         csrf_token: csrf.0,
         is_admin: auth.role.is_admin(),
+        notice: notice_for(&query),
         servers: records.iter().map(server_row).collect(),
     })
 }
@@ -286,6 +279,7 @@ pub async fn list_mcp_servers(
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+    use factory_core::mcp::{McpEndpointUrl, McpServerName};
 
     fn record(has_refresh: bool) -> McpServerRecord {
         let now = Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap();

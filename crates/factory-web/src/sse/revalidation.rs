@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
-use factory_core::error::StoreError;
+use axum::http::StatusCode;
+use factory_api::error::ApiError;
+use factory_api::services::runs::RunService;
 use factory_core::identity::{AuthContext, IdentityStore};
 use factory_core::ids::{RunId, Sha256Hex};
-use factory_core::ports::{Clock, RunQueryStore};
+use factory_core::ports::Clock;
 use tokio::time::Instant;
 
 use super::stream_loop::{SSE_ERROR_BACKOFF_INITIAL, SSE_ERROR_BACKOFF_MAX};
@@ -26,7 +28,7 @@ pub(crate) enum StreamAccess {
     /// The store answered: the session or run is no longer accessible.
     Denied,
     /// The store could not answer, which says nothing about the session.
-    Unknown(StoreError),
+    Unknown(ApiError),
 }
 
 /// Checks that the session still resolves to the same user/tenant the
@@ -37,7 +39,7 @@ pub(crate) async fn check_stream_access(
     session_token_sha256: Option<&Sha256Hex>,
     auth: &AuthContext,
     clock: &dyn Clock,
-    run_store: &dyn RunQueryStore,
+    runs: &RunService,
     run_id: Option<RunId>,
 ) -> StreamAccess {
     let Some(token_sha256) = session_token_sha256 else {
@@ -50,14 +52,14 @@ pub(crate) async fn check_stream_access(
         Ok(Some(session))
             if session.user_id == auth.user_id && session.tenant_id == auth.tenant_id => {}
         Ok(_) => return StreamAccess::Denied,
-        Err(err) => return StreamAccess::Unknown(err),
+        Err(err) => return StreamAccess::Unknown(err.into()),
     }
     let Some(run_id) = run_id else {
         return StreamAccess::Authorized;
     };
-    match run_store.get_run(auth, run_id).await {
+    match runs.get(auth, run_id).await {
         Ok(_) => StreamAccess::Authorized,
-        Err(StoreError::RunNotFound(_)) => StreamAccess::Denied,
+        Err(err) if err.status == StatusCode::NOT_FOUND => StreamAccess::Denied,
         Err(err) => StreamAccess::Unknown(err),
     }
 }

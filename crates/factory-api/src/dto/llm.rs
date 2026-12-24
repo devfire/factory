@@ -1,14 +1,10 @@
 //! Wire DTOs for LLM provider connection, enrollment, and workflow binding endpoints.
 
 use chrono::{DateTime, Utc};
-use factory_core::llm_provider::{
-    LlmProviderBinding, LlmProviderConnection, LlmProviderPatch, MAX_LLM_PROVIDER_IDS,
-};
+use factory_core::llm_provider::{LlmProviderBinding, LlmProviderConnection, LlmProviderPatch};
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
-
-use crate::error::ApiError;
 
 /// Longest connection display name accepted.
 pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
@@ -138,50 +134,16 @@ pub struct PatchLlmProviderRequest {
     pub config_json: Option<serde_json::Value>,
 }
 
-impl PatchLlmProviderRequest {
-    pub(crate) fn into_domain(self) -> Result<LlmProviderPatch, ApiError> {
-        if let Some(name) = &self.display_name
-            && (name.trim().is_empty() || name.len() > MAX_DISPLAY_NAME_BYTES)
-        {
-            return Err(ApiError::unprocessable(format!(
-                "display_name must be 1..={MAX_DISPLAY_NAME_BYTES} bytes"
-            )));
+// Validated by `LlmProviderService::patch`.
+impl From<PatchLlmProviderRequest> for LlmProviderPatch {
+    fn from(body: PatchLlmProviderRequest) -> Self {
+        Self {
+            display_name: body.display_name,
+            enabled: body.enabled,
+            config_json: body.config_json,
+            local_expires_at: body.local_expires_at,
+            spend_ceiling_micros_usd: body.spend_ceiling_micros_usd,
         }
-        if let Some(name) = &self.display_name
-            && name.contains('\0')
-        {
-            return Err(ApiError::unprocessable(
-                "display_name must not contain NUL bytes".to_owned(),
-            ));
-        }
-        if let Some(config) = &self.config_json
-            && !config.is_object()
-        {
-            return Err(ApiError::unprocessable(
-                "config_json must be a JSON object".to_owned(),
-            ));
-        }
-        if let Some(config) = &self.config_json
-            && json_contains_nul(config)
-        {
-            return Err(ApiError::unprocessable(
-                "config_json must not contain NUL bytes".to_owned(),
-            ));
-        }
-        if let Some(Some(ceiling)) = self.spend_ceiling_micros_usd
-            && ceiling < 0
-        {
-            return Err(ApiError::unprocessable(
-                "spend_ceiling_micros_usd must be >= 0".to_owned(),
-            ));
-        }
-        Ok(LlmProviderPatch {
-            display_name: self.display_name,
-            enabled: self.enabled,
-            config_json: self.config_json,
-            local_expires_at: self.local_expires_at,
-            spend_ceiling_micros_usd: self.spend_ceiling_micros_usd,
-        })
     }
 }
 
@@ -232,17 +194,6 @@ pub struct ReplaceWorkflowLlmBindingsRequest {
     pub llm_provider_ids: Vec<Uuid>,
 }
 
-impl ReplaceWorkflowLlmBindingsRequest {
-    pub(crate) fn validate_len(&self) -> Result<(), ApiError> {
-        if self.llm_provider_ids.len() > MAX_LLM_PROVIDER_IDS {
-            return Err(ApiError::unprocessable(format!(
-                "llm_provider_ids must contain at most {MAX_LLM_PROVIDER_IDS} ids"
-            )));
-        }
-        Ok(())
-    }
-}
-
 /// Federation enrollment request: non-secret provider config only.
 /// Secret material is never accepted here (relogin/login flows own it).
 #[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
@@ -286,17 +237,5 @@ mod tests {
             ))
         );
         assert_eq!(set.spend_ceiling_micros_usd, Some(Some(42)));
-    }
-
-    #[test]
-    fn replace_bindings_len_validation() {
-        let ok = ReplaceWorkflowLlmBindingsRequest {
-            llm_provider_ids: vec![Uuid::new_v4(); MAX_LLM_PROVIDER_IDS],
-        };
-        assert!(ok.validate_len().is_ok());
-        let too_many = ReplaceWorkflowLlmBindingsRequest {
-            llm_provider_ids: vec![Uuid::new_v4(); MAX_LLM_PROVIDER_IDS + 1],
-        };
-        assert!(too_many.validate_len().is_err());
     }
 }

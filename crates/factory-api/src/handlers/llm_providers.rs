@@ -8,7 +8,6 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
-use factory_core::llm_provider::LlmProviderKind;
 use uuid::Uuid;
 
 use crate::ApiState;
@@ -32,7 +31,7 @@ pub async fn list_llm_providers(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<LlmProviderListResponse>, ApiError> {
-    let conns = state.llm_provider_store.list_connections(&auth).await?;
+    let conns = state.llm_providers().list(&auth).await?;
     Ok(Json(LlmProviderListResponse {
         llm_providers: conns.iter().map(LlmProviderResponse::from).collect(),
     }))
@@ -53,11 +52,7 @@ pub async fn get_llm_provider(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<LlmProviderResponse>, ApiError> {
-    let conn = state
-        .llm_provider_store
-        .get_connection(&auth, id)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("LLM provider connection {id} not found")))?;
+    let conn = state.llm_providers().get(&auth, id).await?;
     Ok(Json(LlmProviderResponse::from(&conn)))
 }
 
@@ -80,84 +75,7 @@ pub async fn patch_llm_provider(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<PatchLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>, ApiError> {
-    auth.require_admin("updating LLM provider connections")?;
-    let mut patch = body.into_domain()?;
-    // Federation config patches validate against the connection kind's
-    // enrollment before anything is persisted.
-    if let Some(config) = patch.config_json.clone() {
-        let existing = state
-            .llm_provider_store
-            .get_connection(&auth, id)
-            .await?
-            .ok_or_else(|| {
-                ApiError::not_found(format!("LLM provider connection {id} not found"))
-            })?;
-        // Bedrock `external_id` is server-owned: a patch may not
-        // change or clear it (that would rebind the connection to a
-        // different tenant role's trust, or drop the confused-deputy
-        // guard). A patch that omits it inherits the stored value so
-        // `role_arn`/`region` can still be updated, and the inherited
-        // value is what gets persisted.
-        let mut config = config;
-        if existing.kind.as_str() == LlmProviderKind::BEDROCK {
-            let existing_external_id = existing
-                .config_json
-                .get("external_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    ApiError::unprocessable(
-                        "existing bedrock connection is missing a server-generated `external_id`",
-                    )
-                })?;
-            let Some(object) = config.as_object_mut() else {
-                return Err(ApiError::unprocessable(
-                    "bedrock config must be a JSON object",
-                ));
-            };
-            match object.get("external_id") {
-                Some(supplied) if supplied.as_str() == Some(existing_external_id) => {}
-                Some(_) => {
-                    return Err(ApiError::unprocessable(
-                        "bedrock `external_id` is server-generated and cannot be changed",
-                    ));
-                }
-                None => {
-                    object.insert(
-                        "external_id".to_owned(),
-                        serde_json::Value::String(existing_external_id.to_owned()),
-                    );
-                }
-            }
-            patch.config_json = Some(config.clone());
-        }
-        match state.llm_enrollments.get(existing.kind.as_str()) {
-            Some(enrollment) => {
-                // Interactive (PKCE login) kinds own their connection via
-                // relogin; arbitrary config_json must never be persisted
-                // for them, even if an enrollment's validate_config
-                // permissively accepts it.
-                if enrollment.supports_interactive_login() {
-                    return Err(ApiError::unprocessable(format!(
-                        "config_json updates are not supported for interactive provider kind `{}`",
-                        existing.kind.as_str()
-                    )));
-                }
-                enrollment
-                    .validate_config(&config)
-                    .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-            }
-            None => {
-                return Err(ApiError::unprocessable(format!(
-                    "config updates are not supported for provider kind `{}`",
-                    existing.kind.as_str()
-                )));
-            }
-        }
-    }
-    let conn = state
-        .llm_provider_store
-        .patch_connection(&auth, id, &patch, state.clock.now())
-        .await?;
+    let conn = state.llm_providers().patch(&auth, id, body.into()).await?;
     Ok(Json(LlmProviderResponse::from(&conn)))
 }
 
@@ -178,25 +96,11 @@ pub async fn delete_llm_provider(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<DisconnectLlmProviderResponse>, ApiError> {
-    auth.require_admin("disconnecting LLM provider connections")?;
-    let existing = state
-        .llm_provider_store
-        .get_connection(&auth, id)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("LLM provider connection {id} not found")))?;
-    let deleted = state
-        .llm_provider_store
-        .delete_connection(&auth, id, state.clock.now())
-        .await?;
-    let revoke_instruction = existing.key_label.as_ref().map(|label| {
-        format!(
-            "Factory deleted its stored copy only; revoke the `{label}` key in your provider account — standard minted keys cannot revoke themselves"
-        )
-    });
+    let gone = state.llm_providers().disconnect(&auth, id).await?;
     Ok(Json(DisconnectLlmProviderResponse {
-        disconnected: deleted,
-        key_label: existing.key_label,
-        revoke_instruction,
+        disconnected: true,
+        key_label: gone.key_label,
+        revoke_instruction: gone.revoke_instruction,
     }))
 }
 
@@ -216,8 +120,8 @@ pub async fn list_workflow_llm_bindings(
     ApiPath(workflow_id): ApiPath<Uuid>,
 ) -> Result<Json<WorkflowLlmBindingsResponse>, ApiError> {
     let bindings = state
-        .llm_provider_store
-        .list_workflow_bindings(&auth, workflow_id)
+        .llm_providers()
+        .workflow_bindings(&auth, workflow_id)
         .await?;
     Ok(Json(WorkflowLlmBindingsResponse {
         workflow_id,
@@ -248,16 +152,9 @@ pub async fn replace_workflow_llm_bindings(
     ApiPath(workflow_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<ReplaceWorkflowLlmBindingsRequest>,
 ) -> Result<Json<WorkflowLlmBindingsResponse>, ApiError> {
-    auth.require_admin("binding LLM providers to workflows")?;
-    body.validate_len()?;
     let bindings = state
-        .llm_provider_store
-        .replace_workflow_bindings(
-            &auth,
-            workflow_id,
-            &body.llm_provider_ids,
-            state.clock.now(),
-        )
+        .llm_providers()
+        .replace_workflow_bindings(&auth, workflow_id, &body.llm_provider_ids)
         .await?;
     Ok(Json(WorkflowLlmBindingsResponse {
         workflow_id,
@@ -288,10 +185,9 @@ pub async fn bind_workflow_llm_provider(
     Extension(auth): Extension<AuthContext>,
     ApiPath((workflow_id, llm_provider_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    auth.require_admin("binding LLM providers to workflows")?;
     let binding = state
-        .llm_provider_store
-        .bind_workflow_llm_provider(&auth, workflow_id, llm_provider_id, state.clock.now())
+        .llm_providers()
+        .bind_workflow(&auth, workflow_id, llm_provider_id)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -319,10 +215,9 @@ pub async fn unbind_workflow_llm_provider(
     Extension(auth): Extension<AuthContext>,
     ApiPath((workflow_id, llm_provider_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    auth.require_admin("unbinding LLM providers from workflows")?;
     state
-        .llm_provider_store
-        .unbind_workflow_llm_provider(&auth, workflow_id, llm_provider_id, state.clock.now())
+        .llm_providers()
+        .unbind_workflow(&auth, workflow_id, llm_provider_id)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

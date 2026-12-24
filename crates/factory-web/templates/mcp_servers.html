@@ -11,6 +11,12 @@
       <section class="kpi-grid" aria-label="Summary metrics">
         <div class="kpi-card"><span class="kpi-label">Servers</span><span class="kpi-value">{{ servers.len() }}</span></div>
       </section>
+      {% if let Some(notice) = notice %}
+      <section class="table-card" aria-label="Revocation notice" role="status">
+        <div class="table-toolbar"><p class="detail-sub">{{ notice }}</p></div>
+      </section>
+      {% endif %}
+
       {% if !is_admin %}
       <section class="table-card" aria-label="Admin notice"><div class="table-toolbar"><p class="detail-sub">Connecting, enabling, clearing, and deleting MCP servers requires the tenant admin role. A connected server is a pooled tenant integration identity.</p></div></section>
       {% endif %}

@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use factory_core::ids::{Sha256Hex, WorkflowId};
+use factory_core::ids::WorkflowId;
 use factory_core::model::{
-    CreateWorkflowRequest, CreateWorkflowRevisionRequest, MAX_WORKFLOWS_PAGE_QUERY, NodePosition,
-    RunWorkflowSource, UpdateWorkflowMetadataRequest, Viewport, Workflow, WorkflowDetail,
-    WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary, validate_workflow_description,
+    MAX_WORKFLOWS_PAGE_QUERY, NodePosition, RunWorkflowSource, Viewport, Workflow, WorkflowDetail,
+    WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -13,6 +12,7 @@ use uuid::Uuid;
 
 use crate::dto::requests::reject_nul;
 use crate::dto::{MAX_WORKFLOW_NAME_BYTES, MAX_WORKFLOW_YAML_BYTES, ValidationError};
+use crate::services::workflows::{RevisionDraft, WorkflowDraft};
 
 pub const DEFAULT_WORKFLOWS_LIST_LIMIT: u32 = 50;
 pub const MAX_WORKFLOWS_LIST_LIMIT: u32 = MAX_WORKFLOWS_PAGE_QUERY;
@@ -168,24 +168,13 @@ pub struct CreateWorkflowApiRequest {
     pub layout: Option<WorkflowLayoutDto>,
 }
 
-impl CreateWorkflowApiRequest {
-    /// Parses, validates, and converts this wire request into a domain request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::Invalid`] if the description, YAML, or optional layout is invalid.
-    pub fn into_domain(self) -> Result<CreateWorkflowRequest, ValidationError> {
-        validate_workflow_description(&self.description)
-            .map_err(|e| ValidationError::Invalid(e.to_string()))?;
-        let (name, workflow_sha256, layout) =
-            parse_yaml_and_layout(&self.workflow_yaml, self.layout)?;
-        Ok(CreateWorkflowRequest {
-            name,
-            description: self.description,
-            workflow_yaml: self.workflow_yaml,
-            workflow_sha256,
-            layout,
-        })
+impl From<CreateWorkflowApiRequest> for WorkflowDraft {
+    fn from(body: CreateWorkflowApiRequest) -> Self {
+        Self {
+            workflow_yaml: body.workflow_yaml,
+            description: body.description,
+            layout: body.layout.map(WorkflowLayout::from),
+        }
     }
 }
 
@@ -203,28 +192,13 @@ pub struct CreateWorkflowRevisionApiRequest {
     pub expected_revision: Option<u32>,
 }
 
-impl CreateWorkflowRevisionApiRequest {
-    /// Parses, validates, and converts this wire request into a domain request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::Invalid`] if `expected_revision` is `0`, or if the YAML or
-    /// optional layout fails validation.
-    pub fn into_domain(self) -> Result<CreateWorkflowRevisionRequest, ValidationError> {
-        if self.expected_revision == Some(0) {
-            return Err(ValidationError::Invalid(
-                "expected_revision must be >= 1".to_owned(),
-            ));
+impl From<CreateWorkflowRevisionApiRequest> for RevisionDraft {
+    fn from(body: CreateWorkflowRevisionApiRequest) -> Self {
+        Self {
+            workflow_yaml: body.workflow_yaml,
+            layout: body.layout.map(WorkflowLayout::from),
+            expected_revision: body.expected_revision,
         }
-        let (name, workflow_sha256, layout) =
-            parse_yaml_and_layout(&self.workflow_yaml, self.layout)?;
-        Ok(CreateWorkflowRevisionRequest {
-            name,
-            workflow_yaml: self.workflow_yaml,
-            workflow_sha256,
-            layout,
-            expected_revision: self.expected_revision,
-        })
     }
 }
 
@@ -235,55 +209,6 @@ pub struct UpdateWorkflowMetadataApiRequest {
     /// At most 4096 bytes.
     #[schema(max_length = 4096)]
     pub description: String,
-}
-
-impl UpdateWorkflowMetadataApiRequest {
-    /// Validates and converts this wire request into a domain request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::Invalid`] if `description` exceeds the byte cap.
-    pub fn into_domain(self) -> Result<UpdateWorkflowMetadataRequest, ValidationError> {
-        validate_workflow_description(&self.description)
-            .map_err(|e| ValidationError::Invalid(e.to_string()))?;
-        Ok(UpdateWorkflowMetadataRequest {
-            description: self.description,
-        })
-    }
-}
-
-fn parse_yaml_and_layout(
-    workflow_yaml: &str,
-    layout_dto: Option<WorkflowLayoutDto>,
-) -> Result<(String, Sha256Hex, Option<WorkflowLayout>), ValidationError> {
-    reject_nul(workflow_yaml, "workflow_yaml")?;
-    if workflow_yaml.trim().is_empty() || workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
-        return Err(ValidationError::Invalid(format!(
-            "workflow_yaml must be 1..={MAX_WORKFLOW_YAML_BYTES} bytes"
-        )));
-    }
-    let def = factory_dsl::parse_and_validate(workflow_yaml)
-        .map_err(|err| ValidationError::Invalid(err.to_string()))?;
-    let sha_str = factory_dsl::canonical_sha256(&def)
-        .map_err(|err| ValidationError::Invalid(err.to_string()))?;
-    let workflow_sha256 =
-        Sha256Hex::parse(&sha_str).map_err(|err| ValidationError::Invalid(err.to_string()))?;
-    if let Some(dto) = &layout_dto {
-        for node_id in dto.nodes.keys() {
-            reject_nul(node_id, "layout node id")?;
-        }
-    }
-    let layout = match layout_dto {
-        Some(dto) => {
-            let domain = WorkflowLayout::from(dto);
-            domain
-                .validate(&def)
-                .map_err(|err| ValidationError::Invalid(err.to_string()))?;
-            Some(domain)
-        }
-        None => None,
-    };
-    Ok((def.name, workflow_sha256, layout))
 }
 
 /// Wire representation of a saved `Workflow`.

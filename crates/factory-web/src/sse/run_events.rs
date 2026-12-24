@@ -5,6 +5,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::error::ApiError;
+use factory_api::services::runs::validate_event_cursor;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
@@ -32,10 +33,7 @@ fn initial_cursor(headers: &HeaderMap, query: &SseEventsQuery) -> Result<i64, Ap
             .ok_or_else(|| ApiError::unprocessable("Last-Event-ID must be an integer"))?,
         None => query.after_seq.unwrap_or(0),
     };
-    if cursor < 0 {
-        return Err(ApiError::unprocessable("after_seq must be >= 0"));
-    }
-    Ok(cursor)
+    validate_event_cursor(cursor)
 }
 /// Streams append-only `run_events` over SSE, replaying from `Last-Event-ID` or `after_seq`.
 ///
@@ -58,12 +56,7 @@ pub async fn stream_run_events(
     let permit = state.sse_quota.try_acquire(&auth, &headers)?;
 
     let id = RunId::from_uuid(run_id);
-    let _ = state
-        .api
-        .run_store
-        .get_run(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
+    state.api.runs().get(&auth, id).await?;
     let (sse, stream) = SseLoop::new(&state, auth, &headers, Some(id), Duration::ZERO);
 
     tokio::spawn(async move {
@@ -190,13 +183,13 @@ async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
         // events. Conversely, if it finishes while we are listing or sending,
         // `already_terminal` is false and we loop again to fetch the rest
         // before emitting `done`.
-        let run = match sse.run_store.get_run(&sse.auth, id).await {
+        let run = match sse.runs.get(&sse.auth, id).await {
             Ok(run) => run,
             Err(err) => {
                 tracing::warn!(
                     tenant_id = %my_tenant,
                     run_id = %id,
-                    error = %err,
+                    error = %err.detail,
                     "sse run events stream get_run failed"
                 );
                 if !sse.backoff_and_sleep().await {
@@ -207,8 +200,8 @@ async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
         };
         let already_terminal = run.status.is_terminal();
         let events = match sse
-            .run_store
-            .list_events(&sse.auth, id, cursor, SSE_BATCH_LIMIT)
+            .runs
+            .events_after(&sse.auth, id, cursor, SSE_BATCH_LIMIT)
             .await
         {
             Ok(events) => events,
@@ -217,7 +210,7 @@ async fn drive_run_events_stream(mut sse: SseLoop, id: RunId, mut cursor: i64) {
                     tenant_id = %my_tenant,
                     run_id = %id,
                     cursor,
-                    error = %err,
+                    error = %err.detail,
                     "sse run events stream list_events failed"
                 );
                 if !sse.backoff_and_sleep().await {

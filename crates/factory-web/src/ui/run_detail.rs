@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use askama::Template;
 use axum::extract::{Extension, Form, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{Redirect, Response};
 use factory_api::error::ApiError;
+use factory_api::handlers::artifacts::raw_artifact_response;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, ArtifactId, IdempotencyKey, RunId};
 use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus};
@@ -15,8 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::common::{
-    MAX_COMMENT_BYTES, MAX_UI_EVENTS, SanitizedHtml, fmt_ts, internal_error, render_html,
-    require_csrf,
+    MAX_UI_EVENTS, SanitizedHtml, fmt_ts, internal_error, render_html, require_csrf,
 };
 use super::rows::{EventRow, StepRow, TaskRow};
 use super::runs::load_run_events;
@@ -94,12 +93,7 @@ async fn load_plan_render(
     match approval {
         Some(req) => {
             let artifact_id = req.binding.plan_artifact_id;
-            let (html, truncated) = match state
-                .api
-                .artifact_store
-                .get_artifact(auth, artifact_id)
-                .await
-            {
+            let (html, truncated) = match state.api.artifacts().get(auth, artifact_id).await {
                 Ok(art) => {
                     let body = art.body;
                     match tokio::task::spawn_blocking(move || render_bounded_plan_markdown(&body))
@@ -121,7 +115,7 @@ async fn load_plan_render(
                     tracing::warn!(
                         run_id = %id,
                         artifact_id = %artifact_id,
-                        error = %err,
+                        error = %err.detail,
                         "failed to load plan artifact for run detail"
                     );
                     (None, false)
@@ -150,31 +144,12 @@ pub async fn run_detail(
     Path(run_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let id = RunId::from_uuid(run_id);
-    let run = state
-        .api
-        .run_store
-        .get_run(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
-    let tasks = state
-        .api
-        .run_store
-        .list_tasks(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
-    let approval = state
-        .api
-        .run_store
-        .get_latest_approval(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
+    let runs = state.api.runs();
+    let run = runs.get(&auth, id).await?;
+    let tasks = runs.tasks(&auth, id).await?;
+    let approval = runs.latest_approval(&auth, id).await?;
     let events = load_run_events(&state, &auth, id).await?;
-    let artifacts = state
-        .api
-        .artifact_store
-        .list_artifact_summaries(&auth, id)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
+    let artifacts = state.api.artifacts().summaries(&auth, id).await?;
 
     let (plan_html, plan_truncated, plan_artifact_id, approval_status, approval_plan_sha256) =
         load_plan_render(&state, &auth, id, approval.as_ref()).await;
@@ -252,40 +227,14 @@ pub(crate) async fn artifact_detail(
     Path((run_id, artifact_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<ArtifactQuery>,
 ) -> Result<Response, ApiError> {
-    let expected_run = RunId::from_uuid(run_id);
     let aid = ArtifactId::from_uuid(artifact_id);
-    let artifact = state.api.artifact_store.get_artifact(&auth, aid).await?;
-    if artifact.run_id != expected_run {
-        return Err(ApiError::not_found(format!(
-            "artifact {aid} not found for run {expected_run}"
-        )));
-    }
+    let artifact = state
+        .api
+        .artifacts()
+        .get_for_run(&auth, RunId::from_uuid(run_id), aid)
+        .await?;
     if query.download.is_some() {
-        let mut response = (StatusCode::OK, artifact.body).into_response();
-        let headers = response.headers_mut();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        );
-        headers.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'none'; sandbox"),
-        );
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-store"),
-        );
-        let filename = factory_api::handlers::artifacts::sanitize_disposition_filename(
-            &artifact.logical_path.as_str(),
-        );
-        if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-            headers.insert(header::CONTENT_DISPOSITION, val);
-        }
-        return Ok(response);
+        return Ok(raw_artifact_response(artifact));
     }
 
     let logical_path = artifact.logical_path.as_str();
@@ -305,13 +254,13 @@ pub(crate) async fn artifact_detail(
     })
 }
 
+/// Records the decision of the run page's approval form.
+///
 /// # Errors
 ///
-/// Returns an unprocessable `ApiError` when the comment exceeds the byte
-/// limit, a rejection has no feedback, or the decision is neither approve
-/// nor reject; an internal `ApiError` if the idempotency key cannot be
-/// generated; and the store-derived `ApiError` when recording the decision
-/// fails.
+/// Returns `ApiError` on CSRF failure, a `decision` other than `approve` or
+/// `reject`, or any error of
+/// [`ApprovalService::decide`](factory_api::services::approvals::ApprovalService::decide).
 pub async fn decide_approval(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
@@ -320,24 +269,13 @@ pub async fn decide_approval(
     Form(form): Form<UiDecisionForm>,
 ) -> Result<Redirect, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    let comment = form.comment.trim();
-    if comment.len() > MAX_COMMENT_BYTES {
-        return Err(ApiError::unprocessable("comment exceeds 4096 bytes"));
-    }
-    let (decision, label) = match form.decision.as_str() {
-        "approve" => (
-            ApprovalDecision::Approve {
-                comment: (!comment.is_empty()).then(|| comment.to_owned()),
-            },
-            "approved",
-        ),
-        "reject" if !comment.is_empty() => (
-            ApprovalDecision::Reject {
-                feedback: comment.to_owned(),
-            },
-            "rejected",
-        ),
-        "reject" => return Err(ApiError::unprocessable("rejection feedback is required")),
+    let decision = match form.decision.as_str() {
+        "approve" => ApprovalDecision::Approve {
+            comment: Some(form.comment),
+        },
+        "reject" => ApprovalDecision::Reject {
+            feedback: form.comment,
+        },
         _ => {
             return Err(ApiError::unprocessable(
                 "decision must be approve or reject",
@@ -345,23 +283,20 @@ pub async fn decide_approval(
         }
     };
 
+    // An HTML form cannot carry an `Idempotency-Key`; each post is one attempt.
     let key = IdempotencyKey::parse(&format!("ui-{}-{}", run_id, Uuid::new_v4()))
         .map_err(|_| internal_error("failed to generate idempotency key"))?;
-    let _ = state
+    state
         .api
-        .run_control
-        .decide_approval_idempotent(
+        .approvals()
+        .decide(
             &auth,
             &key,
             RunId::from_uuid(run_id),
             ApprovalId::from_uuid(form.approval_id),
-            &decision,
-            state.api.clock.now(),
+            decision,
         )
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
-
-    metrics::counter!("factory_approvals_total", "decision" => label).increment(1);
+        .await?;
     Ok(Redirect::to(&format!("/ui/runs/{run_id}")))
 }
 

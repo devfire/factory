@@ -21,8 +21,8 @@ pub mod workflows;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
-use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::IdempotentOutcome;
@@ -116,6 +116,21 @@ where
 /// Extracts and validates the required `Idempotency-Key` header.
 pub struct IdempotencyKeyHeader(pub IdempotencyKey);
 
+/// The required `Idempotency-Key` header of `headers`.
+///
+/// # Errors
+///
+/// `400` when the header is missing or not ASCII, `422` when it is not a key.
+pub fn idempotency_key(headers: &HeaderMap) -> Result<IdempotencyKey, ApiError> {
+    let raw = headers
+        .get(&IDEMPOTENCY_KEY_HEADER)
+        .ok_or_else(|| ApiError::bad_request("missing required `Idempotency-Key` header"))?;
+    let key = raw
+        .to_str()
+        .map_err(|_| ApiError::bad_request("`Idempotency-Key` header must be valid ASCII"))?;
+    IdempotencyKey::parse(key.trim()).map_err(|e| ApiError::unprocessable(e.to_string()))
+}
+
 impl<S> FromRequestParts<S> for IdempotencyKeyHeader
 where
     S: Send + Sync,
@@ -126,20 +141,7 @@ where
         parts: &mut Parts,
         _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let result = match parts.headers.get(&IDEMPOTENCY_KEY_HEADER) {
-            None => Err(ApiError::bad_request(
-                "missing required `Idempotency-Key` header",
-            )),
-            Some(raw) => match raw.to_str() {
-                Err(_) => Err(ApiError::bad_request(
-                    "`Idempotency-Key` header must be valid ASCII",
-                )),
-                Ok(key_str) => IdempotencyKey::parse(key_str.trim())
-                    .map(Self)
-                    .map_err(|e| ApiError::unprocessable(e.to_string())),
-            },
-        };
-        std::future::ready(result)
+        std::future::ready(idempotency_key(&parts.headers).map(Self))
     }
 }
 

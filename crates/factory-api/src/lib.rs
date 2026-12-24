@@ -22,6 +22,7 @@ pub mod middleware;
 pub mod openapi;
 pub mod origin;
 pub mod pkce;
+pub mod services;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

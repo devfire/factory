@@ -53,7 +53,7 @@ pub trait RunControlStore: Send + Sync + 'static {
         approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
-    ) -> Result<ApprovalRequest, StoreError>;
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError>;
 }
 
 /// Tenant-scoped run read port.

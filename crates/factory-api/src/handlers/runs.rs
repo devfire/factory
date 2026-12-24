@@ -3,7 +3,6 @@ use axum::extract::{Extension, State};
 use axum::response::Response;
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
-use factory_core::mcp::MAX_MCP_SERVERS_PER_SET;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -18,6 +17,7 @@ use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{
     ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
 };
+use crate::services::runs::validate_event_cursor;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -66,33 +66,8 @@ pub async fn create_run(
     IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateRunApiRequest>,
 ) -> Result<Response, ApiError> {
-    if body.mcp_server_ids.len() > MAX_MCP_SERVERS_PER_SET {
-        return Err(ApiError::unprocessable(format!(
-            "mcp_server_ids exceeds max {MAX_MCP_SERVERS_PER_SET}"
-        )));
-    }
     let domain_req = body.into_domain(state.config.allow_local_repos)?;
-
-    if !domain_req.llm_provider_ids.is_empty() || !domain_req.mcp_server_ids.is_empty() {
-        use factory_core::model::RunWorkflowSource;
-        if !matches!(domain_req.workflow, RunWorkflowSource::Inline { .. }) {
-            return Err(ApiError::unprocessable(
-                "llm_provider_ids/mcp_server_ids are only valid on inline runs",
-            ));
-        }
-        // No pre-validation here: the PG store validates same-tenant /
-        // enabled / ≤1-per-kind inside the idempotent creation
-        // transaction, after the replay lookup. A pre-check would break
-        // idempotent retries (404) if a provider was deleted/disabled
-        // after the original creation, and races with concurrent
-        // deletion (raw FK 500).
-    }
-
-    let outcome = state
-        .run_control
-        .create_run_idempotent(&auth, &key, &domain_req, state.clock.now())
-        .await?;
-
+    let outcome = state.runs().create(&auth, &key, &domain_req).await?;
     Ok(idempotent_json::<_, RunResponse>(outcome))
 }
 
@@ -114,7 +89,7 @@ pub async fn list_runs(
     ApiQuery(query): ApiQuery<ListRunsQuery>,
 ) -> Result<Json<RunListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_RUNS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT)?;
-    let runs = state.run_store.list_runs(&auth, limit).await?;
+    let runs = state.runs().list(&auth, limit).await?;
 
     Ok(Json(RunListResponse {
         runs: runs.into_iter().map(RunResponse::from).collect(),
@@ -141,13 +116,11 @@ pub async fn get_run_detail(
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<RunDetailResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
-    let run = state.run_store.get_run(&auth, id).await?;
-    let tasks = state.run_store.list_tasks(&auth, id).await?;
-    let latest_approval = state.run_store.get_latest_approval(&auth, id).await?;
-    let artifacts = state
-        .artifact_store
-        .list_artifact_summaries(&auth, id)
-        .await?;
+    let runs = state.runs();
+    let run = runs.get(&auth, id).await?;
+    let tasks = runs.tasks(&auth, id).await?;
+    let latest_approval = runs.latest_approval(&auth, id).await?;
+    let artifacts = state.artifacts().summaries(&auth, id).await?;
 
     let tasks = tasks
         .into_iter()
@@ -189,37 +162,21 @@ pub async fn list_events(
     ApiPath(run_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<ListEventsQuery>,
 ) -> Result<Json<EventListResponse>, ApiError> {
-    let after_seq = query.after_seq.unwrap_or(0);
-    if after_seq < 0 {
-        return Err(ApiError::unprocessable("after_seq must be >= 0"));
-    }
+    let after_seq = validate_event_cursor(query.after_seq.unwrap_or(0))?;
     let limit = validate_limit(
         query.limit,
         DEFAULT_EVENTS_LIST_LIMIT,
         MAX_EVENTS_LIST_LIMIT,
     )?;
-
-    let id = RunId::from_uuid(run_id);
-    // Existence precheck so nonexistent runs return 404 instead of an empty page.
-    let _ = state.run_store.get_run(&auth, id).await?;
-
-    // Request limit + 1 (port allows up to 501) so `has_more` is exact even at limit == 500.
-    let mut rows = state
-        .run_store
-        .list_events(&auth, id, after_seq, limit.saturating_add(1))
+    let page = state
+        .runs()
+        .event_page(&auth, RunId::from_uuid(run_id), after_seq, limit)
         .await?;
 
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_more = rows.len() > limit_usize;
-    if has_more {
-        rows.truncate(limit_usize);
-    }
-    let next_after_seq = rows.last().map_or(after_seq, |e| e.seq);
-
     Ok(Json(EventListResponse {
-        events: rows.into_iter().map(EventResponse::from).collect(),
-        next_after_seq,
-        has_more,
+        events: page.events.into_iter().map(EventResponse::from).collect(),
+        next_after_seq: page.next_after_seq,
+        has_more: page.has_more,
     }))
 }
 

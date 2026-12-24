@@ -1,38 +1,18 @@
 //! Wire DTOs for tenant skill (`SKILL.md`) endpoints.
 
 use chrono::{DateTime, Utc};
-use factory_core::skill::{
-    MAX_SKILL_MARKDOWN_BYTES, ParsedSkill, PatchSkillRequest, Skill, render_skill_md,
-};
+use factory_core::skill::{ParsedSkill, PatchSkillRequest, Skill, render_skill_md};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::dto::ValidationError;
-
-/// Create-skill request: the raw `SKILL.md` document. The store parses
-/// and validates it, so API and Web UI share one validation path.
+/// Create-skill request: the raw `SKILL.md` document.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSkillApiRequest {
     /// At most 131072 bytes.
     #[schema(min_length = 1, max_length = 131_072)]
     pub markdown: String,
-}
-
-impl CreateSkillApiRequest {
-    /// Validates size/NUL bounds and converts to the domain request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] when the document is oversize or
-    /// contains NUL bytes.
-    pub fn into_domain(self) -> Result<factory_core::skill::CreateSkillRequest, ValidationError> {
-        validate_markdown(&self.markdown)?;
-        Ok(factory_core::skill::CreateSkillRequest {
-            markdown: self.markdown,
-        })
-    }
 }
 
 /// Patch-skill request: `description` replaces the description, `markdown`
@@ -50,44 +30,13 @@ pub struct PatchSkillApiRequest {
     pub markdown: Option<String>,
 }
 
-impl PatchSkillApiRequest {
-    /// Validates size/NUL bounds and converts to the domain request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] when a supplied field is oversize or
-    /// contains NUL bytes.
-    pub fn into_domain(self) -> Result<PatchSkillRequest, ValidationError> {
-        if let Some(markdown) = &self.markdown {
-            validate_markdown(markdown)?;
+impl From<PatchSkillApiRequest> for PatchSkillRequest {
+    fn from(body: PatchSkillApiRequest) -> Self {
+        Self {
+            description: body.description,
+            markdown: body.markdown,
         }
-        if let Some(description) = &self.description
-            && (description.len() > factory_core::skill::MAX_SKILL_DESCRIPTION_BYTES
-                || description.contains('\0'))
-        {
-            return Err(ValidationError::Invalid(
-                "description is too large or contains NUL bytes".to_owned(),
-            ));
-        }
-        Ok(PatchSkillRequest {
-            description: self.description,
-            markdown: self.markdown,
-        })
     }
-}
-
-fn validate_markdown(markdown: &str) -> Result<(), ValidationError> {
-    if markdown.len() > MAX_SKILL_MARKDOWN_BYTES {
-        return Err(ValidationError::Invalid(format!(
-            "markdown exceeds {MAX_SKILL_MARKDOWN_BYTES} bytes"
-        )));
-    }
-    if markdown.contains('\0') {
-        return Err(ValidationError::Invalid(
-            "markdown must not contain NUL bytes".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 /// One persisted skill, with its canonical rendered `SKILL.md`.

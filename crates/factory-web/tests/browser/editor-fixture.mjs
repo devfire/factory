@@ -61,7 +61,12 @@ export async function startEditorServer(initial = {}) {
       for await (const chunk of request) text += chunk;
       const body = JSON.parse(text);
       state.requests.push({ path: pathname, body });
-      if (pathname === '/ui/workflows/validate') return reply(200, 'application/json', JSON.stringify(state.validate(body)));
+      if (pathname === '/ui/workflows/validate') {
+        // A refused draft is a problem document, as the server answers it.
+        const { valid, error, ...parts } = state.validate(body);
+        return valid ? reply(200, 'application/json', JSON.stringify({ valid, ...parts }))
+          : reply(422, 'application/problem+json', JSON.stringify({ status: 422, detail: error, ...parts }));
+      }
       const saved = state.save(body);
       return reply(saved.status, 'application/json', JSON.stringify(saved.body));
     }

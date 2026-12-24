@@ -8,10 +8,9 @@ use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
 use factory_core::model::{RunEvent, WorkflowRun};
-use factory_core::ports::MAX_RECENT_EVENTS_QUERY;
 use uuid::Uuid;
 
-use super::common::{MAX_UI_RUNS, render_html, store_err};
+use super::common::{MAX_UI_RUNS, render_html};
 use super::rows::RunRow;
 use super::snapshot::summary_stats;
 use super::workflow::Pipeline;
@@ -44,20 +43,10 @@ pub async fn index(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let runs = state
-        .api
-        .run_store
-        .list_run_summaries(&auth, MAX_UI_RUNS)
-        .await
-        .map_err(store_err)?;
+    let runs = state.api.runs().list_summaries(&auth, MAX_UI_RUNS).await?;
     let selected = match runs.first() {
         Some(latest) => {
-            let run = state
-                .api
-                .run_store
-                .get_run(&auth, latest.id)
-                .await
-                .map_err(store_err)?;
+            let run = state.api.runs().get(&auth, latest.id).await?;
             Some(load_pipeline(&state, &auth, &run).await?)
         }
         None => None,
@@ -81,12 +70,7 @@ pub(super) async fn load_run_events(
     auth: &AuthContext,
     run_id: RunId,
 ) -> Result<Vec<RunEvent>, ApiError> {
-    state
-        .api
-        .run_store
-        .list_recent_events(auth, run_id, MAX_RECENT_EVENTS_QUERY)
-        .await
-        .map_err(store_err)
+    state.api.runs().recent_events(auth, run_id).await
 }
 
 pub(super) async fn load_pipeline(
@@ -94,12 +78,7 @@ pub(super) async fn load_pipeline(
     auth: &AuthContext,
     run: &WorkflowRun,
 ) -> Result<Pipeline, ApiError> {
-    let tasks = state
-        .api
-        .run_store
-        .list_tasks(auth, run.id)
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
+    let tasks = state.api.runs().tasks(auth, run.id).await?;
     let events = load_run_events(state, auth, run.id).await?;
     Ok(Pipeline::new(run, &tasks, &events))
 }
@@ -111,10 +90,9 @@ pub(crate) async fn pipeline(
 ) -> Result<Response, ApiError> {
     let run = state
         .api
-        .run_store
-        .get_run(&auth, RunId::from_uuid(run_id))
-        .await
-        .map_err(|e| ApiError::from_store(e, None))?;
+        .runs()
+        .get(&auth, RunId::from_uuid(run_id))
+        .await?;
     let line = load_pipeline(&state, &auth, &run).await?;
     render_html(&PipelineTemplate { line: &line })
 }

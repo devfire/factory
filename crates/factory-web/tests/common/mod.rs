@@ -72,7 +72,7 @@ impl RunControlStore for FixtureStore {
         _: ApprovalId,
         _: &ApprovalDecision,
         _: DateTime<Utc>,
-    ) -> Result<ApprovalRequest, StoreError> {
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
         unimplemented!()
     }
 }

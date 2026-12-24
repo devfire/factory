@@ -16,7 +16,7 @@ pub const MAX_WORKFLOW_YAML_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_NAME_BYTES: usize = 128;
 pub const MAX_VERIFY_ARGS: usize = 64;
 pub const MAX_VERIFY_ARG_BYTES: usize = 1024;
-pub const MAX_FEEDBACK_BYTES: usize = 16 * 1024;
+pub use crate::services::approvals::MAX_FEEDBACK_BYTES;
 pub const MAX_RUNS_LIST_LIMIT: u32 = 200;
 pub const DEFAULT_RUNS_LIST_LIMIT: u32 = 50;
 pub const MAX_EVENTS_LIST_LIMIT: u32 = 500;
@@ -293,16 +293,16 @@ pub enum DecideApprovalApiRequest {
     Approve {
         /// Approval whose plan was reviewed, from `GET /v1/runs/{run_id}/plan`.
         approval_id: Uuid,
-        /// At most 16384 bytes.
+        /// At most 4096 bytes.
         #[serde(default)]
-        #[schema(max_length = 16_384)]
+        #[schema(max_length = 4096)]
         comment: Option<String>,
     },
     Reject {
         /// Approval whose plan was reviewed, from `GET /v1/runs/{run_id}/plan`.
         approval_id: Uuid,
-        /// At most 16384 bytes, not blank.
-        #[schema(min_length = 1, max_length = 16_384)]
+        /// At most 4096 bytes, not blank.
+        #[schema(min_length = 1, max_length = 4096)]
         feedback: String,
     },
 }
@@ -319,46 +319,19 @@ impl DecideApprovalApiRequest {
     }
 }
 
-impl TryFrom<DecideApprovalApiRequest> for ApprovalDecision {
-    type Error = ValidationError;
-
-    fn try_from(value: DecideApprovalApiRequest) -> Result<Self, Self::Error> {
+// Bounds are checked by `ApprovalService::decide`.
+impl From<DecideApprovalApiRequest> for ApprovalDecision {
+    fn from(value: DecideApprovalApiRequest) -> Self {
         match value {
-            DecideApprovalApiRequest::Approve { comment, .. } => {
-                if let Some(c) = &comment {
-                    reject_nul(c, "comment")?;
-                }
-                if let Some(ref c) = comment
-                    && c.len() > MAX_FEEDBACK_BYTES
-                {
-                    return Err(ValidationError::Invalid(format!(
-                        "comment exceeds max size of {MAX_FEEDBACK_BYTES} bytes"
-                    )));
-                }
-                Ok(Self::Approve { comment })
-            }
-            DecideApprovalApiRequest::Reject { feedback, .. } => {
-                reject_nul(&feedback, "feedback")?;
-                if feedback.trim().is_empty() {
-                    return Err(ValidationError::Invalid(
-                        "feedback must not be empty when rejecting".to_owned(),
-                    ));
-                }
-                if feedback.len() > MAX_FEEDBACK_BYTES {
-                    return Err(ValidationError::Invalid(format!(
-                        "feedback exceeds max size of {MAX_FEEDBACK_BYTES} bytes"
-                    )));
-                }
-                Ok(Self::Reject { feedback })
-            }
+            DecideApprovalApiRequest::Approve { comment, .. } => Self::Approve { comment },
+            DecideApprovalApiRequest::Reject { feedback, .. } => Self::Reject { feedback },
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DecideApprovalApiRequest, ValidationError, reject_nul};
-    use factory_core::model::ApprovalDecision;
+    use super::{ValidationError, reject_nul};
 
     #[test]
     fn nul_bytes_are_rejected_as_validation_errors() {
@@ -369,19 +342,5 @@ mod tests {
                 "prompt must not contain NUL bytes".to_owned()
             ))
         );
-        assert!(matches!(
-            ApprovalDecision::try_from(DecideApprovalApiRequest::Reject {
-                approval_id: uuid::Uuid::nil(),
-                feedback: "bad\0feedback".to_owned(),
-            }),
-            Err(ValidationError::Invalid(_))
-        ));
-        assert!(matches!(
-            ApprovalDecision::try_from(DecideApprovalApiRequest::Approve {
-                approval_id: uuid::Uuid::nil(),
-                comment: Some("bad\0comment".to_owned()),
-            }),
-            Err(ValidationError::Invalid(_))
-        ));
     }
 }

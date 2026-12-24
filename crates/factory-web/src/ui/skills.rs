@@ -1,22 +1,19 @@
 //! Skills UI: list, create form, delete, and the server-side
-//! `SKILL.md` import parser. All Markdown validation goes through
-//! [`parse_skill_markdown`], so the form, the import endpoint, and the
-//! store share one bounded parsing path.
+//! `SKILL.md` import parser, all through the skill service `/v1` uses.
 
 use askama::Template;
 use axum::extract::{Extension, Form, Path, State};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use factory_api::error::ApiError;
+use factory_api::services::skills::parse_import;
 use factory_core::identity::AuthContext;
-use factory_core::skill::{
-    CreateSkillRequest, MAX_SKILL_MARKDOWN_BYTES, Skill, SkillId, parse_skill_markdown,
-    render_skill_md,
-};
+use factory_core::skill::{Skill, SkillId};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::common::{MAX_UI_RUNS, render_html, require_csrf, store_err};
+use super::common::{render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -34,10 +31,6 @@ struct SkillsTemplate {
     skills: Vec<Skill>,
 }
 
-fn skill_err(detail: impl Into<String>) -> ApiError {
-    ApiError::unprocessable(detail)
-}
-
 /// `GET /ui/skills` — tenant skill list.
 ///
 /// # Errors
@@ -48,12 +41,7 @@ pub async fn list_skills(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let skills = state
-        .api
-        .skill_store
-        .list_skills(&auth, MAX_UI_RUNS)
-        .await
-        .map_err(store_err)?;
+    let skills = state.api.skills().list(&auth).await?;
     render_html(&SkillsTemplate {
         csrf_token: csrf.0,
         skills,
@@ -78,15 +66,14 @@ pub struct SkillForm {
     pub markdown: String,
 }
 
-/// `POST /ui/skills` — create a skill from form Markdown.
+/// `POST /ui/skills` — create a skill from form Markdown (admin).
 ///
-/// The decoded Markdown is capped at 128 KiB here (the wire body may be
-/// larger due to percent-encoding; see `MAX_SKILL_FORM_BODY_BYTES`) and
-/// parsed by the store, which enforces admin RBAC.
+/// The wire body may exceed the decoded 128 KiB cap because of
+/// percent-encoding; see `MAX_SKILL_FORM_BODY_BYTES`.
 ///
 /// # Errors
 ///
-/// Returns `ApiError` on CSRF failure, oversize/invalid Markdown, or
+/// Returns `ApiError` on CSRF failure, RBAC, oversize/invalid Markdown, or
 /// store failure.
 pub async fn create_skill(
     State(state): State<WebState>,
@@ -95,26 +82,7 @@ pub async fn create_skill(
     Form(form): Form<SkillForm>,
 ) -> Result<Response, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    if form.markdown.len() > MAX_SKILL_MARKDOWN_BYTES {
-        return Err(skill_err(format!(
-            "SKILL.md exceeds {MAX_SKILL_MARKDOWN_BYTES} bytes"
-        )));
-    }
-    // Validate before hitting the store so the user gets the parse error
-    // (and RBAC still applies inside the store for direct callers).
-    parse_skill_markdown(&form.markdown).map_err(|e| skill_err(e.to_string()))?;
-    state
-        .api
-        .skill_store
-        .create_skill(
-            &auth,
-            &CreateSkillRequest {
-                markdown: form.markdown,
-            },
-            state.api.clock.now(),
-        )
-        .await
-        .map_err(store_err)?;
+    state.api.skills().create(&auth, form.markdown).await?;
     Ok(Redirect::to("/ui/skills").into_response())
 }
 
@@ -138,30 +106,32 @@ pub async fn delete_skill(
     require_csrf(&csrf, Some(&form.csrf_token))?;
     state
         .api
-        .skill_store
-        .delete_skill(&auth, SkillId::from_uuid(id), state.api.clock.now())
-        .await
-        .map_err(store_err)?;
+        .skills()
+        .delete(&auth, SkillId::from_uuid(id))
+        .await?;
     Ok(Redirect::to("/ui/skills"))
 }
 
 /// `POST /ui/skills/parse` — server-side `SKILL.md` import parsing.
 ///
 /// The browser sends the raw file text; this endpoint parses it with the
-/// same bounded `parse_skill_markdown` used everywhere else and returns
-/// the canonical rendering, so no YAML logic is duplicated in JS.
+/// same bounded parser used everywhere else and returns the canonical
+/// rendering, so no YAML logic is duplicated in JS.
 ///
 /// # Errors
 ///
-/// Returns `ApiError` (422) when the document is oversize or invalid.
-pub async fn parse_skill_import(body: String) -> Result<Response, ApiError> {
-    if body.len() > MAX_SKILL_MARKDOWN_BYTES {
-        return Err(skill_err(format!(
-            "SKILL.md exceeds {MAX_SKILL_MARKDOWN_BYTES} bytes"
-        )));
-    }
-    let parsed = parse_skill_markdown(&body).map_err(|e| skill_err(e.to_string()))?;
-    let markdown = render_skill_md(&parsed).map_err(|e| skill_err(e.to_string()))?;
+/// Returns `ApiError` on CSRF failure, or `422` when the document is oversize,
+/// contains NUL bytes, or is invalid.
+pub async fn parse_skill_import(
+    Extension(csrf): Extension<CsrfToken>,
+    headers: HeaderMap,
+    body: String,
+) -> Result<Response, ApiError> {
+    require_csrf(
+        &csrf,
+        headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
+    )?;
+    let (parsed, markdown) = parse_import(&body)?;
     Ok(Json(json!({
         "name": parsed.name,
         "description": parsed.description,

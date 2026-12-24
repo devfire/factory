@@ -1,6 +1,7 @@
 //! Same-origin enforcement for state-changing requests: forwarded-header
 //! aware authority comparison plus the `reject_cross_origin_post` middleware.
 
+use crate::error::ApiError;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -494,7 +495,7 @@ pub async fn reject_cross_origin_post(
     next: Next,
 ) -> Response {
     if !admits_post(&policy, &mut req) {
-        return (StatusCode::FORBIDDEN, "Cross-origin request rejected.").into_response();
+        return ApiError::forbidden("cross-origin request rejected").into_response();
     }
     next.run(req).await
 }

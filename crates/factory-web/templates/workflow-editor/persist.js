@@ -86,8 +86,8 @@
     const sent = content();
     const res = await post(url, body, S.idemKey); if (!res) return;
     const d = await res.json().catch(() => ({}));
-    if (res.status === 409) { S.conflict = d.error || d.detail || 'Conflict saving workflow.'; renderBanners(); return; }
-    if (!res.ok) { S.validErr = d.detail || d.error || `Save failed (${res.status})`; renderBanners(); return; }
+    if (res.status === 409) { S.conflict = d.detail || 'Conflict saving workflow.'; renderBanners(); return; }
+    if (!res.ok) { S.validErr = d.detail || `Save failed (${res.status})`; renderBanners(); return; }
     S.visualDirty = S.layoutDirty = S.yamlDirty = false; S.idemKey = null; saved = sent; saveDraft();
     const id = isEdit ? init.workflowId : d.workflow?.id;
     if (id) location.assign(`/ui/workflows/${id}`); else { S.statusMsg = 'Saved.'; renderBanners(); }

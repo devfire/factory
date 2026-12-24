@@ -890,6 +890,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "metrics",
  "reqwest",
  "secrecy",
  "serde",

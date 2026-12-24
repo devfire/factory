@@ -221,7 +221,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
         )
         .await
         .unwrap();
-    assert_eq!(approval.status, ApprovalStatus::Approved);
+    assert_eq!(approval.into_inner().status, ApprovalStatus::Approved);
 
     let tasks = store.list_tasks(&auth, run.id).await.unwrap();
     assert!(
