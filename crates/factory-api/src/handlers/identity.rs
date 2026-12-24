@@ -5,7 +5,10 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::dto::{MeResponse, MembershipAuditEventResponse, RevokeSessionsResponse};
+use crate::dto::{
+    DEFAULT_MEMBERSHIP_AUDIT_LIMIT, MAX_MEMBERSHIP_AUDIT_LIMIT, MeResponse,
+    MembershipAuditListResponse, RevokeSessionsResponse,
+};
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiPath, ApiQuery, validate_limit};
 
@@ -28,6 +31,7 @@ pub async fn me(Extension(auth): Extension<AuthContext>) -> Json<MeResponse> {
 #[into_params(parameter_in = Query)]
 pub struct MembershipAuditQuery {
     /// Maximum number of events to return (1..=200, default 50).
+    #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
 }
 fn own_tenant(auth: &AuthContext, tenant_id: Uuid) -> Result<(), ApiError> {
@@ -73,7 +77,7 @@ pub async fn revoke_user_sessions(
         MembershipAuditQuery
     ),
     responses(
-        (status = 200, description = "Membership audit events", body = Vec<MembershipAuditEventResponse>),
+        (status = 200, description = "Membership audit events", body = MembershipAuditListResponse),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Not the caller's tenant", body = ProblemDetails),
         (status = 422, description = "Invalid query parameter", body = ProblemDetails),
@@ -84,12 +88,18 @@ pub async fn list_membership_audit(
     Extension(auth): Extension<AuthContext>,
     ApiPath(tenant_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<MembershipAuditQuery>,
-) -> Result<Json<Vec<MembershipAuditEventResponse>>, ApiError> {
+) -> Result<Json<MembershipAuditListResponse>, ApiError> {
     own_tenant(&auth, tenant_id)?;
-    let limit = validate_limit(query.limit, 50, 200)?;
+    let limit = validate_limit(
+        query.limit,
+        DEFAULT_MEMBERSHIP_AUDIT_LIMIT,
+        MAX_MEMBERSHIP_AUDIT_LIMIT,
+    )?;
     let events = state
         .identity_store
         .list_membership_audit(&auth, limit)
         .await?;
-    Ok(Json(events.iter().map(Into::into).collect()))
+    Ok(Json(MembershipAuditListResponse {
+        events: events.iter().map(Into::into).collect(),
+    }))
 }

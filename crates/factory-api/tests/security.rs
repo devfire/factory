@@ -359,3 +359,40 @@ async fn cross_tenant_run_access_returns_404_both_ways(pool: PgPool) {
         assert!(!ids.iter().any(|id| id == &foreign.to_string()));
     }
 }
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn membership_audit_is_an_admin_only_tenant_scoped_envelope(pool: PgPool) {
+    let store = common::pg_store(pool);
+    let router = build_router(common::api_state_pg(store.clone(), false).await);
+    let alice = common::seeded_auth(&store, "111", "alice").await;
+    let bob = common::seeded_auth(&store, "222", "bob").await;
+    let get = async |tenant: uuid::Uuid, query: &str, token: &str| {
+        let request = Request::builder()
+            .uri(format!("/v1/tenants/{tenant}/membership-audit{query}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        )
+    };
+
+    let (status, body) = get(alice.tenant_id, "", common::ALICE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["events"].is_array(), "{body}");
+
+    let (status, body) = get(alice.tenant_id, "", common::BOB_TOKEN).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.get("events").is_none());
+    let (status, _) = get(bob.tenant_id, "", common::ALICE_TOKEN).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for query in ["?limit=0", "?limit=201"] {
+        let (status, _) = get(alice.tenant_id, query, common::ALICE_TOKEN).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+}

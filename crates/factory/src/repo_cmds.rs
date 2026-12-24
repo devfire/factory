@@ -88,8 +88,8 @@ async fn settings(client: &FactoryClient, args: SettingsArgs) -> Result<UpdateRe
     });
     let run_access = if args.allow_users.is_empty() {
         args.run_access.map(|access| match access {
-            RunAccessArg::Members => RunAccessDto::Members,
-            RunAccessArg::Admins => RunAccessDto::Admins,
+            RunAccessArg::Members => RunAccessDto::Members {},
+            RunAccessArg::Admins => RunAccessDto::Admins {},
         })
     } else {
         Some(RunAccessDto::Users {

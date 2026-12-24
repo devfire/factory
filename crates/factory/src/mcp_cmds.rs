@@ -13,7 +13,9 @@
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use factory_api::client::FactoryClient;
-use factory_api::dto::{CreateMcpServerRequest, PatchMcpServerRequest};
+use factory_api::dto::{
+    CreateMcpServerRequest, McpAuthModeDto, McpTransportDto, PatchMcpServerRequest,
+};
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
@@ -43,13 +45,13 @@ pub(crate) enum McpCommand {
         name: String,
         /// Remote transport: `http` or `sse`.
         #[arg(long, default_value = "http")]
-        transport: String,
+        transport: McpTransportDto,
         /// HTTPS endpoint URL (no credentials or fragment).
         #[arg(long)]
         endpoint_url: String,
         /// Auth mode: `none` (public) or `oauth2` (OAuth 2.1 + PKCE).
         #[arg(long, default_value = "none")]
-        auth_mode: String,
+        auth_mode: McpAuthModeDto,
         /// OAuth scopes to request at connect time (space-separated).
         #[arg(long)]
         oauth_scopes: Option<String>,
@@ -71,7 +73,7 @@ pub(crate) enum McpCommand {
         endpoint_url: Option<String>,
         /// Remote transport: `http` or `sse`.
         #[arg(long)]
-        transport: Option<String>,
+        transport: Option<McpTransportDto>,
         #[arg(long, conflicts_with = "clear_oauth_scopes")]
         oauth_scopes: Option<String>,
         #[arg(long)]

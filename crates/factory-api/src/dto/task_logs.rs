@@ -17,7 +17,7 @@ pub const MAX_TASK_LOG_LIMIT_BYTES: u64 = 1024 * 1024;
 /// Bounded preview of a JSON payload so list/detail endpoints stay small regardless of raw size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct JsonPreviewResponse {
-    /// UTF-8 preview prefix (at most `MAX_API_JSON_PREVIEW_BYTES` on API responses).
+    /// UTF-8 preview prefix (at most 4096 bytes on API responses).
     pub preview: String,
     /// Complete serialized byte length of the underlying JSON value.
     pub total_bytes: u64,

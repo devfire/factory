@@ -359,6 +359,23 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
             .contains("factory-test")
     );
 
+    // The published schema says these are objects; the runtime agrees.
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/v1/llm-providers/bedrock/enroll".to_owned(),
+            serde_json::json!({"config": []}),
+        ),
+        (
+            "PATCH",
+            format!("/v1/llm-providers/{conn_id}"),
+            serde_json::json!({"config_json": "text"}),
+        ),
+    ] {
+        let (status, _) = request(&app, method, &uri, common::ALICE_TOKEN, Some(body), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{method} {uri}");
+    }
+
     // Bedrock federation enrollment (Phase 3): secret-less row,
     // Factory-generated external_id, config validated; member 403.
     let (status, body) = request(

@@ -2,14 +2,18 @@
 
 use chrono::{DateTime, Utc};
 use factory_core::mcp::{
-    McpAuthMode, McpEndpointUrl, McpOAuthMetadata, McpServerId, McpServerName, McpServerPatch,
-    McpServerRecord, McpTransport, NewMcpServer, WorkflowMcpBinding, validate_allowed_tools,
+    MAX_MCP_SERVERS_PER_SET, McpEndpointUrl, McpOAuthMetadata, McpServerId, McpServerName,
+    McpServerPatch, McpServerRecord, NewMcpServer, WorkflowMcpBinding, validate_allowed_tools,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::{McpAuthModeDto, McpAuthStatusDto, McpTransportDto, schema};
 use crate::error::ApiError;
+
+/// Longest `oauth_scopes` or `oauth_client_profile` accepted.
+pub const MAX_MCP_OAUTH_FIELD_BYTES: usize = 2048;
 
 // Serde patch pattern: outer `None` = absent, `Some(None)` = explicit null clear.
 #[allow(clippy::option_option)]
@@ -19,31 +23,6 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(d).map(Some)
-}
-
-fn auth_status_str(s: factory_core::mcp::McpAuthStatus) -> String {
-    match s {
-        factory_core::mcp::McpAuthStatus::NotRequired => "not_required",
-        factory_core::mcp::McpAuthStatus::PendingAuth => "pending_auth",
-        factory_core::mcp::McpAuthStatus::Connected => "connected",
-        factory_core::mcp::McpAuthStatus::Expired => "expired",
-        factory_core::mcp::McpAuthStatus::RefreshFailed => "refresh_failed",
-    }
-    .to_owned()
-}
-fn transport_str(t: McpTransport) -> String {
-    match t {
-        McpTransport::Http => "http",
-        McpTransport::Sse => "sse",
-    }
-    .to_owned()
-}
-fn auth_mode_str(a: McpAuthMode) -> String {
-    match a {
-        McpAuthMode::None => "none",
-        McpAuthMode::OAuth2 => "oauth2",
-    }
-    .to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -82,10 +61,10 @@ pub struct McpServerResponse {
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub name: String,
-    pub transport: String,
+    pub transport: McpTransportDto,
     pub endpoint_url: String,
-    pub auth_mode: String,
-    pub auth_status: String,
+    pub auth_mode: McpAuthModeDto,
+    pub auth_status: McpAuthStatusDto,
     pub oauth_metadata: Option<McpOAuthMetadataResponse>,
     pub oauth_scopes: Option<String>,
     pub oauth_client_profile: Option<String>,
@@ -105,10 +84,10 @@ impl From<&McpServerRecord> for McpServerResponse {
             id: r.id.0,
             tenant_id: r.tenant_id,
             name: r.name.as_str().to_owned(),
-            transport: transport_str(r.transport),
+            transport: r.transport.into(),
             endpoint_url: r.endpoint_url.as_str().to_owned(),
-            auth_mode: auth_mode_str(r.auth_mode),
-            auth_status: auth_status_str(r.auth_status),
+            auth_mode: r.auth_mode.into(),
+            auth_status: r.auth_status.into(),
             oauth_metadata: r
                 .oauth_metadata
                 .as_ref()
@@ -136,13 +115,22 @@ pub struct McpServerListResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateMcpServerRequest {
+    #[schema(
+        min_length = 1,
+        max_length = 64,
+        pattern = "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    )]
     pub name: String,
-    pub transport: String,
+    pub transport: McpTransportDto,
+    /// `https` only, without userinfo or fragment.
+    #[schema(format = "uri", min_length = 1, max_length = 2048)]
     pub endpoint_url: String,
-    pub auth_mode: String,
+    pub auth_mode: McpAuthModeDto,
     #[serde(default)]
+    #[schema(max_length = 2048)]
     pub oauth_scopes: Option<String>,
     #[serde(default)]
+    #[schema(max_length = 2048)]
     pub oauth_client_profile: Option<String>,
 }
 impl CreateMcpServerRequest {
@@ -154,10 +142,10 @@ impl CreateMcpServerRequest {
         Ok(NewMcpServer {
             id: McpServerId::new(),
             name: parse_name(&self.name)?,
-            transport: parse_transport(&self.transport)?,
+            transport: self.transport.into(),
             endpoint_url: McpEndpointUrl::parse(&self.endpoint_url)
                 .map_err(|e| ApiError::unprocessable(e.to_string()))?,
-            auth_mode: parse_auth_mode(&self.auth_mode)?,
+            auth_mode: self.auth_mode.into(),
             oauth_scopes: clean_opt(self.oauth_scopes, "oauth_scopes")?,
             oauth_client_profile: clean_opt(self.oauth_client_profile, "oauth_client_profile")?,
         })
@@ -168,22 +156,30 @@ impl CreateMcpServerRequest {
 #[serde(deny_unknown_fields)]
 pub struct PatchMcpServerRequest {
     #[serde(default)]
+    #[schema(
+        min_length = 1,
+        max_length = 64,
+        pattern = "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    )]
     pub name: Option<String>,
     #[serde(default)]
+    #[schema(format = "uri", min_length = 1, max_length = 2048)]
     pub endpoint_url: Option<String>,
     #[serde(default)]
-    pub transport: Option<String>,
+    pub transport: Option<McpTransportDto>,
     #[serde(
         default,
         deserialize_with = "double_option",
         skip_serializing_if = "Option::is_none"
     )]
+    #[schema(value_type = Option<String>, max_length = 2048)]
     pub oauth_client_profile: Option<Option<String>>,
     #[serde(
         default,
         deserialize_with = "double_option",
         skip_serializing_if = "Option::is_none"
     )]
+    #[schema(value_type = Option<String>, max_length = 2048)]
     pub oauth_scopes: Option<Option<String>>,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -203,7 +199,7 @@ impl PatchMcpServerRequest {
                     McpEndpointUrl::parse(s).map_err(|e| ApiError::unprocessable(e.to_string()))
                 })
                 .transpose()?,
-            transport: self.transport.as_deref().map(parse_transport).transpose()?,
+            transport: self.transport.map(Into::into),
             oauth_client_profile: match self.oauth_client_profile {
                 Some(v) => Some(clean_opt(v, "oauth_client_profile")?),
                 None => None,
@@ -220,27 +216,11 @@ impl PatchMcpServerRequest {
 fn parse_name(s: &str) -> Result<McpServerName, ApiError> {
     McpServerName::parse(s).map_err(|e| ApiError::unprocessable(e.to_string()))
 }
-fn parse_transport(s: &str) -> Result<McpTransport, ApiError> {
-    match s {
-        "http" => Ok(McpTransport::Http),
-        "sse" => Ok(McpTransport::Sse),
-        _ => Err(ApiError::unprocessable("transport must be `http` or `sse`")),
-    }
-}
-fn parse_auth_mode(s: &str) -> Result<McpAuthMode, ApiError> {
-    match s {
-        "none" => Ok(McpAuthMode::None),
-        "oauth2" => Ok(McpAuthMode::OAuth2),
-        _ => Err(ApiError::unprocessable(
-            "auth_mode must be `none` or `oauth2`",
-        )),
-    }
-}
 fn clean_opt(v: Option<String>, field: &str) -> Result<Option<String>, ApiError> {
     match v {
         None => Ok(None),
         Some(s) if s.trim().is_empty() => Ok(None),
-        Some(s) if s.contains('\0') || s.len() > 2048 => {
+        Some(s) if s.contains('\0') || s.len() > MAX_MCP_OAUTH_FIELD_BYTES => {
             Err(ApiError::unprocessable(format!("{field} invalid")))
         }
         Some(s) => Ok(Some(s)),
@@ -286,6 +266,7 @@ pub struct WorkflowMcpBindingsResponse {
 #[serde(deny_unknown_fields)]
 pub struct BindMcpServerRequest {
     #[serde(default)]
+    #[schema(schema_with = schema::allowed_tools)]
     pub allowed_tools: Option<Vec<String>>,
 }
 impl BindMcpServerRequest {
@@ -304,11 +285,13 @@ impl BindMcpServerRequest {
 pub struct McpBindingInput {
     pub mcp_server_id: Uuid,
     #[serde(default)]
+    #[schema(schema_with = schema::allowed_tools)]
     pub allowed_tools: Option<Vec<String>>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceWorkflowMcpBindingsRequest {
+    #[schema(max_items = 64)]
     pub bindings: Vec<McpBindingInput>,
 }
 impl ReplaceWorkflowMcpBindingsRequest {
@@ -318,7 +301,7 @@ impl ReplaceWorkflowMcpBindingsRequest {
     /// Returns [`ApiError`] (`422`) when there are too many bindings, a
     /// duplicate `mcp_server_id`, or an invalid `allowed_tools` value.
     pub fn validate(&self) -> Result<(), ApiError> {
-        if self.bindings.len() > 64 {
+        if self.bindings.len() > MAX_MCP_SERVERS_PER_SET {
             return Err(ApiError::unprocessable("too many MCP bindings"));
         }
         let mut seen = std::collections::HashSet::new();

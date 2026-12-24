@@ -487,6 +487,9 @@ paths:
         required: true
         schema:
           type: string
+          maxLength: 64
+          minLength: 1
+          pattern: ^[a-z0-9][a-z0-9_-]{0,63}$
       requestBody:
         content:
           application/json:
@@ -1297,7 +1300,8 @@ paths:
         schema:
           type: integer
           format: int32
-          minimum: 0
+          maximum: 200
+          minimum: 1
       responses:
         "200":
           description: Workflow runs list
@@ -1761,6 +1765,7 @@ paths:
         schema:
           type: integer
           format: int64
+          minimum: 0
       - name: limit
         in: query
         description: Maximum number of events per page (1..=500, default 100).
@@ -1768,7 +1773,8 @@ paths:
         schema:
           type: integer
           format: int32
-          minimum: 0
+          maximum: 500
+          minimum: 1
       responses:
         "200":
           description: Paginated run events
@@ -1950,7 +1956,13 @@ paths:
         description: Log identifier (`input`, `output`, or task artifact UUID)
         required: true
         schema:
-          type: string
+          oneOf:
+          - type: string
+            enum:
+            - input
+            - output
+          - type: string
+            format: uuid
       - name: offset
         in: query
         description: >-
@@ -1970,7 +1982,8 @@ paths:
         schema:
           type: integer
           format: int64
-          minimum: 0
+          maximum: 1048576
+          minimum: 1
       responses:
         "200":
           description: Raw task log bytes (full or paginated slice)
@@ -2369,7 +2382,8 @@ paths:
         schema:
           type: integer
           format: int32
-          minimum: 0
+          maximum: 200
+          minimum: 1
       responses:
         "200":
           description: Membership audit events
@@ -2381,9 +2395,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/MembershipAuditEventResponse"
+                $ref: "#/components/schemas/MembershipAuditListResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -2516,7 +2528,8 @@ paths:
         schema:
           type: integer
           format: int32
-          minimum: 0
+          maximum: 200
+          minimum: 1
       responses:
         "200":
           description: Active workflows
@@ -3474,7 +3487,8 @@ paths:
         schema:
           type: integer
           format: int32
-          minimum: 0
+          maximum: 200
+          minimum: 1
       responses:
         "200":
           description: Workflow revisions
@@ -3663,7 +3677,7 @@ paths:
         schema:
           type: integer
           format: int32
-          minimum: 0
+          minimum: 1
       responses:
         "200":
           description: Workflow revision
@@ -3762,10 +3776,18 @@ components:
           type: string
           format: uuid
         status:
-          type: string
+          $ref: "#/components/schemas/ApprovalStatusDto"
         task_id:
           type: string
           format: uuid
+    ApprovalStatusDto:
+      type: string
+      description: State of a plan approval.
+      enum:
+      - pending
+      - approved
+      - rejected
+      - timed_out
     ArtifactListResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}/artifacts`.
@@ -3833,6 +3855,13 @@ components:
           - "null"
           items:
             type: string
+            maxLength: 128
+            minLength: 1
+            pattern: ^[!-~]+$
+          description: Tools to allow; `null` or omitted allows all.
+          maxItems: 128
+          minItems: 1
+          uniqueItems: true
       additionalProperties: false
     ClearMcpOAuthResponse:
       type: object
@@ -3853,21 +3882,30 @@ components:
       - auth_mode
       properties:
         auth_mode:
-          type: string
+          $ref: "#/components/schemas/McpAuthModeDto"
         endpoint_url:
           type: string
+          format: uri
+          description: "`https` only, without userinfo or fragment."
+          maxLength: 2048
+          minLength: 1
         name:
           type: string
+          maxLength: 64
+          minLength: 1
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
         oauth_client_profile:
           type:
           - string
           - "null"
+          maxLength: 2048
         oauth_scopes:
           type:
           - string
           - "null"
+          maxLength: 2048
         transport:
-          type: string
+          $ref: "#/components/schemas/McpTransportDto"
       additionalProperties: false
     CreateRepositoryRequest:
       type: object
@@ -3889,8 +3927,13 @@ components:
           description: Non-secret environment for `command` steps.
           additionalProperties:
             type: string
+            maxLength: 4096
           propertyNames:
             type: string
+            maxLength: 128
+            minLength: 1
+            pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+          maxProperties: 64
         limits:
           oneOf:
           - type: "null"
@@ -3913,13 +3956,23 @@ components:
       additionalProperties: false
     CreateRunApiRequest:
       type: object
-      description: Request body for `POST /v1/runs`.
+      description: |-
+        Request body for `POST /v1/runs`.
+
+        Target: exactly one of `repository_id` and `repo_url`.
+
+        Workflow, one of:
+        - saved: `workflow_id`, optionally `workflow_revision`;
+        - inline: `workflow_yaml`, optionally `workflow_name`;
+        - the repository's default: none of those four fields, with `repository_id`.
       required:
       - base_commit_sha
       - prompt
       properties:
         base_commit_sha:
           type: string
+          description: Full commit ID; refs are rejected.
+          pattern: ^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$
         limits:
           oneOf:
           - type: "null"
@@ -3932,19 +3985,26 @@ components:
           description: |-
             Tenant LLM provider connections for an **inline** run (issue #52).
             Rejected on saved-workflow runs; validated same-tenant, ≤1 per kind.
+          maxItems: 64
         mcp_server_ids:
           type: array
           items:
             type: string
             format: uuid
           description: Tenant MCP servers for an **inline** run (admin-gated in store).
+          maxItems: 64
         prompt:
           type: string
+          description: At most 65536 bytes, not blank.
+          maxLength: 65536
+          minLength: 1
         repo_url:
           type:
           - string
           - "null"
           description: Bare repository URL, reached without any forge credential.
+          maxLength: 2048
+          minLength: 1
         repository_id:
           type:
           - string
@@ -3959,6 +4019,9 @@ components:
           type: array
           items:
             type: string
+            maxLength: 1024
+            minLength: 1
+          maxItems: 64
         workflow_id:
           type:
           - string
@@ -3972,6 +4035,8 @@ components:
           description: |-
             Inline workflow name (optional when `workflow_yaml` is set; derived from the YAML
             `name:` field when omitted, must match it when supplied).
+          maxLength: 128
+          minLength: 1
         workflow_revision:
           type:
           - integer
@@ -3980,12 +4045,16 @@ components:
           description: >-
             Optional revision number when `workflow_id` is set (defaults to latest
             revision).
-          minimum: 0
+          minimum: 1
         workflow_yaml:
           type:
           - string
           - "null"
-          description: Inline workflow definition YAML (required when `workflow_id` is unset).
+          description: |-
+            Inline workflow definition YAML, at most 65536 bytes. Omit together
+            with `workflow_id` to run the repository's default workflow.
+          maxLength: 65536
+          minLength: 1
       additionalProperties: false
     CreateSkillApiRequest:
       type: object
@@ -3997,6 +4066,9 @@ components:
       properties:
         markdown:
           type: string
+          description: At most 131072 bytes.
+          maxLength: 131072
+          minLength: 1
       additionalProperties: false
     CreateWorkflowApiRequest:
       type: object
@@ -4008,12 +4080,17 @@ components:
       properties:
         description:
           type: string
+          description: At most 4096 bytes.
+          maxLength: 4096
         layout:
           oneOf:
           - type: "null"
           - $ref: "#/components/schemas/WorkflowLayoutDto"
         workflow_yaml:
           type: string
+          description: At most 65536 bytes.
+          maxLength: 65536
+          minLength: 1
       additionalProperties: false
     CreateWorkflowRevisionApiRequest:
       type: object
@@ -4026,13 +4103,16 @@ components:
           - integer
           - "null"
           format: int32
-          minimum: 0
+          minimum: 1
         layout:
           oneOf:
           - type: "null"
           - $ref: "#/components/schemas/WorkflowLayoutDto"
         workflow_yaml:
           type: string
+          description: At most 65536 bytes.
+          maxLength: 65536
+          minLength: 1
       additionalProperties: false
     DecideApprovalApiRequest:
       oneOf:
@@ -4049,10 +4129,13 @@ components:
             type:
             - string
             - "null"
+            description: At most 16384 bytes.
+            maxLength: 16384
           decision:
             type: string
             enum:
             - approve
+        additionalProperties: false
       - type: object
         required:
         - approval_id
@@ -4069,6 +4152,10 @@ components:
             - reject
           feedback:
             type: string
+            description: At most 16384 bytes, not blank.
+            maxLength: 16384
+            minLength: 1
+        additionalProperties: false
       description: Request body for `POST /v1/runs/{run_id}/approvals/decision`.
     DeleteMcpServerResponse:
       type: object
@@ -4107,11 +4194,18 @@ components:
       required:
       - config
       properties:
-        config: {}
+        config:
+          type: object
+          description: |-
+            Kind-specific settings. For `bedrock`: `{"role_arn", "region"}`;
+            `external_id` is server-generated and must not be supplied.
         display_name:
           type:
           - string
           - "null"
+          description: At most 128 bytes, not blank.
+          maxLength: 128
+          minLength: 1
       additionalProperties: false
     EventListResponse:
       type: object
@@ -4145,7 +4239,8 @@ components:
           format: date-time
         event_type:
           type: string
-        payload_json: {}
+        payload_json:
+          type: object
         run_id:
           type: string
           format: uuid
@@ -4221,7 +4316,19 @@ components:
       - status
       properties:
         status:
-          type: string
+          $ref: "#/components/schemas/HealthStatusDto"
+    HealthStatusDto:
+      type: string
+      description: Outcome of a health probe.
+      enum:
+      - ok
+      - ready
+    IdempotencyPolicyDto:
+      type: string
+      description: Whether a task may be repeated after a worker crash.
+      enum:
+      - safe_to_repeat
+      - requires_reconciliation
     JsonPreviewResponse:
       type: object
       description: >-
@@ -4234,7 +4341,7 @@ components:
       properties:
         preview:
           type: string
-          description: UTF-8 preview prefix (at most `MAX_API_JSON_PREVIEW_BYTES` on API responses).
+          description: UTF-8 preview prefix (at most 4096 bytes on API responses).
         total_bytes:
           type: integer
           format: int64
@@ -4252,6 +4359,9 @@ components:
       properties:
         kind:
           type: string
+          maxLength: 64
+          minLength: 1
+          pattern: ^[a-z0-9][a-z0-9_-]{0,63}$
         llm_provider_id:
           type: string
           format: uuid
@@ -4286,6 +4396,7 @@ components:
           - string
           - "null"
         config_json:
+          type: object
           description: Non-secret provider config; never carries secret material by construction.
         connected_by_user_id:
           type:
@@ -4315,6 +4426,9 @@ components:
           - "null"
         kind:
           type: string
+          maxLength: 64
+          minLength: 1
+          pattern: ^[a-z0-9][a-z0-9_-]{0,63}$
         last_validated_at:
           type:
           - string
@@ -4349,6 +4463,21 @@ components:
         updated_at:
           type: string
           format: date-time
+    McpAuthModeDto:
+      type: string
+      description: How Factory authenticates to an MCP server.
+      enum:
+      - none
+      - oauth2
+    McpAuthStatusDto:
+      type: string
+      description: Where an MCP server's authorization stands.
+      enum:
+      - not_required
+      - pending_auth
+      - connected
+      - expired
+      - refresh_failed
     McpBindingInput:
       type: object
       required:
@@ -4360,6 +4489,13 @@ components:
           - "null"
           items:
             type: string
+            maxLength: 128
+            minLength: 1
+            pattern: ^[!-~]+$
+          description: Tools to allow; `null` or omitted allows all.
+          maxItems: 128
+          minItems: 1
+          uniqueItems: true
         mcp_server_id:
           type: string
           format: uuid
@@ -4456,9 +4592,9 @@ components:
       - updated_at
       properties:
         auth_mode:
-          type: string
+          $ref: "#/components/schemas/McpAuthModeDto"
         auth_status:
-          type: string
+          $ref: "#/components/schemas/McpAuthStatusDto"
         connected_by_user_id:
           type:
           - string
@@ -4510,10 +4646,16 @@ components:
           - "null"
           format: date-time
         transport:
-          type: string
+          $ref: "#/components/schemas/McpTransportDto"
         updated_at:
           type: string
           format: date-time
+    McpTransportDto:
+      type: string
+      description: Remote MCP transport.
+      enum:
+      - http
+      - sse
     MeResponse:
       type: object
       description: "`GET /v1/me` response: the authenticated user, active tenant, and role."
@@ -4527,7 +4669,7 @@ components:
         login:
           type: string
         role:
-          type: string
+          $ref: "#/components/schemas/TenantRoleDto"
         tenant_id:
           type: string
           format: uuid
@@ -4560,15 +4702,25 @@ components:
           type: integer
           format: int64
         role:
-          type:
-          - string
-          - "null"
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/TenantRoleDto"
         target_user_id:
           type: string
           format: uuid
         tenant_id:
           type: string
           format: uuid
+    MembershipAuditListResponse:
+      type: object
+      description: Response body for `GET /v1/tenants/{tenant_id}/membership-audit`.
+      required:
+      - events
+      properties:
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/MembershipAuditEventResponse"
     NodePositionDto:
       type: object
       description: 2D node position in the visual workflow editor.
@@ -4579,20 +4731,30 @@ components:
         x:
           type: number
           format: double
+          maximum: 100000
+          minimum: -100000
         "y":
           type: number
           format: double
+          maximum: 100000
+          minimum: -100000
       additionalProperties: false
     PatchLlmProviderRequest:
       type: object
       description: Local-policy patch fields only; secret material rotates via relogin.
       properties:
         config_json:
+          type:
+          - object
+          - "null"
           description: Non-secret federation config replacement (validated per kind enrollment).
         display_name:
           type:
           - string
           - "null"
+          description: At most 128 bytes, not blank.
+          maxLength: 128
+          minLength: 1
         enabled:
           type:
           - boolean
@@ -4609,6 +4771,7 @@ components:
           - "null"
           format: int64
           description: Present-with-null clears the spend ceiling.
+          minimum: 0
       additionalProperties: false
     PatchMcpServerRequest:
       type: object
@@ -4621,22 +4784,30 @@ components:
           type:
           - string
           - "null"
+          format: uri
+          maxLength: 2048
+          minLength: 1
         name:
           type:
           - string
           - "null"
+          maxLength: 64
+          minLength: 1
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
         oauth_client_profile:
           type:
           - string
           - "null"
+          maxLength: 2048
         oauth_scopes:
           type:
           - string
           - "null"
+          maxLength: 2048
         transport:
-          type:
-          - string
-          - "null"
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/McpTransportDto"
       additionalProperties: false
     PatchSkillApiRequest:
       type: object
@@ -4648,10 +4819,15 @@ components:
           type:
           - string
           - "null"
+          description: At most 1024 bytes.
+          maxLength: 1024
         markdown:
           type:
           - string
           - "null"
+          description: At most 131072 bytes.
+          maxLength: 131072
+          minLength: 1
       additionalProperties: false
     PlanResponse:
       type: object
@@ -4712,8 +4888,8 @@ components:
           items:
             type: string
             format: uuid
-            maxLength: 64
           description: Connection ids to bind, at most 64.
+          maxItems: 64
       additionalProperties: false
     ReplaceWorkflowMcpBindingsRequest:
       type: object
@@ -4724,6 +4900,7 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/McpBindingInput"
+          maxItems: 64
       additionalProperties: false
     RepositoryListResponse:
       type: object
@@ -4805,6 +4982,7 @@ components:
             type: string
             enum:
             - members
+        additionalProperties: false
       - type: object
         required:
         - mode
@@ -4813,6 +4991,7 @@ components:
             type: string
             enum:
             - admins
+        additionalProperties: false
       - type: object
         required:
         - user_ids
@@ -4827,7 +5006,9 @@ components:
             items:
               type: string
               format: uuid
+            maxItems: 200
             uniqueItems: true
+        additionalProperties: false
       description: Who may start runs. Tenant admins and owners always may.
     RunDetailResponse:
       type: object
@@ -4855,36 +5036,43 @@ components:
           - integer
           - "null"
           format: int64
-          minimum: 0
+          maximum: 86400
+          minimum: 1
         max_agent_invocations:
           type:
           - integer
           - "null"
           format: int32
-          minimum: 0
+          maximum: 200
+          minimum: 1
         max_cost_micros_usd:
           type:
           - integer
           - "null"
           format: int64
+          maximum: 10000000000
+          minimum: 1
         max_repair_iterations:
           type:
           - integer
           - "null"
           format: int32
+          maximum: 50
           minimum: 0
         max_transitions:
           type:
           - integer
           - "null"
           format: int32
-          minimum: 0
+          maximum: 1000
+          minimum: 1
         max_wall_clock_seconds:
           type:
           - integer
           - "null"
           format: int64
-          minimum: 0
+          maximum: 2592000
+          minimum: 1
       additionalProperties: false
     RunLimitsResponse:
       type: object
@@ -5233,7 +5421,7 @@ components:
           type: string
           format: uuid
         idempotency_policy:
-          type: string
+          $ref: "#/components/schemas/IdempotencyPolicyDto"
         input_revision_id:
           type:
           - string
@@ -5267,7 +5455,7 @@ components:
         state_name:
           type: string
         status:
-          type: string
+          $ref: "#/components/schemas/TaskStatusDto"
         updated_at:
           type: string
           format: date-time
@@ -5275,6 +5463,26 @@ components:
           type: integer
           format: int32
           minimum: 0
+    TaskStatusDto:
+      type: string
+      description: Lifecycle state of a task.
+      enum:
+      - blocked
+      - ready
+      - running
+      - waiting_approval
+      - succeeded
+      - failed
+      - retry_scheduled
+      - outcome_unknown
+      - cancelled
+    TenantRoleDto:
+      type: string
+      description: A member's role in a tenant.
+      enum:
+      - owner
+      - admin
+      - member
     UpdateRepositoryRequest:
       type: object
       description: |-
@@ -5291,10 +5499,16 @@ components:
           type:
           - object
           - "null"
+          description: Non-secret environment for `command` steps.
           additionalProperties:
             type: string
+            maxLength: 4096
           propertyNames:
             type: string
+            maxLength: 128
+            minLength: 1
+            pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+          maxProperties: 64
         limits:
           oneOf:
           - type: "null"
@@ -5319,6 +5533,8 @@ components:
       properties:
         description:
           type: string
+          description: At most 4096 bytes.
+          maxLength: 4096
       additionalProperties: false
     ValidateWorkflowApiRequest:
       type: object
@@ -5328,6 +5544,9 @@ components:
       properties:
         workflow_yaml:
           type: string
+          description: At most 65536 bytes.
+          maxLength: 65536
+          minLength: 1
       additionalProperties: false
     ValidateWorkflowApiResponse:
       type: object
@@ -5361,12 +5580,18 @@ components:
         x:
           type: number
           format: double
+          maximum: 100000
+          minimum: -100000
         "y":
           type: number
           format: double
+          maximum: 100000
+          minimum: -100000
         zoom:
           type: number
           format: double
+          maximum: 4
+          minimum: 0.1
       additionalProperties: false
     WorkflowDetailResponse:
       type: object

@@ -1,3 +1,4 @@
+mod enums;
 mod identity;
 mod llm;
 pub mod mcp;
@@ -5,21 +6,29 @@ mod repo_url;
 mod repositories;
 mod requests;
 mod responses;
+mod schema;
 mod skills;
 mod task_logs;
 mod workflows;
 
-pub use identity::{MeResponse, MembershipAuditEventResponse, RevokeSessionsResponse};
+pub use enums::{
+    ApprovalStatusDto, HealthStatusDto, IdempotencyPolicyDto, McpAuthModeDto, McpAuthStatusDto,
+    McpTransportDto, TaskStatusDto, TenantRoleDto,
+};
+pub use identity::{
+    DEFAULT_MEMBERSHIP_AUDIT_LIMIT, MAX_MEMBERSHIP_AUDIT_LIMIT, MeResponse,
+    MembershipAuditEventResponse, MembershipAuditListResponse, RevokeSessionsResponse,
+};
 pub use llm::{
     DisconnectLlmProviderResponse, EnrollLlmProviderRequest, LlmProviderBindingResponse,
-    LlmProviderListResponse, LlmProviderResponse, PatchLlmProviderRequest,
+    LlmProviderListResponse, LlmProviderResponse, MAX_DISPLAY_NAME_BYTES, PatchLlmProviderRequest,
     ReplaceWorkflowLlmBindingsRequest, WorkflowLlmBindingsResponse, json_contains_nul,
 };
 pub use mcp::{
     BindMcpServerRequest, ClearMcpOAuthResponse, CreateMcpServerRequest, DeleteMcpServerResponse,
-    McpBindingInput, McpBindingResponse, McpOAuthMetadataResponse, McpServerListResponse,
-    McpServerResponse, PatchMcpServerRequest, ReplaceWorkflowMcpBindingsRequest,
-    WorkflowMcpBindingsResponse,
+    MAX_MCP_OAUTH_FIELD_BYTES, McpBindingInput, McpBindingResponse, McpOAuthMetadataResponse,
+    McpServerListResponse, McpServerResponse, PatchMcpServerRequest,
+    ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
 };
 pub use skills::{CreateSkillApiRequest, PatchSkillApiRequest, SkillListResponse, SkillResponse};
 

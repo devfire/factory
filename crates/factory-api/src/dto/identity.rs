@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::TenantRoleDto;
+
+pub const DEFAULT_MEMBERSHIP_AUDIT_LIMIT: u32 = 50;
+pub const MAX_MEMBERSHIP_AUDIT_LIMIT: u32 = 200;
+
 /// `GET /v1/me` response: the authenticated user, active tenant, and role.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct MeResponse {
@@ -13,7 +18,7 @@ pub struct MeResponse {
     pub login: String,
     pub tenant_id: Uuid,
     pub tenant_slug: String,
-    pub role: String,
+    pub role: TenantRoleDto,
 }
 
 impl From<&AuthContext> for MeResponse {
@@ -23,7 +28,7 @@ impl From<&AuthContext> for MeResponse {
             login: auth.login.clone(),
             tenant_id: auth.tenant_id,
             tenant_slug: auth.tenant_slug.clone(),
-            role: auth.role.as_str().to_owned(),
+            role: auth.role.into(),
         }
     }
 }
@@ -42,7 +47,7 @@ pub struct MembershipAuditEventResponse {
     pub actor_user_id: Option<Uuid>,
     pub target_user_id: Uuid,
     pub event_type: String,
-    pub role: Option<String>,
+    pub role: Option<TenantRoleDto>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -54,8 +59,14 @@ impl From<&MembershipAuditEvent> for MembershipAuditEventResponse {
             actor_user_id: e.actor_user_id,
             target_user_id: e.target_user_id,
             event_type: e.event_type.clone(),
-            role: e.role.map(|r| r.as_str().to_owned()),
+            role: e.role.map(Into::into),
             created_at: e.created_at,
         }
     }
+}
+
+/// Response body for `GET /v1/tenants/{tenant_id}/membership-audit`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct MembershipAuditListResponse {
+    pub events: Vec<MembershipAuditEventResponse>,
 }

@@ -160,7 +160,9 @@ mod tests {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodePositionDto {
+    #[schema(minimum = -100_000, maximum = 100_000)]
     pub x: f64,
+    #[schema(minimum = -100_000, maximum = 100_000)]
     pub y: f64,
 }
 
@@ -168,8 +170,11 @@ pub struct NodePositionDto {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewportDto {
+    #[schema(minimum = -100_000, maximum = 100_000)]
     pub x: f64,
+    #[schema(minimum = -100_000, maximum = 100_000)]
     pub y: f64,
+    #[schema(minimum = 0.1, maximum = 4)]
     pub zoom: f64,
 }
 
@@ -221,8 +226,12 @@ impl From<WorkflowLayout> for WorkflowLayoutDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateWorkflowApiRequest {
+    /// At most 65536 bytes.
+    #[schema(min_length = 1, max_length = 65_536)]
     pub workflow_yaml: String,
+    /// At most 4096 bytes.
     #[serde(default)]
+    #[schema(max_length = 4096)]
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<WorkflowLayoutDto>,
@@ -253,10 +262,13 @@ impl CreateWorkflowApiRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateWorkflowRevisionApiRequest {
+    /// At most 65536 bytes.
+    #[schema(min_length = 1, max_length = 65_536)]
     pub workflow_yaml: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<WorkflowLayoutDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
     pub expected_revision: Option<u32>,
 }
 
@@ -289,6 +301,8 @@ impl CreateWorkflowRevisionApiRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateWorkflowMetadataApiRequest {
+    /// At most 4096 bytes.
+    #[schema(max_length = 4096)]
     pub description: String,
 }
 

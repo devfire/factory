@@ -12,7 +12,9 @@ use factory_core::llm_provider::{LlmProviderKind, NewLlmProviderConnection};
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::dto::{EnrollLlmProviderRequest, LlmProviderResponse, json_contains_nul};
+use crate::dto::{
+    EnrollLlmProviderRequest, LlmProviderResponse, MAX_DISPLAY_NAME_BYTES, json_contains_nul,
+};
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, ApiPath};
 
@@ -23,7 +25,8 @@ use crate::handlers::{ApiJson, ApiPath};
 #[utoipa::path(
     post, path = "/v1/llm-providers/{kind}/enroll", tag = "llm-providers",
     security(("bearer" = [])),
-    params(("kind" = String, Path, description = "LLM provider kind (e.g. bedrock)")),
+    params(("kind" = String, Path, description = "LLM provider kind (e.g. bedrock)",
+        min_length = 1, max_length = 64, pattern = "^[a-z0-9][a-z0-9_-]{0,63}$")),
     request_body = EnrollLlmProviderRequest,
     responses(
         (status = 200, description = "Enrolled connection metadata", body = LlmProviderResponse),
@@ -57,6 +60,9 @@ pub async fn enroll_llm_provider(
     }
     let connection_id = Uuid::new_v4();
     let mut config = body.config;
+    if !config.is_object() {
+        return Err(ApiError::unprocessable("config must be a JSON object"));
+    }
     // Bedrock: the confused-deputy `external_id` is server-owned and
     // bound to `(tenant_id, connection_id)`. A caller-supplied value
     // would let a tenant admin impersonate another connection's
@@ -95,11 +101,11 @@ pub async fn enroll_llm_provider(
                 "display_name must not contain NUL bytes",
             ));
         }
-        Some(name) if !name.trim().is_empty() && name.len() <= 128 => name,
+        Some(name) if !name.trim().is_empty() && name.len() <= MAX_DISPLAY_NAME_BYTES => name,
         Some(_) => {
-            return Err(ApiError::unprocessable(
-                "display_name must be 1..=128 bytes",
-            ));
+            return Err(ApiError::unprocessable(format!(
+                "display_name must be 1..={MAX_DISPLAY_NAME_BYTES} bytes"
+            )));
         }
         None => format!("{} connection", kind.as_str()),
     };

@@ -15,6 +15,8 @@ use crate::dto::ValidationError;
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSkillApiRequest {
+    /// At most 131072 bytes.
+    #[schema(min_length = 1, max_length = 131_072)]
     pub markdown: String,
 }
 
@@ -38,9 +40,13 @@ impl CreateSkillApiRequest {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchSkillApiRequest {
+    /// At most 1024 bytes.
     #[serde(default)]
+    #[schema(max_length = 1024)]
     pub description: Option<String>,
+    /// At most 131072 bytes.
     #[serde(default)]
+    #[schema(min_length = 1, max_length = 131_072)]
     pub markdown: Option<String>,
 }
 

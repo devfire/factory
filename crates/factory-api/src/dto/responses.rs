@@ -1,11 +1,13 @@
 use chrono::{DateTime, Utc};
 use factory_core::model::{
-    ApprovalBinding, ApprovalRequest, ApprovalStatus, ArtifactSummary, RunEvent, RunLimits,
-    RunStatus, WorkflowRun, WorkflowTask,
+    ApprovalBinding, ApprovalRequest, ArtifactSummary, RunEvent, RunLimits, RunStatus, WorkflowRun,
+    WorkflowTask,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
+
+use super::{ApprovalStatusDto, HealthStatusDto, IdempotencyPolicyDto, TaskStatusDto};
 
 /// Wire representation of `RunStatus`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -135,8 +137,8 @@ pub struct TaskResponse {
     pub run_id: Uuid,
     pub state_name: String,
     pub visit_index: u32,
-    pub status: String,
-    pub idempotency_policy: String,
+    pub status: TaskStatusDto,
+    pub idempotency_policy: IdempotencyPolicyDto,
     pub input_revision_id: Option<Uuid>,
     pub output_revision_id: Option<Uuid>,
     pub lease_owner: Option<String>,
@@ -161,8 +163,8 @@ impl TaskResponse {
             run_id: task.run_id.as_uuid(),
             state_name: task.state_name.as_str().to_owned(),
             visit_index: task.visit_index,
-            status: task.status.as_db_str().to_owned(),
-            idempotency_policy: task.idempotency_policy.as_db_str().to_owned(),
+            status: task.status.into(),
+            idempotency_policy: task.idempotency_policy.into(),
             input_revision_id: task.input_revision_id.map(|r| r.as_uuid()),
             output_revision_id: task.output_revision_id.map(|r| r.as_uuid()),
             lease_owner: task.lease_owner.map(|w| w.as_str().to_owned()),
@@ -210,7 +212,7 @@ pub struct ApprovalResponse {
     pub task_id: Uuid,
     pub binding: ApprovalBindingResponse,
     pub prompt: String,
-    pub status: String,
+    pub status: ApprovalStatusDto,
     pub reviewer: Option<String>,
     pub feedback: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -220,19 +222,13 @@ pub struct ApprovalResponse {
 
 impl From<ApprovalRequest> for ApprovalResponse {
     fn from(a: ApprovalRequest) -> Self {
-        let status = match a.status {
-            ApprovalStatus::Pending => "pending",
-            ApprovalStatus::Approved => "approved",
-            ApprovalStatus::Rejected => "rejected",
-            ApprovalStatus::TimedOut => "timed_out",
-        };
         Self {
             id: a.id.as_uuid(),
             run_id: a.run_id.as_uuid(),
             task_id: a.task_id.as_uuid(),
             binding: a.binding.into(),
             prompt: a.prompt,
-            status: status.to_owned(),
+            status: a.status.into(),
             reviewer: a.reviewer,
             feedback: a.feedback,
             created_at: a.created_at,
@@ -301,6 +297,7 @@ pub struct EventResponse {
     pub run_id: Uuid,
     pub task_id: Option<Uuid>,
     pub event_type: String,
+    #[schema(value_type = Object)]
     pub payload_json: serde_json::Value,
     pub created_at: DateTime<Utc>,
 }
@@ -329,7 +326,7 @@ pub struct EventListResponse {
 /// Health probe response body for `/healthz` and `/readyz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct HealthResponse {
-    pub status: String,
+    pub status: HealthStatusDto,
 }
 
 /// Response body for `POST /v1/workflows/validate`.
