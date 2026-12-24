@@ -1,7 +1,8 @@
 # Identity, tenancy, and access control
 
-- GitHub OAuth is the only interactive identity: browser authorization-code + PKCE and CLI RFC 8628 device flow. There are no Factory-issued long-lived API keys or `FACTORY_API_KEYS`.
-- Startup fails closed unless a numeric GitHub user/org allowlist is configured or `FACTORY_ALLOW_ANY_GITHUB_USER=true` is explicit. External subject is the immutable numeric ID; login is only a display snapshot. The GitHub access token is discarded after authentication.
+- Two interactive identity providers, can coexist: GitHub OAuth (browser authorization-code + PKCE, CLI RFC 8628 device flow) and local username/password (`FACTORY_LOCAL_LOGIN`, Argon2id, migration `0019`, account auto-provisioned on first start; `factory-core/src/local_auth.rs`). No Factory-issued long-lived API keys.
+- Startup fails closed with neither provider. GitHub login needs a numeric user/org allowlist or explicit `FACTORY_ALLOW_ANY_GITHUB_USER=true`; external subject is the immutable numeric ID, login a display snapshot, access token discarded.
+- OAuth callbacks (LLM, MCP) follow the browser's loopback alias (`localhost` vs `127.0.0.1`) via `OriginPolicy::callback_authority`; cookies are host-only.
 - PG `sessions` stores only SHA-256 token hashes plus user/tenant/kind/expiry/revocation. Browser cookies are HttpOnly and authenticate `/ui/*` only; `/v1/*` accepts Bearer CLI-session tokens and never consults cookies; shared `/auth/*` endpoints may accept either session kind. There is no API-key or Basic authentication. CLI credentials live at `~/.config/factory/credentials` with mode `0600`.
 - Sessions expire after 12 hours; SSE streams re-validate session/tenant every 60 seconds. UI mutations require session-bound CSRF protection.
 - Active tenant is server-side session state, never a client-asserted header. `factory tenant use` rotates the session after a membership check. Roles are `owner|admin|member`; `AuthContext::require_admin` guards workflow administration, membership administration, and LLM-provider administration.
@@ -11,4 +12,4 @@
 - Membership changes and admin session revocation append to `tenant_membership_audit_events`. Offline `factory tenant grant` is DB-only break-glass access keyed by numeric GitHub user ID.
 - LLM provider connections are tenant-scoped, enrolled with OAuth/PKCE, and HPKE-sealed: `serve` holds only the public key while workers hold the private-key ring. Workflow/run bindings use tenant composite FKs and allow at most one connection per kind; audit rows never contain secret material.
 - Binding a different connection of an already-bound kind overwrites it (upsert, idempotent when re-binding the same connection; emits `UNBOUND`+`BOUND` audit rows) — no `LlmProviderConflict`. Saved-workflow tasks without a `provider_ref` pin use the bound connection of the named kind (snapshotted at run creation); a pinned `provider_ref` still fails closed if it no longer matches the bound connection.
-- Global forge tokens and `--allow-local-repos` are deployment-trusted escape hatches, not safe boundaries between mutually untrusted tenants. See `mem:harness_security`.
+- `--allow-local-repos` and global LLM env credentials are deployment-trusted escape hatches, not safe boundaries between mutually untrusted tenants. See `mem:harness_security`; forge identity is per tenant (`mem:forge_repositories`).
