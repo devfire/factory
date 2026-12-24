@@ -454,6 +454,37 @@ pub(crate) async fn sync_login_in_tx(
     })
 }
 
+/// Ends a user's access in one tenant: unconsumed device approvals first
+/// (matching `revoke_all_user_access` so a concurrent poll cannot slip a new
+/// session past the update), then live sessions. Returns revoked session count.
+pub(crate) async fn revoke_tenant_access(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<u64, StoreError> {
+    sqlx::query(
+        "DELETE FROM oauth_device_codes \
+         WHERE user_id = $1 AND tenant_id = $2 AND consumed_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(tenant_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    let res = sqlx::query(
+        "UPDATE sessions SET revoked_at = $3 WHERE user_id = $1 AND tenant_id = $2 \
+         AND revoked_at IS NULL AND expires_at > $3",
+    )
+    .bind(user_id)
+    .bind(tenant_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(res.rows_affected())
+}
+
 /// Ends all access obtained with a user's previous credential: live
 /// sessions in every tenant and approved device codes that have not been
 /// redeemed yet. Device codes go first: that waits for a poll already

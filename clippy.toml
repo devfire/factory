@@ -8,8 +8,13 @@ allow-expect-in-tests = true
 disallowed-methods = [
     { path = "axum::Router::route", reason = "use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
     { path = "axum::Router::route_service", reason = "use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
+    { path = "axum::Router::nest", reason = "nested routers bypass `ui_route` path checks and OpenAPI documentation; use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
     { path = "axum::Router::nest_service", reason = "use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
+    { path = "axum::Router::fallback", reason = "use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
+    { path = "axum::Router::fallback_service", reason = "use `OpenApiRouter::routes(routes!(..))`, or `ui_route` in factory-web" },
     { path = "utoipa_axum::router::OpenApiRouter::route", reason = "undocumented: use `.routes(routes!(..))`" },
     { path = "utoipa_axum::router::OpenApiRouter::route_service", reason = "undocumented: use `.routes(routes!(..))`" },
     { path = "utoipa_axum::router::OpenApiRouter::nest_service", reason = "undocumented: use `.routes(routes!(..))`" },
+    { path = "utoipa_axum::router::OpenApiRouter::fallback", reason = "undocumented: use `.routes(routes!(..))`" },
+    { path = "utoipa_axum::router::OpenApiRouter::fallback_service", reason = "undocumented: use `.routes(routes!(..))`" },
 ]

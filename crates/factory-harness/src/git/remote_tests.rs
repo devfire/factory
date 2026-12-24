@@ -193,6 +193,7 @@ async fn http_connects_to_the_checked_address() {
     std::fs::create_dir_all(&src).unwrap();
     let sha = source_repo(&src);
     let root = src.join(".git");
+    #[expect(clippy::disallowed_methods, reason = "local test mock HTTP server")]
     let app = axum::Router::new().fallback(move |req: Request| async move {
         let path = req.uri().path().trim_start_matches("/repo/");
         std::fs::read(root.join(path)).map_err(|_| StatusCode::NOT_FOUND)

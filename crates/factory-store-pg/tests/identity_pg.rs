@@ -538,3 +538,111 @@ async fn pg_local_password_change_revokes_previous_access(pool: PgPool) {
         DevicePoll::Unknown
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_revoke_user_sessions_clears_pending_device_codes(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let now = now();
+    let grp = |role| {
+        vec![GroupSync {
+            external_group_id: "999".to_owned(),
+            name: "acme".to_owned(),
+            role,
+        }]
+    };
+    let alice = store
+        .sync_login(
+            "github",
+            &identity("42", "alice"),
+            &grp(TenantRole::Admin),
+            now,
+        )
+        .await
+        .unwrap();
+    let bob = store
+        .sync_login(
+            "github",
+            &identity("43", "bob"),
+            &grp(TenantRole::Member),
+            now,
+        )
+        .await
+        .unwrap();
+    let org = alice
+        .memberships
+        .iter()
+        .find(|m| m.slug == "github-org-999")
+        .unwrap();
+    let admin = AuthContext {
+        user_id: alice.user_id,
+        tenant_id: org.tenant_id,
+        tenant_slug: org.slug.clone(),
+        role: TenantRole::Admin,
+        login: "alice".to_owned(),
+    };
+    let org_dev = Sha256Hex::digest_bytes(b"bob-org-device");
+    let personal_dev = Sha256Hex::digest_bytes(b"bob-personal-device");
+    for (hash, user_code, tenant_id) in [
+        (&org_dev, "ORGA2345", org.tenant_id),
+        (&personal_dev, "PERS2345", bob.personal_tenant_id),
+    ] {
+        store
+            .create_device_code(&NewDeviceCode {
+                device_code_sha256: hash.clone(),
+                user_code: user_code.to_owned(),
+                expires_at: now + Duration::minutes(10),
+                created_at: now,
+                next_poll_at: now,
+                interval_secs: 5,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .authorize_device_code(user_code, bob.user_id, tenant_id, now)
+                .await
+                .unwrap()
+        );
+    }
+
+    // Even with zero live sessions in the org, revoking clears the pending org device code.
+    assert_eq!(
+        store
+            .revoke_user_sessions(&admin, bob.user_id, now)
+            .await
+            .unwrap(),
+        0
+    );
+    let cand = |tok: &[u8]| NewSession {
+        token_sha256: Sha256Hex::digest_bytes(tok),
+        user_id: uuid::Uuid::nil(),
+        tenant_id: uuid::Uuid::nil(),
+        kind: SessionKind::Cli,
+        expires_at: now + Duration::hours(12),
+        created_at: now,
+    };
+    assert_eq!(
+        store
+            .poll_device_code(&org_dev, &cand(b"org-minted"), now)
+            .await
+            .unwrap(),
+        DevicePoll::Unknown
+    );
+    let personal_tok = cand(b"personal-minted");
+    assert_eq!(
+        store
+            .poll_device_code(&personal_dev, &personal_tok, now)
+            .await
+            .unwrap(),
+        DevicePoll::Authorized
+    );
+    let resolved = store
+        .resolve_session(&personal_tok.token_sha256, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (resolved.user_id, resolved.tenant_id),
+        (bob.user_id, bob.personal_tenant_id)
+    );
+}

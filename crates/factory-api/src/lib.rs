@@ -505,6 +505,10 @@ fn assemble_router(
         .layer(axum::Extension(health::OpenApiYaml(spec_yaml)))
         .layer(axum::Extension(health::OpenApiJson(spec_json)));
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "problem-details 404 fallback for unmatched API paths"
+    )]
     let api_router = v1_protected.fallback(route_not_found).layer(
         ServiceBuilder::new()
             .layer(HandleErrorLayer::new(handle_tower_error))

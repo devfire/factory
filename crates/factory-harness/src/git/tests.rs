@@ -238,6 +238,7 @@ async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
     let gone = Arc::new(AtomicUsize::new(0));
     let (flaky_hits, gone_hits) = (Arc::clone(&flaky), Arc::clone(&gone));
     let root = src.join(".git");
+    #[expect(clippy::disallowed_methods, reason = "local test mock HTTP server")]
     let app = axum::Router::new().fallback(move |req: Request| async move {
         let path = req.uri().path();
         if path.starts_with("/gone/") {

@@ -19,7 +19,7 @@ use crate::PgStore;
 use crate::db::map_sqlx_err;
 use crate::identity_helpers::{
     MembershipSource, insert_membership_audit, insert_session, lock_identity, parse_role,
-    revoke_all_user_access, sync_login_in_tx, upsert_membership,
+    revoke_all_user_access, revoke_tenant_access, sync_login_in_tx, upsert_membership,
 };
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -216,35 +216,6 @@ async fn check_change(
         other_admin: has_other(tx, tenant_id, user_id, &["owner", "admin"]).await?,
         other_owner: has_other(tx, tenant_id, user_id, &["owner"]).await?,
     })
-}
-
-async fn revoke_tenant_access(
-    tx: &mut Tx<'_>,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    now: DateTime<Utc>,
-) -> Result<u64, StoreError> {
-    // Device approvals first, as in `revoke_all_user_access`.
-    sqlx::query(
-        "DELETE FROM oauth_device_codes \
-         WHERE user_id = $1 AND tenant_id = $2 AND consumed_at IS NULL",
-    )
-    .bind(user_id)
-    .bind(tenant_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
-    let res = sqlx::query(
-        "UPDATE sessions SET revoked_at = $3 WHERE user_id = $1 AND tenant_id = $2 \
-         AND revoked_at IS NULL AND expires_at > $3",
-    )
-    .bind(user_id)
-    .bind(tenant_id)
-    .bind(now)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
-    Ok(res.rows_affected())
 }
 
 /// Records an account change in the actor's personal tenant.

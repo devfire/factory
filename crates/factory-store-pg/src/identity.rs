@@ -17,7 +17,7 @@ use crate::db::{map_sqlx_err, purge_expired_rows};
 use crate::identity_helpers::{
     DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, MembershipSource, ResolvedRow, backend,
     ensure_identity, insert_membership_audit, insert_session, parse_kind, parse_role,
-    revoke_all_user_access, sync_login_in_tx, upsert_membership,
+    revoke_all_user_access, revoke_tenant_access, sync_login_in_tx, upsert_membership,
 };
 
 #[async_trait]
@@ -454,8 +454,7 @@ impl IdentityStore for PgStore {
                 reason: "revoking sessions requires tenant admin role".to_owned(),
             });
         }
-        let res = sqlx::query("UPDATE sessions SET revoked_at = $3 WHERE user_id = $1 AND tenant_id = $2 AND revoked_at IS NULL AND expires_at > $3").bind(target_user_id).bind(actor.tenant_id).bind(now).execute(&mut *tx).await.map_err(map_sqlx_err)?;
-        let count = res.rows_affected();
+        let count = revoke_tenant_access(&mut tx, actor.tenant_id, target_user_id, now).await?;
         if count > 0 {
             insert_membership_audit(
                 &mut tx,

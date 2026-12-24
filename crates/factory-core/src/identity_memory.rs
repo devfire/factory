@@ -654,16 +654,7 @@ impl IdentityStore for InMemoryIdentityStore {
                 reason: "revoking sessions requires tenant admin role".to_owned(),
             });
         }
-        let mut count = 0u64;
-        for rec in inner.sessions.values_mut().filter(|r| {
-            r.user_id == target_user_id
-                && r.tenant_id == actor.tenant_id
-                && r.revoked_at.is_none()
-                && r.expires_at > now
-        }) {
-            rec.revoked_at = Some(now);
-            count += 1;
-        }
+        let count = inner.revoke_tenant_access(actor.tenant_id, target_user_id, now);
         if count > 0 {
             push_audit(
                 &mut inner,

@@ -103,7 +103,12 @@ impl Inner {
         }
     }
 
-    fn revoke_tenant_access(&mut self, tenant_id: Uuid, user_id: Uuid, now: DateTime<Utc>) -> u64 {
+    pub(super) fn revoke_tenant_access(
+        &mut self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> u64 {
         self.device_codes.retain(|_, d| {
             d.user_id != Some(user_id) || d.tenant_id != Some(tenant_id) || d.consumed_at.is_some()
         });
