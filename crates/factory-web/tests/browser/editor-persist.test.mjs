@@ -136,6 +136,19 @@ test('#175 retyping the saved YAML or layout is not a change', async t => {
   assert.deepEqual(await draftKeys(page), []);
 });
 
+test('#205 a save that cannot reach the server says so and can be retried', async t => {
+  const { server, page } = await open(t, edit());
+  await click(page, 'btnAdd');
+  server.state.offline = true;
+  await click(page, 'btnSave');
+  await page.waitFor(`${byId('wfeBanners')}.textContent.includes('Could not reach the server')`);
+  assert.equal(await saveDisabled(page), false);
+  server.state.offline = false;
+  await click(page, 'btnSave');
+  await page.waitFor("!document.getElementById('btnSave')");
+  assert.equal(server.state.requests.at(-1).path, '/ui/workflows/wf1/revisions');
+});
+
 test('#175 saving a change leaves the page without a prompt', async t => {
   const { server, page } = await open(t, edit());
   await click(page, 'btnAdd');

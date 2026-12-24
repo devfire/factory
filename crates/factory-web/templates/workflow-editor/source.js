@@ -12,6 +12,7 @@
     if (init.archived) b.append(el('div', { class: 'wfe-banner warn', text: 'This workflow is archived and read-only.' }));
     if (S.regenNotice) b.append(el('div', { class: 'wfe-banner warn', text: 'Visual edits regenerate YAML (comments and custom key order are not preserved).' }));
     if (S.conflict) b.append(el('div', { class: 'wfe-banner err', text: S.conflict }));
+    if (S.netErr) b.append(el('div', { class: 'wfe-banner err', text: S.netErr }));
     if (S.authExpired) b.append(el('div', { class: 'wfe-banner err' }, 'Session expired. Your draft is preserved in this tab.',
       el('a', { class: 'btn btn-ghost', href: '/ui/login', target: '_blank', rel: 'noopener noreferrer', text: 'Sign in again' }),
       el('button', { class: 'btn btn-primary', type: 'button', text: 'Retry', onClick: () => refreshCsrf(true) })));
@@ -63,7 +64,7 @@
   async function validateYaml(yaml) {
     clearTimeout(yamlTimer);
     const rev = S.textRev;
-    const res = await post('/ui/workflows/validate', { yaml }); if (res.status === 401) return on401();
+    const res = await post('/ui/workflows/validate', { yaml }); if (!res) return false;
     const d = await res.json().catch(() => ({}));
     if (rev !== S.textRev) return false;
     const valid = res.ok && Boolean(d.valid);
@@ -78,7 +79,7 @@
   async function syncAstToYaml() {
     if (!S.visualDirty) return true;
     const rev = S.textRev, sent = JSON.stringify(S.def);
-    const res = await post('/ui/workflows/validate', { def: S.def }); if (res.status === 401) return on401();
+    const res = await post('/ui/workflows/validate', { def: S.def }); if (!res) return false;
     const d = await res.json().catch(() => ({}));
     if (rev !== S.textRev || sent !== JSON.stringify(S.def)) return false;
     const valid = res.ok && Boolean(d.valid);
@@ -120,7 +121,8 @@
 
   async function downloadYaml() {
     await syncAstToYaml();
-    if (S.authExpired) return;
+    // Unanswered, S.yaml would still be the text from before the visual edits.
+    if (S.authExpired || (S.netErr && S.visualDirty)) return;
     const name = (isEdit ? init.name : S.def.name) || 'workflow';
     const url = URL.createObjectURL(new Blob([S.yaml], { type: 'application/yaml' }));
     el('a', { href: url, download: `${name.replace(/[^\w.-]/g, '_')}.yaml` }).click();

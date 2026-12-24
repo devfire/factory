@@ -69,9 +69,14 @@
 
   async function saveWorkflow() {
     if (!canSave()) return;
-    S.pendingSave = true; S.conflict = ''; S.statusMsg = '';
+    S.saving = true; S.pendingSave = false;
+    try { await submitWorkflow(); } finally { S.saving = false; }
+  }
+
+  async function submitWorkflow() {
+    S.conflict = ''; S.statusMsg = '';
     const problem = inputProblem();
-    if (problem) { S.conflict = problem; S.pendingSave = false; renderBanners(); return; }
+    if (problem) { S.conflict = problem; renderBanners(); return; }
     if (S.visualDirty && !(await syncAstToYaml())) return;
     if (!S.visualDirty && S.yamlDirty && !(await validateYaml(S.yaml))) return;
     pruneLayout();
@@ -79,19 +84,22 @@
     const url = isEdit ? `/ui/workflows/${init.workflowId}/revisions` : '/ui/workflows';
     const body = isEdit ? { workflow_yaml: S.yaml, layout: S.layout, expected_revision: init.latestRevision } : { workflow_yaml: S.yaml, description: S.description, layout: S.layout };
     const sent = content();
-    const res = await post(url, body, S.idemKey); if (res.status === 401) return on401();
+    const res = await post(url, body, S.idemKey); if (!res) return;
     const d = await res.json().catch(() => ({}));
-    if (res.status === 409) { S.conflict = d.error || d.detail || 'Conflict saving workflow.'; S.pendingSave = false; renderBanners(); return; }
-    if (!res.ok) { S.validErr = d.detail || d.error || `Save failed (${res.status})`; S.pendingSave = false; renderBanners(); return; }
-    S.visualDirty = S.layoutDirty = S.yamlDirty = S.pendingSave = false; S.idemKey = null; saved = sent; saveDraft();
+    if (res.status === 409) { S.conflict = d.error || d.detail || 'Conflict saving workflow.'; renderBanners(); return; }
+    if (!res.ok) { S.validErr = d.detail || d.error || `Save failed (${res.status})`; renderBanners(); return; }
+    S.visualDirty = S.layoutDirty = S.yamlDirty = false; S.idemKey = null; saved = sent; saveDraft();
     const id = isEdit ? init.workflowId : d.workflow?.id;
     if (id) location.assign(`/ui/workflows/${id}`); else { S.statusMsg = 'Saved.'; renderBanners(); }
   }
 
   async function refreshCsrf(retry) {
-    const res = await fetch('/ui/csrf', { headers: { Accept: 'application/json' } }); if (!res.ok) return;
+    const res = await request('/ui/csrf', { headers: { Accept: 'application/json' } }); if (!res?.ok) return;
     const d = await res.json().catch(() => ({}));
-    if (d.csrf_token) { csrf = d.csrf_token; S.authExpired = false; renderBanners(); if (retry && S.pendingSave) await saveWorkflow(); }
+    if (!d.csrf_token) return;
+    const resume = retry && S.pendingSave;
+    csrf = d.csrf_token; S.authExpired = S.pendingSave = false; renderBanners();
+    if (resume) await saveWorkflow();
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.authExpired) refreshCsrf(false); });
 

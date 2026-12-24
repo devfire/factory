@@ -37,16 +37,22 @@
       fileInput.value = '';
       return;
     }
-    const res = await fetch('/ui/skills/parse', {
-      method: 'POST',
-      headers: { 'content-type': 'text/plain; charset=utf-8' },
-      body: text,
-    });
-    if (!res.ok) {
-      if (err) err.textContent = 'Could not parse that SKILL.md (invalid frontmatter?).';
-      return;
+    try {
+      const res = await fetch('/ui/skills/parse', {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+        body: text,
+      });
+      if (!res.ok) {
+        if (err) err.textContent = 'Could not parse that SKILL.md (invalid frontmatter?).';
+        return;
+      }
+      const parsed = await res.json();
+      area.value = parsed.markdown;
+    } catch {
+      if (err) err.textContent = 'Could not reach the server. Check your connection and choose the file again.';
+      // Choosing the same file again only fires `change` if the input is empty.
+      fileInput.value = '';
     }
-    const parsed = await res.json();
-    area.value = parsed.markdown;
   });
 })();

@@ -36,6 +36,7 @@ export async function startEditorServer(initial = {}) {
     validate: defaultValidate,
     save: () => ({ status: 200, body: { workflow: { id: 'saved' } } }),
     requests: [], // { path, body } of every POST
+    offline: false, // drop every connection without answering
   };
   const script = await editorScript();
   const css = await read('workflow-editor.css');
@@ -49,6 +50,7 @@ export async function startEditorServer(initial = {}) {
 <script defer src="/ui/workflow-editor.js"></script></head><body><main>${main}</main></body></html>`;
   };
   const server = createServer(async (request, response) => {
+    if (state.offline) return request.socket.destroy();
     const { pathname } = new URL(request.url, 'http://fixture');
     const reply = (status, type, body) => {
       response.writeHead(status, { 'content-type': type, 'content-security-policy': CSP });
