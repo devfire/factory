@@ -23,6 +23,8 @@ A sample run that failed
 ![failed_run](<images/Screenshot From 2026-12-23 21-42-23.png>)
 ## Skills menu
 ![skills](<images/Screenshot From 2026-12-23 21-47-28.png>)
+## LLM Providers
+![alt text](<images/Screenshot From 2026-12-23 22-42-05.png>)
 
 # The "how"
 Believe it or not, this wasn't built via, "Claude build me a software factory make no mistakes let me know when done thanks".
