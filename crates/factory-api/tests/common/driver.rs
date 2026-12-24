@@ -131,6 +131,7 @@ pub fn valid_body(operation_id: &str) -> Value {
             json!({ "current_password": PASSWORD, "new_password": "another long passphrase" })
         }
         "create_repository" => json!({ "connection_id": id, "name": "app" }),
+        "create_repositories_bulk" => json!({ "connection_id": id, "names": ["app"] }),
         "update_repository" => json!({ "environment": {} }),
         "create_run" => json!({
             "repo_url": "https://github.com/org/repo.git",
