@@ -55,7 +55,7 @@
           <form method="post" action="/ui/runs/{{ line.id }}/decision">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
             <input type="hidden" name="approval_id" value="{{ approval_id }}" />
-            <input class="search-input" name="comment" aria-label="Comment or rejection feedback" placeholder="Comment or rejection feedback" maxlength="4000">
+            <input class="form-input" name="comment" aria-label="Comment or rejection feedback" placeholder="Comment or rejection feedback" maxlength="4000">
             <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
             <button class="btn btn-ghost" type="submit" name="decision" value="reject">Reject</button>
           </form>

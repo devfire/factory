@@ -6,74 +6,125 @@
           <h1 class="page-title">Start Workflow Run</h1>
         </div>
         <div class="topbar-actions">
-          <a class="btn" href="/ui">Back to Runs</a>
+          <a class="btn btn-ghost" href="/ui">Back to Runs</a>
         </div>
       </header>
 
       <section class="table-card" aria-label="New workflow run">
-        <form method="post" action="/ui/runs" class="stack-form">
+        <form method="post" action="/ui/runs">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}" />
 
-          <div class="form-row">
-            <label for="repository_id">Registered Repository</label>
-            <select id="repository_id" name="repository_id">
-              <option value="">-- Use raw repo URL below --</option>
-              {% for repo in repositories %}
-              <option value="{{ repo.id }}">{{ repo.label }}{% if repo.has_default_workflow %} (has default workflow){% endif %}</option>
-              {% endfor %}
-            </select>
+          <div class="form-section">
+            <div class="form-section-head">
+              <span class="form-section-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+              </span>
+              <div>
+                <h2 class="form-title">Source</h2>
+                <p class="form-sub">A registered repository, or any bare URL.</p>
+              </div>
+            </div>
+            <div class="form-section-body">
+              <div class="form-row">
+                <div class="form-field">
+                  <label class="form-label" for="repository_id">Registered repository</label>
+                  <span class="form-select-wrap">
+                    <select class="form-input" id="repository_id" name="repository_id">
+                      <option value="">Use bare repo URL below</option>
+                      {% for repo in repositories %}
+                      <option value="{{ repo.id }}">{{ repo.label }}{% if repo.has_default_workflow %} (has default workflow){% endif %}</option>
+                      {% endfor %}
+                    </select>
+                  </span>
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="git_ref">Git ref <span class="form-optional">(registered repository, default HEAD)</span></label>
+                  <input class="form-input font-mono" id="git_ref" name="git_ref" type="text" value="HEAD" placeholder="HEAD or branch name" />
+                </div>
+              </div>
+
+              <div class="form-or">or</div>
+
+              <div class="form-field">
+                <label class="form-label" for="repo_url">Bare repo URL <span class="form-optional">(no forge credentials)</span></label>
+                <input class="form-input font-mono" id="repo_url" name="repo_url" type="text" placeholder="https://github.com/org/repo.git" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="base_commit_sha">Base commit SHA <span class="form-optional">(required for a bare URL; optional override for a registered repository)</span></label>
+                <input class="form-input font-mono" id="base_commit_sha" name="base_commit_sha" type="text" placeholder="40- or 64-character hex commit SHA" autocomplete="off" spellcheck="false" />
+              </div>
+            </div>
           </div>
 
-          <div class="form-row">
-            <label for="git_ref">Git Ref (for registered repository, default HEAD)</label>
-            <input id="git_ref" name="git_ref" type="text" value="HEAD" placeholder="HEAD or branch name" />
+          <div class="form-section">
+            <div class="form-section-head">
+              <span class="form-section-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </span>
+              <div>
+                <h2 class="form-title">Task</h2>
+                <p class="form-sub">What the factory should build, and how.</p>
+              </div>
+            </div>
+            <div class="form-section-body">
+              <div class="form-field">
+                <label class="form-label" for="workflow_id">Saved workflow <span class="form-optional">(leave unset for repository default)</span></label>
+                <span class="form-select-wrap">
+                  <select class="form-input" id="workflow_id" name="workflow_id">
+                    <option value="">Repository default / inline YAML</option>
+                    {% for wf in workflows %}
+                    <option value="{{ wf.id }}">{{ wf.name }}</option>
+                    {% endfor %}
+                  </select>
+                </span>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="prompt">Prompt</label>
+                <textarea class="form-input" id="prompt" name="prompt" rows="6" required placeholder="Describe the task to execute..."></textarea>
+              </div>
+            </div>
           </div>
 
-          <div class="form-row">
-            <label for="repo_url">Or Bare Repo URL (no forge credentials)</label>
-            <input id="repo_url" name="repo_url" type="text" placeholder="https://github.com/org/repo.git" />
+          <div class="form-section">
+            <div class="form-section-head">
+              <span class="form-section-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              </span>
+              <div>
+                <h2 class="form-title">Scheduling</h2>
+                <p class="form-sub">Run now, or queue it behind other work.</p>
+              </div>
+            </div>
+            <div class="form-section-body">
+              <label class="form-switch">
+                <input type="checkbox" role="switch" name="enqueue_backlog" value="1" />
+                <span>
+                  <span class="form-switch-title">Enqueue to prioritised backlog</span>
+                  <span class="form-sub">Respects the repository concurrency limit.</span>
+                </span>
+              </label>
+              <div class="form-field">
+                <span class="form-label" id="priority-label">Backlog priority <span class="form-optional">(used when enqueued)</span></span>
+                <div class="form-segmented" role="radiogroup" aria-labelledby="priority-label">
+                  <label><input type="radio" name="priority" value="low" /><span>Low</span></label>
+                  <label><input type="radio" name="priority" value="normal" checked /><span>Normal</span></label>
+                  <label><input type="radio" name="priority" value="high" /><span>High</span></label>
+                  <label><input type="radio" name="priority" value="urgent" /><span>Urgent</span></label>
+                </div>
+              </div>
+            </div>
           </div>
 
-          <div class="form-row">
-            <label for="base_commit_sha">Base Commit SHA (required for bare URL; optional override for registered repo)</label>
-            <input id="base_commit_sha" name="base_commit_sha" type="text" placeholder="40- or 64-character hex commit SHA" />
-          </div>
-
-          <div class="form-row">
-            <label for="workflow_id">Saved Workflow (leave blank for repository default)</label>
-            <select id="workflow_id" name="workflow_id">
-              <option value="">-- Repository default / inline YAML --</option>
-              {% for wf in workflows %}
-              <option value="{{ wf.id }}">{{ wf.name }}</option>
-              {% endfor %}
-            </select>
-          </div>
-
-          <div class="form-row">
-            <label for="prompt">Prompt</label>
-            <textarea id="prompt" name="prompt" rows="6" required placeholder="Describe the task to execute..."></textarea>
-          </div>
-
-          <div class="form-row">
-            <label for="priority">Backlog Priority (used when enqueued to backlog)</label>
-            <select id="priority" name="priority">
-              <option value="normal" selected>Normal</option>
-              <option value="low">Low</option>
-              <option value="high">High</option>
-              <option value="urgent">Urgent</option>
-            </select>
-          </div>
-
-          <div class="form-row">
-            <label>
-              <input type="checkbox" name="enqueue_backlog" value="1" />
-              Enqueue to prioritised backlog (respects repository concurrency limit)
-            </label>
-          </div>
-
-          <div class="form-actions">
-            <button class="btn btn-primary" type="submit">Start Run</button>
+          <div class="form-foot">
+            <span class="form-note">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              Starts immediately unless enqueued to the backlog.
+            </span>
+            <button class="btn btn-primary" type="submit">
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20"/></svg>
+              Start Run
+            </button>
           </div>
         </form>
       </section>

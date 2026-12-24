@@ -7,7 +7,7 @@
           <span class="status-pill status-{{ item.status_class }}"><span class="status-dot"></span>{{ item.status }}</span>
         </div>
         <div class="topbar-actions">
-          <a class="btn" href="/ui/work-items">Back to Backlog</a>
+          <a class="btn btn-ghost" href="/ui/work-items">Back to Backlog</a>
           {% if let Some(run_id) = item.run_id %}
           <a class="btn btn-primary" href="/ui/runs/{{ run_id }}">Open Run</a>
           {% endif %}
@@ -15,7 +15,8 @@
       </header>
 
       <section class="table-card" aria-label="Work item details">
-        <dl>
+        <div class="form-body">
+        <dl class="detail-list">
           <dt>ID</dt><dd>{{ item.id }}</dd>
           <dt>Source</dt><dd>{{ item.source_kind }}</dd>
           <dt>Requested by</dt><dd>{{ item.requested_by }}</dd>
@@ -34,30 +35,35 @@
         </dl>
 
         <h3>Prompt</h3>
-        <pre>{{ prompt }}</pre>
+        <pre class="json-block">{{ prompt }}</pre>
+        </div>
 
-        <form method="post" action="/ui/work-items/{{ item.id }}/priority" style="display:inline">
+        <div class="form-foot">
+        <form method="post" action="/ui/work-items/{{ item.id }}/priority" class="form-inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-          <select name="priority" aria-label="Priority">
-            <option value="low" {% if item.priority == "low" %}selected{% endif %}>low</option>
-            <option value="normal" {% if item.priority == "normal" %}selected{% endif %}>normal</option>
-            <option value="high" {% if item.priority == "high" %}selected{% endif %}>high</option>
-            <option value="urgent" {% if item.priority == "urgent" %}selected{% endif %}>urgent</option>
-          </select>
-          <button class="btn" type="submit">Update Priority</button>
+          <span class="form-select-wrap">
+            <select class="form-input" name="priority" aria-label="Priority">
+              <option value="low" {% if item.priority == "low" %}selected{% endif %}>low</option>
+              <option value="normal" {% if item.priority == "normal" %}selected{% endif %}>normal</option>
+              <option value="high" {% if item.priority == "high" %}selected{% endif %}>high</option>
+              <option value="urgent" {% if item.priority == "urgent" %}selected{% endif %}>urgent</option>
+            </select>
+          </span>
+          <button class="btn btn-ghost" type="submit">Update Priority</button>
         </form>
 
         {% if item.cancellable %}
-        <form method="post" action="/ui/work-items/{{ item.id }}/cancel" style="display:inline">
+        <form method="post" action="/ui/work-items/{{ item.id }}/cancel">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-          <button class="btn" type="submit">Cancel</button>
+          <button class="btn btn-ghost" type="submit">Cancel</button>
         </form>
         {% endif %}
         {% if item.retryable %}
-        <form method="post" action="/ui/work-items/{{ item.id }}/retry" style="display:inline">
+        <form method="post" action="/ui/work-items/{{ item.id }}/retry">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-          <button class="btn" type="submit">Retry</button>
+          <button class="btn btn-ghost" type="submit">Retry</button>
         </form>
         {% endif %}
+        </div>
       </section>
 {% endblock %}

@@ -45,13 +45,13 @@
                   {% if item.cancellable %}
                   <form method="post" action="/ui/work-items/{{ item.id }}/cancel" style="display:inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                    <button class="btn" type="submit">Cancel</button>
+                    <button class="btn btn-ghost" type="submit">Cancel</button>
                   </form>
                   {% endif %}
                   {% if item.retryable %}
                   <form method="post" action="/ui/work-items/{{ item.id }}/retry" style="display:inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                    <button class="btn" type="submit">Retry</button>
+                    <button class="btn btn-ghost" type="submit">Retry</button>
                   </form>
                   {% endif %}
                 </td>

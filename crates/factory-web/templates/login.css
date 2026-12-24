@@ -11,40 +11,7 @@
     linear-gradient(160deg, #e8eeff 0%, #f4f6fa 45%, #efe9fb 100%);
 }
 
-/* ---- Ambient background ------------------------------------------- */
-.login-ambient {
-  position: fixed;
-  inset: 0;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.orb {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(70px);
-  opacity: 0.75;
-  animation: orbDrift 18s ease-in-out infinite alternate;
-}
-.orb-cobalt { width: 420px; height: 420px; left: -90px; top: -110px; background: radial-gradient(circle at 35% 35%, #8fb0ff, #5b7cff 70%); }
-.orb-violet { width: 480px; height: 480px; right: -130px; top: 12%; background: radial-gradient(circle at 35% 35%, #d8b4fe, #a855f7 70%); animation-delay: -6s; }
-.orb-teal   { width: 340px; height: 340px; left: 38%; bottom: -170px; background: radial-gradient(circle at 35% 35%, #99f6e4, #2dd4bf 70%); animation-delay: -12s; }
-
-@keyframes orbDrift {
-  from { transform: translate3d(0, 0, 0) scale(1); }
-  to   { transform: translate3d(46px, 30px, 0) scale(1.08); }
-}
-
-.login-grid {
-  position: absolute;
-  inset: 0;
-  background:
-    linear-gradient(rgba(91, 124, 255, 0.07) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(91, 124, 255, 0.07) 1px, transparent 1px);
-  background-size: 44px 44px;
-  mask-image: radial-gradient(ellipse 75% 65% at 50% 42%, black 30%, transparent 75%);
-  -webkit-mask-image: radial-gradient(ellipse 75% 65% at 50% 42%, black 30%, transparent 75%);
-}
+/* The ambient floor behind the card is .glass-ambient from app.css. */
 
 /* ---- Shell + glass card -------------------------------------------- */
 .login-shell {
@@ -63,10 +30,10 @@
   width: min(430px, 100%);
   padding: 34px 34px 26px;
   border-radius: 28px;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.42) 55%, rgba(238, 242, 251, 0.55));
+  background: var(--glass-bg);
   -webkit-backdrop-filter: blur(26px) saturate(165%);
   backdrop-filter: blur(26px) saturate(165%);
-  border: 1px solid rgba(255, 255, 255, 0.75);
+  border: 1px solid var(--glass-border);
   box-shadow:
     0 32px 64px rgba(27, 44, 83, 0.20),
     0 12px 28px rgba(91, 124, 255, 0.14),
@@ -286,6 +253,7 @@
   font-size: 14.5px;
   font-weight: 700;
   letter-spacing: 0.01em;
+  text-decoration: none;
   color: #ffffff;
   text-shadow: 0 1px 2px rgba(59, 27, 120, 0.35);
   background: linear-gradient(180deg, #7d9bff 0%, #5b7cff 42%, #8b5cf6 100%);
@@ -381,6 +349,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .orb, .login-card, .login-card.has-error, .login-spinner { animation: none; }
+  .login-card, .login-card.has-error, .login-spinner { animation: none; }
+  .login-page .glass-ambient { display: block; }
   .login-submit, .login-submit-arrow, .login-toggle, .login-field { transition: none; }
 }
