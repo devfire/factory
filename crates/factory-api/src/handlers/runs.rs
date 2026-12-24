@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, State};
 use axum::response::Response;
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
@@ -14,10 +14,13 @@ use crate::dto::{
     RunResponse, TaskResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
+use crate::handlers::{
+    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
+};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub struct ListRunsQuery {
     /// Maximum number of runs to return (1..=200, default 50).
     pub limit: Option<u32>,
@@ -25,6 +28,7 @@ pub struct ListRunsQuery {
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub struct ListEventsQuery {
     /// Return events with `seq > after_seq` (default 0).
     pub after_seq: Option<i64>,
@@ -33,13 +37,6 @@ pub struct ListEventsQuery {
 }
 
 /// Submit a new workflow run idempotently under `(principal, Idempotency-Key)`.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
-/// `422` if the request body fails domain validation, or the store-mapped status (including
-/// `409` for an idempotency conflict/in-progress key and `500` for storage failures) if
-/// creating the run fails.
 #[utoipa::path(
     post,
     path = "/v1/runs",
@@ -53,18 +50,9 @@ pub struct ListEventsQuery {
         (status = 201, description = "Workflow run created", body = RunResponse),
         (status = 200, description = "Idempotent replay of an existing workflow run", body = RunResponse),
         (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Not permitted to run against this repository", body = ProblemDetails),
         (status = 404, description = "Referenced repository, saved workflow or revision not found", body = ProblemDetails),
-        (
-            status = 409,
-            description = "Idempotency payload conflict, request in progress, or referenced workflow is archived",
-            body = ProblemDetails,
-            headers(
-                ("Retry-After" = Option<u64>, description = "Seconds to wait when an identical idempotency key is still in progress")
-            )
-        ),
-        (status = 413, description = "Request body exceeds maximum size", body = ProblemDetails),
+        (status = 409, description = "Idempotency payload conflict, request in progress, or referenced workflow is archived", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails),
     )
 )]
@@ -103,11 +91,6 @@ pub async fn create_run(
 }
 
 /// List recent workflow runs.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, or with the store-mapped
-/// status (including `500` for storage failures) if listing runs fails.
 #[utoipa::path(
     get,
     path = "/v1/runs",
@@ -116,14 +99,13 @@ pub async fn create_run(
     params(ListRunsQuery),
     responses(
         (status = 200, description = "Workflow runs list", body = RunListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 422, description = "Invalid query parameter", body = ProblemDetails),
     )
 )]
 pub async fn list_runs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Query(query): Query<ListRunsQuery>,
+    ApiQuery(query): ApiQuery<ListRunsQuery>,
 ) -> Result<Json<RunListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_RUNS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT)?;
     let runs = state.run_store.list_runs(&auth, limit).await?;
@@ -134,11 +116,6 @@ pub async fn list_runs(
 }
 
 /// Fetch a workflow run together with its tasks and latest approval gate.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `404` if the run is not found, or with the store-mapped status
-/// (including `500` for storage failures) if the run, task, or approval lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}",
@@ -149,14 +126,13 @@ pub async fn list_runs(
     ),
     responses(
         (status = 200, description = "Workflow run detail", body = RunDetailResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Workflow run not found", body = ProblemDetails),
     )
 )]
 pub async fn get_run_detail(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(run_id): Path<Uuid>,
+    ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<RunDetailResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
     let run = state.run_store.get_run(&auth, id).await?;
@@ -186,12 +162,6 @@ pub async fn get_run_detail(
 }
 
 /// Fetch paginated append-only events for a workflow run.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `422` if `after_seq` is negative or `limit` is outside
-/// `1..=500`, `404` if the run is not found, or the store-mapped status (including `500` for
-/// storage failures) if the run lookup or event listing fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/events",
@@ -203,7 +173,6 @@ pub async fn get_run_detail(
     ),
     responses(
         (status = 200, description = "Paginated run events", body = EventListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Workflow run not found", body = ProblemDetails),
         (status = 422, description = "Invalid query parameter", body = ProblemDetails),
     )
@@ -211,8 +180,8 @@ pub async fn get_run_detail(
 pub async fn list_events(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(run_id): Path<Uuid>,
-    Query(query): Query<ListEventsQuery>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ListEventsQuery>,
 ) -> Result<Json<EventListResponse>, ApiError> {
     let after_seq = query.after_seq.unwrap_or(0);
     if after_seq < 0 {

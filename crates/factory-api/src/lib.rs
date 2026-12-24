@@ -25,7 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::Router;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::Request;
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::header;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
@@ -45,7 +45,6 @@ use tower::ServiceBuilder;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{error, info};
@@ -63,6 +62,7 @@ use crate::middleware::{
     MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span, request_id_middleware,
 };
 pub use crate::openapi::ApiDoc;
+use crate::openapi::document_shared_responses;
 
 /// Storage readiness probe abstraction so `factory-api` remains decoupled from `sqlx`.
 #[async_trait]
@@ -355,6 +355,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(health::openapi_json))
         .split_for_parts();
     openapi.merge(health_openapi);
+    document_shared_responses(&mut openapi);
 
     openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;
 
@@ -402,7 +403,9 @@ fn assemble_router(
             .layer(LoadShedLayer::new())
             .layer(ConcurrencyLimitLayer::new(max_concurrency))
             .layer(TimeoutLayer::new(request_timeout))
-            .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
+            // Enforced while `ApiJson` reads the body, so an oversize request is answered with
+            // problem details; `RequestBodyLimitLayer` would answer in plain text itself.
+            .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES)),
     );
 
     api_router

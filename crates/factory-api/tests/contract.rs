@@ -131,6 +131,63 @@ async fn unmatched_route_404_names_method_and_path() {
 }
 
 #[tokio::test]
+async fn rejected_requests_answer_with_problem_details() {
+    let (router, _) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
+    let json = "application/json";
+    let oversize_yaml = serde_json::json!({ "workflow_yaml": "a".repeat(64 * 1024 + 1) });
+
+    for (method, uri, content_type, body, expected) in [
+        ("GET", "/v1/runs/not-a-uuid", json, String::new(), 400),
+        ("GET", "/v1/runs?bogus=1", json, String::new(), 400),
+        (
+            "POST",
+            "/v1/workflows/validate",
+            "text/plain",
+            "{}".to_owned(),
+            415,
+        ),
+        (
+            "POST",
+            "/v1/workflows/validate",
+            json,
+            "a".repeat(256 * 1024 + 1),
+            413,
+        ),
+        (
+            "POST",
+            "/v1/workflows/validate",
+            json,
+            oversize_yaml.to_string(),
+            422,
+        ),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::CONTENT_LENGTH, body.len())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), expected, "{method} {uri}");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/problem+json",
+            "{method} {uri} -> {expected}"
+        );
+        let problem: ProblemDetails =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(problem.status, expected);
+    }
+}
+
+#[tokio::test]
 async fn workflow_validate_endpoint_and_invalid_run_yaml() {
     let (router, _) = build_router_and_openapi(common::api_state(common::lazy_store(), false));
 

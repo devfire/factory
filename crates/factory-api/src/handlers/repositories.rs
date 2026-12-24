@@ -2,12 +2,8 @@
 //! comes from the bearer `AuthContext`; cross-tenant ids 404, and writes are
 //! admin-only (enforced by the store).
 
-// Handler rustdoc becomes the OpenAPI description; errors are the documented
-// `responses`, so a `# Errors` section would only leak into the spec.
-#![allow(clippy::missing_errors_doc)]
-
 use axum::Json;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
@@ -25,10 +21,11 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::forge_connect;
-use crate::handlers::{ApiJson, validate_limit};
+use crate::handlers::{ApiJson, ApiPath, ApiQuery, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub struct ListRepositoriesQuery {
     /// Maximum number of repositories to return (default 100).
     #[param(minimum = 1, maximum = 500)]
@@ -44,11 +41,9 @@ pub struct ListRepositoriesQuery {
     request_body = AuthorizeForgeConnectionRequest,
     responses(
         (status = 200, description = "Where to authorize", body = ForgeAuthorizationResponse),
-        (status = 400, description = "Malformed request", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "Tenant admin role required", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 422, description = "Validation error", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "No GitHub App configured", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
+        (status = 503, description = "No GitHub App configured", body = ProblemDetails),
     )
 )]
 pub async fn authorize_forge_connection(
@@ -67,7 +62,6 @@ pub async fn authorize_forge_connection(
     security(("bearer" = [])),
     responses(
         (status = 200, description = "Connections", body = ForgeConnectionListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
 pub async fn list_forge_connections(
@@ -87,15 +81,14 @@ pub async fn list_forge_connections(
     params(("connection_id" = Uuid, Path, description = "Connection UUID")),
     responses(
         (status = 204, description = "Disconnected"),
-        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "Tenant admin role required", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "Connection not found", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Connection not found", body = ProblemDetails),
     )
 )]
 pub async fn delete_forge_connection(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(connection_id): Path<Uuid>,
+    ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     state
         .repository_store
@@ -115,13 +108,11 @@ pub async fn delete_forge_connection(
     request_body = CreateRepositoryRequest,
     responses(
         (status = 201, description = "Registered repository", body = RepositoryResponse),
-        (status = 400, description = "Malformed request", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "Tenant admin role required", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "Connection or default workflow not found", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "Already registered, access revoked, or workflow archived", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 422, description = "Validation error or repository not accessible", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "GitHub unavailable or no App configured", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Connection or default workflow not found", body = ProblemDetails),
+        (status = 409, description = "Already registered, access revoked, or workflow archived", body = ProblemDetails),
+        (status = 422, description = "Validation error or repository not accessible", body = ProblemDetails),
+        (status = 503, description = "GitHub unavailable or no App configured", body = ProblemDetails),
     )
 )]
 pub async fn create_repository(
@@ -169,14 +160,13 @@ pub async fn create_repository(
     params(ListRepositoriesQuery),
     responses(
         (status = 200, description = "Repositories", body = RepositoryListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 422, description = "Invalid query parameter", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 422, description = "Invalid query parameter", body = ProblemDetails),
     )
 )]
 pub async fn list_repositories(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Query(query): Query<ListRepositoriesQuery>,
+    ApiQuery(query): ApiQuery<ListRepositoriesQuery>,
 ) -> Result<Json<RepositoryListResponse>, ApiError> {
     let limit = validate_limit(query.limit, 100, MAX_REPOSITORIES_PAGE)?;
     let repositories = state
@@ -195,14 +185,13 @@ pub async fn list_repositories(
     params(("repository_id" = Uuid, Path, description = "Repository UUID")),
     responses(
         (status = 200, description = "Repository", body = RepositoryResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "Repository not found", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "Repository not found", body = ProblemDetails),
     )
 )]
 pub async fn get_repository(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(repository_id): Path<Uuid>,
+    ApiPath(repository_id): ApiPath<Uuid>,
 ) -> Result<Json<RepositoryResponse>, ApiError> {
     let repository = state
         .repository_store
@@ -219,18 +208,16 @@ pub async fn get_repository(
     request_body = UpdateRepositoryRequest,
     responses(
         (status = 200, description = "Updated repository", body = RepositoryResponse),
-        (status = 400, description = "Malformed request", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "Tenant admin role required", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "Repository or default workflow not found", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "Default workflow is archived", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 422, description = "Validation error", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Repository or default workflow not found", body = ProblemDetails),
+        (status = 409, description = "Default workflow is archived", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
     )
 )]
 pub async fn update_repository(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(repository_id): Path<Uuid>,
+    ApiPath(repository_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<UpdateRepositoryRequest>,
 ) -> Result<Json<RepositoryResponse>, ApiError> {
     let updated = state
@@ -252,15 +239,14 @@ pub async fn update_repository(
     params(("repository_id" = Uuid, Path, description = "Repository UUID")),
     responses(
         (status = 204, description = "Removed"),
-        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "Tenant admin role required", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "Repository not found", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Repository not found", body = ProblemDetails),
     )
 )]
 pub async fn delete_repository(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(repository_id): Path<Uuid>,
+    ApiPath(repository_id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     state
         .repository_store

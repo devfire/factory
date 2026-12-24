@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
@@ -17,6 +17,8 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::artifacts::sanitize_disposition_filename;
+use crate::handlers::{ApiPath, ApiQuery};
+use crate::openapi::BinaryBody;
 
 const HEADER_X_TOTAL_BYTES: HeaderName = HeaderName::from_static("x-total-bytes");
 const HEADER_X_OFFSET: HeaderName = HeaderName::from_static("x-offset");
@@ -25,6 +27,7 @@ const HEADER_X_HAS_MORE: HeaderName = HeaderName::from_static("x-has-more");
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub struct DownloadTaskLogQuery {
     /// Byte offset to start reading from (default `0`). When omitted alongside `limit`, the complete log is returned.
     pub offset: Option<u64>,
@@ -55,11 +58,6 @@ async fn load_task_in_run(
 }
 
 /// List downloadable log metadata for a task without loading raw payloads.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `404` if the run or task is not found in the caller's tenant,
-/// or with the store-mapped status if storage lookups fail.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/tasks/{task_id}/logs",
@@ -71,14 +69,13 @@ async fn load_task_in_run(
     ),
     responses(
         (status = 200, description = "Task log metadata list", body = TaskLogListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Run or task not found", body = ProblemDetails),
     )
 )]
 pub async fn list_task_logs(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((run_id, task_id)): Path<(Uuid, Uuid)>,
+    ApiPath((run_id, task_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Json<TaskLogListResponse>, ApiError> {
     let rid = RunId::from_uuid(run_id);
     let tid = TaskId::from_uuid(task_id);
@@ -97,11 +94,6 @@ pub async fn list_task_logs(
 }
 
 /// Download a raw task log (`input`, `output`, or artifact UUID), optionally paginated by byte offset and limit.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `422` if `limit` is outside `1..=1048576`, `404` if the run,
-/// task, or log does not exist in the caller's tenant, or the store-mapped status on storage failure.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/tasks/{task_id}/logs/{log_id}",
@@ -118,7 +110,7 @@ pub async fn list_task_logs(
             status = 200,
             description = "Raw task log bytes (full or paginated slice)",
             content_type = "application/octet-stream",
-            body = Vec<u8>,
+            body = inline(BinaryBody),
             headers(
                 ("ETag" = String, description = "SHA-256 digest of the complete log payload"),
                 ("X-Total-Bytes" = u64, description = "Complete byte length of the log"),
@@ -126,10 +118,11 @@ pub async fn list_task_logs(
                 ("X-Next-Offset" = u64, description = "Byte offset to pass for the next page"),
                 ("X-Has-More" = bool, description = "Whether additional bytes follow this page"),
                 ("X-Content-Type-Options" = String, description = "Always `nosniff`"),
+                ("Content-Security-Policy" = String, description = "Always `default-src 'none'; sandbox`"),
+                ("Cache-Control" = String, description = "Always `private, no-store`"),
                 ("Content-Disposition" = String, description = "Attachment disposition with sanitized filename")
             )
         ),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Run, task, or log not found", body = ProblemDetails),
         (status = 422, description = "Invalid offset or limit query parameter", body = ProblemDetails),
     )
@@ -137,8 +130,8 @@ pub async fn list_task_logs(
 pub async fn download_task_log(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((run_id, task_id, log_id)): Path<(Uuid, Uuid, String)>,
-    Query(query): Query<DownloadTaskLogQuery>,
+    ApiPath((run_id, task_id, log_id)): ApiPath<(Uuid, Uuid, String)>,
+    ApiQuery(query): ApiQuery<DownloadTaskLogQuery>,
 ) -> Result<Response, ApiError> {
     load_task_log_response(&state, &auth, run_id, task_id, &log_id, &query).await
 }

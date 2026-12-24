@@ -4,7 +4,7 @@
 //! RBAC at the store layer.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
@@ -14,18 +14,14 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::dto::{CreateSkillApiRequest, PatchSkillApiRequest, SkillListResponse, SkillResponse};
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::ApiJson;
+use crate::handlers::{ApiJson, ApiPath};
 
 /// List the caller's tenant skills (name-ordered).
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated or on storage failure.
 #[utoipa::path(
     get, path = "/v1/skills", tag = "skills",
     security(("bearer" = [])),
     responses(
         (status = 200, description = "Own tenant's skills", body = SkillListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
     )
 )]
 pub async fn list_skills(
@@ -42,17 +38,12 @@ pub async fn list_skills(
 }
 
 /// Create a skill from a raw `SKILL.md` document (tenant admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `409` on a name conflict, or `422` on validation failure.
 #[utoipa::path(
     post, path = "/v1/skills", tag = "skills",
     security(("bearer" = [])),
     request_body = CreateSkillApiRequest,
     responses(
         (status = 201, description = "Created skill", body = SkillResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 409, description = "Skill name conflict", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails),
@@ -72,24 +63,19 @@ pub async fn create_skill(
 }
 
 /// Fetch one skill in the caller's tenant.
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated or `404` for absent
-/// or cross-tenant ids.
 #[utoipa::path(
     get, path = "/v1/skills/{id}", tag = "skills",
     security(("bearer" = [])),
     params(("id" = Uuid, Path, description = "Skill UUID")),
     responses(
         (status = 200, description = "Skill", body = SkillResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Skill not found in caller's tenant", body = ProblemDetails),
     )
 )]
 pub async fn get_skill(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<SkillResponse>, ApiError> {
     let skill = state
         .skill_store
@@ -99,10 +85,6 @@ pub async fn get_skill(
 }
 
 /// Patch a skill's description and/or document (tenant admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `404` for absent ids, or `422` on validation failure.
 #[utoipa::path(
     patch, path = "/v1/skills/{id}", tag = "skills",
     security(("bearer" = [])),
@@ -110,7 +92,6 @@ pub async fn get_skill(
     request_body = PatchSkillApiRequest,
     responses(
         (status = 200, description = "Updated skill", body = SkillResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Skill not found in caller's tenant", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails),
@@ -119,7 +100,7 @@ pub async fn get_skill(
 pub async fn patch_skill(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<PatchSkillApiRequest>,
 ) -> Result<Json<SkillResponse>, ApiError> {
     let req = body.into_domain()?;
@@ -132,17 +113,12 @@ pub async fn patch_skill(
 
 /// Delete one skill in the caller's tenant (tenant admin only). Run
 /// snapshots that captured it keep their own copy.
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, or `404` for absent ids.
 #[utoipa::path(
     delete, path = "/v1/skills/{id}", tag = "skills",
     security(("bearer" = [])),
     params(("id" = Uuid, Path, description = "Skill UUID")),
     responses(
         (status = 204, description = "Skill deleted"),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Skill not found in caller's tenant", body = ProblemDetails),
     )
@@ -150,7 +126,7 @@ pub async fn patch_skill(
 pub async fn delete_skill(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     state
         .skill_store

@@ -1,9 +1,7 @@
 openapi: "3.1.0"
 info:
   title: Dark Software Factory Control Plane API
-  description: >-
-    Versioned HTTP control plane for submitting workflow runs, inspecting
-    status/events/artifacts, and resolving human-in-the-loop approval gates.
+  description: "Versioned HTTP control plane for Factory: saved workflows and their revisions, workflow runs with events, artifacts and task logs, plan approvals, GitHub App connections and repositories, skills, LLM providers, MCP servers, and tenant identity administration. Errors are RFC 9457 problem details."
   license:
     name: MIT
     identifier: MIT
@@ -18,6 +16,11 @@ paths:
       responses:
         "200":
           description: Liveness ok
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
@@ -31,6 +34,15 @@ paths:
       responses:
         "200":
           description: OpenAPI JSON specification
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                type: object
   /openapi.yaml:
     get:
       tags:
@@ -40,6 +52,15 @@ paths:
       responses:
         "200":
           description: OpenAPI YAML specification
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/yaml:
+              schema:
+                type: string
   /readyz:
     get:
       tags:
@@ -49,14 +70,24 @@ paths:
       responses:
         "200":
           description: Ready
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
         "503":
           description: Draining or storage not ready
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
   /v1/forge/connections:
@@ -68,16 +99,23 @@ paths:
       responses:
         "200":
           description: Connections
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ForgeConnectionListResponse"
         "401":
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/forge/connections/authorize:
@@ -98,40 +136,64 @@ paths:
       responses:
         "200":
           description: Where to authorize
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ForgeAuthorizationResponse"
         "400":
-          description: Malformed request
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
         "503":
           description: No GitHub App configured
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/forge/connections/{connection_id}":
@@ -151,24 +213,43 @@ paths:
       responses:
         "204":
           description: Disconnected
-        "401":
-          description: Unauthorized
-          content:
-            application/problem+json:
+          headers:
+            X-Request-Id:
               schema:
-                $ref: "#/components/schemas/ProblemDetails"
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Connection not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/llm-providers:
@@ -176,24 +257,27 @@ paths:
       tags:
       - llm-providers
       summary: List the caller's tenant LLM provider connections (metadata only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, or the store-mapped
-        status on storage failure.
       operationId: list_llm_providers
       responses:
         "200":
           description: Own tenant's LLM provider connections (metadata only)
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LlmProviderListResponse"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/llm-providers/{id}":
@@ -201,10 +285,6 @@ paths:
       tags:
       - llm-providers
       summary: Fetch one connection's metadata in the caller's tenant.
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `404` for absent or
-        cross-tenant ids, or the store-mapped status on storage failure.
       operationId: get_llm_provider
       parameters:
       - name: id
@@ -217,22 +297,36 @@ paths:
       responses:
         "200":
           description: Connection metadata
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LlmProviderResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Connection not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     delete:
@@ -241,10 +335,6 @@ paths:
       summary: |-
         Disconnect a connection (admin only); surfaces the provider-side
         revocation instruction.
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `404` for absent ids, or the store-mapped status on failure.
       operationId: delete_llm_provider
       parameters:
       - name: id
@@ -257,39 +347,53 @@ paths:
       responses:
         "200":
           description: Disconnected; provider-side revocation remains the admin's action
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/DisconnectLlmProviderResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Connection not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     patch:
       tags:
       - llm-providers
       summary: Update local policy fields of one connection (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `404` for absent ids, `422` on validation failure, or the
-        store-mapped status on storage failure.
       operationId: patch_llm_provider
       parameters:
       - name: id
@@ -308,34 +412,62 @@ paths:
       responses:
         "200":
           description: Updated connection metadata
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LlmProviderResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Connection not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/llm-providers/{kind}/enroll":
@@ -347,11 +479,6 @@ paths:
         non-secret config and persists a secret-less connection row. `Bedrock`
         `config_json` (`role_arn`, `region`) — the Bedrock `external_id`
         is always Factory-generated here; a caller-supplied one is rejected.
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `404` for unknown kinds, `422` when the kind needs an
-        interactive login or the config is invalid.
       operationId: enroll_llm_provider
       parameters:
       - name: kind
@@ -369,34 +496,62 @@ paths:
       responses:
         "200":
           description: Enrolled connection metadata
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LlmProviderResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Unknown provider kind
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Config validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/mcp-servers:
@@ -404,32 +559,33 @@ paths:
       tags:
       - mcp-servers
       summary: Lists MCP servers visible to the authenticated caller.
-      description: |-
-        # Errors
-        Returns [`ApiError`] on authentication or store failure.
       operationId: list_mcp_servers
       responses:
         "200":
-          description: ""
+          description: Own tenant's MCP servers (metadata only)
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/McpServerListResponse"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     post:
       tags:
       - mcp-servers
       summary: Creates an MCP server (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] on authorization, validation, conflict, or store failure.
       operationId: create_mcp_server
       requestBody:
         content:
@@ -439,35 +595,63 @@ paths:
         required: true
       responses:
         "201":
-          description: ""
+          description: Created MCP server
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/McpServerResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: ""
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
-          description: ""
+          description: MCP server name already in use
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
-          description: ""
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/mcp-servers/{id}":
@@ -475,91 +659,118 @@ paths:
       tags:
       - mcp-servers
       summary: Gets one MCP server by id.
-      description: |-
-        # Errors
-        Returns [`ApiError`] when unauthenticated, not found, or the store fails.
       operationId: get_mcp_server
       parameters:
       - name: id
         in: path
+        description: MCP server UUID
         required: true
         schema:
           type: string
           format: uuid
       responses:
         "200":
-          description: ""
+          description: MCP server metadata
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/McpServerResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
-          description: ""
+          description: MCP server not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     delete:
       tags:
       - mcp-servers
       summary: Deletes one MCP server (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] on authorization, not-found, or store failure.
       operationId: delete_mcp_server
       parameters:
       - name: id
         in: path
+        description: MCP server UUID
         required: true
         schema:
           type: string
           format: uuid
       responses:
         "200":
-          description: ""
+          description: Deleted; provider-side revocation remains the admin's action
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeleteMcpServerResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: ""
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: ""
+          description: MCP server not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     patch:
       tags:
       - mcp-servers
       summary: Patches one MCP server (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] on authorization, validation, not-found, or store failure.
       operationId: patch_mcp_server
       parameters:
       - name: id
         in: path
+        description: MCP server UUID
         required: true
         schema:
           type: string
@@ -572,35 +783,74 @@ paths:
         required: true
       responses:
         "200":
-          description: ""
+          description: Updated MCP server
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/McpServerResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: ""
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: ""
+          description: MCP server not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: MCP server name already in use
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
-          description: ""
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/mcp-servers/{id}/clear-oauth":
@@ -608,42 +858,59 @@ paths:
       tags:
       - mcp-servers
       summary: Clears stored OAuth tokens for one MCP server (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] on authorization, not-found, or store failure.
       operationId: clear_mcp_oauth
       parameters:
       - name: id
         in: path
+        description: MCP server UUID
         required: true
         schema:
           type: string
           format: uuid
       responses:
         "200":
-          description: ""
+          description: Tokens cleared; provider-side revocation remains the admin's action
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClearMcpOAuthResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: ""
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: ""
+          description: MCP server not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/me:
@@ -655,16 +922,23 @@ paths:
       responses:
         "200":
           description: Authenticated caller identity
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/MeResponse"
         "401":
-          description: Missing or invalid session token
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/repositories:
@@ -679,31 +953,43 @@ paths:
         description: Maximum number of repositories to return (default 100).
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int32
           maximum: 500
           minimum: 1
       responses:
         "200":
           description: Repositories
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RepositoryListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "422":
           description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     post:
@@ -720,52 +1006,86 @@ paths:
       responses:
         "201":
           description: Registered repository
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RepositoryResponse"
         "400":
-          description: Malformed request
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Connection or default workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Already registered, access revoked, or workflow archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error or repository not accessible
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
         "503":
           description: GitHub unavailable or no App configured
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/repositories/{repository_id}":
@@ -785,22 +1105,36 @@ paths:
       responses:
         "200":
           description: Repository
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RepositoryResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Repository not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     delete:
@@ -819,24 +1153,43 @@ paths:
       responses:
         "204":
           description: Removed
-        "401":
-          description: Unauthorized
-          content:
-            application/problem+json:
+          headers:
+            X-Request-Id:
               schema:
-                $ref: "#/components/schemas/ProblemDetails"
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Repository not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     patch:
@@ -861,46 +1214,73 @@ paths:
       responses:
         "200":
           description: Updated repository
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RepositoryResponse"
         "400":
-          description: Malformed request
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Repository or default workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Default workflow is archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/runs:
@@ -908,11 +1288,6 @@ paths:
       tags:
       - runs
       summary: List recent workflow runs.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, or with the store-mapped
-        status (including `500` for storage failures) if listing runs fails.
       operationId: list_runs
       parameters:
       - name: limit
@@ -920,43 +1295,48 @@ paths:
         description: Maximum number of runs to return (1..=200, default 50).
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int32
           minimum: 0
       responses:
         "200":
           description: Workflow runs list
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "422":
           description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     post:
       tags:
       - runs
       summary: Submit a new workflow run idempotently under `(principal, Idempotency-Key)`.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
-        `422` if the request body fails domain validation, or the store-mapped status (including
-        `409` for an idempotency conflict/in-progress key and `500` for storage failures) if
-        creating the run fails.
       operationId: create_run
       parameters:
       - name: Idempotency-Key
@@ -974,38 +1354,59 @@ paths:
       responses:
         "200":
           description: Idempotent replay of an existing workflow run
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunResponse"
         "201":
           description: Workflow run created
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunResponse"
         "400":
           description: Bad request or missing Idempotency-Key
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Not permitted to run against this repository
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Referenced repository, saved workflow or revision not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
@@ -1015,28 +1416,37 @@ paths:
           headers:
             Retry-After:
               schema:
-                type:
-                - integer
-                - "null"
-                format: int64
-                minimum: 0
-              description: Seconds to wait when an identical idempotency key is still in progress
+                type: integer
+              description: Seconds to wait while the same idempotency key is still in progress
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "413":
-          description: Request body exceeds maximum size
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/runs/{run_id}":
@@ -1044,11 +1454,6 @@ paths:
       tags:
       - runs
       summary: Fetch a workflow run together with its tasks and latest approval gate.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `404` if the run is not found, or with the store-mapped status
-        (including `500` for storage failures) if the run, task, or approval lookup fails.
       operationId: get_run_detail
       parameters:
       - name: run_id
@@ -1061,22 +1466,36 @@ paths:
       responses:
         "200":
           description: Workflow run detail
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunDetailResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/runs/{run_id}/approvals/decision":
@@ -1089,13 +1508,6 @@ paths:
         one, the decision is refused with `409` and the current plan stays undecided.
 
         The reviewer identity is always derived from the authenticated Bearer principal.
-
-        # Errors
-
-        Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
-        `422` if the decision body cannot be converted, `404` if the run is not found, or the
-        store-mapped status (including `409` when the approval is not pending or the idempotency
-        key conflicts, and `500` for storage failures) if recording the decision fails.
       operationId: decide_approval
       parameters:
       - name: run_id
@@ -1120,26 +1532,48 @@ paths:
       responses:
         "200":
           description: Approval decision recorded
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApprovalResponse"
         "400":
           description: Bad request or missing Idempotency-Key
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
-          description: Unauthorized
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The run's creator cannot decide its approval
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
@@ -1147,22 +1581,37 @@ paths:
           headers:
             Retry-After:
               schema:
-                type:
-                - integer
-                - "null"
-                format: int64
-                minimum: 0
-              description: Seconds to wait when an identical idempotency key is still in progress
+                type: integer
+              description: Seconds to wait while the same idempotency key is still in progress
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/runs/{run_id}/artifacts":
@@ -1170,11 +1619,6 @@ paths:
       tags:
       - artifacts
       summary: List artifact metadata for a workflow run without loading binary bodies.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `404` if the run is not found, or with the store-mapped status
-        (including `500` for storage failures) if the run lookup or artifact listing fails.
       operationId: list_artifacts
       parameters:
       - name: run_id
@@ -1187,22 +1631,36 @@ paths:
       responses:
         "200":
           description: Artifact metadata summaries
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ArtifactListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/runs/{run_id}/artifacts/{artifact_id}":
@@ -1210,12 +1668,6 @@ paths:
       tags:
       - artifacts
       summary: Download raw artifact bytes for a workflow run.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `404` if the artifact is not found or belongs to a different
-        run than the path specifies, or with the store-mapped status (including `500` for storage
-        failures) if the artifact lookup fails.
       operationId: download_artifact
       parameters:
       - name: run_id
@@ -1236,10 +1688,18 @@ paths:
         "200":
           description: Raw artifact payload
           headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: Always `private, no-store`
             Content-Disposition:
               schema:
                 type: string
               description: Attachment disposition with sanitized filename
+            Content-Security-Policy:
+              schema:
+                type: string
+              description: Always `default-src 'none'; sandbox`
             ETag:
               schema:
                 type: string
@@ -1248,26 +1708,36 @@ paths:
               schema:
                 type: string
               description: Always `nosniff`
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/octet-stream:
               schema:
-                type: array
-                items:
-                  type: integer
-                  format: int32
-                  minimum: 0
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Artifact not found for this run
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/runs/{run_id}/events":
@@ -1275,12 +1745,6 @@ paths:
       tags:
       - runs
       summary: Fetch paginated append-only events for a workflow run.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `422` if `after_seq` is negative or `limit` is outside
-        `1..=500`, `404` if the run is not found, or the store-mapped status (including `500` for
-        storage failures) if the run lookup or event listing fails.
       operationId: list_events
       parameters:
       - name: run_id
@@ -1295,45 +1759,60 @@ paths:
         description: Return events with `seq > after_seq` (default 0).
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int64
       - name: limit
         in: query
         description: Maximum number of events per page (1..=500, default 100).
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int32
           minimum: 0
       responses:
         "200":
           description: Paginated run events
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/EventListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "422":
           description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/runs/{run_id}/plan":
@@ -1343,12 +1822,6 @@ paths:
       summary: >-
         Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for
         a run.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `404` if the run, its latest approval, or the plan artifact is
-        not found, or with the store-mapped status (including `500` for storage failures) if a
-        run, approval, or artifact lookup fails.
       operationId: get_plan
       parameters:
       - name: run_id
@@ -1361,22 +1834,36 @@ paths:
       responses:
         "200":
           description: Latest plan artifact and approval metadata
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PlanResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Workflow run or plan approval not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/runs/{run_id}/tasks/{task_id}/logs":
@@ -1384,11 +1871,6 @@ paths:
       tags:
       - artifacts
       summary: List downloadable log metadata for a task without loading raw payloads.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `404` if the run or task is not found in the caller's tenant,
-        or with the store-mapped status if storage lookups fail.
       operationId: list_task_logs
       parameters:
       - name: run_id
@@ -1408,22 +1890,36 @@ paths:
       responses:
         "200":
           description: Task log metadata list
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/TaskLogListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Run or task not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/runs/{run_id}/tasks/{task_id}/logs/{log_id}":
@@ -1433,11 +1929,6 @@ paths:
       summary: >-
         Download a raw task log (`input`, `output`, or artifact UUID), optionally
         paginated by byte offset and limit.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `422` if `limit` is outside `1..=1048576`, `404` if the run,
-        task, or log does not exist in the caller's tenant, or the store-mapped status on storage failure.
       operationId: download_task_log
       parameters:
       - name: run_id
@@ -1467,9 +1958,7 @@ paths:
           `limit`, the complete log is returned.
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int64
           minimum: 0
       - name: limit
@@ -1479,19 +1968,25 @@ paths:
           `offset` is set).
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int64
           minimum: 0
       responses:
         "200":
           description: Raw task log bytes (full or paginated slice)
           headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: Always `private, no-store`
             Content-Disposition:
               schema:
                 type: string
               description: Attachment disposition with sanitized filename
+            Content-Security-Policy:
+              schema:
+                type: string
+              description: Always `default-src 'none'; sandbox`
             ETag:
               schema:
                 type: string
@@ -1516,6 +2011,10 @@ paths:
                 format: int64
                 minimum: 0
               description: Starting byte offset of this response
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
             X-Total-Bytes:
               schema:
                 type: integer
@@ -1525,29 +2024,40 @@ paths:
           content:
             application/octet-stream:
               schema:
-                type: array
-                items:
-                  type: integer
-                  format: int32
-                  minimum: 0
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Run, task, or log not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "422":
           description: Invalid offset or limit query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/skills:
@@ -1555,33 +2065,33 @@ paths:
       tags:
       - skills
       summary: List the caller's tenant skills (name-ordered).
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated or on storage failure.
       operationId: list_skills
       responses:
         "200":
           description: Own tenant's skills
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SkillListResponse"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     post:
       tags:
       - skills
       summary: Create a skill from a raw `SKILL.md` document (tenant admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `409` on a name conflict, or `422` on validation failure.
       operationId: create_skill
       requestBody:
         content:
@@ -1592,34 +2102,62 @@ paths:
       responses:
         "201":
           description: Created skill
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SkillResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Skill name conflict
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/skills/{id}":
@@ -1627,10 +2165,6 @@ paths:
       tags:
       - skills
       summary: Fetch one skill in the caller's tenant.
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated or `404` for absent
-        or cross-tenant ids.
       operationId: get_skill
       parameters:
       - name: id
@@ -1643,22 +2177,36 @@ paths:
       responses:
         "200":
           description: Skill
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SkillResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Skill not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     delete:
@@ -1667,10 +2215,6 @@ paths:
       summary: |-
         Delete one skill in the caller's tenant (tenant admin only). Run
         snapshots that captured it keep their own copy.
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, or `404` for absent ids.
       operationId: delete_skill
       parameters:
       - name: id
@@ -1683,34 +2227,49 @@ paths:
       responses:
         "204":
           description: Skill deleted
-        "401":
-          description: Unauthorized
-          content:
-            application/json:
+          headers:
+            X-Request-Id:
               schema:
-                $ref: "#/components/schemas/ProblemDetails"
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Skill not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     patch:
       tags:
       - skills
       summary: Patch a skill's description and/or document (tenant admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `404` for absent ids, or `422` on validation failure.
       operationId: patch_skill
       parameters:
       - name: id
@@ -1729,112 +2288,164 @@ paths:
       responses:
         "200":
           description: Updated skill
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SkillResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Skill not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/tenants/{tenant_id}/membership-audit":
     get:
       tags:
       - identity
-      summary: |-
-        Admin-only: newest-first membership audit for the caller's tenant.
-        # Errors `404` cross-tenant; `403` non-admin; store-mapped otherwise.
+      summary: >-
+        List membership audit events of the caller's tenant, newest first (tenant admin
+        only).
       operationId: list_membership_audit
       parameters:
       - name: tenant_id
         in: path
+        description: Tenant UUID (must be the caller's tenant)
         required: true
         schema:
           type: string
           format: uuid
       - name: limit
         in: query
+        description: Maximum number of events to return (1..=200, default 50).
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int32
           minimum: 0
       responses:
         "200":
           description: Membership audit events
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 type: array
                 items:
                   $ref: "#/components/schemas/MembershipAuditEventResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: Requires tenant admin
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: Tenant not found
+          description: Not the caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "422":
           description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/tenants/{tenant_id}/memberships/{user_id}/revoke-sessions":
     post:
       tags:
       - identity
-      summary: |-
-        Admin-only: revoke every live session of a tenant member (re-sync lever).
-        # Errors `404` cross-tenant; `403` non-admin/self; store-mapped otherwise.
+      summary: Revoke every live session of a tenant member (tenant admin only).
       operationId: revoke_user_sessions
       parameters:
       - name: tenant_id
         in: path
+        description: Tenant UUID (must be the caller's tenant)
         required: true
         schema:
           type: string
           format: uuid
       - name: user_id
         in: path
+        description: User UUID of the member to sign out
         required: true
         schema:
           type: string
@@ -1842,28 +2453,47 @@ paths:
       responses:
         "200":
           description: Sessions revoked
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RevokeSessionsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: Requires tenant admin
+          description: Tenant admin role required, or the target is the caller
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: Tenant not found
+          description: Not the caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/workflows:
@@ -1871,11 +2501,6 @@ paths:
       tags:
       - workflows
       summary: List active (non-archived) saved workflows.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, or the store-mapped status if
-        listing fails.
       operationId: list_workflows
       parameters:
       - name: name
@@ -1883,50 +2508,54 @@ paths:
         description: Optional exact workflow name filter (matches active workflows only).
         required: false
         schema:
-          type:
-          - string
-          - "null"
+          type: string
       - name: limit
         in: query
         description: Maximum number of workflows to return (1..=200, default 50).
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int32
           minimum: 0
       responses:
         "200":
           description: Active workflows
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "422":
           description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     post:
       tags:
       - workflows
       summary: Create a new first-class workflow and its initial revision `1` idempotently.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `400` if `Idempotency-Key` is missing or invalid, `422` if the
-        workflow payload fails validation, `409` on active name or idempotency conflict, or the
-        store-mapped status on storage failure.
       operationId: create_workflow
       parameters:
       - name: Idempotency-Key
@@ -1944,46 +2573,86 @@ paths:
       responses:
         "200":
           description: Idempotent replay of an existing workflow
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowDetailResponse"
         "201":
           description: Workflow created
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowDetailResponse"
         "400":
           description: Bad request or missing Idempotency-Key
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
-          description: Unauthorized
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Active workflow name or idempotency conflict
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait while the same idempotency key is still in progress
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "413":
-          description: Request body too large
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   /v1/workflows/validate:
@@ -1991,11 +2660,6 @@ paths:
       tags:
       - workflows
       summary: Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `400` if `workflow_yaml` exceeds the maximum size, or `422` if
-        parsing, validation, or canonical hashing fails.
       operationId: validate_workflow
       requestBody:
         content:
@@ -2006,34 +2670,40 @@ paths:
       responses:
         "200":
           description: Workflow definition is valid
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ValidateWorkflowApiResponse"
         "400":
-          description: Malformed request body
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Missing or invalid Bearer token
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "413":
-          description: Request body too large
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Workflow DSL validation failed
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/workflows/{workflow_id}":
@@ -2041,11 +2711,6 @@ paths:
       tags:
       - workflows
       summary: Fetch a saved workflow and its latest revision (remains readable when archived).
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `404` if the workflow is not found, or the store-mapped status if the
-        lookup fails.
       operationId: get_workflow
       parameters:
       - name: workflow_id
@@ -2058,22 +2723,36 @@ paths:
       responses:
         "200":
           description: Workflow detail
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowDetailResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     delete:
@@ -2082,11 +2761,6 @@ paths:
       summary: >-
         Soft-delete (archive) a workflow. Idempotent; preserves revisions and run
         lineage.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `404` if the workflow is not found, or the store-mapped status if
-        archiving fails.
       operationId: delete_workflow
       parameters:
       - name: workflow_id
@@ -2099,29 +2773,49 @@ paths:
       responses:
         "204":
           description: Workflow archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     patch:
       tags:
       - workflows
       summary: Update mutable workflow metadata (`description` only; `name` is immutable).
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `422` if the payload fails validation, `404` if the workflow is not
-        found, `409` if the workflow is archived, or the store-mapped status on storage failure.
       operationId: update_workflow
       parameters:
       - name: workflow_id
@@ -2140,40 +2834,73 @@ paths:
       responses:
         "200":
           description: Workflow metadata updated
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowResponse"
         "400":
-          description: Malformed request body
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Workflow is archived
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/workflows/{workflow_id}/llm-providers":
@@ -2181,10 +2908,6 @@ paths:
       tags:
       - llm-providers
       summary: List a workflow's LLM bindings in the caller's tenant.
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `404` for absent or
-        cross-tenant workflows, or the store-mapped status on failure.
       operationId: list_workflow_llm_bindings
       parameters:
       - name: workflow_id
@@ -2197,33 +2920,42 @@ paths:
       responses:
         "200":
           description: Workflow LLM bindings
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowLlmBindingsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Workflow not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     put:
       tags:
       - llm-providers
       summary: Replace a workflow's whole LLM binding set (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `404` for absent ids, `409` on duplicate provider kinds, or
-        the store-mapped status on storage failure.
       operationId: replace_workflow_llm_bindings
       parameters:
       - name: workflow_id
@@ -2242,34 +2974,73 @@ paths:
       responses:
         "200":
           description: Replaced binding set
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowLlmBindingsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Workflow or connection not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Two connections of the same provider kind
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Too many connections
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/workflows/{workflow_id}/llm-providers/{llm_provider_id}":
@@ -2279,10 +3050,6 @@ paths:
       summary: |-
         Bind one connection to a workflow (admin only; supersedes any existing
         binding of the same kind on this workflow).
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `404` for absent ids, or the store-mapped status on storage failure.
       operationId: bind_workflow_llm_provider
       parameters:
       - name: workflow_id
@@ -2302,38 +3069,53 @@ paths:
       responses:
         "201":
           description: Binding created or updated
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LlmProviderBindingResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Workflow or connection not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     delete:
       tags:
       - llm-providers
       summary: Unbind one connection from a workflow (admin only, idempotent).
-      description: |-
-        # Errors
-        Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-        callers, `404` for absent workflows, or the store-mapped status.
       operationId: unbind_workflow_llm_provider
       parameters:
       - name: workflow_id
@@ -2353,24 +3135,43 @@ paths:
       responses:
         "204":
           description: Unbound (idempotent)
-        "401":
-          description: Unauthorized
-          content:
-            application/json:
+          headers:
+            X-Request-Id:
               schema:
-                $ref: "#/components/schemas/ProblemDetails"
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Workflow not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/workflows/{workflow_id}/mcp-servers":
@@ -2378,49 +3179,59 @@ paths:
       tags:
       - mcp-servers
       summary: Lists MCP servers bound to a workflow.
-      description: |-
-        # Errors
-        Returns [`ApiError`] when unauthenticated, not found, or the store fails.
       operationId: list_workflow_mcp_bindings
       parameters:
       - name: workflow_id
         in: path
+        description: Workflow UUID
         required: true
         schema:
           type: string
           format: uuid
       responses:
         "200":
-          description: ""
+          description: Workflow MCP bindings
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowMcpBindingsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
-          description: ""
+          description: Workflow not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     put:
       tags:
       - mcp-servers
       summary: Replaces all MCP bindings for a workflow (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] on authorization, validation, not-found, or store failure.
       operationId: replace_workflow_mcp_bindings
       parameters:
       - name: workflow_id
         in: path
+        description: Workflow UUID
         required: true
         schema:
           type: string
@@ -2433,35 +3244,63 @@ paths:
         required: true
       responses:
         "200":
-          description: ""
+          description: Replaced binding set
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowMcpBindingsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: ""
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: ""
+          description: Workflow or MCP server not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
-          description: ""
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/workflows/{workflow_id}/mcp-servers/{mcp_server_id}":
@@ -2469,19 +3308,18 @@ paths:
       tags:
       - mcp-servers
       summary: Binds one MCP server to a workflow (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] on authorization, validation, not-found, or store failure.
       operationId: bind_workflow_mcp_server
       parameters:
       - name: workflow_id
         in: path
+        description: Workflow UUID
         required: true
         schema:
           type: string
           format: uuid
       - name: mcp_server_id
         in: path
+        description: MCP server UUID
         required: true
         schema:
           type: string
@@ -2494,79 +3332,125 @@ paths:
         required: true
       responses:
         "201":
-          description: ""
+          description: Binding created or updated
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/McpBindingResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: ""
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: ""
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: ""
+          description: Workflow or MCP server not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
-          description: ""
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     delete:
       tags:
       - mcp-servers
       summary: Unbinds one MCP server from a workflow (admin only).
-      description: |-
-        # Errors
-        Returns [`ApiError`] on authorization, not-found, or store failure.
       operationId: unbind_workflow_mcp_server
       parameters:
       - name: workflow_id
         in: path
+        description: Workflow UUID
         required: true
         schema:
           type: string
           format: uuid
       - name: mcp_server_id
         in: path
+        description: MCP server UUID
         required: true
         schema:
           type: string
           format: uuid
       responses:
         "204":
-          description: Unbound
-        "401":
-          description: ""
-          content:
-            application/json:
+          description: Unbound (idempotent)
+          headers:
+            X-Request-Id:
               schema:
-                $ref: "#/components/schemas/ProblemDetails"
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          description: ""
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: ""
+          description: Workflow not found in caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/workflows/{workflow_id}/revisions":
@@ -2574,11 +3458,6 @@ paths:
       tags:
       - workflows
       summary: List revision summaries for a workflow in descending revision order.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, `404` if the workflow is not
-        found, or the store-mapped status if listing fails.
       operationId: list_workflow_revisions
       parameters:
       - name: workflow_id
@@ -2593,48 +3472,59 @@ paths:
         description: Maximum number of revisions to return (1..=200, default 50).
         required: false
         schema:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int32
           minimum: 0
       responses:
         "200":
           description: Workflow revisions
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowRevisionListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "422":
           description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
     post:
       tags:
       - workflows
       summary: Publish a new immutable revision of an active workflow idempotently.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `400` if `Idempotency-Key` is missing or invalid, `422` if the
-        revision payload fails validation, `404` if the workflow is not found, `409` on revision,
-        archive, or idempotency conflict, or the store-mapped status on storage failure.
       operationId: create_workflow_revision
       parameters:
       - name: workflow_id
@@ -2659,52 +3549,97 @@ paths:
       responses:
         "200":
           description: Idempotent replay of an existing revision
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowRevisionResponse"
         "201":
           description: Workflow revision created
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowRevisionResponse"
         "400":
           description: Bad request or missing Idempotency-Key
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
-          description: Unauthorized
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Revision conflict, workflow archived, or idempotency conflict
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait while the same idempotency key is still in progress
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "413":
-          description: Request body too large
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           description: Validation error or immutable workflow name mismatch
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
   "/v1/workflows/{workflow_id}/revisions/{revision}":
@@ -2712,11 +3647,6 @@ paths:
       tags:
       - workflows
       summary: Fetch a specific immutable workflow revision.
-      description: |-
-        # Errors
-
-        Returns [`ApiError`] with `404` if the workflow or revision is not found, or the store-mapped
-        status if the lookup fails.
       operationId: get_workflow_revision
       parameters:
       - name: workflow_id
@@ -2737,22 +3667,36 @@ paths:
       responses:
         "200":
           description: Workflow revision
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WorkflowRevisionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
+          $ref: "#/components/responses/Unauthorized"
         "404":
           description: Workflow or revision not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
 components:
@@ -3769,9 +4713,7 @@ components:
             type: string
             format: uuid
             maxLength: 64
-          description: |-
-            At most [`MAX_LLM_PROVIDER_IDS`] ids (unbounded lists are a
-            resource-exhaustion vector: one query + row per id).
+          description: Connection ids to bind, at most 64.
       additionalProperties: false
     ReplaceWorkflowMcpBindingsRequest:
       type: object
@@ -4591,6 +5533,92 @@ components:
           minimum: 0
         workflow_sha256:
           type: string
+  responses:
+    BadRequest:
+      description: Malformed path parameter, query string, or JSON body
+      headers:
+        X-Request-Id:
+          schema:
+            type: string
+          description: Request correlation id, echoed or generated
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    GatewayTimeout:
+      description: Request exceeded the server timeout
+      headers:
+        X-Request-Id:
+          schema:
+            type: string
+          description: Request correlation id, echoed or generated
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    InternalServerError:
+      description: Unexpected server or storage failure
+      headers:
+        X-Request-Id:
+          schema:
+            type: string
+          description: Request correlation id, echoed or generated
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    PayloadTooLarge:
+      description: Request body exceeds 256 KiB
+      headers:
+        X-Request-Id:
+          schema:
+            type: string
+          description: Request correlation id, echoed or generated
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    ServiceUnavailable:
+      description: Server is overloaded or the identity store is unavailable
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Seconds to wait when the server shed the request under load
+        X-Request-Id:
+          schema:
+            type: string
+          description: Request correlation id, echoed or generated
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    Unauthorized:
+      description: Missing, invalid, or expired Bearer session token
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+          description: Always `Bearer`
+        X-Request-Id:
+          schema:
+            type: string
+          description: Request correlation id, echoed or generated
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    UnsupportedMediaType:
+      description: Request body is not declared as `application/json`
+      headers:
+        X-Request-Id:
+          schema:
+            type: string
+          description: Request correlation id, echoed or generated
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
   securitySchemes:
     bearer:
       type: http

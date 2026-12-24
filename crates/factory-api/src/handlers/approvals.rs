@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
 use factory_core::model::ApprovalDecision;
@@ -8,15 +8,9 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::dto::{ApprovalResponse, DecideApprovalApiRequest, PlanResponse};
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, IdempotencyKeyHeader};
+use crate::handlers::{ApiJson, ApiPath, IdempotencyKeyHeader};
 
 /// Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for a run.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `404` if the run, its latest approval, or the plan artifact is
-/// not found, or with the store-mapped status (including `500` for storage failures) if a
-/// run, approval, or artifact lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/plan",
@@ -27,14 +21,13 @@ use crate::handlers::{ApiJson, IdempotencyKeyHeader};
     ),
     responses(
         (status = 200, description = "Latest plan artifact and approval metadata", body = PlanResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Workflow run or plan approval not found", body = ProblemDetails),
     )
 )]
 pub async fn get_plan(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(run_id): Path<Uuid>,
+    ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<PlanResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
     let _ = state.run_store.get_run(&auth, id).await?;
@@ -64,13 +57,6 @@ pub async fn get_plan(
 /// one, the decision is refused with `409` and the current plan stays undecided.
 ///
 /// The reviewer identity is always derived from the authenticated Bearer principal.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `400` if the `Idempotency-Key` header is missing or invalid,
-/// `422` if the decision body cannot be converted, `404` if the run is not found, or the
-/// store-mapped status (including `409` when the approval is not pending or the idempotency
-/// key conflicts, and `500` for storage failures) if recording the decision fails.
 #[utoipa::path(
     post,
     path = "/v1/runs/{run_id}/approvals/decision",
@@ -84,23 +70,16 @@ pub async fn get_plan(
     responses(
         (status = 200, description = "Approval decision recorded", body = ApprovalResponse),
         (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "The run's creator cannot decide its approval", body = ProblemDetails),
         (status = 404, description = "Workflow run not found", body = ProblemDetails),
-        (
-            status = 409,
-            description = "Approval is not pending, idempotency conflict, or request in progress",
-            body = ProblemDetails,
-            headers(
-                ("Retry-After" = Option<u64>, description = "Seconds to wait when an identical idempotency key is still in progress")
-            )
-        ),
+        (status = 409, description = "Approval is not pending, idempotency conflict, or request in progress", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails),
     )
 )]
 pub async fn decide_approval(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(run_id): Path<Uuid>,
+    ApiPath(run_id): ApiPath<Uuid>,
     IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<DecideApprovalApiRequest>,
 ) -> Result<Json<ApprovalResponse>, ApiError> {

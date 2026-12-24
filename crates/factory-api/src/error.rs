@@ -9,6 +9,9 @@ use utoipa::ToSchema;
 
 use crate::dto::ValidationError;
 
+/// Media type of every error body this API emits.
+pub(crate) const PROBLEM_JSON: &str = "application/problem+json";
+
 /// RFC 9457 Problem Details response body (`application/problem+json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ProblemDetails {
@@ -380,10 +383,9 @@ impl IntoResponse for ApiError {
 
         let body = serialize_problem_details(&problem);
         let mut response = (self.status, body).into_response();
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        );
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(PROBLEM_JSON));
 
         if let Some(secs) = self.retry_after_secs
             && let Ok(val) = HeaderValue::from_str(&secs.to_string())

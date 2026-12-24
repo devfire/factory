@@ -52,7 +52,7 @@ pub async fn readyz(State(state): State<ApiState>) -> Response {
 }
 
 /// Serves the generated `OpenAPI` 3.1.0 specification as YAML.
-#[utoipa::path(get, path = "/openapi.yaml", tag = "health", responses((status = 200, description = "OpenAPI YAML specification")))]
+#[utoipa::path(get, path = "/openapi.yaml", tag = "health", responses((status = 200, description = "OpenAPI YAML specification", body = String, content_type = "application/yaml")))]
 pub async fn openapi_yaml(Extension(yaml): Extension<OpenApiYaml>) -> Response {
     let mut response = (StatusCode::OK, (*yaml.0).clone()).into_response();
     response.headers_mut().insert(
@@ -63,7 +63,7 @@ pub async fn openapi_yaml(Extension(yaml): Extension<OpenApiYaml>) -> Response {
 }
 
 /// Serves the generated `OpenAPI` 3.1.0 specification as JSON.
-#[utoipa::path(get, path = "/openapi.json", tag = "health", responses((status = 200, description = "OpenAPI JSON specification")))]
+#[utoipa::path(get, path = "/openapi.json", tag = "health", responses((status = 200, description = "OpenAPI JSON specification", body = Object, content_type = "application/json")))]
 pub async fn openapi_json(Extension(json): Extension<OpenApiJson>) -> Response {
     let mut response = (StatusCode::OK, (*json.0).clone()).into_response();
     response.headers_mut().insert(

@@ -202,8 +202,7 @@ pub struct WorkflowLlmBindingsResponse {
 #[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceWorkflowLlmBindingsRequest {
-    /// At most [`MAX_LLM_PROVIDER_IDS`] ids (unbounded lists are a
-    /// resource-exhaustion vector: one query + row per id).
+    /// Connection ids to bind, at most 64.
     #[schema(value_type = Vec<Uuid>, max_length = 64)]
     pub llm_provider_ids: Vec<Uuid>,
 }

@@ -1,13 +1,13 @@
 use axum::Json;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, State};
 use factory_core::identity::AuthContext;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{MeResponse, MembershipAuditEventResponse, RevokeSessionsResponse};
-use crate::error::ApiError;
-use crate::handlers::validate_limit;
+use crate::error::{ApiError, ProblemDetails};
+use crate::handlers::{ApiPath, ApiQuery, validate_limit};
 
 /// Returns the caller's user/tenant/role for the Bearer CLI session.
 #[utoipa::path(
@@ -17,7 +17,6 @@ use crate::handlers::validate_limit;
     security(("bearer" = [])),
     responses(
         (status = 200, description = "Authenticated caller identity", body = MeResponse),
-        (status = 401, description = "Missing or invalid session token", body = crate::error::ProblemDetails),
     )
 )]
 pub async fn me(Extension(auth): Extension<AuthContext>) -> Json<MeResponse> {
@@ -26,7 +25,9 @@ pub async fn me(Extension(auth): Extension<AuthContext>) -> Json<MeResponse> {
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub struct MembershipAuditQuery {
+    /// Maximum number of events to return (1..=200, default 50).
     pub limit: Option<u32>,
 }
 fn own_tenant(auth: &AuthContext, tenant_id: Uuid) -> Result<(), ApiError> {
@@ -37,13 +38,24 @@ fn own_tenant(auth: &AuthContext, tenant_id: Uuid) -> Result<(), ApiError> {
         Err(ApiError::not_found("tenant not found"))
     }
 }
-/// Admin-only: revoke every live session of a tenant member (re-sync lever).
-/// # Errors `404` cross-tenant; `403` non-admin/self; store-mapped otherwise.
-#[utoipa::path(post, path = "/v1/tenants/{tenant_id}/memberships/{user_id}/revoke-sessions", tag = "identity", security(("bearer" = [])), params(("tenant_id" = Uuid, Path), ("user_id" = Uuid, Path)), responses((status = 200, description = "Sessions revoked", body = RevokeSessionsResponse), (status = 401, description = "Unauthorized", body = crate::error::ProblemDetails), (status = 403, description = "Requires tenant admin", body = crate::error::ProblemDetails), (status = 404, description = "Tenant not found", body = crate::error::ProblemDetails)))]
+/// Revoke every live session of a tenant member (tenant admin only).
+#[utoipa::path(
+    post, path = "/v1/tenants/{tenant_id}/memberships/{user_id}/revoke-sessions", tag = "identity",
+    security(("bearer" = [])),
+    params(
+        ("tenant_id" = Uuid, Path, description = "Tenant UUID (must be the caller's tenant)"),
+        ("user_id" = Uuid, Path, description = "User UUID of the member to sign out"),
+    ),
+    responses(
+        (status = 200, description = "Sessions revoked", body = RevokeSessionsResponse),
+        (status = 403, description = "Tenant admin role required, or the target is the caller", body = ProblemDetails),
+        (status = 404, description = "Not the caller's tenant", body = ProblemDetails),
+    )
+)]
 pub async fn revoke_user_sessions(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((tenant_id, user_id)): Path<(Uuid, Uuid)>,
+    ApiPath((tenant_id, user_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Json<RevokeSessionsResponse>, ApiError> {
     own_tenant(&auth, tenant_id)?;
     let revoked = state
@@ -52,14 +64,26 @@ pub async fn revoke_user_sessions(
         .await?;
     Ok(Json(RevokeSessionsResponse { revoked }))
 }
-/// Admin-only: newest-first membership audit for the caller's tenant.
-/// # Errors `404` cross-tenant; `403` non-admin; store-mapped otherwise.
-#[utoipa::path(get, path = "/v1/tenants/{tenant_id}/membership-audit", tag = "identity", security(("bearer" = [])), params(("tenant_id" = Uuid, Path), MembershipAuditQuery), responses((status = 200, description = "Membership audit events", body = Vec<MembershipAuditEventResponse>), (status = 401, description = "Unauthorized", body = crate::error::ProblemDetails), (status = 403, description = "Requires tenant admin", body = crate::error::ProblemDetails), (status = 404, description = "Tenant not found", body = crate::error::ProblemDetails), (status = 422, description = "Invalid query parameter", body = crate::error::ProblemDetails)))]
+/// List membership audit events of the caller's tenant, newest first (tenant admin only).
+#[utoipa::path(
+    get, path = "/v1/tenants/{tenant_id}/membership-audit", tag = "identity",
+    security(("bearer" = [])),
+    params(
+        ("tenant_id" = Uuid, Path, description = "Tenant UUID (must be the caller's tenant)"),
+        MembershipAuditQuery
+    ),
+    responses(
+        (status = 200, description = "Membership audit events", body = Vec<MembershipAuditEventResponse>),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Not the caller's tenant", body = ProblemDetails),
+        (status = 422, description = "Invalid query parameter", body = ProblemDetails),
+    )
+)]
 pub async fn list_membership_audit(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(tenant_id): Path<Uuid>,
-    Query(query): Query<MembershipAuditQuery>,
+    ApiPath(tenant_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<MembershipAuditQuery>,
 ) -> Result<Json<Vec<MembershipAuditEventResponse>>, ApiError> {
     own_tenant(&auth, tenant_id)?;
     let limit = validate_limit(query.limit, 50, 200)?;

@@ -1,5 +1,11 @@
+use utoipa::openapi::header::HeaderBuilder;
+use utoipa::openapi::path::Operation;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
-use utoipa::{Modify, OpenApi};
+use utoipa::openapi::{
+    Content, KnownFormat, ObjectBuilder, Ref, RefOr, Response, ResponseBuilder, Schema,
+    SchemaFormat, Type,
+};
+use utoipa::{Modify, OpenApi, PartialSchema, ToSchema};
 
 use crate::dto::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
@@ -26,7 +32,7 @@ use crate::dto::{
     RepositoryListResponse, RepositoryResponse, RunAccessDto, UpdateRepositoryRequest,
     WorkflowPolicyDto,
 };
-use crate::error::ProblemDetails;
+use crate::error::{PROBLEM_JSON, ProblemDetails};
 
 /// Adds the HTTP Bearer security scheme to the generated `OpenAPI` 3.1.0 document.
 pub struct SecurityAddon;
@@ -49,13 +55,205 @@ impl Modify for SecurityAddon {
     }
 }
 
-/// Code-first `OpenAPI` 3.1.0 specification for the Dark Software Factory control plane.
+/// Documents a raw download as `type: string, format: binary`.
+pub(crate) struct BinaryBody;
+
+impl PartialSchema for BinaryBody {
+    fn schema() -> RefOr<Schema> {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .format(Some(SchemaFormat::KnownFormat(KnownFormat::Binary)))
+            .into()
+    }
+}
+
+impl ToSchema for BinaryBody {}
+
+/// Which `/v1/*` operations a [`SharedResponse`] applies to.
+#[derive(Clone, Copy)]
+enum AppliesTo {
+    Every,
+    WithParametersOrBody,
+    WithBody,
+}
+
+/// An error that extractors or middleware return on behalf of every handler.
+struct SharedResponse {
+    status: &'static str,
+    name: &'static str,
+    description: &'static str,
+    applies_to: AppliesTo,
+}
+
+const SHARED_RESPONSES: [SharedResponse; 7] = [
+    SharedResponse {
+        status: "400",
+        name: "BadRequest",
+        description: "Malformed path parameter, query string, or JSON body",
+        applies_to: AppliesTo::WithParametersOrBody,
+    },
+    SharedResponse {
+        status: "401",
+        name: "Unauthorized",
+        description: "Missing, invalid, or expired Bearer session token",
+        applies_to: AppliesTo::Every,
+    },
+    SharedResponse {
+        status: "413",
+        name: "PayloadTooLarge",
+        description: "Request body exceeds 256 KiB",
+        applies_to: AppliesTo::WithBody,
+    },
+    SharedResponse {
+        status: "415",
+        name: "UnsupportedMediaType",
+        description: "Request body is not declared as `application/json`",
+        applies_to: AppliesTo::WithBody,
+    },
+    SharedResponse {
+        status: "500",
+        name: "InternalServerError",
+        description: "Unexpected server or storage failure",
+        applies_to: AppliesTo::Every,
+    },
+    SharedResponse {
+        status: "503",
+        name: "ServiceUnavailable",
+        description: "Server is overloaded or the identity store is unavailable",
+        applies_to: AppliesTo::Every,
+    },
+    SharedResponse {
+        status: "504",
+        name: "GatewayTimeout",
+        description: "Request exceeded the server timeout",
+        applies_to: AppliesTo::Every,
+    },
+];
+
+const LOAD_SHED_RETRY: &str = "Seconds to wait when the server shed the request under load";
+
+/// Documents what extractors, middleware and `ApiError` do to every response, so handler
+/// annotations list only their own outcomes and cannot drift from the shared behaviour.
+pub(crate) fn document_shared_responses(openapi: &mut utoipa::openapi::OpenApi) {
+    for (path, item) in &mut openapi.paths.paths {
+        let operations = [
+            &mut item.get,
+            &mut item.put,
+            &mut item.post,
+            &mut item.delete,
+            &mut item.patch,
+        ];
+        for operation in operations.into_iter().flatten() {
+            if path.starts_with("/v1/") {
+                add_shared_errors(operation);
+            }
+            for (status, response) in &mut operation.responses.responses {
+                if let RefOr::T(response) = response {
+                    complete_response(status, response);
+                }
+            }
+        }
+    }
+
+    let components = openapi.components.get_or_insert_with(Default::default);
+    for shared in &SHARED_RESPONSES {
+        let mut response = ResponseBuilder::new()
+            .description(shared.description)
+            .content(
+                PROBLEM_JSON,
+                Content::new(Some(Ref::from_schema_name(ProblemDetails::name()))),
+            )
+            .build();
+        complete_response(shared.status, &mut response);
+        if shared.status == "503" {
+            add_retry_after(&mut response, LOAD_SHED_RETRY);
+        }
+        components
+            .responses
+            .insert(shared.name.to_owned(), response.into());
+    }
+}
+
+/// Adds the shared errors the handler did not describe itself.
+fn add_shared_errors(operation: &mut Operation) {
+    let parameters = operation.parameters.as_deref().unwrap_or_default();
+    let has_body = operation.request_body.is_some();
+    let has_input = has_body || !parameters.is_empty();
+    let is_idempotent = parameters.iter().any(|p| p.name == "Idempotency-Key");
+
+    let responses = &mut operation.responses.responses;
+    if is_idempotent && let Some(RefOr::T(conflict)) = responses.get_mut("409") {
+        add_retry_after(
+            conflict,
+            "Seconds to wait while the same idempotency key is still in progress",
+        );
+    }
+    if let Some(RefOr::T(unavailable)) = responses.get_mut("503") {
+        add_retry_after(unavailable, LOAD_SHED_RETRY);
+    }
+    for shared in &SHARED_RESPONSES {
+        let applies = match shared.applies_to {
+            AppliesTo::Every => true,
+            AppliesTo::WithParametersOrBody => has_input,
+            AppliesTo::WithBody => has_body,
+        };
+        if applies {
+            responses
+                .entry(shared.status.to_owned())
+                .or_insert_with(|| Ref::from_response_name(shared.name).into());
+        }
+    }
+}
+
+/// Applies the problem media type and the headers the server sends with `status`.
+fn complete_response(status: &str, response: &mut Response) {
+    let problem = RefOr::Ref(Ref::from_schema_name(ProblemDetails::name()));
+    response.content = std::mem::take(&mut response.content)
+        .into_iter()
+        .map(|(media_type, content)| {
+            if content.schema.as_ref() == Some(&problem) {
+                (PROBLEM_JSON.to_owned(), content)
+            } else {
+                (media_type, content)
+            }
+        })
+        .collect();
+
+    let headers = &mut response.headers;
+    headers.insert(
+        "X-Request-Id".to_owned(),
+        HeaderBuilder::new()
+            .description(Some("Request correlation id, echoed or generated"))
+            .build(),
+    );
+    if status == "401" {
+        headers.insert(
+            "WWW-Authenticate".to_owned(),
+            HeaderBuilder::new()
+                .description(Some("Always `Bearer`"))
+                .build(),
+        );
+    }
+}
+
+fn add_retry_after(response: &mut Response, description: &str) {
+    response.headers.insert(
+        "Retry-After".to_owned(),
+        HeaderBuilder::new()
+            .schema(ObjectBuilder::new().schema_type(Type::Integer))
+            .description(Some(description))
+            .build(),
+    );
+}
+
+/// `OpenAPI` 3.1.0 specification for the Dark Software Factory control plane, generated from the
+/// handler annotations plus [`document_shared_responses`].
 #[derive(OpenApi)]
 #[openapi(
     info(
         title = "Dark Software Factory Control Plane API",
         version = "1.0.0",
-        description = "Versioned HTTP control plane for submitting workflow runs, inspecting status/events/artifacts, and resolving human-in-the-loop approval gates."
+        description = "Versioned HTTP control plane for Factory: saved workflows and their revisions, workflow runs with events, artifacts and task logs, plan approvals, GitHub App connections and repositories, skills, LLM providers, MCP servers, and tenant identity administration. Errors are RFC 9457 problem details."
     ),
     modifiers(&SecurityAddon),
     components(schemas(

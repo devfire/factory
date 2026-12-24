@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
@@ -9,13 +9,10 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::dto::{ArtifactListResponse, ArtifactSummaryResponse};
 use crate::error::{ApiError, ProblemDetails};
+use crate::handlers::ApiPath;
+use crate::openapi::BinaryBody;
 
 /// List artifact metadata for a workflow run without loading binary bodies.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `404` if the run is not found, or with the store-mapped status
-/// (including `500` for storage failures) if the run lookup or artifact listing fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/artifacts",
@@ -26,14 +23,13 @@ use crate::error::{ApiError, ProblemDetails};
     ),
     responses(
         (status = 200, description = "Artifact metadata summaries", body = ArtifactListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Workflow run not found", body = ProblemDetails),
     )
 )]
 pub async fn list_artifacts(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(run_id): Path<Uuid>,
+    ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<ArtifactListResponse>, ApiError> {
     let id = RunId::from_uuid(run_id);
     let _ = state.run_store.get_run(&auth, id).await?;
@@ -51,12 +47,6 @@ pub async fn list_artifacts(
 }
 
 /// Download raw artifact bytes for a workflow run.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `404` if the artifact is not found or belongs to a different
-/// run than the path specifies, or with the store-mapped status (including `500` for storage
-/// failures) if the artifact lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/artifacts/{artifact_id}",
@@ -71,21 +61,22 @@ pub async fn list_artifacts(
             status = 200,
             description = "Raw artifact payload",
             content_type = "application/octet-stream",
-            body = Vec<u8>,
+            body = inline(BinaryBody),
             headers(
                 ("ETag" = String, description = "SHA-256 content digest"),
                 ("X-Content-Type-Options" = String, description = "Always `nosniff`"),
+                ("Content-Security-Policy" = String, description = "Always `default-src 'none'; sandbox`"),
+                ("Cache-Control" = String, description = "Always `private, no-store`"),
                 ("Content-Disposition" = String, description = "Attachment disposition with sanitized filename")
             )
         ),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Artifact not found for this run", body = ProblemDetails),
     )
 )]
 pub async fn download_artifact(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((run_id, artifact_id)): Path<(Uuid, Uuid)>,
+    ApiPath((run_id, artifact_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
     let expected_run = RunId::from_uuid(run_id);
     let aid = ArtifactId::from_uuid(artifact_id);

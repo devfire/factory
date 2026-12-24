@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, State};
 use axum::response::Response;
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkflowId;
@@ -13,21 +13,19 @@ use crate::dto::{
     WorkflowRevisionListResponse, WorkflowRevisionResponse, WorkflowRevisionSummaryResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
+use crate::handlers::{
+    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
+};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub struct ListRevisionsQuery {
     /// Maximum number of revisions to return (1..=200, default 50).
     pub limit: Option<u32>,
 }
 
 /// List revision summaries for a workflow in descending revision order.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, `404` if the workflow is not
-/// found, or the store-mapped status if listing fails.
 #[utoipa::path(
     get,
     path = "/v1/workflows/{workflow_id}/revisions",
@@ -39,7 +37,6 @@ pub struct ListRevisionsQuery {
     ),
     responses(
         (status = 200, description = "Workflow revisions", body = WorkflowRevisionListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Workflow not found", body = ProblemDetails),
         (status = 422, description = "Invalid query parameter", body = ProblemDetails)
     )
@@ -47,8 +44,8 @@ pub struct ListRevisionsQuery {
 pub async fn list_workflow_revisions(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
-    Query(query): Query<ListRevisionsQuery>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ListRevisionsQuery>,
 ) -> Result<Json<WorkflowRevisionListResponse>, ApiError> {
     let limit = validate_limit(
         query.limit,
@@ -68,12 +65,6 @@ pub async fn list_workflow_revisions(
 }
 
 /// Publish a new immutable revision of an active workflow idempotently.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `400` if `Idempotency-Key` is missing or invalid, `422` if the
-/// revision payload fails validation, `404` if the workflow is not found, `409` on revision,
-/// archive, or idempotency conflict, or the store-mapped status on storage failure.
 #[utoipa::path(
     post,
     path = "/v1/workflows/{workflow_id}/revisions",
@@ -88,17 +79,16 @@ pub async fn list_workflow_revisions(
         (status = 201, description = "Workflow revision created", body = WorkflowRevisionResponse),
         (status = 200, description = "Idempotent replay of an existing revision", body = WorkflowRevisionResponse),
         (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Workflow not found", body = ProblemDetails),
         (status = 409, description = "Revision conflict, workflow archived, or idempotency conflict", body = ProblemDetails),
-        (status = 413, description = "Request body too large", body = ProblemDetails),
         (status = 422, description = "Validation error or immutable workflow name mismatch", body = ProblemDetails)
     )
 )]
 pub async fn create_workflow_revision(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
     IdempotencyKeyHeader(key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateWorkflowRevisionApiRequest>,
 ) -> Result<Response, ApiError> {
@@ -117,11 +107,6 @@ pub async fn create_workflow_revision(
 }
 
 /// Fetch a specific immutable workflow revision.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `404` if the workflow or revision is not found, or the store-mapped
-/// status if the lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/workflows/{workflow_id}/revisions/{revision}",
@@ -133,14 +118,13 @@ pub async fn create_workflow_revision(
     ),
     responses(
         (status = 200, description = "Workflow revision", body = WorkflowRevisionResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Workflow or revision not found", body = ProblemDetails)
     )
 )]
 pub async fn get_workflow_revision(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((workflow_id, revision)): Path<(Uuid, u32)>,
+    ApiPath((workflow_id, revision)): ApiPath<(Uuid, u32)>,
 ) -> Result<Json<WorkflowRevisionResponse>, ApiError> {
     let rev = state
         .workflow_store

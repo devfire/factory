@@ -4,7 +4,7 @@
 //! never leaves the store layer.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
@@ -18,19 +18,14 @@ use crate::dto::{
     WorkflowLlmBindingsResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::ApiJson;
+use crate::handlers::{ApiJson, ApiPath};
 
 /// List the caller's tenant LLM provider connections (metadata only).
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, or the store-mapped
-/// status on storage failure.
 #[utoipa::path(
     get, path = "/v1/llm-providers", tag = "llm-providers",
     security(("bearer" = [])),
     responses(
         (status = 200, description = "Own tenant's LLM provider connections (metadata only)", body = LlmProviderListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
     )
 )]
 pub async fn list_llm_providers(
@@ -44,24 +39,19 @@ pub async fn list_llm_providers(
 }
 
 /// Fetch one connection's metadata in the caller's tenant.
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `404` for absent or
-/// cross-tenant ids, or the store-mapped status on storage failure.
 #[utoipa::path(
     get, path = "/v1/llm-providers/{id}", tag = "llm-providers",
     security(("bearer" = [])),
     params(("id" = Uuid, Path, description = "LLM provider connection UUID")),
     responses(
         (status = 200, description = "Connection metadata", body = LlmProviderResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Connection not found in caller's tenant", body = ProblemDetails),
     )
 )]
 pub async fn get_llm_provider(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<LlmProviderResponse>, ApiError> {
     let conn = state
         .llm_provider_store
@@ -72,11 +62,6 @@ pub async fn get_llm_provider(
 }
 
 /// Update local policy fields of one connection (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `404` for absent ids, `422` on validation failure, or the
-/// store-mapped status on storage failure.
 #[utoipa::path(
     patch, path = "/v1/llm-providers/{id}", tag = "llm-providers",
     security(("bearer" = [])),
@@ -84,7 +69,6 @@ pub async fn get_llm_provider(
     request_body = PatchLlmProviderRequest,
     responses(
         (status = 200, description = "Updated connection metadata", body = LlmProviderResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Connection not found in caller's tenant", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails),
@@ -93,7 +77,7 @@ pub async fn get_llm_provider(
 pub async fn patch_llm_provider(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<PatchLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>, ApiError> {
     auth.require_admin("updating LLM provider connections")?;
@@ -179,17 +163,12 @@ pub async fn patch_llm_provider(
 
 /// Disconnect a connection (admin only); surfaces the provider-side
 /// revocation instruction.
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `404` for absent ids, or the store-mapped status on failure.
 #[utoipa::path(
     delete, path = "/v1/llm-providers/{id}", tag = "llm-providers",
     security(("bearer" = [])),
     params(("id" = Uuid, Path, description = "LLM provider connection UUID")),
     responses(
         (status = 200, description = "Disconnected; provider-side revocation remains the admin's action", body = DisconnectLlmProviderResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Connection not found in caller's tenant", body = ProblemDetails),
     )
@@ -197,7 +176,7 @@ pub async fn patch_llm_provider(
 pub async fn delete_llm_provider(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<DisconnectLlmProviderResponse>, ApiError> {
     auth.require_admin("disconnecting LLM provider connections")?;
     let existing = state
@@ -222,24 +201,19 @@ pub async fn delete_llm_provider(
 }
 
 /// List a workflow's LLM bindings in the caller's tenant.
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `404` for absent or
-/// cross-tenant workflows, or the store-mapped status on failure.
 #[utoipa::path(
     get, path = "/v1/workflows/{workflow_id}/llm-providers", tag = "llm-providers",
     security(("bearer" = [])),
     params(("workflow_id" = Uuid, Path, description = "Workflow UUID")),
     responses(
         (status = 200, description = "Workflow LLM bindings", body = WorkflowLlmBindingsResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Workflow not found in caller's tenant", body = ProblemDetails),
     )
 )]
 pub async fn list_workflow_llm_bindings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
 ) -> Result<Json<WorkflowLlmBindingsResponse>, ApiError> {
     let bindings = state
         .llm_provider_store
@@ -255,11 +229,6 @@ pub async fn list_workflow_llm_bindings(
 }
 
 /// Replace a workflow's whole LLM binding set (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `404` for absent ids, `409` on duplicate provider kinds, or
-/// the store-mapped status on storage failure.
 #[utoipa::path(
     put, path = "/v1/workflows/{workflow_id}/llm-providers", tag = "llm-providers",
     security(("bearer" = [])),
@@ -267,16 +236,16 @@ pub async fn list_workflow_llm_bindings(
     request_body = ReplaceWorkflowLlmBindingsRequest,
     responses(
         (status = 200, description = "Replaced binding set", body = WorkflowLlmBindingsResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Workflow or connection not found in caller's tenant", body = ProblemDetails),
         (status = 409, description = "Two connections of the same provider kind", body = ProblemDetails),
+        (status = 422, description = "Too many connections", body = ProblemDetails),
     )
 )]
 pub async fn replace_workflow_llm_bindings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<ReplaceWorkflowLlmBindingsRequest>,
 ) -> Result<Json<WorkflowLlmBindingsResponse>, ApiError> {
     auth.require_admin("binding LLM providers to workflows")?;
@@ -301,10 +270,6 @@ pub async fn replace_workflow_llm_bindings(
 
 /// Bind one connection to a workflow (admin only; supersedes any existing
 /// binding of the same kind on this workflow).
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `404` for absent ids, or the store-mapped status on storage failure.
 #[utoipa::path(
     post, path = "/v1/workflows/{workflow_id}/llm-providers/{llm_provider_id}", tag = "llm-providers",
     security(("bearer" = [])),
@@ -314,7 +279,6 @@ pub async fn replace_workflow_llm_bindings(
     ),
     responses(
         (status = 201, description = "Binding created or updated", body = LlmProviderBindingResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Workflow or connection not found in caller's tenant", body = ProblemDetails),
     )
@@ -322,7 +286,7 @@ pub async fn replace_workflow_llm_bindings(
 pub async fn bind_workflow_llm_provider(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((workflow_id, llm_provider_id)): Path<(Uuid, Uuid)>,
+    ApiPath((workflow_id, llm_provider_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
     auth.require_admin("binding LLM providers to workflows")?;
     let binding = state
@@ -337,10 +301,6 @@ pub async fn bind_workflow_llm_provider(
 }
 
 /// Unbind one connection from a workflow (admin only, idempotent).
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `404` for absent workflows, or the store-mapped status.
 #[utoipa::path(
     delete, path = "/v1/workflows/{workflow_id}/llm-providers/{llm_provider_id}", tag = "llm-providers",
     security(("bearer" = [])),
@@ -350,7 +310,6 @@ pub async fn bind_workflow_llm_provider(
     ),
     responses(
         (status = 204, description = "Unbound (idempotent)"),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Workflow not found in caller's tenant", body = ProblemDetails),
     )
@@ -358,7 +317,7 @@ pub async fn bind_workflow_llm_provider(
 pub async fn unbind_workflow_llm_provider(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((workflow_id, llm_provider_id)): Path<(Uuid, Uuid)>,
+    ApiPath((workflow_id, llm_provider_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
     auth.require_admin("unbinding LLM providers from workflows")?;
     state

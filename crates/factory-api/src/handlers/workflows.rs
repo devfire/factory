@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use factory_core::identity::AuthContext;
@@ -15,10 +15,13 @@ use crate::dto::{
     ValidateWorkflowApiResponse, WorkflowDetailResponse, WorkflowListResponse, WorkflowResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, IdempotencyKeyHeader, idempotent_json, validate_limit};
+use crate::handlers::{
+    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
+};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub struct ListWorkflowsQuery {
     /// Optional exact workflow name filter (matches active workflows only).
     pub name: Option<String>,
@@ -27,11 +30,6 @@ pub struct ListWorkflowsQuery {
 }
 
 /// Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `400` if `workflow_yaml` exceeds the maximum size, or `422` if
-/// parsing, validation, or canonical hashing fails.
 #[utoipa::path(
     post,
     path = "/v1/workflows/validate",
@@ -40,9 +38,6 @@ pub struct ListWorkflowsQuery {
     request_body = ValidateWorkflowApiRequest,
     responses(
         (status = 200, description = "Workflow definition is valid", body = ValidateWorkflowApiResponse),
-        (status = 400, description = "Malformed request body", body = ProblemDetails),
-        (status = 401, description = "Missing or invalid Bearer token", body = ProblemDetails),
-        (status = 413, description = "Request body too large", body = ProblemDetails),
         (status = 422, description = "Workflow DSL validation failed", body = ProblemDetails)
     )
 )]
@@ -55,7 +50,7 @@ pub async fn validate_workflow(
         ));
     }
     if payload.workflow_yaml.len() > MAX_WORKFLOW_YAML_BYTES {
-        return Err(ApiError::bad_request(format!(
+        return Err(ApiError::unprocessable(format!(
             "workflow_yaml exceeds max size of {MAX_WORKFLOW_YAML_BYTES} bytes"
         )));
     }
@@ -74,12 +69,6 @@ pub async fn validate_workflow(
 }
 
 /// Create a new first-class workflow and its initial revision `1` idempotently.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `400` if `Idempotency-Key` is missing or invalid, `422` if the
-/// workflow payload fails validation, `409` on active name or idempotency conflict, or the
-/// store-mapped status on storage failure.
 #[utoipa::path(
     post,
     path = "/v1/workflows",
@@ -93,9 +82,8 @@ pub async fn validate_workflow(
         (status = 201, description = "Workflow created", body = WorkflowDetailResponse),
         (status = 200, description = "Idempotent replay of an existing workflow", body = WorkflowDetailResponse),
         (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 409, description = "Active workflow name or idempotency conflict", body = ProblemDetails),
-        (status = 413, description = "Request body too large", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails)
     )
 )]
@@ -114,11 +102,6 @@ pub async fn create_workflow(
 }
 
 /// List active (non-archived) saved workflows.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `422` if `limit` is outside `1..=200`, or the store-mapped status if
-/// listing fails.
 #[utoipa::path(
     get,
     path = "/v1/workflows",
@@ -127,14 +110,13 @@ pub async fn create_workflow(
     params(ListWorkflowsQuery),
     responses(
         (status = 200, description = "Active workflows", body = WorkflowListResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 422, description = "Invalid query parameter", body = ProblemDetails)
     )
 )]
 pub async fn list_workflows(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Query(query): Query<ListWorkflowsQuery>,
+    ApiQuery(query): ApiQuery<ListWorkflowsQuery>,
 ) -> Result<Json<WorkflowListResponse>, ApiError> {
     let limit = validate_limit(
         query.limit,
@@ -154,11 +136,6 @@ pub async fn list_workflows(
 }
 
 /// Fetch a saved workflow and its latest revision (remains readable when archived).
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `404` if the workflow is not found, or the store-mapped status if the
-/// lookup fails.
 #[utoipa::path(
     get,
     path = "/v1/workflows/{workflow_id}",
@@ -167,14 +144,13 @@ pub async fn list_workflows(
     params(("workflow_id" = Uuid, Path, description = "Workflow UUID")),
     responses(
         (status = 200, description = "Workflow detail", body = WorkflowDetailResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Workflow not found", body = ProblemDetails)
     )
 )]
 pub async fn get_workflow(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
 ) -> Result<Json<WorkflowDetailResponse>, ApiError> {
     let detail = state
         .workflow_store
@@ -184,11 +160,6 @@ pub async fn get_workflow(
 }
 
 /// Update mutable workflow metadata (`description` only; `name` is immutable).
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `422` if the payload fails validation, `404` if the workflow is not
-/// found, `409` if the workflow is archived, or the store-mapped status on storage failure.
 #[utoipa::path(
     patch,
     path = "/v1/workflows/{workflow_id}",
@@ -198,8 +169,7 @@ pub async fn get_workflow(
     request_body = UpdateWorkflowMetadataApiRequest,
     responses(
         (status = 200, description = "Workflow metadata updated", body = WorkflowResponse),
-        (status = 400, description = "Malformed request body", body = ProblemDetails),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Workflow not found", body = ProblemDetails),
         (status = 409, description = "Workflow is archived", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails)
@@ -208,7 +178,7 @@ pub async fn get_workflow(
 pub async fn update_workflow(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<UpdateWorkflowMetadataApiRequest>,
 ) -> Result<Json<WorkflowResponse>, ApiError> {
     let domain_req = body.into_domain()?;
@@ -225,11 +195,6 @@ pub async fn update_workflow(
 }
 
 /// Soft-delete (archive) a workflow. Idempotent; preserves revisions and run lineage.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] with `404` if the workflow is not found, or the store-mapped status if
-/// archiving fails.
 #[utoipa::path(
     delete,
     path = "/v1/workflows/{workflow_id}",
@@ -238,14 +203,14 @@ pub async fn update_workflow(
     params(("workflow_id" = Uuid, Path, description = "Workflow UUID")),
     responses(
         (status = 204, description = "Workflow archived"),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Workflow not found", body = ProblemDetails)
     )
 )]
 pub async fn delete_workflow(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     state
         .workflow_store

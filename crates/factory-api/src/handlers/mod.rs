@@ -1,3 +1,7 @@
+// Handler rustdoc becomes the OpenAPI description; errors are the documented
+// `responses`, so a `# Errors` section would only leak into the spec.
+#![allow(clippy::missing_errors_doc)]
+
 pub mod approvals;
 pub mod artifacts;
 pub mod health;
@@ -14,7 +18,7 @@ pub mod workflows;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
@@ -42,7 +46,12 @@ where
             Err(rejection) => Err(match rejection {
                 JsonRejection::JsonDataError(e) => ApiError::unprocessable(e.body_text()),
                 JsonRejection::JsonSyntaxError(e) => ApiError::bad_request(e.body_text()),
-                JsonRejection::MissingJsonContentType(e) => ApiError::bad_request(e.body_text()),
+                JsonRejection::MissingJsonContentType(e) => ApiError::new(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "urn:factory:error:unsupported-media-type",
+                    "Unsupported Media Type",
+                    e.body_text(),
+                ),
                 JsonRejection::BytesRejection(e) => {
                     if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
                         ApiError::new(
@@ -57,6 +66,47 @@ where
                 }
                 other => ApiError::bad_request(other.body_text()),
             }),
+        }
+    }
+}
+
+/// Extracts path parameters and maps rejections into RFC 9457 `ProblemDetails`.
+pub struct ApiPath<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            // The route template and the handler disagree: a bug here, not a bad request.
+            Err(rejection) if rejection.status().is_server_error() => {
+                tracing::error!(error = %rejection, "path extractor does not match its route");
+                Err(ApiError::internal("an internal error occurred"))
+            }
+            Err(rejection) => Err(ApiError::bad_request(rejection.body_text())),
+        }
+    }
+}
+
+/// Extracts query parameters and maps rejections into RFC 9457 `ProblemDetails`.
+pub struct ApiQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(rejection) => Err(ApiError::bad_request(rejection.body_text())),
         }
     }
 }

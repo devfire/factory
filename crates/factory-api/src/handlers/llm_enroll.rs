@@ -6,7 +6,7 @@
 //! and are refused here.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use factory_core::identity::AuthContext;
 use factory_core::llm_provider::{LlmProviderKind, NewLlmProviderConnection};
 use uuid::Uuid;
@@ -14,17 +14,12 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::dto::{EnrollLlmProviderRequest, LlmProviderResponse, json_contains_nul};
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::ApiJson;
+use crate::handlers::{ApiJson, ApiPath};
 
 /// Enroll a federation connection (admin only): validates the kind's
 /// non-secret config and persists a secret-less connection row. `Bedrock`
 /// `config_json` (`role_arn`, `region`) — the Bedrock `external_id`
 /// is always Factory-generated here; a caller-supplied one is rejected.
-///
-/// # Errors
-/// Returns [`ApiError`] with `401` unauthenticated, `403` for non-admin
-/// callers, `404` for unknown kinds, `422` when the kind needs an
-/// interactive login or the config is invalid.
 #[utoipa::path(
     post, path = "/v1/llm-providers/{kind}/enroll", tag = "llm-providers",
     security(("bearer" = [])),
@@ -32,7 +27,6 @@ use crate::handlers::ApiJson;
     request_body = EnrollLlmProviderRequest,
     responses(
         (status = 200, description = "Enrolled connection metadata", body = LlmProviderResponse),
-        (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Unknown provider kind", body = ProblemDetails),
         (status = 422, description = "Config validation error", body = ProblemDetails),
@@ -41,7 +35,7 @@ use crate::handlers::ApiJson;
 pub async fn enroll_llm_provider(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(kind): Path<String>,
+    ApiPath(kind): ApiPath<String>,
     ApiJson(body): ApiJson<EnrollLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>, ApiError> {
     auth.require_admin("enrolling LLM provider connections")?;

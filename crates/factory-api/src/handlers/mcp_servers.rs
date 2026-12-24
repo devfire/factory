@@ -1,7 +1,7 @@
 //! `/v1/mcp-servers` + workflow MCP binding endpoints. Metadata only.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
@@ -15,16 +15,18 @@ use crate::dto::{
     ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::ApiJson;
+use crate::handlers::{ApiJson, ApiPath};
 
 const REVOKE: &str = "Factory cleared its stored copy only and did not call provider revocation; revoke the OAuth grant in the provider account if needed";
 
 /// Lists MCP servers visible to the authenticated caller.
-///
-/// # Errors
-/// Returns [`ApiError`] on authentication or store failure.
-#[utoipa::path(get, path = "/v1/mcp-servers", tag = "mcp-servers", security(("bearer" = [])),
-    responses((status = 200, body = McpServerListResponse), (status = 401, body = ProblemDetails)))]
+#[utoipa::path(
+    get, path = "/v1/mcp-servers", tag = "mcp-servers",
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "Own tenant's MCP servers (metadata only)", body = McpServerListResponse),
+    )
+)]
 pub async fn list_mcp_servers(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
@@ -36,12 +38,17 @@ pub async fn list_mcp_servers(
 }
 
 /// Creates an MCP server (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] on authorization, validation, conflict, or store failure.
-#[utoipa::path(post, path = "/v1/mcp-servers", tag = "mcp-servers", security(("bearer" = [])),
+#[utoipa::path(
+    post, path = "/v1/mcp-servers", tag = "mcp-servers",
+    security(("bearer" = [])),
     request_body = CreateMcpServerRequest,
-    responses((status = 201, body = McpServerResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 409, body = ProblemDetails), (status = 422, body = ProblemDetails)))]
+    responses(
+        (status = 201, description = "Created MCP server", body = McpServerResponse),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 409, description = "MCP server name already in use", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
+    )
+)]
 pub async fn create_mcp_server(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
@@ -57,15 +64,19 @@ pub async fn create_mcp_server(
 }
 
 /// Gets one MCP server by id.
-///
-/// # Errors
-/// Returns [`ApiError`] when unauthenticated, not found, or the store fails.
-#[utoipa::path(get, path = "/v1/mcp-servers/{id}", tag = "mcp-servers", security(("bearer" = [])),
-    params(("id" = Uuid, Path)), responses((status = 200, body = McpServerResponse), (status = 401, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
+#[utoipa::path(
+    get, path = "/v1/mcp-servers/{id}", tag = "mcp-servers",
+    security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "MCP server UUID")),
+    responses(
+        (status = 200, description = "MCP server metadata", body = McpServerResponse),
+        (status = 404, description = "MCP server not found in caller's tenant", body = ProblemDetails),
+    )
+)]
 pub async fn get_mcp_server(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<McpServerResponse>, ApiError> {
     let row = state
         .mcp_store
@@ -76,16 +87,23 @@ pub async fn get_mcp_server(
 }
 
 /// Patches one MCP server (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] on authorization, validation, not-found, or store failure.
-#[utoipa::path(patch, path = "/v1/mcp-servers/{id}", tag = "mcp-servers", security(("bearer" = [])),
-    params(("id" = Uuid, Path)), request_body = PatchMcpServerRequest,
-    responses((status = 200, body = McpServerResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails), (status = 422, body = ProblemDetails)))]
+#[utoipa::path(
+    patch, path = "/v1/mcp-servers/{id}", tag = "mcp-servers",
+    security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "MCP server UUID")),
+    request_body = PatchMcpServerRequest,
+    responses(
+        (status = 200, description = "Updated MCP server", body = McpServerResponse),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "MCP server not found in caller's tenant", body = ProblemDetails),
+        (status = 409, description = "MCP server name already in use", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
+    )
+)]
 pub async fn patch_mcp_server(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<PatchMcpServerRequest>,
 ) -> Result<Json<McpServerResponse>, ApiError> {
     auth.require_admin("updating MCP servers")?;
@@ -98,16 +116,20 @@ pub async fn patch_mcp_server(
 }
 
 /// Deletes one MCP server (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] on authorization, not-found, or store failure.
-#[utoipa::path(delete, path = "/v1/mcp-servers/{id}", tag = "mcp-servers", security(("bearer" = [])),
-    params(("id" = Uuid, Path)),
-    responses((status = 200, body = DeleteMcpServerResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
+#[utoipa::path(
+    delete, path = "/v1/mcp-servers/{id}", tag = "mcp-servers",
+    security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "MCP server UUID")),
+    responses(
+        (status = 200, description = "Deleted; provider-side revocation remains the admin's action", body = DeleteMcpServerResponse),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "MCP server not found in caller's tenant", body = ProblemDetails),
+    )
+)]
 pub async fn delete_mcp_server(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<DeleteMcpServerResponse>, ApiError> {
     auth.require_admin("deleting MCP servers")?;
     // Existence check gives 404 semantics matching delete_llm_provider.
@@ -127,16 +149,20 @@ pub async fn delete_mcp_server(
 }
 
 /// Clears stored OAuth tokens for one MCP server (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] on authorization, not-found, or store failure.
-#[utoipa::path(post, path = "/v1/mcp-servers/{id}/clear-oauth", tag = "mcp-servers", security(("bearer" = [])),
-    params(("id" = Uuid, Path)),
-    responses((status = 200, body = ClearMcpOAuthResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
+#[utoipa::path(
+    post, path = "/v1/mcp-servers/{id}/clear-oauth", tag = "mcp-servers",
+    security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "MCP server UUID")),
+    responses(
+        (status = 200, description = "Tokens cleared; provider-side revocation remains the admin's action", body = ClearMcpOAuthResponse),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "MCP server not found in caller's tenant", body = ProblemDetails),
+    )
+)]
 pub async fn clear_mcp_oauth(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
+    ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<ClearMcpOAuthResponse>, ApiError> {
     auth.require_admin("clearing MCP OAuth tokens")?;
     state
@@ -155,15 +181,19 @@ pub async fn clear_mcp_oauth(
 }
 
 /// Lists MCP servers bound to a workflow.
-///
-/// # Errors
-/// Returns [`ApiError`] when unauthenticated, not found, or the store fails.
-#[utoipa::path(get, path = "/v1/workflows/{workflow_id}/mcp-servers", tag = "mcp-servers", security(("bearer" = [])),
-    params(("workflow_id" = Uuid, Path)), responses((status = 200, body = WorkflowMcpBindingsResponse), (status = 401, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
+#[utoipa::path(
+    get, path = "/v1/workflows/{workflow_id}/mcp-servers", tag = "mcp-servers",
+    security(("bearer" = [])),
+    params(("workflow_id" = Uuid, Path, description = "Workflow UUID")),
+    responses(
+        (status = 200, description = "Workflow MCP bindings", body = WorkflowMcpBindingsResponse),
+        (status = 404, description = "Workflow not found in caller's tenant", body = ProblemDetails),
+    )
+)]
 pub async fn list_workflow_mcp_bindings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
 ) -> Result<Json<WorkflowMcpBindingsResponse>, ApiError> {
     let bindings = state
         .mcp_store
@@ -176,16 +206,22 @@ pub async fn list_workflow_mcp_bindings(
 }
 
 /// Replaces all MCP bindings for a workflow (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] on authorization, validation, not-found, or store failure.
-#[utoipa::path(put, path = "/v1/workflows/{workflow_id}/mcp-servers", tag = "mcp-servers", security(("bearer" = [])),
-    params(("workflow_id" = Uuid, Path)), request_body = ReplaceWorkflowMcpBindingsRequest,
-    responses((status = 200, body = WorkflowMcpBindingsResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails), (status = 422, body = ProblemDetails)))]
+#[utoipa::path(
+    put, path = "/v1/workflows/{workflow_id}/mcp-servers", tag = "mcp-servers",
+    security(("bearer" = [])),
+    params(("workflow_id" = Uuid, Path, description = "Workflow UUID")),
+    request_body = ReplaceWorkflowMcpBindingsRequest,
+    responses(
+        (status = 200, description = "Replaced binding set", body = WorkflowMcpBindingsResponse),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Workflow or MCP server not found in caller's tenant", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
+    )
+)]
 pub async fn replace_workflow_mcp_bindings(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path(workflow_id): Path<Uuid>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<ReplaceWorkflowMcpBindingsRequest>,
 ) -> Result<Json<WorkflowMcpBindingsResponse>, ApiError> {
     auth.require_admin("binding MCP servers to workflows")?;
@@ -202,22 +238,28 @@ pub async fn replace_workflow_mcp_bindings(
 }
 
 /// Binds one MCP server to a workflow (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] on authorization, validation, not-found, or store failure.
-#[utoipa::path(post, path = "/v1/workflows/{workflow_id}/mcp-servers/{mcp_server_id}", tag = "mcp-servers", security(("bearer" = [])),
-    params(("workflow_id" = Uuid, Path), ("mcp_server_id" = Uuid, Path)), request_body = BindMcpServerRequest,
-    responses((status = 201, body = McpBindingResponse), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails), (status = 422, body = ProblemDetails)))]
+#[utoipa::path(
+    post, path = "/v1/workflows/{workflow_id}/mcp-servers/{mcp_server_id}", tag = "mcp-servers",
+    security(("bearer" = [])),
+    params(
+        ("workflow_id" = Uuid, Path, description = "Workflow UUID"),
+        ("mcp_server_id" = Uuid, Path, description = "MCP server UUID"),
+    ),
+    request_body = BindMcpServerRequest,
+    responses(
+        (status = 201, description = "Binding created or updated", body = McpBindingResponse),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Workflow or MCP server not found in caller's tenant", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
+    )
+)]
 pub async fn bind_workflow_mcp_server(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((workflow_id, mcp_server_id)): Path<(Uuid, Uuid)>,
-    ApiJson(body): ApiJson<Option<BindMcpServerRequest>>,
+    ApiPath((workflow_id, mcp_server_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<BindMcpServerRequest>,
 ) -> Result<Response, ApiError> {
     auth.require_admin("binding MCP servers to workflows")?;
-    let body = body.unwrap_or(BindMcpServerRequest {
-        allowed_tools: None,
-    });
     body.validate()?;
     let binding = state
         .mcp_store
@@ -237,16 +279,23 @@ pub async fn bind_workflow_mcp_server(
 }
 
 /// Unbinds one MCP server from a workflow (admin only).
-///
-/// # Errors
-/// Returns [`ApiError`] on authorization, not-found, or store failure.
-#[utoipa::path(delete, path = "/v1/workflows/{workflow_id}/mcp-servers/{mcp_server_id}", tag = "mcp-servers", security(("bearer" = [])),
-    params(("workflow_id" = Uuid, Path), ("mcp_server_id" = Uuid, Path)),
-    responses((status = 204, description = "Unbound"), (status = 401, body = ProblemDetails), (status = 403, body = ProblemDetails), (status = 404, body = ProblemDetails)))]
+#[utoipa::path(
+    delete, path = "/v1/workflows/{workflow_id}/mcp-servers/{mcp_server_id}", tag = "mcp-servers",
+    security(("bearer" = [])),
+    params(
+        ("workflow_id" = Uuid, Path, description = "Workflow UUID"),
+        ("mcp_server_id" = Uuid, Path, description = "MCP server UUID"),
+    ),
+    responses(
+        (status = 204, description = "Unbound (idempotent)"),
+        (status = 403, description = "Tenant admin role required", body = ProblemDetails),
+        (status = 404, description = "Workflow not found in caller's tenant", body = ProblemDetails),
+    )
+)]
 pub async fn unbind_workflow_mcp_server(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    Path((workflow_id, mcp_server_id)): Path<(Uuid, Uuid)>,
+    ApiPath((workflow_id, mcp_server_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
     auth.require_admin("unbinding MCP servers from workflows")?;
     state
