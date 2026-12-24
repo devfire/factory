@@ -19,9 +19,11 @@ impl QueueStatsStore for PgStore {
                 "SELECT COUNT(*), MIN(updated_at), \
                      (SELECT COUNT(*) FROM workflow_tasks \
                       WHERE status = 'running' AND lease_expires_at > NOW()) \
-                 FROM workflow_tasks \
+                 FROM workflow_tasks t \
                  WHERE status = 'ready' \
-                   AND (quarantined_until IS NULL OR quarantined_until <= $1)",
+                   AND (quarantined_until IS NULL OR quarantined_until <= $1) \
+                   AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
+                               AND r.status IN ('pending', 'running', 'waiting_approval'))",
             )
             .bind(now)
             .fetch_one(&self.pool)

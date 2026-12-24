@@ -397,7 +397,11 @@ async fn enter_approval_wait_tx(
     .await
     .map_err(map_sqlx_err)?;
 
-    set_run_status_tx(tx, run_id, &RunStatus::WaitingApproval { approval_id }, now).await?;
+    if !set_run_status_tx(tx, run_id, &RunStatus::WaitingApproval { approval_id }, now).await? {
+        return Err(StoreError::InvalidTransition {
+            reason: format!("run {run_id} already finished"),
+        });
+    }
 
     push_event_tx(
         tx,
@@ -423,7 +427,9 @@ async fn finish_run_tx(
     status: &RunStatus,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    set_run_status_tx(tx, run_id, status, now).await?;
+    if !set_run_status_tx(tx, run_id, status, now).await? {
+        return Ok(());
+    }
 
     push_event_tx(
         tx,

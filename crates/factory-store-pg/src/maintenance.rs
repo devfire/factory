@@ -242,8 +242,10 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut due = sqlx::query_as::<_, DueTaskRow>(
-            "SELECT id, run_id FROM workflow_tasks \
+            "SELECT id, run_id FROM workflow_tasks t \
              WHERE status = 'retry_scheduled' AND next_run_at <= $1 \
+               AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
+                           AND r.status IN ('pending', 'running', 'waiting_approval')) \
              ORDER BY next_run_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
         )
         .bind(now)

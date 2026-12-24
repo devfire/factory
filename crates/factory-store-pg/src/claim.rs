@@ -66,9 +66,11 @@ impl PgStore {
 
         // Fetched untyped so the ids survive a row that fails to decode.
         let maybe_row = sqlx::query(
-            "SELECT * FROM workflow_tasks \
+            "SELECT * FROM workflow_tasks t \
              WHERE status = 'ready' \
                AND (quarantined_until IS NULL OR quarantined_until <= $1) \
+               AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
+                           AND r.status IN ('pending', 'running', 'waiting_approval')) \
              ORDER BY created_at ASC, id ASC \
              FOR UPDATE SKIP LOCKED \
              LIMIT 1",

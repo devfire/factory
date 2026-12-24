@@ -363,17 +363,21 @@ pub(crate) async fn insert_workflow_task_tx(
     Ok(())
 }
 
+/// Sets the status of a run that is still active.
+///
+/// Terminal statuses are final: returns `false` and changes nothing when the
+/// run already has one.
 pub(crate) async fn set_run_status_tx(
     tx: &mut Transaction<'_, Postgres>,
     run_id: RunId,
     status: &RunStatus,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let (status_str, detail_json) = encode_run_status(status);
-    sqlx::query(
+    let res = sqlx::query(
         "UPDATE workflow_runs \
          SET status = $1, status_detail_json = $2, updated_at = $3 \
-         WHERE id = $4",
+         WHERE id = $4 AND status IN ('pending', 'running', 'waiting_approval')",
     )
     .bind(status_str)
     .bind(detail_json)
@@ -382,7 +386,7 @@ pub(crate) async fn set_run_status_tx(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-    Ok(())
+    Ok(res.rows_affected() > 0)
 }
 
 /// Deletes up to `limit` (clamped to `1..=500`) expired rows from `table` keyed by `pk_col`.

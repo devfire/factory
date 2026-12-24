@@ -128,7 +128,8 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
-    /// Atomically transitions a fenced running task to `RetryScheduled` with `next_run_at`.
+    /// Atomically transitions a fenced running task to `RetryScheduled` with `next_run_at`,
+    /// or fails the task and its run when the run budget is already spent.
     async fn schedule_retry_fenced(
         &self,
         retry: ScheduleRetryTransition,

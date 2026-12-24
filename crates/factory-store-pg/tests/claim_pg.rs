@@ -2,20 +2,19 @@
 
 use chrono::{TimeZone, Utc};
 use factory_core::ids::{IdempotencyKey, WorkerId};
-use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{RunControlStore, RunWorkerStore};
+use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource, TaskStatus};
+use factory_core::ports::{
+    LeaseFence, QueueStatsStore, RunControlStore, RunQueryStore, RunWorkerStore,
+    ScheduleRetryTransition,
+};
 use factory_store_pg::PgStore;
 use sqlx::PgPool;
 use std::time::Duration;
 
 mod common;
 
-#[sqlx::test(migrations = "./migrations")]
-async fn pg_undecodable_oldest_task_is_quarantined_and_next_is_claimed(pool: PgPool) {
-    let store = PgStore::new(pool);
-    let auth = common::test_auth(&store).await;
-    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
-    let request = CreateRunRequest {
+fn request(limits: RunLimits) -> CreateRunRequest {
+    CreateRunRequest {
         workflow: RunWorkflowSource::Inline {
             workflow_name: "walking-skeleton".to_owned(),
             workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
@@ -27,10 +26,84 @@ async fn pg_undecodable_oldest_task_is_quarantined_and_next_is_claimed(pool: PgP
         .unwrap(),
         prompt: "Build feature".to_owned(),
         verify_command: vec!["true".to_owned()],
-        limits: RunLimits::default(),
+        limits,
         llm_provider_ids: vec![],
         mcp_server_ids: vec![],
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_over_budget_retry_leaves_nothing_to_claim(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let auth = common::test_auth(&store).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let limits = RunLimits::builder().max_active_seconds(5).build().unwrap();
+    let run_id = store
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("over-budget").unwrap(),
+            &request(limits),
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let worker = WorkerId::parse("w1").unwrap();
+    let lease = Duration::from_secs(60);
+    let claimed = store
+        .claim_next_task(&worker, lease, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let retry = ScheduleRetryTransition {
+        fence: LeaseFence {
+            run_id,
+            task_id: claimed.task.id,
+            lease_owner: worker.clone(),
+            lease_epoch: claimed.lease_epoch,
+        },
+        next_run_at: now,
+        error_code: "HarnessError".to_owned(),
+        message: "boom".to_owned().into(),
+        artifacts: Vec::new(),
+        active_seconds_delta: 5,
     };
+    store.schedule_retry_fenced(retry, now).await.unwrap();
+    let tasks = store.list_tasks(&auth, run_id).await.unwrap();
+    assert_eq!(tasks[0].status, TaskStatus::Failed);
+
+    // Rows left behind by older versions must stay out of the queue too.
+    for status in ["retry_scheduled", "ready"] {
+        sqlx::query("UPDATE workflow_tasks SET status = $1, next_run_at = $2")
+            .bind(status)
+            .bind(now)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let report = store.sweep_maintenance(now, 50).await.unwrap();
+        assert_eq!(report.promoted_retries, 0);
+        assert_eq!(store.queue_stats(now).await.unwrap().ready_tasks, 0);
+        let next = store.claim_next_task(&worker, lease, now).await.unwrap();
+        assert!(next.is_none());
+    }
+
+    let completed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM run_events WHERE run_id = $1 AND event_type = 'RunCompleted'",
+    )
+    .bind(run_id.as_uuid())
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(completed, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_undecodable_oldest_task_is_quarantined_and_next_is_claimed(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let auth = common::test_auth(&store).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let request = request(RunLimits::default());
     let mut runs = Vec::new();
     for (offset, key) in [(0, "bad"), (1, "good")] {
         let key = IdempotencyKey::parse(key).unwrap();
