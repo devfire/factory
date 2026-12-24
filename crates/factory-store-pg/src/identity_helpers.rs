@@ -1,8 +1,13 @@
 //! Shared row types and transactional helpers for the identity store.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::identity::{NewSession, SessionKind, TenantMembershipInfo, TenantRole};
+use factory_core::identity::{
+    ExternalIdentity, GroupSync, NewSession, SessionKind, SyncOutcome, TenantMembershipInfo,
+    TenantRole,
+};
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -295,6 +300,107 @@ pub(crate) async fn revoke_and_prune_stale_group_memberships(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+/// Upserts the user, personal tenant and group memberships for a login and
+/// records the membership changes. Caller holds a transaction.
+pub(crate) async fn sync_login_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    provider: &str,
+    identity: &ExternalIdentity,
+    groups: &[GroupSync],
+    now: DateTime<Utc>,
+) -> Result<SyncOutcome, StoreError> {
+    let user_id =
+        ensure_identity(tx, provider, &identity.subject, Some(&identity.login), now).await?;
+
+    // Pre-sync snapshot for the membership audit diff (below).
+    let before_rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT tenant_id, role FROM tenant_memberships WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
+    let mut before: HashMap<Uuid, TenantRole> = HashMap::new();
+    for (tenant_id, raw) in before_rows {
+        before.insert(tenant_id, parse_role(&raw)?);
+    }
+
+    // Personal tenant (owner membership).
+    let personal_slug = format!("{provider}-user-{}", identity.subject);
+    let personal_tenant_id =
+        ensure_tenant(tx, &personal_slug, &identity.login, "personal", None, None).await?;
+    upsert_membership(tx, personal_tenant_id, user_id, TenantRole::Owner, now).await?;
+
+    // Remove stale group memberships for this provider (tenant rows stay).
+    let wanted: Vec<&str> = groups
+        .iter()
+        .map(|g| g.external_group_id.as_str())
+        .collect();
+    revoke_and_prune_stale_group_memberships(tx, provider, user_id, &wanted, now).await?;
+
+    for group in groups {
+        let slug = format!("{provider}-org-{}", group.external_group_id);
+        let tenant_id = ensure_tenant(
+            tx,
+            &slug,
+            &group.name,
+            "group",
+            Some(provider),
+            Some(&group.external_group_id),
+        )
+        .await?;
+        upsert_membership(tx, tenant_id, user_id, group.role, now).await?;
+    }
+
+    let rows = sqlx::query_as::<_, MembershipRow>(&format!(
+        "SELECT m.tenant_id, t.slug, t.display_name, t.kind, m.role \
+             FROM tenant_memberships m JOIN tenants t ON t.id = m.tenant_id \
+             WHERE m.user_id = $1 {MEMBERSHIP_ORDER}"
+    ))
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    let memberships: Vec<TenantMembershipInfo> = rows
+        .into_iter()
+        .map(TenantMembershipInfo::try_from)
+        .collect::<Result<_, _>>()?;
+
+    let after: HashMap<Uuid, TenantRole> =
+        memberships.iter().map(|m| (m.tenant_id, m.role)).collect();
+    for (tenant_id, event, role) in factory_core::identity::membership_audit_diff(&before, &after) {
+        insert_membership_audit(tx, tenant_id, Some(user_id), user_id, event, role, now).await?;
+    }
+
+    Ok(SyncOutcome {
+        user_id,
+        personal_tenant_id,
+        memberships,
+    })
+}
+
+/// Ends all access obtained with a user's previous credential: live
+/// sessions in every tenant and approved device codes that have not been
+/// redeemed yet. Device codes go first: that waits for a poll already
+/// redeeming one, so the session it creates is revoked too.
+pub(crate) async fn revoke_all_user_access(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sqlx::query("DELETE FROM oauth_device_codes WHERE user_id = $1 AND consumed_at IS NULL")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    sqlx::query("UPDATE sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL")
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
     Ok(())
 }
 

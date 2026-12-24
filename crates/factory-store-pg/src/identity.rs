@@ -1,8 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use factory_core::error::StoreError;
-use std::collections::HashMap;
-
 use factory_core::identity::{
     AuthContext, ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync,
     IdentityStore, MembershipAuditEvent, NewAuthRequest, NewDeviceCode, NewSession,
@@ -18,8 +16,8 @@ use crate::db::{map_sqlx_err, purge_expired_rows};
 
 use crate::identity_helpers::{
     DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, ResolvedRow, backend, ensure_identity,
-    ensure_tenant, insert_membership_audit, insert_session, parse_kind, parse_role,
-    revoke_and_prune_stale_group_memberships, upsert_membership,
+    insert_membership_audit, insert_session, parse_kind, parse_role, revoke_all_user_access,
+    sync_login_in_tx, upsert_membership,
 };
 
 #[async_trait]
@@ -32,91 +30,9 @@ impl IdentityStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<SyncOutcome, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-
-        let user_id = ensure_identity(
-            &mut tx,
-            provider,
-            &identity.subject,
-            Some(&identity.login),
-            now,
-        )
-        .await?;
-
-        // Pre-sync snapshot for the membership audit diff (below).
-        let before_rows: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT tenant_id, role FROM tenant_memberships WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
-        let mut before: HashMap<Uuid, TenantRole> = HashMap::new();
-        for (tenant_id, raw) in before_rows {
-            before.insert(tenant_id, parse_role(&raw)?);
-        }
-
-        // Personal tenant (owner membership).
-        let personal_slug = format!("{provider}-user-{}", identity.subject);
-        let personal_tenant_id = ensure_tenant(
-            &mut tx,
-            &personal_slug,
-            &identity.login,
-            "personal",
-            None,
-            None,
-        )
-        .await?;
-        upsert_membership(&mut tx, personal_tenant_id, user_id, TenantRole::Owner, now).await?;
-
-        // Remove stale group memberships for this provider (tenant rows stay).
-        let wanted: Vec<&str> = groups
-            .iter()
-            .map(|g| g.external_group_id.as_str())
-            .collect();
-        revoke_and_prune_stale_group_memberships(&mut tx, provider, user_id, &wanted, now).await?;
-
-        for group in groups {
-            let slug = format!("{provider}-org-{}", group.external_group_id);
-            let tenant_id = ensure_tenant(
-                &mut tx,
-                &slug,
-                &group.name,
-                "group",
-                Some(provider),
-                Some(&group.external_group_id),
-            )
-            .await?;
-            upsert_membership(&mut tx, tenant_id, user_id, group.role, now).await?;
-        }
-
-        let rows = sqlx::query_as::<_, MembershipRow>(&format!(
-            "SELECT m.tenant_id, t.slug, t.display_name, t.kind, m.role \
-                 FROM tenant_memberships m JOIN tenants t ON t.id = m.tenant_id \
-                 WHERE m.user_id = $1 {MEMBERSHIP_ORDER}"
-        ))
-        .bind(user_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        let memberships: Vec<TenantMembershipInfo> = rows
-            .into_iter()
-            .map(TenantMembershipInfo::try_from)
-            .collect::<Result<_, _>>()?;
-
-        let after: HashMap<Uuid, TenantRole> =
-            memberships.iter().map(|m| (m.tenant_id, m.role)).collect();
-        for (tenant_id, event, role) in
-            factory_core::identity::membership_audit_diff(&before, &after)
-        {
-            insert_membership_audit(&mut tx, tenant_id, Some(user_id), user_id, event, role, now)
-                .await?;
-        }
-
+        let outcome = sync_login_in_tx(&mut tx, provider, identity, groups, now).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(SyncOutcome {
-            user_id,
-            personal_tenant_id,
-            memberships,
-        })
+        Ok(outcome)
     }
 
     async fn resolve_session(
@@ -571,18 +487,19 @@ impl IdentityStore for PgStore {
         password_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<SyncOutcome, StoreError> {
-        let outcome = self
-            .sync_login(
-                "local",
-                &ExternalIdentity {
-                    subject: username.to_owned(),
-                    login: username.to_owned(),
-                    email: None,
-                },
-                &[],
-                now,
-            )
-            .await?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let outcome = sync_login_in_tx(
+            &mut tx,
+            "local",
+            &ExternalIdentity {
+                subject: username.to_owned(),
+                login: username.to_owned(),
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO local_credentials (user_id, username, password_hash, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $4) \
@@ -593,9 +510,11 @@ impl IdentityStore for PgStore {
         .bind(username)
         .bind(password_hash)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        revoke_all_user_access(&mut tx, outcome.user_id, now).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(outcome)
     }
 

@@ -79,7 +79,7 @@ Worried about a quantum AI computer and prefer your own password (or a different
 
 Set `FACTORY_LOCAL_PASSWORD` / `FACTORY_LOCAL_USERNAME` in your shell before `docker compose up`.
 
-NOTE: changing the password later resets it.
+NOTE: changing the password later resets it and signs out every existing session of that user.
 
 To authenticate the CLI from inside the container:
 

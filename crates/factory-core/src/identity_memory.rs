@@ -666,6 +666,16 @@ impl IdentityStore for InMemoryIdentityStore {
             username.to_owned(),
             (outcome.user_id, password_hash.to_owned()),
         );
+        inner
+            .device_codes
+            .retain(|_, d| d.user_id != Some(outcome.user_id) || d.consumed_at.is_some());
+        for rec in inner
+            .sessions
+            .values_mut()
+            .filter(|r| r.user_id == outcome.user_id && r.revoked_at.is_none())
+        {
+            rec.revoked_at = Some(now);
+        }
         Ok(outcome)
     }
 

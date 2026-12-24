@@ -463,6 +463,10 @@ pub trait IdentityStore: Send + Sync + 'static {
     /// credential. `username` must already be normalized
     /// ([`crate::local_auth::normalize_username`]). Used by startup
     /// provisioning and by password resets via re-provisioning.
+    ///
+    /// Atomic, and always treated as a password change: it revokes all of
+    /// the user's sessions and unredeemed device approvals, so callers must
+    /// not store an unchanged password again.
     async fn upsert_local_user(
         &self,
         username: &str,

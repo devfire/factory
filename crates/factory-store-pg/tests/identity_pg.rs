@@ -446,3 +446,62 @@ async fn pg_phase3_audit_revoke_and_workflow_admin_gate(pool: PgPool) {
         1
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_local_password_change_revokes_previous_access(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let now = now();
+    let user = store
+        .upsert_local_user("admin", "old-hash", now)
+        .await
+        .unwrap();
+    let session = |token: &[u8]| NewSession {
+        token_sha256: Sha256Hex::digest_bytes(token),
+        user_id: user.user_id,
+        tenant_id: user.personal_tenant_id,
+        kind: SessionKind::Cli,
+        expires_at: now + Duration::hours(12),
+        created_at: now,
+    };
+    let old = session(b"old-session");
+    store.create_session(&old).await.unwrap();
+    // Approved under the old password, but not redeemed yet.
+    let device_hash = Sha256Hex::digest_bytes(b"device-code");
+    store
+        .create_device_code(&NewDeviceCode {
+            device_code_sha256: device_hash.clone(),
+            user_code: "ABCD2345".to_owned(),
+            interval_secs: 5,
+            next_poll_at: now,
+            expires_at: now + Duration::minutes(10),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .authorize_device_code("ABCD2345", user.user_id, user.personal_tenant_id, now)
+            .await
+            .unwrap()
+    );
+
+    store
+        .upsert_local_user("admin", "new-hash", now)
+        .await
+        .unwrap();
+
+    assert!(
+        store
+            .resolve_session(&old.token_sha256, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .poll_device_code(&device_hash, &session(b"device-session"), now)
+            .await
+            .unwrap(),
+        DevicePoll::Unknown
+    );
+}
