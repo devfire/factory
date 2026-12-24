@@ -264,3 +264,47 @@ fn partial_app_configuration_is_an_error() {
     ];
     assert_eq!(config(&full).unwrap().unwrap().host, "github.com");
 }
+
+#[tokio::test]
+async fn refs_resolve_with_a_read_token_for_one_repository() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/7/access_tokens"))
+        .and(body_json(json!({
+            "repository_ids": [99],
+            "permissions": { "contents": "read" },
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "token": "ghs_x" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/commits/heads/release%231"))
+        .and(header("accept", "application/vnd.github.sha"))
+        .and(header("authorization", "Bearer ghs_x"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("a".repeat(40)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    respond(&server, "DELETE", "/installation/token", 204, json!(null)).await;
+    let app = app(&server);
+    let sha = app
+        .resolve_commit(&grant(), "heads/release#1")
+        .await
+        .unwrap();
+    assert_eq!(sha.to_string(), "a".repeat(40));
+    // Unknown refs, and refs that could leave the path, resolve to nothing.
+    for bad in ["missing", "../../user", "a?b"] {
+        assert_eq!(
+            app.resolve_commit(&grant(), bad).await.unwrap_err(),
+            ForgeError::RefNotFound,
+            "{bad}"
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    let revoked = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .count();
+    assert_eq!(revoked, 2, "every minted token is revoked");
+    assert!(requests.iter().all(|r| !r.url.path().contains("user")));
+}

@@ -11,10 +11,19 @@ use crate::dto::{
 };
 
 impl FactoryClient {
+    /// Lists MCP servers, or only the one named exactly `name`.
+    ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP or decode failure.
-    pub async fn list_mcp_servers(&self) -> Result<McpServerListResponse, ClientError> {
-        self.get_json("v1/mcp-servers").await
+    pub async fn list_mcp_servers(
+        &self,
+        name: Option<&str>,
+    ) -> Result<McpServerListResponse, ClientError> {
+        let mut url = self.join_url("v1/mcp-servers")?;
+        if let Some(name) = name {
+            url.query_pairs_mut().append_pair("name", name);
+        }
+        self.get_json_url(&url).await
     }
     /// # Errors
     /// Returns [`ClientError`] on HTTP or decode failure.

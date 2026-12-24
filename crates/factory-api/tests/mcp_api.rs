@@ -300,6 +300,17 @@ async fn mcp_crud_clear_and_redaction() {
     let (st, v) = req(&app, "GET", "/v1/mcp-servers", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["mcp_servers"].as_array().unwrap().len(), 1);
+    for (name, expected) in [("github-mcp", 1), ("github", 0)] {
+        let (st, v) = req(&app, "GET", &format!("/v1/mcp-servers?name={name}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            v["mcp_servers"].as_array().unwrap().len(),
+            expected,
+            "{name}"
+        );
+    }
+    let (st, _) = req(&app, "GET", "/v1/mcp-servers?bogus=1", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
     let (st, v) = req(
         &app,
         "POST",

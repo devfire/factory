@@ -12,8 +12,11 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use factory_api::{ApiState, build_router, forge_connect};
 use factory_core::forge::{
-    ForgeAccountType, ForgeConnectApi, ForgeError, ForgeRepository, VerifiedInstallation,
+    ForgeAccountType, ForgeConnectApi, ForgeError, ForgeRepository, RepositoryGrant,
+    VerifiedInstallation,
 };
+use factory_core::identity::{NewSession, SessionKind};
+use factory_core::ids::CommitSha;
 use sqlx::PgPool;
 use tower::ServiceExt;
 use url::Url;
@@ -72,6 +75,18 @@ impl ForgeConnectApi for FakeForge {
             name: name.to_owned(),
             clone_url: format!("https://github.com/{owner}/{name}.git"),
         })
+    }
+
+    async fn resolve_commit(
+        &self,
+        grant: &RepositoryGrant,
+        reference: &str,
+    ) -> Result<CommitSha, ForgeError> {
+        assert_eq!(grant.forge_repository_id, 1000);
+        match reference {
+            "HEAD" | "main" | "heads/main" => Ok(CommitSha::parse(&"a".repeat(40)).unwrap()),
+            _ => Err(ForgeError::RefNotFound),
+        }
     }
 }
 
@@ -273,4 +288,105 @@ async fn without_a_github_app_connecting_is_unavailable(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(content_type, "application/problem+json");
+}
+
+/// Alice's registered repository `acme/app`, and its id.
+async fn registered(app: &axum::Router, state: &ApiState) -> String {
+    let alice = common::seeded_auth_for(state, "111", "alice").await;
+    let oauth_state = authorize(app, common::ALICE_TOKEN).await;
+    let connection = forge_connect::complete(state, &alice, "admin", &oauth_state)
+        .await
+        .unwrap();
+    let body = serde_json::json!({ "connection_id": connection.id.as_uuid(), "name": "app" });
+    let (status, _, repository) = request(
+        app,
+        "POST",
+        "/v1/repositories",
+        common::ALICE_TOKEN,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{repository}");
+    repository["id"].as_str().unwrap().to_owned()
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn refs_resolve_only_for_callers_who_may_run_the_repository(pool: PgPool) {
+    let state = state(pool.clone()).await;
+    let app = build_router(state.clone());
+    let id = registered(&app, &state).await;
+    let uri = |reference: &str| format!("/v1/repositories/{id}/commit?ref={reference}");
+
+    let (status, _, resolved) = request(
+        &app,
+        "GET",
+        &uri("refs/heads/main"),
+        common::ALICE_TOKEN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["ref"], "refs/heads/main");
+    assert_eq!(resolved["base_commit_sha"], "a".repeat(40));
+    for bad in ["nope", "..%2F..%2Fuser", "refs/pull/1/head", "-x", "a%3Fb"] {
+        let (status, _, _) = request(&app, "GET", &uri(bad), common::ALICE_TOKEN, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+
+    // Another tenant learns nothing, not even that the ref is invalid.
+    for reference in ["main", "-x"] {
+        let (status, _, _) = request(&app, "GET", &uri(reference), common::BOB_TOKEN, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // A member of the tenant resolves only while permitted to start runs.
+    let alice = common::seeded_auth_for(&state, "111", "alice").await;
+    let bob = common::seeded_auth_for(&state, "222", "bob").await;
+    sqlx::query(
+        "INSERT INTO tenant_memberships (tenant_id, user_id, role, synced_at) VALUES ($1,$2,'member',$3)",
+    )
+    .bind(alice.tenant_id)
+    .bind(bob.user_id)
+    .bind(common::fixed_now())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let member = "member-cli-token-value-000000";
+    state
+        .identity_store
+        .create_session(&NewSession {
+            token_sha256: factory_api::auth::hash_session_token(member),
+            user_id: bob.user_id,
+            tenant_id: alice.tenant_id,
+            kind: SessionKind::Cli,
+            expires_at: common::fixed_now() + chrono::Duration::days(1),
+            created_at: common::fixed_now(),
+        })
+        .await
+        .unwrap();
+    let (status, _, body) = request(&app, "GET", &uri("main"), member, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = request(
+        &app,
+        "PATCH",
+        &format!("/v1/repositories/{id}"),
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({ "run_access": { "mode": "admins" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(&app, "GET", &uri("main"), member, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut without_app = state.clone();
+    without_app.forge = None;
+    let (status, _, _) = request(
+        &build_router(without_app),
+        "GET",
+        &uri("main"),
+        common::ALICE_TOKEN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }

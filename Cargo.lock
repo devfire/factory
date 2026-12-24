@@ -964,6 +964,7 @@ dependencies = [
  "chrono",
  "command-fds",
  "factory-core",
+ "factory-dsl",
  "factory-harness",
  "futures-util",
  "getrandom 0.4.4",

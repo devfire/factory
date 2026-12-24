@@ -8,6 +8,8 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
+use serde::Deserialize;
+use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::ApiState;
@@ -17,12 +19,22 @@ use crate::dto::{
     WorkflowLlmBindingsResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath};
+use crate::handlers::{ApiJson, ApiPath, ApiQuery};
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ListLlmProvidersQuery {
+    /// Only connections whose display name, provider ref or kind is exactly
+    /// this.
+    pub name: Option<String>,
+}
 
 /// List the caller's tenant LLM provider connections (metadata only).
 #[utoipa::path(
     get, path = "/v1/llm-providers", tag = "llm-providers",
     security(("bearer" = [])),
+    params(ListLlmProvidersQuery),
     responses(
         (status = 200, description = "Own tenant's LLM provider connections (metadata only)", body = LlmProviderListResponse),
     )
@@ -30,8 +42,14 @@ use crate::handlers::{ApiJson, ApiPath};
 pub async fn list_llm_providers(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
+    ApiQuery(query): ApiQuery<ListLlmProvidersQuery>,
 ) -> Result<Json<LlmProviderListResponse>, ApiError> {
-    let conns = state.llm_providers().list(&auth).await?;
+    let mut conns = state.llm_providers().list(&auth).await?;
+    if let Some(name) = &query.name {
+        conns.retain(|c| {
+            c.display_name == *name || c.kind.as_str() == name || c.provider_ref() == *name
+        });
+    }
     Ok(Json(LlmProviderListResponse {
         llm_providers: conns.iter().map(LlmProviderResponse::from).collect(),
     }))

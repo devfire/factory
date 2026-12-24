@@ -141,6 +141,23 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["llm_providers"].as_array().unwrap().len(), 0);
 
+    // `?name=` matches ref or kind, and stays inside the caller's tenant.
+    for (name, token, expected) in [
+        (expected_ref.as_str(), common::ALICE_TOKEN, 1),
+        ("openrouter", common::ALICE_TOKEN, 1),
+        ("openrout", common::ALICE_TOKEN, 0),
+        ("openrouter", common::BOB_TOKEN, 0),
+    ] {
+        let uri = format!("/v1/llm-providers?name={name}");
+        let (status, body) = request(&app, "GET", &uri, token, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["llm_providers"].as_array().unwrap().len(),
+            expected,
+            "{name}"
+        );
+    }
+
     // Member read ok, mutation 403: carol is a member of alice's tenant.
     let carol = common::seeded_auth(&store, "333", "carol").await;
     sqlx::query(

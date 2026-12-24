@@ -2,11 +2,13 @@ pub mod auth;
 pub mod auth_service;
 pub mod client;
 pub mod client_auth;
+mod client_health;
 mod client_identity;
 mod client_llm;
 mod client_logs;
 mod client_mcp;
 mod client_repositories;
+mod client_skills;
 mod client_stream;
 mod client_workflows;
 mod device_auth;
@@ -335,6 +337,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
             repositories::update_repository,
             repositories::delete_repository
         ))
+        .routes(routes!(repositories::resolve_repository_ref))
         .routes(routes!(runs::get_run_detail))
         .routes(routes!(runs::list_events))
         .routes(routes!(runs::stream_events))
