@@ -1,32 +1,37 @@
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Dark Software Factory — all-in-one image (API + Web UI + worker).
 # Build:  docker compose build
 # Run:    docker compose up
-# syntax=docker/dockerfile:1
+#
+# Images are pinned by multi-arch index digest. To update one, take the new
+# digest from `docker buildx imagetools inspect <image>:<tag>`.
 
 # ---- Build the factory + netbridge binaries ------------------------------
-FROM rust:1.89-bookworm AS builder
+FROM rust:1.89-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY api ./api
-RUN cargo build --release -p factory -p factory-harness \
+RUN cargo build --release --locked -p factory -p factory-harness \
     && cp target/release/factory target/release/factory-netbridge /tmp/
 
 # ---- Fetch the pinned omp agent binary ------------------------------------
-FROM debian:bookworm-slim AS omp
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS omp
+# Changing the version means changing both checksums below.
 ARG OMP_VERSION=19.8.8
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && case "$TARGETARCH" in \
-         amd64) asset=omp-linux-x64 ;; \
-         arm64) asset=omp-linux-arm64 ;; \
+         amd64) asset=omp-linux-x64; sha256=a6a53f1c4f9df12cb8d0b26ab323add15ac4e8fb8e1f1f35edfeb81c00d5608b ;; \
+         arm64) asset=omp-linux-arm64; sha256=6aed84be2ba49110eaae078edf0b4a7be1e9a7a77a034b0824ebaabcc88e9163 ;; \
          *) echo "unsupported arch: $TARGETARCH" >&2; exit 1 ;; \
        esac \
     && curl -fsSL "https://github.com/can1357/oh-my-pi/releases/download/v${OMP_VERSION}/${asset}" -o /omp \
+    && echo "${sha256}  /omp" | sha256sum -c - \
     && chmod +x /omp
 
 # ---- Runtime ---------------------------------------------------------------
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bubblewrap git ca-certificates curl jq ripgrep python3 build-essential pkg-config \
     && rm -rf /var/lib/apt/lists/* \

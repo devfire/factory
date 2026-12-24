@@ -11,8 +11,10 @@ set -eu
 if [ -z "${FACTORY_SECRET_DECRYPTION_KEYS:-}" ]; then
     keys_file=/data/secret-keys.env
     if [ ! -s "$keys_file" ]; then
-        /usr/local/bin/factory secret-keygen > "$keys_file"
-        chmod 600 "$keys_file"
+        # Remove an empty file left by a failed attempt: `>` would keep its
+        # mode. The subshell keeps the umask away from the server itself.
+        rm -f "$keys_file"
+        (umask 077 && /usr/local/bin/factory secret-keygen > "$keys_file")
     fi
     set -a
     # shellcheck disable=SC1090
