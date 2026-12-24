@@ -42,5 +42,6 @@ test-support = []
 factory-core = { workspace = true, features = ["test-support"] }
 factory-api = { path = ".", features = ["test-support"] }
 factory-store-pg.workspace = true
+futures-util.workspace = true
 sqlx.workspace = true
 wiremock.workspace = true

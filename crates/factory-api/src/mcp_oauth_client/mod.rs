@@ -209,23 +209,15 @@ impl McpOAuthHttpClient {
             .map_err(|e| McpOAuthError::Discovery(format!("oauth url refused: {e}")))
     }
 
-    /// GET returning (status, headers, bytes) for PRM probing.
-    pub(crate) async fn get_raw(
-        &self,
-        url: &url::Url,
-    ) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, Vec<u8>), McpOAuthError> {
+    /// GET whose body is left unread: callers that need it use [`read_capped`].
+    pub(crate) async fn get(&self, url: &url::Url) -> Result<reqwest::Response, McpOAuthError> {
         self.check_url(url)?;
-        let resp = self
-            .http
+        self.http
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|e| McpOAuthError::Transient(e.without_url().to_string()))?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = read_capped(resp).await?;
-        Ok((status, headers, bytes))
+            .map_err(|e| McpOAuthError::Transient(e.without_url().to_string()))
     }
 
     pub(crate) async fn http_post_json<T: serde::Serialize>(

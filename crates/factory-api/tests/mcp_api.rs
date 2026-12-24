@@ -592,6 +592,58 @@ async fn discovery_prm_as_metadata_and_strict_profile_binding() {
 }
 
 #[tokio::test]
+async fn discovery_survives_endless_probe_body_and_html_metadata() {
+    use axum::response::{Html, Sse, sse::Event};
+    use axum::{Json, Router, routing::get};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let prm =
+        serde_json::json!({"resource": format!("{base}/mcp"), "authorization_servers": [base]});
+    let metadata = serde_json::json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "code_challenge_methods_supported": ["S256"],
+    });
+    let spa = || async { Html("<!doctype html><title>app</title>") };
+    let app = Router::new()
+        .route(
+            "/mcp",
+            get(|| async {
+                Sse::new(futures_util::stream::pending::<Result<Event, std::io::Error>>())
+            }),
+        )
+        .route("/.well-known/oauth-protected-resource/mcp", get(spa))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(move || async move { Json(prm) }),
+        )
+        .route("/.well-known/oauth-authorization-server", get(spa))
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || async move { Json(metadata) }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let client = McpOAuthHttpClient::with_test_overrides(
+        EgressNetworkPolicy::default(),
+        HashMap::from([(("127.0.0.1".to_owned(), addr.port()), addr)]),
+    );
+    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
+        &client,
+        &OperatorOAuthClientRegistry::empty(),
+        &url::Url::parse(&format!("{base}/mcp")).unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.token_endpoint, format!("{base}/token"));
+}
+
+#[tokio::test]
 async fn exchange_success_preserves_has_refresh_token() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

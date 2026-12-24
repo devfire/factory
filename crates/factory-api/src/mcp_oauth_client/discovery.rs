@@ -4,10 +4,10 @@ use factory_core::mcp::McpEndpointUrl;
 use factory_core::mcp_oauth::{
     OperatorOAuthClient, OperatorOAuthClientRegistry, resolve_oauth_scopes,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
-use super::{McpOAuthError, McpOAuthHttpClient};
+use super::{McpOAuthError, McpOAuthHttpClient, read_capped};
 
 /// Resolved OAuth plan: endpoints + scopes + (non-secret) client identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,18 +67,41 @@ fn extract_resource_metadata(headers: &reqwest::header::HeaderMap) -> Option<Str
     Some(rest[..end].to_owned())
 }
 
+/// Fetches one metadata candidate; `Ok(None)` means nothing usable is served there.
+///
+/// # Errors
+/// The parse error when a successful response is not the expected document, so
+/// callers can try the next candidate and report it only if none works.
+async fn fetch_metadata<T: DeserializeOwned>(
+    client: &McpOAuthHttpClient,
+    url: &Url,
+) -> Result<Option<T>, serde_json::Error> {
+    let Ok(resp) = client.get(url).await else {
+        return Ok(None);
+    };
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let Ok(body) = read_capped(resp).await else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&body).map(Some)
+}
+
 async fn fetch_prm(
     client: &McpOAuthHttpClient,
     endpoint: &Url,
 ) -> Result<Option<Prm>, McpOAuthError> {
-    let (status, headers, _bytes) = client.get_raw(endpoint).await?;
     let mut candidates: Vec<Url> = Vec::new();
-    if status == reqwest::StatusCode::UNAUTHORIZED
-        && let Some(meta) = extract_resource_metadata(&headers)
+    // Only the status and headers matter: the body may be an endless event stream.
+    let probe = client.get(endpoint).await?;
+    if probe.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(meta) = extract_resource_metadata(probe.headers())
         && let Ok(u) = Url::parse(&meta)
     {
         candidates.push(u);
     }
+    drop(probe);
     candidates.push(well_known_url(endpoint, "oauth-protected-resource"));
     // Root fallback: origin + /.well-known/oauth-protected-resource
     let mut root = endpoint.clone();
@@ -88,19 +111,16 @@ async fn fetch_prm(
         candidates.push(root);
     }
 
+    let mut invalid = None;
     for url in candidates {
-        if client.check_url(&url).is_err() {
-            continue;
-        }
-        let Ok((st, _, body)) = client.get_raw(&url).await else {
-            continue;
+        let prm: Prm = match fetch_metadata(client, &url).await {
+            Ok(Some(prm)) => prm,
+            Ok(None) => continue,
+            Err(e) => {
+                invalid.get_or_insert(e);
+                continue;
+            }
         };
-        if !st.is_success() {
-            continue;
-        }
-        let prm: Prm = serde_json::from_slice(&body).map_err(|e| {
-            McpOAuthError::Discovery(format!("invalid protected resource metadata: {e}"))
-        })?;
         // RFC 9728 §3.3: resource must identify this endpoint.
         let want = endpoint.as_str().trim_end_matches('/');
         let got = prm.resource.trim_end_matches('/');
@@ -112,7 +132,12 @@ async fn fetch_prm(
         }
         return Ok(Some(prm));
     }
-    Ok(None)
+    match invalid {
+        Some(e) => Err(McpOAuthError::Discovery(format!(
+            "invalid protected resource metadata: {e}"
+        ))),
+        None => Ok(None),
+    }
 }
 
 async fn fetch_as_metadata(
@@ -121,20 +146,17 @@ async fn fetch_as_metadata(
 ) -> Result<AsMetadata, McpOAuthError> {
     let issuer_url =
         Url::parse(issuer).map_err(|_| McpOAuthError::Discovery("invalid issuer".into()))?;
+    let mut invalid = None;
     for kind in ["oauth-authorization-server", "openid-configuration"] {
         let url = well_known_url(&issuer_url, kind);
-        if client.check_url(&url).is_err() {
-            continue;
-        }
-        let Ok((st, _, body)) = client.get_raw(&url).await else {
-            continue;
+        let meta: AsMetadata = match fetch_metadata(client, &url).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => continue,
+            Err(e) => {
+                invalid.get_or_insert(e);
+                continue;
+            }
         };
-        if !st.is_success() {
-            continue;
-        }
-        let meta: AsMetadata = serde_json::from_slice(&body).map_err(|e| {
-            McpOAuthError::Discovery(format!("invalid authorization server metadata: {e}"))
-        })?;
         if meta.issuer != issuer {
             return Err(McpOAuthError::Discovery(format!(
                 "authorization server issuer `{}` does not match expected `{issuer}` (verbatim)",
@@ -157,9 +179,10 @@ async fn fetch_as_metadata(
         }
         return Ok(meta);
     }
-    Err(McpOAuthError::Discovery(format!(
-        "no authorization server metadata for issuer `{issuer}`"
-    )))
+    Err(McpOAuthError::Discovery(match invalid {
+        Some(e) => format!("invalid authorization server metadata: {e}"),
+        None => format!("no authorization server metadata for issuer `{issuer}`"),
+    }))
 }
 
 /// Resolve the OAuth plan for an MCP endpoint.

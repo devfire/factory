@@ -887,6 +887,7 @@ dependencies = [
  "factory-core",
  "factory-dsl",
  "factory-store-pg",
+ "futures-util",
  "hex",
  "http",
  "reqwest",
