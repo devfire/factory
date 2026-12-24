@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use clap::Args;
 use factory_api::client::RunStreamMessage;
 use factory_api::client::{ClientError, FactoryClient};
-use factory_api::dto::{CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto};
+use factory_api::dto::{
+    CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto, ValidateWorkflowApiResponse,
+};
 use factory_core::ids::IdempotencyKey;
 use factory_core::model::CostUsd;
 use secrecy::ExposeSecret;
@@ -32,8 +34,11 @@ pub(crate) struct RunCmdArgs {
     /// workflow runs.
     #[arg(long)]
     pub repository: Option<Uuid>,
-    /// Commit SHA, HEAD, `refs/...` ref, or (for a local --repo) any git revision
-    /// such as a branch/tag or short SHA — resolved to a full SHA before submitting.
+    /// Full commit SHA, or a ref resolved to one before submitting. With
+    /// --repository the server resolves HEAD, a branch or tag name, or
+    /// `refs/heads/...` / `refs/tags/...` through its GitHub App. With --repo
+    /// this machine's git resolves HEAD or `refs/...` (any revision for a
+    /// local directory).
     #[arg(long)]
     pub base_commit: String,
     #[arg(long)]
@@ -59,8 +64,10 @@ pub(crate) struct RunCmdArgs {
     /// resumable CI/automation MUST pass `--idempotency-key` explicitly to prevent duplicates across crashes.
     #[arg(long)]
     pub idempotency_key: Option<String>,
-    #[arg(long, default_value_t = 25.0)]
-    pub max_cost_usd: f64,
+    /// Cost budget for this run. Omitted: the server's default, capped by the
+    /// repository's ceiling.
+    #[arg(long)]
+    pub max_cost_usd: Option<f64>,
     /// Tenant LLM provider connection UUID for an inline run
     /// (repeatable, ≤1 per provider kind; issue #52).
     #[arg(long = "llm-provider-id")]
@@ -179,22 +186,29 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
             "provide either --workflow <id|name> (with optional --workflow-revision) or --workflow-file <yaml> (with optional --workflow-name)"
         ),
     };
-    // Refs are resolved with this machine's own git access.
-    let location = match (&args.repo, args.repository) {
-        (Some(url), _) => url.clone(),
+    let base_commit_sha = match (&args.repo, args.repository) {
+        (Some(url), _) => resolve_base_commit(url, &args.base_commit)?,
+        (None, Some(_)) if is_full_sha(&args.base_commit) => args.base_commit,
         (None, Some(id)) => {
             client
-                .get_repository(id)
+                .resolve_repository_ref(id, &args.base_commit)
                 .await
-                .context("failed to fetch the repository")?
-                .clone_url
+                .with_context(|| format!("failed to resolve --base-commit `{}`", args.base_commit))?
+                .base_commit_sha
         }
         (None, None) => anyhow::bail!("provide --repo or --repository"),
     };
-    let base_commit_sha = resolve_base_commit(&location, &args.base_commit)?;
 
-    let max_cost_usd =
-        CostUsd::try_from_usd_f64(args.max_cost_usd).context("invalid max_cost_usd")?;
+    let limits = args
+        .max_cost_usd
+        .map(|usd| {
+            let cost = CostUsd::try_from_usd_f64(usd).context("invalid max_cost_usd")?;
+            anyhow::Ok(RunLimitsApiDto {
+                max_cost_micros_usd: Some(cost.as_micros()),
+                ..RunLimitsApiDto::default()
+            })
+        })
+        .transpose()?;
     let req = CreateRunApiRequest {
         repository_id: args.repository,
         repo_url: args.repo,
@@ -207,10 +221,7 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
         llm_provider_ids: args.llm_provider_ids,
         mcp_server_ids,
         verify_command: args.verify,
-        limits: Some(RunLimitsApiDto {
-            max_cost_micros_usd: Some(max_cost_usd.as_micros()),
-            ..RunLimitsApiDto::default()
-        }),
+        limits,
     };
 
     let run = client
@@ -305,20 +316,28 @@ async fn follow_events(api: &ApiClientArgs, run_id: Uuid, after_seq: i64) -> Res
     Ok(())
 }
 
-pub(crate) fn cmd_validate(path: &Path) -> Result<()> {
-    let file = File::open(path)
-        .with_context(|| format!("failed to open workflow file `{}`", path.display()))?;
-    let def = factory_dsl::parse_and_validate_reader(file)
-        .with_context(|| format!("workflow `{}` failed validation", path.display()))?;
+/// `factory validate`. Offline by default, with this binary's DSL; `remote`
+/// asks the server, whose DSL version is what runs.
+pub(crate) async fn cmd_validate(path: &Path, remote: Option<&ApiClientArgs>) -> Result<()> {
+    let failed = || format!("workflow `{}` failed validation", path.display());
+    let yaml = read_bounded_workflow_file(path)?;
+    if let Some(api) = remote {
+        let response = build_client(api)?
+            .validate_workflow(yaml)
+            .await
+            .with_context(failed)?;
+        return print_json(&response);
+    }
+    let def = factory_dsl::parse_and_validate_reader(yaml.as_bytes()).with_context(failed)?;
     let canonical_sha256 =
         factory_dsl::canonical_sha256(&def).context("failed to hash canonical workflow")?;
-    print_json(&serde_json::json!({
-        "valid": true,
-        "name": def.name,
-        "start_at": def.start_at,
-        "state_count": def.states.len(),
-        "canonical_sha256": canonical_sha256,
-    }))
+    print_json(&ValidateWorkflowApiResponse {
+        valid: true,
+        state_count: def.states.len(),
+        name: def.name,
+        start_at: def.start_at,
+        canonical_sha256,
+    })
 }
 
 fn is_full_sha(value: &str) -> bool {
@@ -405,22 +424,26 @@ fn resolve_remote_ref(repo: &str, name: &str) -> Result<String> {
 }
 
 pub(crate) fn read_bounded_workflow_file(path: &Path) -> Result<String> {
+    read_bounded_file(path, factory_dsl::MAX_WORKFLOW_YAML_BYTES, "workflow")
+}
+
+/// A UTF-8 `what` file of at most `max_bytes`.
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize, what: &str) -> Result<String> {
     let file = File::open(path)
-        .with_context(|| format!("failed to open workflow file `{}`", path.display()))?;
-    let cap = (factory_dsl::MAX_WORKFLOW_YAML_BYTES as u64).saturating_add(1);
+        .with_context(|| format!("failed to open {what} file `{}`", path.display()))?;
+    let cap = (max_bytes as u64).saturating_add(1);
     let mut buf = Vec::new();
     file.take(cap)
         .read_to_end(&mut buf)
-        .with_context(|| format!("failed to read workflow file `{}`", path.display()))?;
-    if buf.len() > factory_dsl::MAX_WORKFLOW_YAML_BYTES {
+        .with_context(|| format!("failed to read {what} file `{}`", path.display()))?;
+    if buf.len() > max_bytes {
         anyhow::bail!(
-            "workflow file `{}` exceeds maximum size of {} bytes",
-            path.display(),
-            factory_dsl::MAX_WORKFLOW_YAML_BYTES
+            "{what} file `{}` exceeds maximum size of {max_bytes} bytes",
+            path.display()
         );
     }
     String::from_utf8(buf)
-        .with_context(|| format!("workflow file `{}` is not valid UTF-8", path.display()))
+        .with_context(|| format!("{what} file `{}` is not valid UTF-8", path.display()))
 }
 
 #[cfg(test)]

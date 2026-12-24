@@ -1,4 +1,5 @@
-//! `factory user`, `factory password` and `factory tenant members`.
+//! `factory user`, `factory password` and `factory tenant members`, `audit`
+//! and `revoke-sessions`.
 
 use anyhow::{Context, Result};
 use clap::{Subcommand, ValueEnum};
@@ -113,6 +114,18 @@ pub(crate) async fn cmd_members(api: &ApiClientArgs, command: MemberCommand) -> 
             print_json(&client.remove_member(tenant, user_id).await?)
         }
     }
+}
+
+pub(crate) async fn cmd_audit(api: &ApiClientArgs, limit: Option<u32>) -> Result<()> {
+    let client = build_client(api)?;
+    let tenant = active_tenant(&client).await?;
+    print_json(&client.list_membership_audit(tenant, limit).await?)
+}
+
+pub(crate) async fn cmd_revoke_sessions(api: &ApiClientArgs, user_id: Uuid) -> Result<()> {
+    let client = build_client(api)?;
+    let tenant = active_tenant(&client).await?;
+    print_json(&client.revoke_user_sessions(tenant, user_id).await?)
 }
 
 pub(crate) async fn cmd_user(api: &ApiClientArgs, command: UserCommand) -> Result<()> {

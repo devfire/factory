@@ -124,7 +124,18 @@ pub(crate) enum RepoCommand {
         settings: SettingsArgs,
     },
     /// List registered repositories.
-    List,
+    List {
+        /// Maximum repositories to return (1..=500).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Show the commit a ref points at (needs permission to run against the
+    /// repository).
+    Resolve {
+        repository_id: Uuid,
+        /// HEAD, a branch or tag name, `refs/heads/...` or `refs/tags/...`.
+        git_ref: String,
+    },
     /// Show one repository.
     Get { repository_id: Uuid },
     /// Change a repository's settings.
@@ -183,7 +194,15 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
             };
             print_json(&client.create_repository(&request).await?)
         }
-        RepoCommand::List => print_json(&client.list_repositories(None).await?),
+        RepoCommand::List { limit } => print_json(&client.list_repositories(limit).await?),
+        RepoCommand::Resolve {
+            repository_id,
+            git_ref,
+        } => print_json(
+            &client
+                .resolve_repository_ref(repository_id, &git_ref)
+                .await?,
+        ),
         RepoCommand::Get { repository_id } => {
             print_json(&client.get_repository(repository_id).await?)
         }
