@@ -28,8 +28,8 @@ pub struct NewMcpServer {
 
 /// Local patch. Outer `Option` = field present.
 /// Changing `endpoint_url`/`transport`/`oauth_client_profile` clears stored
-/// OAuth tokens, nulls `refresh_lease_until`, bumps `token_generation`, and
-/// resets to `pending_auth`. An `oauth_scopes`-only patch must NOT touch the
+/// OAuth tokens, nulls `refresh_lease_until`, bumps `token_generation` and
+/// `oauth_config_generation`, and resets to `pending_auth`. An `oauth_scopes`-only patch must NOT touch the
 /// live token (takes effect at next relogin).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct McpServerPatch {
@@ -58,6 +58,8 @@ pub struct NewMcpOAuthRequest {
     pub user_id: Uuid,
     pub code_verifier: SecretString,
     pub oauth_metadata: McpOAuthMetadata,
+    /// `oauth_config_generation` of the server record the login was planned from.
+    pub oauth_config_generation: i64,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -68,6 +70,7 @@ pub struct ConsumedMcpOAuthRequest {
     pub user_id: Uuid,
     pub code_verifier: SecretString,
     pub oauth_metadata: McpOAuthMetadata,
+    pub oauth_config_generation: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +78,8 @@ pub struct StoreMcpOAuthTokens {
     pub secret_encrypted: Vec<u8>,
     pub key_id: String,
     pub oauth_metadata: McpOAuthMetadata,
+    /// Generation recorded when the login started.
+    pub expected_config_generation: i64,
     pub token_expires_at: Option<DateTime<Utc>>,
     pub has_refresh_token: bool,
     pub connected_by_user_id: Uuid,
@@ -181,7 +186,9 @@ pub trait McpOAuthFlowStore: Send + Sync + 'static {
         limit: u32,
     ) -> Result<u64, StoreError>;
     /// Persists sealed bundle + metadata, sets `connected_by_user_id`,
-    /// nulls lease, bumps `token_generation`.
+    /// nulls lease, bumps `token_generation`. Fails with
+    /// [`StoreError::McpServerConfigChanged`], saving nothing, when the server's
+    /// `oauth_config_generation` differs from `expected_config_generation`.
     async fn store_mcp_oauth_tokens(
         &self,
         auth: &AuthContext,
@@ -257,6 +264,7 @@ mod tests {
             user_id: Uuid::nil(),
             code_verifier: SecretString::from("canary-verifier"),
             oauth_metadata: serde_json::from_str("{}").unwrap(),
+            oauth_config_generation: 0,
         };
         assert!(!format!("{consumed:?}").contains("canary-verifier"));
     }

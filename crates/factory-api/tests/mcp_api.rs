@@ -58,6 +58,7 @@ fn record(auth: &AuthContext, new: &NewMcpServer) -> McpServerRecord {
         token_expires_at: None,
         has_refresh_token: true,
         token_generation: 3,
+        oauth_config_generation: 0,
         refresh_lease_until: None,
         last_auth_error: None,
         enabled: true,

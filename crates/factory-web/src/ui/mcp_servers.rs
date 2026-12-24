@@ -305,6 +305,7 @@ mod tests {
             token_expires_at: Some(now),
             has_refresh_token: has_refresh,
             token_generation: 1,
+            oauth_config_generation: 0,
             refresh_lease_until: None,
             last_auth_error: None,
             enabled: true,

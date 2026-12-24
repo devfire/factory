@@ -185,6 +185,7 @@ fn fixture(expiry: Option<DateTime<Utc>>, refresh: Option<&str>, mode: RefreshMo
         token_expires_at: expiry,
         has_refresh_token: refresh.is_some(),
         token_generation: 3,
+        oauth_config_generation: 0,
         refresh_lease_until: None,
         last_auth_error: None,
         enabled: true,

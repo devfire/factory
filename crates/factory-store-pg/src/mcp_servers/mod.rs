@@ -16,7 +16,7 @@ use crate::db::map_sqlx_err;
 
 pub(crate) const COLUMNS: &str = "id, tenant_id, name, transport, endpoint_url, auth_mode, \
     auth_status, oauth_config_json, oauth_scopes, oauth_client_profile, secret_encrypted, \
-    key_id, token_generation, token_expires_at, has_refresh_token, last_auth_error, \
+    key_id, token_generation, oauth_config_generation, token_expires_at, has_refresh_token, last_auth_error, \
     refresh_lease_until, enabled, connected_by_user_id, created_by_user_id, connected_at, \
     created_at, updated_at";
 
@@ -35,6 +35,7 @@ pub(crate) struct McpServerRow {
     pub secret_encrypted: Option<Vec<u8>>,
     pub key_id: Option<String>,
     pub token_generation: i64,
+    pub oauth_config_generation: i64,
     pub token_expires_at: Option<DateTime<Utc>>,
     pub has_refresh_token: bool,
     pub last_auth_error: Option<String>,
@@ -97,6 +98,7 @@ impl McpServerRow {
             token_expires_at: self.token_expires_at,
             has_refresh_token: self.has_refresh_token,
             token_generation: self.token_generation,
+            oauth_config_generation: self.oauth_config_generation,
             refresh_lease_until: self.refresh_lease_until,
             last_auth_error: self.last_auth_error,
             enabled: self.enabled,

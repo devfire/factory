@@ -319,6 +319,8 @@ pub struct McpServerRecord {
     pub token_expires_at: Option<DateTime<Utc>>,
     pub has_refresh_token: bool,
     pub token_generation: i64,
+    /// Bumped only when a patch resets OAuth; fences in-flight logins.
+    pub oauth_config_generation: i64,
     pub refresh_lease_until: Option<DateTime<Utc>>,
     pub last_auth_error: Option<String>,
     pub enabled: bool,

@@ -10,6 +10,7 @@ use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use factory_api::auth::hash_session_token;
+use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::llm_crypto::canonical_mcp_aad;
 use factory_core::mcp::{
@@ -192,6 +193,7 @@ pub async fn connect(
         user_id: context.user_id,
         code_verifier: pkce.verifier,
         oauth_metadata: resolved.metadata,
+        oauth_config_generation: server.oauth_config_generation,
         expires_at,
     };
     let Some(flow) = &auth.mcp_oauth_flow_store else {
@@ -346,19 +348,30 @@ pub async fn callback(
         secret_encrypted: ciphertext,
         key_id: sealer.key_id().to_owned(),
         oauth_metadata: metadata,
+        expected_config_generation: consumed.oauth_config_generation,
         token_expires_at: exchanged.token_expires_at,
         has_refresh_token: has_refresh,
         connected_by_user_id: context.user_id,
     };
-    if let Err(err) = flow
+    match flow
         .store_mcp_oauth_tokens(&context, consumed.mcp_server_id, &tokens, now)
         .await
     {
-        tracing::error!(error = %err, "failed to store mcp oauth tokens");
-        return fail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to save MCP connection.",
-        );
+        Ok(_) => {}
+        Err(err @ StoreError::McpServerConfigChanged(_)) => {
+            tracing::warn!(error = %err, "mcp oauth tokens refused");
+            return fail(
+                StatusCode::CONFLICT,
+                "The MCP server was changed during login; connect again.",
+            );
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to store mcp oauth tokens");
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to save MCP connection.",
+            );
+        }
     }
     let mut res = Redirect::to("/ui/mcp-servers").into_response();
     append_cookie(&mut res, &clear_state_cookie_value(secure));

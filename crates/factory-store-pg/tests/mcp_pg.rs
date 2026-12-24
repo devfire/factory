@@ -6,11 +6,12 @@ use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
 use factory_core::mcp::{
     McpAdminStore, McpAuthMode, McpAuthStatus, McpEndpointUrl, McpExecutionStore,
     McpOAuthFlowStore, McpOAuthMetadata, McpServerId, McpServerName, McpServerPatch, McpTransport,
-    NewMcpServer, StoreMcpOAuthTokens, WorkflowMcpBinding,
+    NewMcpOAuthRequest, NewMcpServer, StoreMcpOAuthTokens, WorkflowMcpBinding,
 };
 use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{RunControlStore, WorkflowStore};
 use factory_store_pg::PgStore;
+use secrecy::SecretString;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -60,32 +61,35 @@ fn new_server(name: &str, auth_mode: McpAuthMode) -> NewMcpServer {
 async fn create(store: &PgStore, auth: &AuthContext, s: &NewMcpServer) -> Uuid {
     store.create_mcp_server(auth, s, now()).await.unwrap().id.0
 }
+fn oauth_metadata() -> McpOAuthMetadata {
+    McpOAuthMetadata {
+        issuer: Some("https://issuer.example".into()),
+        resource: Some("https://example.com/mcp".into()),
+        authorization_endpoint: None,
+        token_endpoint: None,
+        registration_endpoint: None,
+        client_id: Some("cid".into()),
+        client_profile: Some("github".into()),
+        token_endpoint_auth_method: Some("none".into()),
+        scopes_requested: Some("read".into()),
+        scopes_granted: Some("read".into()),
+    }
+}
+fn tokens(auth: &AuthContext, expected_config_generation: i64) -> StoreMcpOAuthTokens {
+    StoreMcpOAuthTokens {
+        secret_encrypted: b"cipher".to_vec(),
+        key_id: "v1".to_owned(),
+        oauth_metadata: oauth_metadata(),
+        expected_config_generation,
+        token_expires_at: None,
+        has_refresh_token: true,
+        connected_by_user_id: auth.user_id,
+    }
+}
+
 async fn connect(store: &PgStore, auth: &AuthContext, id: Uuid) {
     store
-        .store_mcp_oauth_tokens(
-            auth,
-            McpServerId(id),
-            &StoreMcpOAuthTokens {
-                secret_encrypted: b"cipher".to_vec(),
-                key_id: "v1".to_owned(),
-                oauth_metadata: McpOAuthMetadata {
-                    issuer: Some("https://issuer.example".into()),
-                    resource: Some("https://example.com/mcp".into()),
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                    registration_endpoint: None,
-                    client_id: Some("cid".into()),
-                    client_profile: Some("github".into()),
-                    token_endpoint_auth_method: Some("none".into()),
-                    scopes_requested: Some("read".into()),
-                    scopes_granted: Some("read".into()),
-                },
-                token_expires_at: None,
-                has_refresh_token: true,
-                connected_by_user_id: auth.user_id,
-            },
-            now(),
-        )
+        .store_mcp_oauth_tokens(auth, McpServerId(id), &tokens(auth, 0), now())
         .await
         .unwrap();
 }
@@ -192,6 +196,63 @@ async fn pg_mcp_tenant_isolation_patch_and_scopes(pool: PgPool) {
     assert_eq!(after2.token_generation, before.token_generation + 1);
     assert!(after2.secret_encrypted.is_none());
     assert_eq!(after2.auth_status, McpAuthStatus::PendingAuth);
+}
+
+/// Issue #189: a login started before an endpoint change must not connect the
+/// new endpoint with the old endpoint's tokens.
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_mcp_login_in_flight_across_endpoint_change_is_refused(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let alice = seed_owner(&store, "mcp189", "alice").await;
+    let server = new_server("github", McpAuthMode::OAuth2);
+    let id = McpServerId(create(&store, &alice, &server).await);
+    let patch = |url: &str| McpServerPatch {
+        endpoint_url: Some(McpEndpointUrl::parse(url).unwrap()),
+        ..McpServerPatch::default()
+    };
+    let planned = store
+        .patch_mcp_server(&alice, id, &patch("https://a.example/mcp"), now())
+        .await
+        .unwrap();
+    store
+        .create_mcp_oauth_request(&NewMcpOAuthRequest {
+            state_sha256: "state".to_owned(),
+            tenant_id: alice.tenant_id,
+            mcp_server_id: id,
+            user_id: alice.user_id,
+            code_verifier: SecretString::from("verifier"),
+            oauth_metadata: oauth_metadata(),
+            oauth_config_generation: planned.oauth_config_generation,
+            expires_at: now() + chrono::Duration::minutes(10),
+        })
+        .await
+        .unwrap();
+    let login = store
+        .consume_mcp_oauth_request("state", now())
+        .await
+        .unwrap()
+        .unwrap();
+    let issued = tokens(&alice, login.oauth_config_generation);
+    // Token writes alone (first login, refresh) do not invalidate the login.
+    for _ in 0..2 {
+        store
+            .store_mcp_oauth_tokens(&alice, id, &issued, now())
+            .await
+            .unwrap();
+    }
+
+    store
+        .patch_mcp_server(&alice, id, &patch("https://b.example/mcp"), now())
+        .await
+        .unwrap();
+    let err = store
+        .store_mcp_oauth_tokens(&alice, id, &issued, now())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::McpServerConfigChanged(got) if got == id.0));
+    let after = store.get_mcp_server(&alice, id).await.unwrap().unwrap();
+    assert!(after.secret_encrypted.is_none());
+    assert_eq!(after.auth_status, McpAuthStatus::PendingAuth);
 }
 
 #[sqlx::test(migrations = "./migrations")]

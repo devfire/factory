@@ -301,6 +301,11 @@ impl ApiError {
             StoreError::McpServerNotConnected(id) => {
                 Self::unprocessable(format!("MCP server {id} is not connected"))
             }
+            StoreError::McpServerConfigChanged(id) => Self::conflict(
+                "urn:factory:error:mcp-server-conflict",
+                "MCP Server Conflict",
+                format!("MCP server {id} was reconfigured while its login was in progress"),
+            ),
             StoreError::McpServerNotBound(id) => {
                 Self::unprocessable(format!("MCP server {id} is not bound to this workflow"))
             }

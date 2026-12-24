@@ -121,6 +121,8 @@ pub enum StoreError {
     InvalidMcpServer { reason: String },
     #[error("MCP server {0} is not connected")]
     McpServerNotConnected(Uuid),
+    #[error("MCP server {0} was reconfigured while its login was in progress")]
+    McpServerConfigChanged(Uuid),
     #[error("MCP server {0} is not bound to this workflow")]
     McpServerNotBound(Uuid),
     #[error("MCP tool `{tool}` is outside the workflow binding ceiling")]

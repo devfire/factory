@@ -22,12 +22,13 @@ impl McpOAuthFlowStore for PgStore {
     ) -> Result<(), StoreError> {
         let m = &request.oauth_metadata;
         sqlx::query(
-            "INSERT INTO mcp_oauth_auth_requests (state_sha256, code_verifier, mcp_server_id, tenant_id, user_id, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
+            "INSERT INTO mcp_oauth_auth_requests (state_sha256, code_verifier, mcp_server_id, tenant_id, user_id, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested, oauth_config_generation, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)")
             .bind(&request.state_sha256).bind(request.code_verifier.expose_secret()).bind(request.mcp_server_id.0)
             .bind(request.tenant_id).bind(request.user_id)
             .bind(&m.issuer).bind(&m.resource).bind(&m.authorization_endpoint).bind(&m.token_endpoint)
             .bind(&m.registration_endpoint).bind(&m.client_id).bind(&m.client_profile)
-            .bind(&m.token_endpoint_auth_method).bind(&m.scopes_requested).bind(request.expires_at)
+            .bind(&m.token_endpoint_auth_method).bind(&m.scopes_requested)
+            .bind(request.oauth_config_generation).bind(request.expires_at)
             .execute(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(())
     }
@@ -52,11 +53,12 @@ impl McpOAuthFlowStore for PgStore {
             client_profile: Option<String>,
             token_endpoint_auth_method: Option<String>,
             scopes_requested: Option<String>,
+            oauth_config_generation: i64,
         }
         let row = sqlx::query_as::<_, Row>(
             "WITH consumed AS (DELETE FROM mcp_oauth_auth_requests WHERE state_sha256=$1 AND expires_at>$2 \
-             RETURNING tenant_id, mcp_server_id, user_id, code_verifier, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested) \
-             SELECT c.tenant_id, c.mcp_server_id, c.user_id, c.code_verifier, c.issuer, c.resource, c.authorization_endpoint, c.token_endpoint, c.registration_endpoint, c.client_id, c.client_profile, c.token_endpoint_auth_method, c.scopes_requested \
+             RETURNING tenant_id, mcp_server_id, user_id, code_verifier, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested, oauth_config_generation) \
+             SELECT c.tenant_id, c.mcp_server_id, c.user_id, c.code_verifier, c.issuer, c.resource, c.authorization_endpoint, c.token_endpoint, c.registration_endpoint, c.client_id, c.client_profile, c.token_endpoint_auth_method, c.scopes_requested, c.oauth_config_generation \
              FROM consumed c WHERE EXISTS (SELECT 1 FROM tenant_memberships m WHERE m.user_id=c.user_id AND m.tenant_id=c.tenant_id AND m.role IN ('owner','admin'))")
             .bind(state_sha256).bind(now).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(row.map(|r| ConsumedMcpOAuthRequest {
@@ -76,6 +78,7 @@ impl McpOAuthFlowStore for PgStore {
                 scopes_requested: r.scopes_requested,
                 scopes_granted: None,
             },
+            oauth_config_generation: r.oauth_config_generation,
         }))
     }
 
@@ -112,6 +115,11 @@ impl McpOAuthFlowStore for PgStore {
         .await
         .map_err(map_sqlx_err)?
         .ok_or(StoreError::McpServerNotFound(id.0))?;
+        // Tokens were issued for the configuration the login started from; saving
+        // them on a reconfigured server would send them to another endpoint.
+        if existing.oauth_config_generation != tokens.expected_config_generation {
+            return Err(StoreError::McpServerConfigChanged(id.0));
+        }
         let was_connected = existing.secret_encrypted.is_some();
         let scopes = tokens
             .oauth_metadata

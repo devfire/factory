@@ -118,6 +118,7 @@ fn record(auth: &AuthContext, name: &str, has_refresh: bool) -> McpServerRecord 
         token_expires_at: Some(now() + chrono::Duration::hours(8)),
         has_refresh_token: has_refresh,
         token_generation: 1,
+        oauth_config_generation: 2,
         refresh_lease_until: None,
         last_auth_error: Some("<script>alert(1)</script>".to_owned()),
         enabled: true,
@@ -314,6 +315,7 @@ impl McpOAuthFlowStore for FakeMcp {
             user_id: req.user_id,
             code_verifier: req.code_verifier,
             oauth_metadata: req.oauth_metadata,
+            oauth_config_generation: req.oauth_config_generation,
         }))
     }
     async fn purge_expired_mcp_oauth_requests(
@@ -330,12 +332,15 @@ impl McpOAuthFlowStore for FakeMcp {
         tokens: &StoreMcpOAuthTokens,
         _n: DateTime<Utc>,
     ) -> Result<McpServerRecord, StoreError> {
-        *self.stored.lock().unwrap() = Some(tokens.clone());
         let mut g = self.servers.lock().unwrap();
         let r = g
             .values_mut()
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
             .ok_or(StoreError::McpServerNotFound(id.0))?;
+        if r.oauth_config_generation != tokens.expected_config_generation {
+            return Err(StoreError::McpServerConfigChanged(id.0));
+        }
+        *self.stored.lock().unwrap() = Some(tokens.clone());
         r.secret_encrypted = Some(tokens.secret_encrypted.clone());
         r.key_id = Some(tokens.key_id.clone());
         r.has_refresh_token = tokens.has_refresh_token;
@@ -712,32 +717,45 @@ async fn pkce_flow_csrf_state_admin_and_sealed_bundle() {
 }
 
 #[tokio::test]
-async fn callback_after_demotion_persists_nothing() {
+async fn callback_after_reconfiguration_or_demotion_persists_nothing() {
     let s = setup().await;
     let router = auth_router(&s);
     let session = format!("factory_session={BROWSER}");
     let uri = format!("/auth/mcp/{}/connect", s.server_id);
-    let (st, headers, _) = req(
-        &router,
-        "POST",
-        &uri,
-        Some(session.clone()),
-        Some(format!("csrf_token={}", csrf())),
-    )
-    .await;
-    assert_eq!(st, StatusCode::SEE_OTHER);
-    let state = state_cookie(&headers);
-    s.fake.admins.lock().unwrap().remove(&s.ctx.user_id);
-    let (st, _, _) = req(
-        &router,
-        "GET",
-        &format!("/auth/mcp/callback?code=abc&state={state}"),
-        Some(format!("{session}; factory_oauth_state={state}")),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(s.fake.stored.lock().unwrap().is_none());
+    for (demoted, expected) in [
+        (false, StatusCode::CONFLICT),
+        (true, StatusCode::BAD_REQUEST),
+    ] {
+        let (st, headers, _) = req(
+            &router,
+            "POST",
+            &uri,
+            Some(session.clone()),
+            Some(format!("csrf_token={}", csrf())),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let state = state_cookie(&headers);
+        if demoted {
+            s.fake.admins.lock().unwrap().remove(&s.ctx.user_id);
+        } else {
+            let mut servers = s.fake.servers.lock().unwrap();
+            servers
+                .get_mut(&s.server_id.0)
+                .unwrap()
+                .oauth_config_generation += 1;
+        }
+        let (st, _, _) = req(
+            &router,
+            "GET",
+            &format!("/auth/mcp/callback?code=abc&state={state}"),
+            Some(format!("{session}; factory_oauth_state={state}")),
+            None,
+        )
+        .await;
+        assert_eq!(st, expected);
+        assert!(s.fake.stored.lock().unwrap().is_none());
+    }
 }
 
 fn web_state(s: &Setup) -> WebState {

@@ -170,7 +170,7 @@ impl McpAdminStore for PgStore {
             sqlx::query_as::<_, McpServerRow>(&format!(
                 "UPDATE mcp_servers SET name=$3, endpoint_url=$4, transport=$5, oauth_client_profile=$6, oauth_scopes=$7, enabled=$8, \
                  secret_encrypted=NULL, key_id=NULL, token_expires_at=NULL, has_refresh_token=false, last_auth_error=NULL, \
-                 refresh_lease_until=NULL, token_generation=token_generation+1, auth_status=$9, connected_by_user_id=NULL, connected_at=NULL, updated_at=$10 \
+                 refresh_lease_until=NULL, token_generation=token_generation+1, oauth_config_generation=oauth_config_generation+1, auth_status=$9, connected_by_user_id=NULL, connected_at=NULL, updated_at=$10 \
                  WHERE tenant_id=$1 AND id=$2 RETURNING {COLUMNS}"))
                 .bind(auth.tenant_id).bind(id.0).bind(name.as_str()).bind(endpoint.as_str()).bind(transport.as_db_str())
                 .bind(&profile).bind(&scopes).bind(enabled).bind(status.as_db_str()).bind(now)

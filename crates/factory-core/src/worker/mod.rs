@@ -437,6 +437,7 @@ fn is_retryable_claim_error(err: &StoreError) -> bool {
         | StoreError::McpServerNameConflict { .. }
         | StoreError::InvalidMcpServer { .. }
         | StoreError::McpServerNotConnected(_)
+        | StoreError::McpServerConfigChanged(_)
         | StoreError::McpServerNotBound(_)
         | StoreError::McpToolOutsideBindingCeiling { .. }
         | StoreError::TenantNotFound(_)
