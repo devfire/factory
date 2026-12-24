@@ -17,15 +17,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::revalidation::{RevalidationSchedule, StreamAccess, check_stream_access};
 use crate::WebState;
 
 pub(crate) const SSE_CHANNEL_CAPACITY: usize = 32;
 pub(crate) const SSE_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 pub(crate) const SSE_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(5);
-/// How often a live stream re-validates its session and tenant binding;
-/// failure (revoked/expired session, tenant change, lookup error)
-/// terminates the stream. Bounds staleness at 60 s after revocation.
-pub(crate) const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
 /// Fallback re-read interval when no matching notification arrives.
 /// Recovers from a silently dead `LISTEN` connection or missed wake-up
 /// without waiting on event-bus traffic.
@@ -211,35 +208,6 @@ impl Drop for SsePermit {
     }
 }
 
-/// One re-validation of a live stream: the session must still resolve to
-/// the same user/tenant the stream was opened with, and — for a per-run
-/// stream (`run_id` present) — the run must still be visible in that
-/// tenant. Any failure terminates the stream.
-async fn stream_still_authorized(
-    identity_store: &dyn IdentityStore,
-    session_token_sha256: Option<&Sha256Hex>,
-    auth: &AuthContext,
-    clock: &dyn Clock,
-    run_store: &dyn RunQueryStore,
-    run_id: Option<RunId>,
-) -> bool {
-    let session_ok = match session_token_sha256 {
-        Some(token_sha256) => identity_store
-            .resolve_session(token_sha256, clock.now())
-            .await
-            .is_ok_and(|record| {
-                record.is_some_and(|r| r.user_id == auth.user_id && r.tenant_id == auth.tenant_id)
-            }),
-        None => false,
-    };
-    if !session_ok {
-        return false;
-    }
-    match run_id {
-        Some(id) => run_store.get_run(auth, id).await.is_ok(),
-        None => true,
-    }
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitOutcome {
     Changed,
@@ -259,7 +227,7 @@ pub(crate) struct SseLoop {
     pub(crate) run_id: Option<RunId>,
     pub(crate) min_read_gap: Duration,
     pub(crate) backoff: Duration,
-    pub(crate) last_revalidated: tokio::time::Instant,
+    pub(crate) revalidation: RevalidationSchedule,
 }
 
 impl SseLoop {
@@ -290,7 +258,7 @@ impl SseLoop {
             run_id,
             min_read_gap,
             backoff: SSE_ERROR_BACKOFF_INITIAL,
-            last_revalidated: tokio::time::Instant::now(),
+            revalidation: RevalidationSchedule::new(),
         };
         (sse, ReceiverStream::new(rx))
     }
@@ -340,9 +308,10 @@ impl SseLoop {
         true
     }
 
+    /// Checks the stream's session, tenant and run binding now. Returns
+    /// `false` when the stream must stop.
     async fn revalidate_now(&mut self) -> bool {
-        self.last_revalidated = tokio::time::Instant::now();
-        stream_still_authorized(
+        let access = check_stream_access(
             &*self.identity_store,
             self.session_token_sha256.as_ref(),
             &self.auth,
@@ -350,11 +319,21 @@ impl SseLoop {
             &*self.run_store,
             self.run_id,
         )
-        .await
+        .await;
+        let keep_open = self.revalidation.record(&access);
+        if let StreamAccess::Unknown(err) = &access {
+            tracing::warn!(
+                tenant_id = %self.auth.tenant_id,
+                error = %err,
+                keep_open,
+                "sse stream re-validation failed"
+            );
+        }
+        keep_open
     }
 
     pub(crate) async fn revalidate_if_due(&mut self) -> bool {
-        if self.last_revalidated.elapsed() < SSE_REVALIDATE_INTERVAL {
+        if !self.revalidation.is_due() {
             return true;
         }
         self.revalidate_now().await
@@ -392,7 +371,7 @@ impl SseLoop {
         let resync_at = wait_started + SSE_RESYNC_INTERVAL;
 
         loop {
-            let next_revalidate = self.last_revalidated + SSE_REVALIDATE_INTERVAL;
+            let next_revalidate = self.revalidation.next_at();
 
             let wake = tokio::select! {
                 biased;

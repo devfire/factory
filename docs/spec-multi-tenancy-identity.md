@@ -292,8 +292,9 @@ cookie/device session scheme, README single-tenant section.
 - SSE streams (`crates/factory-web/src/sse.rs:100`): today the run is authorized once at
   connect, then polled in a spawned task. Streams carry the session they were opened
   with and **re-validate every 60 s** (session exists, not revoked, tenant still matches
-  the run's tenant); failure terminates the stream. Bounded staleness is therefore 60 s,
-  not "until the run finishes".
+  the run's tenant); a negative answer terminates the stream. Bounded staleness is
+  therefore 60 s, not "until the run finishes". A store error is not an answer: the
+  check retries with backoff, and the stream closes after 60 s without one.
 - `sweep_maintenance` also prunes expired `oauth_auth_requests`, expired/consumed
   `oauth_device_codes`, and expired/revoked sessions (revoked rows kept until natural
   expiry for audit, then swept).

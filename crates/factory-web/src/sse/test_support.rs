@@ -29,7 +29,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::revalidation::RevalidationSchedule;
 use super::stream_loop::{SSE_CHANNEL_CAPACITY, SSE_ERROR_BACKOFF_INITIAL, SseLoop};
+
+/// Session token every [`build_sse_loop`] stream is opened with.
+pub(crate) const TEST_SESSION_TOKEN: &str = "test-session-token";
 
 pub(crate) struct FixedClock;
 impl Clock for FixedClock {
@@ -47,6 +51,7 @@ pub(crate) struct FakeState {
 }
 
 pub(crate) struct FakeStore {
+    pub(crate) identity: InMemoryIdentityStore,
     pub(crate) state: Mutex<FakeState>,
     pub(crate) list_runs_calls: AtomicUsize,
     pub(crate) list_workflows_calls: AtomicUsize,
@@ -56,6 +61,7 @@ pub(crate) struct FakeStore {
 impl FakeStore {
     pub(crate) fn new(runs: Vec<WorkflowRun>, events: Vec<RunEvent>) -> Self {
         Self {
+            identity: InMemoryIdentityStore::new(),
             state: Mutex::new(FakeState {
                 runs,
                 events,
@@ -302,7 +308,7 @@ pub(crate) async fn build_sse_loop(
     impl tokio_stream::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
     AuthContext,
 ) {
-    let identity_store = Arc::new(InMemoryIdentityStore::default());
+    let identity_store = Arc::new(store.identity.clone());
     let now = FixedClock.now();
     let outcome = identity_store
         .sync_login(
@@ -317,7 +323,7 @@ pub(crate) async fn build_sse_loop(
         )
         .await
         .unwrap();
-    let token_sha256 = hash_session_token("test-session-token");
+    let token_sha256 = hash_session_token(TEST_SESSION_TOKEN);
     identity_store
         .create_session(&NewSession {
             token_sha256: token_sha256.clone(),
@@ -350,7 +356,7 @@ pub(crate) async fn build_sse_loop(
         run_id,
         min_read_gap,
         backoff: SSE_ERROR_BACKOFF_INITIAL,
-        last_revalidated: tokio::time::Instant::now(),
+        revalidation: RevalidationSchedule::new(),
     };
     let body = Sse::new(ReceiverStream::new(rx))
         .into_response()
