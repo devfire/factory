@@ -8,6 +8,7 @@ mod outcome;
 mod providers;
 mod publish;
 mod quota;
+mod repo_token;
 mod runner;
 mod seccomp;
 mod session;

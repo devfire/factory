@@ -3,9 +3,10 @@ use super::command::{SandboxCommand, SandboxPaths, build_bwrap_command, resolve_
 use super::config::BubblewrapConfig;
 use super::outcome::{PostCapture, finish_after_capture, with_grant_spend};
 use super::providers::push_unique_secrets;
-use super::publish::{Publication, mint_auth, revoke_auth};
+use super::publish::Publication;
 use super::quota::DiskQuotaDirs;
-use super::{cancellable, launch_err, memfd, ws_err};
+use super::repo_token::with_repository_token;
+use super::{launch_err, memfd, ws_err};
 use crate::forge::GitAuth;
 use crate::git::{self, RemoteGuard};
 use crate::path::write_input_file;
@@ -122,12 +123,8 @@ impl BubblewrapRunner {
             .map(Path::to_path_buf)
             .unwrap_or_default();
 
-        cancellable(
-            self.checkout(&req, &workspace_dir, &in_dir, &out_dir),
-            deadline,
-            &cancel,
-        )
-        .await?;
+        self.checkout(&req, &workspace_dir, &in_dir, &out_dir, deadline, &cancel)
+            .await?;
 
         let SandboxCommand {
             argv,
@@ -200,7 +197,7 @@ impl BubblewrapRunner {
             remote_guard: &self.config.remote_guard,
             deadline,
             cancel: &cancel,
-            forge: self.config.forge.as_deref(),
+            forge: self.config.forge.as_ref(),
             captured,
             session: &session,
         })
@@ -218,20 +215,28 @@ impl BubblewrapRunner {
         workspace_dir: &Path,
         in_dir: &Path,
         out_dir: &Path,
+        deadline: Instant,
+        cancel: &CancellationToken,
     ) -> Result<(), HarnessError> {
-        let forge = self.config.forge.as_deref();
-        let git_auth = mint_auth(forge, req, TokenScope::Read).await?;
-        let checkout = prepare_sandbox_dirs_and_checkout(
-            req,
-            workspace_dir,
-            in_dir,
-            out_dir,
-            git_auth.as_ref(),
-            &self.config.remote_guard,
+        with_repository_token(
+            self.config.forge.as_ref(),
+            req.repository.as_ref(),
+            TokenScope::Read,
+            deadline,
+            cancel,
+            |auth| async move {
+                prepare_sandbox_dirs_and_checkout(
+                    req,
+                    workspace_dir,
+                    in_dir,
+                    out_dir,
+                    auth.as_ref(),
+                    &self.config.remote_guard,
+                )
+                .await
+            },
         )
-        .await;
-        revoke_auth(forge, git_auth).await;
-        checkout
+        .await
     }
 
     async fn execute_git_publish(
@@ -250,10 +255,10 @@ impl BubblewrapRunner {
         let publication = Publication {
             req,
             workspace_dir,
-            forge: self.config.forge.as_deref(),
+            forge: self.config.forge.as_ref(),
             remote_guard: &self.config.remote_guard,
         };
-        let published = cancellable(publication.run(), deadline, &cancel).await?;
+        let published = publication.run(deadline, &cancel).await?;
         Ok(TaskOutcome {
             exit_code: 0,
             stdout: String::new(),

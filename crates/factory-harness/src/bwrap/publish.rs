@@ -2,6 +2,7 @@
 //! single-repository write token that exists only for this step.
 
 use super::launch_err;
+use super::repo_token::with_repository_token;
 use crate::forge::GitAuth;
 use crate::git::{self, RemoteGuard};
 use factory_core::error::HarnessError;
@@ -10,38 +11,12 @@ use factory_core::forge::{
 };
 use factory_core::model::{HarnessRequest, PublishedRevision, WorkspaceMode};
 use std::path::Path;
+use std::sync::Arc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
-fn forge_err(action: &str, err: &ForgeError) -> HarnessError {
+pub(super) fn forge_err(action: &str, err: &ForgeError) -> HarnessError {
     launch_err(format!("{action}: {err}"), err.is_transient())
-}
-
-/// Auth for the run's connected repository, or `None` for a bare-URL run,
-/// which never gets a forge credential.
-pub(super) async fn mint_auth(
-    forge: Option<&dyn ForgeTaskApi>,
-    req: &HarnessRequest,
-    scope: TokenScope,
-) -> Result<Option<GitAuth>, HarnessError> {
-    let Some(grant) = &req.repository else {
-        return Ok(None);
-    };
-    let Some(forge) = forge else {
-        return Err(launch_err(
-            "run targets a connected repository but this worker has no GitHub App configured",
-            false,
-        ));
-    };
-    let token = forge
-        .mint_token(grant, scope)
-        .await
-        .map_err(|e| forge_err("cannot mint a repository token", &e))?;
-    Ok(Some(GitAuth::installation(&grant.host, token)))
-}
-
-pub(super) async fn revoke_auth(forge: Option<&dyn ForgeTaskApi>, auth: Option<GitAuth>) {
-    if let (Some(forge), Some(auth)) = (forge, auth) {
-        forge.revoke_token(auth.forge_token()).await;
-    }
 }
 
 #[derive(Default)]
@@ -54,12 +29,17 @@ pub(super) struct Published {
 pub(super) struct Publication<'a> {
     pub(super) req: &'a HarnessRequest,
     pub(super) workspace_dir: &'a Path,
-    pub(super) forge: Option<&'a dyn ForgeTaskApi>,
+    pub(super) forge: Option<&'a Arc<dyn ForgeTaskApi>>,
     pub(super) remote_guard: &'a RemoteGuard,
 }
 
 impl Publication<'_> {
-    pub(super) async fn run(self) -> Result<Published, HarnessError> {
+    /// Races the publication against `cancel` and `deadline`.
+    pub(super) async fn run(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Published, HarnessError> {
         let push_requested = matches!(self.req.workspace_mode, WorkspaceMode::WritableWorktree)
             && self.req.publish_revision_ref.is_some();
         if !push_requested && self.req.change_request.is_none() {
@@ -76,10 +56,15 @@ impl Publication<'_> {
         } else {
             TokenScope::Push
         };
-        let auth = mint_auth(self.forge, self.req, scope).await?;
-        let published = self.publish(auth.as_ref(), push_requested).await;
-        revoke_auth(self.forge, auth).await;
-        published
+        with_repository_token(
+            self.forge,
+            self.req.repository.as_ref(),
+            scope,
+            deadline,
+            cancel,
+            |auth| async move { self.publish(auth.as_ref(), push_requested).await },
+        )
+        .await
     }
 
     async fn publish(&self, auth: Option<&GitAuth>, push: bool) -> Result<Published, HarnessError> {

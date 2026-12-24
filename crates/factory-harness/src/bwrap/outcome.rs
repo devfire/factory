@@ -1,7 +1,7 @@
 use super::capture::CapturedOutput;
+use super::launch_err;
 use super::publish::{Publication, Published};
 use super::session::{ProxySession, proxy_known_cost};
-use super::{cancellable, launch_err};
 use crate::git::RemoteGuard;
 use crate::path::read_bounded_artifact;
 use crate::proxy::{GrantUsageSnapshot, Provider, reconcile_task_cost, redact_bytes};
@@ -9,6 +9,7 @@ use factory_core::error::HarnessError;
 use factory_core::forge::ForgeTaskApi;
 use factory_core::model::{CostUsd, HarnessRequest, MAX_ARTIFACT_BYTES, TaskOutcome};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -21,15 +22,15 @@ pub(super) struct PostCapture<'a> {
     pub(super) remote_guard: &'a RemoteGuard,
     pub(super) deadline: Instant,
     pub(super) cancel: &'a CancellationToken,
-    pub(super) forge: Option<&'a dyn ForgeTaskApi>,
+    pub(super) forge: Option<&'a Arc<dyn ForgeTaskApi>>,
     pub(super) captured: CapturedOutput,
     pub(super) session: &'a ProxySession,
 }
 
 /// Post-capture finish for `execute_inner`: cost reconciliation,
 /// artifact collection, publication, and provider-cost attribution. Every
-/// failure carries the observed spend, including a publication that
-/// `cancellable` dropped midway.
+/// failure carries the observed spend, including a publication cancelled
+/// midway.
 pub(super) async fn finish_after_capture(
     params: PostCapture<'_>,
 ) -> Result<TaskOutcome, HarnessError> {
@@ -61,7 +62,7 @@ pub(super) async fn finish_after_capture(
             forge,
             remote_guard,
         };
-        let published = cancellable(publication.run(), deadline, cancel).await?;
+        let published = publication.run(deadline, cancel).await?;
         Ok((artifacts, published))
     }
     .await;
@@ -211,18 +212,16 @@ pub(super) async fn collect_artifacts(
 mod tests {
     use super::{PostCapture, finish_after_capture, provider_debits};
     use crate::bwrap::capture::CapturedOutput;
+    use crate::bwrap::repo_token::tests::SlowMintForge;
     use crate::bwrap::session::ProxySession;
     use crate::git::RemoteGuard;
     use crate::proxy::{GrantUsageSnapshot, Provider, TokenUsage};
     use factory_core::error::HarnessErrorKind;
-    use factory_core::forge::{
-        ChangeRequestInput, ChangeRequestRef, CommitAuthor, ForgeError, ForgeTaskApi, ForgeToken,
-        RepositoryGrant, TokenScope,
-    };
+    use factory_core::forge::{ForgeTaskApi, RepositoryGrant};
     use factory_core::model::{
         CostUsd, HarnessCommand, HarnessRequest, NetworkAccess, WorkspaceMode,
     };
-    use tokio_util::sync::CancellationToken;
+    use std::sync::Arc;
 
     fn anthropic_snapshot(cost: CostUsd) -> GrantUsageSnapshot {
         GrantUsageSnapshot {
@@ -250,44 +249,13 @@ mod tests {
         }
     }
 
-    /// Cancels the task once publication has started, then never answers.
-    #[derive(Debug)]
-    struct CancellingForge(CancellationToken);
-
-    #[async_trait::async_trait]
-    impl ForgeTaskApi for CancellingForge {
-        async fn mint_token(
-            &self,
-            _grant: &RepositoryGrant,
-            _scope: TokenScope,
-        ) -> Result<ForgeToken, ForgeError> {
-            self.0.cancel();
-            std::future::pending().await
-        }
-
-        async fn revoke_token(&self, _token: &ForgeToken) {}
-
-        async fn commit_author(&self) -> Result<CommitAuthor, ForgeError> {
-            unreachable!("no token was minted")
-        }
-
-        async fn create_change_request(
-            &self,
-            _token: &ForgeToken,
-            _grant: &RepositoryGrant,
-            _input: &ChangeRequestInput,
-            _trailer: &str,
-        ) -> Result<ChangeRequestRef, ForgeError> {
-            unreachable!("no token was minted")
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelled_publication_carries_run_cost_and_connection_debit() {
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_publication_carries_spend_and_revokes_its_late_token() {
         let connection = uuid::Uuid::from_u128(1);
         let cost = CostUsd::try_from_micros(42_000).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let cancel = CancellationToken::new();
+        let forge = Arc::new(SlowMintForge::default());
+        let api: Arc<dyn ForgeTaskApi> = forge.clone();
         let req = HarnessRequest {
             run_id: factory_core::ids::RunId::new(),
             task_id: factory_core::ids::TaskId::new(),
@@ -321,8 +289,8 @@ mod tests {
             out_dir: dir.path(),
             remote_guard: &RemoteGuard::default(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            cancel: &cancel,
-            forge: Some(&CancellingForge(cancel.clone())),
+            cancel: &forge.on_mint,
+            forge: Some(&api),
             captured: CapturedOutput {
                 exit_code: 0,
                 stdout: String::new(),
@@ -349,6 +317,7 @@ mod tests {
         assert!(matches!(error.kind, HarnessErrorKind::Cancelled));
         assert_eq!(error.observed_cost_usd(), Some(cost));
         assert_eq!(error.observed_llm_debits(), [(connection, cost)]);
+        assert_eq!(*forge.revoked.lock().unwrap(), ["minted"]);
     }
 
     #[test]
