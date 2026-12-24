@@ -1,5 +1,5 @@
 //! Spec-driven requests against a seeded deployment, shared by the
-//! conformance sweep and scenarios.
+//! conformance sweep and other API suites.
 
 #![allow(clippy::indexing_slicing)]
 

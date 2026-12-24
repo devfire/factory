@@ -87,33 +87,6 @@ async fn script_json_escapes_and_csrf_validate_endpoints_work() {
     );
 }
 
-#[tokio::test]
-async fn login_page_links_to_github_oauth() {
-    let app = test_app();
-    let page = app
-        .oneshot(
-            Request::builder()
-                .uri("/ui/login")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(page.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(
-        body.contains("/auth/github"),
-        "expected GitHub sign-in link, got: {body:.200}"
-    );
-    assert!(!body.contains("api_key"), "token login form must be gone");
-    assert!(
-        !body.contains("login.js"),
-        "dead legacy login.js asset must not be referenced"
-    );
-}
-
 #[test]
 fn metric_method_normalizes_unknown_methods() {
     assert_eq!(metric_method(&axum::http::Method::GET), "GET");

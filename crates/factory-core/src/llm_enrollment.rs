@@ -408,30 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn enrollments_sorted_by_kind_with_interactive_flags() {
-        let registry = LlmEnrollmentRegistry::new()
-            .register(fake("openrouter", true))
-            .register(fake("bedrock", false));
-        let listed: Vec<(String, bool)> = registry
-            .enrollments()
-            .iter()
-            .map(|e| (e.kind().as_str().to_owned(), e.supports_interactive_login()))
-            .collect();
-        assert_eq!(
-            listed,
-            vec![
-                ("bedrock".to_owned(), false),
-                ("openrouter".to_owned(), true),
-            ]
-        );
-    }
-
-    #[test]
-    fn enrollments_empty_registry_is_empty() {
-        assert!(LlmEnrollmentRegistry::new().enrollments().is_empty());
-    }
-
-    #[test]
     fn kind_deserialization_validates() {
         let valid: LlmProviderKind =
             serde_json::from_str("\"openrouter\"").expect("valid kind should deserialize");

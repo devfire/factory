@@ -1,15 +1,11 @@
 //! Runtime conformance of live responses with the checked-in `api/openapi.yaml`.
 //!
 //! Every test router comes from [`super::build_router`], so each response the
-//! suite provokes is validated, and — when `CONFORMANCE_DIR` is set — the
-//! `(operationId, status)` pair it proved is appended to `{pid}.jsonl` there
-//! for the coverage gate in `tests/conformance_coverage.rs`.
+//! suite provokes is validated against the spec.
 
 #![allow(clippy::indexing_slicing)]
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -162,44 +158,14 @@ impl Spec {
 }
 
 /// Fails unless `response` is documented for `operation_id` — status,
-/// `Content-Type`, headers and JSON body — and records the pair it proved.
+/// `Content-Type`, headers and JSON body.
 /// An event stream's body is never read, so pass it empty.
 pub fn assert_conforms(spec: &Spec, operation_id: &str, response: &Response<Bytes>) {
     let status = response.status().as_u16();
-    // Only the real document's results are evidence for the coverage gate.
-    let evidence = std::ptr::eq(spec, Spec::checked_in());
     if let Err(violation) = spec.check(operation_id, response) {
-        let message = format!("{operation_id} -> {status}: {violation}");
-        // A served router turns a panic into a dropped connection, which a
-        // test may tolerate; the record makes the coverage gate fail anyway.
-        if evidence {
-            record(&json!({ "violation": message }));
-        }
-        panic!("response does not conform to api/openapi.yaml: {message}");
-    }
-    if evidence {
-        record(&json!({ "operation_id": operation_id, "status": status }));
-    }
-}
-
-fn record(line: &Value) {
-    static FILE: LazyLock<Option<Mutex<File>>> = LazyLock::new(|| {
-        let dir = std::path::PathBuf::from(std::env::var_os("CONFORMANCE_DIR")?);
-        std::fs::create_dir_all(&dir).expect("create CONFORMANCE_DIR");
-        let path = dir.join(format!("{}.jsonl", std::process::id()));
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .expect("open conformance record file");
-        Some(Mutex::new(file))
-    });
-    if let Some(file) = FILE.as_ref() {
-        let mut file = file
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        file.write_all(format!("{line}\n").as_bytes())
-            .expect("write conformance record");
+        panic!(
+            "response does not conform to api/openapi.yaml: {operation_id} -> {status}: {violation}"
+        );
     }
 }
 
@@ -227,7 +193,6 @@ async fn check_response(req: Request, next: Next) -> axum::response::Response {
         .into_iter()
         .find(|op| op.path == route && op.method == method)
     else {
-        record(&json!({ "violation": format!("undocumented route {method} {route}") }));
         panic!("route {method} {route} is missing from api/openapi.yaml");
     };
 

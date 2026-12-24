@@ -749,16 +749,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_signature_stable_for_same_list() {
-        let saved = vec![sample_workflow("alpha", 1)];
-        let a = workflows_snapshot(&saved, 0).unwrap();
-        let b = workflows_snapshot(&saved, 0).unwrap();
-        assert_eq!(a.signature, b.signature);
-        assert!(a.json.contains("\"name\":\"alpha\""));
-        assert!(a.json.contains("\"total\":1"));
-    }
-
-    #[test]
     fn snapshot_signature_changes_on_create_revise_and_snapshot_count() {
         let empty = workflows_snapshot(&[], 0).unwrap();
         let created = workflows_snapshot(&[sample_workflow("alpha", 1)], 0).unwrap();

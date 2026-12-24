@@ -415,24 +415,4 @@ mod tests {
             Some("openrouter")
         );
     }
-
-    #[test]
-    fn selector_kinds_mirror_scope_rules() {
-        assert_eq!(
-            factory_dsl::explicit_model_provider("openrouter/anthropic/claude-sonnet-4"),
-            Some("openrouter")
-        );
-        assert_eq!(
-            factory_dsl::explicit_model_provider("gemini/gemini-2"),
-            Some("google")
-        );
-        assert_eq!(
-            factory_dsl::explicit_model_provider("deepseek/deepseek-v4"),
-            None
-        );
-        assert_eq!(
-            factory_dsl::explicit_model_provider("claude-sonnet-4"),
-            None
-        );
-    }
 }

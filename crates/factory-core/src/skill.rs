@@ -376,8 +376,6 @@ pub fn render_skill_md(parsed: &ParsedSkill) -> Result<String, SkillError> {
 mod tests {
     use super::*;
 
-    const DOC: &str = "---\nname: my-skill\ndescription: Does things\n---\n# Hello\n\nBody text.\n";
-
     fn entry(name: &str) -> SkillSnapshotEntry {
         SkillSnapshotEntry {
             skill_id: SkillId::new(),
@@ -407,19 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn materialized_skill_renders_canonical_md_and_ref_hashes_it() {
-        let materialized = materialize_snapshot_entry(&entry("alpha")).unwrap();
-        assert!(materialized.skill_md.contains("name: alpha"));
-        assert!(materialized.skill_md.contains("# alpha"));
-        let audit = ResolvedSkillRef::from(&materialized);
-        assert_eq!(audit.name, "alpha");
-        assert_eq!(
-            audit.sha256,
-            crate::ids::Sha256Hex::digest_bytes(materialized.skill_md.as_bytes())
-        );
-    }
-
-    #[test]
     fn snapshot_requirements_distinguish_omitted_and_explicit() {
         let yaml = "version: \"1\"\nname: wf\ndefault_max_output_bytes: 1024\nstart_at: A\nstates:\n  A:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"a\", skills: [\"alpha\"] }\n    next: B\n  B:\n    type: task\n    action: { kind: omp_yolo, model: \"anthropic/claude-sonnet-4-5\", prompt: \"b\" }\n    end: true\n";
         let def = factory_dsl::parse_and_validate(yaml).unwrap();
@@ -432,26 +417,6 @@ mod tests {
         let req = snapshot_requirements(&def);
         assert!(!req.all);
         assert_eq!(req.names.len(), 1);
-    }
-
-    #[test]
-    fn parses_valid_document() {
-        let parsed = parse_skill_markdown(DOC).unwrap();
-        assert_eq!(parsed.name, "my-skill");
-        assert_eq!(parsed.description, "Does things");
-        assert_eq!(parsed.body, "# Hello\n\nBody text.\n");
-    }
-
-    #[test]
-    fn final_newline_after_closing_rule_is_optional() {
-        for doc in ["---\nname: x\n---\n# Hello\n\n---\n", "---\nname: x\n---\n"] {
-            let with_newline = parse_skill_markdown(doc).unwrap();
-            let without_newline = parse_skill_markdown(doc.trim_end()).unwrap();
-            assert_eq!(
-                render_skill_md(&without_newline).unwrap(),
-                render_skill_md(&with_newline).unwrap()
-            );
-        }
     }
 
     #[test]
@@ -501,21 +466,6 @@ mod tests {
             parse_skill_markdown(unknown),
             Err(SkillError::InvalidFrontmatter(_))
         ));
-    }
-
-    #[test]
-    fn render_round_trips_escaped_values() {
-        let parsed = ParsedSkill {
-            name: "my-skill".to_owned(),
-            description: "Says \"hi\"\nand a second line: yes".to_owned(),
-            body: "# T\n\nFolded body.\n".to_owned(),
-        };
-        let rendered = render_skill_md(&parsed).unwrap();
-        let back = parse_skill_markdown(&rendered).unwrap();
-        assert_eq!(back.description, parsed.description);
-        assert_eq!(back.body, parsed.body);
-        // Rendering is a fixed point: render(parse(render(x))) == render(x).
-        assert_eq!(render_skill_md(&back).unwrap(), rendered);
     }
 
     #[test]

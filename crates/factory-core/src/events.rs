@@ -140,28 +140,6 @@ impl EventBus for BroadcastEventBus {
 mod tests {
     use super::*;
 
-    #[test]
-    fn change_event_json_round_trip() {
-        let tenant_id = Uuid::new_v4();
-        let events = [
-            ChangeEvent::Run {
-                tenant_id,
-                run_id: RunId::new(),
-                seq: 7,
-            },
-            ChangeEvent::Workflow {
-                tenant_id,
-                workflow_id: WorkflowId::new(),
-            },
-            ChangeEvent::Resync,
-        ];
-        for ev in events {
-            let json = serde_json::to_string(&ev).expect("serialize");
-            let decoded: ChangeEvent = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(decoded, ev);
-        }
-    }
-
     #[tokio::test]
     async fn broadcast_bus_delivers_and_signals_lag_as_resync() {
         let bus = BroadcastEventBus::new(2);

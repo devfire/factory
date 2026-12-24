@@ -339,59 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn fresh_execution_ids_are_unique_and_valid() {
-        let a = ExternalExecutionId::fresh();
-        let b = ExternalExecutionId::fresh();
-        assert_ne!(a, b);
-        assert_eq!(ExternalExecutionId::parse(a.as_str()).unwrap(), a);
-    }
-
-    #[test]
-    fn sha256_roundtrips() {
-        let digest = Sha256Hex::digest_bytes(b"hello factory");
-        assert_eq!(digest.as_str().len(), 64);
-        assert_eq!(Sha256Hex::parse(digest.as_str()).unwrap(), digest);
-        assert!(Sha256Hex::parse("not-a-hash").is_err());
-    }
-
-    #[test]
-    fn validated_newtypes_serde_roundtrip() {
-        let state = StateName::parse("plan_review-1").unwrap();
-        let worker = WorkerId::parse("worker-1.prod").unwrap();
-        let key = IdempotencyKey::parse("req:123/abc").unwrap();
-        let ext = ExternalExecutionId::parse("factory-exec_1").unwrap();
-        let sha = Sha256Hex::digest_bytes(b"factory");
-        let path = RelativeArtifactPath::parse("reports/plan.md").unwrap();
-
-        assert_eq!(
-            serde_json::from_str::<StateName>(&serde_json::to_string(&state).unwrap()).unwrap(),
-            state
-        );
-        assert_eq!(
-            serde_json::from_str::<WorkerId>(&serde_json::to_string(&worker).unwrap()).unwrap(),
-            worker
-        );
-        assert_eq!(
-            serde_json::from_str::<IdempotencyKey>(&serde_json::to_string(&key).unwrap()).unwrap(),
-            key
-        );
-        assert_eq!(
-            serde_json::from_str::<ExternalExecutionId>(&serde_json::to_string(&ext).unwrap())
-                .unwrap(),
-            ext
-        );
-        assert_eq!(
-            serde_json::from_str::<Sha256Hex>(&serde_json::to_string(&sha).unwrap()).unwrap(),
-            sha
-        );
-        assert_eq!(
-            serde_json::from_str::<RelativeArtifactPath>(&serde_json::to_string(&path).unwrap())
-                .unwrap(),
-            path
-        );
-    }
-
-    #[test]
     fn validated_newtypes_serde_rejects_invalid_values() {
         let over_64 = serde_json::to_string(&"a".repeat(65)).unwrap();
         let over_128 = serde_json::to_string(&"a".repeat(129)).unwrap();

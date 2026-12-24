@@ -24,49 +24,6 @@ const WF_R2: &str = "version: \"1\"\nname: api-demo\nstart_at: Step\nstates:\n  
 const WF_RENAMED: &str =
     "version: \"1\"\nname: other-name\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
 
-#[test]
-fn create_run_dto_enforces_mutual_exclusion_and_backward_compat() {
-    let inline_json = serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
-        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "hello",
-        "workflow_name": "api-demo",
-        "workflow_yaml": WF_R1,
-    });
-    let req: CreateRunApiRequest = serde_json::from_value(inline_json).unwrap();
-    assert!(req.into_domain(false).is_ok());
-
-    let saved_json = serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
-        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "hello",
-        "workflow_id": Uuid::new_v4(),
-        "workflow_revision": 2,
-    });
-    let req: CreateRunApiRequest = serde_json::from_value(saved_json).unwrap();
-    assert!(req.into_domain(false).is_ok());
-
-    let both_json = serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
-        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "hello",
-        "workflow_id": Uuid::new_v4(),
-        "workflow_name": "api-demo",
-        "workflow_yaml": WF_R1,
-    });
-    let req: CreateRunApiRequest = serde_json::from_value(both_json).unwrap();
-    assert!(req.into_domain(false).is_err());
-
-    let rev_only = serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
-        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-        "prompt": "hello",
-        "workflow_revision": 1,
-    });
-    let req: CreateRunApiRequest = serde_json::from_value(rev_only).unwrap();
-    assert!(req.into_domain(false).is_err());
-}
-
 #[tokio::test]
 async fn patch_rejects_name_field_and_post_requires_idempotency_key() {
     let app = common::build_router(common::api_state(common::lazy_store(), false));

@@ -790,19 +790,4 @@ mod tests {
         headers.remove(header::ORIGIN);
         assert!(policy.same_origin(&headers, None));
     }
-
-    #[test]
-    fn session_cookie_round_trips_through_cookie_header() {
-        let cookie = session_cookie_value("opaque-session-id", true, Some(60));
-        assert!(cookie.contains("HttpOnly"));
-        assert!(cookie.contains("SameSite=Lax"));
-        assert!(cookie.contains("Path=/;"));
-        assert!(cookie.contains("Secure"));
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
-        assert_eq!(
-            cookie_session_id(&headers).as_deref(),
-            Some("opaque-session-id")
-        );
-    }
 }

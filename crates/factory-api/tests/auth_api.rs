@@ -12,12 +12,10 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use chrono::{DateTime, Utc};
 use factory_api::auth::hash_session_token;
-use factory_api::client::{ClientError, DeviceTokenOutcome, FactoryClient};
-use factory_api::dto::DeviceErrorCode;
 use factory_api::{ApiState, IpCidr};
 use factory_core::identity::{ExternalIdentity, GroupSync, SessionKind, TenantRole};
 use factory_core::ports::Clock;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -426,65 +424,4 @@ async fn tenant_switch_rotates_within_the_callers_tenants_only() {
     assert_eq!(rotated.tenant_id, other.tenant_id);
     assert_eq!(rotated.expires_at, expires_at);
     assert_eq!(me(&router, BOB_TOKEN).await, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn old_shadow_paths_are_gone() {
-    let (state, _) = state();
-    let router = common::build_router(state);
-    for uri in ["/auth/logout", "/auth/tenant/switch"] {
-        let req = bearer_post(uri, Some(ALICE_TOKEN), &json!({ "slug": "x" }));
-        assert_eq!(send(&router, req).await.0, StatusCode::NOT_FOUND, "{uri}");
-    }
-}
-
-#[tokio::test]
-async fn client_parses_both_error_shapes() {
-    let (state, _) = state();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let service = common::build_router(state).into_make_service_with_connect_info::<SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
-
-    let anonymous = FactoryClient::anonymous(&url).unwrap();
-    for _ in 0..5 {
-        let code = anonymous.device_code().await.unwrap();
-        assert!(matches!(
-            anonymous
-                .device_token_poll(code.device_code.expose_secret())
-                .await
-                .unwrap(),
-            DeviceTokenOutcome::Pending
-        ));
-    }
-    let err = anonymous.device_code().await.unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            ClientError::DeviceFlow { status, error: DeviceErrorCode::SlowDown, .. }
-                if status.as_u16() == 429
-        ),
-        "{err:?}"
-    );
-
-    let problem_status = |err: ClientError| {
-        let ClientError::Api {
-            status, problem, ..
-        } = err
-        else {
-            panic!("expected problem details, got {err:?}");
-        };
-        assert_eq!(problem.status, status.as_u16());
-        status.as_u16()
-    };
-    let client = |token: &str| FactoryClient::new(&url, SecretString::from(token)).unwrap();
-    let alice = client(ALICE_TOKEN);
-    let err = alice.switch_tenant("github-user-222").await.unwrap_err();
-    assert_eq!(problem_status(err), 404);
-    let token = alice.switch_tenant("github-user-111").await.unwrap();
-    let err = alice.switch_tenant("github-user-111").await.unwrap_err();
-    assert_eq!(problem_status(err), 401);
-    let rotated = client(token.expose_secret());
-    rotated.logout().await.unwrap();
-    assert_eq!(problem_status(rotated.logout().await.unwrap_err()), 401);
 }

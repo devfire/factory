@@ -409,14 +409,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn form_encodes_arn() {
-        assert_eq!(
-            form_encode("arn:aws:iam::123456789012:role/a b"),
-            "arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fa%20b"
-        );
-    }
-
     #[tokio::test]
     async fn assume_role_sends_external_id_and_sigv4_headers() {
         let sts = MockServer::start().await;

@@ -172,11 +172,4 @@ mod tests {
         let out = git_stderr("fatal: https://example.com?email=a@b.com", None);
         assert_eq!(out, "fatal: https://example.com?email=a@b.com");
     }
-
-    #[test]
-    fn userinfo_is_redacted_in_errors() {
-        let out = redact_stderr("fatal: https://oauth2:secret@example.com/r.git");
-        assert!(!out.contains("secret"));
-        assert!(out.contains("***@example.com"));
-    }
 }

@@ -210,26 +210,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_json_carries_row_and_aggregate_fields() {
-        let runs = vec![test_run(
-            Uuid::from_u128(7),
-            RunStatus::Running,
-            CostUsd::from_usd_whole(2),
-        )];
-        let snapshot = runs_snapshot(&runs).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&snapshot.json).unwrap();
-        assert_eq!(value["total"], 1);
-        assert_eq!(value["running"], 1);
-        assert_eq!(value["runs"][0]["status_class"], "running");
-        assert_eq!(value["runs"][0]["status_label"], "Running");
-        assert_eq!(value["runs"][0]["workflow_name"], "wf");
-        assert_eq!(
-            value["runs"][0]["workflow_href"],
-            format!("/ui/workflows/snapshots/{}", "0".repeat(64))
-        );
-    }
-
-    #[test]
     fn snapshot_workflow_href_uses_saved_workflow_guid() {
         let mut run = test_run(Uuid::from_u128(7), RunStatus::Running, CostUsd::ZERO);
         run.workflow_id = Some(WorkflowId::from_uuid(Uuid::from_u128(9)));

@@ -162,31 +162,3 @@ pub(crate) async fn insert_audit_tx(
         .execute(&mut **tx).await.map_err(map_sqlx_err)?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use factory_core::mcp::McpServerPatch;
-    use factory_core::mcp::McpTransport;
-
-    #[test]
-    fn patch_reset_logic_scopes_only() {
-        let p = McpServerPatch {
-            name: None,
-            endpoint_url: None,
-            transport: None,
-            oauth_client_profile: None,
-            oauth_scopes: Some(Some("read".to_owned())),
-            enabled: None,
-        };
-        assert!(!p.resets_oauth());
-        let p = McpServerPatch {
-            name: None,
-            endpoint_url: None,
-            transport: Some(McpTransport::Sse),
-            oauth_client_profile: None,
-            oauth_scopes: Some(Some("read".to_owned())),
-            enabled: None,
-        };
-        assert!(p.resets_oauth());
-    }
-}

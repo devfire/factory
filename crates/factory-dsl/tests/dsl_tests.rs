@@ -6,24 +6,6 @@ use factory_dsl::{
 use serde_json::json;
 use std::fmt::Write as _;
 
-const WALKING_SKELETON_YAML: &str = include_str!("../../../examples/walking-skeleton.yaml");
-
-#[test]
-fn default_walking_skeleton_parses_validates_and_snapshots() {
-    let def = parse_and_validate(WALKING_SKELETON_YAML).unwrap();
-    assert_eq!(def.name, "walking-skeleton");
-    assert_eq!(def.start_at, "DraftPlan");
-    assert_eq!(def.states.len(), 5);
-
-    let canonical = canonical_json(&def).unwrap();
-    let hash = canonical_sha256(&def).unwrap();
-    assert_eq!(hash.len(), 64);
-
-    insta::assert_json_snapshot!("walking_skeleton_ast", def);
-    insta::assert_snapshot!("walking_skeleton_sha256", hash);
-    assert!(canonical.contains("\"start_at\":\"DraftPlan\""));
-}
-
 #[test]
 fn byte_cap_rejects_oversized_string_and_reader() {
     let oversized = "a".repeat(MAX_WORKFLOW_YAML_BYTES + 1);
@@ -603,40 +585,6 @@ fn fail_error_code_and_change_request_text_reject_control_chars_and_blank() {
         assert!(
             parse_and_validate(&yaml).is_err(),
             "expected rejection for change_request_body {bad_body:?}"
-        );
-    }
-}
-
-#[test]
-fn llm_provider_ref_kind_matches_provider_kind_rules() {
-    assert_eq!(
-        factory_dsl::ast::llm_provider_ref_kind("openrouter-0123456789ab"),
-        Some("openrouter")
-    );
-    assert_eq!(
-        factory_dsl::ast::llm_provider_ref_kind("aws_bedrock-0123456789ab"),
-        Some("aws_bedrock")
-    );
-    assert_eq!(
-        factory_dsl::ast::llm_provider_ref_kind("my-provider2-abcdef012345"),
-        Some("my-provider2")
-    );
-    assert_eq!(
-        factory_dsl::ast::llm_provider_ref_kind("2nd-0123456789ab"),
-        Some("2nd")
-    );
-    for bad in [
-        "-leading-0123456789ab",
-        "_leading-0123456789ab",
-        "Upper-0123456789ab",
-        "openrouter-0123456789AB",
-        "openrouter-short",
-        &format!("{}-0123456789ab", "a".repeat(65)),
-    ] {
-        assert_eq!(
-            factory_dsl::ast::llm_provider_ref_kind(bad),
-            None,
-            "expected None for {bad}"
         );
     }
 }

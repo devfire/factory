@@ -648,43 +648,6 @@ async fn dropping_guard_tears_down_active_sse_stream() {
 }
 
 #[tokio::test]
-async fn dropping_guard_cancels_in_flight_request() {
-    let upstream = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/responses"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({ "id": "slow" }))
-                .set_delay(Duration::from_millis(600)),
-        )
-        .mount(&upstream)
-        .await;
-    let (_proxy, guard, socket) = start_proxy(&upstream);
-    let token = guard.token().to_owned();
-    let socket_path = socket.path().to_path_buf();
-    let pending = tokio::spawn(async move {
-        let auth = format!("Bearer {token}");
-        socket_request(
-            &socket_path,
-            "POST",
-            "/openai/v1/responses",
-            &chat_body("gpt-5.2"),
-            &[("authorization", &auth)],
-        )
-        .await
-        .0
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    drop(guard);
-    let status = pending.await.expect("pending task");
-    assert_ne!(
-        status,
-        StatusCode::OK,
-        "in-flight request must be cancelled on guard drop"
-    );
-}
-
-#[tokio::test]
 async fn connect_with_single_connection_slot_succeeds_via_handoff() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

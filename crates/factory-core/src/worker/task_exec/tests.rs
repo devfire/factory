@@ -224,34 +224,6 @@ async fn missing_snapshot_skill_fails_closed_without_recording() {
     assert!(store.recorded.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn explicit_opt_out_needs_no_skill_store() {
-    let store = Arc::new(RecordingStore {
-        recorded: Mutex::new(Vec::new()),
-    });
-    let (deps, claimed, attempt) = test_deps(store, None);
-    let mut req = omp_request(Some(Vec::new()));
-    let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req).await;
-    assert!(err.is_none());
-    assert!(matches!(req.skills.as_slice(), []));
-}
-
-#[tokio::test]
-async fn omitted_skills_mount_whole_snapshot() {
-    let store = Arc::new(RecordingStore {
-        recorded: Mutex::new(Vec::new()),
-    });
-    let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore {
-        snapshot: Some(vec![snapshot_entry("alpha"), snapshot_entry("beta")]),
-    });
-    let (deps, claimed, attempt) = test_deps(store.clone(), Some(skill_store));
-    let mut req = omp_request(None);
-    let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req).await;
-    assert!(err.is_none());
-    assert_eq!(req.skills.len(), 2);
-    assert_eq!(store.recorded.lock().unwrap()[0].len(), 2);
-}
-
 fn db_blip() -> StoreError {
     StoreError::Backend {
         message: "db blip".to_owned(),

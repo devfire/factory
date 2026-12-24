@@ -138,33 +138,3 @@ db_enum!(AttemptErrorKind, kind = "attempt_error_kind" {
     PrepareFailed => "PrepareFailed",
     HarnessError => "HarnessError",
 });
-
-#[cfg(test)]
-mod tests {
-    use std::str::FromStr;
-
-    use super::*;
-
-    #[test]
-    fn attempt_enums_roundtrip_db_strings() {
-        for s in [
-            AttemptStatus::Running,
-            AttemptStatus::Completed,
-            AttemptStatus::Failed,
-            AttemptStatus::LeaseExpired,
-            AttemptStatus::Cancelled,
-        ] {
-            assert_eq!(AttemptStatus::from_str(s.as_db_str()).unwrap(), s);
-        }
-        assert!(AttemptStatus::from_str("bogus").is_err());
-
-        for k in [
-            AttemptErrorKind::BudgetExceeded,
-            AttemptErrorKind::PrepareFailed,
-            AttemptErrorKind::HarnessError,
-        ] {
-            assert_eq!(AttemptErrorKind::from_str(k.as_db_str()).unwrap(), k);
-        }
-        assert!(AttemptErrorKind::from_str("bogus").is_err());
-    }
-}

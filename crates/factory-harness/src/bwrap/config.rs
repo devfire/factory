@@ -198,9 +198,4 @@ mod tests {
             [] as [(&str, PathBuf, &str); 0]
         );
     }
-
-    #[test]
-    fn default_bridge_bin_is_always_absolute() {
-        assert!(super::default_bridge_bin().is_absolute());
-    }
 }

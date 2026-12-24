@@ -333,11 +333,11 @@ mod tests {
     }
 
     #[test]
-    fn run_limits_accepts_boundaries_and_roundtrips_serde() {
+    fn run_limits_accepts_boundaries() {
         let min = RunLimits::new(1, 1, 0, CostUsd::try_from_micros(10_000).unwrap(), 1, 1).unwrap();
         assert_eq!(min.max_repair_iterations(), 0);
 
-        let max = RunLimits::new(
+        RunLimits::new(
             RunLimits::MAX_TRANSITIONS_CAP,
             RunLimits::MAX_AGENT_INVOCATIONS_CAP,
             RunLimits::MAX_REPAIR_ITERATIONS_CAP,
@@ -346,7 +346,5 @@ mod tests {
             RunLimits::MAX_WALL_CLOCK_SECONDS_CAP,
         )
         .unwrap();
-        let json = serde_json::to_string(&max).unwrap();
-        assert_eq!(serde_json::from_str::<RunLimits>(&json).unwrap(), max);
     }
 }

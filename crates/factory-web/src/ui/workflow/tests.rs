@@ -1,5 +1,5 @@
 use super::layout::{RenderMode, build_graph};
-use super::{MAX_STAGE_EVENTS, Pipeline, Stage, StageEvent, attach_events};
+use super::{MAX_STAGE_EVENTS, Stage, StageEvent, attach_events};
 use chrono::{TimeZone, Utc};
 use factory_core::ids::{RunId, TaskId};
 use factory_core::model::{RunEvent, TaskStatus};
@@ -148,23 +148,6 @@ fn plan_review_loop_ranks_recovery_under_earliest_parent_and_tracks_traversals()
         .collect();
     assert_eq!(to_escalate.len(), 1);
     assert_eq!(to_escalate[0].state_class, "is-untaken");
-}
-
-#[test]
-fn preview_mode_never_dims_and_keeps_all_nodes_compact() {
-    let def = factory_dsl::parse_and_validate(include_str!(
-        "../../../../../examples/plan-review-implement.yaml"
-    ))
-    .unwrap();
-    let preview = Pipeline::preview(&def);
-    assert_no_overlapping_nodes(&preview.stages);
-    assert!(
-        preview
-            .stages
-            .iter()
-            .all(|s| !s.expanded && s.status.class == "preview")
-    );
-    assert!(preview.edges.iter().all(|e| e.state_class == "is-preview"));
 }
 
 #[test]

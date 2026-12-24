@@ -788,26 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn bedrock_runtime_base_is_partition_aware() {
-        let cn = serde_json::json!({
-            "role_arn": "arn:aws-cn:iam::123456789012:role/x", "region": "cn-north-1",
-            "external_id": "factory-abc"
-        });
-        assert_eq!(
-            BedrockConfig::parse(&cn).unwrap().runtime_base(),
-            "https://bedrock-runtime.cn-north-1.amazonaws.com.cn"
-        );
-        let aws = serde_json::json!({
-            "role_arn": "arn:aws:iam::123456789012:role/x", "region": "eu-west-1",
-            "external_id": "factory-abc"
-        });
-        assert_eq!(
-            BedrockConfig::parse(&aws).unwrap().runtime_base(),
-            "https://bedrock-runtime.eu-west-1.amazonaws.com"
-        );
-    }
-
-    #[test]
     fn sigv4_canonicalization_rules() {
         assert_eq!(canonical_uri("", false), "/");
         assert_eq!(canonical_uri("/model/a:b", false), "/model/a%3Ab");

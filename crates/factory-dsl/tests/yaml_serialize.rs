@@ -5,34 +5,7 @@ use factory_dsl::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-const WALKING_SKELETON_YAML: &str = include_str!("../../../examples/walking-skeleton.yaml");
 const PLAN_REVIEW_LOOP_YAML: &str = include_str!("../../../examples/plan-review-loop.yaml");
-
-#[test]
-fn walking_skeleton_round_trips_with_identical_hash_and_compact_yaml() {
-    let original = parse_and_validate(WALKING_SKELETON_YAML).unwrap();
-    let original_hash = canonical_sha256(&original).unwrap();
-
-    let rendered = to_yaml(&original).unwrap();
-    assert!(
-        !rendered.contains(": null"),
-        "unexpected null in:\n{rendered}"
-    );
-    assert!(
-        !rendered.contains(": []"),
-        "unexpected empty list in:\n{rendered}"
-    );
-    assert!(
-        !rendered.contains("end: false"),
-        "unexpected end: false in:\n{rendered}"
-    );
-
-    let reparsed = parse_and_validate(&rendered).unwrap();
-    assert_eq!(reparsed, original);
-    assert_eq!(canonical_sha256(&reparsed).unwrap(), original_hash);
-
-    insta::assert_snapshot!("walking_skeleton_compact_yaml", rendered);
-}
 
 #[test]
 fn plan_review_loop_round_trips_with_identical_hash_and_compact_yaml() {

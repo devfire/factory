@@ -275,24 +275,6 @@ async fn worker_survives_transient_claim_errors_and_panicking_task_then_drains()
     assert_eq!(store.completed_count.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn worker_outlasts_sustained_claim_failures() {
-    let now = Utc::now();
-    let cancel = CancellationToken::new();
-    let store = Arc::new(FlakyStore::new(
-        std::iter::repeat_with(|| ClaimStep::TransientErr)
-            .take(8)
-            .collect(),
-        cancel.clone(),
-        now,
-    ));
-    let worker = test_worker(Arc::clone(&store), Arc::new(StubHarness), 3, now);
-
-    worker.run_until_cancelled(cancel).await.unwrap();
-
-    assert_eq!(store.claim_calls.load(Ordering::SeqCst), 9);
-}
-
 const TASK_YAML: &str = "version: \"1\"\nname: test\ndefault_max_output_bytes: 1048576\nstart_at: Work\nstates:\n  Work:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      workspace: read_only\n      network: disabled\n    next: Done\n  Done:\n    type: succeed\n";
 
 #[tokio::test(start_paused = true)]

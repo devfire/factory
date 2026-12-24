@@ -20,28 +20,6 @@ pub async fn test_auth(store: &PgStore) -> factory_core::identity::AuthContext {
     }
 }
 
-/// Returns once a session of the test database waits for a lock.
-#[allow(dead_code)]
-pub async fn wait_until_blocked(store: &PgStore) {
-    let poll = async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
-            )
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-            if blocked {
-                break;
-            }
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(30), poll)
-        .await
-        .unwrap();
-}
-
 /// Leases run on the database clock, so tests age the rows instead of `now`.
 #[allow(dead_code)]
 pub async fn expire_leases(store: &PgStore) {

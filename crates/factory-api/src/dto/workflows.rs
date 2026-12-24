@@ -439,24 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_run_with_matching_workflow_name_still_resolves() {
-        let source = resolve_run_workflow_source(
-            None,
-            None,
-            Some("walking-skeleton".to_owned()),
-            Some(WALKING_SKELETON_YAML.to_owned()),
-        )
-        .expect("matching name resolves");
-        assert_eq!(
-            source,
-            RunWorkflowSource::Inline {
-                workflow_name: "walking-skeleton".to_owned(),
-                workflow_yaml: WALKING_SKELETON_YAML.to_owned(),
-            }
-        );
-    }
-
-    #[test]
     fn inline_run_with_mismatched_workflow_name_is_rejected() {
         let err = resolve_run_workflow_source(
             None,

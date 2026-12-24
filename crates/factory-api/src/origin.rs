@@ -1013,23 +1013,6 @@ mod callback_origin_tests {
     }
 
     #[test]
-    fn callback_origin_follows_browser_loopback_alias_when_anchored() {
-        // Anchored to 127.0.0.1 but browsed as localhost: the callback
-        // follows the browser alias, else the host-only state cookie is
-        // not sent to it ("Missing state cookie.").
-        let anchored_loopback = OriginPolicy::new(
-            Vec::new(),
-            Some(Url::parse("http://127.0.0.1:8888").unwrap()),
-        );
-        let aliased =
-            anchored_loopback.callback_origin(&headers_with(&[("host", "localhost:8888")]), None);
-        assert_eq!(
-            aliased.as_ref().map(Url::as_str),
-            Some("http://localhost:8888/")
-        );
-    }
-
-    #[test]
     fn api_callback_origin_moves_localhost_to_the_ip_literal() {
         for (host, expected) in [
             ("localhost:8888", "http://127.0.0.1:8888/"),

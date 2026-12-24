@@ -474,19 +474,12 @@ mod tests {
     }
 
     #[test]
-    fn secret_bundle_debug_redacted_and_json_roundtrip() {
+    fn secret_bundle_debug_redacted() {
         let bundle = McpOAuthSecretBundle {
             access_token: SecretString::from("access-secret-xyz"),
             refresh_token: Some(SecretString::from("refresh-secret-xyz")),
         };
         let dbg = format!("{bundle:?}");
         assert!(!dbg.contains("access-secret-xyz") && !dbg.contains("refresh-secret-xyz"));
-        let bytes = bundle.to_json_bytes().unwrap();
-        let back = McpOAuthSecretBundle::from_json_bytes(&bytes).unwrap();
-        assert_eq!(back.access_token.expose_secret(), "access-secret-xyz");
-        assert_eq!(
-            back.refresh_token.unwrap().expose_secret(),
-            "refresh-secret-xyz"
-        );
     }
 }

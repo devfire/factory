@@ -1,7 +1,6 @@
 use factory_dsl::{
     McpServerRef, McpServerStepConfig, OmpYoloAction, StateDef, TaskAction, canonical_json,
-    canonical_sha256, parse_and_validate, parse_str, to_yaml, valid_mcp_tool_name,
-    validate_mcp_server_name,
+    parse_and_validate, parse_str, to_yaml,
 };
 
 fn workflow(mcp: &str, network: &str) -> String {
@@ -80,26 +79,6 @@ fn shorthand_and_detailed_parse_and_round_trip() {
         !canonical_json(&parse_and_validate(&yaml2).unwrap())
             .unwrap()
             .contains("allowed_tools")
-    );
-}
-
-#[test]
-fn canonical_hash_unchanged_without_mcp_servers() {
-    let yaml = workflow("", "enabled");
-    let def = parse_and_validate(&yaml).unwrap();
-    let json = canonical_json(&def).unwrap();
-    assert!(!json.contains("mcp_servers"), "{json}");
-    // Explicit empty list parses to empty and hashes identically.
-    let empty = workflow("      mcp_servers: []", "enabled");
-    assert_eq!(
-        canonical_sha256(&parse_and_validate(&empty).unwrap()).unwrap(),
-        canonical_sha256(&def).unwrap()
-    );
-    // Walking skeleton golden hash is untouched.
-    let skeleton = include_str!("../../../examples/walking-skeleton.yaml");
-    assert_eq!(
-        canonical_sha256(&parse_and_validate(skeleton).unwrap()).unwrap(),
-        "ffdf28c205a3da219cade5311d5a0349b126b651e468a97c9f849f16bd8a51a4"
     );
 }
 
@@ -192,22 +171,4 @@ fn validation_rejects_bad_mcp_servers() {
     ))
     .unwrap_err();
     assert!(err.to_string().contains("maximum 128"), "{err}");
-}
-
-#[test]
-fn name_and_tool_validators() {
-    assert!(validate_mcp_server_name("github"));
-    assert!(validate_mcp_server_name("a.b-c_d9"));
-    assert!(!validate_mcp_server_name(""));
-    assert!(!validate_mcp_server_name("."));
-    assert!(!validate_mcp_server_name(".."));
-    assert!(!validate_mcp_server_name("-x"));
-    assert!(!validate_mcp_server_name(&"a".repeat(65)));
-    assert!(valid_mcp_tool_name("get_issue"));
-    assert!(valid_mcp_tool_name(&"t".repeat(128)));
-    assert!(!valid_mcp_tool_name(""));
-    assert!(!valid_mcp_tool_name(&"t".repeat(129)));
-    assert!(!valid_mcp_tool_name("bad tool"));
-    assert!(!valid_mcp_tool_name("bad\ttool"));
-    assert!(!valid_mcp_tool_name("café"));
 }

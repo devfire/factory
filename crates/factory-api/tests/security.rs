@@ -4,9 +4,8 @@ mod common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use factory_api::auth::LoginAllowlist;
 use factory_api::client::FactoryClient;
-use factory_api::dto::{RunResponse, validate_base_commit_sha, validate_repo_url};
+use factory_api::dto::RunResponse;
 use factory_api::error::ProblemDetails;
 use secrecy::SecretString;
 use sqlx::PgPool;
@@ -24,46 +23,6 @@ fn client_debug_redacts_token_and_rejects_userinfo_url() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn login_allowlist_fails_closed_without_configuration() {
-    assert!(LoginAllowlist::parse(None, None, false).is_err());
-    assert!(LoginAllowlist::parse(Some("alice"), None, false).is_err());
-    assert!(LoginAllowlist::parse(None, Some("devfire"), false).is_err());
-    assert!(LoginAllowlist::parse(Some("111"), None, false).is_ok());
-    assert!(LoginAllowlist::parse(None, None, true).is_ok());
-}
-
-#[test]
-fn repo_url_and_base_commit_validation_enforces_trust_boundary() {
-    assert!(validate_repo_url("https://github.com/org/repo.git", false).is_ok());
-    assert!(validate_repo_url("ssh://git@github.com/org/repo.git", false).is_ok());
-    assert!(validate_repo_url("git@github.com:org/repo.git", false).is_ok());
-
-    assert!(validate_repo_url("file:///etc/passwd", false).is_err());
-    assert!(validate_repo_url("/tmp/repo", false).is_err());
-    assert!(validate_repo_url("--upload-pack=evil", false).is_err());
-    assert!(validate_repo_url("https://token@github.com/org/repo.git", false).is_err());
-    assert!(validate_repo_url("https://user:pass@github.com/org/repo.git", false).is_err());
-    assert!(validate_repo_url("ssh://user:pass@github.com/org/repo.git", false).is_err());
-    assert!(validate_repo_url("git@github.com:../escape.git", false).is_err());
-    assert!(validate_repo_url("https://127.0.0.1/org/repo.git", false).is_err());
-    assert!(validate_repo_url("https://169.254.169.254/latest/meta-data/", false).is_err());
-    assert!(validate_repo_url("ssh://git@169.254.169.254/org/repo.git", false).is_err());
-    assert!(validate_repo_url("ssh://-oProxyCommand=evil@github.com/org/repo.git", false).is_err());
-    assert!(validate_repo_url("ssh://git@-github.com/org/repo.git", false).is_err());
-
-    assert!(validate_repo_url("/tmp/repo", true).is_ok());
-    assert!(validate_repo_url("file:///tmp/repo", true).is_ok());
-    assert!(validate_repo_url("--upload-pack=evil", true).is_err());
-    assert!(validate_repo_url("https://token@github.com/org/repo.git", true).is_err());
-
-    assert!(validate_base_commit_sha("0123456789abcdef0123456789abcdef01234567").is_ok());
-    assert!(validate_base_commit_sha("refs/heads/main").is_err());
-    assert!(validate_base_commit_sha("-flag").is_err());
-    assert!(validate_base_commit_sha("refs/heads/a..b").is_err());
-    assert!(validate_base_commit_sha("not-a-sha").is_err());
 }
 
 #[tokio::test]

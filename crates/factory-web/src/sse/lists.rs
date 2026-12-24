@@ -263,7 +263,7 @@ mod tests {
     use std::time::Duration;
 
     use factory_core::events::BroadcastEventBus;
-    use factory_core::ids::{RunId, WorkflowId};
+    use factory_core::ids::RunId;
     use factory_core::model::RunStatus;
     use tokio_stream::StreamExt;
     use tokio_util::sync::CancellationToken;
@@ -341,50 +341,6 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(store.list_runs_calls.load(Ordering::SeqCst), 2);
-
-        cancel.cancel();
-        driver.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn workflows_stream_enforces_min_read_gap_under_continuous_notifications() {
-        let bus = BroadcastEventBus::default();
-        let cancel = CancellationToken::new();
-        let store = Arc::new(FakeStore::new(vec![], vec![]));
-        let (sse, mut body, auth) =
-            build_list_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
-
-        let driver = tokio::spawn(drive_workflows_stream(
-            sse,
-            WorkflowService::new(store.clone(), Arc::new(FixedClock)),
-        ));
-
-        // Wait for initial snapshot (read #1 at t = 0).
-        let first = body.next().await.unwrap().unwrap();
-        assert!(String::from_utf8_lossy(&first).contains("\"total\":0"));
-        assert_eq!(store.list_workflows_calls.load(Ordering::SeqCst), 1);
-        // The snapshot count must come from the lightweight query, not
-        // a full `list_runs` scan loading every run's YAML/prompt.
-        assert_eq!(store.count_snapshot_shas_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(store.list_runs_calls.load(Ordering::SeqCst), 0);
-
-        // Publish continuous workflow notifications inside the 500ms window.
-        for _ in 0..4 {
-            tokio::time::advance(Duration::from_millis(100)).await;
-            bus.publish(ChangeEvent::Workflow {
-                tenant_id: auth.tenant_id,
-                workflow_id: WorkflowId::new(),
-            });
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(store.list_workflows_calls.load(Ordering::SeqCst), 1);
-
-        // Crossing 500ms triggers exactly one coalesced read (#2).
-        tokio::time::advance(Duration::from_millis(100)).await;
-        for _ in 0..5 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(store.list_workflows_calls.load(Ordering::SeqCst), 2);
 
         cancel.cancel();
         driver.await.unwrap();

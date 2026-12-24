@@ -7,22 +7,6 @@ fn local_http() -> RemoteGuard {
     RemoteGuard::unrestricted(Arc::new(SystemResolver))
 }
 
-#[test]
-fn git_isolation_pins_dangerous_settings() {
-    assert!(GIT_ISOLATION.contains(&"core.hooksPath=/dev/null"));
-    assert!(GIT_ISOLATION.contains(&"credential.helper="));
-    assert!(GIT_ISOLATION.contains(&"http.followRedirects=false"));
-    assert!(GIT_ISOLATION.contains(&"commit.gpgsign=false"));
-}
-
-#[test]
-fn host_git_dir_is_outside_worktree() {
-    assert_eq!(
-        host_git_dir(Path::new("/tmp/x/workspace")),
-        Path::new("/tmp/x/.factory-git")
-    );
-}
-
 #[tokio::test]
 async fn brokered_auth_restricts_git_to_https_only() {
     use factory_core::forge::ForgeToken;

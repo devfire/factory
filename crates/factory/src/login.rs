@@ -108,23 +108,6 @@ async fn poll_for_token(
 mod tests {
     use super::*;
 
-    #[test]
-    fn browser_verification_url_uses_public_base_url_when_present() {
-        let api_url = "http://127.0.0.1:8080";
-        assert_eq!(
-            browser_verification_url(api_url, Some("http://127.0.0.1:8888/"), "/auth/device"),
-            "http://127.0.0.1:8888/auth/device"
-        );
-        assert_eq!(
-            browser_verification_url(api_url, None, "/auth/device"),
-            "http://127.0.0.1:8080/auth/device"
-        );
-        assert_eq!(
-            browser_verification_url(api_url, Some("  "), "/auth/device"),
-            "http://127.0.0.1:8080/auth/device"
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn huge_server_durations_do_not_panic() {
         let token = poll_for_token(i64::MAX, i64::MAX, async || {

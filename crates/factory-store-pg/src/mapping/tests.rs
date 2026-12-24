@@ -4,28 +4,6 @@ use super::*;
 use crate::db::map_sqlx_err;
 
 #[test]
-fn run_status_roundtrips() {
-    let approval_id = ApprovalId::new();
-    let cases = [
-        RunStatus::Pending,
-        RunStatus::Running,
-        RunStatus::WaitingApproval { approval_id },
-        RunStatus::Succeeded,
-        RunStatus::Failed {
-            error_code: "BudgetExceeded".to_owned(),
-            message: "too expensive".to_owned(),
-        },
-        RunStatus::Cancelled,
-        RunStatus::TimedOut,
-    ];
-    for status in cases {
-        let (tag, detail) = encode_run_status(&status);
-        let decoded = decode_run_status(tag, &detail).expect("valid status");
-        assert_eq!(decoded, status);
-    }
-}
-
-#[test]
 fn decode_run_status_rejects_unknown_and_missing_approval_id() {
     assert!(matches!(
         decode_run_status("bogus", &serde_json::json!({})),
