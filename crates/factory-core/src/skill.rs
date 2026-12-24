@@ -321,12 +321,13 @@ pub fn parse_skill_markdown(raw: &str) -> Result<ParsedSkill, SkillError> {
     let rest = normalized
         .strip_prefix("---\n")
         .ok_or(SkillError::MissingFrontmatter)?;
-    let (fm_yaml, body) = if let Some(after) = rest.strip_suffix("\n---") {
-        (after, "")
-    } else {
-        let idx = rest.find("\n---\n").ok_or(SkillError::MissingFrontmatter)?;
-        (&rest[..idx], &rest[idx + "\n---\n".len()..])
-    };
+    // The first closing delimiter wins; an unterminated one at the end of
+    // the input only closes the frontmatter of a document without a body,
+    // otherwise it is a horizontal rule that belongs to the body.
+    let (fm_yaml, body) = rest
+        .split_once("\n---\n")
+        .or_else(|| rest.strip_suffix("\n---").map(|fm| (fm, "")))
+        .ok_or(SkillError::MissingFrontmatter)?;
     if fm_yaml.len() > MAX_SKILL_FRONTMATTER_BYTES {
         return Err(SkillError::FrontmatterTooLarge {
             max_bytes: MAX_SKILL_FRONTMATTER_BYTES,
@@ -439,6 +440,18 @@ mod tests {
         assert_eq!(parsed.name, "my-skill");
         assert_eq!(parsed.description, "Does things");
         assert_eq!(parsed.body, "# Hello\n\nBody text.\n");
+    }
+
+    #[test]
+    fn final_newline_after_closing_rule_is_optional() {
+        for doc in ["---\nname: x\n---\n# Hello\n\n---\n", "---\nname: x\n---\n"] {
+            let with_newline = parse_skill_markdown(doc).unwrap();
+            let without_newline = parse_skill_markdown(doc.trim_end()).unwrap();
+            assert_eq!(
+                render_skill_md(&without_newline).unwrap(),
+                render_skill_md(&with_newline).unwrap()
+            );
+        }
     }
 
     #[test]
