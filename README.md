@@ -174,6 +174,30 @@ no forge credential. GitLab repositories cannot be connected yet.
 
 Watch it at <http://127.0.0.1:8888/ui>.
 
+## Local repo support
+### On the host
+On the host, you only need the flag:
+
+```bash
+./target/release/factory dev --allow-local-repos
+./target/release/factory run --repo /path/to/repo --base-commit HEAD \
+  --prompt "..." --workflow-file <workflow.yaml>
+```
+Done!
+### In Docker
+Eh... too painful but might (?) work, untested.
+
+Put this in `docker-compose.override.yml`:
+
+```
+services:
+  factory:
+    command: ["dev", "--allow-local-repos"]
+    volumes:
+      - /path/to/repo:/repos/myrepo:ro
+```
+Then run `docker compose up -d` and use `--repo /repos/myrepo`.
+
 # More
 
 - Example workflows: [`examples/`](examples/)
