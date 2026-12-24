@@ -340,3 +340,48 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires bwrap on the host"]
+async fn orphans_are_reaped_by_the_sandbox_init_not_the_bridge() {
+    // The subshell exits at once and orphans its `sleep`. A zombie would
+    // keep its `/proc` entry.
+    const SCRIPT: &str = r#"
+        echo "bridge=$PPID $(cat /proc/$PPID/comm) init=$(cat /proc/1/comm)"
+        orphan=$(sleep 0.1 >/dev/null & echo $!)
+        for _ in $(seq 100); do
+            [ -e "/proc/$orphan" ] || { echo reaped; break; }
+            sleep 0.05
+        done
+    "#;
+    let runner = BubblewrapRunner::new(BubblewrapConfig {
+        bridge_bin: env!("CARGO_BIN_EXE_factory-netbridge").into(),
+        // Without a provider or an egress host there is no proxy to bridge to.
+        egress_allowlist: vec![EgressHost::parse("example.com:443").expect("egress entry")],
+        proxy_providers: Some(Vec::new()),
+        ..BubblewrapConfig::default()
+    });
+    let repo = make_repo();
+    let outcome = runner
+        .execute(
+            request(
+                repo.path(),
+                HarnessCommand::Command {
+                    argv: ["sh", "-c", SCRIPT].map(str::to_owned).to_vec(),
+                    env: std::collections::BTreeMap::new(),
+                    max_output_bytes: test_output_limit(),
+                },
+                NetworkAccess::Enabled,
+            ),
+            Instant::now() + Duration::from_secs(60),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("command execution");
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    // `comm` is cut to 15 characters.
+    assert_eq!(
+        outcome.stdout,
+        "bridge=2 factory-netbrid init=bwrap\nreaped\n"
+    );
+}
