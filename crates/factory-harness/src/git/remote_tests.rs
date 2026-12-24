@@ -170,6 +170,14 @@ async fn private_forges_need_an_allowlist_entry_for_their_port() {
     assert!(allowed(ssh, "forge.test:22", "10.0.0.7").await);
     assert!(!allowed(https, "forge.test:22", "10.0.0.7").await);
     assert!(!allowed(https, "other.test", "10.0.0.7").await);
+    // The API leaves internal names and private literals to this guard.
+    let internal = "https://git.corp.internal/o/r.git";
+    assert!(allowed(internal, "git.corp.internal", "10.0.0.7").await);
+    assert!(!allowed(internal, "", "10.0.0.7").await);
+    for literal in ["https://10.0.0.7/o/r.git", "https://[fd00::1]/o/r.git"] {
+        assert!(allowed(literal, "10.0.0.7,[fd00::1]", "10.0.0.7").await);
+        assert!(!allowed(literal, "", "10.0.0.7").await);
+    }
     // Never, even when listed.
     assert!(!allowed(https, "forge.test", "127.0.0.1").await);
     assert!(!allowed(https, "forge.test", "169.254.169.254").await);

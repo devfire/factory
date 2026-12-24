@@ -7,7 +7,10 @@ use factory_harness::{RemoteGuard, parse_egress_allowlist};
 pub(crate) struct GitRemoteArgs {
     /// Comma-separated trusted forge hosts (`host[:port]`, `*.suffix`
     /// wildcards) whose `repo_url` may resolve to RFC1918/CGNAT/ULA
-    /// addresses. An entry without a port means 443; add `host:22` for SSH.
+    /// addresses, including internal names (`git.corp.internal`) and private
+    /// IP literals. Set it on the worker: a run for an unlisted private host
+    /// is accepted but fails at checkout.
+    /// An entry without a port means 443; add `host:22` for SSH.
     /// Loopback and link-local/metadata addresses stay blocked.
     #[arg(long, env = "FACTORY_GIT_PRIVATE_ALLOWLIST", hide_env_values = true)]
     git_private_allowlist: Option<String>,

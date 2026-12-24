@@ -1,49 +1,12 @@
 //! Validation of the repository URL and commit a run is submitted with.
 
 use super::requests::ValidationError;
+use factory_core::egress::is_always_blocked_ip;
 use factory_core::ids::CommitSha;
+use std::net::IpAddr;
 use url::Url;
 
 pub const MAX_REPO_URL_BYTES: usize = 2048;
-
-/// IPv4 ranges that must never be a repository host: loopback, private,
-/// link-local (incl. cloud metadata 169.254.169.254), documentation,
-/// broadcast, multicast, `0.0.0.0/8` (routes locally on Linux, so broader
-/// than `is_unspecified()` which only matches `0.0.0.0`), and CGNAT
-/// shared address space `100.64.0.0/10` (RFC 6598 — EKS, Tailscale,
-/// Alibaba metadata `100.100.100.200`).
-fn is_blocked_v4(ip: std::net::Ipv4Addr) -> bool {
-    let [first, second, _, _] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_documentation()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || first == 0
-        || (first == 100 && (64..=127).contains(&second))
-}
-
-/// Loopback/internal hostnames that are never IP literals but always
-/// resolve locally: `localhost`, `*.localhost`, `*.local`, `*.internal`,
-/// `*.localdomain` (case-insensitive, trailing `.` stripped —
-/// `localhost.` is `localhost`).
-fn is_blocked_hostname(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    normalized == "localhost"
-        || normalized == "local"
-        || normalized == "internal"
-        || normalized == "localdomain"
-        || normalized.ends_with(".localhost")
-        || (normalized.contains('.')
-            && normalized
-                .rsplit('.')
-                .next()
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case("local")))
-        || normalized.ends_with(".internal")
-        || normalized.ends_with(".localdomain")
-}
 
 /// True for non-canonical IPv4 host forms that resolvers/`inet_aton` still
 /// interpret as IP addresses but `IpAddr` parsing (and WHATWG `Url` for
@@ -53,7 +16,6 @@ fn is_blocked_hostname(host: &str) -> bool {
 /// with leading zeros / out-of-range values. Canonical dotted-decimal
 /// (`127.0.0.1`) returns `false` and is judged by the IP-literal check.
 fn is_noncanonical_ipv4_form(host: &str) -> bool {
-    let host = host.trim_end_matches('.');
     if host.is_empty() || host.contains(':') {
         return false;
     }
@@ -86,53 +48,28 @@ fn is_noncanonical_ipv4_form(host: &str) -> bool {
     !(parts == 4 && canonical)
 }
 
-/// True for hosts that must never be a repository host: blocked hostnames
-/// (`localhost`/`*.local`/`*.internal`), non-canonical IPv4 forms, and IP
-/// literals that are loopback, private, link-local (incl. cloud metadata
-/// 169.254.169.254), multicast, unspecified, broadcast, documentation,
-/// `0.0.0.0/8`, CGNAT `100.64.0.0/10`, and IPv6 ULA / site-local /
-/// documentation ranges — including IPv4-mapped (`::ffff:a.b.c.d`) and
-/// IPv4-compatible (`::a.b.c.d`) IPv6 forms of blocked IPv4 addresses.
-fn is_blocked_ip_literal(host: &str) -> bool {
+/// True for hosts no operator can allow: `localhost` names, non-canonical
+/// IPv4 forms, and literals of always-blocked addresses (loopback,
+/// link-local/metadata, multicast, …). Private addresses and internal names
+/// pass: only the worker knows `FACTORY_GIT_PRIVATE_ALLOWLIST`, and its git
+/// guard checks every resolved address against it before connecting.
+fn is_never_allowed_host(host: &str) -> bool {
     // Url::host_str() keeps IPv6 brackets (`[::1]`), which IpAddr
     // cannot parse; strip them so the check actually runs.
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if is_blocked_hostname(host) || is_noncanonical_ipv4_form(host) {
-        return true;
-    }
-    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
-        return true;
-    }
-    match ip {
-        std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
-        std::net::IpAddr::V6(v6) => {
-            if v6.is_unicast_link_local() {
-                return true;
-            }
-            // Apply the full IPv4 policy to mapped/compatible forms.
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_v4(v4);
-            }
-            if let Some(v4) = v6.to_ipv4() {
-                return is_blocked_v4(v4);
-            }
-            let [seg0, seg1, ..] = v6.segments();
-            // Documentation 2001:db8::/32, ULA fc00::/7, site-local fec0::/10.
-            (seg0 == 0x2001 && seg1 == 0x0db8)
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfec0
-        }
-    }
+        .unwrap_or(host)
+        .trim_end_matches('.');
+    let last_label = host.rsplit('.').next().unwrap_or(host);
+    last_label.eq_ignore_ascii_case("localhost")
+        || is_noncanonical_ipv4_form(host)
+        || host.parse::<IpAddr>().is_ok_and(is_always_blocked_ip)
 }
 
 /// Validates `repo_url` against option injection, control characters, embedded HTTPS credentials,
-/// and (unless `allow_local_repos` is enabled) remote scheme allowlisting.
+/// and (unless `allow_local_repos` is enabled) remote scheme allowlisting. Whether a private
+/// address may be used is decided by the worker when git connects, not here.
 ///
 /// # Errors
 ///
@@ -173,7 +110,7 @@ pub fn validate_repo_url(repo_url: &str, allow_local_repos: bool) -> Result<(), 
                         "https repo_url must include a host".to_owned(),
                     ));
                 };
-                if host.starts_with('-') || is_blocked_ip_literal(host) {
+                if host.starts_with('-') || is_never_allowed_host(host) {
                     return Err(ValidationError::Invalid(
                         "https repo_url host is not allowed".to_owned(),
                     ));
@@ -193,7 +130,7 @@ pub fn validate_repo_url(repo_url: &str, allow_local_repos: bool) -> Result<(), 
                 };
                 if parsed.username().starts_with('-')
                     || host.starts_with('-')
-                    || is_blocked_ip_literal(host)
+                    || is_never_allowed_host(host)
                 {
                     return Err(ValidationError::Invalid(
                         "ssh repo_url user/host is not allowed".to_owned(),
@@ -245,7 +182,7 @@ fn is_valid_scp_ssh_remote(raw: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
         && !host.starts_with('-')
         && !host.starts_with('.')
-        && !is_blocked_ip_literal(host);
+        && !is_never_allowed_host(host);
     let valid_path = path
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
@@ -266,32 +203,29 @@ pub fn validate_base_commit_sha(commit: &str) -> Result<CommitSha, ValidationErr
 
 #[cfg(test)]
 mod tests {
-    use super::{is_blocked_ip_literal, validate_repo_url};
+    use super::{is_never_allowed_host, validate_repo_url};
 
     #[test]
     fn bracketed_ipv6_literals_are_blocked() {
         // Url::host_str() wraps IPv6 in brackets; the SSRF check must
         // strip them or `[::1]` parses as no IP at all and slips through.
-        assert!(is_blocked_ip_literal("[::1]"));
-        assert!(is_blocked_ip_literal("[::ffff:127.0.0.1]"));
-        assert!(is_blocked_ip_literal("[fe80::1]"));
-        assert!(!is_blocked_ip_literal("[2606:4700:4700::1111]"));
+        assert!(is_never_allowed_host("[::1]"));
+        assert!(is_never_allowed_host("[::ffff:127.0.0.1]"));
+        assert!(is_never_allowed_host("[fe80::1]"));
+        assert!(!is_never_allowed_host("[2606:4700:4700::1111]"));
         assert!(validate_repo_url("https://[::1]/o/r.git", false).is_err());
     }
 
     #[test]
-    fn loopback_and_internal_hostnames_are_blocked() {
+    fn loopback_hostnames_are_blocked() {
         for url in [
             "https://localhost/o/r.git",
             "https://LOCALHOST./o/r.git",
             "https://x.localhost/o/r.git",
-            "https://foo.local/o/r.git",
-            "https://foo.internal/o/r.git",
             "ssh://git@localhost/o/r.git",
             "ssh://git@x.localhost/o/r.git",
+            "ssh://git@127.0.0.1./r.git",
             "git@localhost:o/r.git",
-            "git@foo.local:o/r.git",
-            "git@foo.internal:o/r.git",
             "git@LOCALHOST:o/r.git",
         ] {
             assert!(
@@ -330,16 +264,12 @@ mod tests {
     #[test]
     fn extended_ip_ranges_and_mapped_forms_are_blocked() {
         for url in [
-            "https://100.64.0.1/o/r.git",
-            "https://100.100.100.200/o/r.git",
-            "https://100.127.255.255/o/r.git",
             "https://0.0.0.1/o/r.git",
             "https://0.1.2.3/o/r.git",
             "https://255.255.255.255/o/r.git",
             "https://224.0.0.1/o/r.git",
             "https://[::ffff:0.0.0.0]/o/r.git",
             "https://[::ffff:255.255.255.255]/o/r.git",
-            "https://[::ffff:100.64.0.1]/o/r.git",
             "https://[::127.0.0.1]/o/r.git",
             "https://[::ffff:127.0.0.1]/o/r.git",
             "https://[2001:db8::1]/o/r.git",
@@ -349,10 +279,15 @@ mod tests {
                 "{url} must be rejected"
             );
         }
-        // Just outside CGNAT / 0.0.0.0/8 remains allowed.
+        // Public addresses pass, and private forges are left to the
+        // worker's allowlist-aware git guard.
         for url in [
-            "https://100.63.255.255/o/r.git",
-            "https://100.128.0.1/o/r.git",
+            "https://git.corp.internal/o/r.git",
+            "git@forge.local:o/r.git",
+            "ssh://git@git.localdomain/o/r.git",
+            "https://10.0.0.7/o/r.git",
+            "https://100.64.0.1/o/r.git",
+            "https://[fd00::1]/o/r.git",
             "https://8.8.8.8/o/r.git",
             "https://[::ffff:8.8.8.8]/o/r.git",
             "https://[::8.8.8.8]/o/r.git",

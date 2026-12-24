@@ -51,7 +51,7 @@ fn repo_url_and_base_commit_validation_enforces_trust_boundary() {
     assert!(validate_repo_url("git@github.com:../escape.git", false).is_err());
     assert!(validate_repo_url("https://127.0.0.1/org/repo.git", false).is_err());
     assert!(validate_repo_url("https://169.254.169.254/latest/meta-data/", false).is_err());
-    assert!(validate_repo_url("ssh://git@10.0.0.1/org/repo.git", false).is_err());
+    assert!(validate_repo_url("ssh://git@169.254.169.254/org/repo.git", false).is_err());
     assert!(validate_repo_url("ssh://-oProxyCommand=evil@github.com/org/repo.git", false).is_err());
     assert!(validate_repo_url("ssh://git@-github.com/org/repo.git", false).is_err());
 
