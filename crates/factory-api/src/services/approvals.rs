@@ -7,6 +7,7 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RunId};
 use factory_core::model::{ApprovalDecision, ApprovalRequest, Artifact, IdempotentOutcome};
 use factory_core::ports::{ArtifactStore, Clock, RunControlStore, RunQueryStore};
+use factory_dsl::DEFAULT_PLAN_ARTIFACT;
 
 use crate::error::ApiError;
 
@@ -74,23 +75,47 @@ impl ApprovalService {
         }
     }
 
-    /// The latest approval of a run with the plan it is bound to.
+    /// The run's latest approval, if it requested one, and its plan.
+    /// `404` when the run has no plan.
     pub async fn plan(
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<(ApprovalRequest, Artifact), ApiError> {
+    ) -> Result<(Option<ApprovalRequest>, Artifact), ApiError> {
         self.runs.get_run(auth, run_id).await?;
-        let Some(approval) = self.runs.get_latest_approval(auth, run_id).await? else {
+        let approval = self.runs.get_latest_approval(auth, run_id).await?;
+        let Some(artifact) = self.plan_artifact(auth, run_id, approval.as_ref()).await? else {
             return Err(ApiError::not_found(format!(
-                "no approval request / plan found for run {run_id}"
+                "no plan found for run {run_id}"
             )));
         };
-        let artifact = self
-            .artifacts
-            .get_artifact(auth, approval.binding.plan_artifact_id)
-            .await?;
         Ok((approval, artifact))
+    }
+
+    /// The plan of a run the caller has already loaded: the artifact `approval`
+    /// is bound to, otherwise the run's latest `plan.md`. A run can finish
+    /// without ever requesting approval.
+    pub async fn plan_artifact(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        approval: Option<&ApprovalRequest>,
+    ) -> Result<Option<Artifact>, ApiError> {
+        let id = if let Some(approval) = approval {
+            approval.binding.plan_artifact_id
+        } else {
+            let summaries = self.artifacts.list_artifact_summaries(auth, run_id).await?;
+            // Summaries are in ascending chronological order.
+            let Some(latest) = summaries
+                .iter()
+                .rev()
+                .find(|a| a.logical_path.as_str() == DEFAULT_PLAN_ARTIFACT)
+            else {
+                return Ok(None);
+            };
+            latest.id
+        };
+        Ok(Some(self.artifacts.get_artifact(auth, id).await?))
     }
 
     /// Records a decision on `approval_id` and counts it, once per decision:

@@ -256,7 +256,8 @@ pub struct RunDetailResponse {
 /// Response body for `GET /v1/runs/{run_id}/plan`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlanResponse {
-    pub approval: ApprovalResponse,
+    /// Latest approval request; null if the run never requested one.
+    pub approval: Option<ApprovalResponse>,
     pub sha256: String,
     pub content_type: String,
     /// Lossy UTF-8 rendering of `plan.md`; exact raw bytes are available via the artifact download endpoint.

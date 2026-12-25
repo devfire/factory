@@ -9,10 +9,11 @@ pub mod serialize;
 pub mod validate;
 
 pub use ast::{
-    CatchRule, ChoiceCondition, ChoiceRule, ChoiceState, CommandAction, FACTORY_MAX_OUTPUT_BYTES,
-    FailState, GitPublishAction, IdempotencyMode, MAX_SKILL_NAME_LEN, NetworkPolicy, OmpYoloAction,
-    OutputByteLimit, PassState, RetryRule, SUPPORTED_VERSION, StateDef, SucceedState, TaskAction,
-    TaskState, WaitForApprovalState, WorkflowDef, WorkspaceAccess, is_valid_skill_name,
+    CatchRule, ChoiceCondition, ChoiceRule, ChoiceState, CommandAction, DEFAULT_PLAN_ARTIFACT,
+    FACTORY_MAX_OUTPUT_BYTES, FailState, GitPublishAction, IdempotencyMode, MAX_SKILL_NAME_LEN,
+    NetworkPolicy, OmpYoloAction, OutputByteLimit, PassState, RetryRule, SUPPORTED_VERSION,
+    StateDef, SucceedState, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
+    WorkspaceAccess, is_valid_skill_name,
 };
 pub use choice::{eval_choice, eval_condition, resolve_path};
 pub use env::{

@@ -75,7 +75,7 @@ async fn auth_unknown_fields_and_oversize_body_are_rejected() {
 
     // Unknown field rejected via #[serde(deny_unknown_fields)].
     let unknown_field_body = serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
+        "repo_url": "ssh://git@github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "hello",
         "is_admin": true
@@ -119,7 +119,7 @@ async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool
     let router = common::build_router(common::api_state_pg(common::pg_store(pool), false).await);
 
     let payload = serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
+        "repo_url": "ssh://git@github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "deploy-1",
         "workflow_name": "walking-skeleton",
@@ -146,7 +146,7 @@ async fn principal_scoped_idempotency_isolates_different_principals(pool: PgPool
 
     // Bob uses the exact same idempotency key with a different prompt -> gets his own run (201).
     let bob_payload = serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
+        "repo_url": "ssh://git@github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "bob's different work",
         "workflow_name": "walking-skeleton",
@@ -179,7 +179,7 @@ async fn cross_tenant_run_access_returns_404_both_ways(pool: PgPool) {
     let router = common::build_router(common::api_state_pg(common::pg_store(pool), false).await);
 
     let mut payload = serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
+        "repo_url": "ssh://git@github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "alice work",
         "workflow_name": "walking-skeleton",

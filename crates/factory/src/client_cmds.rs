@@ -245,10 +245,13 @@ pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid, raw: bool) -> Re
         .get_plan(run_id)
         .await
         .context("failed to fetch run plan")?;
-    println!(
-        "# Approval {} (status: {}, sha256: {})\n",
-        plan.approval.id, plan.approval.status, plan.sha256
-    );
+    match &plan.approval {
+        Some(approval) => println!(
+            "# Approval {} (status: {}, sha256: {})\n",
+            approval.id, approval.status, plan.sha256
+        ),
+        None => println!("# No approval requested (sha256: {})\n", plan.sha256),
+    }
     if raw {
         print!("{}", plan.body_utf8);
     } else {

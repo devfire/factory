@@ -373,7 +373,8 @@ pub struct WaitForApprovalState {
     pub on_reject: String,
 }
 
-pub(crate) const DEFAULT_PLAN_ARTIFACT: &str = "plan.md";
+/// Artifact path a plan is read from unless a gate names another.
+pub const DEFAULT_PLAN_ARTIFACT: &str = "plan.md";
 pub(crate) const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 86_400;
 
 fn default_plan_artifact() -> String {
