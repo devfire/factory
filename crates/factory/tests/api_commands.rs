@@ -58,6 +58,10 @@ async fn submitted_run(extra: &[&str], base_commit: &str) -> (MockServer, Value)
         )
         .mount(&api)
         .await;
+    let workflow_file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/walking-skeleton.yaml"
+    );
     let mut args = vec![
         "run",
         "--repository",
@@ -66,6 +70,8 @@ async fn submitted_run(extra: &[&str], base_commit: &str) -> (MockServer, Value)
         base_commit,
         "--prompt",
         "p",
+        "--workflow-file",
+        workflow_file,
     ];
     args.extend_from_slice(extra);
     factory(&api, &args).await;
