@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use factory_core::events::{ChangeEvent, ChangeSubscription, TryRecvEvent};
 use factory_core::forge::{ForgeIssueApi, neutralize_forge_text, truncate_chars};
 use factory_core::intake::{
     ClaimedOutboxItem, OutboxRenderContext, StatusOutboxStore, WebhookDeliveryStore,
@@ -20,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::Url;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Wake-up for what no change announces: retry backoffs falling due and
+/// claims left by a dead replica expiring. New updates arrive as events.
+const RETRY_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const LEASE_TTL: Duration = Duration::from_secs(60);
 const BATCH_LIMIT: u32 = 20;
 const MAX_ATTEMPTS: u32 = 10;
@@ -60,18 +63,27 @@ impl StatusReporter {
         }
     }
 
-    /// Runs the status-reporting loop until `cancel` fires.
-    pub async fn run_until_cancelled(self, cancel: CancellationToken) {
+    /// Runs the status-reporting loop until `cancel` fires, delivering as
+    /// soon as `changes` reports a work-item change.
+    pub async fn run_until_cancelled(
+        self,
+        mut changes: ChangeSubscription,
+        cancel: CancellationToken,
+    ) {
         loop {
             if cancel.is_cancelled() {
                 break;
             }
-            if let Err(err) = self.tick_once().await {
-                warn!(error = %err, "status reporter tick failed");
+            match self.tick_once().await {
+                // A full batch may have left more due.
+                Ok(count) if u32::try_from(count).is_ok_and(|n| n >= BATCH_LIMIT) => continue,
+                Ok(_) => {}
+                Err(err) => warn!(error = %err, "status reporter tick failed"),
             }
             tokio::select! {
                 () = cancel.cancelled() => break,
-                () = tokio::time::sleep(POLL_INTERVAL) => {}
+                () = tokio::time::sleep(RETRY_SWEEP_INTERVAL) => {}
+                () = next_work_item_change(&mut changes) => {}
             }
         }
     }
@@ -228,6 +240,20 @@ impl StatusReporter {
             warn!(work_item_id = %item.work_item_id, error = %store_err, "failed to reschedule outbox retry");
         }
     }
+}
+
+/// Resolves on the next change that may have queued a status update. A closed
+/// bus never resolves, leaving the sweep timer and `cancel`.
+async fn next_work_item_change(changes: &mut ChangeSubscription) {
+    loop {
+        match changes.recv().await {
+            Some(ChangeEvent::WorkItem { .. } | ChangeEvent::Resync) => break,
+            Some(ChangeEvent::Run { .. } | ChangeEvent::Workflow { .. }) => {}
+            None => std::future::pending().await,
+        }
+    }
+    // One change to many items needs one pass.
+    while matches!(changes.try_recv(), TryRecvEvent::Event(_)) {}
 }
 
 /// Renders the single neutralized Markdown status comment posted onto a source

@@ -263,10 +263,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::sse::test_support::*;
-    use factory_api::services::stream::SSE_RESYNC_INTERVAL;
 
     #[tokio::test(start_paused = true)]
-    async fn runs_stream_recovers_from_missed_notification_via_periodic_resync() {
+    async fn runs_stream_recovers_from_missed_notification_on_resync() {
         let bus = BroadcastEventBus::default();
         let cancel = CancellationToken::new();
         let store = Arc::new(FakeStore::new(vec![], vec![]));
@@ -290,7 +289,8 @@ mod tests {
             .runs
             .push(make_run(auth.tenant_id, run_id, RunStatus::Running));
 
-        tokio::time::advance(SSE_RESYNC_INTERVAL).await;
+        // What the listener publishes once it notices it missed something.
+        bus.publish(ChangeEvent::Resync);
 
         while !buf.contains("\"total\":1") {
             let chunk = body.next().await.unwrap().unwrap();

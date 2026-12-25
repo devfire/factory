@@ -21,6 +21,37 @@ pub struct ListWorkItemsParams {
     pub cursor: Option<String>,
 }
 
+impl ListWorkItemsParams {
+    /// Appends every filter but the page cursor to `url`'s query.
+    pub(crate) fn append_filters(&self, url: &mut reqwest::Url) -> Result<(), ClientError> {
+        let mut query = Vec::new();
+        if !self.statuses.is_empty() {
+            let mut values = Vec::with_capacity(self.statuses.len());
+            for status in &self.statuses {
+                if let Some(value) = serde_json::to_value(status)?.as_str() {
+                    values.push(value.to_owned());
+                }
+            }
+            query.push(("status", values.join(",")));
+        }
+        if let Some(repository_id) = self.repository_id {
+            query.push(("repository_id", repository_id.to_string()));
+        }
+        if let Some(priority) = self.priority
+            && let Some(value) = serde_json::to_value(priority)?.as_str()
+        {
+            query.push(("priority", value.to_owned()));
+        }
+        if let Some(limit) = self.limit {
+            query.push(("limit", limit.to_string()));
+        }
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        Ok(())
+    }
+}
+
 impl FactoryClient {
     /// Enqueues a work item into the prioritised backlog.
     ///
@@ -46,33 +77,9 @@ impl FactoryClient {
         params: &ListWorkItemsParams,
     ) -> Result<WorkItemListResponse, ClientError> {
         let mut url = self.join_url("v1/work-items")?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            if !params.statuses.is_empty() {
-                let mut values = Vec::with_capacity(params.statuses.len());
-                for status in &params.statuses {
-                    let s = serde_json::to_value(status)?;
-                    if let Some(val) = s.as_str() {
-                        values.push(val.to_owned());
-                    }
-                }
-                pairs.append_pair("status", &values.join(","));
-            }
-            if let Some(repo_id) = params.repository_id {
-                pairs.append_pair("repository_id", &repo_id.to_string());
-            }
-            if let Some(priority) = params.priority {
-                let p = serde_json::to_value(priority)?;
-                if let Some(val) = p.as_str() {
-                    pairs.append_pair("priority", val);
-                }
-            }
-            if let Some(limit) = params.limit {
-                pairs.append_pair("limit", &limit.to_string());
-            }
-            if let Some(cursor) = &params.cursor {
-                pairs.append_pair("cursor", cursor);
-            }
+        params.append_filters(&mut url)?;
+        if let Some(cursor) = &params.cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
         }
         self.get_json_url(&url).await
     }

@@ -342,6 +342,8 @@ pub struct RunStreamDoneResponse {
 /// Name of the SSE events carrying an [`EventResponse`].
 pub const RUN_STREAM_EVENT: &str = "run_event";
 /// Name of the SSE event carrying a [`RunStreamDoneResponse`].
+/// SSE event name of a live snapshot stream.
+pub const SNAPSHOT_STREAM_EVENT: &str = "snapshot";
 pub const RUN_STREAM_DONE: &str = "done";
 
 /// Health probe response body for `/healthz` and `/readyz`.

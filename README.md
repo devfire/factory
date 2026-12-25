@@ -400,6 +400,17 @@ per line, until the run finishes. It uses
 live views (8 per session, 32 per tenant, 128 in total), and end when the
 session ends.
 
+The run list and the backlog can be followed the same way. Each `snapshot` event
+carries the whole current state, so a reconnect needs no cursor:
+
+| CLI | Endpoint |
+| --- | --- |
+| `factory runs --watch` | `GET /v1/runs/events/stream` |
+| `factory work-item watch` | `GET /v1/work-items/events/stream` |
+| `factory work-item watch <id>` | `GET /v1/work-items/{id}/events/stream` |
+
+Updates are driven by PostgreSQL notifications; nothing re-reads on a timer.
+
 # Changing the API
 
 `api/openapi.yaml` is the contract, generated from the handler annotations; CI

@@ -21,6 +21,7 @@ pub mod github_intake;
 mod github_intake_match;
 pub mod identity_admin;
 pub mod intake_rules;
+pub mod list_stream;
 pub mod llm_providers;
 pub mod mcp_servers;
 pub mod repositories;

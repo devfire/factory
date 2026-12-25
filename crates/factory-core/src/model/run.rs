@@ -15,7 +15,7 @@ use super::{
 };
 
 /// Durable workflow run record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowRun {
     pub id: RunId,
     /// Owning tenant; every read/write path is scoped to it.

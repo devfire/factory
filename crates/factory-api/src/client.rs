@@ -115,7 +115,7 @@ pub enum ClientError {
 }
 
 pub use crate::client_auth::{DeviceCodeResponse, DeviceTokenOutcome};
-pub use crate::client_stream::{RunEventStream, RunStreamMessage};
+pub use crate::client_stream::{RunEventStream, RunStreamMessage, SnapshotStream};
 
 /// Result of `POST /v1/workflows/convert`.
 #[derive(Debug)]

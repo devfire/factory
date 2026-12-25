@@ -3,7 +3,6 @@
 
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::events::ChangeEvent;
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::{CommitSha, IdempotencyKey, RepositoryId, WorkItemId};
 use factory_core::intake::{
@@ -15,7 +14,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{map_sqlx_err, notify_change_tx};
+use crate::db::map_sqlx_err;
 use crate::intake::outbox::upsert_outbox_tx;
 use crate::intake::work_item_rows::{WORK_ITEM_COLUMNS, WorkItemRow};
 use crate::repositories::lock_repository_for_no_key_update_tx;
@@ -282,14 +281,6 @@ impl PgStore {
         if item.source_kind == WorkSourceKind::GithubIssue && item.external_issue_number.is_some() {
             upsert_outbox_tx(&mut tx, item.tenant_id, item.id).await?;
         }
-        notify_change_tx(
-            &mut tx,
-            &ChangeEvent::WorkItem {
-                tenant_id: item.tenant_id,
-                work_item_id: item.id,
-            },
-        )
-        .await?;
 
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(DispatchOutcome::Dispatched(run.id))
@@ -341,18 +332,11 @@ impl PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        if let Some((kind, issue_num)) = row {
-            if kind == WorkSourceKind::GithubIssue.as_str() && issue_num.is_some() {
-                upsert_outbox_tx(&mut tx, tenant_id, id).await?;
-            }
-            notify_change_tx(
-                &mut tx,
-                &ChangeEvent::WorkItem {
-                    tenant_id,
-                    work_item_id: id,
-                },
-            )
-            .await?;
+        if let Some((kind, issue_num)) = row
+            && kind == WorkSourceKind::GithubIssue.as_str()
+            && issue_num.is_some()
+        {
+            upsert_outbox_tx(&mut tx, tenant_id, id).await?;
         }
         tx.commit().await.map_err(map_sqlx_err)
     }
@@ -418,14 +402,7 @@ async fn fail_locked_item_tx(
     if source_kind == WorkSourceKind::GithubIssue && external_issue_number.is_some() {
         upsert_outbox_tx(tx, tenant_id, id).await?;
     }
-    notify_change_tx(
-        tx,
-        &ChangeEvent::WorkItem {
-            tenant_id,
-            work_item_id: id,
-        },
-    )
-    .await
+    Ok(())
 }
 
 async fn resolve_live_user_auth_tx(

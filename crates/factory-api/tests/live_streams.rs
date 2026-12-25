@@ -1,0 +1,286 @@
+//! The `/v1` snapshot streams end to end: PostgreSQL notifications, a real
+//! HTTP server and the typed client.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::driver::{Call, world};
+use factory_api::client::{ClientError, FactoryClient, RunStreamMessage, SnapshotStream};
+use factory_api::client_intake::ListWorkItemsParams;
+use factory_api::dto::{RunStatusResponse, WorkItemStatusDto};
+use factory_api::services::stream::StreamHub;
+use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
+use factory_core::identity::{AuthContext, TenantRole};
+use factory_core::ids::{CommitSha, ExternalExecutionId, WorkerId, WorkflowId};
+use factory_core::intake::{
+    DispatchCandidate, DispatchOutcome, EnqueueOutcome, NewWorkItem, WorkItemCreator,
+    WorkItemStore, WorkPriority, WorkSourceKind,
+};
+use factory_core::model::{CostUsd, LimitCeiling, RunStatus};
+use factory_core::ports::{CompleteTaskTransition, LeaseFence, NextRunAction, RunWorkerStore};
+use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore};
+use factory_store_pg::PgEventBus;
+use secrecy::SecretString;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+/// Reads snapshots until one satisfies `wanted`. The deadline is far below any
+/// re-read timer, so only a notification can deliver it.
+async fn until<T: DeserializeOwned>(
+    stream: &mut SnapshotStream<'_, T>,
+    wanted: impl Fn(&T) -> bool,
+) -> T {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = stream.next().await.unwrap();
+            if wanted(&snapshot) {
+                return snapshot;
+            }
+        }
+    })
+    .await
+    .expect("no matching snapshot")
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
+    let cancel = CancellationToken::new();
+    let bus = PgEventBus::connect(pool.clone(), cancel.clone())
+        .await
+        .unwrap();
+    let streams = StreamHub::new(bus, cancel.clone());
+    let w = world(pool.clone(), |state| state.streams = streams).await;
+    let store = common::pg_store(pool);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = w.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = FactoryClient::new(&base, SecretString::from(w.admin.clone())).unwrap();
+    let outsider = FactoryClient::new(&base, SecretString::from(w.member.clone())).unwrap();
+
+    let mut create = Call::new(axum::http::Method::POST, "/v1/workflows", &w.admin);
+    create.body = Some(
+        json!({ "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml") })
+            .to_string(),
+    );
+    let (status, workflow) = create.send(&w.router).await;
+    assert_eq!(status, 201, "{workflow}");
+    let workflow_id: Uuid = workflow["workflow"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let auth = AuthContext {
+        user_id: w.admin_user,
+        tenant_id: w.admin_tenant,
+        tenant_slug: "org".to_owned(),
+        role: TenantRole::Owner,
+        login: "admin".to_owned(),
+    };
+    let connection = store
+        .insert_connection(
+            &auth,
+            "github.com",
+            &VerifiedInstallation {
+                installation_id: 900,
+                account_id: 900,
+                account_login: "org900".to_owned(),
+                account_type: ForgeAccountType::Organization,
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    let repository = store
+        .create_repository(
+            &auth,
+            &NewRepository {
+                connection_id: connection.id,
+                forge_repository_id: 90_000,
+                owner: "org900".to_owned(),
+                name: "app".to_owned(),
+                clone_url: "https://github.com/org900/app.git".to_owned(),
+                settings: RepositorySettings::default(),
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+
+    let mut backlog = client
+        .stream_work_items(&ListWorkItemsParams::default())
+        .await
+        .unwrap();
+    until(&mut backlog, |list| list.work_items.is_empty()).await;
+    let mut runs = client.stream_runs(None, None).await.unwrap();
+    until(&mut runs, |list| list.runs.is_empty()).await;
+    let mut other = outsider
+        .stream_work_items(&ListWorkItemsParams::default())
+        .await
+        .unwrap();
+    until(&mut other, |list| list.work_items.is_empty()).await;
+
+    let outcome = store
+        .enqueue_work_item(
+            &NewWorkItem {
+                tenant_id: w.admin_tenant,
+                repository_id: repository.id,
+                rule_id: None,
+                schedule_id: None,
+                source_id: None,
+                source_kind: WorkSourceKind::Manual,
+                external_dedup_key: None,
+                external_id: None,
+                external_url: None,
+                external_issue_number: None,
+                trigger_comment_id: None,
+                title: "live".to_owned(),
+                body: String::new(),
+                prompt: "Do it".to_owned(),
+                target_ref: "main".to_owned(),
+                workflow_id: WorkflowId::from_uuid(workflow_id),
+                verify_command: vec!["true".to_owned()],
+                limits: LimitCeiling::default(),
+                priority: WorkPriority::Normal,
+                initial_status: factory_core::intake::WorkItemStatus::Queued,
+                triage_required: false,
+                creator: WorkItemCreator::User {
+                    user_id: w.admin_user,
+                    login: "admin".to_owned(),
+                },
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    let EnqueueOutcome::Enqueued(item) = outcome else {
+        panic!("unexpected dedup");
+    };
+    let item_id = item.id.as_uuid();
+    until(&mut backlog, |list| list.work_items.len() == 1).await;
+
+    let mut one = client.stream_work_item(item_id).await.unwrap();
+    until(&mut one, |item| item.status == WorkItemStatusDto::Queued).await;
+    let refused = outsider.stream_work_item(item_id).await.err().unwrap();
+    assert!(
+        matches!(&refused, ClientError::Api { status, .. } if status.as_u16() == 404),
+        "{refused:?}"
+    );
+
+    let dispatched = store
+        .dispatch_work_item(
+            &DispatchCandidate {
+                work_item_id: item.id,
+                tenant_id: w.admin_tenant,
+                repository_id: repository.id,
+                target_ref: "main".to_owned(),
+                dispatch_error_count: 0,
+            },
+            &CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    let DispatchOutcome::Dispatched(run_id) = dispatched else {
+        panic!("not dispatched: {dispatched:?}");
+    };
+    until(&mut one, |item| item.status == WorkItemStatusDto::Running).await;
+    until(&mut runs, |list| list.runs.len() == 1).await;
+
+    let worker = WorkerId::parse("live-worker").unwrap();
+    let claimed = store
+        .claim_next_task(&worker, Duration::from_secs(60), common::fixed_now())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = client
+        .stream_run_events(run_id.as_uuid(), None)
+        .await
+        .unwrap();
+    let attempt = store
+        .record_attempt_started(
+            claimed.task.id,
+            &worker,
+            claimed.task.lease_epoch,
+            &ExternalExecutionId::fresh(),
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    store
+        .record_attempt_spend(
+            attempt.id,
+            CostUsd::try_from_micros(1_500_000).unwrap(),
+            &[],
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut wanted = vec!["AttemptStarted", "SpendRecorded"];
+        while !wanted.is_empty() {
+            if let Some(RunStreamMessage::Event(event)) = events.next().await.unwrap() {
+                wanted.retain(|kind| *kind != event.event_type);
+            }
+        }
+    })
+    .await
+    .expect("attempt and spend events");
+    until(&mut runs, |list| list.runs[0].cost_micros_usd == 1_500_000).await;
+
+    // The work item changes inside the database here, with no application code
+    // that could announce it.
+    store
+        .complete_task_fenced(
+            CompleteTaskTransition {
+                fence: LeaseFence {
+                    run_id,
+                    task_id: claimed.task.id,
+                    lease_owner: worker,
+                    lease_epoch: claimed.task.lease_epoch,
+                },
+                output_json: json!({ "ok": true }),
+                output_revision: None,
+                artifacts: vec![],
+                active_seconds_delta: 1,
+                next: NextRunAction::FinishRun {
+                    status: RunStatus::Succeeded,
+                },
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    until(&mut one, |item| item.status == WorkItemStatusDto::Succeeded).await;
+    until(&mut runs, |list| {
+        matches!(list.runs[0].status, RunStatusResponse::Succeeded)
+    })
+    .await;
+    until(&mut backlog, |list| {
+        list.work_items[0].status == WorkItemStatusDto::Succeeded
+    })
+    .await;
+
+    let unknown = client
+        .stream_runs(Some(Uuid::new_v4()), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&unknown, ClientError::Api { status, .. } if status.as_u16() == 404),
+        "{unknown:?}"
+    );
+
+    // Another tenant saw none of it.
+    let leaked = tokio::time::timeout(Duration::from_millis(300), other.next()).await;
+    assert!(leaked.is_err(), "{leaked:?}");
+    cancel.cancel();
+}

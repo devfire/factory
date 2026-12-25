@@ -94,14 +94,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use factory_core::events::BroadcastEventBus;
+    use factory_core::events::{BroadcastEventBus, ChangeEvent};
     use factory_core::model::{RunEvent, RunStatus};
     use tokio_stream::StreamExt;
     use tokio_util::sync::CancellationToken;
 
     use crate::sse::test_support::*;
     use factory_api::services::run_stream::{RUN_STREAM_BATCH_LIMIT, drive_run_events};
-    use factory_api::services::stream::SSE_RESYNC_INTERVAL;
 
     #[tokio::test(start_paused = true)]
     async fn run_stream_does_not_drop_final_events_when_run_finishes_mid_batch() {
@@ -123,6 +122,14 @@ mod tests {
             st.finish_during_first_list_events =
                 Some((run_id, make_event(run_id, 2, "run_succeeded")));
         }
+
+        // The notification the appending transaction would send. It arrives
+        // while the driver is still reading, and must not be lost.
+        bus.publish(ChangeEvent::Run {
+            tenant_id: auth.tenant_id,
+            run_id,
+            seq: 2,
+        });
 
         let driver = tokio::spawn(drive_run_events(sse, run_id, 0));
         let output = drain_stream_to_string(body).await;
@@ -175,7 +182,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn run_stream_recovers_from_missed_notification_via_periodic_resync() {
+    async fn run_stream_recovers_from_missed_notification_on_resync() {
         let run_id = RunId::new();
         let bus = BroadcastEventBus::default();
         let cancel = CancellationToken::new();
@@ -209,7 +216,8 @@ mod tests {
         }
 
         // Advance paused time by the resync interval so the fallback timer fires.
-        tokio::time::advance(SSE_RESYNC_INTERVAL).await;
+        // What the listener publishes once it notices it missed something.
+        bus.publish(ChangeEvent::Resync);
 
         while let Some(chunk) = body.next().await {
             buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));

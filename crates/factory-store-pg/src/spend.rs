@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::ids::AttemptId;
+use factory_core::ids::{AttemptId, RunId, TaskId};
 use factory_core::model::CostUsd;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{map_sqlx_err, push_event_tx};
 
 impl PgStore {
     pub(crate) async fn record_attempt_spend_impl(
@@ -52,16 +52,26 @@ impl PgStore {
             return Ok(());
         };
 
-        sqlx::query(
+        let run_id: Uuid = sqlx::query_scalar(
             "UPDATE workflow_runs SET cost_usd = cost_usd + $1, updated_at = $2 \
-             WHERE id = (SELECT run_id FROM workflow_tasks WHERE id = $3)",
+             WHERE id = (SELECT run_id FROM workflow_tasks WHERE id = $3) \
+             RETURNING id",
         )
         .bind(cost_usd.as_micros())
         .bind(now)
         .bind(task_id)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        push_event_tx(
+            &mut tx,
+            RunId::from_uuid(run_id),
+            Some(TaskId::from_uuid(task_id)),
+            "SpendRecorded",
+            serde_json::json!({ "cost_usd_micros": cost_usd.as_micros() }),
+            now,
+        )
+        .await?;
 
         for (connection_id, cost) in per_connection {
             sqlx::query(

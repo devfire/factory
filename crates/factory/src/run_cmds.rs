@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json};
+use crate::client_cmds::{build_client, print_json, print_snapshots};
 use crate::terminal::write_untrusted_bytes;
 use crate::workflow_cmds::resolve_workflow_id;
 
@@ -21,6 +21,10 @@ pub(crate) struct RunsArgs {
     /// Pagination cursor from a previous page's `next_cursor`.
     #[arg(long)]
     cursor: Option<String>,
+    /// Stay connected and print the list again, one JSON object per line,
+    /// each time it changes.
+    #[arg(long, conflicts_with = "cursor")]
+    watch: bool,
 }
 
 /// Where downloaded bytes go.
@@ -85,6 +89,13 @@ pub(crate) async fn cmd_runs(api: &ApiClientArgs, args: RunsArgs) -> Result<()> 
         Some(target) => Some(resolve_workflow_id(&client, target).await?),
         None => None,
     };
+    if args.watch {
+        let stream = client
+            .stream_runs(workflow_id, args.limit)
+            .await
+            .context("failed to watch runs")?;
+        return print_snapshots(stream).await;
+    }
     let runs = client
         .list_runs(args.limit, workflow_id, args.cursor.as_deref())
         .await

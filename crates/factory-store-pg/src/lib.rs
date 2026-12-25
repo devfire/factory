@@ -46,7 +46,7 @@ use factory_core::ports::{
 use sqlx::PgPool;
 
 use crate::db::map_sqlx_err;
-pub use crate::events::{PG_EVENTS_CHANNEL, PgEventBus};
+pub use crate::events::{ListenerLiveness, PG_EVENTS_CHANNEL, PgEventBus};
 
 /// PostgreSQL-backed implementation of the run ports and `ArtifactStore`.
 #[derive(Debug, Clone)]

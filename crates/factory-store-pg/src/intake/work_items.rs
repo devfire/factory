@@ -3,7 +3,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{CommitSha, WorkItemId};
 use factory_core::intake::{
@@ -13,7 +12,7 @@ use factory_core::intake::{
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{map_sqlx_err, notify_change_tx, work_item_status_values};
+use crate::db::{map_sqlx_err, work_item_status_values};
 use crate::intake::outbox::upsert_outbox_tx;
 use crate::intake::work_item_rows::{
     WORK_ITEM_COLUMNS, WorkItemRow, check_active_enqueue_preconditions_tx, enqueue_work_item_tx,
@@ -118,14 +117,6 @@ impl WorkItemStore for PgStore {
         .await
         .map_err(map_sqlx_err)?
         .into_domain()?;
-        notify_change_tx(
-            &mut tx,
-            &ChangeEvent::WorkItem {
-                tenant_id: auth.tenant_id,
-                work_item_id: id,
-            },
-        )
-        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(updated)
     }
@@ -174,14 +165,6 @@ impl WorkItemStore for PgStore {
         {
             upsert_outbox_tx(&mut tx, auth.tenant_id, id).await?;
         }
-        notify_change_tx(
-            &mut tx,
-            &ChangeEvent::WorkItem {
-                tenant_id: auth.tenant_id,
-                work_item_id: id,
-            },
-        )
-        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(updated)
     }
@@ -287,14 +270,6 @@ impl WorkItemStore for PgStore {
         if item.source_kind == WorkSourceKind::GithubIssue && item.external_issue_number.is_some() {
             upsert_outbox_tx(&mut tx, auth.tenant_id, id).await?;
         }
-        notify_change_tx(
-            &mut tx,
-            &ChangeEvent::WorkItem {
-                tenant_id: auth.tenant_id,
-                work_item_id: id,
-            },
-        )
-        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(item)
     }
