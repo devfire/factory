@@ -75,8 +75,8 @@ services:
       FACTORY_GITHUB_APP_CLIENT_SECRET: "${FACTORY_GITHUB_APP_CLIENT_SECRET:-}"
       # Optional: verifies inbound App webhooks (README, "GitHub webhooks").
       FACTORY_GITHUB_APP_WEBHOOK_SECRET: "${FACTORY_GITHUB_APP_WEBHOOK_SECRET:-}"
-      # No systemd user session and no /proc mounting inside a container:
-      # sandbox CPU/memory limits and seccomp hardening are disabled.
+      # No systemd user session inside a container, so sandbox CPU/memory
+      # limits are disabled; seccomp hardening is disabled too.
       # Tasks still run under bwrap namespaces; the container itself is
       # the outer isolation boundary. Do not expose this stack publicly.
       FACTORY_UNSAFE_DISABLE_SANDBOX_LIMITS: "true"
@@ -85,12 +85,15 @@ services:
       - "127.0.0.1:${FACTORY_PORT:-8888}:${FACTORY_PORT:-8888}"
     volumes:
       - factory_data:/data
-    # bwrap needs to create user/mount namespaces for task sandboxes.
+    # bwrap needs to create user/mount namespaces for task sandboxes, and to
+    # mount a fresh /proc in them. The kernel refuses that mount while Docker's
+    # default masks cover parts of /proc (systempaths).
     cap_add:
       - SYS_ADMIN
     security_opt:
       - seccomp=unconfined
       - apparmor=unconfined
+      - systempaths=unconfined
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${FACTORY_PORT:-8888}/healthz"]
       interval: 5s
