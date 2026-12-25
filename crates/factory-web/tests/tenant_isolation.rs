@@ -135,7 +135,7 @@ async fn create_run(store: &PgStore, auth: &AuthContext) -> factory_core::model:
                         .to_owned(),
                 },
                 target: factory_core::model::RunTarget::Url(
-                    "https://github.com/org/repo.git".to_owned(),
+                    "ssh://git@github.com/org/repo.git".to_owned(),
                 ),
                 base_commit_sha: factory_core::ids::CommitSha::parse(
                     "0123456789abcdef0123456789abcdef01234567",

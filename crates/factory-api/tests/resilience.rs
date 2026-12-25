@@ -158,7 +158,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
     let auth = common::seeded_auth(&store, "111", "alice").await;
 
     let payload = serde_json::to_vec(&serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
+        "repo_url": "ssh://git@github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "idempotent work",
         "workflow_name": "walking-skeleton",
@@ -206,7 +206,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
 
     // Mismatched payload with same key -> 409 Conflict.
     let diff_payload = serde_json::to_vec(&serde_json::json!({
-        "repo_url": "https://github.com/org/repo.git",
+        "repo_url": "ssh://git@github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "changed prompt",
         "workflow_name": "walking-skeleton",
@@ -413,7 +413,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
                         .to_owned(),
                 },
                 target: factory_core::model::RunTarget::Url(
-                    "https://github.com/org/repo.git".to_owned(),
+                    "ssh://git@github.com/org/repo.git".to_owned(),
                 ),
                 base_commit_sha: factory_core::ids::CommitSha::parse(
                     "0123456789abcdef0123456789abcdef01234567",
@@ -573,7 +573,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
 
     let run_json = serde_json::json!({
         "id": uuid::Uuid::new_v4(), "workflow_name": "walking-skeleton",
-        "workflow_sha256": "0".repeat(64), "repo_url": "https://github.com/org/repo.git",
+        "workflow_sha256": "0".repeat(64), "repo_url": "ssh://git@github.com/org/repo.git",
         "requested_by": "alice",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "retry test", "verify_command": [],
@@ -620,7 +620,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
 
     let req = CreateRunApiRequest {
         repository_id: None,
-        repo_url: Some("https://github.com/org/repo.git".to_owned()),
+        repo_url: Some("ssh://git@github.com/org/repo.git".to_owned()),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "retry test".to_owned(),
         workflow_id: None,
@@ -700,7 +700,7 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
     .unwrap();
     let req = CreateRunApiRequest {
         repository_id: None,
-        repo_url: Some("https://github.com/org/repo.git".to_owned()),
+        repo_url: Some("ssh://git@github.com/org/repo.git".to_owned()),
         base_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         prompt: "foreign 404 test".to_owned(),
         workflow_id: None,
@@ -765,4 +765,37 @@ async fn client_error_names_request_and_distinguishes_foreign_error_bodies() {
         msg.contains("request_id=req-404"),
         "request_id missing: {msg}"
     );
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn publishing_run_on_a_bare_https_url_is_refused(pool: PgPool) {
+    let store = common::pg_store(pool);
+    let router = common::build_router(common::api_state_pg(store.clone(), false).await);
+    common::seeded_auth(&store, "111", "alice").await;
+
+    let payload = serde_json::json!({
+        "repo_url": "https://github.com/org/repo.git",
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "prompt": "work",
+        "workflow_name": "walking-skeleton",
+        "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
+    });
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "bare-url")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("registered repository"), "{body}");
 }

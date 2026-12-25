@@ -1,6 +1,8 @@
+mod publication;
 mod request;
 mod transition;
 
+pub use publication::check_bare_url_publication;
 pub use request::build_task_harness_request;
 pub use transition::{
     NextTransitionInput, build_wait_for_approval_action, matching_catch_rule,

@@ -226,6 +226,9 @@ impl PgStore {
         }
 
         let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&workflow_yaml)?;
+        if let RunTarget::Url(url) = &req.target {
+            dsl_exec::check_bare_url_publication(&workflow, url)?;
+        }
         let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
         // Resolve tenant skills inside the creation transaction so the
         // snapshot below captures exactly what the workflow referenced

@@ -244,7 +244,7 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
                         .to_owned(),
                 },
                 target: factory_core::model::RunTarget::Url(
-                    "https://github.com/org/repo.git".to_owned(),
+                    "ssh://git@github.com/org/repo.git".to_owned(),
                 ),
                 base_commit_sha: factory_core::ids::CommitSha::parse(
                     "0123456789abcdef0123456789abcdef01234567",
