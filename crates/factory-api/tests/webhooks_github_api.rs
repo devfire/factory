@@ -34,6 +34,7 @@ struct FakeForgeIssues {
     writers: Mutex<HashSet<String>>,
     comments: Mutex<Vec<PostedComment>>,
     next_comment_id: Mutex<i64>,
+    permission_check_down: Mutex<bool>,
 }
 
 impl FakeForgeIssues {
@@ -42,6 +43,9 @@ impl FakeForgeIssues {
     }
     fn revoke_writer(&self, login: &str) {
         self.writers.lock().unwrap().remove(login);
+    }
+    fn set_permission_check_down(&self, down: bool) {
+        *self.permission_check_down.lock().unwrap() = down;
     }
 }
 
@@ -73,6 +77,9 @@ impl ForgeIssueApi for FakeForgeIssues {
         _grant: &RepositoryGrant,
         username: &str,
     ) -> Result<bool, ForgeError> {
+        if *self.permission_check_down.lock().unwrap() {
+            return Err(ForgeError::Api);
+        }
         Ok(self.writers.lock().unwrap().contains(username))
     }
 }
@@ -136,7 +143,7 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
         state.set_forge_issues(Some(issues_clone));
     })
     .await;
-    let store = common::pg_store(pool);
+    let store = common::pg_store(pool.clone());
     let r = &w.router;
 
     // 1. Bad signature -> 401; valid ping -> 200 Pong.
@@ -399,4 +406,22 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     let (st, canc) = send_webhook(r, "d-issue-43-unlabel", "issues", &unlabel, true).await;
     assert_eq!(st, 200, "{canc}");
     assert_eq!(canc["outcome"], "cancelled_queued");
+    // 8. #247: a failing live write check is 503, records no delivery
+    // (never `ignored_unauthorized`), and the same delivery is accepted
+    // once the forge recovers.
+    let payload_44 = issue_labeled_payload(901, 9010, 7001, "ghalice", "User", 44, "factory");
+    issues_fake.set_permission_check_down(true);
+    let (st, down) = send_webhook(r, "d-forge-down", "issues", &payload_44, true).await;
+    assert_eq!(st, 503, "{down}");
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM webhook_deliveries WHERE delivery_id = 'd-forge-down'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, 0, "failed check must not record a delivery");
+    issues_fake.set_permission_check_down(false);
+    let (st, recovered) = send_webhook(r, "d-forge-down", "issues", &payload_44, true).await;
+    assert_eq!(st, 200, "{recovered}");
+    assert_eq!(recovered["outcome"], "accepted");
 }
