@@ -8,8 +8,11 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self as axum_mw, Next};
 use axum::response::Response;
+use std::sync::Arc;
 use std::time::Duration;
-use tower::limit::ConcurrencyLimitLayer;
+
+use tokio::sync::Semaphore;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 use tower::{BoxError, ServiceBuilder};
@@ -67,7 +70,9 @@ fn guarded(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(overloaded))
                 .layer(LoadShedLayer::new())
-                .layer(ConcurrencyLimitLayer::new(max_concurrency))
+                .layer(GlobalConcurrencyLimitLayer::with_semaphore(Arc::new(
+                    Semaphore::new(max_concurrency),
+                )))
                 .layer(TimeoutLayer::new(timeout)),
         )
 }

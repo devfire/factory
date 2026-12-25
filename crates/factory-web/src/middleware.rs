@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -13,8 +14,9 @@ use factory_api::middleware::{
     LoginRateLimiter, MAX_JSON_BODY_BYTES, handle_tower_error, make_http_span,
     request_id_middleware,
 };
+use tokio::sync::Semaphore;
 use tower::ServiceBuilder;
-use tower::limit::ConcurrencyLimitLayer;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -138,15 +140,16 @@ pub(crate) fn with_skill_post_guards<S: Clone + Send + Sync + 'static>(
 
 pub(crate) fn with_capacity_limits<S: Clone + Send + Sync + 'static>(
     router: Router<S>,
-    max_concurrency: usize,
+    semaphore: Arc<Semaphore>,
     timeout: Option<Duration>,
 ) -> Router<S> {
+    let limit = GlobalConcurrencyLimitLayer::with_semaphore(semaphore);
     if let Some(timeout) = timeout {
         router.route_layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(handle_tower_error))
                 .layer(LoadShedLayer::new())
-                .layer(ConcurrencyLimitLayer::new(max_concurrency))
+                .layer(limit)
                 .layer(TimeoutLayer::new(timeout)),
         )
     } else {
@@ -154,7 +157,7 @@ pub(crate) fn with_capacity_limits<S: Clone + Send + Sync + 'static>(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(handle_tower_error))
                 .layer(LoadShedLayer::new())
-                .layer(ConcurrencyLimitLayer::new(max_concurrency)),
+                .layer(limit),
         )
     }
 }

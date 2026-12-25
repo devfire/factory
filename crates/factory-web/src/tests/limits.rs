@@ -104,6 +104,61 @@ fn metric_method_normalizes_unknown_methods() {
     );
 }
 
+#[tokio::test]
+async fn capacity_pool_is_shared_across_routes() {
+    use tokio::sync::{Notify, Semaphore};
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = crate::middleware::with_capacity_limits(
+        Router::new()
+            .ui_route(
+                "/ui/slow",
+                get({
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    move || {
+                        let entered = Arc::clone(&entered);
+                        let release = Arc::clone(&release);
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                    }
+                }),
+            )
+            .ui_route("/ui/fast", get(|| async { StatusCode::OK })),
+        Arc::new(Semaphore::new(1)),
+        None,
+    );
+    let held = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/ui/slow")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+        }
+    });
+    entered.notified().await;
+    let probe = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/fast")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), StatusCode::SERVICE_UNAVAILABLE);
+    release.notify_one();
+    let res = held.await.unwrap().unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
 struct ReadyNow;
 
 #[async_trait]

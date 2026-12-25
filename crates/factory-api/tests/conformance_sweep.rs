@@ -284,7 +284,10 @@ async fn overload_and_timeouts(pool: PgPool) {
 
     let guard = lock(&w.pool, "skills").await;
     let skills = Call::new(Method::GET, "/v1/skills", &w.admin);
-    overload(&w.router, &skills, 1, &skills).await;
+    // Cross-route probe: with one slot, `/v1/mcp-servers` must be shed while
+    // `/v1/skills` holds it — the pool is shared across routes, not per route.
+    let probe = Call::new(Method::GET, "/v1/mcp-servers", &w.admin);
+    overload(&w.router, &skills, 1, &probe).await;
     guard.rollback().await.unwrap();
 
     let guard = lock(&w.pool, "local_credentials").await;

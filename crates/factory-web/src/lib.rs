@@ -20,6 +20,7 @@ use factory_api::ApiState;
 use factory_api::middleware::{LoginRateLimiter, MAX_JSON_BODY_BYTES};
 pub use factory_api::origin;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
+use tokio::sync::Semaphore;
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::middleware::{
@@ -120,6 +121,15 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
     let origin_policy = auth_state.origin_policy();
     let max_concurrency = api_config.max_concurrency.max(1);
     let request_timeout = api_config.request_timeout;
+    // One semaphore per surface: `--max-concurrency` bounds the server as a
+    // whole per surface, not per route. Authenticated UI and SSE share the
+    // authenticated pool; login/callback/device approval share the
+    // unauthenticated pool; the login-submit pool stays separate and small
+    // so credential spraying cannot spend authenticated capacity. Health
+    // probes never touch a pool (see `factory-api`).
+    let authenticated_pool = Arc::new(Semaphore::new(max_concurrency));
+    let unauthenticated_pool = Arc::new(Semaphore::new(max_concurrency));
+    let login_submit_pool = Arc::new(Semaphore::new(4));
 
     // Trailing route layers are added outermost-last: security headers wrap
     // the auth layer, so the 401 login page carries CSP/nosniff headers, and
@@ -147,7 +157,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     )),
                 origin_policy.clone(),
             ),
-            4,
+            login_submit_pool.clone(),
             Some(Duration::from_secs(5)),
         ),
         origin_policy.clone(),
@@ -171,7 +181,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     )),
                 origin_policy.clone(),
             ),
-            max_concurrency,
+            unauthenticated_pool.clone(),
             Some(request_timeout),
         ),
         origin_policy.clone(),
@@ -220,7 +230,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     )),
                 origin_policy.clone(),
             ),
-            max_concurrency,
+            unauthenticated_pool.clone(),
             Some(request_timeout),
         ),
         origin_policy.clone(),
@@ -238,7 +248,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     origin_policy.clone(),
                     origin::canonical_loopback_redirect,
                 )),
-            max_concurrency,
+            unauthenticated_pool.clone(),
             Some(request_timeout),
         ),
         origin_policy.clone(),
@@ -260,7 +270,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
             .ui_route("/ui/workflows/events", get(sse::stream_workflows))
             .ui_route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
             .with_state(web_state.clone()),
-        max_concurrency,
+        authenticated_pool.clone(),
         None,
     ));
 
@@ -399,7 +409,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                 .merge(tenant_switch_route),
             origin_policy.clone(),
         ),
-        max_concurrency,
+        authenticated_pool.clone(),
         Some(request_timeout),
     ))
     .merge(sse_routes)
@@ -438,7 +448,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     .with_state(web_state_skills),
                 origin_policy.clone(),
             ),
-            max_concurrency,
+            authenticated_pool.clone(),
             Some(request_timeout),
         ),
         origin_policy.clone(),

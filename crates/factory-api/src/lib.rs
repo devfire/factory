@@ -53,9 +53,10 @@ use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
 use thiserror::Error;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
-use tower::limit::ConcurrencyLimitLayer;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
@@ -477,7 +478,9 @@ fn assemble_router(
         ServiceBuilder::new()
             .layer(HandleErrorLayer::new(handle_tower_error))
             .layer(LoadShedLayer::new())
-            .layer(ConcurrencyLimitLayer::new(max_concurrency))
+            .layer(GlobalConcurrencyLimitLayer::with_semaphore(Arc::new(
+                Semaphore::new(max_concurrency),
+            )))
             .layer(TimeoutLayer::new(request_timeout))
             // Enforced while `ApiJson` reads the body, so an oversize request is answered with
             // problem details; `RequestBodyLimitLayer` would answer in plain text itself.
