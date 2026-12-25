@@ -1,6 +1,6 @@
 //! Task skill resolution from the run snapshot.
 
-use crate::error::{HarnessError, HarnessErrorKind, StoreError};
+use crate::error::{HarnessError, StoreError};
 use crate::model::{ClaimedTask, HarnessCommand, HarnessRequest, TaskAttempt};
 use crate::skill::{
     MAX_MOUNTED_SKILLS, MAX_TOTAL_MOUNTED_SKILL_BYTES, MaterializedSkill, ResolvedSkillRef,
@@ -9,19 +9,13 @@ use crate::skill::{
 use crate::worker::WorkerDeps;
 
 fn skill_launch_err(message: impl Into<String>) -> HarnessError {
-    HarnessError::new(HarnessErrorKind::LaunchFailed {
-        message: message.into(),
-        retryable: false,
-    })
+    HarnessError::launch_failed(message.into(), false)
 }
 
 /// A store failure while loading or recording skills, retryable when the
 /// store itself was only briefly unavailable.
 fn skill_store_err(context: &str, err: &StoreError) -> HarnessError {
-    HarnessError::new(HarnessErrorKind::LaunchFailed {
-        message: format!("{context}: {err}"),
-        retryable: err.is_transient(),
-    })
+    err.as_harness_error(context)
 }
 
 /// Resolves skills for an `OmpYolo` task from the run's creation-time

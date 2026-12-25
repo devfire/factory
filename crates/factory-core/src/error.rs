@@ -290,7 +290,23 @@ impl From<DomainError> for HarnessError {
     }
 }
 
+impl StoreError {
+    /// Classifies this error as a harness launch failure: transient store
+    /// errors are retryable, definite answers fail closed.
+    #[must_use]
+    pub fn as_harness_error(&self, context: &str) -> HarnessError {
+        HarnessError::launch_failed(format!("{context}: {self}"), self.is_transient())
+    }
+}
+
 impl HarnessError {
+    /// A launch/pre-flight failure; `retryable` schedules a retry of the
+    /// same task rather than failing it.
+    #[must_use]
+    pub fn launch_failed(message: String, retryable: bool) -> Self {
+        Self::new(HarnessErrorKind::LaunchFailed { message, retryable })
+    }
+
     #[must_use]
     pub fn new(kind: HarnessErrorKind) -> Self {
         Self {
@@ -356,5 +372,23 @@ impl HarnessError {
     ) -> Self {
         self.with_observed_cost(cost_usd)
             .with_llm_debits(llm_debits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_error_classifies_transient_as_retryable() {
+        let backend = StoreError::Backend {
+            message: "down".to_owned(),
+            source: None,
+        };
+        assert!(backend.as_harness_error("load").is_retryable());
+        let definite = StoreError::BudgetExceeded {
+            reason: "cap".to_owned(),
+        };
+        assert!(!definite.as_harness_error("load").is_retryable());
     }
 }

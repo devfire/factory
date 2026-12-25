@@ -25,15 +25,8 @@ impl FailureMessage {
 
 /// Keeps the head of an oversized message, cut on a char boundary.
 impl From<String> for FailureMessage {
-    fn from(mut message: String) -> Self {
-        if message.len() > Self::MAX_BYTES {
-            let mut end = Self::MAX_BYTES;
-            while !message.is_char_boundary(end) {
-                end -= 1;
-            }
-            message.truncate(end);
-        }
-        Self(message)
+    fn from(message: String) -> Self {
+        Self(crate::intake::truncate_utf8_bytes(&message, Self::MAX_BYTES).to_owned())
     }
 }
 

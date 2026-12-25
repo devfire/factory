@@ -337,14 +337,7 @@ fn fits_byte_limit(value: &serde_json::Value, max_bytes: usize) -> bool {
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.get(..end).unwrap_or_default().to_owned()
+    crate::intake::truncate_utf8_bytes(s, max_bytes).to_owned()
 }
 
 async fn find_artifact_ref_by_path(

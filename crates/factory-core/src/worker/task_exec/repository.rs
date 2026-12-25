@@ -1,6 +1,6 @@
 //! Forge grant resolution at task start.
 
-use crate::error::{HarnessError, HarnessErrorKind};
+use crate::error::HarnessError;
 use crate::model::{ClaimedTask, HarnessRequest};
 use crate::worker::WorkerDeps;
 
@@ -14,10 +14,7 @@ pub(super) async fn resolve_repository_grant(
 ) -> Option<HarnessError> {
     let repository_id = claimed.run.repository_id?;
     let failed = |message: String, retryable: bool| {
-        Some(HarnessError::new(HarnessErrorKind::LaunchFailed {
-            message,
-            retryable,
-        }))
+        Some(HarnessError::launch_failed(message, retryable))
     };
     let Some(store) = &deps.repositories else {
         return failed(
@@ -33,9 +30,6 @@ pub(super) async fn resolve_repository_grant(
             req.repository = Some(grant);
             None
         }
-        Err(err) => failed(
-            format!("cannot use the run's repository: {err}"),
-            err.is_transient(),
-        ),
+        Err(err) => Some(err.as_harness_error("cannot use the run's repository")),
     }
 }

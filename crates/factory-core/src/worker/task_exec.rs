@@ -13,7 +13,7 @@ use super::failure_report::EffectiveCommand;
 use super::lease::LeaseHeartbeater;
 use super::outcome::{FailureStage, OutcomeContext, handle_task_outcome};
 use crate::dsl_exec;
-use crate::error::{HarnessError, HarnessErrorKind, StoreError};
+use crate::error::{HarnessError, StoreError};
 use crate::ids::ExternalExecutionId;
 use crate::model::{
     AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand, TaskAttempt,
@@ -27,6 +27,107 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+/// Records a failed attempt, then checks the lease. Returns `true` when the
+/// lease was lost (the new owner owns the attempt row; the caller must
+/// abort without failing the task).
+async fn finish_failed_attempt(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    attempt_id: crate::ids::AttemptId,
+    error_kind: AttemptErrorKind,
+    heartbeater: LeaseHeartbeater,
+    now: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    match deps
+        .store
+        .record_attempt_finished(
+            FinishAttemptRequest {
+                attempt_id,
+                fence: claimed_fence(claimed),
+                status: AttemptStatus::Failed,
+                exit_code: None,
+                error_kind: Some(error_kind),
+                llm_provider_id: None,
+            },
+            now,
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(StoreError::StaleLease { .. }) => {
+            let _ = heartbeater.stop_and_check_lost().await;
+            return Ok(true);
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(heartbeater.stop_and_check_lost().await)
+}
+
+/// Tenant LLM credential resolution stage: decrypts bound rows into the
+/// request and clamps the `OmpYolo` budget to the smallest in-scope
+/// remaining spend ceiling. Returns the launch error, if any; the caller
+/// funnels it through the same harness-error path as other pre-flight.
+async fn resolve_llm_credential_error(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    req: &mut crate::model::HarnessRequest,
+) -> Option<HarnessError> {
+    match (&deps.llm, &req.command) {
+        (
+            Some(llm),
+            HarnessCommand::OmpYolo {
+                model,
+                llm_provider_ref,
+                ..
+            },
+        ) => {
+            match super::llm_credentials::resolve_task_credentials(
+                llm,
+                claimed,
+                Some(model),
+                llm_provider_ref.as_deref(),
+                deps.clock.now(),
+            )
+            .await
+            {
+                Ok((offers, clamp)) => {
+                    if llm_provider_ref.is_some() && offers.is_empty() {
+                        Some(HarnessError::launch_failed(
+                            format!(
+                                "pinned llm_provider_ref `{}` could not be resolved to a usable tenant connection; refusing to bill deployment-global env keys",
+                                llm_provider_ref.as_deref().unwrap_or_default()
+                            ),
+                            false,
+                        ))
+                    } else {
+                        req.llm_credentials = offers;
+                        if let (Some(clamp), HarnessCommand::OmpYolo { max_cost_usd, .. }) =
+                            (clamp, &mut req.command)
+                        {
+                            *max_cost_usd = (*max_cost_usd).min(clamp);
+                        }
+                        None
+                    }
+                }
+                Err(herr) => Some(herr),
+            }
+        }
+        // Only pinned tasks fail closed here: unpinned tasks may
+        // legitimately run on explicitly-trusted deployment-global env
+        // keys (`FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true`), which is the
+        // harness's env-fill path, not a silent fallback.
+        (None, HarnessCommand::OmpYolo {
+            llm_provider_ref: Some(_),
+            ..
+        }) => Some(HarnessError::launch_failed(
+            "task pins llm_provider_ref but this worker has no LLM execution deps (no decryption ring / provider store); refusing to bill deployment-global env keys"
+                .to_owned(),
+            false,
+        )),
+        _ => None,
+    }
+}
 
 /// Executes a DSL `Task` state inside the isolated harness under a renewable lease.
 // Cohesive attempt lifecycle (record start, run harness, apply outcome); splitting would fragment lease/outcome ordering.
@@ -86,29 +187,16 @@ pub(super) async fn execute_dsl_task_state(
     );
     let step_timeout = effective_step_timeout(claimed, deps.config.step_timeout, deps.clock.now());
     if step_timeout.is_zero() {
-        match deps
-            .store
-            .record_attempt_finished(
-                FinishAttemptRequest {
-                    attempt_id: attempt.id,
-                    fence: claimed_fence(claimed),
-                    status: AttemptStatus::Failed,
-                    exit_code: None,
-                    error_kind: Some(AttemptErrorKind::BudgetExceeded),
-                    llm_provider_id: None,
-                },
-                deps.clock.now(),
-            )
-            .await
-        {
-            Ok(()) => {}
-            Err(StoreError::StaleLease { .. }) => {
-                let _ = heartbeater.stop_and_check_lost().await;
-                return Ok(());
-            }
-            Err(err) => return Err(err),
-        }
-        if heartbeater.stop_and_check_lost().await {
+        let lease_lost = finish_failed_attempt(
+            deps,
+            claimed,
+            attempt.id,
+            AttemptErrorKind::BudgetExceeded,
+            heartbeater,
+            deps.clock.now(),
+        )
+        .await?;
+        if lease_lost {
             warn!(
                 run_id = %run_id,
                 task_id = %task_id,
@@ -152,29 +240,16 @@ pub(super) async fn execute_dsl_task_state(
             } else {
                 (AttemptErrorKind::PrepareFailed, err.to_string())
             };
-            match deps
-                .store
-                .record_attempt_finished(
-                    FinishAttemptRequest {
-                        attempt_id: attempt.id,
-                        fence: claimed_fence(claimed),
-                        status: AttemptStatus::Failed,
-                        exit_code: None,
-                        error_kind: Some(error_kind),
-                        llm_provider_id: None,
-                    },
-                    deps.clock.now(),
-                )
-                .await
-            {
-                Ok(()) => {}
-                Err(StoreError::StaleLease { .. }) => {
-                    let _ = heartbeater.stop_and_check_lost().await;
-                    return Ok(());
-                }
-                Err(err) => return Err(err),
-            }
-            if heartbeater.stop_and_check_lost().await {
+            let lease_lost = finish_failed_attempt(
+                deps,
+                claimed,
+                attempt.id,
+                error_kind,
+                heartbeater,
+                deps.clock.now(),
+            )
+            .await?;
+            if lease_lost {
                 warn!(
                     run_id = %run_id,
                     task_id = %task_id,
@@ -217,60 +292,7 @@ pub(super) async fn execute_dsl_task_state(
     // keys — especially when it pins `llm_provider_ref`. `build_worker`
     // always wires execution deps now; this is the defence in depth for
     // any other construction path.
-    let credential_error = match (&deps.llm, &req.command) {
-        (
-            Some(llm),
-            HarnessCommand::OmpYolo {
-                model,
-                llm_provider_ref,
-                ..
-            },
-        ) => {
-            match super::llm_credentials::resolve_task_credentials(
-                llm,
-                claimed,
-                Some(model),
-                llm_provider_ref.as_deref(),
-                deps.clock.now(),
-            )
-            .await
-            {
-                Ok((offers, clamp)) => {
-                    if llm_provider_ref.is_some() && offers.is_empty() {
-                        Some(HarnessError::new(HarnessErrorKind::LaunchFailed {
-                            message: format!(
-                                "pinned llm_provider_ref `{}` could not be resolved to a usable tenant connection; refusing to bill deployment-global env keys",
-                                llm_provider_ref.as_deref().unwrap_or_default()
-                            ),
-                            retryable: false,
-                        }))
-                    } else {
-                        req.llm_credentials = offers;
-                        if let (Some(clamp), HarnessCommand::OmpYolo { max_cost_usd, .. }) =
-                            (clamp, &mut req.command)
-                        {
-                            *max_cost_usd = (*max_cost_usd).min(clamp);
-                        }
-                        None
-                    }
-                }
-                Err(herr) => Some(herr),
-            }
-        }
-        // Only pinned tasks fail closed here: unpinned tasks may
-        // legitimately run on explicitly-trusted deployment-global env
-        // keys (`FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true`), which is
-        // the harness's env-fill path, not a silent fallback.
-        (None, HarnessCommand::OmpYolo {
-            llm_provider_ref: Some(_),
-            ..
-        }) => Some(HarnessError::new(HarnessErrorKind::LaunchFailed {
-            message: "task pins llm_provider_ref but this worker has no LLM execution deps (no decryption ring / provider store); refusing to bill deployment-global env keys"
-                .to_owned(),
-            retryable: false,
-        })),
-        _ => None,
-    };
+    let credential_error = resolve_llm_credential_error(deps, claimed, &mut req).await;
 
     info!(
         run_id = %run_id,

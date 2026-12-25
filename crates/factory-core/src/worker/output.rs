@@ -123,7 +123,7 @@ pub(super) fn prepare_task_output(
     })
 }
 
-fn artifact_ref_json(artifact: &NewArtifact) -> serde_json::Value {
+pub(super) fn artifact_ref_json(artifact: &NewArtifact) -> serde_json::Value {
     serde_json::json!({
         "id": artifact.id(),
         "logical_path": artifact.logical_path().as_str(),

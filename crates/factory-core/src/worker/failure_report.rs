@@ -115,15 +115,7 @@ pub(super) fn build_catch_output_payload(
     if !artifacts.is_empty() {
         let refs = artifacts
             .iter()
-            .map(|a| {
-                serde_json::json!({
-                    "id": a.id(),
-                    "logical_path": a.logical_path().as_str(),
-                    "content_type": a.content_type(),
-                    "sha256": a.sha256().as_str(),
-                    "size_bytes": a.body().len(),
-                })
-            })
+            .map(super::output::artifact_ref_json)
             .collect();
         obj.insert("artifacts".to_owned(), serde_json::Value::Array(refs));
     }

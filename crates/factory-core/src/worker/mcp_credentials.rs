@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use self::refresh::LeasedRefresh;
 use super::WorkerDeps;
-use crate::error::{HarnessError, HarnessErrorKind, StoreError};
+use crate::error::HarnessError;
 use crate::llm_crypto::{SecretDecryptionRing, canonical_mcp_aad};
 use crate::mcp::{
     McpAuthMode, McpEndpointUrl, McpExecutionStore, McpOAuthSecretBundle, McpServerGrantOffer,
@@ -55,23 +55,11 @@ impl McpExecutionDeps {
 }
 
 fn non_retryable(message: String) -> HarnessError {
-    HarnessError::new(HarnessErrorKind::LaunchFailed {
-        message,
-        retryable: false,
-    })
+    HarnessError::launch_failed(message, false)
 }
+
 fn retryable(message: String) -> HarnessError {
-    HarnessError::new(HarnessErrorKind::LaunchFailed {
-        message,
-        retryable: true,
-    })
-}
-fn store_err(err: &StoreError, ctx: &str) -> HarnessError {
-    if err.is_transient() {
-        retryable(format!("{ctx}: {err}"))
-    } else {
-        non_retryable(format!("{ctx}: {err}"))
-    }
+    HarnessError::launch_failed(message, true)
 }
 
 fn verify_identity(
@@ -276,7 +264,7 @@ async fn contender_wait(
             .store
             .load_execution_mcp_server(tenant_id, snap.mcp_server_id)
             .await
-            .map_err(|e| store_err(&e, "failed to re-read MCP server"))?
+            .map_err(|e| e.as_harness_error("failed to re-read MCP server"))?
             .ok_or_else(|| non_retryable(format!("MCP server `{}` was deleted", snap.name)))?;
         verify_identity(&row, snap)?;
         if is_fresh(&row, now) {
@@ -308,7 +296,7 @@ async fn resolve_one(
         .store
         .load_execution_mcp_server(tenant_id, snap.mcp_server_id)
         .await
-        .map_err(|e| store_err(&e, "failed to load MCP server"))?
+        .map_err(|e| e.as_harness_error("failed to load MCP server"))?
         .ok_or_else(|| {
             non_retryable(format!("MCP server `{}` is missing or deleted", snap.name))
         })?;
@@ -347,7 +335,7 @@ async fn resolve_one(
                     LEASE_TTL_SECS,
                 )
                 .await
-                .map_err(|e| store_err(&e, "failed to claim MCP refresh lease"))?;
+                .map_err(|e| e.as_harness_error("failed to claim MCP refresh lease"))?;
             let Some(lease_until) = lease else {
                 return contender_wait(deps, tenant_id, snap, allowed, now, step_timeout).await;
             };
@@ -380,7 +368,7 @@ pub(super) async fn resolve_mcp_offers(
         .store
         .load_run_mcp_servers(tenant_id, run_id)
         .await
-        .map_err(|e| store_err(&e, "failed to load run MCP snapshot"))?;
+        .map_err(|e| e.as_harness_error("failed to load run MCP snapshot"))?;
     let mut offers = Vec::with_capacity(step_refs.len());
     for step in step_refs {
         let snap = snapshot
@@ -459,7 +447,7 @@ pub(super) async fn resolve_and_record_task_mcp_servers(
         )
         .await
     {
-        return Some(store_err(&e, "failed to record attempt MCP servers"));
+        return Some(e.as_harness_error("failed to record attempt MCP servers"));
     }
     req.mcp_servers = offers;
     None

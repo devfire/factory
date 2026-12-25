@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
-use crate::error::{HarnessError, HarnessErrorKind};
+use crate::error::HarnessError;
 use crate::llm_crypto::SecretDecryptionRing;
 use crate::llm_enrollment::{CredentialSource, StoredSecretCredentialSource};
 use crate::llm_provider::{LlmProviderConnection, LlmProviderStore};
@@ -82,17 +82,11 @@ impl crate::llm_provider::CredentialSource for CompositeCredentialSource {
 }
 
 fn non_retryable(message: String) -> HarnessError {
-    HarnessError::new(HarnessErrorKind::LaunchFailed {
-        message,
-        retryable: false,
-    })
+    HarnessError::launch_failed(message, false)
 }
 
 fn retryable(message: String) -> HarnessError {
-    HarnessError::new(HarnessErrorKind::LaunchFailed {
-        message,
-        retryable: true,
-    })
+    HarnessError::launch_failed(message, true)
 }
 
 fn ceiling_remaining_micros(conn: &LlmProviderConnection) -> Option<i64> {
@@ -228,13 +222,7 @@ pub(super) async fn resolve_task_credentials(
             claimed.run.id.as_uuid(),
         )
         .await
-        .map_err(|err| {
-            if err.is_transient() {
-                retryable(format!("llm credential load failed: {err}"))
-            } else {
-                non_retryable(format!("llm credential load failed: {err}"))
-            }
-        })?;
+        .map_err(|err| err.as_harness_error("llm credential load failed"))?;
     let (usable, clamp) = plan(&rows, model, provider_ref, now).map_err(non_retryable)?;
     let mut offers = Vec::with_capacity(usable.len());
     for conn in usable {

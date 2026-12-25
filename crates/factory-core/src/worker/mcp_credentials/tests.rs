@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::StoreError;
 use crate::ids::RunId;
 use crate::llm_crypto::{SecretEncryption, generate_keypair};
 use crate::mcp::{McpAuthStatus, McpOAuthMetadata, McpServerId, McpServerName, McpTransport};

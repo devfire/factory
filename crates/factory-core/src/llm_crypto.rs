@@ -44,38 +44,32 @@ pub enum LlmCryptoError {
     OpenFailed,
 }
 
+fn canonical_aad_for_domain(domain: &str, tenant_id: Uuid, id: Uuid, field: &str, key_id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(domain.len() + 4 + 16 + 4 + 16 + 4 + field.len() + 4 + key_id.len());
+    aad.extend_from_slice(domain.as_bytes());
+    for value in [tenant_id.as_bytes().as_slice(), id.as_bytes().as_slice()] {
+        aad.extend_from_slice(&u32::try_from(value.len()).unwrap_or(u32::MAX).to_be_bytes());
+        aad.extend_from_slice(value);
+    }
+    for value in [field.as_bytes(), key_id.as_bytes()] {
+        aad.extend_from_slice(&u32::try_from(value.len()).unwrap_or(u32::MAX).to_be_bytes());
+        aad.extend_from_slice(value);
+    }
+    aad
+}
+
 /// Canonical AEAD AAD: domain prefix + length-prefixed fields (UUIDs as raw
 /// bytes) so field boundaries cannot be blurred by concatenation.
 #[must_use]
 pub fn canonical_aad(tenant_id: Uuid, id: Uuid, kind: &str, key_id: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(15 + 4 + 16 + 4 + 16 + 4 + kind.len() + 4 + key_id.len());
-    aad.extend_from_slice(b"factory-llm-v1");
-    for field in [tenant_id.as_bytes().as_slice(), id.as_bytes().as_slice()] {
-        aad.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
-        aad.extend_from_slice(field);
-    }
-    for field in [kind.as_bytes(), key_id.as_bytes()] {
-        aad.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
-        aad.extend_from_slice(field);
-    }
-    aad
+    canonical_aad_for_domain("factory-llm-v1", tenant_id, id, kind, key_id)
 }
 
 /// Canonical MCP AEAD AAD: domain prefix `factory-mcp-v1`, length-prefixed
 /// fields — domain-separated from [`canonical_aad`].
 #[must_use]
 pub fn canonical_mcp_aad(tenant_id: Uuid, id: Uuid, auth_mode: &str, key_id: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(14 + 4 + 16 + 4 + 16 + 4 + auth_mode.len() + 4 + key_id.len());
-    aad.extend_from_slice(b"factory-mcp-v1");
-    for field in [tenant_id.as_bytes().as_slice(), id.as_bytes().as_slice()] {
-        aad.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
-        aad.extend_from_slice(field);
-    }
-    for field in [auth_mode.as_bytes(), key_id.as_bytes()] {
-        aad.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
-        aad.extend_from_slice(field);
-    }
-    aad
+    canonical_aad_for_domain("factory-mcp-v1", tenant_id, id, auth_mode, key_id)
 }
 
 fn decode_key(what: &'static str, encoded: &str) -> Result<Zeroizing<Vec<u8>>, LlmCryptoError> {
