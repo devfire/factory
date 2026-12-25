@@ -1,12 +1,14 @@
 {% extends "base.html" %}
 {% block title %}Work Item {{ item.display_id }}{% endblock %}
 {% block main %}
+      <div class="live-region" data-live="/ui/work-items/{{ item.id }}/events">
       <header class="topbar">
         <div class="page-title-group">
           <h1 class="page-title">{{ item.title }}</h1>
           <span class="status-pill status-{{ item.status_class }}"><span class="status-dot"></span>{{ item.status }}</span>
         </div>
         <div class="topbar-actions">
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
           <a class="btn btn-ghost" href="/ui/work-items">Back to Backlog</a>
           {% if let Some(run_id) = item.run_id %}
           <a class="btn btn-primary" href="/ui/runs/{{ run_id }}">Open Run</a>
@@ -66,4 +68,5 @@
         {% endif %}
         </div>
       </section>
+      </div>
 {% endblock %}

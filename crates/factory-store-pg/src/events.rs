@@ -21,6 +21,29 @@ use crate::db::map_sqlx_err;
 /// PostgreSQL `LISTEN`/`NOTIFY` channel name for domain change notifications.
 pub const PG_EVENTS_CHANNEL: &str = "factory_events";
 
+/// Channel each process notifies itself on to prove its `LISTEN` still works.
+const PG_HEARTBEAT_CHANNEL: &str = "factory_events_heartbeat";
+
+/// How the listener proves it is still receiving. A connection can die without
+/// an error (for example behind a NAT that dropped it), and nothing else would
+/// tell live streams that they stopped hearing about changes.
+#[derive(Debug, Clone, Copy)]
+pub struct ListenerLiveness {
+    /// How often this process sends a heartbeat.
+    pub heartbeat: Duration,
+    /// Silence longer than this replaces the listener and resyncs subscribers.
+    pub timeout: Duration,
+}
+
+impl Default for ListenerLiveness {
+    fn default() -> Self {
+        Self {
+            heartbeat: Duration::from_secs(5),
+            timeout: Duration::from_secs(20),
+        }
+    }
+}
+
 const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(100);
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
@@ -42,19 +65,31 @@ impl PgEventBus {
     /// Returns [`StoreError::Backend`] if the initial listener connection or
     /// `LISTEN` command fails.
     pub async fn connect(pool: PgPool, cancel: CancellationToken) -> Result<Arc<Self>, StoreError> {
-        let mut listener = PgListener::connect_with(&pool)
-            .await
-            .map_err(map_sqlx_err)?;
-        listener
-            .listen(PG_EVENTS_CHANNEL)
-            .await
-            .map_err(map_sqlx_err)?;
+        Self::connect_with_liveness(pool, cancel, ListenerLiveness::default()).await
+    }
+
+    /// [`PgEventBus::connect`] with explicit heartbeat timings.
+    ///
+    /// # Errors
+    ///
+    /// As [`PgEventBus::connect`].
+    pub async fn connect_with_liveness(
+        pool: PgPool,
+        cancel: CancellationToken,
+        liveness: ListenerLiveness,
+    ) -> Result<Arc<Self>, StoreError> {
+        let listener = connect_listener(&pool).await.map_err(map_sqlx_err)?;
 
         let inner = BroadcastEventBus::default();
         let fanout = inner.clone();
 
+        tokio::spawn(run_heartbeat_loop(
+            pool.clone(),
+            liveness.heartbeat,
+            cancel.clone(),
+        ));
         tokio::spawn(async move {
-            run_listener_loop(pool, listener, fanout, cancel).await;
+            run_listener_loop(pool, listener, fanout, liveness.timeout, cancel).await;
         });
 
         Ok(Arc::new(Self { inner }))
@@ -71,6 +106,7 @@ async fn run_listener_loop(
     pool: PgPool,
     mut listener: PgListener,
     fanout: BroadcastEventBus,
+    liveness_timeout: Duration,
     cancel: CancellationToken,
 ) {
     let mut backoff = RECONNECT_BACKOFF_INITIAL;
@@ -81,12 +117,22 @@ async fn run_listener_loop(
                 info!(channel = PG_EVENTS_CHANNEL, "pg event listener shutting down");
                 return;
             }
-            res = listener.try_recv() => res,
+            res = tokio::time::timeout(liveness_timeout, listener.try_recv()) => res,
         };
+        // Silence past the deadline is handled like any other listener error.
+        let recv = recv.unwrap_or_else(|_| {
+            Err(sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no heartbeat received",
+            )))
+        });
 
         match recv {
             Ok(Some(notification)) => {
                 backoff = RECONNECT_BACKOFF_INITIAL;
+                if notification.channel() == PG_HEARTBEAT_CHANNEL {
+                    continue;
+                }
                 match serde_json::from_str::<ChangeEvent>(notification.payload()) {
                     Ok(event) => {
                         metrics::counter!("factory_event_bus_notifications_total").increment(1);
@@ -151,6 +197,26 @@ async fn run_listener_loop(
 
 async fn connect_listener(pool: &PgPool) -> Result<PgListener, sqlx::Error> {
     let mut listener = PgListener::connect_with(pool).await?;
-    listener.listen(PG_EVENTS_CHANNEL).await?;
+    listener
+        .listen_all([PG_EVENTS_CHANNEL, PG_HEARTBEAT_CHANNEL])
+        .await?;
     Ok(listener)
+}
+
+async fn run_heartbeat_loop(pool: PgPool, every: Duration, cancel: CancellationToken) {
+    let mut ticker = tokio::time::interval(every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        if let Err(err) = sqlx::query("SELECT pg_notify($1, '')")
+            .bind(PG_HEARTBEAT_CHANNEL)
+            .execute(&pool)
+            .await
+        {
+            warn!(error = %err, "pg event heartbeat failed");
+        }
+    }
 }

@@ -879,6 +879,65 @@
     });
   }
 
+  // ---------- Server-rendered live regions (backlog pages) ----------
+  // The stream only says that something changed; the page refetches itself
+  // and swaps the region, so markup and CSRF forms come from the server.
+  const liveRegion = document.querySelector('[data-live]');
+  if (liveRegion) {
+    const source = new EventSource(liveRegion.dataset.live);
+    let reading = false;
+    let stale = false;
+
+    const swap = page => {
+      const fresh = page.querySelector('[data-live]');
+      if (!fresh) return;
+      // A choice the user has not submitted yet survives the swap.
+      const picked = Array.from(liveRegion.querySelectorAll('select[name]'))
+        .filter(select => !select.selectedOptions[0]?.defaultSelected)
+        .map(select => [select.name, select.value]);
+      const state = document.getElementById('liveStatus')?.dataset.state;
+      liveRegion.replaceChildren(...fresh.childNodes);
+      for (const [name, value] of picked) {
+        const select = liveRegion.querySelector(`select[name="${name}"]`);
+        if (select) select.value = value;
+      }
+      // The swap reset the indicator to its server-rendered state.
+      if (state) updateLiveIndicator(state);
+    };
+
+    // Reads run one at a time, so an older page never replaces a newer one.
+    const refresh = async (attempt = 0) => {
+      stale = true;
+      if (reading) return;
+      reading = true;
+      try {
+        while (stale) {
+          stale = false;
+          const response = await fetch(location.pathname);
+          if (response.status === 401) {
+            source.close();
+            updateLiveIndicator('stopped');
+            return;
+          }
+          if (!response.ok) throw new Error(response.statusText);
+          swap(new DOMParser().parseFromString(await response.text(), 'text/html'));
+          attempt = 0;
+        }
+      } catch {
+        // No further `change` may follow, so retry what this one announced.
+        if (attempt < REFRESH_RETRY_MS.length) {
+          setTimeout(() => refresh(attempt + 1), REFRESH_RETRY_MS[attempt]);
+        }
+      } finally {
+        reading = false;
+      }
+    };
+
+    source.onopen = () => updateLiveIndicator('live');
+    source.onerror = () => updateLiveIndicator(errorState(source));
+    source.addEventListener('change', () => refresh());
+  }
+
   if (!drawer) {
     enhanceFsmCanvases(document);
     const details = document.getElementById('details');

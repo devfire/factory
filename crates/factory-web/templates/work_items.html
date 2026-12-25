@@ -6,11 +6,12 @@
           <h1 class="page-title">Work Backlog</h1>
         </div>
         <div class="topbar-actions">
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
           <a class="btn btn-primary" href="/ui/runs/new">New Run / Work Item</a>
         </div>
       </header>
 
-      <section class="table-card" aria-label="Prioritised work backlog">
+      <section class="table-card" aria-label="Prioritised work backlog" data-live="/ui/work-items/events">
         <div class="table-wrap">
           <table>
             <thead>

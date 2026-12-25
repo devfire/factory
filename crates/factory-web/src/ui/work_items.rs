@@ -91,6 +91,17 @@ struct WorkItemDetailTemplate {
     dispatch_attempts: u32,
 }
 
+/// What the backlog page lists and its live stream follows: active work only,
+/// so finished items can never push queued work off the page. Dispatch order
+/// comes from the store.
+pub(crate) fn backlog_filter() -> WorkItemFilter {
+    WorkItemFilter {
+        statuses: WorkItemStatus::ACTIVE.to_vec(),
+        limit: 100,
+        ..WorkItemFilter::default()
+    }
+}
+
 /// `GET /ui/work-items` — prioritised backlog list.
 ///
 /// # Errors
@@ -101,17 +112,10 @@ pub async fn list_work_items(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    // The backlog page shows active work only, so finished items can never
-    // push queued work off the page; dispatch order comes from the store.
-    let filter = WorkItemFilter {
-        statuses: WorkItemStatus::ACTIVE.to_vec(),
-        limit: 100,
-        ..WorkItemFilter::default()
-    };
     let items = state
         .api
         .work_items()
-        .list(&auth, &filter)
+        .list(&auth, &backlog_filter())
         .await?
         .into_iter()
         .map(WorkItemRowView::from)

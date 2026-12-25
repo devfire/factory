@@ -431,6 +431,7 @@ async fn warn_if_local_repos_multi_tenant(store: &PgStore, allow_local_repos: bo
 
 pub(super) struct PreparedHttpServer {
     pub(super) store: Arc<PgStore>,
+    pub(super) event_bus: Arc<dyn EventBus>,
     pub(super) clock: Arc<SystemClock>,
     pub(super) forge: Option<Arc<dyn ForgeConnectApi>>,
     pub(super) forge_issues: Option<Arc<dyn ForgeIssueApi>>,
@@ -466,8 +467,9 @@ impl PreparedHttpServer {
             Arc::clone(&self.clock) as Arc<dyn factory_core::ports::Clock>,
         );
         let cancel_rep = self.cancel.clone();
+        let changes = self.event_bus.subscribe();
         loops.spawn(async move {
-            reporter.run_until_cancelled(cancel_rep).await;
+            reporter.run_until_cancelled(changes, cancel_rep).await;
         });
         let scheduler = SchedulerLoop::new(
             Arc::clone(&self.store) as Arc<dyn factory_core::intake::ScheduleStore>,
@@ -510,7 +512,7 @@ pub(super) async fn prepare_http_server(
     } = build_http_router(
         opts,
         Arc::clone(&store),
-        event_bus,
+        Arc::clone(&event_bus) as Arc<dyn EventBus>,
         Arc::clone(&clock),
         Arc::clone(&draining),
         cancel.clone(),
@@ -521,6 +523,7 @@ pub(super) async fn prepare_http_server(
     spawn_shutdown_signal_listener(cancel.clone());
     Ok(PreparedHttpServer {
         store,
+        event_bus,
         clock,
         forge,
         forge_issues,

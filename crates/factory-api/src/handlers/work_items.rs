@@ -101,6 +101,33 @@ pub async fn create_work_item(
     }
 }
 
+/// The store filter named by list and stream query parameters.
+pub(crate) fn work_item_filter(
+    status: Option<&str>,
+    repository_id: Option<Uuid>,
+    priority: Option<WorkPriorityDto>,
+    limit: u32,
+    offset: u32,
+) -> Result<WorkItemFilter, ApiError> {
+    let statuses = match status {
+        None => Vec::new(),
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(WorkItemStatus::parse)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ApiError::unprocessable("invalid status filter"))?,
+    };
+    Ok(WorkItemFilter {
+        statuses,
+        repository_id: repository_id.map(RepositoryId::from_uuid),
+        priority: priority.map(WorkPriority::from),
+        limit,
+        offset,
+    })
+}
+
 /// List work items in the active tenant's backlog, ordered by priority and age.
 #[utoipa::path(
     get,
@@ -120,23 +147,13 @@ pub async fn list_work_items(
 ) -> Result<Json<WorkItemListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT)?;
     let offset = cursor_offset(query.cursor.as_deref())?;
-    let statuses = match &query.status {
-        None => Vec::new(),
-        Some(raw) => raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(WorkItemStatus::parse)
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| ApiError::unprocessable("invalid status filter"))?,
-    };
-    let filter = WorkItemFilter {
-        statuses,
-        repository_id: query.repository_id.map(RepositoryId::from_uuid),
-        priority: query.priority.map(WorkPriority::from),
-        limit: limit + 1,
+    let filter = work_item_filter(
+        query.status.as_deref(),
+        query.repository_id,
+        query.priority,
+        limit + 1,
         offset,
-    };
+    )?;
     let (items, next_cursor) = paginate(
         state.work_items().list(&auth, &filter).await?,
         limit,

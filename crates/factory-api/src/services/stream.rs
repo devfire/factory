@@ -23,10 +23,6 @@ use crate::services::runs::RunService;
 pub const SSE_CHANNEL_CAPACITY: usize = 32;
 pub const SSE_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 pub const SSE_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(5);
-/// Fallback re-read interval when no matching notification arrives.
-/// Recovers from a silently dead `LISTEN` connection or missed wake-up
-/// without waiting on event-bus traffic.
-pub const SSE_RESYNC_INTERVAL: Duration = Duration::from_secs(20);
 /// Minimum gap between consecutive list reads on tenant-wide streams
 /// (`stream_runs`, `stream_workflows`), bounding query rate under busy
 /// tenants even when notifications arrive continuously.
@@ -495,8 +491,9 @@ impl<T: Send> StreamLoop<T> {
         }
     }
 
-    /// Parks the stream until either a matching [`ChangeEvent`] arrives or
-    /// `SSE_RESYNC_INTERVAL` elapses, enforcing `self.min_read_gap` before
+    /// Parks the stream until a matching [`ChangeEvent`] arrives (the bus
+    /// sends [`ChangeEvent::Resync`] when notifications may have been
+    /// missed; there is no timed re-read), enforcing `self.min_read_gap` before
     /// returning, periodically re-validating the session, and exiting
     /// promptly on disconnect, shutdown, or event-bus closure.
     pub async fn wait_for_change(
@@ -506,13 +503,11 @@ impl<T: Send> StreamLoop<T> {
         enum Wake {
             Stopped,
             Revalidate,
-            Resync,
             Event(ChangeEvent),
         }
 
         let wait_started = tokio::time::Instant::now();
         let min_next_read = wait_started + self.min_read_gap;
-        let resync_at = wait_started + SSE_RESYNC_INTERVAL;
 
         loop {
             let next_revalidate = self.revalidation.next_at();
@@ -522,7 +517,6 @@ impl<T: Send> StreamLoop<T> {
                 () = self.cancel.cancelled() => Wake::Stopped,
                 () = self.tx.closed() => Wake::Stopped,
                 () = tokio::time::sleep_until(next_revalidate) => Wake::Revalidate,
-                () = tokio::time::sleep_until(resync_at) => Wake::Resync,
                 maybe_ev = self.sub.recv() => match maybe_ev {
                     Some(ev) => Wake::Event(ev),
                     None => Wake::Stopped,
@@ -535,12 +529,6 @@ impl<T: Send> StreamLoop<T> {
                     if !self.revalidate_now().await {
                         return WaitOutcome::Stopped;
                     }
-                }
-                Wake::Resync => {
-                    if !self.drain_buffered() {
-                        return WaitOutcome::Stopped;
-                    }
-                    return WaitOutcome::Changed;
                 }
                 Wake::Event(ev) => {
                     if !matches(&ev) {

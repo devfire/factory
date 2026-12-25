@@ -101,7 +101,8 @@ pub use responses::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
     EventListResponse, EventResponse, HealthResponse, PlanResponse, RUN_STREAM_DONE,
     RUN_STREAM_EVENT, RunDetailResponse, RunLimitsResponse, RunListResponse, RunResponse,
-    RunStatusResponse, RunStreamDoneResponse, TaskResponse, ValidateWorkflowApiResponse,
+    RunStatusResponse, RunStreamDoneResponse, SNAPSHOT_STREAM_EVENT, TaskResponse,
+    ValidateWorkflowApiResponse,
 };
 pub use task_logs::{
     DEFAULT_TASK_LOG_LIMIT_BYTES, JsonPreviewResponse, MAX_API_JSON_PREVIEW_BYTES,

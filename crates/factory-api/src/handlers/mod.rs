@@ -17,6 +17,7 @@ pub mod repositories;
 pub mod runs;
 pub mod schedules;
 pub mod skills;
+pub mod streams;
 pub mod task_logs;
 pub mod webhooks_github;
 pub mod work_items;

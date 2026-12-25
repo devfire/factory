@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Subcommand, ValueEnum};
+use factory_api::client::FactoryClient;
 use factory_api::client_intake::ListWorkItemsParams;
 use factory_api::dto::{
     CreateIntakeRuleRequest, CreateWorkItemRequest, TriggerFilterDto, UpdateIntakeRuleRequest,
@@ -10,7 +11,7 @@ use factory_api::dto::{
 use uuid::Uuid;
 
 use crate::api_args::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json, resolve_idempotency_key};
+use crate::client_cmds::{build_client, print_json, print_snapshots, resolve_idempotency_key};
 use crate::terminal::print_untrusted;
 use crate::workflow_cmds::resolve_workflow_id;
 
@@ -104,6 +105,21 @@ pub(crate) enum WorkItemCommand {
     },
     /// Show a single work item.
     Get { id: Uuid },
+    /// Stay connected and print the backlog, or one item, as one JSON object
+    /// per line each time it changes.
+    Watch {
+        /// Watch only this work item.
+        #[arg(conflicts_with_all = ["status", "repository", "priority", "limit"])]
+        id: Option<Uuid>,
+        #[arg(long, value_enum)]
+        status: Option<CliWorkItemStatus>,
+        #[arg(long)]
+        repository: Option<Uuid>,
+        #[arg(long, value_enum)]
+        priority: Option<CliPriority>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
     /// Change a work item's priority.
     Priority {
         id: Uuid,
@@ -165,6 +181,21 @@ pub(crate) enum IntakeRuleCommand {
     Delete { id: Uuid },
 }
 
+/// `factory work-item watch`: one item when `id` is given (the filters in
+/// `params` are then rejected by argument parsing), else the backlog.
+async fn watch_work_items(
+    client: &FactoryClient,
+    id: Option<Uuid>,
+    params: &ListWorkItemsParams,
+) -> Result<()> {
+    let failed = "failed to watch work items";
+    match id {
+        Some(id) => print_snapshots(client.stream_work_item(id).await.context(failed)?).await,
+        None => print_snapshots(client.stream_work_items(params).await.context(failed)?).await,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // One flat arm per subcommand.
 pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand) -> Result<()> {
     let client = build_client(api)?;
     match command {
@@ -226,6 +257,22 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
                 .await
                 .context("failed to get work item")?;
             print_json(&item)?;
+        }
+        WorkItemCommand::Watch {
+            id,
+            status,
+            repository,
+            priority,
+            limit,
+        } => {
+            let params = ListWorkItemsParams {
+                statuses: status.into_iter().map(Into::into).collect(),
+                repository_id: repository,
+                priority: priority.map(Into::into),
+                limit,
+                cursor: None,
+            };
+            watch_work_items(&client, id, &params).await?;
         }
         WorkItemCommand::Priority { id, priority } => {
             let item = client

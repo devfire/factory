@@ -269,6 +269,11 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
             .ui_route("/ui/events", get(sse::stream_runs))
             .ui_route("/ui/workflows/events", get(sse::stream_workflows))
             .ui_route("/ui/runs/{run_id}/events", get(sse::stream_run_events))
+            .ui_route("/ui/work-items/events", get(sse::stream_work_items))
+            .ui_route(
+                "/ui/work-items/{work_item_id}/events",
+                get(sse::stream_work_item),
+            )
             .with_state(web_state.clone()),
         authenticated_pool.clone(),
         None,

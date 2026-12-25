@@ -158,6 +158,19 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
+        push_event_tx(
+            &mut tx,
+            run_id,
+            Some(task_id),
+            "AttemptStarted",
+            serde_json::json!({
+                "attempt_id": attempt_id.as_uuid(),
+                "attempt_number": attempt_num_i32,
+            }),
+            now,
+        )
+        .await?;
+
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(TaskAttempt {
             id: attempt_id,

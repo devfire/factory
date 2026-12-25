@@ -2,7 +2,6 @@
 
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::events::ChangeEvent;
 use factory_core::ids::{
     IntakeRuleId, IntakeSourceId, RepositoryId, RunId, ScheduleId, WorkItemId, WorkflowId,
 };
@@ -14,9 +13,7 @@ use factory_core::model::LimitCeiling;
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::db::{
-    encode_json, map_sqlx_err, notify_change_tx, work_item_status_list_sql, work_item_status_values,
-};
+use crate::db::{encode_json, map_sqlx_err, work_item_status_list_sql, work_item_status_values};
 use crate::intake::outbox::upsert_outbox_tx;
 use crate::intake::rules::validate_workflow_ref_tx;
 use crate::repositories::lock_repository_tx;
@@ -300,14 +297,6 @@ pub(crate) async fn enqueue_work_item_tx(
             {
                 upsert_outbox_tx(tx, created.tenant_id, created.id).await?;
             }
-            notify_change_tx(
-                tx,
-                &ChangeEvent::WorkItem {
-                    tenant_id: created.tenant_id,
-                    work_item_id: created.id,
-                },
-            )
-            .await?;
             return Ok(EnqueueOutcome::Enqueued(Box::new(created)));
         }
 
@@ -344,8 +333,8 @@ async fn find_active_dedup_id_tx(
     Ok(existing.map(WorkItemId::from_uuid))
 }
 
-/// Queues the status-reporter outbox row (for GitHub-issue items) and the
-/// change event for every item cancelled in the caller's transaction, so the
+/// Queues the status-reporter outbox row (for GitHub-issue items) for every
+/// item cancelled in the caller's transaction, so the
 /// source issue stops showing a stale status. Cancelled rows are the
 /// `(id, source_kind, external_issue_number)` tuples from the cancelling UPDATE.
 pub(crate) async fn notify_cancelled_tx(
@@ -360,14 +349,6 @@ pub(crate) async fn notify_cancelled_tx(
         {
             upsert_outbox_tx(tx, tenant_id, work_item_id).await?;
         }
-        notify_change_tx(
-            tx,
-            &ChangeEvent::WorkItem {
-                tenant_id,
-                work_item_id,
-            },
-        )
-        .await?;
     }
     Ok(())
 }

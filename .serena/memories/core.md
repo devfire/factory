@@ -20,7 +20,7 @@ Factory is a durable PostgreSQL-backed workflow orchestrator for sandboxed `omp`
 6. Finite budgets: transition/agent/repair/cost/time limits are enforced atomically in PG; approval waiting is excluded from active time.
 7. Fail-closed sandbox credentials: real LLM/forge secrets stay host-side; sandboxes receive only scoped ephemeral grants and allowlisted egress. See `mem:harness_security`.
 8. Bounded, explicit I/O: harness output limits are workflow/step-configured with no factory default (step `max_output_bytes` else workflow `default_max_output_bytes`, `1..=10 MiB`); task `output_json`/`input_json` stay small — raw stdout/structured output offload to artifacts, transition inputs carry only metadata keys + artifact refs. See `mem:conventions`.
-9. Event-bus SSE is wake-up only: PG `LISTEN`/`NOTIFY` + in-process broadcast fan-out carry lightweight `ChangeEvent`s; durable state stays in the store. Lagged/reconnected subscribers get `Resync` and re-read; streams also resync periodically (20 s) and throttle list reads (500 ms gap). No 500 ms polling.
+9. Event-bus SSE is wake-up only: PG `LISTEN`/`NOTIFY` + in-process broadcast fan-out carry lightweight `ChangeEvent`s; durable state stays in the store. Lagged/reconnected subscribers get `Resync` and re-read; there is no timed re-read (the listener proves itself with per-process heartbeats and resyncs after 20 s of silence); list reads are throttled (500 ms gap). Every write that changes visible state must announce itself (`work_items` via DB trigger; run changes via a `run_events` append).
 
 ## Runtime roles
 - `factory dev`: API + Web UI + worker in one process with shared cancellation/drain.

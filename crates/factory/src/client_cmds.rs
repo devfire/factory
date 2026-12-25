@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Args;
 use factory_api::client::RunStreamMessage;
-use factory_api::client::{ClientError, FactoryClient};
+use factory_api::client::{ClientError, FactoryClient, SnapshotStream};
 use factory_api::dto::{
     CreateRunApiRequest, DecideApprovalApiRequest, RunLimitsApiDto, ValidateWorkflowApiResponse,
 };
@@ -9,6 +9,7 @@ use factory_core::ids::IdempotencyKey;
 use factory_core::model::CostUsd;
 use secrecy::ExposeSecret;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::fs::File;
 use std::io::{IsTerminal as _, Read, Write};
 use std::path::{Path, PathBuf};
@@ -315,6 +316,22 @@ async fn follow_events(api: &ApiClientArgs, run_id: Uuid, after_seq: i64) -> Res
         }
     }
     Ok(())
+}
+
+/// Writes each snapshot of a live stream as one JSON line until the reader
+/// goes away or the stream fails.
+pub(crate) async fn print_snapshots<T>(mut stream: SnapshotStream<'_, T>) -> Result<()>
+where
+    T: DeserializeOwned + Serialize,
+{
+    let mut stdout = std::io::stdout();
+    let is_tty = stdout.is_terminal();
+    loop {
+        let snapshot = stream.next().await.context("live stream failed")?;
+        if write_followed_event(&mut stdout, &snapshot, is_tty)? {
+            return Ok(());
+        }
+    }
 }
 
 /// Serializes one followed event and writes it as a line, returning `true` if

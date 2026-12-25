@@ -297,6 +297,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(runs::get_run_detail))
         .routes(routes!(runs::list_events))
         .routes(routes!(runs::stream_events))
+        .routes(routes!(handlers::streams::stream_runs))
         .routes(routes!(workflows::convert_workflow))
         .routes(routes!(workflows::get_workflow_snapshot))
         .routes(routes!(skills::parse_skill))
