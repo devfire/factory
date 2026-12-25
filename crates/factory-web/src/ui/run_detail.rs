@@ -77,60 +77,47 @@ pub struct UiDecisionForm {
     pub csrf_token: String,
 }
 
-/// Loads and renders the approval-bound plan artifact, if any.
+/// Loads and renders the run's plan artifact, if any. A load or render failure
+/// is logged and leaves the page without a plan.
 async fn load_plan_render(
     state: &WebState,
     auth: &AuthContext,
     id: RunId,
     approval: Option<&ApprovalRequest>,
-) -> (
-    Option<SanitizedHtml>,
-    bool,
-    Option<String>,
-    Option<ApprovalStatus>,
-    String,
-) {
-    match approval {
-        Some(req) => {
-            let artifact_id = req.binding.plan_artifact_id;
-            let (html, truncated) = match state.api.artifacts().get(auth, artifact_id).await {
-                Ok(art) => {
-                    let body = art.body;
-                    match tokio::task::spawn_blocking(move || render_bounded_plan_markdown(&body))
-                        .await
-                    {
-                        Ok((rendered, truncated)) => (Some(rendered), truncated),
-                        Err(err) => {
-                            tracing::warn!(
-                                run_id = %id,
-                                artifact_id = %artifact_id,
-                                error = %err,
-                                "plan markdown render task failed"
-                            );
-                            (None, false)
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        run_id = %id,
-                        artifact_id = %artifact_id,
-                        error = %err.detail,
-                        "failed to load plan artifact for run detail"
-                    );
-                    (None, false)
-                }
-            };
-            (
-                html,
-                truncated,
-                Some(artifact_id.to_string()),
-                Some(req.status),
-                req.binding.plan_sha256.as_str().to_owned(),
-            )
+) -> (Option<SanitizedHtml>, bool, Option<String>) {
+    let artifact = match state
+        .api
+        .approvals()
+        .plan_artifact(auth, id, approval)
+        .await
+    {
+        Ok(Some(artifact)) => artifact,
+        Ok(None) => return (None, false, None),
+        Err(err) => {
+            tracing::warn!(
+                run_id = %id,
+                error = %err.detail,
+                "failed to load plan artifact for run detail"
+            );
+            return (None, false, None);
         }
-        None => (None, false, None, None, String::new()),
-    }
+    };
+    let artifact_id = artifact.id;
+    let body = artifact.body;
+    let (html, truncated) =
+        match tokio::task::spawn_blocking(move || render_bounded_plan_markdown(&body)).await {
+            Ok((rendered, truncated)) => (Some(rendered), truncated),
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %id,
+                    artifact_id = %artifact_id,
+                    error = %err,
+                    "plan markdown render task failed"
+                );
+                (None, false)
+            }
+        };
+    (html, truncated, Some(artifact_id.to_string()))
 }
 
 /// # Errors
@@ -151,7 +138,7 @@ pub async fn run_detail(
     let events = load_run_events(&state, &auth, id).await?;
     let artifacts = state.api.artifacts().summaries(&auth, id).await?;
 
-    let (plan_html, plan_truncated, plan_artifact_id, approval_status, approval_plan_sha256) =
+    let (plan_html, plan_truncated, plan_artifact_id) =
         load_plan_render(&state, &auth, id, approval.as_ref()).await;
 
     let pipeline = Pipeline::new(&run, &tasks, &events);
@@ -207,8 +194,11 @@ pub async fn run_detail(
             .as_ref()
             .map(|req| req.id.to_string())
             .unwrap_or_default(),
-        approval_status,
-        approval_plan_sha256,
+        approval_status: approval.as_ref().map(|req| req.status),
+        approval_plan_sha256: approval
+            .as_ref()
+            .map(|req| req.binding.plan_sha256.as_str().to_owned())
+            .unwrap_or_default(),
         steps,
         // The detail list is the recent window; the full log stays on the
         // per-run SSE stream (`/ui/runs/{id}/events`).

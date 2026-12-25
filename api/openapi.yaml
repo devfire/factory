@@ -3735,8 +3735,11 @@ paths:
       tags:
       - approvals
       summary: >-
-        Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for
-        a run.
+        Fetch a run's plan as lossy UTF-8, with its latest approval if one was
+        requested.
+      description: |-
+        The plan is the artifact the latest approval is bound to. A run that never
+        requested approval returns its latest `plan.md`.
       operationId: get_plan
       parameters:
       - name: run_id
@@ -3748,7 +3751,7 @@ paths:
           format: uuid
       responses:
         "200":
-          description: Latest plan artifact and approval metadata
+          description: Plan artifact and, if requested, approval metadata
           headers:
             X-Request-Id:
               schema:
@@ -3763,7 +3766,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
-          description: Workflow run or plan approval not found
+          description: Workflow run or plan not found
           headers:
             X-Request-Id:
               schema:
@@ -8716,13 +8719,15 @@ components:
       type: object
       description: Response body for `GET /v1/runs/{run_id}/plan`.
       required:
-      - approval
       - sha256
       - content_type
       - body_utf8
       properties:
         approval:
-          $ref: "#/components/schemas/ApprovalResponse"
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/ApprovalResponse"
+            description: Latest approval request; null if the run never requested one.
         body_utf8:
           type: string
           description: >-

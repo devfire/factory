@@ -10,7 +10,10 @@ use crate::dto::{ApprovalResponse, DecideApprovalApiRequest, PlanResponse};
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, ApiPath, IdempotencyKeyHeader};
 
-/// Fetch the latest plan approval metadata and lossy UTF-8 `plan.md` contents for a run.
+/// Fetch a run's plan as lossy UTF-8, with its latest approval if one was requested.
+///
+/// The plan is the artifact the latest approval is bound to. A run that never
+/// requested approval returns its latest `plan.md`.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/plan",
@@ -20,8 +23,8 @@ use crate::handlers::{ApiJson, ApiPath, IdempotencyKeyHeader};
         ("run_id" = Uuid, Path, description = "Workflow run UUID")
     ),
     responses(
-        (status = 200, description = "Latest plan artifact and approval metadata", body = PlanResponse),
-        (status = 404, description = "Workflow run or plan approval not found", body = ProblemDetails),
+        (status = 200, description = "Plan artifact and, if requested, approval metadata", body = PlanResponse),
+        (status = 404, description = "Workflow run or plan not found", body = ProblemDetails),
     )
 )]
 pub async fn get_plan(
@@ -35,7 +38,7 @@ pub async fn get_plan(
         .await?;
 
     Ok(Json(PlanResponse {
-        approval: approval.into(),
+        approval: approval.map(Into::into),
         sha256: artifact.sha256.as_str().to_owned(),
         content_type: artifact.content_type,
         body_utf8: String::from_utf8_lossy(&artifact.body).into_owned(),

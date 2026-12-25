@@ -312,7 +312,7 @@ mod tests {
         let run_id = Uuid::new_v4();
         let max_plan_body = "x".repeat(MAX_ARTIFACT_BYTES);
         let payload = crate::dto::PlanResponse {
-            approval: crate::dto::ApprovalResponse {
+            approval: Some(crate::dto::ApprovalResponse {
                 id: Uuid::new_v4(),
                 run_id,
                 task_id: Uuid::new_v4(),
@@ -329,7 +329,7 @@ mod tests {
                 created_at: Utc::now(),
                 expires_at: Utc::now(),
                 resolved_at: None,
-            },
+            }),
             sha256: "a".repeat(64),
             content_type: "text/markdown".to_owned(),
             body_utf8: max_plan_body,

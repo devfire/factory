@@ -522,3 +522,81 @@ async fn first_snapshot(router: &axum::Router, uri: &str, raw: &str) -> String {
     assert!(read.is_ok(), "list SSE snapshot must arrive promptly");
     text
 }
+
+/// Issue #261: a run that never requested approval still shows its `plan.md`,
+/// on the run page and on `/v1`.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn plan_is_shown_without_an_approval_request(pool: PgPool) {
+    const ALICE_CLI: &str = "alice-cli-token-1234567890";
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let now = FixedClock.now();
+    store
+        .create_session(&NewSession {
+            token_sha256: hash_session_token(ALICE_CLI),
+            user_id: alice.user_id,
+            tenant_id: alice.tenant_id,
+            kind: SessionKind::Cli,
+            expires_at: now + chrono::Duration::days(30),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    let router = build_app(
+        &store,
+        Arc::new(BroadcastEventBus::default()),
+        CancellationToken::new(),
+    );
+    let run = create_run(&store, &alice).await;
+    let task_id = store.list_tasks(&alice, run.id).await.unwrap()[0].id;
+    let get = |uri: String| {
+        let router = router.clone();
+        async move {
+            let request = Request::get(uri)
+                .header(header::COOKIE, format!("factory_session={ALICE_BROWSER}"))
+                .header(header::AUTHORIZATION, format!("Bearer {ALICE_CLI}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let plan_uri = format!("/v1/runs/{}/plan", run.id);
+    assert_eq!(get(plan_uri.clone()).await.0, StatusCode::NOT_FOUND);
+
+    // The revised plan is the one shown; other artifacts are not plans.
+    for (age_secs, path, body) in [
+        (60, "plan.md", "first draft"),
+        (30, "plan.md", "revised plan"),
+        (0, "review.md", "review notes"),
+    ] {
+        store
+            .put_artifact(
+                &alice,
+                PutArtifactRequest {
+                    run_id: run.id,
+                    task_id,
+                    logical_path: RelativeArtifactPath::parse(path).unwrap(),
+                    content_type: "text/markdown".to_owned(),
+                    body: body.as_bytes().to_vec(),
+                },
+                now - chrono::Duration::seconds(age_secs),
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = get(plan_uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plan: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(plan["body_utf8"], "revised plan");
+    assert!(plan["approval"].is_null());
+
+    let (status, page) = get(format!("/ui/runs/{}", run.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("<p>revised plan</p>"));
+    assert!(!page.contains("No plan available"));
+    assert!(page.contains("No approval request for this run."));
+}
