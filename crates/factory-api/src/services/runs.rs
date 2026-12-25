@@ -92,8 +92,13 @@ impl RunService {
         Ok(self.runs.get_run(auth, id).await?)
     }
 
-    pub async fn list(&self, auth: &AuthContext, limit: u32) -> Result<Vec<WorkflowRun>, ApiError> {
-        Ok(self.runs.list_runs(auth, limit).await?)
+    pub async fn list(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<WorkflowRun>, ApiError> {
+        Ok(self.runs.list_runs(auth, limit, offset).await?)
     }
 
     /// Newest runs started from one saved workflow; `404` if the tenant has
@@ -103,10 +108,11 @@ impl RunService {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<WorkflowRun>, ApiError> {
         Ok(self
             .runs
-            .list_workflow_runs(auth, workflow_id, limit)
+            .list_workflow_runs(auth, workflow_id, limit, offset)
             .await?)
     }
 

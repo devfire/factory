@@ -248,6 +248,7 @@ impl FactoryClient {
         &self,
         limit: Option<u32>,
         workflow_id: Option<Uuid>,
+        cursor: Option<&str>,
     ) -> Result<RunListResponse, ClientError> {
         let mut url = self.join_url("v1/runs")?;
         if let Some(l) = limit {
@@ -256,6 +257,9 @@ impl FactoryClient {
         if let Some(id) = workflow_id {
             url.query_pairs_mut()
                 .append_pair("workflow_id", &id.to_string());
+        }
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
         }
         self.get_json_url(&url).await
     }

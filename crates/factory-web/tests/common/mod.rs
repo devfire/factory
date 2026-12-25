@@ -88,7 +88,12 @@ impl RunQueryStore for FixtureStore {
         }
     }
 
-    async fn list_runs(&self, auth: &AuthContext, _: u32) -> Result<Vec<WorkflowRun>, StoreError> {
+    async fn list_runs(
+        &self,
+        auth: &AuthContext,
+        _: u32,
+        _: u32,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
         Ok(if self.run.tenant_id == auth.tenant_id {
             vec![self.run.clone()]
         } else {
@@ -100,6 +105,7 @@ impl RunQueryStore for FixtureStore {
         &self,
         _: &AuthContext,
         _: factory_core::ids::WorkflowId,
+        _: u32,
         _: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         unimplemented!()

@@ -129,6 +129,9 @@ pub(crate) enum RepoCommand {
         /// Maximum repositories to return (1..=500).
         #[arg(long)]
         limit: Option<u32>,
+        /// Pagination cursor from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Show the commit a ref points at (needs permission to run against the
     /// repository).
@@ -217,7 +220,9 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
         RepoCommand::Available { connection } => {
             print_json(&client.list_available_repositories(connection).await?)
         }
-        RepoCommand::List { limit } => print_json(&client.list_repositories(limit).await?),
+        RepoCommand::List { limit, cursor } => {
+            print_json(&client.list_repositories(limit, cursor.as_deref()).await?)
+        }
         RepoCommand::Resolve {
             repository_id,
             git_ref,

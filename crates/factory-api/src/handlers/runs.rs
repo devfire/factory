@@ -18,7 +18,8 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{
-    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
+    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, cursor_offset, idempotent_json, paginate,
+    validate_limit,
 };
 use crate::services::run_stream::{RunStreamItem, initial_cursor};
 use crate::services::runs::validate_event_cursor;
@@ -33,6 +34,8 @@ pub struct ListRunsQuery {
     pub limit: Option<u32>,
     /// Only runs started from this saved workflow.
     pub workflow_id: Option<Uuid>,
+    /// Opaque pagination cursor from a previous page's `next_cursor`.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -107,18 +110,21 @@ pub async fn list_runs(
     ApiQuery(query): ApiQuery<ListRunsQuery>,
 ) -> Result<Json<RunListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_RUNS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT)?;
+    let offset = cursor_offset(query.cursor.as_deref())?;
     let runs = match query.workflow_id {
         Some(id) => {
             state
                 .runs()
-                .list_for_workflow(&auth, WorkflowId::from_uuid(id), limit)
+                .list_for_workflow(&auth, WorkflowId::from_uuid(id), limit + 1, offset)
                 .await?
         }
-        None => state.runs().list(&auth, limit).await?,
+        None => state.runs().list(&auth, limit + 1, offset).await?,
     };
+    let (runs, next_cursor) = paginate(runs, limit, offset);
 
     Ok(Json(RunListResponse {
         runs: runs.into_iter().map(RunResponse::from).collect(),
+        next_cursor,
     }))
 }
 

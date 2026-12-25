@@ -30,13 +30,15 @@ impl PgStore {
         &self,
         auth: &AuthContext,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         let limit_i64 = i64::from(limit.min(500));
         let rows = sqlx::query_as::<_, RunRow>(
-            "SELECT * FROM workflow_runs WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2",
+            "SELECT * FROM workflow_runs WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
         )
         .bind(auth.tenant_id)
         .bind(limit_i64)
+        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

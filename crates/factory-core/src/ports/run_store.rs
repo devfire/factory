@@ -65,6 +65,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError>;
 
     /// The newest runs started from one saved workflow, newest first.
@@ -75,6 +76,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError>;
 
     /// Lists the tenant's newest runs like [`Self::list_runs`], without
@@ -87,7 +89,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
     ) -> Result<Vec<RunSummary>, StoreError> {
-        let runs = self.list_runs(auth, limit).await?;
+        let runs = self.list_runs(auth, limit, 0).await?;
         Ok(runs.into_iter().map(RunSummary::from).collect())
     }
 
@@ -115,7 +117,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let runs = self.list_runs(auth, limit).await?;
+        let runs = self.list_runs(auth, limit, 0).await?;
         let distinct = runs
             .iter()
             .filter(|r| r.workflow_id.is_none())

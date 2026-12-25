@@ -55,20 +55,30 @@ impl WorkItemStore for PgStore {
         filter: &WorkItemFilter,
     ) -> Result<Vec<WorkItem>, StoreError> {
         let limit = i64::from(filter.limit.clamp(1, MAX_WORK_ITEMS_PAGE));
+        // Empty status list means every status; otherwise match any of them.
+        let statuses: Option<Vec<String>> = (!filter.statuses.is_empty()).then(|| {
+            filter
+                .statuses
+                .iter()
+                .map(WorkItemStatus::as_str)
+                .map(String::from)
+                .collect()
+        });
         let rows = sqlx::query_as::<_, WorkItemRow>(&format!(
             "SELECT {WORK_ITEM_COLUMNS} FROM work_items \
              WHERE tenant_id = $1 \
-               AND ($2::text IS NULL OR status = $2) \
+               AND ($2::text[] IS NULL OR status = ANY($2)) \
                AND ($3::uuid IS NULL OR repository_id = $3) \
                AND ($4::smallint IS NULL OR priority = $4) \
-             ORDER BY priority DESC, created_at DESC, id DESC \
-             LIMIT $5"
+             ORDER BY priority DESC, created_at ASC, id ASC \
+             LIMIT $5 OFFSET $6"
         ))
         .bind(auth.tenant_id)
-        .bind(filter.status.as_ref().map(WorkItemStatus::as_str))
+        .bind(statuses)
         .bind(filter.repository_id.map(|r| r.as_uuid()))
         .bind(filter.priority.map(WorkPriority::as_score))
         .bind(limit)
+        .bind(i64::from(filter.offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

@@ -281,4 +281,5 @@ impl From<Schedule> for ScheduleResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ScheduleListResponse {
     pub schedules: Vec<ScheduleResponse>,
+    pub next_cursor: Option<String>,
 }

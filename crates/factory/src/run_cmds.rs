@@ -18,6 +18,9 @@ pub(crate) struct RunsArgs {
     /// Only runs of this saved workflow (UUID or exact active name).
     #[arg(long)]
     workflow: Option<String>,
+    /// Pagination cursor from a previous page's `next_cursor`.
+    #[arg(long)]
+    cursor: Option<String>,
 }
 
 /// Where downloaded bytes go.
@@ -83,7 +86,7 @@ pub(crate) async fn cmd_runs(api: &ApiClientArgs, args: RunsArgs) -> Result<()> 
         None => None,
     };
     let runs = client
-        .list_runs(args.limit, workflow_id)
+        .list_runs(args.limit, workflow_id, args.cursor.as_deref())
         .await
         .context("failed to list runs")?;
     print_json(&runs)

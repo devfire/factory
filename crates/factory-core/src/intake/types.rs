@@ -336,10 +336,13 @@ pub enum EnqueueOutcome {
 /// Filter parameters for listing tenant work items.
 #[derive(Debug, Clone, Default)]
 pub struct WorkItemFilter {
-    pub status: Option<WorkItemStatus>,
+    /// Statuses to include; empty means every status.
+    pub statuses: Vec<WorkItemStatus>,
     pub repository_id: Option<RepositoryId>,
     pub priority: Option<WorkPriority>,
     pub limit: u32,
+    /// Rows to skip before the page (offset cursor).
+    pub offset: u32,
 }
 
 /// Editable fields on an existing work item (`PATCH /v1/work-items/{id}`).

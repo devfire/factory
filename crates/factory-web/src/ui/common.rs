@@ -39,6 +39,25 @@ impl SanitizedHtml {
     }
 }
 
+/// Every registered repository, paging past the single-page limit so
+/// pickers never hide repositories beyond the first page.
+pub(super) async fn all_repositories(
+    service: factory_api::services::repositories::RepositoryService,
+    auth: &factory_core::identity::AuthContext,
+) -> Result<Vec<factory_core::repository::Repository>, ApiError> {
+    let mut all = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = service.list(auth, 200, offset).await?;
+        let done = page.len() < 200;
+        all.extend(page);
+        if done {
+            return Ok(all);
+        }
+        offset += 200;
+    }
+}
+
 pub(super) fn fmt_ts(ts: DateTime<Utc>) -> String {
     ts.format("%b %d, %Y · %H:%M UTC").to_string()
 }

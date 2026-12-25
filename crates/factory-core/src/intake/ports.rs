@@ -116,6 +116,7 @@ pub trait IntakeRuleStore: Send + Sync + 'static {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<IntakeRule>, StoreError>;
 
     async fn get_intake_rule(

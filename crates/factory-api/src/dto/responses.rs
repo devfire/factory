@@ -132,6 +132,7 @@ impl From<WorkflowRun> for RunResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RunListResponse {
     pub runs: Vec<RunResponse>,
+    pub next_cursor: Option<String>,
 }
 
 use crate::dto::task_logs::{TaskDiagnosticsResponse, build_task_diagnostics};

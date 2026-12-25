@@ -30,6 +30,7 @@ impl FactoryClient {
         &self,
         repository_id: Option<Uuid>,
         limit: Option<u32>,
+        cursor: Option<&str>,
     ) -> Result<ScheduleListResponse, ClientError> {
         let mut url = self.join_url("v1/schedules")?;
         {
@@ -39,6 +40,9 @@ impl FactoryClient {
             }
             if let Some(limit) = limit {
                 pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(cursor) = cursor {
+                pairs.append_pair("cursor", cursor);
             }
         }
         self.get_json_url(&url).await

@@ -56,6 +56,9 @@ pub(crate) enum ScheduleCommand {
         repository: Option<Uuid>,
         #[arg(long)]
         limit: Option<u32>,
+        /// Pagination cursor from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Show one schedule, including its next firing and last error.
     Get { id: Uuid },
@@ -117,9 +120,13 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
                 .context("failed to create schedule")?;
             print_json(&schedule)?;
         }
-        ScheduleCommand::List { repository, limit } => {
+        ScheduleCommand::List {
+            repository,
+            limit,
+            cursor,
+        } => {
             let list = client
-                .list_schedules(repository, limit)
+                .list_schedules(repository, limit, cursor.as_deref())
                 .await
                 .context("failed to list schedules")?;
             print_json(&list)?;

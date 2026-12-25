@@ -14,7 +14,7 @@ use factory_core::model::LimitCeiling;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{render_html, require_csrf};
+use super::common::{all_repositories, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -47,10 +47,7 @@ pub async fn run_new(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let repos = state
-        .api
-        .repositories()
-        .list(&auth, 200)
+    let repos = all_repositories(state.api.repositories(), &auth)
         .await?
         .into_iter()
         .filter(|repo| repo.settings.run_access.permits(&auth))

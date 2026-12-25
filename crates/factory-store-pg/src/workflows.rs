@@ -25,15 +25,17 @@ impl PgStore {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let rows = sqlx::query_as::<_, RunRow>(
             "SELECT * FROM workflow_runs WHERE tenant_id = $1 AND workflow_id = $2 \
-             ORDER BY created_at DESC LIMIT $3",
+             ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
         )
         .bind(auth.tenant_id)
         .bind(workflow_id.as_uuid())
         .bind(i64::from(limit.min(500)))
+        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

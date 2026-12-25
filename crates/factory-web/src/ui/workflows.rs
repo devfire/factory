@@ -294,7 +294,11 @@ pub async fn workflows(
             updated: fmt_ts(w.updated_at),
         })
         .collect();
-    let runs = state.api.runs().list(&auth, MAX_UI_WORKFLOW_RUNS).await?;
+    let runs = state
+        .api
+        .runs()
+        .list(&auth, MAX_UI_WORKFLOW_RUNS, 0)
+        .await?;
     let (mut snapshots, mut by_sha): (Vec<SnapshotRow>, HashMap<String, usize>) =
         (Vec::new(), HashMap::new());
     for run in runs.into_iter().filter(|r| r.workflow_id.is_none()) {

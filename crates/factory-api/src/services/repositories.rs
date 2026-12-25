@@ -109,8 +109,13 @@ impl RepositoryService {
             .await?)
     }
 
-    pub async fn list(&self, auth: &AuthContext, limit: u32) -> Result<Vec<Repository>, ApiError> {
-        Ok(self.store.list_repositories(auth, limit).await?)
+    pub async fn list(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<Repository>, ApiError> {
+        Ok(self.store.list_repositories(auth, limit, offset).await?)
     }
 
     /// Repositories the connection's installation can reach that the tenant

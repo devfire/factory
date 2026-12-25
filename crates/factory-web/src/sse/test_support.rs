@@ -126,6 +126,7 @@ impl RunQueryStore for FakeStore {
         &self,
         _auth: &AuthContext,
         limit: u32,
+        _offset: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         self.list_runs_calls.fetch_add(1, Ordering::SeqCst);
         let state = self.state.lock().unwrap();
@@ -137,6 +138,7 @@ impl RunQueryStore for FakeStore {
         &self,
         _: &AuthContext,
         _: WorkflowId,
+        _: u32,
         _: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         unimplemented!()

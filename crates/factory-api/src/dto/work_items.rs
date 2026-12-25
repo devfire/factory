@@ -249,6 +249,7 @@ impl From<WorkItem> for WorkItemResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WorkItemListResponse {
     pub work_items: Vec<WorkItemResponse>,
+    pub next_cursor: Option<String>,
 }
 
 /// Validates title and body bounds for manual work item submission.

@@ -251,7 +251,7 @@ async fn removing_from_the_page_deregisters_only_that_repository(pool: PgPool) {
 
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location(&headers), "/ui/repositories");
-    let left = factory_core::repository::RepositoryStore::list_repositories(store, &alice, 10)
+    let left = factory_core::repository::RepositoryStore::list_repositories(store, &alice, 10, 0)
         .await
         .unwrap();
     assert_eq!(left.iter().map(|r| r.id).collect::<Vec<_>>(), [ids[1]]);

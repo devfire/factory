@@ -226,6 +226,7 @@ pub trait RepositoryStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<Repository>, StoreError>;
 
     /// Active registered repositories among `forge_repository_ids`, for

@@ -217,17 +217,19 @@ impl IntakeRuleStore for PgStore {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<IntakeRule>, StoreError> {
         let limit = i64::from(limit.clamp(1, 200));
         let rows = sqlx::query_as::<_, IntakeRuleRow>(&format!(
             "SELECT {RULE_COLUMNS} FROM intake_rules \
              WHERE tenant_id = $1 AND archived_at IS NULL \
                AND ($2::uuid IS NULL OR repository_id = $2) \
-             ORDER BY created_at DESC, id DESC LIMIT $3"
+             ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"
         ))
         .bind(auth.tenant_id)
         .bind(repository_id.map(|r| r.as_uuid()))
         .bind(limit)
+        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

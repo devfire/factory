@@ -16,7 +16,7 @@ use crate::dto::{
     MAX_WORK_ITEMS_LIMIT, UpdateIntakeRuleRequest,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath, ApiQuery, validate_limit};
+use crate::handlers::{ApiJson, ApiPath, ApiQuery, cursor_offset, paginate, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +27,8 @@ pub struct ListIntakeRulesQuery {
     /// Maximum number of intake rules to return (1..=200, default 50).
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
+    /// Opaque pagination cursor from a previous page's `next_cursor`.
+    pub cursor: Option<String>,
 }
 
 /// Create a new intake rule for a registered repository (tenant admin only).
@@ -74,16 +76,23 @@ pub async fn list_intake_rules(
     ApiQuery(query): ApiQuery<ListIntakeRulesQuery>,
 ) -> Result<Json<IntakeRuleListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT)?;
-    let rules = state
-        .intake_rules()
-        .list(
-            &auth,
-            query.repository_id.map(RepositoryId::from_uuid),
-            limit,
-        )
-        .await?;
+    let offset = cursor_offset(query.cursor.as_deref())?;
+    let (rules, next_cursor) = paginate(
+        state
+            .intake_rules()
+            .list(
+                &auth,
+                query.repository_id.map(RepositoryId::from_uuid),
+                limit + 1,
+                offset,
+            )
+            .await?,
+        limit,
+        offset,
+    );
     Ok(Json(IntakeRuleListResponse {
         rules: rules.into_iter().map(IntakeRuleResponse::from).collect(),
+        next_cursor,
     }))
 }
 

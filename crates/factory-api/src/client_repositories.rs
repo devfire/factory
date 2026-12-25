@@ -90,11 +90,15 @@ impl FactoryClient {
     pub async fn list_repositories(
         &self,
         limit: Option<u32>,
+        cursor: Option<&str>,
     ) -> Result<RepositoryListResponse, ClientError> {
         let mut url = self.join_url("v1/repositories")?;
         if let Some(limit) = limit {
             url.query_pairs_mut()
                 .append_pair("limit", &limit.to_string());
+        }
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
         }
         self.get_json_url(&url).await
     }

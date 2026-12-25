@@ -14,7 +14,7 @@ use factory_core::intake::{MAX_SCHEDULES_PAGE, Schedule, SchedulePatch};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{fmt_ts, render_html, require_csrf};
+use super::common::{all_repositories, fmt_ts, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -99,12 +99,9 @@ pub async fn list_schedules(
     let raw_schedules = state
         .api
         .schedules()
-        .list(&auth, None, MAX_SCHEDULES_PAGE)
+        .list(&auth, None, MAX_SCHEDULES_PAGE, 0)
         .await?;
-    let repositories: Vec<RepoOption> = state
-        .api
-        .repositories()
-        .list(&auth, 200)
+    let repositories: Vec<RepoOption> = all_repositories(state.api.repositories(), &auth)
         .await?
         .into_iter()
         .map(|repo| RepoOption {

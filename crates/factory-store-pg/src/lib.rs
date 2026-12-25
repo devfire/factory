@@ -152,8 +152,9 @@ impl RunQueryStore for PgStore {
         &self,
         auth: &AuthContext,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
-        self.list_runs_impl(auth, limit).await
+        self.list_runs_impl(auth, limit, offset).await
     }
 
     async fn list_workflow_runs(
@@ -161,8 +162,10 @@ impl RunQueryStore for PgStore {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
-        self.list_workflow_runs_impl(auth, workflow_id, limit).await
+        self.list_workflow_runs_impl(auth, workflow_id, limit, offset)
+            .await
     }
 
     async fn list_run_summaries(

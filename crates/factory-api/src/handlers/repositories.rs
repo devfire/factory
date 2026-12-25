@@ -22,7 +22,7 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::forge_connect;
-use crate::handlers::{ApiJson, ApiPath, ApiQuery, validate_limit};
+use crate::handlers::{ApiJson, ApiPath, ApiQuery, cursor_offset, paginate, validate_limit};
 use crate::services::repositories::{BulkCreateOutcome, BulkCreateOutcomeKind};
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -32,6 +32,8 @@ pub struct ListRepositoriesQuery {
     /// Maximum number of repositories to return (default 100).
     #[param(minimum = 1, maximum = 500)]
     pub limit: Option<u32>,
+    /// Opaque pagination cursor from a previous page's `next_cursor`.
+    pub cursor: Option<String>,
 }
 
 /// Start connecting GitHub App installations (tenant admin only). The
@@ -221,9 +223,15 @@ pub async fn list_repositories(
     ApiQuery(query): ApiQuery<ListRepositoriesQuery>,
 ) -> Result<Json<RepositoryListResponse>, ApiError> {
     let limit = validate_limit(query.limit, 100, MAX_REPOSITORIES_PAGE)?;
-    let repositories = state.repositories().list(&auth, limit).await?;
+    let offset = cursor_offset(query.cursor.as_deref())?;
+    let (repositories, next_cursor) = paginate(
+        state.repositories().list(&auth, limit + 1, offset).await?,
+        limit,
+        offset,
+    );
     Ok(Json(RepositoryListResponse {
         repositories: repositories.into_iter().map(Into::into).collect(),
+        next_cursor,
     }))
 }
 

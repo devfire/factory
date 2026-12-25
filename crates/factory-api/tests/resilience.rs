@@ -264,7 +264,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
         ids.push(res.unwrap());
     }
     assert!(ids.iter().all(|id| *id == ids[0]));
-    assert_eq!(store.list_runs(&auth, 50).await.unwrap().len(), 2);
+    assert_eq!(store.list_runs(&auth, 50, 0).await.unwrap().len(), 2);
 
     // Missing run -> 404 on events, artifacts, and approval decision.
     let missing = uuid::Uuid::new_v4();
@@ -671,7 +671,7 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         .mount(&mock_server)
         .await;
 
-    let deadline_err = client.list_runs(None, None).await.unwrap_err();
+    let deadline_err = client.list_runs(None, None, None).await.unwrap_err();
     assert!(matches!(deadline_err, ClientError::DeadlineExceeded));
 }
 

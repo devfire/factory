@@ -50,10 +50,11 @@ impl IntakeRuleService {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<IntakeRule>, ApiError> {
         Ok(self
             .store
-            .list_intake_rules(auth, repository_id, limit)
+            .list_intake_rules(auth, repository_id, limit, offset)
             .await?)
     }
 

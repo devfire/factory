@@ -134,9 +134,9 @@ define_stub_trait! {
     pub trait StubRunQueryStore for RunQueryStore {
         async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError>;
 
-        async fn list_runs(&self, auth: &AuthContext, limit: u32) -> Result<Vec<WorkflowRun>, StoreError>;
+        async fn list_runs(&self, auth: &AuthContext, limit: u32, offset: u32) -> Result<Vec<WorkflowRun>, StoreError>;
 
-        async fn list_workflow_runs(&self, auth: &AuthContext, workflow_id: crate::ids::WorkflowId, limit: u32) -> Result<Vec<WorkflowRun>, StoreError>;
+        async fn list_workflow_runs(&self, auth: &AuthContext, workflow_id: crate::ids::WorkflowId, limit: u32, offset: u32) -> Result<Vec<WorkflowRun>, StoreError>;
         async fn list_runs_by_workflow_sha(
             &self,
             auth: &AuthContext,

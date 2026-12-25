@@ -157,6 +157,7 @@ pub trait ScheduleStore: Send + Sync + 'static {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<Schedule>, StoreError>;
 
     async fn get_schedule(

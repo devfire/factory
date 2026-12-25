@@ -13,7 +13,7 @@ use factory_core::ids::{ForgeConnectionId, RepositoryId};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{fmt_ts, render_html, require_csrf};
+use super::common::{all_repositories, fmt_ts, render_html, require_csrf};
 use super::work_items::CsrfOnlyForm;
 use crate::WebState;
 use crate::auth::CsrfToken;
@@ -79,10 +79,7 @@ pub async fn list_repositories(
             selected: query.connection == Some(connection.id.as_uuid()),
         })
         .collect::<Vec<_>>();
-    let registered = state
-        .api
-        .repositories()
-        .list(&auth, 200)
+    let registered = all_repositories(state.api.repositories(), &auth)
         .await?
         .into_iter()
         .map(|repo| RegisteredView {

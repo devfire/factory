@@ -354,4 +354,5 @@ impl From<IntakeRule> for IntakeRuleResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct IntakeRuleListResponse {
     pub rules: Vec<IntakeRuleResponse>,
+    pub next_cursor: Option<String>,
 }

@@ -16,7 +16,7 @@ use crate::dto::{
     ScheduleResponse, UpdateScheduleRequest,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath, ApiQuery, validate_limit};
+use crate::handlers::{ApiJson, ApiPath, ApiQuery, cursor_offset, paginate, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +27,8 @@ pub struct ListSchedulesQuery {
     /// Maximum number of schedules to return (1..=200, default 50).
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
+    /// Opaque pagination cursor from a previous page's `next_cursor`.
+    pub cursor: Option<String>,
 }
 
 /// Create a recurring schedule for a registered repository (tenant admin only).
@@ -74,16 +76,23 @@ pub async fn list_schedules(
     ApiQuery(query): ApiQuery<ListSchedulesQuery>,
 ) -> Result<Json<ScheduleListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT)?;
-    let schedules = state
-        .schedules()
-        .list(
-            &auth,
-            query.repository_id.map(RepositoryId::from_uuid),
-            limit,
-        )
-        .await?;
+    let offset = cursor_offset(query.cursor.as_deref())?;
+    let (schedules, next_cursor) = paginate(
+        state
+            .schedules()
+            .list(
+                &auth,
+                query.repository_id.map(RepositoryId::from_uuid),
+                limit + 1,
+                offset,
+            )
+            .await?,
+        limit,
+        offset,
+    );
     Ok(Json(ScheduleListResponse {
         schedules: schedules.into_iter().map(ScheduleResponse::from).collect(),
+        next_cursor,
     }))
 }
 

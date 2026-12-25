@@ -14,18 +14,20 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::dto::{
     CreateWorkItemRequest, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT, UpdateWorkItemRequest,
-    WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto, validate_ceiling,
+    WorkItemListResponse, WorkItemResponse, WorkPriorityDto, validate_ceiling,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, validate_limit};
+use crate::handlers::{
+    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, cursor_offset, paginate, validate_limit,
+};
 use crate::services::work_items::ManualWorkItemInput;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct ListWorkItemsQuery {
-    /// Filter by current work item status.
-    pub status: Option<WorkItemStatusDto>,
+    /// Filter by current work item status, comma-separated for several.
+    pub status: Option<String>,
     /// Filter by registered repository UUID.
     pub repository_id: Option<Uuid>,
     /// Filter by priority tier.
@@ -33,6 +35,8 @@ pub struct ListWorkItemsQuery {
     /// Maximum number of work items to return (1..=200, default 50).
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
+    /// Opaque pagination cursor from a previous page's `next_cursor`.
+    pub cursor: Option<String>,
 }
 
 /// Enqueue a new work item into the prioritised backlog.
@@ -115,15 +119,32 @@ pub async fn list_work_items(
     ApiQuery(query): ApiQuery<ListWorkItemsQuery>,
 ) -> Result<Json<WorkItemListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT)?;
+    let offset = cursor_offset(query.cursor.as_deref())?;
+    let statuses = match &query.status {
+        None => Vec::new(),
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(WorkItemStatus::parse)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ApiError::unprocessable("invalid status filter"))?,
+    };
     let filter = WorkItemFilter {
-        status: query.status.map(WorkItemStatus::from),
+        statuses,
         repository_id: query.repository_id.map(RepositoryId::from_uuid),
         priority: query.priority.map(WorkPriority::from),
-        limit,
+        limit: limit + 1,
+        offset,
     };
-    let items = state.work_items().list(&auth, &filter).await?;
+    let (items, next_cursor) = paginate(
+        state.work_items().list(&auth, &filter).await?,
+        limit,
+        offset,
+    );
     Ok(Json(WorkItemListResponse {
         work_items: items.into_iter().map(WorkItemResponse::from).collect(),
+        next_cursor,
     }))
 }
 

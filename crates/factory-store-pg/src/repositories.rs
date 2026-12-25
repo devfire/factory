@@ -496,12 +496,14 @@ impl RepositoryStore for PgStore {
         &self,
         auth: &AuthContext,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<Repository>, StoreError> {
         sqlx::query_as::<_, RepositoryRow>(select_repository!(
-            "ORDER BY r.owner, r.name, r.id LIMIT $2"
+            "ORDER BY r.owner, r.name, r.id LIMIT $2 OFFSET $3"
         ))
         .bind(auth.tenant_id)
         .bind(i64::from(limit))
+        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?

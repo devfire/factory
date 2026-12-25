@@ -543,3 +543,162 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
         204
     );
 }
+
+/// #251: list pages past the limit via `next_cursor`, several statuses can
+/// be filtered at once, and finished urgent items do not hide queued work.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn work_items_pagination_and_finished_items_do_not_hide_backlog(pool: PgPool) {
+    let w = world(pool.clone(), |_| {}).await;
+    let store = common::pg_store(pool);
+    let r = &w.router;
+
+    let (st, wf) = send(
+        r,
+        Method::POST,
+        "/v1/workflows",
+        &w.admin,
+        Some(json!({ "workflow_yaml": WORKFLOW })),
+    )
+    .await;
+    assert_eq!(st, 201, "{wf}");
+    let wf_id: Uuid = wf["workflow"]["id"].as_str().unwrap().parse().unwrap();
+    let repo_id = seed_repo(
+        &store,
+        w.admin_tenant,
+        w.admin_user,
+        601,
+        RunAccess::Members,
+    )
+    .await;
+
+    let auth = AuthContext {
+        user_id: w.admin_user,
+        tenant_id: w.admin_tenant,
+        tenant_slug: "org".to_owned(),
+        role: TenantRole::Admin,
+        login: "admin".to_owned(),
+    };
+    let mut queued_id = None;
+    for (title, priority, status) in [
+        (
+            "done urgent",
+            WorkPriority::Urgent,
+            WorkItemStatus::Succeeded,
+        ),
+        (
+            "done urgent 2",
+            WorkPriority::Urgent,
+            WorkItemStatus::Succeeded,
+        ),
+        (
+            "queued normal",
+            WorkPriority::Normal,
+            WorkItemStatus::Queued,
+        ),
+    ] {
+        match store
+            .enqueue_work_item(
+                &NewWorkItem {
+                    tenant_id: w.admin_tenant,
+                    repository_id: RepositoryId::from_uuid(repo_id),
+                    rule_id: None,
+                    schedule_id: None,
+                    source_id: None,
+                    source_kind: WorkSourceKind::Manual,
+                    external_dedup_key: None,
+                    external_id: None,
+                    external_url: None,
+                    external_issue_number: None,
+                    trigger_comment_id: None,
+                    title: title.to_owned(),
+                    body: String::new(),
+                    prompt: "Do it".to_owned(),
+                    target_ref: "main".to_owned(),
+                    workflow_id: factory_core::ids::WorkflowId::from_uuid(wf_id),
+                    verify_command: Vec::new(),
+                    limits: LimitCeiling::default(),
+                    priority,
+                    initial_status: status,
+                    triage_required: false,
+                    creator: WorkItemCreator::User {
+                        user_id: w.admin_user,
+                        login: "admin".to_owned(),
+                    },
+                },
+                common::fixed_now(),
+            )
+            .await
+            .unwrap()
+        {
+            EnqueueOutcome::Enqueued(item) => {
+                if status == WorkItemStatus::Queued {
+                    queued_id = Some(item.id.as_uuid().to_string());
+                }
+            }
+            EnqueueOutcome::Deduplicated(_) => panic!("unexpected dedup"),
+        }
+    }
+    let _ = &auth;
+
+    // Page through more rows than the limit.
+    let (st, page1) = send(
+        r,
+        Method::GET,
+        "/v1/work-items?status=queued,succeeded&limit=2",
+        &w.admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{page1}");
+    assert_eq!(page1["work_items"].as_array().unwrap().len(), 2);
+    let cursor = page1["next_cursor"].as_str().unwrap().to_owned();
+    let (st, page2) = send(
+        r,
+        Method::GET,
+        &format!("/v1/work-items?status=queued,succeeded&limit=2&cursor={cursor}"),
+        &w.admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{page2}");
+    assert_eq!(page2["work_items"].as_array().unwrap().len(), 1);
+    assert!(page2["next_cursor"].is_null());
+    let mut ids: Vec<&str> = page1["work_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(page2["work_items"].as_array().unwrap().iter())
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "pages cover every row exactly once");
+
+    // The queued item is not hidden behind the finished urgent ones.
+    let (st, active) = send(
+        r,
+        Method::GET,
+        "/v1/work-items?status=queued&limit=10",
+        &w.admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{active}");
+    let active = active["work_items"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["id"], queued_id.as_deref().unwrap());
+
+    // An invalid cursor is a 422, not a silent first page.
+    assert_eq!(
+        send(
+            r,
+            Method::GET,
+            "/v1/work-items?cursor=bogus",
+            &w.admin,
+            None
+        )
+        .await
+        .0,
+        422
+    );
+}

@@ -38,10 +38,11 @@ impl ScheduleService {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<Schedule>, ApiError> {
         Ok(self
             .store
-            .list_schedules(auth, repository_id, limit)
+            .list_schedules(auth, repository_id, limit, offset)
             .await?)
     }
 

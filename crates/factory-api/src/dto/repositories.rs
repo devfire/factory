@@ -408,6 +408,7 @@ impl From<Repository> for RepositoryResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RepositoryListResponse {
     pub repositories: Vec<RepositoryResponse>,
+    pub next_cursor: Option<String>,
 }
 
 /// A repository an installation can reach that is not registered yet.

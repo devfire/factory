@@ -14,10 +14,11 @@ use crate::dto::{
 /// Optional filter parameters for [`FactoryClient::list_work_items`].
 #[derive(Debug, Clone, Default)]
 pub struct ListWorkItemsParams {
-    pub status: Option<WorkItemStatusDto>,
+    pub statuses: Vec<WorkItemStatusDto>,
     pub repository_id: Option<Uuid>,
     pub priority: Option<WorkPriorityDto>,
     pub limit: Option<u32>,
+    pub cursor: Option<String>,
 }
 
 impl FactoryClient {
@@ -47,11 +48,15 @@ impl FactoryClient {
         let mut url = self.join_url("v1/work-items")?;
         {
             let mut pairs = url.query_pairs_mut();
-            if let Some(status) = params.status {
-                let s = serde_json::to_value(status)?;
-                if let Some(val) = s.as_str() {
-                    pairs.append_pair("status", val);
+            if !params.statuses.is_empty() {
+                let mut values = Vec::with_capacity(params.statuses.len());
+                for status in &params.statuses {
+                    let s = serde_json::to_value(status)?;
+                    if let Some(val) = s.as_str() {
+                        values.push(val.to_owned());
+                    }
                 }
+                pairs.append_pair("status", &values.join(","));
             }
             if let Some(repo_id) = params.repository_id {
                 pairs.append_pair("repository_id", &repo_id.to_string());
@@ -64,6 +69,9 @@ impl FactoryClient {
             }
             if let Some(limit) = params.limit {
                 pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(cursor) = &params.cursor {
+                pairs.append_pair("cursor", cursor);
             }
         }
         self.get_json_url(&url).await
@@ -136,6 +144,7 @@ impl FactoryClient {
         &self,
         repository_id: Option<Uuid>,
         limit: Option<u32>,
+        cursor: Option<&str>,
     ) -> Result<IntakeRuleListResponse, ClientError> {
         let mut url = self.join_url("v1/intake-rules")?;
         {
@@ -145,6 +154,9 @@ impl FactoryClient {
             }
             if let Some(limit) = limit {
                 pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(cursor) = cursor {
+                pairs.append_pair("cursor", cursor);
             }
         }
         self.get_json_url(&url).await

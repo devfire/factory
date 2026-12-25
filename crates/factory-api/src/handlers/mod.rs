@@ -162,6 +162,24 @@ pub(crate) fn validate_limit(limit: Option<u32>, default: u32, max: u32) -> Resu
     }
 }
 
+/// Decodes an opaque list cursor (a row offset) into the number of rows to skip.
+pub(crate) fn cursor_offset(cursor: Option<&str>) -> Result<u32, ApiError> {
+    match cursor {
+        None | Some("") => Ok(0),
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| ApiError::unprocessable("invalid cursor")),
+    }
+}
+
+/// Splits a `limit + 1` fetch into the page and its `next_cursor`.
+pub(crate) fn paginate<T>(mut items: Vec<T>, limit: u32, offset: u32) -> (Vec<T>, Option<String>) {
+    let has_more = usize::try_from(limit).is_ok_and(|l| items.len() > l);
+    items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    let next_cursor = has_more.then(|| offset.saturating_add(limit).to_string());
+    (items, next_cursor)
+}
+
 /// Renders an [`IdempotentOutcome`] as `201 Created` (new) or `200 OK` (replayed) JSON.
 pub(crate) fn idempotent_json<T, R>(outcome: IdempotentOutcome<T>) -> Response
 where

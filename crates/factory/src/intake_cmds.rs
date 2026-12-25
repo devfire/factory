@@ -98,6 +98,9 @@ pub(crate) enum WorkItemCommand {
         priority: Option<CliPriority>,
         #[arg(long)]
         limit: Option<u32>,
+        /// Pagination cursor from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Show a single work item.
     Get { id: Uuid },
@@ -146,6 +149,9 @@ pub(crate) enum IntakeRuleCommand {
         repository: Option<Uuid>,
         #[arg(long)]
         limit: Option<u32>,
+        /// Pagination cursor from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Show one intake rule.
     Get { id: Uuid },
@@ -200,13 +206,15 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
             repository,
             priority,
             limit,
+            cursor,
         } => {
             let list = client
                 .list_work_items(&ListWorkItemsParams {
-                    status: status.map(Into::into),
+                    statuses: status.into_iter().map(Into::into).collect(),
                     repository_id: repository,
                     priority: priority.map(Into::into),
                     limit,
+                    cursor,
                 })
                 .await
                 .context("failed to list work items")?;
@@ -289,9 +297,13 @@ pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleComm
                 .context("failed to create intake rule")?;
             print_json(&rule)?;
         }
-        IntakeRuleCommand::List { repository, limit } => {
+        IntakeRuleCommand::List {
+            repository,
+            limit,
+            cursor,
+        } => {
             let list = client
-                .list_intake_rules(repository, limit)
+                .list_intake_rules(repository, limit, cursor.as_deref())
                 .await
                 .context("failed to list intake rules")?;
             print_json(&list)?;
