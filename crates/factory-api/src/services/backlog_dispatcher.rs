@@ -5,18 +5,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::dto::forge_git_ref;
 use factory_core::error::StoreError;
 use factory_core::forge::ForgeConnectApi;
 use factory_core::intake::{DispatchCandidate, DispatchOutcome, WorkItemStore};
+use factory_core::model::RetryPolicy;
 use factory_core::ports::Clock;
 use factory_core::repository::RepositoryStore;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
-use uuid::Uuid;
-
-use crate::dto::forge_git_ref;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const BATCH_LIMIT: u32 = 16;
@@ -24,6 +23,13 @@ const MAX_CONCURRENT_DISPATCHES: usize = 4;
 const BASE_BACKOFF_SECS: u64 = 5;
 const MAX_BACKOFF_SECS: u64 = 600;
 const MAX_TRANSIENT_ERRORS: u32 = 10;
+/// Shared jittered backoff (core `RetryPolicy`) for transient dispatch failures.
+const BACKOFF_POLICY: RetryPolicy = RetryPolicy {
+    max_attempts: MAX_TRANSIENT_ERRORS,
+    initial_interval: Duration::from_secs(BASE_BACKOFF_SECS),
+    max_interval: Duration::from_secs(MAX_BACKOFF_SECS),
+    backoff_multiplier: 2.0,
+};
 
 /// Dependencies for [`BacklogDispatcher`].
 #[derive(Clone)]
@@ -205,7 +211,7 @@ impl BacklogDispatcher {
             .await;
             return;
         }
-        let delay = jittered_backoff(candidate.dispatch_error_count);
+        let delay = BACKOFF_POLICY.next_delay(candidate.dispatch_error_count + 1);
         let next_at =
             now + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::seconds(30));
         metrics::counter!("factory_backlog_dispatched_total", "outcome" => "deferred").increment(1);
@@ -239,18 +245,4 @@ impl BacklogDispatcher {
             warn!(work_item_id = %candidate.work_item_id, error = %err, "failed to mark dispatch permanent failure");
         }
     }
-}
-
-fn jittered_backoff(error_count: u32) -> Duration {
-    let shift = error_count.min(10);
-    let ceiling = u32::try_from(
-        BASE_BACKOFF_SECS
-            .saturating_mul(1_u64 << shift)
-            .min(MAX_BACKOFF_SECS),
-    )
-    .unwrap_or(u32::MAX);
-    let raw = u32::try_from(Uuid::new_v4().as_u128() & 0xFFFF_FFFF).unwrap_or(0);
-    let unit = f64::from(raw) / f64::from(u32::MAX);
-    let secs = (f64::from(ceiling) * unit).max(1.0);
-    Duration::from_secs_f64(secs)
 }

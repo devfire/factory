@@ -13,11 +13,8 @@ use factory_core::intake::{
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
-use crate::intake::rules::{
-    encode_json, is_unique_violation, validate_workflow_ref_for_patch_tx,
-    validate_workflow_ref_tx,
-};
+use crate::db::{encode_json, is_unique_violation, map_sqlx_err};
+use crate::intake::rules::{validate_workflow_ref_for_patch_tx, validate_workflow_ref_tx};
 use crate::intake::schedule_rows::{SCHEDULE_COLUMNS, ScheduleRow};
 use crate::repositories::lock_repository_tx;
 
@@ -213,9 +210,12 @@ impl ScheduleStore for PgStore {
                 .target_ref
                 .as_deref()
                 .is_some_and(|target_ref| target_ref != current.spec.target_ref)
-            || patch.verify_command.as_deref().is_some_and(|verify_command| {
-                verify_command != current.spec.verify_command.as_slice()
-            })
+            || patch
+                .verify_command
+                .as_deref()
+                .is_some_and(|verify_command| {
+                    verify_command != current.spec.verify_command.as_slice()
+                })
             || patch
                 .limits
                 .as_ref()

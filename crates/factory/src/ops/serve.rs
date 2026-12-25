@@ -220,7 +220,14 @@ fn resolve_identity(
     Ok((identity_provider, allowlist, github_configured))
 }
 
-#[allow(clippy::too_many_lines, clippy::type_complexity)] // One flat state assembly.
+/// Assembled HTTP surface returned by `build_http_router`.
+pub(super) struct HttpRouter {
+    pub(super) router: axum::Router,
+    pub(super) forge: Option<Arc<dyn ForgeConnectApi>>,
+    pub(super) forge_issues: Option<Arc<dyn ForgeIssueApi>>,
+    pub(super) public_base_url: Option<url::Url>,
+}
+#[allow(clippy::too_many_lines)] // One flat state assembly.
 fn build_http_router(
     opts: &ServeArgs,
     store: Arc<PgStore>,
@@ -228,12 +235,7 @@ fn build_http_router(
     clock: Arc<SystemClock>,
     draining: Arc<AtomicBool>,
     cancel: CancellationToken,
-) -> Result<(
-    axum::Router,
-    Option<Arc<dyn ForgeConnectApi>>,
-    Option<Arc<dyn ForgeIssueApi>>,
-    Option<url::Url>,
-)> {
+) -> Result<HttpRouter> {
     let (identity_provider, allowlist, github_configured) = resolve_identity(opts)?;
     if !opts.bind.ip().is_loopback() {
         warn!(bind = %opts.bind, "binding plaintext HTTP server to non-loopback; terminate TLS in front");
@@ -346,12 +348,12 @@ fn build_http_router(
         streams: StreamHub::new(event_bus, cancel),
         draining,
     });
-    Ok((
-        factory_web::mount_web_and_metrics(build_router(state.clone()), state),
+    Ok(HttpRouter {
+        router: factory_web::mount_web_and_metrics(build_router(state.clone()), state),
         forge,
         forge_issues,
         public_base_url,
-    ))
+    })
 }
 
 fn llm_enrollments() -> Result<Arc<factory_core::llm_provider::LlmEnrollmentRegistry>> {
@@ -500,7 +502,12 @@ pub(super) async fn prepare_http_server(
     let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
         .await
         .context("failed to start PostgreSQL event listener")?;
-    let (router, forge, forge_issues, public_base_url) = build_http_router(
+    let HttpRouter {
+        router,
+        forge,
+        forge_issues,
+        public_base_url,
+    } = build_http_router(
         opts,
         Arc::clone(&store),
         event_bus,

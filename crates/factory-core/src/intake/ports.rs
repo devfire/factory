@@ -34,13 +34,6 @@ pub trait WorkItemStore: Send + Sync + 'static {
         id: WorkItemId,
     ) -> Result<WorkItem, StoreError>;
 
-    /// System-scoped read used by the status reporter after claiming an outbox row.
-    async fn get_work_item_system(
-        &self,
-        tenant_id: Uuid,
-        id: WorkItemId,
-    ) -> Result<Option<WorkItem>, StoreError>;
-
     async fn list_work_items(
         &self,
         auth: &AuthContext,
@@ -106,17 +99,6 @@ pub trait WorkItemStore: Send + Sync + 'static {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
-
-    /// Cancels any `pending_triage`, `triaging`, or `queued` item matching an
-    /// external deduplication key (e.g., on GitHub unlabel or issue close).
-    async fn cancel_active_by_dedup_key(
-        &self,
-        tenant_id: Uuid,
-        repository_id: RepositoryId,
-        external_dedup_key: &str,
-        reason: &str,
-        now: DateTime<Utc>,
-    ) -> Result<u64, StoreError>;
 }
 
 /// Tenant-scoped intake rule administration and matching port.

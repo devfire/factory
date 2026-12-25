@@ -3,8 +3,6 @@
 //! re-evaluating prior `ignored_*` rows in place), GitHub sender identity
 //! lookup, and status-reporter rendering context.
 
-use std::collections::BTreeMap;
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
@@ -13,15 +11,13 @@ use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::{IntakeRuleId, RepositoryId, WorkItemId};
 use factory_core::intake::{
     EnqueueOutcome, NewWorkItem, OutboxRenderContext, WebhookDeliveryRecord, WebhookDeliveryStore,
-    WebhookIngestOutcome, WebhookOutcome, WebhookRepoTarget,
+    WebhookIngestOutcome, WebhookOutcome, WebhookRepoTarget, WorkItemStatus,
 };
-use factory_core::model::LimitCeiling;
-use factory_core::repository::{RepositorySettings, RunAccess, WorkflowPolicy};
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{map_sqlx_err, work_item_status_values};
 use crate::intake::work_item_rows::{
     WORK_ITEM_COLUMNS, WorkItemRow, enqueue_work_item_tx, notify_cancelled_tx,
 };
@@ -224,43 +220,15 @@ impl WebhookDeliveryStore for PgStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let run_access = match row.run_access.as_str() {
-            "members" => RunAccess::Members,
-            "admins" => RunAccess::Admins,
-            "users" => RunAccess::Users(row.run_users.into_iter().collect()),
-            other => {
-                return Err(StoreError::Decode {
-                    entity: "repository.run_access",
-                    message: format!("unknown run_access `{other}`"),
-                    source: None,
-                });
-            }
-        };
-        let workflow_policy =
-            WorkflowPolicy::parse(&row.workflow_policy).ok_or_else(|| StoreError::Decode {
-                entity: "repository.workflow_policy",
-                message: format!("unknown workflow_policy `{}`", row.workflow_policy),
-                source: None,
-            })?;
-        let environment: BTreeMap<String, String> = serde_json::from_value(row.environment_json)
-            .map_err(|e| StoreError::Decode {
-                entity: "repository.environment",
-                message: e.to_string(),
-                source: Some(Box::new(e)),
-            })?;
-        let limits: LimitCeiling =
-            serde_json::from_value(row.limits_json).map_err(|e| StoreError::Decode {
-                entity: "repository.limits",
-                message: e.to_string(),
-                source: Some(Box::new(e)),
-            })?;
-        let settings = RepositorySettings {
-            environment,
-            limits,
-            run_access: run_access.clone(),
-            workflow_policy,
-            max_concurrent_runs: u32::try_from(row.max_concurrent_runs).unwrap_or(1),
-        };
+        let settings = crate::repositories::decode_repository_settings(
+            row.environment_json,
+            row.limits_json,
+            &row.run_access,
+            row.run_users,
+            &row.workflow_policy,
+            row.max_concurrent_runs,
+        )?;
+        let run_access = settings.run_access.clone();
         Ok(Some(WebhookRepoTarget {
             tenant_id: row.tenant_id,
             repository_id: RepositoryId::from_uuid(row.repository_id),
@@ -402,7 +370,7 @@ impl WebhookDeliveryStore for PgStore {
                AND repository_id = $4 \
                AND external_dedup_key = $5 \
                AND ($6::uuid[] IS NULL OR rule_id = ANY($6)) \
-               AND status IN ('pending_triage', 'triaging', 'queued') \
+               AND status = ANY($7) \
              RETURNING id, source_kind, external_issue_number",
         )
         .bind(reason)
@@ -411,6 +379,7 @@ impl WebhookDeliveryStore for PgStore {
         .bind(repository_id.as_uuid())
         .bind(dedup_key)
         .bind(rule_ids.map(|ids| ids.iter().map(IntakeRuleId::as_uuid).collect::<Vec<_>>()))
+        .bind(work_item_status_values(&WorkItemStatus::CANCELLABLE))
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;

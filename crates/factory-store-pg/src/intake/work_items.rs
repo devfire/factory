@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{CommitSha, RepositoryId, WorkItemId};
+use factory_core::ids::{CommitSha, WorkItemId};
 use factory_core::intake::{
     DispatchCandidate, DispatchOutcome, EnqueueOutcome, MAX_WORK_ITEMS_PAGE, NewWorkItem, WorkItem,
     WorkItemFilter, WorkItemPatch, WorkItemStatus, WorkItemStore, WorkPriority, WorkSourceKind,
@@ -13,7 +13,7 @@ use factory_core::intake::{
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{map_sqlx_err, notify_change_tx};
+use crate::db::{map_sqlx_err, notify_change_tx, work_item_status_values};
 use crate::intake::outbox::upsert_outbox_tx;
 use crate::intake::work_item_rows::{
     WORK_ITEM_COLUMNS, WorkItemRow, check_active_enqueue_preconditions_tx, enqueue_work_item_tx,
@@ -47,23 +47,6 @@ impl WorkItemStore for PgStore {
         .map_err(map_sqlx_err)?
         .ok_or(StoreError::WorkItemNotFound(id))?
         .into_domain()
-    }
-
-    async fn get_work_item_system(
-        &self,
-        tenant_id: Uuid,
-        id: WorkItemId,
-    ) -> Result<Option<WorkItem>, StoreError> {
-        sqlx::query_as::<_, WorkItemRow>(&format!(
-            "SELECT {WORK_ITEM_COLUMNS} FROM work_items WHERE tenant_id = $1 AND id = $2"
-        ))
-        .bind(tenant_id)
-        .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?
-        .map(WorkItemRow::into_domain)
-        .transpose()
     }
 
     async fn list_work_items(
@@ -271,7 +254,7 @@ impl WorkItemStore for PgStore {
                    SELECT 1 FROM work_items o \
                    WHERE o.tenant_id = w.tenant_id AND o.repository_id = w.repository_id \
                      AND o.external_dedup_key = w.external_dedup_key AND o.id <> w.id \
-                     AND o.status IN ('pending_triage', 'triaging', 'queued', 'running', 'waiting_approval') \
+                     AND o.status = ANY($5) \
                )) \
              RETURNING {WORK_ITEM_COLUMNS}"
         ))
@@ -279,6 +262,7 @@ impl WorkItemStore for PgStore {
         .bind(now)
         .bind(auth.tenant_id)
         .bind(id.as_uuid())
+        .bind(work_item_status_values(&WorkItemStatus::ACTIVE))
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -344,48 +328,5 @@ impl WorkItemStore for PgStore {
     ) -> Result<(), StoreError> {
         self.fail_dispatch_permanent_impl(tenant_id, id, reason, now)
             .await
-    }
-
-    async fn cancel_active_by_dedup_key(
-        &self,
-        tenant_id: Uuid,
-        repository_id: RepositoryId,
-        external_dedup_key: &str,
-        reason: &str,
-        now: DateTime<Utc>,
-    ) -> Result<u64, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let ids: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
-            "UPDATE work_items \
-             SET status = 'cancelled', status_detail = $1, updated_at = $2 \
-             WHERE tenant_id = $3 AND repository_id = $4 AND external_dedup_key = $5 \
-               AND status IN ('pending_triage', 'triaging', 'queued') \
-             RETURNING id, source_kind, external_issue_number",
-        )
-        .bind(reason)
-        .bind(now)
-        .bind(tenant_id)
-        .bind(repository_id.as_uuid())
-        .bind(external_dedup_key)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        let count = u64::try_from(ids.len()).unwrap_or(u64::MAX);
-        for (id, kind, issue_num) in ids {
-            let wid = WorkItemId::from_uuid(id);
-            if kind == WorkSourceKind::GithubIssue.as_str() && issue_num.is_some() {
-                upsert_outbox_tx(&mut tx, tenant_id, wid).await?;
-            }
-            notify_change_tx(
-                &mut tx,
-                &ChangeEvent::WorkItem {
-                    tenant_id,
-                    work_item_id: wid,
-                },
-            )
-            .await?;
-        }
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(count)
     }
 }

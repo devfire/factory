@@ -84,6 +84,18 @@ db_enum!(WorkItemStatus, parse_opt {
 });
 
 impl WorkItemStatus {
+    /// Active statuses: the single source for every SQL status list over
+    /// `work_items` (dedup index predicate, enqueue caps, retry guard).
+    pub const ACTIVE: [Self; 5] = [
+        Self::PendingTriage,
+        Self::Triaging,
+        Self::Queued,
+        Self::Running,
+        Self::WaitingApproval,
+    ];
+    /// Cancellable statuses: the single source for every SQL cancel list.
+    pub const CANCELLABLE: [Self; 3] = [Self::PendingTriage, Self::Triaging, Self::Queued];
+
     /// Whether this item holds an active slot in the deduplication index.
     #[must_use]
     pub const fn is_active(self) -> bool {
@@ -360,20 +372,6 @@ pub enum DispatchOutcome {
     },
 }
 
-/// Status of an entry in `intake_status_outbox`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutboxStatus {
-    Pending,
-    Delivered,
-    DeadLetter,
-}
-
-db_enum!(OutboxStatus, parse_opt {
-    Pending => "pending",
-    Delivered => "delivered",
-    DeadLetter => "dead_letter",
-});
-
 /// Claimed coalesced outbox row handed to the status reporter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedOutboxItem {
@@ -382,4 +380,38 @@ pub struct ClaimedOutboxItem {
     pub generation: i64,
     pub claim_token: Uuid,
     pub attempts: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkItemStatus;
+
+    const ALL: [WorkItemStatus; 10] = [
+        WorkItemStatus::PendingTriage,
+        WorkItemStatus::Triaging,
+        WorkItemStatus::Queued,
+        WorkItemStatus::Running,
+        WorkItemStatus::WaitingApproval,
+        WorkItemStatus::Succeeded,
+        WorkItemStatus::Failed,
+        WorkItemStatus::TimedOut,
+        WorkItemStatus::Cancelled,
+        WorkItemStatus::Declined,
+    ];
+
+    #[test]
+    fn status_lists_match_predicates() {
+        for status in ALL {
+            assert_eq!(
+                WorkItemStatus::ACTIVE.contains(&status),
+                status.is_active(),
+                "{status:?}"
+            );
+            assert_eq!(
+                WorkItemStatus::CANCELLABLE.contains(&status),
+                status.is_cancellable(),
+                "{status:?}"
+            );
+        }
+    }
 }

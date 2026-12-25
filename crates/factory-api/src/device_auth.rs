@@ -35,10 +35,7 @@ pub(crate) fn router(
     code_router: Router<ApiState>,
     token_router: Router<ApiState>,
 ) -> Router {
-    let policy = OriginPolicy::new(
-        state.config.trusted_proxy_cidrs.clone(),
-        state.config.public_base_url.clone(),
-    );
+    let policy = state.origin_policy();
     let limiter = LoginRateLimiter::new(
         CODE_REQUESTS_PER_MINUTE,
         state.config.trusted_proxy_cidrs.clone(),

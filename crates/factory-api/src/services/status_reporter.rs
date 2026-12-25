@@ -14,6 +14,7 @@ use factory_core::intake::{
     ClaimedOutboxItem, OutboxRenderContext, StatusOutboxStore, WebhookDeliveryStore,
     WorkItemStatus, WorkSourceKind,
 };
+use factory_core::model::RetryPolicy;
 use factory_core::ports::Clock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -23,6 +24,13 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const LEASE_TTL: Duration = Duration::from_secs(60);
 const BATCH_LIMIT: u32 = 20;
 const MAX_ATTEMPTS: u32 = 10;
+/// Shared jittered backoff (core `RetryPolicy`) for outbox delivery retries.
+const BACKOFF_POLICY: RetryPolicy = RetryPolicy {
+    max_attempts: MAX_ATTEMPTS,
+    initial_interval: Duration::from_secs(5),
+    max_interval: Duration::from_secs(600),
+    backoff_multiplier: 2.0,
+};
 
 /// Background reporter posting coalesced work-item status updates to GitHub.
 #[derive(Clone)]
@@ -202,8 +210,9 @@ impl StatusReporter {
             }
             return;
         }
-        let backoff = retry_backoff_seconds(item.attempts);
-        let next_at = finished_at + chrono::Duration::seconds(backoff);
+        let delay = BACKOFF_POLICY.next_delay(item.attempts);
+        let next_at = finished_at
+            + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::seconds(30));
         if let Err(store_err) = self
             .outbox
             .reschedule_retry(
@@ -219,21 +228,6 @@ impl StatusReporter {
             warn!(work_item_id = %item.work_item_id, error = %store_err, "failed to reschedule outbox retry");
         }
     }
-}
-
-fn retry_backoff_seconds(attempts: u32) -> i64 {
-    let exp = attempts.saturating_sub(1).min(6);
-    let base = 5_i64.saturating_mul(1_i64 << exp).min(600);
-    // Lightweight full jitter via getrandom (no extra rand dependency).
-    let mut buf = [0_u8; 8];
-    let jitter = if getrandom::fill(&mut buf).is_ok() {
-        let raw = u64::from_le_bytes(buf);
-        let bound = u64::try_from(base.max(1)).unwrap_or(1);
-        i64::try_from(raw % bound).unwrap_or(0)
-    } else {
-        base / 2
-    };
-    (base / 2).saturating_add(jitter).max(1)
 }
 
 /// Renders the single neutralized Markdown status comment posted onto a source
@@ -291,9 +285,7 @@ pub fn render_status_comment(ctx: &OutboxRenderContext, public_base_url: Option<
         lines.push(format!("- **Reason**: {safe}"));
     } else if let Some(failure) = match item.status {
         WorkItemStatus::Failed => Some("The run failed. Details are available in Factory."),
-        WorkItemStatus::TimedOut => {
-            Some("The run timed out. Details are available in Factory.")
-        }
+        WorkItemStatus::TimedOut => Some("The run timed out. Details are available in Factory."),
         WorkItemStatus::Cancelled => Some("The work item was cancelled."),
         WorkItemStatus::PendingTriage
         | WorkItemStatus::Triaging

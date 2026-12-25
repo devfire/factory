@@ -48,22 +48,6 @@ pub fn verify_hmac_sha256_hex(
     hmac::verify(&key, body, &sig_bytes).is_ok()
 }
 
-/// Verifies a base64-encoded HMAC-SHA256 signature header (used by Jira/external
-/// connectors in Phase 5).
-#[must_use]
-pub fn verify_hmac_sha256_base64(secret: &[u8], body: &[u8], header_value: &str) -> bool {
-    use base64::Engine as _;
-    if secret.is_empty() {
-        return false;
-    }
-    let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(header_value.trim())
-    else {
-        return false;
-    };
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    hmac::verify(&key, body, &sig_bytes).is_ok()
-}
-
 type RateLimitBuckets = HashMap<(Uuid, String), VecDeque<Instant>>;
 
 /// Bounded in-memory sliding-window trigger rate limiter keyed by

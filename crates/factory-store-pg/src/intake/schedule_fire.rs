@@ -102,19 +102,20 @@ impl PgStore {
             MisfirePolicy::FireOnce => false,
             MisfirePolicy::Skip => lateness > SCHEDULE_MISFIRE_GRACE,
         };
-        let outcome = if misfired {
-            FireOutcome::SkippedMisfire
+        // try_fire can only produce these three outcomes; NotDue/Failed are
+        // decided by the caller, so the firing label is built here directly
+        // instead of mapping impossible outcomes onto skipped_overlap.
+        let (outcome, label, work_item_id) = if misfired {
+            (FireOutcome::SkippedMisfire, "skipped_misfire", None)
         } else {
             match enqueue_work_item_tx(&mut tx, &work_item_for(&schedule), now).await? {
-                EnqueueOutcome::Enqueued(item) => FireOutcome::Enqueued(item.id),
-                EnqueueOutcome::Deduplicated(_) => FireOutcome::SkippedOverlap,
-            }
-        };
-        let (label, work_item_id) = match &outcome {
-            FireOutcome::Enqueued(id) => ("enqueued", Some(id.as_uuid())),
-            FireOutcome::SkippedMisfire => ("skipped_misfire", None),
-            FireOutcome::SkippedOverlap | FireOutcome::NotDue | FireOutcome::Failed { .. } => {
-                ("skipped_overlap", None)
+                EnqueueOutcome::Enqueued(item) => {
+                    let id = item.id;
+                    (FireOutcome::Enqueued(id), "enqueued", Some(id.as_uuid()))
+                }
+                EnqueueOutcome::Deduplicated(_) => {
+                    (FireOutcome::SkippedOverlap, "skipped_overlap", None)
+                }
             }
         };
         let recorded = sqlx::query(

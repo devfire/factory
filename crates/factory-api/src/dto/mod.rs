@@ -18,6 +18,19 @@ pub mod webhooks;
 mod work_items;
 mod workflows;
 
+/// Deserializes Option of Option patch fields so an explicit JSON null means
+/// clear (Some(None)) instead of collapsing to the absent-field outer None
+/// (the stock derive behavior). Serde patch pattern: outer None = absent,
+/// Some(None) = explicit null clear.
+#[allow(clippy::option_option)]
+pub(crate) fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 pub use auth::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
     DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,

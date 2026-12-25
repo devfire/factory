@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use factory_core::mcp::{McpOAuthMetadata, McpServerId, McpServerRecord, WorkflowMcpBinding};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -10,16 +10,6 @@ use super::{McpAuthModeDto, McpAuthStatusDto, McpTransportDto, schema};
 use crate::services::mcp_servers::{McpServerChanges, McpServerDraft};
 
 pub use crate::services::mcp_servers::MAX_MCP_OAUTH_FIELD_BYTES;
-
-// Serde patch pattern: outer `None` = absent, `Some(None)` = explicit null clear.
-#[allow(clippy::option_option)]
-fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(d).map(Some)
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct McpOAuthMetadataResponse {
@@ -159,14 +149,14 @@ pub struct PatchMcpServerRequest {
     pub transport: Option<McpTransportDto>,
     #[serde(
         default,
-        deserialize_with = "double_option",
+        deserialize_with = "super::double_option",
         skip_serializing_if = "Option::is_none"
     )]
     #[schema(value_type = Option<String>, max_length = 2048)]
     pub oauth_client_profile: Option<Option<String>>,
     #[serde(
         default,
-        deserialize_with = "double_option",
+        deserialize_with = "super::double_option",
         skip_serializing_if = "Option::is_none"
     )]
     #[schema(value_type = Option<String>, max_length = 2048)]

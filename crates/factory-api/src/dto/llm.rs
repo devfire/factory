@@ -2,25 +2,12 @@
 
 use chrono::{DateTime, Utc};
 use factory_core::llm_provider::{LlmProviderBinding, LlmProviderConnection, LlmProviderPatch};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// Longest connection display name accepted.
 pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
-
-/// Deserializes `Option<Option<T>>` patch fields so that an explicit JSON
-/// `null` means "clear" (`Some(None)`) instead of collapsing to the
-/// absent-field outer `None` (the stock derive behavior).
-// Serde patch pattern: outer `None` = absent, `Some(None)` = explicit null clear.
-#[allow(clippy::option_option)]
-fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
 
 /// True when any string (key or value) in a JSON document contains a NUL
 /// byte. Such strings are persisted as `jsonb`/`text` and would fail in
@@ -116,14 +103,14 @@ pub struct PatchLlmProviderRequest {
     /// Present-with-null clears the policy expiry.
     #[serde(
         default,
-        deserialize_with = "deserialize_double_option",
+        deserialize_with = "super::double_option",
         skip_serializing_if = "Option::is_none"
     )]
     pub local_expires_at: Option<Option<DateTime<Utc>>>,
     /// Present-with-null clears the spend ceiling.
     #[serde(
         default,
-        deserialize_with = "deserialize_double_option",
+        deserialize_with = "super::double_option",
         skip_serializing_if = "Option::is_none"
     )]
     #[schema(value_type = Option<i64>, minimum = 0)]

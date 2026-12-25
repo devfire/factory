@@ -14,7 +14,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{PG_UNIQUE_VIOLATION, map_sqlx_err};
+use crate::db::{encode_json, is_unique_violation, map_sqlx_err};
 use crate::repositories::lock_repository_tx;
 
 #[derive(FromRow)]
@@ -80,19 +80,6 @@ impl IntakeRuleRow {
 const RULE_COLUMNS: &str = "id, tenant_id, repository_id, name, enabled, filter_json, \
     workflow_id, target_ref, priority, prompt_template, verify_command_json, \
     limits_json, triage_config_json, created_by_user_id, created_at, updated_at";
-
-pub(crate) fn encode_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
-    serde_json::to_value(value).map_err(|e| StoreError::Backend {
-        message: format!("intake rule serialize failed: {e}"),
-        source: Some(Box::new(e)),
-    })
-}
-
-pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {
-    err.as_database_error()
-        .and_then(sqlx::error::DatabaseError::code)
-        .is_some_and(|code| code == PG_UNIQUE_VIOLATION)
-}
 
 /// Phase 1–3 guard: rejects non-`none` triage configs until Phase 4 lands so
 /// work items cannot become stranded in `pending_triage`.

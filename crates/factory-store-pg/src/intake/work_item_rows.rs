@@ -14,7 +14,9 @@ use factory_core::model::LimitCeiling;
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::db::{map_sqlx_err, notify_change_tx};
+use crate::db::{
+    encode_json, map_sqlx_err, notify_change_tx, work_item_status_list_sql, work_item_status_values,
+};
 use crate::intake::outbox::upsert_outbox_tx;
 use crate::intake::rules::validate_workflow_ref_tx;
 use crate::repositories::lock_repository_tx;
@@ -164,13 +166,6 @@ impl WorkItemRow {
     }
 }
 
-fn encode_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
-    serde_json::to_value(value).map_err(|e| StoreError::Backend {
-        message: format!("work_item serialize failed: {e}"),
-        source: Some(Box::new(e)),
-    })
-}
-
 /// Shared preconditions for putting a work item into an active state
 /// (enqueue and retry): valid run inputs, a live repository share-locked
 /// against archiving, a non-archived workflow, and room under the
@@ -192,10 +187,10 @@ pub(crate) async fn check_active_enqueue_preconditions_tx(
 
     let active_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM work_items \
-         WHERE tenant_id = $1 \
-           AND status IN ('pending_triage', 'triaging', 'queued', 'running', 'waiting_approval')",
+         WHERE tenant_id = $1 AND status = ANY($2)",
     )
     .bind(tenant_id)
+    .bind(work_item_status_values(&WorkItemStatus::ACTIVE))
     .fetch_one(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
@@ -262,9 +257,10 @@ pub(crate) async fn enqueue_work_item_tx(
              ) \
              ON CONFLICT (tenant_id, repository_id, external_dedup_key) \
              WHERE external_dedup_key IS NOT NULL \
-               AND status IN ('pending_triage', 'triaging', 'queued', 'running', 'waiting_approval') \
+               AND status IN {active_status_sql} \
              DO NOTHING \
-             RETURNING {WORK_ITEM_COLUMNS}"
+             RETURNING {WORK_ITEM_COLUMNS}",
+            active_status_sql = work_item_status_list_sql(&WorkItemStatus::ACTIVE),
         ))
         .bind(id.as_uuid())
         .bind(item.tenant_id)
@@ -336,11 +332,12 @@ async fn find_active_dedup_id_tx(
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM work_items \
          WHERE tenant_id = $1 AND repository_id = $2 AND external_dedup_key = $3 \
-           AND status IN ('pending_triage', 'triaging', 'queued', 'running', 'waiting_approval')",
+           AND status = ANY($4)",
     )
     .bind(tenant_id)
     .bind(repository_id.as_uuid())
     .bind(dedup_key)
+    .bind(work_item_status_values(&WorkItemStatus::ACTIVE))
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
@@ -386,13 +383,14 @@ pub(crate) async fn cancel_pending_for_repository_tx(
         "UPDATE work_items \
          SET status = 'cancelled', status_detail = $1, updated_at = $2 \
          WHERE tenant_id = $3 AND repository_id = $4 \
-           AND status IN ('pending_triage', 'triaging', 'queued') \
+           AND status = ANY($5) \
          RETURNING id, source_kind, external_issue_number",
     )
     .bind(reason)
     .bind(now)
     .bind(tenant_id)
     .bind(repository_id.as_uuid())
+    .bind(work_item_status_values(&WorkItemStatus::CANCELLABLE))
     .fetch_all(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
@@ -412,13 +410,14 @@ pub(crate) async fn cancel_pending_for_connection_tx(
          FROM repositories r \
          WHERE w.tenant_id = $3 AND r.tenant_id = w.tenant_id AND r.id = w.repository_id \
            AND r.connection_id = $4 \
-           AND w.status IN ('pending_triage', 'triaging', 'queued') \
+           AND w.status = ANY($5) \
          RETURNING w.id, w.source_kind, w.external_issue_number",
     )
     .bind(reason)
     .bind(now)
     .bind(tenant_id)
     .bind(connection_id)
+    .bind(work_item_status_values(&WorkItemStatus::CANCELLABLE))
     .fetch_all(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;

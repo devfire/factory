@@ -19,7 +19,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{encode_json, is_unique_violation, map_sqlx_err};
 use crate::intake::work_item_rows::{
     cancel_pending_for_connection_tx, cancel_pending_for_repository_tx,
 };
@@ -84,37 +84,56 @@ fn decode_json<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn encode_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
-    serde_json::to_value(value).map_err(|e| StoreError::Backend {
-        message: format!("serialize failed: {e}"),
-        source: Some(Box::new(e)),
+/// Shared decoding of the repositories settings columns, used by both
+/// `RepositoryRow` and the webhook repo-target lookup so invalid stored
+/// values (notably `max_concurrent_runs`) are rejected identically.
+pub(crate) fn decode_repository_settings(
+    environment_json: serde_json::Value,
+    limits_json: serde_json::Value,
+    run_access: &str,
+    run_users: Vec<Uuid>,
+    workflow_policy: &str,
+    max_concurrent_runs: i32,
+) -> Result<RepositorySettings, StoreError> {
+    let unknown = |column: &str, value: &str| StoreError::Decode {
+        entity: "repository",
+        message: format!("unknown {column} {value:?}"),
+        source: None,
+    };
+    let run_access = match run_access {
+        "members" => RunAccess::Members,
+        "admins" => RunAccess::Admins,
+        "users" => RunAccess::Users(run_users.into_iter().collect()),
+        other => return Err(unknown("run_access", other)),
+    };
+    let workflow_policy = WorkflowPolicy::parse(workflow_policy)
+        .ok_or_else(|| unknown("workflow_policy", workflow_policy))?;
+    let environment: BTreeMap<String, String> = decode_json(environment_json, "environment_json")?;
+    let limits: LimitCeiling = decode_json(limits_json, "limits_json")?;
+    let max_concurrent_runs =
+        u32::try_from(max_concurrent_runs).map_err(|_| StoreError::Decode {
+            entity: "repository",
+            message: format!("invalid max_concurrent_runs {max_concurrent_runs}"),
+            source: None,
+        })?;
+    Ok(RepositorySettings {
+        environment,
+        limits,
+        run_access,
+        workflow_policy,
+        max_concurrent_runs,
     })
 }
-
 impl RepositoryRow {
     pub(crate) fn into_domain(self) -> Result<Repository, StoreError> {
-        let unknown = |column: &str, value: &str| StoreError::Decode {
-            entity: "repository",
-            message: format!("unknown {column} {value:?}"),
-            source: None,
-        };
-        let run_access = match self.run_access.as_str() {
-            "members" => RunAccess::Members,
-            "admins" => RunAccess::Admins,
-            "users" => RunAccess::Users(self.run_users.into_iter().collect()),
-            other => return Err(unknown("run_access", other)),
-        };
-        let workflow_policy = WorkflowPolicy::parse(&self.workflow_policy)
-            .ok_or_else(|| unknown("workflow_policy", &self.workflow_policy))?;
-        let environment: BTreeMap<String, String> =
-            decode_json(self.environment_json, "environment_json")?;
-        let limits: LimitCeiling = decode_json(self.limits_json, "limits_json")?;
-        let max_concurrent_runs =
-            u32::try_from(self.max_concurrent_runs).map_err(|_| StoreError::Decode {
-                entity: "repository",
-                message: format!("invalid max_concurrent_runs {}", self.max_concurrent_runs),
-                source: None,
-            })?;
+        let settings = decode_repository_settings(
+            self.environment_json,
+            self.limits_json,
+            &self.run_access,
+            self.run_users,
+            &self.workflow_policy,
+            self.max_concurrent_runs,
+        )?;
         Ok(Repository {
             id: RepositoryId::from_uuid(self.id),
             connection_id: ForgeConnectionId::from_uuid(self.connection_id),
@@ -122,13 +141,7 @@ impl RepositoryRow {
             owner: self.owner,
             name: self.name,
             clone_url: self.clone_url,
-            settings: RepositorySettings {
-                environment,
-                limits,
-                run_access,
-                workflow_policy,
-                max_concurrent_runs,
-            },
+            settings,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -222,11 +235,6 @@ async fn write_references_tx(
         ));
     }
     Ok(())
-}
-
-fn is_unique_violation(err: &sqlx::Error) -> bool {
-    err.as_database_error()
-        .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
 }
 
 #[async_trait]

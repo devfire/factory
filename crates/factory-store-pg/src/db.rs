@@ -4,6 +4,7 @@ use factory_core::events::ChangeEvent;
 use factory_core::ids::{
     IdempotencyKey, LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId,
 };
+use factory_core::intake::WorkItemStatus;
 use factory_core::model::{IdempotencyPolicy, IdempotentOutcome, RunStatus, TaskStatus};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -40,6 +41,43 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
 
 /// Postgres SQLSTATE for `unique_violation`.
 pub(crate) const PG_UNIQUE_VIOLATION: &str = "23505";
+
+/// Single definition of the JSON-encoding helper shared by intake and
+/// repository persistence.
+pub(crate) fn encode_json<T: Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
+    serde_json::to_value(value).map_err(|e| StoreError::Backend {
+        message: format!("serialize failed: {e}"),
+        source: Some(Box::new(e)),
+    })
+}
+
+/// Single definition of the unique-violation classifier shared by intake and
+/// repository persistence.
+pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {
+    sqlstate(err).is_some_and(|code| code == PG_UNIQUE_VIOLATION)
+}
+
+/// DB strings for a closed work-item status list, for `status = ANY($n)` binds.
+pub(crate) fn work_item_status_values(statuses: &[WorkItemStatus]) -> Vec<String> {
+    statuses.iter().map(|s| s.as_str().to_owned()).collect()
+}
+
+/// Literal SQL list for the one site that cannot take a bound parameter: the
+/// `ON CONFLICT` partial-index inference predicate must match the index
+/// predicate, which Postgres compares without parameter substitution.
+pub(crate) fn work_item_status_list_sql(statuses: &[WorkItemStatus]) -> String {
+    let mut out = String::from("(");
+    for (i, status) in statuses.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('\'');
+        out.push_str(status.as_str());
+        out.push('\'');
+    }
+    out.push(')');
+    out
+}
 
 /// SQLSTATEs where retrying the transaction can succeed (deadlock / serialization failure).
 pub(crate) fn is_retryable_sqlstate(code: &str) -> bool {
