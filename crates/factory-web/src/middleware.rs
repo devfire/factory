@@ -42,7 +42,7 @@ pub(crate) const STRICT_UI_CSP: &str = "default-src 'none'; style-src 'self' 'un
 /// spelled out (some engines ignore `:*` wildcard-port sources).
 /// `form-action` additionally allows `http:`/`https:` scheme sources:
 /// engines disagree on IP-literal host-source matching, and the form
-/// redirect chain ends at the provider's authorize URL — on a loopback dev
+/// navigation page hands off to the provider — on a loopback dev
 /// instance the form targets are this app's own endpoints, so the wider
 /// form-action costs nothing there. Only served when the request's
 /// effective host is loopback (see `OriginPolicy::request_host_is_loopback`),

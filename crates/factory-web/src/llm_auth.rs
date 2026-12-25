@@ -10,7 +10,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::{
-    BrowserFlowState, callback_session, error_page, require_admin_form, safe_next, see_other,
+    BrowserFlowState, authorize_handoff, callback_session, error_page, require_admin_form,
+    safe_next,
 };
 use crate::origin::{MaybeConnectInfo, connect_peer};
 
@@ -54,7 +55,7 @@ async fn start_login(
     };
     let next = safe_next(form.next.as_deref());
     match llm_connect::start(&state.api, &context, target, &origin, next).await {
-        Ok(authorization) => see_other(&authorization.authorize_url),
+        Ok(authorization) => authorize_handoff(&authorization.authorize_url),
         Err(err) => error_page(err),
     }
 }

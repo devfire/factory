@@ -397,12 +397,38 @@ pub(crate) async fn callback_session(
         })
 }
 
-/// Sends a zero-JS `<form method="POST">` on to the provider.
-pub(crate) fn see_other(location: &str) -> Response {
-    let Ok(location) = HeaderValue::try_from(location) else {
+/// Sends the browser on to a provider authorize page. A page that
+/// navigates, not a `303`: `form-action 'self'` also covers a form
+/// redirect, so a cross-origin redirect after a connect form can be
+/// blocked on non-loopback hosts (issue #258).
+#[derive(Template)]
+#[template(path = "authorize_handoff.html")]
+struct AuthorizeHandoffTemplate {
+    url: String,
+}
+
+pub(crate) fn authorize_handoff(authorize_url: &str) -> Response {
+    // The URL lands in an `href` and a meta refresh: only http(s) may
+    // navigate there. HTML escaping alone would let a `javascript:` URL
+    // through.
+    let Ok(url) = Url::parse(authorize_url) else {
         return (StatusCode::BAD_GATEWAY, "Invalid authorization URL.").into_response();
     };
-    (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response()
+    if !matches!(url.scheme(), "http" | "https") {
+        return (StatusCode::BAD_GATEWAY, "Invalid authorization URL.").into_response();
+    }
+    match (AuthorizeHandoffTemplate {
+        url: authorize_url.to_owned(),
+    })
+    .render()
+    {
+        Ok(body) => Html(body).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to render the page.",
+        )
+            .into_response(),
+    }
 }
 
 /// `GET /ui/csrf` — returns the active session's synchronizer CSRF token.
@@ -762,6 +788,24 @@ mod tests {
         assert_eq!(safe_next(None), "/ui");
         // Non-ASCII would make `Redirect::to` panic in axum 0.8.
         assert_eq!(safe_next(Some("/ui/runs/caf\u{e9}")), "/ui");
+    }
+
+    #[tokio::test]
+    async fn authorize_handoff_renders_a_navigation_page_not_a_redirect() {
+        let res = authorize_handoff("https://provider.example/authorize?state=abc");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::LOCATION).is_none());
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("href=\"https://provider.example/authorize?state=abc\""));
+    }
+
+    #[test]
+    fn authorize_handoff_rejects_a_non_http_url() {
+        let res = authorize_handoff("javascript:alert(1)");
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[test]

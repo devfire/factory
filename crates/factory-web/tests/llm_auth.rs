@@ -367,6 +367,14 @@ async fn post_form(
     send(router, request).await
 }
 
+/// The authorize URL carried by the navigation page a connect form gets,
+/// with the HTML escaping undone.
+fn handoff_url(body: &str) -> String {
+    let start = body.find("href=\"").expect("handoff link") + 6;
+    let rest = &body[start..];
+    rest[..rest.find('"').expect("handoff link end")].replace("&#38;", "&")
+}
+
 fn state_param(authorize_url: &str) -> String {
     url::Url::parse(authorize_url)
         .unwrap()
@@ -529,16 +537,19 @@ async fn api_started_login_binds_to_the_initiating_user_and_tenant(pool: PgPool)
 async fn llm_connect_callback_flow_and_negotiation(pool: PgPool) {
     let (store, router, alice, private_key) = setup(pool).await;
 
-    // Zero-JS form POST: 303 to the provider authorize URL.
-    let (status, headers, _) = post_form(&router, "/auth/llm/openrouter/connect").await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    let authorize = location(&headers);
+    // Connect form: a navigation page to the provider authorize URL.
+    // A 303 would be a cross-origin redirect after a form submission,
+    // which the strict form-action policy may block (issue #258).
+    let (status, headers, body) = post_form(&router, "/auth/llm/openrouter/connect").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::LOCATION).is_none());
+    let authorize = handoff_url(&body);
     assert!(
         authorize.starts_with("https://openrouter.ai/auth?"),
-        "redirect target: {authorize}"
+        "handoff target: {authorize}"
     );
     assert!(authorize.contains("code_challenge_method=S256"));
-    let state = state_param(authorize);
+    let state = state_param(&authorize);
 
     // Callback completes the flow; sentinel never appears in responses.
     let (status, headers, body) = callback(&router, &state).await;
@@ -571,9 +582,9 @@ async fn llm_connect_callback_flow_and_negotiation(pool: PgPool) {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn llm_callback_after_demotion_persists_nothing(pool: PgPool) {
     let (store, router, alice, _private_key) = setup(pool).await;
-    let (status, headers, _) = post_form(&router, "/auth/llm/openrouter/connect").await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    let state = state_param(location(&headers));
+    let (status, _, body) = post_form(&router, "/auth/llm/openrouter/connect").await;
+    assert_eq!(status, StatusCode::OK);
+    let state = state_param(&handoff_url(&body));
 
     sqlx::query(
         "UPDATE tenant_memberships SET role = 'member' WHERE tenant_id = $1 AND user_id = $2",

@@ -620,9 +620,17 @@ async fn req(
     )
 }
 
-fn state_param(headers: &axum::http::HeaderMap) -> String {
-    let location = headers.get(header::LOCATION).unwrap().to_str().unwrap();
-    Url::parse(location)
+/// The authorize URL carried by the navigation page a connect form gets,
+/// with the HTML escaping undone.
+fn handoff_url(body: &str) -> String {
+    let start = body.find("href=\"").expect("handoff link") + 6;
+    let rest = &body[start..];
+    rest[..rest.find('"').expect("handoff link end")].replace("&#38;", "&")
+}
+
+fn state_param(body: &str) -> String {
+    let location = handoff_url(body);
+    Url::parse(&location)
         .unwrap()
         .query_pairs()
         .find(|(name, _)| name == "state")
@@ -700,8 +708,11 @@ async fn pkce_flow_csrf_state_admin_and_sealed_bundle() {
     )
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
-    // Happy connect: 303 to authorize, no scope param (send_scopes=false), PKCE S256.
-    let (st, headers, _) = req(
+    // Happy connect: a navigation page to authorize, no scope param
+    // (send_scopes=false), PKCE S256. A 303 would be a cross-origin
+    // redirect after a form submission, which the strict form-action
+    // policy may block (issue #258).
+    let (st, headers, body) = req(
         &router,
         "POST",
         &uri,
@@ -709,18 +720,14 @@ async fn pkce_flow_csrf_state_admin_and_sealed_bundle() {
         Some(format!("csrf_token={}", csrf())),
     )
     .await;
-    assert_eq!(st, StatusCode::SEE_OTHER);
-    let loc = headers
-        .get(header::LOCATION)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    assert_eq!(st, StatusCode::OK);
+    assert!(headers.get(header::LOCATION).is_none());
+    let loc = handoff_url(&body);
     assert!(loc.starts_with("https://auth.example/authorize?"), "{loc}");
     assert!(loc.contains("code_challenge_method=S256"), "{loc}");
     assert!(!loc.contains("scope="), "scope must be omitted: {loc}");
     assert!(!loc.contains(PROFILE_SECRET), "{loc}");
-    let state = state_param(&headers);
+    let state = state_param(&body);
     // A state this session never started.
     let (st, _, _) = req(
         &router,
@@ -786,7 +793,7 @@ async fn callback_after_reconfiguration_or_demotion_persists_nothing() {
         (false, StatusCode::CONFLICT),
         (true, StatusCode::BAD_REQUEST),
     ] {
-        let (st, headers, _) = req(
+        let (st, _, body) = req(
             &router,
             "POST",
             &uri,
@@ -794,8 +801,8 @@ async fn callback_after_reconfiguration_or_demotion_persists_nothing() {
             Some(format!("csrf_token={}", csrf())),
         )
         .await;
-        assert_eq!(st, StatusCode::SEE_OTHER);
-        let state = state_param(&headers);
+        assert_eq!(st, StatusCode::OK);
+        let state = state_param(&body);
         if demoted {
             s.fake.admins.lock().unwrap().remove(&s.ctx.user_id);
         } else {

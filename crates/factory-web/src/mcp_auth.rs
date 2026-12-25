@@ -9,7 +9,9 @@ use factory_api::mcp_connect;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::{BrowserFlowState, callback_session, error_page, require_admin_form, see_other};
+use crate::auth::{
+    BrowserFlowState, authorize_handoff, callback_session, error_page, require_admin_form,
+};
 use crate::origin::{MaybeConnectInfo, connect_peer};
 
 #[derive(Debug, Deserialize)]
@@ -54,7 +56,7 @@ pub async fn connect(
         return no_callback_url();
     };
     match mcp_connect::start(&state.api, &context, id, &origin).await {
-        Ok(authorization) => see_other(&authorization.authorize_url),
+        Ok(authorization) => authorize_handoff(&authorization.authorize_url),
         Err(err) => error_page(err),
     }
 }
