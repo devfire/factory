@@ -425,6 +425,13 @@ cargo test -p factory-api --test conformance_coverage -- --ignored
   `ui_route` for browser pages in `factory-web`. `clippy.toml` bans the raw
   router methods.
 
+# Tips
+To update a workflow via docker
+```bash
+docker compose exec -T factory factory workflow update plan-review-implement \
+  --file /dev/stdin --expected-revision 1 < examples/plan-review-implement.yaml
+```
+
 # More
 
 - Example workflows: [`examples/`](examples/)
