@@ -169,19 +169,6 @@ impl McpAdminStore for FakeMcp {
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
             .cloned())
     }
-    async fn get_mcp_server_by_name(
-        &self,
-        auth: &AuthContext,
-        name: &str,
-    ) -> Result<Option<McpServerRecord>, StoreError> {
-        Ok(self
-            .servers
-            .lock()
-            .unwrap()
-            .values()
-            .find(|r| r.name.as_str() == name && r.tenant_id == auth.tenant_id)
-            .cloned())
-    }
     async fn list_mcp_servers(
         &self,
         auth: &AuthContext,

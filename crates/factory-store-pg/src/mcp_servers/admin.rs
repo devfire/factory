@@ -86,22 +86,6 @@ impl McpAdminStore for PgStore {
         row.map(McpServerRow::into_record).transpose()
     }
 
-    async fn get_mcp_server_by_name(
-        &self,
-        auth: &AuthContext,
-        name: &str,
-    ) -> Result<Option<McpServerRecord>, StoreError> {
-        let row = sqlx::query_as::<_, McpServerRow>(&format!(
-            "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND name=$2"
-        ))
-        .bind(auth.tenant_id)
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        row.map(McpServerRow::into_record).transpose()
-    }
-
     async fn list_mcp_servers(
         &self,
         auth: &AuthContext,

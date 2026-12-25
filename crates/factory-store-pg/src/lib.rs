@@ -32,12 +32,12 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{
-    ApprovalId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RevisionId, RunId,
-    Sha256Hex, TaskId, WorkerId, WorkflowId,
+    ApprovalId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RunId, Sha256Hex,
+    TaskId, WorkerId, WorkflowId,
 };
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ClaimedTask, CostUsd, CreateRunRequest, IdempotentOutcome,
-    RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, RunControlStore,
@@ -234,14 +234,6 @@ impl RunQueryStore for PgStore {
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
         self.list_recent_events_impl(auth, run_id, limit).await
-    }
-
-    async fn get_revision(
-        &self,
-        auth: &AuthContext,
-        revision_id: RevisionId,
-    ) -> Result<WorkspaceRevision, StoreError> {
-        self.get_revision_impl(auth, revision_id).await
     }
 }
 

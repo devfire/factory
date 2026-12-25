@@ -19,24 +19,12 @@ pub fn validate_mcp_server_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Alias matching the naming used for other DSL name validators.
-#[must_use]
-pub fn is_valid_mcp_server_name(s: &str) -> bool {
-    validate_mcp_server_name(s)
-}
-
 /// Returns whether `s` is a valid MCP tool name: non-empty, at most
 /// [`MAX_MCP_TOOL_NAME_LEN`] bytes, all bytes ASCII graphic (no controls,
 /// spaces, DEL, or non-ASCII).
 #[must_use]
 pub fn valid_mcp_tool_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_MCP_TOOL_NAME_LEN && s.bytes().all(|b| b.is_ascii_graphic())
-}
-
-/// Alias matching the naming used for other DSL name validators.
-#[must_use]
-pub fn is_valid_mcp_tool_name(s: &str) -> bool {
-    valid_mcp_tool_name(s)
 }
 
 /// Detailed `omp_yolo` MCP server reference: server name plus an optional

@@ -326,10 +326,8 @@ impl CredentialSource for BedrockFederatedSource {
             )));
         }
         let federated = parse_assume_role_xml(&xml, config.region.clone(), &conn.id.to_string())?;
-        let expires_at = Some(federated.expires_at);
         Ok(ResolvedCredential {
             material: CredentialMaterial::Federated(federated),
-            expires_at,
         })
     }
 }

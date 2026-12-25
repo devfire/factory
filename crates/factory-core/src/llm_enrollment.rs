@@ -131,13 +131,6 @@ impl MintedCredential {
         self.secret.expose_secret()
     }
 
-    /// Consumes the credential and hands the plaintext to the sealer; the
-    /// `SecretString` wrapper zeroizes its buffer on drop.
-    #[must_use]
-    pub fn into_expose(self) -> SecretString {
-        self.secret
-    }
-
     /// Seals the minted secret under `sealer` with row-bound `aad`,
     /// consuming (and zeroizing) the plaintext wrapper.
     ///
@@ -275,14 +268,12 @@ impl std::fmt::Debug for CredentialMaterial {
 #[derive(Clone)]
 pub struct ResolvedCredential {
     pub material: CredentialMaterial,
-    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for ResolvedCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedCredential")
             .field("material", &self.material)
-            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
@@ -355,7 +346,6 @@ impl CredentialSource for StoredSecretCredentialSource {
         })?;
         Ok(ResolvedCredential {
             material: CredentialMaterial::ApiKey(SecretString::from(secret)),
-            expires_at: conn.provider_expires_at,
         })
     }
 }
@@ -446,7 +436,6 @@ mod tests {
     fn credential_material_debug_redacts_secrets() {
         let api_key = ResolvedCredential {
             material: CredentialMaterial::ApiKey(SecretString::from("sk-super-secret-value")),
-            expires_at: None,
         };
         let api_debug = format!("{api_key:?}");
         assert!(!api_debug.contains("sk-super-secret-value"), "{api_debug}");
@@ -460,7 +449,6 @@ mod tests {
                 region: crate::llm_bedrock::AwsRegion::parse("us-east-1").unwrap(),
                 expires_at: Utc::now(),
             }),
-            expires_at: None,
         };
         let fed_debug = format!("{fed:?}");
         assert!(!fed_debug.contains("aws-secret-access-key"), "{fed_debug}");

@@ -314,36 +314,6 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<Vec<LlmProviderBinding>, StoreError>;
 
-    /// Validates inline-run `llm_provider_ids` against the actor's tenant:
-    /// every id exists, is enabled, and kinds are unique. Returns the
-    /// resolved `(id, kind)` pairs in input order.
-    ///
-    /// # Errors
-    /// [`StoreError::LlmProviderNotFound`] for absent/cross-tenant/disabled
-    /// ids; [`StoreError::LlmProviderConflict`] for duplicate kinds.
-    async fn validate_run_llm_providers(
-        &self,
-        auth: &AuthContext,
-        llm_provider_ids: &[Uuid],
-    ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError>;
-
-    /// Records validated inline-run connections. Called inside run creation
-    /// by the PG store; the trait default wires the API-handler path.
-    async fn attach_run_llm_providers(
-        &self,
-        auth: &AuthContext,
-        run_id: Uuid,
-        llm_provider_ids: &[Uuid],
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
-
-    /// Connections snapshotted onto a run (execution resolution, Phase 2).
-    async fn list_run_llm_providers(
-        &self,
-        auth: &AuthContext,
-        run_id: Uuid,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError>;
-
     /// Execution-plane load for the worker (issue #52 Phase 2): full rows
     /// (including ciphertext) from the run's creation-time snapshot;
     /// only legacy pre-snapshot saved-workflow runs

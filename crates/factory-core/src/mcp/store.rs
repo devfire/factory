@@ -41,15 +41,6 @@ pub struct McpServerPatch {
     pub enabled: Option<bool>,
 }
 
-impl McpServerPatch {
-    #[must_use]
-    pub fn resets_oauth(&self) -> bool {
-        self.endpoint_url.is_some()
-            || self.transport.is_some()
-            || self.oauth_client_profile.is_some()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct NewMcpOAuthRequest {
     pub state_sha256: String,
@@ -106,11 +97,6 @@ pub trait McpAdminStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         id: McpServerId,
-    ) -> Result<Option<McpServerRecord>, StoreError>;
-    async fn get_mcp_server_by_name(
-        &self,
-        auth: &AuthContext,
-        name: &str,
     ) -> Result<Option<McpServerRecord>, StoreError>;
     async fn list_mcp_servers(
         &self,
@@ -278,27 +264,5 @@ mod tests {
             oauth_config_generation: 0,
         };
         assert!(!format!("{consumed:?}").contains("canary-verifier"));
-    }
-
-    #[test]
-    fn scopes_only_patch_does_not_reset_oauth() {
-        let patch = McpServerPatch {
-            name: None,
-            endpoint_url: None,
-            transport: None,
-            oauth_client_profile: None,
-            oauth_scopes: Some(Some("read".to_owned())),
-            enabled: None,
-        };
-        assert!(!patch.resets_oauth());
-        let patch = McpServerPatch {
-            name: None,
-            endpoint_url: None,
-            transport: Some(McpTransport::Sse),
-            oauth_client_profile: None,
-            oauth_scopes: None,
-            enabled: None,
-        };
-        assert!(patch.resets_oauth());
     }
 }

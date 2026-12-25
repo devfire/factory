@@ -359,38 +359,8 @@ impl PgStore {
             .collect()
     }
 
-    pub(crate) async fn validate_run_llm_providers_impl(
-        &self,
-        auth: &AuthContext,
-        llm_provider_ids: &[Uuid],
-    ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
-        self.validate_conn_ids(auth.tenant_id, llm_provider_ids)
-            .await
-    }
-
     /// Shared validation (also used inside the run-creation transaction):
     /// every id exists in-tenant and is enabled; kinds unique.
-    pub(crate) async fn validate_conn_ids(
-        &self,
-        tenant_id: Uuid,
-        llm_provider_ids: &[Uuid],
-    ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
-        check_id_count(llm_provider_ids)?;
-        if llm_provider_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = sqlx::query_as::<_, KindRow>(
-            "SELECT id, kind, enabled FROM llm_providers \
-             WHERE tenant_id = $1 AND id = ANY($2)",
-        )
-        .bind(tenant_id)
-        .bind(llm_provider_ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        validate_conn_rows(llm_provider_ids, rows)
-    }
-
     /// Transactional variant used inside the idempotent run-creation
     /// transaction (after the replay lookup, so a deleted/disabled
     /// provider cannot break idempotent retries). `FOR SHARE` holds the
@@ -417,33 +387,6 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         validate_conn_rows(llm_provider_ids, rows)
-    }
-
-    pub(crate) async fn attach_run_llm_providers_impl(
-        &self,
-        auth: &AuthContext,
-        run_id: Uuid,
-        llm_provider_ids: &[Uuid],
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let validated = self
-            .validate_conn_ids_tx(&mut tx, auth.tenant_id, llm_provider_ids)
-            .await?;
-        self.insert_run_llm_providers_tx(&mut tx, auth.tenant_id, run_id, &validated, now)
-            .await?;
-        // This attach is the run's snapshot: mark it so execution never
-        // falls back to a workflow's live bindings afterwards (issue #83).
-        sqlx::query(
-            "UPDATE workflow_runs SET llm_providers_snapshotted = true \
-             WHERE tenant_id = $1 AND id = $2",
-        )
-        .bind(auth.tenant_id)
-        .bind(run_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        tx.commit().await.map_err(map_sqlx_err)
     }
 
     /// Inserts pre-validated `run_llm_providers` rows into an existing
@@ -524,13 +467,5 @@ impl PgStore {
         rows.into_iter()
             .map(ConnectionRow::into_connection)
             .collect()
-    }
-
-    pub(crate) async fn list_run_llm_providers_impl(
-        &self,
-        auth: &AuthContext,
-        run_id: Uuid,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
-        fetch_run_connections(&self.pool, auth.tenant_id, run_id).await
     }
 }

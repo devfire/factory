@@ -93,19 +93,6 @@ impl McpAdminStore for FakeMcp {
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
             .cloned())
     }
-    async fn get_mcp_server_by_name(
-        &self,
-        auth: &AuthContext,
-        name: &str,
-    ) -> Result<Option<McpServerRecord>, StoreError> {
-        Ok(self
-            .servers
-            .lock()
-            .unwrap()
-            .values()
-            .find(|r| r.name.as_str() == name && r.tenant_id == auth.tenant_id)
-            .cloned())
-    }
     async fn list_mcp_servers(
         &self,
         auth: &AuthContext,
@@ -126,12 +113,22 @@ impl McpAdminStore for FakeMcp {
         patch: &McpServerPatch,
         _now: DateTime<Utc>,
     ) -> Result<McpServerRecord, StoreError> {
-        *self.last_patch_resets.lock().unwrap() = Some(patch.resets_oauth());
         let mut g = self.servers.lock().unwrap();
         let r = g
             .values_mut()
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
             .ok_or(StoreError::McpServerNotFound(id.0))?;
+        // Mirror the real store: OAuth resets only on an actual change.
+        let resets = patch
+            .endpoint_url
+            .as_ref()
+            .is_some_and(|v| v != &r.endpoint_url)
+            || patch.transport.is_some_and(|v| v != r.transport)
+            || patch
+                .oauth_client_profile
+                .as_ref()
+                .is_some_and(|v| v != &r.oauth_client_profile);
+        *self.last_patch_resets.lock().unwrap() = Some(resets);
         if let Some(v) = &patch.name {
             r.name = v.clone();
         }

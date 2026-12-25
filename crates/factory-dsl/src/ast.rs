@@ -4,8 +4,7 @@ use std::num::NonZeroUsize;
 
 pub use crate::mcp::{
     MAX_MCP_SERVER_NAME_LEN, MAX_MCP_TOOL_NAME_LEN, McpServerRef, McpServerStepConfig,
-    is_valid_mcp_server_name, is_valid_mcp_tool_name, valid_mcp_tool_name,
-    validate_mcp_server_name,
+    valid_mcp_tool_name, validate_mcp_server_name,
 };
 
 /// Current supported workflow DSL schema version.

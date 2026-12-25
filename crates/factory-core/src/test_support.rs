@@ -1,13 +1,12 @@
 use crate::error::StoreError;
 use crate::identity::AuthContext;
 use crate::ids::{
-    ArtifactId, AttemptId, ExternalExecutionId, LeaseEpoch, RevisionId, RunId, Sha256Hex,
-    StateName, TaskId, WorkerId,
+    ArtifactId, AttemptId, ExternalExecutionId, LeaseEpoch, RunId, Sha256Hex, StateName, TaskId,
+    WorkerId,
 };
 use crate::model::{
     ApprovalRequest, Artifact, ArtifactSummary, ClaimedTask, CostUsd, IdempotencyPolicy, RunEvent,
     RunLimits, RunStatus, RunSummary, TaskAttempt, TaskStatus, WorkflowRun, WorkflowTask,
-    WorkspaceRevision,
 };
 use crate::ports::{
     ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest,
@@ -168,11 +167,6 @@ define_stub_trait! {
             limit: u32,
         ) -> Result<Vec<RunEvent>, StoreError>;
 
-        async fn get_revision(
-            &self,
-            auth: &AuthContext,
-            revision_id: RevisionId,
-        ) -> Result<WorkspaceRevision, StoreError>;
     }
 }
 
@@ -270,11 +264,6 @@ define_stub_trait! {
             artifact_id: ArtifactId,
         ) -> Result<Artifact, StoreError>;
 
-        async fn list_artifacts(
-            &self,
-            auth: &AuthContext,
-            run_id: RunId,
-        ) -> Result<Vec<Artifact>, StoreError>;
 
         async fn list_artifact_summaries(
             &self,

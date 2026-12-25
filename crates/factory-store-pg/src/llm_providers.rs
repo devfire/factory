@@ -404,34 +404,6 @@ impl LlmProviderStore for PgStore {
             .await
     }
 
-    async fn validate_run_llm_providers(
-        &self,
-        auth: &AuthContext,
-        llm_provider_ids: &[Uuid],
-    ) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
-        self.validate_run_llm_providers_impl(auth, llm_provider_ids)
-            .await
-    }
-
-    async fn attach_run_llm_providers(
-        &self,
-        auth: &AuthContext,
-        run_id: Uuid,
-        llm_provider_ids: &[Uuid],
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        self.attach_run_llm_providers_impl(auth, run_id, llm_provider_ids, now)
-            .await
-    }
-
-    async fn list_run_llm_providers(
-        &self,
-        auth: &AuthContext,
-        run_id: Uuid,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
-        self.list_run_llm_providers_impl(auth, run_id).await
-    }
-
     async fn load_execution_connections(
         &self,
         tenant_id: Uuid,

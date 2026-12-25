@@ -1,16 +1,12 @@
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{RevisionId, RunId, Sha256Hex, TaskId};
-use factory_core::model::{
-    ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
-};
+use factory_core::ids::{RunId, Sha256Hex, TaskId};
+use factory_core::model::{ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask};
 use factory_core::ports::{MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY};
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
-use crate::mapping::{
-    ApprovalRow, EventRow, RevisionRow, RunRow, RunSummaryRow, TaskRow, run_summary_query,
-};
+use crate::mapping::{ApprovalRow, EventRow, RunRow, RunSummaryRow, TaskRow, run_summary_query};
 
 impl PgStore {
     pub(crate) async fn get_run_impl(
@@ -207,26 +203,5 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         Ok(rows.into_iter().rev().map(EventRow::into_domain).collect())
-    }
-
-    pub(crate) async fn get_revision_impl(
-        &self,
-        auth: &AuthContext,
-        revision_id: RevisionId,
-    ) -> Result<WorkspaceRevision, StoreError> {
-        let row = sqlx::query_as::<_, RevisionRow>(
-            "SELECT v.* FROM workspace_revisions v \
-             JOIN workflow_runs r ON r.id = v.run_id \
-             WHERE v.id = $1 AND r.tenant_id = $2",
-        )
-        .bind(revision_id.as_uuid())
-        .bind(auth.tenant_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?
-        .ok_or_else(|| StoreError::InvalidTransition {
-            reason: format!("revision {revision_id} not found"),
-        })?;
-        row.into_domain()
     }
 }

@@ -9,10 +9,10 @@ use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind,
 };
 use factory_core::identity_memory::InMemoryIdentityStore;
-use factory_core::ids::{ApprovalId, ArtifactId, IdempotencyKey, RevisionId, RunId, Sha256Hex};
+use factory_core::ids::{ApprovalId, ArtifactId, IdempotencyKey, RunId, Sha256Hex};
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, CreateRunRequest,
-    IdempotentOutcome, RunEvent, RunSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    IdempotentOutcome, RunEvent, RunSummary, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
     ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
@@ -166,14 +166,6 @@ impl RunQueryStore for FixtureStore {
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(events.split_off(events.len().saturating_sub(limit)))
     }
-
-    async fn get_revision(
-        &self,
-        _: &AuthContext,
-        _: RevisionId,
-    ) -> Result<WorkspaceRevision, StoreError> {
-        Err(StoreError::RunNotFound(self.run.id))
-    }
 }
 
 #[async_trait]
@@ -197,18 +189,6 @@ impl ArtifactStore for FixtureStore {
         } else {
             Err(StoreError::ArtifactNotFound(artifact_id))
         }
-    }
-    async fn list_artifacts(
-        &self,
-        auth: &AuthContext,
-        run_id: RunId,
-    ) -> Result<Vec<Artifact>, StoreError> {
-        self.check_tenant(auth)?;
-        Ok(if run_id == self.run.id {
-            vec![self.artifact.clone()]
-        } else {
-            Vec::new()
-        })
     }
     async fn list_artifact_summaries(
         &self,

@@ -260,19 +260,20 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::StaleLease { .. }));
-    assert!(
+    assert_eq!(
         store
-            .list_artifacts(&auth, run.id)
+            .list_artifact_summaries(&auth, run.id)
             .await
             .unwrap()
-            .is_empty()
+            .len(),
+        0
     );
 
     // Reclaimed retry completes atomically with exactly one artifact per
     // logical path: the collected plan.md plus the offloaded omp stdout
     // transcript (logs/<state>-<task>-stdout.jsonl, see prepare_task_output).
     assert!(worker.step_once(CancellationToken::new()).await.unwrap());
-    let artifacts = store.list_artifacts(&auth, run.id).await.unwrap();
+    let artifacts = store.list_artifact_summaries(&auth, run.id).await.unwrap();
     assert_eq!(artifacts.len(), 2);
     let mut paths: Vec<String> = artifacts.iter().map(|a| a.logical_path.as_str()).collect();
     paths.sort_unstable();

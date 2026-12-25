@@ -18,12 +18,12 @@ use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
 use factory_core::identity_memory::InMemoryIdentityStore;
-use factory_core::ids::{ApprovalId, IdempotencyKey, RevisionId, RunId, Sha256Hex, WorkflowId};
+use factory_core::ids::{ApprovalId, IdempotencyKey, RunId, Sha256Hex, WorkflowId};
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, CostUsd, CreateRunRequest, CreateWorkflowRequest,
     CreateWorkflowRevisionRequest, IdempotentOutcome, RunEvent, RunLimits, RunStatus, RunSummary,
     UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
-    WorkflowRevisionSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
+    WorkflowRevisionSummary, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{Clock, RunControlStore, RunQueryStore, WorkflowStore};
 use tokio_stream::StreamExt;
@@ -215,14 +215,6 @@ impl RunQueryStore for FakeStore {
         _: RunId,
         _: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
-        unimplemented!()
-    }
-
-    async fn get_revision(
-        &self,
-        _: &AuthContext,
-        _: RevisionId,
-    ) -> Result<WorkspaceRevision, StoreError> {
         unimplemented!()
     }
 }

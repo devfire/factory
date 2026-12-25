@@ -308,7 +308,10 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let run_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
-    let attached = store.list_run_llm_providers(&alice, run_id).await.unwrap();
+    let attached = store
+        .load_execution_connections(alice.tenant_id, None, run_id)
+        .await
+        .unwrap();
     assert_eq!(attached.len(), 1);
     assert_eq!(attached[0].id, conn_id);
 

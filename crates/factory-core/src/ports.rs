@@ -103,9 +103,7 @@ pub trait ArtifactStore: Send + Sync + 'static {
             .unwrap_or(usize::MAX)
             .min(artifact.body.len());
         let end = start
-            .saturating_add(
-                usize::try_from(limit.unwrap_or(total_bytes)).unwrap_or(usize::MAX),
-            )
+            .saturating_add(usize::try_from(limit.unwrap_or(total_bytes)).unwrap_or(usize::MAX))
             .min(artifact.body.len());
         Ok(ArtifactSlice {
             run_id: artifact.run_id,
@@ -116,11 +114,6 @@ pub trait ArtifactStore: Send + Sync + 'static {
             body: artifact.body.get(start..end).unwrap_or_default().to_vec(),
         })
     }
-    async fn list_artifacts(
-        &self,
-        auth: &AuthContext,
-        run_id: RunId,
-    ) -> Result<Vec<Artifact>, StoreError>;
     /// Lists artifact metadata for a run without loading binary payloads,
     /// in ascending chronological order (`created_at`, then `id`).
     /// Consumers that take the latest artifact for a path rely on this

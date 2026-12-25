@@ -2,10 +2,10 @@
 
 use crate::error::StoreError;
 use crate::identity::AuthContext;
-use crate::ids::{ApprovalId, IdempotencyKey, RevisionId, RunId, Sha256Hex, TaskId, WorkflowId};
+use crate::ids::{ApprovalId, IdempotencyKey, RunId, Sha256Hex, TaskId, WorkflowId};
 use crate::model::{
     ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary,
-    WorkflowRun, WorkflowTask, WorkspaceRevision,
+    WorkflowRun, WorkflowTask,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -177,11 +177,4 @@ pub trait RunQueryStore: Send + Sync + 'static {
         run_id: RunId,
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError>;
-
-    /// Fetches a workspace revision owned by a run in `auth.tenant_id`.
-    async fn get_revision(
-        &self,
-        auth: &AuthContext,
-        revision_id: RevisionId,
-    ) -> Result<WorkspaceRevision, StoreError>;
 }

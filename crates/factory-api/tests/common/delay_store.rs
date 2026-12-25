@@ -5,10 +5,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{RevisionId, RunId, Sha256Hex};
-use factory_core::model::{
-    ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
-};
+use factory_core::ids::{RunId, Sha256Hex};
+use factory_core::model::{ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask};
 use factory_core::ports::RunQueryStore;
 use factory_store_pg::PgStore;
 use tokio::sync::Notify;
@@ -101,13 +99,5 @@ impl RunQueryStore for DelayStore {
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError> {
         self.inner.list_recent_events(auth, run_id, limit).await
-    }
-
-    async fn get_revision(
-        &self,
-        auth: &AuthContext,
-        revision_id: RevisionId,
-    ) -> Result<WorkspaceRevision, StoreError> {
-        self.inner.get_revision(auth, revision_id).await
     }
 }

@@ -156,26 +156,6 @@ impl ArtifactStore for PgStore {
         row.into_domain()
     }
 
-    async fn list_artifacts(
-        &self,
-        auth: &AuthContext,
-        run_id: RunId,
-    ) -> Result<Vec<Artifact>, StoreError> {
-        let rows = sqlx::query_as::<_, ArtifactRow>(
-            "SELECT a.* FROM artifacts a \
-             JOIN workflow_runs r ON r.id = a.run_id \
-             WHERE a.run_id = $1 AND r.tenant_id = $2 \
-             ORDER BY a.created_at ASC, a.id ASC",
-        )
-        .bind(run_id.as_uuid())
-        .bind(auth.tenant_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        rows.into_iter().map(ArtifactRow::into_domain).collect()
-    }
-
     async fn list_artifact_summaries(
         &self,
         auth: &AuthContext,

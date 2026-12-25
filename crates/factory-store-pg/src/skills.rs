@@ -53,15 +53,14 @@ async fn upsert_blob_tx(
 ) -> Result<Uuid, StoreError> {
     let sha = Sha256Hex::digest_bytes(content.as_bytes());
     sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO skill_blobs (id, tenant_id, sha256, content, created_at) \
-         VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO skill_blobs (id, tenant_id, sha256, created_at) \
+         VALUES ($1, $2, $3, $4) \
          ON CONFLICT (tenant_id, sha256) \
          DO UPDATE SET created_at = skill_blobs.created_at RETURNING id",
     )
     .bind(Uuid::new_v4())
     .bind(tenant_id)
     .bind(sha.as_str())
-    .bind(content)
     .bind(now)
     .fetch_one(&mut **tx)
     .await
