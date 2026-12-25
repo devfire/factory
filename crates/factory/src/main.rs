@@ -1,20 +1,29 @@
 mod api_args;
+// These modules print only locally generated text (static messages, UUIDs,
+// locally minted keys), never server data; that goes through `print_json`.
+#[allow(clippy::print_stdout)]
 mod client_cmds;
 mod credentials;
 mod git_args;
+#[allow(clippy::print_stdout)]
 mod identity_cmds;
 mod intake_cmds;
 mod llm_cmds;
+#[allow(clippy::print_stdout)]
 mod login;
 mod mcp_cmds;
+#[allow(clippy::print_stdout)]
 mod ops;
 mod repo_cmds;
 mod run_cmds;
 mod sandbox_args;
 mod schedule_cmds;
 mod secret_input;
+#[allow(clippy::print_stdout)]
 mod skill_cmds;
+#[allow(clippy::print_stdout)]
 mod terminal;
+#[allow(clippy::print_stdout)]
 mod workflow_cmds;
 
 use anyhow::Result;

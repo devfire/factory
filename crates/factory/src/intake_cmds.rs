@@ -10,7 +10,8 @@ use factory_api::dto::{
 use uuid::Uuid;
 
 use crate::api_args::ApiClientArgs;
-use crate::client_cmds::build_client;
+use crate::client_cmds::{build_client, print_json};
+use crate::terminal::print_untrusted;
 use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -185,7 +186,7 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
                 })
                 .await
                 .context("failed to enqueue work item")?;
-            println!("{}", serde_json::to_string_pretty(&item)?);
+            print_json(&item)?;
         }
         WorkItemCommand::List {
             status,
@@ -202,14 +203,14 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
                 })
                 .await
                 .context("failed to list work items")?;
-            println!("{}", serde_json::to_string_pretty(&list)?);
+            print_json(&list)?;
         }
         WorkItemCommand::Get { id } => {
             let item = client
                 .get_work_item(id)
                 .await
                 .context("failed to get work item")?;
-            println!("{}", serde_json::to_string_pretty(&item)?);
+            print_json(&item)?;
         }
         WorkItemCommand::Priority { id, priority } => {
             let item = client
@@ -221,21 +222,21 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
                 )
                 .await
                 .context("failed to update work item priority")?;
-            println!("{}", serde_json::to_string_pretty(&item)?);
+            print_json(&item)?;
         }
         WorkItemCommand::Cancel { id } => {
             let item = client
                 .cancel_work_item(id)
                 .await
                 .context("failed to cancel work item")?;
-            println!("{}", serde_json::to_string_pretty(&item)?);
+            print_json(&item)?;
         }
         WorkItemCommand::Retry { id } => {
             let item = client
                 .retry_work_item(id)
                 .await
                 .context("failed to retry work item")?;
-            println!("{}", serde_json::to_string_pretty(&item)?);
+            print_json(&item)?;
         }
     }
     Ok(())
@@ -279,21 +280,21 @@ pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleComm
                 })
                 .await
                 .context("failed to create intake rule")?;
-            println!("{}", serde_json::to_string_pretty(&rule)?);
+            print_json(&rule)?;
         }
         IntakeRuleCommand::List { repository, limit } => {
             let list = client
                 .list_intake_rules(repository, limit)
                 .await
                 .context("failed to list intake rules")?;
-            println!("{}", serde_json::to_string_pretty(&list)?);
+            print_json(&list)?;
         }
         IntakeRuleCommand::Get { id } => {
             let rule = client
                 .get_intake_rule(id)
                 .await
                 .context("failed to get intake rule")?;
-            println!("{}", serde_json::to_string_pretty(&rule)?);
+            print_json(&rule)?;
         }
         IntakeRuleCommand::SetEnabled { id, enabled } => {
             let rule = client
@@ -306,14 +307,14 @@ pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleComm
                 )
                 .await
                 .context("failed to update intake rule")?;
-            println!("{}", serde_json::to_string_pretty(&rule)?);
+            print_json(&rule)?;
         }
         IntakeRuleCommand::Delete { id } => {
             client
                 .delete_intake_rule(id)
                 .await
                 .context("failed to archive intake rule")?;
-            println!("archived intake rule {id}");
+            print_untrusted(&format!("archived intake rule {id}\n"));
         }
     }
     Ok(())

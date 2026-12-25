@@ -36,6 +36,11 @@ fn_params_excessive_bools = "warn"
 cast_possible_truncation = "warn"
 # nursery group
 fallible_impl_from = "warn"
+# CLI output: text from the server must go through `print_untrusted`/`
+# `print_json` (crates/factory/src/terminal.rs), never raw `println!`, so
+# untrusted content cannot drive the terminal. Modules that print only
+# locally generated text opt out with `#[allow(clippy::print_stdout)]`.
+print_stdout = "deny"
 
 [workspace.dependencies]
 ammonia = "4"

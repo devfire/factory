@@ -8,8 +8,9 @@ use factory_api::dto::{
 use uuid::Uuid;
 
 use crate::api_args::ApiClientArgs;
-use crate::client_cmds::build_client;
+use crate::client_cmds::{build_client, print_json};
 use crate::intake_cmds::CliPriority;
+use crate::terminal::print_untrusted;
 use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -77,7 +78,7 @@ pub(crate) enum ScheduleCommand {
 
 pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) -> Result<()> {
     let client = build_client(api)?;
-    let output = match command {
+    match command {
         ScheduleCommand::Create {
             repository,
             name,
@@ -114,21 +115,21 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
                 .create_schedule(&request)
                 .await
                 .context("failed to create schedule")?;
-            serde_json::to_string_pretty(&schedule)?
+            print_json(&schedule)?;
         }
         ScheduleCommand::List { repository, limit } => {
             let list = client
                 .list_schedules(repository, limit)
                 .await
                 .context("failed to list schedules")?;
-            serde_json::to_string_pretty(&list)?
+            print_json(&list)?;
         }
         ScheduleCommand::Get { id } => {
             let schedule = client
                 .get_schedule(id)
                 .await
                 .context("failed to get schedule")?;
-            serde_json::to_string_pretty(&schedule)?
+            print_json(&schedule)?;
         }
         ScheduleCommand::Update {
             id,
@@ -152,16 +153,15 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
                 .update_schedule(id, &request)
                 .await
                 .context("failed to update schedule")?;
-            serde_json::to_string_pretty(&schedule)?
+            print_json(&schedule)?;
         }
         ScheduleCommand::Delete { id } => {
             client
                 .delete_schedule(id)
                 .await
                 .context("failed to delete schedule")?;
-            format!("deleted schedule {id}")
+            print_untrusted(&format!("deleted schedule {id}\n"));
         }
-    };
-    println!("{output}");
+    }
     Ok(())
 }
