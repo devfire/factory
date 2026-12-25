@@ -129,6 +129,27 @@ pub(crate) async fn validate_workflow_ref_tx(
     }
 }
 
+/// Validates the workflow reference carried by a patch update.
+///
+/// Shared by intake rules and schedules so the two cannot diverge:
+/// disabling must work even when the workflow has since been archived,
+/// so the reference is only required to be active when the patch
+/// (re-)enables the entity or names a workflow.
+pub(crate) async fn validate_workflow_ref_for_patch_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    workflow_id: WorkflowId,
+    was_enabled: bool,
+    now_enabled: bool,
+    workflow_named_in_patch: bool,
+) -> Result<(), StoreError> {
+    if (now_enabled && !was_enabled) || workflow_named_in_patch {
+        validate_workflow_ref_tx(tx, tenant_id, workflow_id).await
+    } else {
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl IntakeRuleStore for PgStore {
     async fn create_intake_rule(
@@ -288,7 +309,15 @@ impl IntakeRuleStore for PgStore {
             .clone()
             .unwrap_or(current.triage_config_json);
 
-        validate_workflow_ref_tx(&mut tx, auth.tenant_id, workflow_id).await?;
+        validate_workflow_ref_for_patch_tx(
+            &mut tx,
+            auth.tenant_id,
+            workflow_id,
+            current.enabled,
+            enabled,
+            patch.workflow_id.is_some(),
+        )
+        .await?;
 
         let updated = sqlx::query_as::<_, IntakeRuleRow>(&format!(
             "UPDATE intake_rules \

@@ -14,7 +14,10 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
-use crate::intake::rules::{encode_json, is_unique_violation, validate_workflow_ref_tx};
+use crate::intake::rules::{
+    encode_json, is_unique_violation, validate_workflow_ref_for_patch_tx,
+    validate_workflow_ref_tx,
+};
 use crate::intake::schedule_rows::{SCHEDULE_COLUMNS, ScheduleRow};
 use crate::repositories::lock_repository_tx;
 
@@ -198,11 +201,16 @@ impl ScheduleStore for PgStore {
         let old_cron = current.spec.cron_expr.clone();
         let spec = apply(current.spec, patch);
         validate_work_item_run_inputs(&spec.prompt, &spec.verify_command, &spec.limits)?;
-        // Disabling must work even when the workflow has since been archived.
         let re_enabled = spec.enabled && !was_enabled;
-        if re_enabled || patch.workflow_id.is_some() {
-            validate_workflow_ref_tx(&mut tx, auth.tenant_id, spec.workflow_id).await?;
-        }
+        validate_workflow_ref_for_patch_tx(
+            &mut tx,
+            auth.tenant_id,
+            spec.workflow_id,
+            was_enabled,
+            spec.enabled,
+            patch.workflow_id.is_some(),
+        )
+        .await?;
         let reschedule = re_enabled || spec.cron_expr != old_cron;
         let next_fire_at = if reschedule {
             first_fire(&spec.cron_expr, now)?
