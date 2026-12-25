@@ -31,7 +31,8 @@ impl FactoryClient {
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkItemRequest,
     ) -> Result<WorkItemResponse, ClientError> {
-        self.post_json("v1/work-items", Some(idempotency_key), req).await
+        self.post_json("v1/work-items", Some(idempotency_key), req)
+            .await
     }
 
     /// Lists work items in the active tenant's backlog.

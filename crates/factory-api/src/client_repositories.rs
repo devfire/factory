@@ -6,9 +6,8 @@ use uuid::Uuid;
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::{
     AvailableRepositoriesResponse, BulkCreateRepositoriesRequest, BulkCreateRepositoriesResponse,
-    CreateRepositoryRequest,
-    ForgeAuthorizationResponse, ForgeConnectionListResponse, RepositoryListResponse,
-    RepositoryResponse, ResolvedRefResponse, UpdateRepositoryRequest,
+    CreateRepositoryRequest, ForgeAuthorizationResponse, ForgeConnectionListResponse,
+    RepositoryListResponse, RepositoryResponse, ResolvedRefResponse, UpdateRepositoryRequest,
 };
 
 impl FactoryClient {

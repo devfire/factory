@@ -25,9 +25,7 @@ use super::common::{
 use super::rows::RunRow;
 use super::states::{WorkflowStateRow, state_rows};
 use super::workflow::{Pipeline, preview_pipeline};
-use super::workflow_llm_bindings::{
-    LlmBindingRow, LlmProviderOption, load_workflow_llm_bindings,
-};
+use super::workflow_llm_bindings::{LlmBindingRow, LlmProviderOption, load_workflow_llm_bindings};
 use crate::WebState;
 use crate::auth::CsrfToken;
 

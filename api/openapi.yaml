@@ -777,6 +777,12 @@ paths:
           format: int32
           maximum: 200
           minimum: 1
+      - name: cursor
+        in: query
+        description: Opaque pagination cursor from a previous page's `next_cursor`.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Intake rules list
@@ -2551,6 +2557,12 @@ paths:
           format: int32
           maximum: 500
           minimum: 1
+      - name: cursor
+        in: query
+        description: Opaque pagination cursor from a previous page's `next_cursor`.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Repositories
@@ -3084,6 +3096,12 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: cursor
+        in: query
+        description: Opaque pagination cursor from a previous page's `next_cursor`.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Workflow runs list
@@ -3987,6 +4005,12 @@ paths:
           format: int32
           maximum: 200
           minimum: 1
+      - name: cursor
+        in: query
+        description: Opaque pagination cursor from a previous page's `next_cursor`.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Schedules list
@@ -5130,10 +5154,10 @@ paths:
       parameters:
       - name: status
         in: query
-        description: Filter by current work item status.
+        description: Filter by current work item status, comma-separated for several.
         required: false
         schema:
-          $ref: "#/components/schemas/WorkItemStatusDto"
+          type: string
       - name: repository_id
         in: query
         description: Filter by registered repository UUID.
@@ -5156,6 +5180,12 @@ paths:
           format: int32
           maximum: 200
           minimum: 1
+      - name: cursor
+        in: query
+        description: Opaque pagination cursor from a previous page's `next_cursor`.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Work items list
@@ -8023,6 +8053,10 @@ components:
       required:
       - rules
       properties:
+        next_cursor:
+          type:
+          - string
+          - "null"
         rules:
           type: array
           items:
@@ -8765,6 +8799,10 @@ components:
       required:
       - repositories
       properties:
+        next_cursor:
+          type:
+          - string
+          - "null"
         repositories:
           type: array
           items:
@@ -8985,6 +9023,10 @@ components:
       required:
       - runs
       properties:
+        next_cursor:
+          type:
+          - string
+          - "null"
         runs:
           type: array
           items:
@@ -9167,6 +9209,10 @@ components:
       required:
       - schedules
       properties:
+        next_cursor:
+          type:
+          - string
+          - "null"
         schedules:
           type: array
           items:
@@ -9948,6 +9994,10 @@ components:
       required:
       - work_items
       properties:
+        next_cursor:
+          type:
+          - string
+          - "null"
         work_items:
           type: array
           items:

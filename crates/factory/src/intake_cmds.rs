@@ -176,18 +176,21 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
             let workflow_id = resolve_workflow_id(&client, &workflow).await?;
             let key = resolve_idempotency_key(idempotency_key, "wi-create")?;
             let item = client
-                .create_work_item(&key, &CreateWorkItemRequest {
-                    repository_id: repository,
-                    title,
-                    body,
-                    prompt,
-                    target_ref,
-                    workflow_id,
-                    verify_command: Vec::new(),
-                    limits: None,
-                    priority: priority.into(),
-                    external_dedup_key: dedup_key,
-                })
+                .create_work_item(
+                    &key,
+                    &CreateWorkItemRequest {
+                        repository_id: repository,
+                        title,
+                        body,
+                        prompt,
+                        target_ref,
+                        workflow_id,
+                        verify_command: Vec::new(),
+                        limits: None,
+                        priority: priority.into(),
+                        external_dedup_key: dedup_key,
+                    },
+                )
                 .await
                 .context("failed to enqueue work item")?;
             print_json(&item)?;
