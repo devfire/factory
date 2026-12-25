@@ -18,6 +18,7 @@ mod states;
 mod task_logs;
 mod work_items;
 mod workflow;
+mod workflow_llm_bindings;
 mod workflow_validate;
 mod workflows;
 
@@ -37,6 +38,9 @@ pub use skills::{create_skill, delete_skill, list_skills, parse_skill_import, sk
 pub use task_logs::download_task_log;
 pub use work_items::{
     cancel_work_item, list_work_items, retry_work_item, update_work_item_priority, work_item_detail,
+};
+pub use workflow_llm_bindings::{
+    bind_workflow_llm, load_workflow_llm_bindings, unbind_workflow_llm,
 };
 pub use workflow_validate::workflow_validate;
 pub use workflows::{

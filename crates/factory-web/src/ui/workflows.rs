@@ -25,6 +25,9 @@ use super::common::{
 use super::rows::RunRow;
 use super::states::{WorkflowStateRow, state_rows};
 use super::workflow::{Pipeline, preview_pipeline};
+use super::workflow_llm_bindings::{
+    LlmBindingRow, LlmProviderOption, load_workflow_llm_bindings,
+};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -180,6 +183,8 @@ struct WorkflowDetailTemplate {
     is_admin: bool,
     mcp_bindings: Vec<McpBindingRow>,
     mcp_servers: Vec<McpServerOption>,
+    llm_bindings: Vec<LlmBindingRow>,
+    llm_providers: Vec<LlmProviderOption>,
     workflow_id: Option<String>,
     name: String,
     description: String,
@@ -507,11 +512,14 @@ pub async fn workflow_detail(
         .collect();
     let (schema, start_at, preview, state_table) = fill_from_yaml(&rev.workflow_yaml);
     let (mcp_bindings, mcp_servers) = load_mcp_bindings(&state, &auth, id).await?;
+    let (llm_bindings, llm_providers) = load_workflow_llm_bindings(&state, &auth, id).await?;
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
         is_admin: auth.role.is_admin(),
         mcp_bindings,
         mcp_servers,
+        llm_bindings,
+        llm_providers,
         workflow_id: Some(id.to_string()),
         name: detail.workflow.name,
         description: detail.workflow.description,
@@ -557,6 +565,8 @@ pub async fn workflow_snapshot(
         is_admin: false,
         mcp_bindings: Vec::new(),
         mcp_servers: Vec::new(),
+        llm_bindings: Vec::new(),
+        llm_providers: Vec::new(),
         workflow_id: None,
         name,
         description: String::new(),

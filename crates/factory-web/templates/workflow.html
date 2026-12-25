@@ -185,6 +185,45 @@
         {% endif %}
         {% endif %}
       </section>
+      <section class="table-card" aria-label="Bound LLM providers">
+        <div class="table-toolbar"><div class="detail-sub">Bound LLM Providers</div></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Provider</th><th></th></tr></thead>
+            <tbody>
+              {% for b in llm_bindings %}
+              <tr>
+                <td class="workflow-cell">{{ b.name }}</td>
+                <td>
+                  {% if is_admin %}
+                  {% if let Some(id) = workflow_id %}
+                  <form method="post" action="/ui/workflows/{{ id }}/llm-providers/{{ b.provider_id }}/unbind">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Unbind</button>
+                  </form>
+                  {% endif %}
+                  {% endif %}
+                </td>
+              </tr>
+              {% else %}
+              <tr><td colspan="2" class="empty-state">No LLM providers bound to this workflow.</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if is_admin %}
+        {% if let Some(id) = workflow_id %}
+        {% for p in llm_providers %}
+        <form method="post" action="/ui/workflows/{{ id }}/llm-providers/{{ p.id }}/bind" class="form-foot form-inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <span>{{ p.name }}</span>
+          <button class="btn btn-ghost" type="submit">Bind</button>
+        </form>
+        {% endfor %}
+        {% endif %}
+        {% endif %}
+      </section>
+
       <section class="table-card" aria-label="Workflow states">
         <div class="table-wrap">
           <table>

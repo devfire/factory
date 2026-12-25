@@ -366,6 +366,14 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     post(ui::unbind_workflow_mcp),
                 )
                 .ui_route(
+                    "/ui/workflows/{workflow_id}/llm-providers/{provider_id}/bind",
+                    post(ui::bind_workflow_llm),
+                )
+                .ui_route(
+                    "/ui/workflows/{workflow_id}/llm-providers/{provider_id}/unbind",
+                    post(ui::unbind_workflow_llm),
+                )
+                .ui_route(
                     "/ui/llm-providers/{id}/disconnect",
                     post(ui::disconnect_llm_provider),
                 )

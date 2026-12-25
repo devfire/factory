@@ -23,7 +23,10 @@ use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
 use factory_core::llm_crypto::{
     SecretDecryptionRing, SecretEncryption, canonical_mcp_aad, generate_keypair,
 };
-use factory_core::llm_provider::LlmEnrollmentRegistry;
+use factory_core::llm_provider::{
+    ConsumedLlmAuthRequest, LlmEnrollmentRegistry, LlmProviderBinding, LlmProviderConnection,
+    LlmProviderPatch, LlmProviderStore, NewLlmAuthRequest, NewLlmProviderConnection, ReloginSecret,
+};
 use factory_core::mcp::{
     ConsumedMcpOAuthRequest, McpAdminStore, McpAuthMode, McpAuthStatus, McpEndpointUrl,
     McpOAuthFlowStore, McpOAuthMetadata, McpOAuthSecretBundle, McpServerId, McpServerName,
@@ -401,6 +404,123 @@ impl McpOAuthEngine for FakeEngine {
             token_expires_at: Some(now() + chrono::Duration::hours(8)),
             scopes_granted: None,
         })
+    }
+}
+
+/// Empty LLM store: workflow-detail pages only read bindings/connections.
+/// The other methods are unreachable from the MCP UI tests.
+struct FakeLlmStore;
+#[async_trait]
+impl LlmProviderStore for FakeLlmStore {
+    async fn create_llm_auth_request(
+        &self,
+        _: &NewLlmAuthRequest,
+    ) -> Result<(), StoreError> {
+        unimplemented!()
+    }
+    async fn consume_llm_auth_request(
+        &self,
+        _: &AuthContext,
+        _: &Sha256Hex,
+        _: DateTime<Utc>,
+    ) -> Result<Option<ConsumedLlmAuthRequest>, StoreError> {
+        unimplemented!()
+    }
+    async fn purge_expired_llm_auth_requests(
+        &self,
+        _: DateTime<Utc>,
+        _: u32,
+    ) -> Result<u64, StoreError> {
+        unimplemented!()
+    }
+    async fn insert_connection(
+        &self,
+        _: &AuthContext,
+        _: &NewLlmProviderConnection,
+        _: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError> {
+        unimplemented!()
+    }
+    async fn update_connection_secret(
+        &self,
+        _: &AuthContext,
+        _: Uuid,
+        _: &ReloginSecret,
+        _: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError> {
+        unimplemented!()
+    }
+    async fn get_connection(
+        &self,
+        _: &AuthContext,
+        _: Uuid,
+    ) -> Result<Option<LlmProviderConnection>, StoreError> {
+        unimplemented!()
+    }
+    async fn list_connections(
+        &self,
+        _: &AuthContext,
+    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+        Ok(Vec::new())
+    }
+    async fn patch_connection(
+        &self,
+        _: &AuthContext,
+        _: Uuid,
+        _: &LlmProviderPatch,
+        _: DateTime<Utc>,
+    ) -> Result<LlmProviderConnection, StoreError> {
+        unimplemented!()
+    }
+    async fn delete_connection(
+        &self,
+        _: &AuthContext,
+        _: Uuid,
+        _: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        unimplemented!()
+    }
+    async fn list_workflow_bindings(
+        &self,
+        _: &AuthContext,
+        _: Uuid,
+    ) -> Result<Vec<LlmProviderBinding>, StoreError> {
+        Ok(Vec::new())
+    }
+    async fn bind_workflow_llm_provider(
+        &self,
+        _: &AuthContext,
+        _: Uuid,
+        _: Uuid,
+        _: DateTime<Utc>,
+    ) -> Result<LlmProviderBinding, StoreError> {
+        unimplemented!()
+    }
+    async fn unbind_workflow_llm_provider(
+        &self,
+        _: &AuthContext,
+        _: Uuid,
+        _: Uuid,
+        _: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        unimplemented!()
+    }
+    async fn replace_workflow_bindings(
+        &self,
+        _: &AuthContext,
+        _: Uuid,
+        _: &[Uuid],
+        _: DateTime<Utc>,
+    ) -> Result<Vec<LlmProviderBinding>, StoreError> {
+        unimplemented!()
+    }
+    async fn load_execution_connections(
+        &self,
+        _: Uuid,
+        _: Option<Uuid>,
+        _: Uuid,
+    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+        unimplemented!()
     }
 }
 
@@ -864,7 +984,7 @@ fn web_state(s: &Setup) -> WebState {
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: pg.clone(),
-        llm_provider_store: pg.clone(),
+        llm_provider_store: Arc::new(FakeLlmStore),
         mcp_store: s.fake.clone(),
         mcp_oauth: Some(s.mcp_oauth.clone()),
         llm_enrollments: Arc::new(LlmEnrollmentRegistry::new()),
