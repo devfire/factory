@@ -126,9 +126,11 @@ async fn local_login_reads_the_password_from_stdin() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "Logged in.\n");
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&credentials_file).unwrap()).unwrap();
     assert_eq!(
-        std::fs::read_to_string(&credentials_file).unwrap().trim(),
-        "session-token"
+        stored.get(api.uri()).and_then(serde_json::Value::as_str),
+        Some("session-token")
     );
     api.verify().await;
 }

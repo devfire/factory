@@ -40,21 +40,22 @@ pub(crate) async fn cmd_login(api: &ApiClientArgs, public_base_url: Option<&str>
             .context("device token poll failed")
     })
     .await?;
-    crate::credentials::save(&access_token).context("failed to store credentials")?;
+    crate::credentials::save(&access_token, &api_url).context("failed to store credentials")?;
     println!("Logged in.");
     Ok(())
 }
 
 /// Headless login with a local account: no browser, no device code.
 pub(crate) async fn cmd_login_local(api: &ApiClientArgs, username: &str) -> Result<()> {
-    let client = FactoryClient::anonymous(&api.resolved_api_url())
+    let api_url = api.resolved_api_url();
+    let client = FactoryClient::anonymous(&api_url)
         .context("failed to initialize control-plane API client")?;
     let password = crate::secret_input::read_password("Password: ")?;
     let access_token = client
         .local_token(username, &password)
         .await
         .context("local login failed")?;
-    crate::credentials::save(&access_token).context("failed to store credentials")?;
+    crate::credentials::save(&access_token, &api_url).context("failed to store credentials")?;
     println!("Logged in.");
     Ok(())
 }

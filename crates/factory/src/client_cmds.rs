@@ -91,11 +91,11 @@ pub(crate) fn resolve_idempotency_key(raw: Option<String>, prefix: &str) -> Resu
 }
 
 pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
-    let token = crate::credentials::load()
+    let api_url = api.resolved_api_url();
+    let token = crate::credentials::load(&api_url)
         .context("failed to read stored CLI credentials")?
         .context("no stored CLI session token; run `factory login` first")?;
-    FactoryClient::new(&api.resolved_api_url(), token)
-        .context("failed to initialize control-plane API client")
+    FactoryClient::new(&api_url, token).context("failed to initialize control-plane API client")
 }
 
 /// `factory secret-keygen` — print the serve/worker env lines for a new pair.
@@ -124,7 +124,7 @@ pub(crate) async fn cmd_logout(api: &ApiClientArgs) -> Result<()> {
         }
         Err(err) => eprintln!("warning: {err:#}"),
     }
-    crate::credentials::clear();
+    crate::credentials::clear(&api.resolved_api_url());
     println!("Logged out.");
     Ok(())
 }
@@ -143,7 +143,8 @@ pub(crate) async fn cmd_tenant_use(api: &ApiClientArgs, slug: &str) -> Result<()
         .switch_tenant(slug)
         .await
         .context("tenant switch failed")?;
-    crate::credentials::save(&token).context("failed to store credentials")?;
+    crate::credentials::save(&token, &api.resolved_api_url())
+        .context("failed to store credentials")?;
     println!("Active tenant: {slug}");
     Ok(())
 }

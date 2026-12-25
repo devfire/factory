@@ -12,7 +12,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 async fn factory(api: &MockServer, args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let credentials = dir.path().join("credentials");
-    std::fs::write(&credentials, "session-token").unwrap();
+    std::fs::write(
+        &credentials,
+        json!({ api.uri(): "session-token" }).to_string(),
+    )
+    .unwrap();
     tokio::process::Command::new(env!("CARGO_BIN_EXE_factory"))
         .args(args)
         .env_clear()

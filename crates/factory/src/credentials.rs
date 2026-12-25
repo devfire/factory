@@ -1,11 +1,43 @@
 //! CLI session-token storage: `~/.config/factory/credentials` (`0600`),
 //! written by `factory login` (device flow), read by every API command.
+//! Tokens are stored per API origin — a JSON object mapping the resolved
+//! API base URL to its token — so one server session is never sent to, or
+//! overwritten by a login against, another.
 
+use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use secrecy::{ExposeSecret, SecretString};
+
+/// Stored session tokens keyed by normalized API origin.
+type Entries = BTreeMap<String, String>;
+
+/// A supplied API URL as an origin key: surrounding whitespace and a
+/// trailing slash are not part of the identity.
+fn normalize_origin(api_url: &str) -> String {
+    api_url.trim().trim_end_matches('/').to_owned()
+}
+
+/// Reads stored per-origin tokens. `Ok` empty means none is stored — a
+/// missing file, or a legacy single-token file that has no per-origin
+/// entries; a file that exists but cannot be read is an error.
+fn read_entries(path: &Path) -> std::io::Result<Entries> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Entries::new());
+        }
+        Err(err) => {
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!("{}: {err}", path.display()),
+            ));
+        }
+    };
+    Ok(serde_json::from_str(&content).unwrap_or_default())
+}
 
 fn credentials_path() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("FACTORY_CREDENTIALS_FILE")
@@ -33,19 +65,27 @@ fn temp_path(dir: &std::path::Path) -> PathBuf {
     ))
 }
 
-/// Persists the CLI session token atomically with `0600` permissions:
-/// create missing parent dirs as `0700` (existing ones keep their mode),
-/// write to an `O_CREAT | O_EXCL` temp file in the same directory,
-/// `fsync`, then `rename` over the destination. A pre-existing
-/// credentials file with loose permissions is therefore replaced by a
-/// `0600` one instead of keeping its mode.
-pub(crate) fn save(token: &SecretString) -> std::io::Result<()> {
+/// Persists the CLI session token for `api_url` atomically with `0600`
+/// permissions (see [`write_entries`]), keeping any other origin session.
+pub(crate) fn save(token: &SecretString, api_url: &str) -> std::io::Result<()> {
     let path = credentials_path().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "no home directory for credentials file",
         )
     })?;
+    save_at(&path, token, api_url)
+}
+
+/// Atomically persists `entries` at `path` with `0600` permissions:
+/// create missing parent dirs as `0700` (existing ones keep their mode),
+/// write to an `O_CREAT | O_EXCL` temp file in the same directory,
+/// `fsync`, then `rename` over the destination. A pre-existing
+/// credentials file with loose permissions is therefore replaced by a
+/// `0600` one instead of keeping its mode.
+fn write_entries(path: &Path, entries: &Entries) -> std::io::Result<()> {
+    let bytes = serde_json::to_string(entries)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         // The mode applies only to directories created here: an existing
@@ -103,7 +143,7 @@ pub(crate) fn save(token: &SecretString) -> std::io::Result<()> {
     let tmp = file.0;
     let mut file = file.1;
     let write_result = (|| {
-        file.write_all(token.expose_secret().as_bytes())?;
+        file.write_all(bytes.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()
     })();
@@ -112,47 +152,126 @@ pub(crate) fn save(token: &SecretString) -> std::io::Result<()> {
         return Err(err);
     }
     drop(file);
-    if let Err(err) = std::fs::rename(&tmp, &path) {
+    if let Err(err) = std::fs::rename(&tmp, path) {
         drop(std::fs::remove_file(&tmp));
         return Err(err);
     }
     // Ensure the destination never carries looser permissions than `0600`
-    // (e.g. an unusual umask cannot widen the temp file's mode, and the
+    // (e.g. an unusual umask cannot widen the temp file mode, and the
     // rename target is exactly the file we created).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
 
-/// Loads the stored token. `Ok(None)` means none is stored; a file that
-/// exists but cannot be read is an error.
-pub(crate) fn load() -> std::io::Result<Option<SecretString>> {
+fn save_at(path: &Path, token: &SecretString, api_url: &str) -> std::io::Result<()> {
+    let mut entries = read_entries(path)?;
+    entries.insert(normalize_origin(api_url), token.expose_secret().to_owned());
+    write_entries(path, &entries)
+}
+
+/// Loads the stored token for `api_url`. `Ok(None)` means no session was
+/// stored for that origin; a file that exists but cannot be read is an error.
+pub(crate) fn load(api_url: &str) -> std::io::Result<Option<SecretString>> {
     let Some(path) = credentials_path() else {
         return Ok(None);
     };
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(std::io::Error::new(
-                err.kind(),
-                format!("{}: {err}", path.display()),
-            ));
-        }
-    };
-    let token = content.trim();
-    Ok((!token.is_empty()).then(|| SecretString::from(token.to_owned())))
+    load_at(&path, api_url)
 }
 
-/// Deletes the credentials file (logout). Missing file is not an error.
-pub(crate) fn clear() {
-    if let Some(path) = credentials_path()
-        && let Err(err) = std::fs::remove_file(&path)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("warning: failed to remove credentials file: {err}");
+fn load_at(path: &Path, api_url: &str) -> std::io::Result<Option<SecretString>> {
+    let stored = read_entries(path)?
+        .get(&normalize_origin(api_url))
+        .filter(|t| !t.is_empty())
+        .cloned();
+    Ok(stored.map(SecretString::from))
+}
+
+/// Deletes the stored session for `api_url` (logout); other origins
+/// sessions are kept. Missing file or absent session is not an error.
+pub(crate) fn clear(api_url: &str) {
+    let Some(path) = credentials_path() else {
+        return;
+    };
+    clear_at(&path, api_url);
+}
+
+fn clear_at(path: &Path, api_url: &str) {
+    let mut entries = match read_entries(path) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("warning: failed to read credentials file: {err}");
+            return;
+        }
+    };
+    if entries.remove(&normalize_origin(api_url)).is_none() {
+        return;
+    }
+    if entries.is_empty() {
+        if let Err(err) = std::fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("warning: failed to remove credentials file: {err}");
+        }
+        return;
+    }
+    if let Err(err) = write_entries(path, &entries) {
+        eprintln!("warning: failed to write credentials file: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clear_at, load_at, normalize_origin, save_at};
+    use secrecy::{ExposeSecret, SecretString};
+
+    fn token_at(path: &std::path::Path, api_url: &str) -> Option<String> {
+        load_at(path, api_url)
+            .unwrap()
+            .map(|t| t.expose_secret().to_owned())
+    }
+
+    #[test]
+    fn a_session_is_never_returned_for_a_different_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials");
+        save_at(
+            &path,
+            &SecretString::from("token-a".to_owned()),
+            "http://a.example:8080",
+        )
+        .unwrap();
+        save_at(
+            &path,
+            &SecretString::from("token-b".to_owned()),
+            "http://b.example:8080",
+        )
+        .unwrap();
+        assert_eq!(
+            token_at(&path, "http://a.example:8080"),
+            Some("token-a".to_owned())
+        );
+        assert_eq!(
+            token_at(&path, "http://b.example:8080"),
+            Some("token-b".to_owned())
+        );
+        assert_eq!(token_at(&path, "http://c.example:8080"), None);
+        clear_at(&path, "http://a.example:8080");
+        assert_eq!(token_at(&path, "http://a.example:8080"), None);
+        assert_eq!(
+            token_at(&path, "http://b.example:8080"),
+            Some("token-b".to_owned())
+        );
+    }
+
+    #[test]
+    fn url_spelling_does_not_change_the_origin() {
+        assert_eq!(
+            normalize_origin(" http://x.example:8080/ "),
+            "http://x.example:8080"
+        );
     }
 }

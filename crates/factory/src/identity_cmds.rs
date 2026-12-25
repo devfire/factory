@@ -159,7 +159,7 @@ pub(crate) async fn cmd_password(api: &ApiClientArgs) -> Result<()> {
         .change_password(&current, &new)
         .await
         .context("password change failed")?;
-    crate::credentials::clear();
+    crate::credentials::clear(&api.resolved_api_url());
     println!("Password changed; all sessions ended. Run `factory login --local` again.");
     Ok(())
 }
