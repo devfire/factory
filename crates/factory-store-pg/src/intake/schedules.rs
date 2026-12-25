@@ -199,6 +199,32 @@ impl ScheduleStore for PgStore {
 
         let was_enabled = current.spec.enabled;
         let old_cron = current.spec.cron_expr.clone();
+        // Issue #241: whoever last changes the run-defining fields authored
+        // the instructions that will run, so they (not the creator) are
+        // blocked from approving the resulting run.
+        let run_defining_changed = patch
+            .prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt != current.spec.prompt)
+            || patch
+                .workflow_id
+                .is_some_and(|workflow_id| workflow_id != current.spec.workflow_id)
+            || patch
+                .target_ref
+                .as_deref()
+                .is_some_and(|target_ref| target_ref != current.spec.target_ref)
+            || patch.verify_command.as_deref().is_some_and(|verify_command| {
+                verify_command != current.spec.verify_command.as_slice()
+            })
+            || patch
+                .limits
+                .as_ref()
+                .is_some_and(|limits| limits != &current.spec.limits);
+        let last_edited_by_user_id = if run_defining_changed {
+            Some(auth.user_id)
+        } else {
+            current.last_edited_by_user_id
+        };
         let spec = apply(current.spec, patch);
         validate_work_item_run_inputs(&spec.prompt, &spec.verify_command, &spec.limits)?;
         let re_enabled = spec.enabled && !was_enabled;
@@ -224,7 +250,8 @@ impl ScheduleStore for PgStore {
                 prompt = $6, verify_command_json = $7, limits_json = $8, priority = $9, \
                 overlap_policy = $10, misfire_policy = $11, next_fire_at = $12, \
                 consecutive_failures = CASE WHEN $13 THEN 0 ELSE consecutive_failures END, \
-                last_error = CASE WHEN $13 THEN NULL ELSE last_error END, updated_at = $14 \
+                last_error = CASE WHEN $13 THEN NULL ELSE last_error END, updated_at = $14, \
+                last_edited_by_user_id = $17 \
              WHERE tenant_id = $15 AND id = $16 RETURNING {SCHEDULE_COLUMNS}"
         ))
         .bind(spec.workflow_id.as_uuid())
@@ -243,6 +270,7 @@ impl ScheduleStore for PgStore {
         .bind(now)
         .bind(auth.tenant_id)
         .bind(id.as_uuid())
+        .bind(last_edited_by_user_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| write_error(e, &spec.name))?;

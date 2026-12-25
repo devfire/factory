@@ -89,12 +89,28 @@ pub struct Schedule {
     pub tenant_id: Uuid,
     pub spec: ScheduleSpec,
     pub created_by_user_id: Option<Uuid>,
+    /// Author of the current run-defining fields (prompt, workflow, target
+    /// ref, verify command, limits); set when an edit changes them.
+    pub last_edited_by_user_id: Option<Uuid>,
     pub next_fire_at: DateTime<Utc>,
     pub last_fired_at: Option<DateTime<Utc>>,
     pub consecutive_failures: u32,
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Schedule {
+    /// User blocked from approving runs this schedule fires: whoever
+    /// authored the instructions that will run (last run-defining editor,
+    /// else the creator). See issue #241.
+    #[must_use]
+    pub const fn sod_blocked_user_id(&self) -> Option<Uuid> {
+        match self.last_edited_by_user_id {
+            Some(editor) => Some(editor),
+            None => self.created_by_user_id,
+        }
+    }
 }
 
 /// A due schedule found by the lock-free scan.

@@ -48,7 +48,7 @@ fn work_item_for(schedule: &Schedule) -> NewWorkItem {
         triage_required: false,
         creator: WorkItemCreator::System {
             label: format!("schedule:{}", spec.name),
-            sod_blocked_user_id: schedule.created_by_user_id,
+            sod_blocked_user_id: schedule.sod_blocked_user_id(),
         },
     }
 }
