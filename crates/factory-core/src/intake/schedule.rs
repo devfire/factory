@@ -93,6 +93,10 @@ pub struct Schedule {
     /// ref, verify command, limits); set when an edit changes them.
     pub last_edited_by_user_id: Option<Uuid>,
     pub next_fire_at: DateTime<Utc>,
+    /// When the due occurrence may be retried after a failed firing; the
+    /// occurrence itself stays in `next_fire_at` until it succeeds or is
+    /// given up (issue #255).
+    pub retry_at: Option<DateTime<Utc>>,
     pub last_fired_at: Option<DateTime<Utc>>,
     pub consecutive_failures: u32,
     pub last_error: Option<String>,

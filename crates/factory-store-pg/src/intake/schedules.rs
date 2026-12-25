@@ -249,6 +249,7 @@ impl ScheduleStore for PgStore {
                 workflow_id = $1, name = $2, enabled = $3, cron_expr = $4, target_ref = $5, \
                 prompt = $6, verify_command_json = $7, limits_json = $8, priority = $9, \
                 overlap_policy = $10, misfire_policy = $11, next_fire_at = $12, \
+                retry_at = CASE WHEN $13 THEN NULL ELSE retry_at END, \
                 consecutive_failures = CASE WHEN $13 THEN 0 ELSE consecutive_failures END, \
                 last_error = CASE WHEN $13 THEN NULL ELSE last_error END, updated_at = $14, \
                 last_edited_by_user_id = $17 \
@@ -309,6 +310,7 @@ impl ScheduleStore for PgStore {
         let rows: Vec<(Uuid, Uuid, Uuid, DateTime<Utc>)> = sqlx::query_as(
             "SELECT id, tenant_id, repository_id, next_fire_at FROM schedules \
              WHERE enabled = true AND archived_at IS NULL AND next_fire_at <= $1 \
+             AND (retry_at IS NULL OR retry_at <= $1) \
              ORDER BY next_fire_at ASC, id ASC LIMIT $2",
         )
         .bind(now)

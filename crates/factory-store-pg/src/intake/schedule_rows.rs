@@ -26,6 +26,7 @@ pub(super) struct ScheduleRow {
     created_by_user_id: Option<Uuid>,
     last_edited_by_user_id: Option<Uuid>,
     next_fire_at: DateTime<Utc>,
+    retry_at: Option<DateTime<Utc>>,
     last_fired_at: Option<DateTime<Utc>>,
     consecutive_failures: i32,
     last_error: Option<String>,
@@ -36,7 +37,7 @@ pub(super) struct ScheduleRow {
 pub(super) const SCHEDULE_COLUMNS: &str = "id, tenant_id, repository_id, workflow_id, name, \
     enabled, cron_expr, target_ref, prompt, verify_command_json, limits_json, priority, \
     overlap_policy, misfire_policy, created_by_user_id, last_edited_by_user_id, \
-    next_fire_at, last_fired_at, \
+    next_fire_at, retry_at, last_fired_at, \
     consecutive_failures, last_error, created_at, updated_at";
 
 fn decode_err(message: String) -> StoreError {
@@ -81,6 +82,7 @@ impl ScheduleRow {
             created_by_user_id: self.created_by_user_id,
             last_edited_by_user_id: self.last_edited_by_user_id,
             next_fire_at: self.next_fire_at,
+            retry_at: self.retry_at,
             last_fired_at: self.last_fired_at,
             consecutive_failures,
             last_error: self.last_error,

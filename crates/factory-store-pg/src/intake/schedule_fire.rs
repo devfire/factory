@@ -75,12 +75,14 @@ impl PgStore {
         let row = sqlx::query_as::<_, ScheduleRow>(&format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules \
              WHERE tenant_id = $1 AND id = $2 AND next_fire_at = $3 \
+               AND (retry_at IS NULL OR retry_at <= $4) \
                AND enabled = true AND archived_at IS NULL \
              FOR UPDATE SKIP LOCKED"
         ))
         .bind(due.tenant_id)
         .bind(due.schedule_id.as_uuid())
         .bind(due.scheduled_for)
+        .bind(now)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -135,7 +137,7 @@ impl PgStore {
             return Ok(FireOutcome::NotDue);
         }
         sqlx::query(
-            "UPDATE schedules SET next_fire_at = $1, \
+            "UPDATE schedules SET next_fire_at = $1, retry_at = NULL, \
                 last_fired_at = CASE WHEN $2 THEN $3 ELSE last_fired_at END, \
                 consecutive_failures = 0, last_error = NULL, updated_at = $3 \
              WHERE tenant_id = $4 AND id = $5",
@@ -155,6 +157,10 @@ impl PgStore {
     /// Backs a broken schedule off and disables it after repeated failures.
     /// Guarded on the observed occurrence so replicas count a failure once.
     /// A full tenant backlog backs off without counting toward disabling.
+    /// The due occurrence stays in `next_fire_at` and is retried at
+    /// `retry_at` (issue #255); it is given up — recording a `failed`
+    /// firing — once the backoff would pass the next cron occurrence or
+    /// the consecutive-failure limit disables the schedule.
     async fn record_fire_failure(
         &self,
         due: &DueSchedule,
@@ -175,38 +181,77 @@ impl PgStore {
         };
         // 2, 4, 8, ... minutes, then the next cron occurrence after that.
         let delay = TimeDelta::minutes(1 << (u32::try_from(failures).unwrap_or(0).min(8) + 1));
-        let earliest = now.checked_add_signed(delay).unwrap_or(now);
-        let next = CronSchedule::parse(&cron_expr)
+        let retry_at = now.checked_add_signed(delay).unwrap_or(now);
+        let next_occurrence = CronSchedule::parse(&cron_expr)
             .ok()
-            .and_then(|cron| cron.next_after(earliest))
-            .unwrap_or(earliest);
+            .and_then(|cron| cron.next_after(due.scheduled_for));
+        let limit = i64::from(MAX_CONSECUTIVE_SCHEDULE_FAILURES);
+        let at_limit = counts && i64::from(failures) + 1 >= limit;
+        let gives_up = at_limit || next_occurrence.is_some_and(|next| retry_at >= next);
         let reason = err.to_string();
-        let limit = i32::try_from(MAX_CONSECUTIVE_SCHEDULE_FAILURES).unwrap_or(i32::MAX);
-        let enabled: Option<bool> = sqlx::query_scalar(
+        let short_reason = truncate_utf8_bytes(&reason, MAX_LAST_ERROR_BYTES);
+        if gives_up {
+            let next = next_occurrence.unwrap_or(retry_at);
+            let enabled: Option<bool> = sqlx::query_scalar(
+                "UPDATE schedules SET \
+                    consecutive_failures = consecutive_failures + $1, \
+                    enabled = $2, \
+                    last_error = $3, next_fire_at = $4, retry_at = NULL, updated_at = $5 \
+                 WHERE tenant_id = $6 AND id = $7 AND next_fire_at = $8 \
+                   AND enabled = true AND archived_at IS NULL \
+                 RETURNING enabled",
+            )
+            .bind(i32::from(counts))
+            .bind(!at_limit)
+            .bind(short_reason)
+            .bind(next)
+            .bind(now)
+            .bind(due.tenant_id)
+            .bind(due.schedule_id.as_uuid())
+            .bind(due.scheduled_for)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+            let Some(enabled) = enabled else {
+                return Ok(FireOutcome::NotDue);
+            };
+            sqlx::query(
+                "INSERT INTO schedule_firings \
+                    (schedule_id, scheduled_for, tenant_id, work_item_id, outcome, fired_at) \
+                 VALUES ($1, $2, $3, NULL, 'failed', $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(due.schedule_id.as_uuid())
+            .bind(due.scheduled_for)
+            .bind(due.tenant_id)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+            return Ok(FireOutcome::Failed {
+                reason,
+                disabled: !enabled,
+            });
+        }
+        sqlx::query(
             "UPDATE schedules SET \
                 consecutive_failures = consecutive_failures + $1, \
-                enabled = consecutive_failures + $1 < $2, \
-                last_error = $3, next_fire_at = $4, updated_at = $5 \
-             WHERE tenant_id = $6 AND id = $7 AND next_fire_at = $8 \
-               AND enabled = true AND archived_at IS NULL \
-             RETURNING enabled",
+                last_error = $2, retry_at = $3, updated_at = $4 \
+             WHERE tenant_id = $5 AND id = $6 AND next_fire_at = $7 \
+               AND enabled = true AND archived_at IS NULL",
         )
         .bind(i32::from(counts))
-        .bind(limit)
-        .bind(truncate_utf8_bytes(&reason, MAX_LAST_ERROR_BYTES))
-        .bind(next)
+        .bind(short_reason)
+        .bind(retry_at)
         .bind(now)
         .bind(due.tenant_id)
         .bind(due.schedule_id.as_uuid())
         .bind(due.scheduled_for)
-        .fetch_optional(&self.pool)
+        .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(
-            enabled.map_or(FireOutcome::NotDue, |enabled| FireOutcome::Failed {
-                reason,
-                disabled: !enabled,
-            }),
-        )
+        Ok(FireOutcome::Failed {
+            reason,
+            disabled: false,
+        })
     }
 }
