@@ -1,6 +1,6 @@
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{RevisionId, RunId, Sha256Hex};
+use factory_core::ids::{RevisionId, RunId, Sha256Hex, TaskId};
 use factory_core::model::{
     ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
@@ -120,6 +120,27 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         rows.into_iter().map(TaskRow::into_domain).collect()
+    }
+
+    pub(crate) async fn get_task_impl(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        task_id: TaskId,
+    ) -> Result<WorkflowTask, StoreError> {
+        let row = sqlx::query_as::<_, TaskRow>(
+            "SELECT t.* FROM workflow_tasks t \
+             JOIN workflow_runs r ON r.id = t.run_id \
+             WHERE t.id = $1 AND t.run_id = $2 AND r.tenant_id = $3",
+        )
+        .bind(task_id.as_uuid())
+        .bind(run_id.as_uuid())
+        .bind(auth.tenant_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::TaskNotFound(task_id))?;
+        row.into_domain()
     }
 
     pub(crate) async fn get_latest_approval_impl(

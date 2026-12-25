@@ -36,10 +36,15 @@ pub struct DownloadTaskLogQuery {
     pub limit: Option<u64>,
 }
 
-/// Resolved raw log bytes and metadata before HTTP framing.
+/// Resolved raw log page and metadata before HTTP framing.
+///
+/// `body` is only the requested page; `total_bytes` and `offset` describe
+/// the full log and where the page starts within it.
 struct ResolvedTaskLog {
     filename: String,
     etag: String,
+    total_bytes: u64,
+    offset: u64,
     body: Vec<u8>,
 }
 
@@ -49,13 +54,15 @@ async fn load_task_in_run(
     run_id: RunId,
     task_id: TaskId,
 ) -> Result<WorkflowTask, ApiError> {
-    // Tenant-scoped run existence check so foreign or missing runs return 404.
-    let _ = state.run_store.get_run(auth, run_id).await?;
-    let tasks = state.run_store.list_tasks(auth, run_id).await?;
-    tasks
-        .into_iter()
-        .find(|t| t.id == task_id)
-        .ok_or_else(|| ApiError::not_found(format!("task {task_id} not found for run {run_id}")))
+    // Tenant-scoped single-task fetch so foreign or missing runs/tasks return 404.
+    state.run_store.get_task(auth, run_id, task_id).await.map_err(|err| {
+        // Keep the run context in the 404 body for the common not-found case.
+        if matches!(err, factory_core::error::StoreError::TaskNotFound(_)) {
+            ApiError::not_found(format!("task {task_id} not found for run {run_id}"))
+        } else {
+            ApiError::from_store(err, None)
+        }
+    })
 }
 
 /// List downloadable log metadata for a task without loading raw payloads.
@@ -154,28 +161,13 @@ pub async fn load_task_log_response(
     let page = validate_page(query)?;
     let rid = RunId::from_uuid(run_id);
     let tid = TaskId::from_uuid(task_id);
-    let resolved = resolve_task_log(state, auth, rid, tid, log_id).await?;
+    let resolved = resolve_task_log(state, auth, rid, tid, log_id, page).await?;
 
-    let total_bytes = u64::try_from(resolved.body.len()).unwrap_or(u64::MAX);
-    let (offset, body, next_offset, has_more) = match page {
-        None => (0_u64, resolved.body, total_bytes, false),
-        Some((offset, limit)) => {
-            let start = usize::try_from(offset)
-                .unwrap_or(usize::MAX)
-                .min(resolved.body.len());
-            let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
-            let end = start.saturating_add(limit_usize).min(resolved.body.len());
-            let slice = resolved.body.get(start..end).unwrap_or_default().to_vec();
-            let next = u64::try_from(end).unwrap_or(total_bytes);
-            let more = end < resolved.body.len();
-            (
-                u64::try_from(start).unwrap_or(total_bytes),
-                slice,
-                next,
-                more,
-            )
-        }
-    };
+    let total_bytes = resolved.total_bytes;
+    let offset = resolved.offset;
+    let body = resolved.body;
+    let next_offset = offset.saturating_add(u64::try_from(body.len()).unwrap_or(u64::MAX));
+    let has_more = next_offset < total_bytes;
 
     let filename = sanitize_disposition_filename(&resolved.filename);
     let disposition = format!("attachment; filename=\"{filename}\"");
@@ -242,12 +234,14 @@ async fn resolve_task_log(
     run_id: RunId,
     task_id: TaskId,
     log_id: &str,
+    page: Option<(u64, u64)>,
 ) -> Result<ResolvedTaskLog, ApiError> {
     let task = load_task_in_run(state, auth, run_id, task_id).await?;
     match log_id {
         "input" => serialize_json_log(
             &format!("{}-{}-input.json", task.state_name, task.id),
             &task.input_json,
+            page,
         ),
         "output" => {
             let output = task.output_json.as_ref().ok_or_else(|| {
@@ -256,6 +250,7 @@ async fn resolve_task_log(
             serialize_json_log(
                 &format!("{}-{}-output.json", task.state_name, task.id),
                 output,
+                page,
             )
         }
         other => {
@@ -263,16 +258,25 @@ async fn resolve_task_log(
                 ApiError::not_found(format!("log `{other}` not found for task {task_id}"))
             })?;
             let aid = ArtifactId::from_uuid(artifact_uuid);
-            let artifact = state.artifact_store.get_artifact(auth, aid).await?;
-            if artifact.run_id != run_id || artifact.task_id != task_id {
+            let offset = page.map_or(0, |(offset, _)| offset);
+            let slice = state
+                .artifact_store
+                .get_artifact_slice(auth, aid, offset, page.map(|(_, limit)| limit))
+                .await?;
+            if slice.run_id != run_id || slice.task_id != task_id {
                 return Err(ApiError::not_found(format!(
                     "log {aid} not found for task {task_id} in run {run_id}"
                 )));
             }
+            // The store clamps the range; the page starts at `offset` unless
+            // that is past the end, in which case it is empty at the end.
+            let start = offset.min(slice.total_bytes);
             Ok(ResolvedTaskLog {
-                filename: artifact.logical_path.as_str(),
-                etag: artifact.sha256.as_str().to_owned(),
-                body: artifact.body,
+                filename: slice.logical_path.as_str(),
+                etag: slice.sha256.as_str().to_owned(),
+                total_bytes: slice.total_bytes,
+                offset: start,
+                body: slice.body,
             })
         }
     }
@@ -281,8 +285,9 @@ async fn resolve_task_log(
 fn serialize_json_log(
     filename: &str,
     value: &serde_json::Value,
+    page: Option<(u64, u64)>,
 ) -> Result<ResolvedTaskLog, ApiError> {
-    let body = serde_json::to_vec(value).map_err(|_| {
+    let full = serde_json::to_vec(value).map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "urn:factory:error:internal",
@@ -290,10 +295,29 @@ fn serialize_json_log(
             "failed to serialize task JSON log",
         )
     })?;
-    let digest = Sha256::digest(&body);
+    let digest = Sha256::digest(&full);
+    let total_bytes = u64::try_from(full.len()).unwrap_or(u64::MAX);
+    // The JSON log belongs to the single fetched task; only its page is kept.
+    let (offset, body) = match page {
+        None => (0, full),
+        Some((offset, limit)) => {
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(full.len());
+            let end = start
+                .saturating_add(usize::try_from(limit).unwrap_or(usize::MAX))
+                .min(full.len());
+            (
+                u64::try_from(start).unwrap_or(total_bytes),
+                full.get(start..end).unwrap_or_default().to_vec(),
+            )
+        }
+    };
     Ok(ResolvedTaskLog {
         filename: filename.to_owned(),
         etag: hex::encode(digest),
+        total_bytes,
+        offset,
         body,
     })
 }

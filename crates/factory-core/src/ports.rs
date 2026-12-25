@@ -1,6 +1,8 @@
 use crate::error::{HarnessError, StoreError};
 use crate::identity::AuthContext;
-use crate::ids::{ArtifactId, IdempotencyKey, RelativeArtifactPath, RunId, TaskId, WorkflowId};
+use crate::ids::{
+    ArtifactId, IdempotencyKey, RelativeArtifactPath, RunId, Sha256Hex, TaskId, WorkflowId,
+};
 use crate::model::{
     Artifact, ArtifactSummary, CreateWorkflowRequest, CreateWorkflowRevisionRequest,
     HarnessRequest, IdempotentOutcome, RunSummary, TaskOutcome, UpdateWorkflowMetadataRequest,
@@ -51,6 +53,21 @@ pub struct PutArtifactRequest {
     pub body: Vec<u8>,
 }
 
+/// One byte range of an artifact plus the metadata a paged download needs.
+///
+/// `body` holds only the requested slice `[offset, offset + limit)`
+/// clamped to the payload; `total_bytes` is the full payload length so
+/// callers can compute the next page without loading the whole artifact.
+#[derive(Debug, Clone)]
+pub struct ArtifactSlice {
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub logical_path: RelativeArtifactPath,
+    pub sha256: Sha256Hex,
+    pub total_bytes: u64,
+    pub body: Vec<u8>,
+}
+
 /// Content-addressed artifact storage port (PostgreSQL `BYTEA` in v1, swappable to S3 later).
 #[async_trait]
 pub trait ArtifactStore: Send + Sync + 'static {
@@ -66,6 +83,39 @@ pub trait ArtifactStore: Send + Sync + 'static {
         auth: &AuthContext,
         artifact_id: ArtifactId,
     ) -> Result<Artifact, StoreError>;
+    /// Fetches only the byte range `[offset, offset + limit)` of an
+    /// artifact (`limit: None` reads to the end), clamped to the payload.
+    ///
+    /// Returns [`StoreError::ArtifactNotFound`] for an artifact outside
+    /// `auth.tenant_id`. The default slices [`Self::get_artifact`];
+    /// stores that can range-read the payload override it so a page
+    /// request never transfers the whole artifact.
+    async fn get_artifact_slice(
+        &self,
+        auth: &AuthContext,
+        artifact_id: ArtifactId,
+        offset: u64,
+        limit: Option<u64>,
+    ) -> Result<ArtifactSlice, StoreError> {
+        let artifact = self.get_artifact(auth, artifact_id).await?;
+        let total_bytes = u64::try_from(artifact.body.len()).unwrap_or(u64::MAX);
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(artifact.body.len());
+        let end = start
+            .saturating_add(
+                usize::try_from(limit.unwrap_or(total_bytes)).unwrap_or(usize::MAX),
+            )
+            .min(artifact.body.len());
+        Ok(ArtifactSlice {
+            run_id: artifact.run_id,
+            task_id: artifact.task_id,
+            logical_path: artifact.logical_path,
+            sha256: artifact.sha256,
+            total_bytes,
+            body: artifact.body.get(start..end).unwrap_or_default().to_vec(),
+        })
+    }
     async fn list_artifacts(
         &self,
         auth: &AuthContext,

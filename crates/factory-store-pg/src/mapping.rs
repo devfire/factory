@@ -12,6 +12,7 @@ use factory_core::model::{
     IdempotencyPolicy, RunEvent, RunLimits, RunStatus, RunSummary, TaskStatus, WorkflowRun,
     WorkflowTask, WorkspaceRevision,
 };
+use factory_core::ports::ArtifactSlice;
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -457,6 +458,29 @@ impl ArtifactRow {
             sha256: Sha256Hex::parse(&self.sha256)?,
             body: self.body,
             created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+pub(crate) struct ArtifactSliceRow {
+    run_id: Uuid,
+    task_id: Uuid,
+    logical_path: String,
+    sha256: String,
+    total_bytes: i32,
+    body: Vec<u8>,
+}
+
+impl ArtifactSliceRow {
+    pub(crate) fn into_domain(self) -> Result<ArtifactSlice, StoreError> {
+        Ok(ArtifactSlice {
+            run_id: RunId::from_uuid(self.run_id),
+            task_id: TaskId::from_uuid(self.task_id),
+            logical_path: RelativeArtifactPath::parse(&self.logical_path)?,
+            sha256: Sha256Hex::parse(&self.sha256)?,
+            total_bytes: u64::try_from(self.total_bytes).unwrap_or(0), // octet_length is INT4
+            body: self.body,
         })
     }
 }

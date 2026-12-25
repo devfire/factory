@@ -2,7 +2,7 @@
 
 use crate::error::StoreError;
 use crate::identity::AuthContext;
-use crate::ids::{ApprovalId, IdempotencyKey, RevisionId, RunId, Sha256Hex, WorkflowId};
+use crate::ids::{ApprovalId, IdempotencyKey, RevisionId, RunId, Sha256Hex, TaskId, WorkflowId};
 use crate::model::{
     ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary,
     WorkflowRun, WorkflowTask, WorkspaceRevision,
@@ -129,6 +129,25 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Vec<WorkflowTask>, StoreError>;
+
+    /// Fetches one task of a run without loading the run's other tasks.
+    ///
+    /// Returns [`StoreError::TaskNotFound`] when the task is not in the
+    /// run (or the run is not in `auth.tenant_id`). The default derives
+    /// the result from [`Self::list_tasks`]; stores with a dedicated
+    /// single-row query override it.
+    async fn get_task(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        task_id: TaskId,
+    ) -> Result<WorkflowTask, StoreError> {
+        self.list_tasks(auth, run_id)
+            .await?
+            .into_iter()
+            .find(|t| t.id == task_id)
+            .ok_or(StoreError::TaskNotFound(task_id))
+    }
 
     async fn get_latest_approval(
         &self,

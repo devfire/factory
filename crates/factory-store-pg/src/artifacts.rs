@@ -4,13 +4,13 @@ use factory_core::error::{DomainError, StoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ArtifactId, RunId, TaskId};
 use factory_core::model::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES};
-use factory_core::ports::{ArtifactStore, NewArtifact, PutArtifactRequest};
+use factory_core::ports::{ArtifactSlice, ArtifactStore, NewArtifact, PutArtifactRequest};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
-use crate::mapping::{ArtifactRow, ArtifactSummaryRow};
+use crate::mapping::{ArtifactRow, ArtifactSliceRow, ArtifactSummaryRow};
 
 pub(crate) async fn insert_artifact_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -125,6 +125,34 @@ impl ArtifactStore for PgStore {
         .map_err(map_sqlx_err)?
         .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
 
+        row.into_domain()
+    }
+
+    async fn get_artifact_slice(
+        &self,
+        auth: &AuthContext,
+        artifact_id: ArtifactId,
+        offset: u64,
+        limit: Option<u64>,
+    ) -> Result<ArtifactSlice, StoreError> {
+        let row = sqlx::query_as::<_, ArtifactSliceRow>(
+            "SELECT a.run_id, a.task_id, a.logical_path, a.sha256, \
+             octet_length(a.body) AS total_bytes, \
+             substring(a.body, \
+               (least($3::bigint, octet_length(a.body)::bigint) + 1)::int, \
+               least($4::bigint, octet_length(a.body)::bigint)::int) AS body \
+             FROM artifacts a \
+             JOIN workflow_runs r ON r.id = a.run_id \
+             WHERE a.id = $1 AND r.tenant_id = $2",
+        )
+        .bind(artifact_id.as_uuid())
+        .bind(auth.tenant_id)
+        .bind(i64::try_from(offset).unwrap_or(i64::MAX))
+        .bind(i64::try_from(limit.unwrap_or(u64::MAX)).unwrap_or(i64::MAX))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
         row.into_domain()
     }
 

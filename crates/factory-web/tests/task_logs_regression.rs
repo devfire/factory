@@ -284,6 +284,26 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         .unwrap();
     assert_eq!(full_art_bytes.as_ref(), artifact_body.as_slice());
 
+    // A paged artifact download returns only that page, with paging headers.
+    let art_page_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/runs/{run_id}/tasks/{task_id}/logs/{artifact_id}?offset=100&limit=1024"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {alice_cli}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(art_page_resp.status(), StatusCode::OK);
+    assert_eq!(art_page_resp.headers().get("x-offset").unwrap(), "100");
+    assert_eq!(art_page_resp.headers().get("x-has-more").unwrap(), "true");
+    let art_page_bytes = to_bytes(art_page_resp.into_body(), 64 * 1024).await.unwrap();
+    assert_eq!(art_page_bytes.as_ref(), &artifact_body[100..1124]);
+
     let bad_limit = app
         .clone()
         .oneshot(

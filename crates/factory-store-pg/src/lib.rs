@@ -200,6 +200,15 @@ impl RunQueryStore for PgStore {
         self.list_tasks_impl(auth, run_id).await
     }
 
+    async fn get_task(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        task_id: TaskId,
+    ) -> Result<WorkflowTask, StoreError> {
+        self.get_task_impl(auth, run_id, task_id).await
+    }
+
     async fn get_latest_approval(
         &self,
         auth: &AuthContext,
