@@ -15,7 +15,8 @@ use factory_api::services::scheduler_loop::SchedulerLoop;
 use factory_api::services::status_reporter::StatusReporter;
 use factory_api::services::stream::StreamHub;
 use factory_api::{
-    ApiConfig, ApiState, IpCidr, ReadinessCheck, build_router, serve_with_graceful_shutdown,
+    ApiConfig, ApiState, ApiStateDeps, IpCidr, ReadinessCheck, build_router,
+    serve_with_graceful_shutdown,
 };
 use factory_core::error::StoreError;
 use factory_core::events::EventBus;
@@ -317,7 +318,7 @@ fn build_http_router(
     let mcp_oauth = configure_mcp_oauth(opts, store.clone())?;
     let (forge, forge_issues) = connect_github_app()?;
     let public_base_url = config.public_base_url.clone();
-    let state = ApiState {
+    let state = ApiState::new(ApiStateDeps {
         run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
@@ -335,7 +336,6 @@ fn build_http_router(
         intake_rule_store: store.clone(),
         schedule_store: store.clone(),
         webhook_store: store.clone(),
-        status_outbox_store: store.clone(),
         forge: forge.clone(),
         forge_issues: forge_issues.clone(),
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -345,7 +345,7 @@ fn build_http_router(
         config,
         streams: StreamHub::new(event_bus, cancel),
         draining,
-    };
+    });
     Ok((
         factory_web::mount_web_and_metrics(build_router(state.clone()), state),
         forge,

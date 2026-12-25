@@ -4,6 +4,8 @@
 
 mod common;
 
+use factory_store_pg::PgStore;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -17,7 +19,8 @@ use factory_core::identity::{AuthContext, IdentityStore, NewSession, SessionKind
 use factory_core::llm_crypto::{SecretEncryption, generate_keypair};
 use factory_core::llm_provider::{LlmProviderKind, LlmProviderStore, NewLlmProviderConnection};
 use factory_core::mcp::{
-    McpAuthMode, McpEndpointUrl, McpServerId, McpServerName, McpTransport, NewMcpServer,
+    McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerId, McpServerName, McpTransport,
+    NewMcpServer,
 };
 use factory_core::mcp_oauth::OperatorOAuthClientRegistry;
 use secrecy::SecretString;
@@ -37,14 +40,13 @@ struct Fixture {
 }
 
 async fn create_server(
-    state: &ApiState,
+    store: &PgStore,
     auth: &AuthContext,
     name: &str,
     auth_mode: McpAuthMode,
 ) -> Uuid {
     let id = Uuid::new_v4();
-    state
-        .mcp_store
+    store
         .create_mcp_server(
             auth,
             &NewMcpServer {
@@ -68,12 +70,14 @@ async fn fixture(pool: PgPool) -> Fixture {
     let store = common::pg_store(pool.clone());
     let mut state = common::api_state_pg(store.clone(), false).await;
     let (public_key, _) = generate_keypair();
-    state.secret_sealer = Some(SecretEncryption::from_base64("v1", &public_key).unwrap());
-    state.mcp_oauth = Some(McpOAuth::with_engine(
+    state.set_secret_sealer(Some(
+        SecretEncryption::from_base64("v1", &public_key).unwrap(),
+    ));
+    state.set_mcp_oauth(Some(McpOAuth::with_engine(
         store.clone(),
         Arc::new(FakeEngine),
         Arc::new(OperatorOAuthClientRegistry::empty()),
-    ));
+    )));
     let alice = common::seeded_auth_for(&state, "111", "alice").await;
     let bob = common::seeded_auth_for(&state, "222", "bob").await;
 
@@ -100,8 +104,8 @@ async fn fixture(pool: PgPool) -> Fixture {
         .await
         .unwrap();
 
-    let oauth_server = create_server(&state, &alice, "remote", McpAuthMode::OAuth2).await;
-    let open_server = create_server(&state, &alice, "public", McpAuthMode::None).await;
+    let oauth_server = create_server(&store, &alice, "remote", McpAuthMode::OAuth2).await;
+    let open_server = create_server(&store, &alice, "public", McpAuthMode::None).await;
     let connection = Uuid::new_v4();
     store
         .insert_connection(
@@ -242,8 +246,8 @@ async fn authorization_refusals_and_callback_origin(pool: PgPool) {
         "{body}"
     );
 
-    f.state.secret_sealer = None;
-    f.state.mcp_oauth = None;
+    f.state.set_secret_sealer(None);
+    f.state.set_mcp_oauth(None);
     for path in paths(&f) {
         let (status, body) = post(&f.state, &path, alice, host).await;
         assert_eq!(status, 503, "{path}: {body}");

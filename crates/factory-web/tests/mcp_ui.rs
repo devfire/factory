@@ -12,7 +12,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
 use factory_api::mcp_oauth_client::ExchangedTokens;
-use factory_api::{ApiConfig, ApiState, ReadinessCheck};
+use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck};
 use factory_core::error::StoreError;
 use factory_core::identity::{
     AuthContext, AuthenticatedIdentity, ExternalIdentity, IdentityError, IdentityProvider,
@@ -851,7 +851,7 @@ fn web_state(s: &Setup) -> WebState {
         name: "github-mcp".to_owned(),
         allowed_tools: None,
     });
-    let api = ApiState {
+    let api = ApiState::new(ApiStateDeps {
         run_control: pg.clone(),
         run_store: pg.clone(),
         artifact_store: pg.clone(),
@@ -866,7 +866,6 @@ fn web_state(s: &Setup) -> WebState {
         intake_rule_store: pg.clone(),
         schedule_store: pg.clone(),
         webhook_store: pg.clone(),
-        status_outbox_store: pg.clone(),
         forge: None,
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -884,7 +883,7 @@ fn web_state(s: &Setup) -> WebState {
             tokio_util::sync::CancellationToken::new(),
         ),
         draining: Arc::new(AtomicBool::new(false)),
-    };
+    });
     WebState { api }
 }
 
@@ -903,13 +902,7 @@ async fn ui_pages_status_ceiling_and_xss_escaping() {
         "Connected (relogin required upon expiry)"
     );
     let ws = web_state(&s);
-    let wf_id = ws
-        .api
-        .workflow_store
-        .list_workflows(&s.ctx, None, 10)
-        .await
-        .unwrap()[0]
-        .id;
+    let wf_id = ws.api.workflows().list(&s.ctx, None, 10).await.unwrap()[0].id;
     let router = axum::Router::new()
         .ui_route("/ui/mcp-servers", get(ui::list_mcp_servers))
         .ui_route("/ui/workflows/{id}", get(ui::workflow_detail))
@@ -1028,7 +1021,7 @@ async fn injected_clients_and_private_allowlist_reach_the_oauth_engine() {
         let accept = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
         let mut api = web_state(&s).api;
         let config = McpOperatorConfig::parse(allowlist.as_deref(), Some(&clients)).unwrap();
-        api.mcp_oauth = Some(McpOAuth::new(s.fake.clone(), config).unwrap());
+        api.set_mcp_oauth(Some(McpOAuth::new(s.fake.clone(), config).unwrap()));
         let router = factory_web::mount_web_and_metrics(axum::Router::new(), api);
         let uri = format!("/auth/mcp/{}/connect", s.server_id);
         let (st, _, body) = req(

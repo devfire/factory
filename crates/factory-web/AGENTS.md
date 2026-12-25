@@ -10,8 +10,9 @@
    - Never add a "Web-UI-only" `pub` mutation or query method to `factory_api::services` without a corresponding `/v1/*` endpoint.
 
 2. **Never Touch Raw Backend Stores on `ApiState`**
-   - Never read or call raw store/adapter fields on `ApiState` (such as `run_store`, `run_control`, `artifact_store`, `workflow_store`, `repository_store`, `work_item_store`, `intake_rule_store`, `schedule_store`, `webhook_store`, `skill_store`, `llm_provider_store`, `mcp_store`, or `forge`).
+   - `ApiState`'s stores and adapters are private to `factory-api`, so the compiler rejects direct access. Do not add a public field or a getter to get around it.
    - Always invoke `state.api.<service>()` passing `&AuthContext` so RBAC, tenant isolation, input validation, idempotency, and domain metrics cannot diverge between `/v1/*` and `/ui/*`.
+   - The one exception is `ApiState::browser_login()`, which hands the identity store, identity provider and allowlist to the login and session handlers (`src/auth.rs`, `src/oauth.rs`). Nothing else may use it.
 
 3. **Route Registration Strictly via `UiRoute::ui_route`**
    - All routes in this crate must be registered with `.ui_route(...)` (`/ui/*` or the explicit `BROWSER_PATHS` allowlist in `src/lib.rs`).

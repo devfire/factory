@@ -254,13 +254,15 @@ pub async fn world(pool: PgPool, configure: impl FnOnce(&mut ApiState)) -> World
     state.config.github_webhook_secret =
         Some(secrecy::SecretString::from(WEBHOOK_SECRET.to_owned()));
     let (public_key, _) = generate_keypair();
-    state.secret_sealer = Some(SecretEncryption::from_base64("v1", &public_key).unwrap());
-    state.mcp_oauth = Some(McpOAuth::with_engine(
+    state.set_secret_sealer(Some(
+        SecretEncryption::from_base64("v1", &public_key).unwrap(),
+    ));
+    state.set_mcp_oauth(Some(McpOAuth::with_engine(
         store.clone(),
         Arc::new(FakeEngine),
         Arc::new(OperatorOAuthClientRegistry::empty()),
-    ));
-    state.forge = Some(Arc::new(FakeForge));
+    )));
+    state.set_forge(Some(Arc::new(FakeForge)));
     configure(&mut state);
     let router = super::build_router(state.clone());
 

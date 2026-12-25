@@ -115,7 +115,7 @@ pub async fn list_repositories(
         available,
         selected_connection: query.connection,
         can_discover,
-        app_configured: state.api.forge.is_some(),
+        app_configured: state.api.github_app_configured(),
     })
 }
 

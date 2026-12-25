@@ -4,6 +4,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -38,9 +39,14 @@ impl Clock for TestClock {
 /// State whose identity store is in memory; no Postgres is touched.
 fn state() -> (ApiState, Arc<TestClock>) {
     let clock = Arc::new(TestClock(Mutex::new(fixed_now())));
-    let mut state = common::api_state(common::lazy_store(), false);
-    state.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-    (state, clock)
+    let mut deps = common::api_state_deps(
+        common::lazy_store(),
+        false,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    deps.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    (ApiState::new(deps), clock)
 }
 
 fn request(method: &str, uri: &str, peer: &str) -> axum::http::request::Builder {
@@ -339,6 +345,7 @@ async fn session_routes_require_a_live_cli_bearer_token() {
     }
     // The refused requests revoked nothing.
     let record = state
+        .browser_login()
         .identity_store
         .resolve_session(&hash_session_token(&browser), now)
         .await
@@ -362,6 +369,7 @@ async fn tenant_switch_rotates_within_the_callers_tenants_only() {
     let (state, clock) = state();
     // Bob also belongs to a group tenant that Alice does not.
     state
+        .browser_login()
         .identity_store
         .sync_login(
             "github",
@@ -381,6 +389,7 @@ async fn tenant_switch_rotates_within_the_callers_tenants_only() {
         .unwrap();
     let bob = common::seeded_auth_for(&state, "222", "bob").await;
     let bobs = state
+        .browser_login()
         .identity_store
         .list_user_tenants(bob.user_id)
         .await
@@ -416,6 +425,7 @@ async fn tenant_switch_rotates_within_the_callers_tenants_only() {
     assert_eq!(body["expires_in"], 3600);
     let token = body["access_token"].as_str().unwrap();
     let rotated = state
+        .browser_login()
         .identity_store
         .resolve_session(&hash_session_token(token), clock.now())
         .await

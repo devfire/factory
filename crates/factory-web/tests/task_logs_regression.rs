@@ -11,7 +11,7 @@ use common::{FixedClock, FixtureStore, ReadyNow, seed_user};
 use factory_api::auth::LoginAllowlist;
 use factory_api::dto::{RunDetailResponse, TaskLogListResponse};
 use factory_api::github::GithubProvider;
-use factory_api::{ApiConfig, ApiState, build_router};
+use factory_api::{ApiConfig, ApiState, ApiStateDeps, build_router};
 use factory_core::identity_memory::InMemoryIdentityStore;
 use factory_core::ids::{
     ArtifactId, LeaseEpoch, RelativeArtifactPath, RunId, Sha256Hex, StateName, TaskId,
@@ -136,7 +136,7 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
             .connect_lazy("postgres://127.0.0.1:1/unused")
             .unwrap(),
     ));
-    let state = ApiState {
+    let state = ApiState::new(ApiStateDeps {
         run_control: fixture.clone(),
         run_store: fixture.clone(),
         artifact_store: fixture,
@@ -155,7 +155,6 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         intake_rule_store: lazy_pg.clone(),
         schedule_store: lazy_pg.clone(),
         webhook_store: lazy_pg.clone(),
-        status_outbox_store: lazy_pg.clone(),
         forge: None,
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -173,7 +172,7 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
             tokio_util::sync::CancellationToken::new(),
         ),
         draining: Arc::new(AtomicBool::new(false)),
-    };
+    });
     let app = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
 
     // 1. API GET /v1/runs/{run_id} stays bounded and exposes compact diagnostics + log metadata.

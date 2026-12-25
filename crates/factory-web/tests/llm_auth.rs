@@ -11,7 +11,7 @@ use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::dto::OAuthAuthorizationResponse;
 use factory_api::github::GithubProvider;
 use factory_api::llm_openrouter::OpenRouterEnrollment;
-use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router};
+use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck, build_router};
 use factory_core::error::StoreError;
 use factory_core::forge::{
     ForgeAccountType, ForgeConnectApi, ForgeError, ForgeRepository, RepositoryGrant,
@@ -285,7 +285,7 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
                 .expect("build enrollment"),
         )),
     );
-    let state = ApiState {
+    let state = ApiState::new(ApiStateDeps {
         run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
@@ -304,7 +304,6 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
         intake_rule_store: store.clone(),
         schedule_store: store.clone(),
         webhook_store: store.clone(),
-        status_outbox_store: store.clone(),
         forge: Some(Arc::new(InstallOnlyForge)),
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -322,7 +321,7 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
             tokio_util::sync::CancellationToken::new(),
         ),
         draining: Arc::new(AtomicBool::new(false)),
-    };
+    });
     let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
     (store, router, alice, private_key.expose_secret().to_owned())
 }

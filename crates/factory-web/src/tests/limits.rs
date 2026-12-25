@@ -1,5 +1,6 @@
 use super::*;
 use crate::UiRoute;
+use factory_api::ApiStateDeps;
 
 #[tokio::test]
 async fn script_json_escapes_and_csrf_validate_endpoints_work() {
@@ -120,7 +121,7 @@ fn mounted_test_app(
         .connect_lazy("postgres://localhost/unused")
         .expect("valid lazy postgres url");
     let pg = Arc::new(factory_store_pg::PgStore::new(pool));
-    let api_state = ApiState {
+    let api_state = ApiState::new(ApiStateDeps {
         run_control: pg.clone(),
         run_store: pg.clone(),
         artifact_store: pg.clone(),
@@ -133,7 +134,6 @@ fn mounted_test_app(
         intake_rule_store: pg.clone(),
         schedule_store: pg.clone(),
         webhook_store: pg.clone(),
-        status_outbox_store: pg.clone(),
         forge: None,
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -155,7 +155,7 @@ fn mounted_test_app(
             tokio_util::sync::CancellationToken::new(),
         ),
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    };
+    });
     let app = crate::mount_web_and_metrics(Router::new(), api_state.clone());
     (app, api_state)
 }

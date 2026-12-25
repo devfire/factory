@@ -13,7 +13,7 @@ use axum::Router;
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
-use factory_api::{ApiConfig, ApiState, ReadinessCheck};
+use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck};
 use factory_core::error::StoreError;
 use factory_core::identity::{ExternalIdentity, IdentityStore, NewSession, SessionKind};
 use factory_core::ports::Clock;
@@ -147,9 +147,14 @@ pub fn api_state(store: Arc<PgStore>, allow_local_repos: bool) -> ApiState {
 pub async fn api_state_pg(store: Arc<PgStore>, allow_local_repos: bool) -> ApiState {
     seed_cli_session(&store, "111", "alice", ALICE_TOKEN).await;
     seed_cli_session(&store, "222", "bob", BOB_TOKEN).await;
-    let mut state = api_state(store.clone(), allow_local_repos);
-    state.identity_store = store;
-    state
+    let mut deps = api_state_deps(
+        store.clone(),
+        allow_local_repos,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    deps.identity_store = store;
+    ApiState::new(deps)
 }
 
 /// `AuthContext` for a PG-seeded test user (direct store calls in tests).
@@ -186,7 +191,16 @@ pub fn api_state_with_readiness(
     ready: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
 ) -> ApiState {
-    ApiState {
+    ApiState::new(api_state_deps(store, allow_local_repos, ready, draining))
+}
+
+pub fn api_state_deps(
+    store: Arc<PgStore>,
+    allow_local_repos: bool,
+    ready: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+) -> ApiStateDeps {
+    ApiStateDeps {
         run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
@@ -199,7 +213,6 @@ pub fn api_state_with_readiness(
         intake_rule_store: store.clone(),
         schedule_store: store.clone(),
         webhook_store: store.clone(),
-        status_outbox_store: store.clone(),
         forge: None,
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -242,6 +255,7 @@ pub async fn seeded_auth_for(
         BOB_TOKEN
     };
     state
+        .browser_login()
         .identity_store
         .resolve_session(&hash_session_token(token), fixed_now())
         .await

@@ -1,6 +1,7 @@
 //! Live append-only run events, transport-free: `/v1` and the Web UI frame the
 //! same items as SSE.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use factory_core::events::ChangeEvent;
@@ -52,6 +53,18 @@ pub fn initial_cursor(
 }
 
 impl ApiState {
+    /// A [`StreamLoop`] over this state's event bus, sessions and runs.
+    #[must_use]
+    pub fn stream_loop<T: Send>(&self, scope: StreamScope) -> (StreamLoop<T>, ReceiverStream<T>) {
+        StreamLoop::new(
+            &self.streams,
+            Arc::clone(&self.identity_store),
+            self.runs(),
+            Arc::clone(&self.clock),
+            scope,
+        )
+    }
+
     /// Follows the events of one run with `seq > cursor` until it finishes,
     /// the consumer goes away, the session or run stops being accessible, or
     /// the server shuts down.
@@ -67,18 +80,12 @@ impl ApiState {
     ) -> Result<ReceiverStream<RunStreamItem>, ApiError> {
         let permit = self.streams.quota.try_acquire(&auth, &session)?;
         self.runs().get(&auth, run_id).await?;
-        let (stream, items) = StreamLoop::new(
-            &self.streams,
-            self.identity_store.clone(),
-            self.runs(),
-            self.clock.clone(),
-            StreamScope {
-                auth,
-                session,
-                run_id: Some(run_id),
-                min_read_gap: Duration::ZERO,
-            },
-        );
+        let (stream, items) = self.stream_loop(StreamScope {
+            auth,
+            session,
+            run_id: Some(run_id),
+            min_read_gap: Duration::ZERO,
+        });
         tokio::spawn(async move {
             let _permit = permit;
             let _guard = ActiveSseGuard::enter();

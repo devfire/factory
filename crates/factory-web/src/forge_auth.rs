@@ -88,12 +88,9 @@ pub(crate) async fn install(
         Ok(context) => context,
         Err(res) => return res,
     };
-    let Some(forge) = state.api.forge.as_ref() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "This deployment has no GitHub App configured.",
-        )
-            .into_response();
+    let install_url = match state.api.github_app_install_url() {
+        Ok(url) => url,
+        Err(err) => return error_page(err),
     };
     let secure = state
         .auth
@@ -102,7 +99,7 @@ pub(crate) async fn install(
     let cookie = install_cookie(&install_marker(&context), INSTALL_TTL_SECS, secure);
     (
         [(header::SET_COOKIE, cookie)],
-        go_to(forge.install_url().to_string()),
+        go_to(install_url.to_string()),
     )
         .into_response()
 }

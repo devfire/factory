@@ -13,7 +13,7 @@ use factory_api::client::{ClientError, ClientRetryPolicy, FactoryClient};
 use factory_api::dto::{ArtifactListResponse, CreateRunApiRequest, EventListResponse, RunResponse};
 use factory_api::error::ProblemDetails;
 use factory_api::middleware::{handle_tower_error, request_id_middleware};
-use factory_api::{ApiConfig, ApiState, ServeError, serve_with_graceful_shutdown};
+use factory_api::{ApiConfig, ApiState, ApiStateDeps, ServeError, serve_with_graceful_shutdown};
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, RunId};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{
@@ -435,7 +435,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let draining = Arc::new(AtomicBool::new(false));
-    let router = common::build_router(ApiState {
+    let router = common::build_router(ApiState::new(ApiStateDeps {
         run_control: inner.clone(),
         run_store: Arc::new(DelayStore {
             inner: inner.clone(),
@@ -452,7 +452,6 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         intake_rule_store: inner.clone(),
         schedule_store: inner.clone(),
         webhook_store: inner.clone(),
-        status_outbox_store: inner.clone(),
         forge: None,
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -472,7 +471,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             tokio_util::sync::CancellationToken::new(),
         ),
         draining: Arc::clone(&draining),
-    });
+    }));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -505,7 +504,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
     let entered2 = Arc::new(Notify::new());
     let release2 = Arc::new(Notify::new());
     let draining2 = Arc::new(AtomicBool::new(false));
-    let router2 = common::build_router(ApiState {
+    let router2 = common::build_router(ApiState::new(ApiStateDeps {
         run_control: inner.clone(),
         run_store: Arc::new(DelayStore {
             inner: inner.clone(),
@@ -522,7 +521,6 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
         intake_rule_store: inner.clone(),
         schedule_store: inner.clone(),
         webhook_store: inner.clone(),
-        status_outbox_store: inner.clone(),
         forge: None,
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -542,7 +540,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             tokio_util::sync::CancellationToken::new(),
         ),
         draining: Arc::clone(&draining2),
-    });
+    }));
 
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr2 = listener2.local_addr().unwrap();

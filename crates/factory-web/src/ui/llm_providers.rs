@@ -162,7 +162,7 @@ pub async fn list_llm_providers(
     Extension(csrf): Extension<CsrfToken>,
     Query(query): Query<ListLlmProvidersQuery>,
 ) -> Result<Response, ApiError> {
-    let enrollments = state.api.llm_enrollments.enrollments();
+    let enrollments = state.api.llm_enrollments().enrollments();
     let interactive_kinds: Vec<String> = enrollments
         .iter()
         .filter(|e| e.supports_interactive_login())
@@ -176,7 +176,7 @@ pub async fn list_llm_providers(
         })
         .collect();
     let conns = state.api.llm_providers().list(&auth).await?;
-    let now = state.api.clock.now();
+    let now = state.api.now();
     let providers = conns
         .iter()
         .map(|conn| {

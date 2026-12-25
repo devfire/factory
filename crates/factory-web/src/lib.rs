@@ -105,11 +105,12 @@ pub fn metrics_router(handle: PrometheusHandle) -> Router {
 /// and low-cardinality RED metrics middleware onto `api_router`.
 #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router {
+    let login = api_state.browser_login();
     let auth_state = auth::AuthState {
-        identity_store: Arc::clone(&api_state.identity_store),
-        identity_provider: Arc::clone(&api_state.identity_provider),
-        allowlist: Arc::clone(&api_state.allowlist),
-        clock: Arc::clone(&api_state.clock),
+        identity_store: login.identity_store,
+        identity_provider: login.identity_provider,
+        allowlist: login.allowlist,
+        clock: login.clock,
         local_login_enabled: api_state.config.local_login_enabled,
         github_login_enabled: api_state.config.github_login_enabled,
         trusted_proxy_cidrs: Arc::new(api_state.config.trusted_proxy_cidrs.clone()),

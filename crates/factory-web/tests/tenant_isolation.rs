@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode, header};
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
-use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router};
+use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck, build_router};
 use factory_core::error::StoreError;
 use factory_core::events::{BroadcastEventBus, EventBus};
 use factory_core::identity::{
@@ -84,7 +84,7 @@ fn build_app(
     event_bus: Arc<dyn EventBus>,
     cancel: CancellationToken,
 ) -> axum::Router {
-    let state = ApiState {
+    let state = ApiState::new(ApiStateDeps {
         run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
@@ -103,7 +103,6 @@ fn build_app(
         intake_rule_store: store.clone(),
         schedule_store: store.clone(),
         webhook_store: store.clone(),
-        status_outbox_store: store.clone(),
         forge: None,
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -120,7 +119,7 @@ fn build_app(
         config: ApiConfig::default(),
         streams: factory_api::services::stream::StreamHub::new(event_bus, cancel),
         draining: Arc::new(AtomicBool::new(false)),
-    };
+    });
     factory_web::mount_web_and_metrics(build_router(state.clone()), state)
 }
 

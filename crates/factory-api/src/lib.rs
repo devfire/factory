@@ -31,8 +31,11 @@ pub mod openapi;
 pub mod origin;
 pub mod pkce;
 pub mod services;
+mod state;
 mod webhook_routes;
 pub mod webhook_verify;
+
+pub use state::{ApiState, ApiStateDeps, BrowserLogin};
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -48,17 +51,6 @@ use axum::http::header;
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
 use factory_core::error::StoreError;
-use factory_core::forge::{ForgeConnectApi, ForgeIssueApi};
-use factory_core::identity::{IdentityProvider, IdentityStore};
-use factory_core::intake::{
-    IntakeRuleStore, ScheduleStore, StatusOutboxStore, WebhookDeliveryStore, WorkItemStore,
-};
-use factory_core::llm_crypto::SecretEncryption;
-use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
-use factory_core::ports::{
-    ArtifactStore, Clock, RunControlStore, RunQueryStore, SkillStore, WorkflowStore,
-};
-use factory_core::repository::RepositoryStore;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -73,8 +65,7 @@ use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::{LoginAllowlist, require_bearer_auth};
-use crate::auth_service::AuthService;
+use crate::auth::require_bearer_auth;
 use crate::error::ApiError;
 use crate::handlers::{
     approvals, artifacts, auth as auth_handlers, health, identity, identity_admin, llm_providers,
@@ -268,66 +259,6 @@ impl Default for ApiConfig {
             login_limiter: LoginRateLimiter::new(LOGIN_ATTEMPTS_PER_MINUTE, Vec::new()),
             github_webhook_secret: None,
         }
-    }
-}
-
-/// Shared state injected into Axum handlers.
-#[derive(Clone)]
-pub struct ApiState {
-    /// Run creation and approval decisions.
-    pub run_control: Arc<dyn RunControlStore>,
-    /// Tenant-scoped run reads.
-    pub run_store: Arc<dyn RunQueryStore>,
-    pub artifact_store: Arc<dyn ArtifactStore>,
-    pub identity_store: Arc<dyn IdentityStore>,
-    pub identity_provider: Arc<dyn IdentityProvider>,
-    pub allowlist: Arc<LoginAllowlist>,
-    pub workflow_store: Arc<dyn WorkflowStore>,
-    pub repository_store: Arc<dyn RepositoryStore>,
-    pub work_item_store: Arc<dyn WorkItemStore>,
-    pub intake_rule_store: Arc<dyn IntakeRuleStore>,
-    pub schedule_store: Arc<dyn ScheduleStore>,
-    pub webhook_store: Arc<dyn WebhookDeliveryStore>,
-    pub status_outbox_store: Arc<dyn StatusOutboxStore>,
-    /// The deployment's GitHub App; `None` when unconfigured, in which case
-    /// connecting and registering answer `503`.
-    pub forge: Option<Arc<dyn ForgeConnectApi>>,
-    /// GitHub App issue-comment and live collaborator-permission adapter.
-    pub forge_issues: Option<Arc<dyn ForgeIssueApi>>,
-    /// Per-sender webhook trigger rate limiter shared across requests.
-    pub webhook_limiter: webhook_verify::WebhookTriggerRateLimiter,
-    pub skill_store: Arc<dyn SkillStore>,
-    pub llm_provider_store: Arc<dyn LlmProviderStore>,
-    pub mcp_store: Arc<dyn factory_core::mcp::McpAdminStore>,
-    /// MCP server OAuth wiring; `None` makes authorizing answer `503`.
-    pub mcp_oauth: Option<mcp_engine::McpOAuth>,
-    pub llm_enrollments: Arc<LlmEnrollmentRegistry>,
-    /// Serve-side HPKE sealer (public key only). `None` when
-    /// `FACTORY_SECRET_ENCRYPTION_PUBKEY` is unset: connect/callback
-    /// routes then refuse (503) while the rest of the API serves.
-    pub secret_sealer: Option<SecretEncryption>,
-    pub clock: Arc<dyn Clock>,
-    pub readiness: Arc<dyn ReadinessCheck>,
-    pub config: ApiConfig,
-    /// Change bus, stream bulkheads and shutdown signal of the live streams.
-    pub streams: services::stream::StreamHub,
-    pub draining: Arc<AtomicBool>,
-}
-
-impl ApiState {
-    /// How this deployment derives its public origin from a request.
-    #[must_use]
-    pub fn origin_policy(&self) -> origin::OriginPolicy {
-        origin::OriginPolicy::new(
-            self.config.trusted_proxy_cidrs.clone(),
-            self.config.public_base_url.clone(),
-        )
-    }
-
-    /// Session and device-flow operations over this state's identity store.
-    #[must_use]
-    pub fn auth_service(&self) -> AuthService {
-        AuthService::new(Arc::clone(&self.identity_store), Arc::clone(&self.clock))
     }
 }
 

@@ -239,9 +239,14 @@ impl McpAdminStore for FakeMcp {
 
 fn state(fake: Arc<FakeMcp>) -> factory_api::ApiState {
     let pg = common::lazy_store();
-    let mut s = common::api_state(pg, false);
-    s.mcp_store = fake;
-    s
+    let mut deps = common::api_state_deps(
+        pg,
+        false,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    deps.mcp_store = fake;
+    factory_api::ApiState::new(deps)
 }
 
 async fn req(

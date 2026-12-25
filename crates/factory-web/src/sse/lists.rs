@@ -54,18 +54,12 @@ fn list_loop(
     ListLoop,
     tokio_stream::wrappers::ReceiverStream<Result<Event, Infallible>>,
 ) {
-    StreamLoop::new(
-        &state.api.streams,
-        state.api.identity_store.clone(),
-        state.api.runs(),
-        state.api.clock.clone(),
-        StreamScope {
-            auth,
-            session,
-            run_id: None,
-            min_read_gap: SSE_MIN_READ_GAP,
-        },
-    )
+    state.api.stream_loop(StreamScope {
+        auth,
+        session,
+        run_id: None,
+        min_read_gap: SSE_MIN_READ_GAP,
+    })
 }
 
 #[allow(clippy::unnecessary_wraps)] // The list streams' item type.

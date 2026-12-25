@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
-use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router};
+use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck, build_router};
 use factory_core::error::StoreError;
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
@@ -136,7 +136,7 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
     let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
         .await
         .unwrap();
-    let state = ApiState {
+    let state = ApiState::new(ApiStateDeps {
         run_control: store.clone(),
         run_store: store.clone(),
         artifact_store: store.clone(),
@@ -155,7 +155,6 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         intake_rule_store: store.clone(),
         schedule_store: store.clone(),
         webhook_store: store.clone(),
-        status_outbox_store: store.clone(),
         forge: None,
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
@@ -170,7 +169,7 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         config: ApiConfig::default(),
         streams: factory_api::services::stream::StreamHub::new(event_bus, cancel.clone()),
         draining: Arc::new(AtomicBool::new(false)),
-    };
+    });
     let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
 
     // Open live streams before any mutations exist.

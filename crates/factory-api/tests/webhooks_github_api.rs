@@ -133,7 +133,7 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
 
     let issues_clone = issues_fake.clone();
     let w = world(pool.clone(), move |state| {
-        state.forge_issues = Some(issues_clone);
+        state.set_forge_issues(Some(issues_clone));
     })
     .await;
     let store = common::pg_store(pool);

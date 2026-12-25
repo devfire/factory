@@ -56,7 +56,7 @@ async fn request(
 async fn state(pool: PgPool) -> ApiState {
     let store = common::pg_store(pool);
     let mut state = common::api_state_pg(store, false).await;
-    state.forge = Some(Arc::new(FakeForge));
+    state.set_forge(Some(Arc::new(FakeForge)));
     state
 }
 
@@ -203,7 +203,7 @@ async fn connect_register_and_run_stay_inside_one_tenant(pool: PgPool) {
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn without_a_github_app_connecting_is_unavailable(pool: PgPool) {
     let mut state = state(pool).await;
-    state.forge = None;
+    state.set_forge(None);
     let app = common::build_router(state);
     let (status, content_type, _) = request(
         &app,
@@ -281,6 +281,7 @@ async fn refs_resolve_only_for_callers_who_may_run_the_repository(pool: PgPool) 
     .unwrap();
     let member = "member-cli-token-value-000000";
     state
+        .browser_login()
         .identity_store
         .create_session(&NewSession {
             token_sha256: factory_api::auth::hash_session_token(member),
@@ -307,7 +308,7 @@ async fn refs_resolve_only_for_callers_who_may_run_the_repository(pool: PgPool) 
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     let mut without_app = state.clone();
-    without_app.forge = None;
+    without_app.set_forge(None);
     let (status, _, _) = request(
         &common::build_router(without_app),
         "GET",
