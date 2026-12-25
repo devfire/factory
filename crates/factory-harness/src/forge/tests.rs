@@ -135,13 +135,13 @@ async fn connect_server(account_kind: &str, account_id: i64, role: &str) -> Mock
     respond(
         &server,
         "GET",
-        "/orgs/acme/installation",
+        "/user/installations",
         200,
-        json!({
+        json!({ "installations": [{
             "id": 7,
             "account": { "id": account_id, "login": "acme", "type": account_kind },
             "suspended_at": null,
-        }),
+        }] }),
     )
     .await;
     respond(
@@ -172,11 +172,9 @@ async fn only_an_administrator_can_claim_an_installation() {
         ("User", 2, "admin", false),
     ] {
         let server = connect_server(kind, id, role).await;
-        let result = app(&server)
-            .verify_installation("code", "verifier", "acme")
-            .await;
+        let result = app(&server).verify_installations("code", "verifier").await;
         if allowed {
-            assert_eq!(result.unwrap().installation_id, 7, "{kind} {role}");
+            assert_eq!(result.unwrap()[0].installation_id, 7, "{kind} {role}");
         } else {
             assert_eq!(
                 result.unwrap_err(),

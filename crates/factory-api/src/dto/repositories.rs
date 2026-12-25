@@ -22,7 +22,7 @@ pub const MAX_FORGE_NAME_BYTES: usize = 100;
 /// Most members a repository's run access list may name.
 pub const MAX_RUN_ACCESS_USERS: usize = 200;
 
-pub(crate) fn validate_forge_name(value: &str, field: &str) -> Result<(), ValidationError> {
+fn validate_forge_name(value: &str, field: &str) -> Result<(), ValidationError> {
     let valid = !value.is_empty()
         && value.len() <= MAX_FORGE_NAME_BYTES
         && value != "."
@@ -70,16 +70,7 @@ pub struct ResolvedRefResponse {
     pub base_commit_sha: String,
 }
 
-/// Request body for `POST /v1/forge/connections/authorize`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AuthorizeForgeConnectionRequest {
-    /// GitHub organization or user whose App installation to connect.
-    #[schema(min_length = 1, max_length = 100, pattern = "^[A-Za-z0-9._-]+$")]
-    pub account: String,
-}
-
-/// Where to send the person to prove they administer the account.
+/// Where to send the person to prove which accounts they administer.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ForgeAuthorizationResponse {
     /// Open in a browser signed in to Factory as the same user and tenant.

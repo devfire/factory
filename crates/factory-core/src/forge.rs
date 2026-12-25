@@ -365,14 +365,14 @@ pub trait ForgeConnectApi: fmt::Debug + Send + Sync + 'static {
     /// Where the App is installed on an account.
     fn install_url(&self) -> Url;
 
-    /// Exchanges `code` and proves the person administers `account`'s
-    /// installation. The user token is used here and discarded.
-    async fn verify_installation(
+    /// Exchanges `code` and returns every installation of the App whose
+    /// account the person administers; never an empty list. The user token
+    /// is used here and discarded.
+    async fn verify_installations(
         &self,
         code: &str,
         pkce_verifier: &str,
-        account: &str,
-    ) -> Result<VerifiedInstallation, ForgeError>;
+    ) -> Result<Vec<VerifiedInstallation>, ForgeError>;
 
     /// Looks up a repository the installation can reach.
     async fn find_repository(

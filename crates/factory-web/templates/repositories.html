@@ -37,9 +37,16 @@
         <div class="form-section-head">
           <div>
             <h2 class="form-title">Connected installations</h2>
-            <p class="form-sub">Choose an installation to see what it can reach.</p>
+            <p class="form-sub">Installing the App is not enough: connect to add the accounts you administer.</p>
           </div>
         </div>
+        <form method="post" action="/auth/forge/github/connect">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <div class="form-foot">
+            {% if let Some(url) = install_url %}<a class="btn btn-ghost" href="{{ url }}" target="_blank" rel="noopener">Install the App</a>{% endif %}
+            <button class="btn btn-primary" type="submit">Connect GitHub</button>
+          </div>
+        </form>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Account</th><th>Actions</th></tr></thead>
@@ -51,7 +58,7 @@
               </tr>
               {% endfor %}
               {% if connections.is_empty() %}
-              <tr><td colspan="2" class="empty-state">No installations connected. Connect one with <code>factory forge connect &lt;account&gt;</code>.</td></tr>
+              <tr><td colspan="2" class="empty-state">No installations connected. Connect above or with <code>factory forge connect</code>.</td></tr>
               {% endif %}
             </tbody>
           </table>

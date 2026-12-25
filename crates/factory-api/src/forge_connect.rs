@@ -1,6 +1,7 @@
 //! Connecting a GitHub App installation to a tenant. The browser callback
 //! lives in `factory-web`; both halves of the flow live here.
 
+use factory_core::error::StoreError;
 use factory_core::forge::{ForgeConnectApi, ForgeError};
 use factory_core::identity::AuthContext;
 use factory_core::repository::{ForgeConnectRequest, ForgeConnection};
@@ -22,7 +23,7 @@ pub(crate) fn connect_api(state: &ApiState) -> Result<&Arc<dyn ForgeConnectApi>,
     })
 }
 
-/// Starts a connect for `account`, remembering who asked.
+/// Starts a connect, remembering who asked.
 ///
 /// # Errors
 ///
@@ -30,10 +31,8 @@ pub(crate) fn connect_api(state: &ApiState) -> Result<&Arc<dyn ForgeConnectApi>,
 pub async fn start(
     state: &ApiState,
     auth: &AuthContext,
-    account: String,
 ) -> Result<ForgeAuthorizationResponse, ApiError> {
     let forge = connect_api(state)?;
-    crate::dto::validate_forge_name(&account, "account")?;
     let pkce = Pkce::generate();
     let now = state.clock.now();
     let expires_at = now
@@ -48,7 +47,6 @@ pub async fn start(
                 code_verifier: pkce.verifier,
                 tenant_id: auth.tenant_id,
                 user_id: auth.user_id,
-                account,
                 expires_at,
                 created_at: now,
             },
@@ -63,19 +61,22 @@ pub async fn start(
     })
 }
 
-/// Finishes a connect. `auth` must be the browser session of the user and
-/// tenant that started it, so a link sent to someone else connects nothing.
+/// Finishes a connect: connects every installation the person administers and
+/// returns the tenant's connections for them, including ones it already had.
+/// `auth` must be the browser session of the user and tenant that started it,
+/// so a link sent to someone else connects nothing.
 ///
 /// # Errors
 ///
 /// `400` for an unknown or expired state, `403` without admin rights in
-/// Factory or on the GitHub account, `409` if the installation is taken.
+/// Factory or on any installed account, `409` if every installation is
+/// connected to another tenant, `422` if the App is installed nowhere.
 pub async fn complete(
     state: &ApiState,
     auth: &AuthContext,
     code: &str,
     oauth_state: &str,
-) -> Result<ForgeConnection, ApiError> {
+) -> Result<Vec<ForgeConnection>, ApiError> {
     let forge = connect_api(state)?;
     let now = state.clock.now();
     let request = state
@@ -85,17 +86,35 @@ pub async fn complete(
         .ok_or_else(|| {
             ApiError::bad_request("this connect link is unknown, expired, or not yours")
         })?;
-    let installation = forge
-        .verify_installation(
-            code,
-            request.code_verifier.expose_secret(),
-            &request.account,
-        )
+    let installations = forge
+        .verify_installations(code, request.code_verifier.expose_secret())
         .await?;
-    Ok(state
-        .repository_store
-        .insert_connection(auth, forge.host(), &installation, now)
-        .await?)
+    let existing = state.repository_store.list_connections(auth).await?;
+    let mut connections = Vec::new();
+    let mut taken = None;
+    for installation in &installations {
+        if let Some(connection) = existing
+            .iter()
+            .find(|c| c.host == forge.host() && c.installation_id == installation.installation_id)
+        {
+            connections.push(connection.clone());
+            continue;
+        }
+        match state
+            .repository_store
+            .insert_connection(auth, forge.host(), installation, now)
+            .await
+        {
+            Ok(connection) => connections.push(connection),
+            // Another tenant holds this one; the rest can still be connected.
+            Err(err @ StoreError::RepositoryConflict { .. }) => taken = Some(err),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    match taken {
+        Some(err) if connections.is_empty() => Err(err.into()),
+        _ => Ok(connections),
+    }
 }
 
 impl From<ForgeError> for ApiError {

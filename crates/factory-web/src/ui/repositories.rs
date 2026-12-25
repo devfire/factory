@@ -42,6 +42,7 @@ struct RepositoriesTemplate {
     available: Vec<AvailableView>,
     selected_connection: Option<Uuid>,
     can_discover: bool,
+    install_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,15 +112,43 @@ pub async fn list_repositories(
         available,
         selected_connection: query.connection,
         can_discover,
+        install_url: state
+            .api
+            .forge
+            .as_ref()
+            .map(|forge| forge.install_url().to_string()),
     })
 }
 
-#[derive(Debug, Deserialize)]
-pub struct RegisterForm {
-    pub csrf_token: String,
-    pub connection_id: Uuid,
-    #[serde(default)]
-    pub names: Vec<String>,
+/// The register form's body. Built from key/value pairs because the form
+/// deserializer cannot collect repeated `names` checkboxes into a `Vec`.
+#[derive(Debug, PartialEq, Eq)]
+struct RegisterForm {
+    csrf_token: Option<String>,
+    connection_id: Uuid,
+    names: Vec<String>,
+}
+
+impl RegisterForm {
+    fn from_pairs(pairs: Vec<(String, String)>) -> Result<Self, ApiError> {
+        let mut csrf_token = None;
+        let mut connection_id = None;
+        let mut names = Vec::new();
+        for (key, value) in pairs {
+            match key.as_str() {
+                "csrf_token" => csrf_token = Some(value),
+                "connection_id" => connection_id = Uuid::parse_str(&value).ok(),
+                "names" => names.push(value),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            csrf_token,
+            connection_id: connection_id
+                .ok_or_else(|| ApiError::bad_request("connection_id must be a UUID"))?,
+            names,
+        })
+    }
 }
 
 /// `POST /ui/repositories` — bulk-register checked names (admin only).
@@ -131,9 +160,10 @@ pub async fn register_repositories(
     State(state): State<WebState>,
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
-    Form(form): Form<RegisterForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<Response, ApiError> {
-    require_csrf(&csrf, Some(&form.csrf_token))?;
+    let form = RegisterForm::from_pairs(pairs)?;
+    require_csrf(&csrf, form.csrf_token.as_deref())?;
     auth.require_admin("registering repositories")?;
     let connection_id = ForgeConnectionId::from_uuid(form.connection_id);
     if !form.names.is_empty() {
@@ -148,4 +178,32 @@ pub async fn register_repositories(
         form.connection_id
     ))
     .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::FromRequest as _;
+
+    #[tokio::test]
+    async fn every_checked_repository_is_read_from_the_form_body() {
+        let id = Uuid::new_v4();
+        for names in [&[][..], &["factory"], &["factory", "docs"]] {
+            let mut body = format!("csrf_token=t&connection_id={id}");
+            for name in names {
+                body.push_str("&names=");
+                body.push_str(name);
+            }
+            let request = axum::http::Request::post("/ui/repositories")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let Form(pairs) = Form::<Vec<(String, String)>>::from_request(request, &())
+                .await
+                .unwrap();
+            let form = RegisterForm::from_pairs(pairs).unwrap();
+            assert_eq!(form.names, names);
+            assert_eq!(form.connection_id, id);
+        }
+    }
 }

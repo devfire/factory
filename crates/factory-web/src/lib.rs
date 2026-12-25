@@ -31,7 +31,7 @@ use crate::middleware::{
 /// Paths outside `/ui` that only a browser (or a scraper, for `/metrics`)
 /// uses. Exact matches, so that `/auth/device` does not admit the API's
 /// `/auth/device/code` and `/auth/device/token`.
-const BROWSER_PATHS: [&str; 12] = [
+const BROWSER_PATHS: [&str; 13] = [
     "/",
     "/metrics",
     "/auth/github",
@@ -39,6 +39,7 @@ const BROWSER_PATHS: [&str; 12] = [
     "/auth/device",
     "/auth/device/approve",
     "/auth/forge/github/callback",
+    "/auth/forge/github/connect",
     "/auth/llm/{kind}/connect",
     "/auth/llm/connections/{id}/relogin",
     "/auth/llm/{kind}/callback",
@@ -177,9 +178,10 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
         auth: auth_state.clone(),
         api: api_state.clone(),
     };
-    // LLM and MCP connect forms and provider callbacks; the flows themselves
+    // Forge, LLM and MCP connect forms, and LLM and MCP callbacks; the flows themselves
     // live in `factory-api`.
     let oauth_routes = Router::new()
+        .ui_route("/auth/forge/github/connect", post(forge_auth::connect))
         .ui_route("/auth/llm/{kind}/connect", post(llm_auth::connect))
         .ui_route(
             "/auth/llm/connections/{id}/relogin",

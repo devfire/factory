@@ -68,21 +68,20 @@ impl ForgeConnectApi for FakeForge {
         Url::parse("https://github.com/apps/factory/installations/new").unwrap()
     }
 
-    async fn verify_installation(
+    async fn verify_installations(
         &self,
         code: &str,
         _pkce_verifier: &str,
-        account: &str,
-    ) -> Result<VerifiedInstallation, ForgeError> {
+    ) -> Result<Vec<VerifiedInstallation>, ForgeError> {
         if code != "admin" {
             return Err(ForgeError::NotAdministrator);
         }
-        Ok(VerifiedInstallation {
+        Ok(vec![VerifiedInstallation {
             installation_id: 42,
             account_id: 7,
-            account_login: account.to_owned(),
+            account_login: "acme".to_owned(),
             account_type: ForgeAccountType::Organization,
-        })
+        }])
     }
 
     async fn find_repository(

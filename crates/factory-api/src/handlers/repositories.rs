@@ -15,10 +15,9 @@ use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{
-    AuthorizeForgeConnectionRequest, AvailableRepositoriesResponse, BulkCreateRepositoriesRequest,
-    CreateRepositoryRequest, ForgeAuthorizationResponse,
-    ForgeConnectionListResponse, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
-    UpdateRepositoryRequest,
+    AvailableRepositoriesResponse, BulkCreateRepositoriesRequest, CreateRepositoryRequest,
+    ForgeAuthorizationResponse, ForgeConnectionListResponse, RepositoryListResponse,
+    RepositoryResponse, ResolvedRefResponse, UpdateRepositoryRequest,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::forge_connect;
@@ -33,28 +32,23 @@ pub struct ListRepositoriesQuery {
     pub limit: Option<u32>,
 }
 
-/// Start connecting a GitHub App installation (tenant admin only). The
+/// Start connecting GitHub App installations (tenant admin only). The
 /// browser that opens the returned URL must be signed in to Factory as the
 /// same user and tenant.
 #[utoipa::path(
     post, path = "/v1/forge/connections/authorize", tag = "repositories",
     security(("bearer" = [])),
-    request_body = AuthorizeForgeConnectionRequest,
     responses(
         (status = 200, description = "Where to authorize", body = ForgeAuthorizationResponse),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
-        (status = 422, description = "Validation error", body = ProblemDetails),
         (status = 503, description = "No GitHub App configured", body = ProblemDetails),
     )
 )]
 pub async fn authorize_forge_connection(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
-    ApiJson(body): ApiJson<AuthorizeForgeConnectionRequest>,
 ) -> Result<Json<ForgeAuthorizationResponse>, ApiError> {
-    Ok(Json(
-        forge_connect::start(&state, &auth, body.account).await?,
-    ))
+    Ok(Json(forge_connect::start(&state, &auth).await?))
 }
 
 /// List the tenant's connected GitHub App installations.

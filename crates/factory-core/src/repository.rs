@@ -152,14 +152,13 @@ pub struct Repository {
     pub updated_at: DateTime<Utc>,
 }
 
-/// A pending connect: who asked, for which account.
+/// A pending connect: who asked.
 #[derive(Debug, Clone)]
 pub struct ForgeConnectRequest {
     pub state_sha256: Sha256Hex,
     pub code_verifier: SecretString,
     pub tenant_id: Uuid,
     pub user_id: Uuid,
-    pub account: String,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }

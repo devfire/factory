@@ -5,22 +5,21 @@ use uuid::Uuid;
 
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::{
-    AuthorizeForgeConnectionRequest, AvailableRepositoriesResponse, BulkCreateRepositoriesRequest,
-    CreateRepositoryRequest, ForgeAuthorizationResponse, ForgeConnectionListResponse,
-    RepositoryListResponse, RepositoryResponse, ResolvedRefResponse, UpdateRepositoryRequest,
+    AvailableRepositoriesResponse, BulkCreateRepositoriesRequest, CreateRepositoryRequest,
+    ForgeAuthorizationResponse, ForgeConnectionListResponse, RepositoryListResponse,
+    RepositoryResponse, ResolvedRefResponse, UpdateRepositoryRequest,
 };
 
 impl FactoryClient {
-    /// Starts connecting a GitHub App installation (tenant admin only).
+    /// Starts connecting GitHub App installations (tenant admin only).
     ///
     /// # Errors
     ///
     /// Returns [`ClientError`] on HTTP or decode failure.
     pub async fn authorize_forge_connection(
         &self,
-        req: &AuthorizeForgeConnectionRequest,
     ) -> Result<ForgeAuthorizationResponse, ClientError> {
-        self.post_json("v1/forge/connections/authorize", None, req)
+        self.request_json::<(), _>(Method::POST, "v1/forge/connections/authorize", None, None)
             .await
     }
 

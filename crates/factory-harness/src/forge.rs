@@ -26,6 +26,8 @@ use tokio::sync::OnceCell;
 use url::Url;
 
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+/// Most pages of 100 installations read for one person.
+const MAX_INSTALLATION_PAGES: u32 = 10;
 const PUBLIC_HOST: &str = "github.com";
 
 /// Credentials for host-side git over HTTPS. The token travels only in the
@@ -233,6 +235,11 @@ struct Installation {
 }
 
 #[derive(Deserialize)]
+struct Installations {
+    installations: Vec<Installation>,
+}
+
+#[derive(Deserialize)]
 struct Membership {
     state: String,
     role: String,
@@ -409,18 +416,62 @@ impl GitHubApp {
         decode(&send(request).await.map_err(|e| e.into_error(refused))?)
     }
 
-    async fn installation_of(&self, account: &str) -> Result<Installation, ForgeError> {
-        for kind in ["orgs", "users"] {
+    /// The App's installations that `user_token` can see, which includes
+    /// accounts the person merely collaborates on.
+    async fn user_installations(
+        &self,
+        user_token: &ForgeToken,
+    ) -> Result<Vec<Installation>, ForgeError> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_INSTALLATION_PAGES {
             let request = self
-                .request(Method::GET, &format!("/{kind}/{account}/installation"))
-                .bearer_auth(self.app_jwt()?);
-            match send(request).await {
-                Ok(body) => return decode(&body),
-                Err(Failed(Some(StatusCode::NOT_FOUND))) => {}
-                Err(failed) => return Err(failed.into_error(ForgeError::NotInstalled)),
+                .request(Method::GET, "/user/installations")
+                .query(&[("per_page", 100), ("page", page)])
+                .bearer_auth(user_token.expose());
+            let body: Installations = decode(
+                &send(request)
+                    .await
+                    .map_err(|e| e.into_error(ForgeError::Authorization))?,
+            )?;
+            let last = body.installations.len() < 100;
+            all.extend(body.installations);
+            if last {
+                break;
             }
         }
-        Err(ForgeError::NotInstalled)
+        Ok(all)
+    }
+
+    /// Whether the person behind `user_token` (user `me`) administers
+    /// `account`. Access to an installation is not enough: GitHub grants it
+    /// to mere collaborators.
+    async fn administers(
+        &self,
+        user_token: &ForgeToken,
+        me: i64,
+        account: &Account,
+    ) -> Result<Option<ForgeAccountType>, ForgeError> {
+        match account.kind.as_str() {
+            "User" => Ok((account.id == me).then_some(ForgeAccountType::User)),
+            "Organization" if is_path_segment(&account.login) => {
+                let request = self
+                    .request(
+                        Method::GET,
+                        &format!("/user/memberships/orgs/{}", account.login),
+                    )
+                    .bearer_auth(user_token.expose());
+                match send(request).await {
+                    Ok(body) => {
+                        let membership: Membership = decode(&body)?;
+                        Ok((membership.state == "active" && membership.role == "admin")
+                            .then_some(ForgeAccountType::Organization))
+                    }
+                    Err(Failed(Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND))) => Ok(None),
+                    Err(failed) => Err(failed.into_error(ForgeError::NotAdministrator)),
+                }
+            }
+            _ => Err(ForgeError::UnexpectedResponse),
+        }
     }
 
     async fn user_token(&self, code: &str, verifier: &str) -> Result<ForgeToken, ForgeError> {
@@ -596,61 +647,43 @@ impl ForgeConnectApi for GitHubApp {
         .expect("validated host and slug form a URL")
     }
 
-    async fn verify_installation(
+    async fn verify_installations(
         &self,
         code: &str,
         pkce_verifier: &str,
-        account: &str,
-    ) -> Result<VerifiedInstallation, ForgeError> {
-        if !is_path_segment(account) {
+    ) -> Result<Vec<VerifiedInstallation>, ForgeError> {
+        let user_token = self.user_token(code, pkce_verifier).await?;
+        let installations = self.user_installations(&user_token).await?;
+        if installations.is_empty() {
             return Err(ForgeError::NotInstalled);
         }
-        let user_token = self.user_token(code, pkce_verifier).await?;
-        let installation = self.installation_of(account).await?;
-        if installation.suspended_at.is_some() {
-            return Err(ForgeError::AccessRevoked);
+        let request = self
+            .request(Method::GET, "/user")
+            .bearer_auth(user_token.expose());
+        let me: Account = decode(
+            &send(request)
+                .await
+                .map_err(|e| e.into_error(ForgeError::Authorization))?,
+        )?;
+        let mut verified = Vec::new();
+        for installation in installations {
+            if installation.suspended_at.is_some() {
+                continue;
+            }
+            let account = installation.account;
+            if let Some(account_type) = self.administers(&user_token, me.id, &account).await? {
+                verified.push(VerifiedInstallation {
+                    installation_id: installation.id,
+                    account_id: account.id,
+                    account_login: account.login,
+                    account_type,
+                });
+            }
         }
-        let account = installation.account;
-        let as_user = |path: &str| {
-            self.request(Method::GET, path)
-                .bearer_auth(user_token.expose())
-        };
-        // Access to an installation is not enough: GitHub grants it to mere
-        // collaborators. Require administration of the account.
-        let account_type = match account.kind.as_str() {
-            "User" => {
-                let me: Account = decode(
-                    &send(as_user("/user"))
-                        .await
-                        .map_err(|e| e.into_error(ForgeError::Authorization))?,
-                )?;
-                if me.id != account.id {
-                    return Err(ForgeError::NotAdministrator);
-                }
-                ForgeAccountType::User
-            }
-            "Organization" => {
-                let membership: Membership = decode(
-                    &send(as_user(&format!(
-                        "/user/memberships/orgs/{}",
-                        account.login
-                    )))
-                    .await
-                    .map_err(|e| e.into_error(ForgeError::NotAdministrator))?,
-                )?;
-                if membership.state != "active" || membership.role != "admin" {
-                    return Err(ForgeError::NotAdministrator);
-                }
-                ForgeAccountType::Organization
-            }
-            _ => return Err(ForgeError::UnexpectedResponse),
-        };
-        Ok(VerifiedInstallation {
-            installation_id: installation.id,
-            account_id: account.id,
-            account_login: account.login,
-            account_type,
-        })
+        if verified.is_empty() {
+            return Err(ForgeError::NotAdministrator);
+        }
+        Ok(verified)
     }
 
     async fn find_repository(
@@ -713,10 +746,7 @@ impl ForgeConnectApi for GitHubApp {
                 (is_path_segment(&r.name) && is_path_segment(&r.owner.login)).then_some(
                     ForgeRepository {
                         forge_repository_id: r.id,
-                        clone_url: format!(
-                            "{}/{}/{}.git",
-                            self.web_base, r.owner.login, r.name
-                        ),
+                        clone_url: format!("{}/{}/{}.git", self.web_base, r.owner.login, r.name),
                         owner: r.owner.login,
                         name: r.name,
                     },

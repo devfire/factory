@@ -1,14 +1,21 @@
-//! `GET /auth/forge/github/callback` (issue #145): where GitHub sends the
-//! person connecting an App installation. The connect itself starts at
-//! `POST /v1/forge/connections/authorize`; this only binds the answer to the
-//! browser session and hands it to `factory_api::forge_connect`.
+//! The browser half of connecting a GitHub App installation (issue #145): the
+//! cookie + CSRF connect form and the callback. The flow is
+//! `factory_api::forge_connect`, shared with
+//! `POST /v1/forge/connections/authorize`.
 
-use axum::extract::{Query, State};
+use askama::Template;
+use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use factory_api::forge_connect;
 use serde::Deserialize;
 
-use crate::auth::{BrowserFlowState, callback_session, error_page};
+use crate::auth::{BrowserFlowState, callback_session, error_page, require_admin_form};
+
+#[derive(Debug, Deserialize)]
+pub struct ForgeConnectForm {
+    csrf_token: String,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ForgeCallbackQuery {
@@ -16,8 +23,46 @@ pub struct ForgeCallbackQuery {
     state: Option<String>,
 }
 
-fn text(status: StatusCode, body: String) -> Response {
-    (status, body).into_response()
+/// Sends the browser on to GitHub. A page that navigates, not a `303`:
+/// `form-action 'self'` also covers a form's redirects.
+#[derive(Template)]
+#[template(path = "forge_connect.html")]
+struct ForgeConnectTemplate {
+    authorize_url: String,
+}
+
+/// `POST /auth/forge/github/connect` — starts connecting App installations.
+pub(crate) async fn connect(
+    State(state): State<BrowserFlowState>,
+    headers: HeaderMap,
+    Form(form): Form<ForgeConnectForm>,
+) -> Response {
+    let context = match require_admin_form(
+        &state.auth,
+        &headers,
+        &form.csrf_token,
+        "connecting GitHub App installations",
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(res) => return res,
+    };
+    let authorization = match forge_connect::start(&state.api, &context).await {
+        Ok(authorization) => authorization,
+        Err(err) => return error_page(err),
+    };
+    let page = ForgeConnectTemplate {
+        authorize_url: authorization.authorize_url,
+    };
+    match page.render() {
+        Ok(body) => Html(body).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to render the page.",
+        )
+            .into_response(),
+    }
 }
 
 pub(crate) async fn callback(
@@ -30,17 +75,16 @@ pub(crate) async fn callback(
         Err(res) => return res,
     };
     let (Some(code), Some(oauth_state)) = (query.code, query.state) else {
-        return text(StatusCode::BAD_REQUEST, "Missing code or state.".to_owned());
+        return (StatusCode::BAD_REQUEST, "Missing code or state.").into_response();
     };
-    match factory_api::forge_connect::complete(&state.api, &context, &code, &oauth_state).await {
-        Ok(connection) => text(
-            StatusCode::OK,
-            format!(
-                "Connected the GitHub App installation of {}. Register repositories with \
-                 `factory repo add --connection {}`.",
-                connection.account_login, connection.id
-            ),
-        ),
+    match forge_connect::complete(&state.api, &context, &code, &oauth_state).await {
+        // With one connection, go straight to picking its repositories.
+        Ok(connections) => match connections.as_slice() {
+            [only] => {
+                Redirect::to(&format!("/ui/repositories?connection={}", only.id)).into_response()
+            }
+            _ => Redirect::to("/ui/repositories").into_response(),
+        },
         Err(err) => error_page(err),
     }
 }

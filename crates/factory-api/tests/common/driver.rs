@@ -113,7 +113,6 @@ pub fn valid_body(operation_id: &str) -> Value {
         }),
         "local_token" => json!({ "username": "admin", "password": PASSWORD }),
         "switch_tenant" => json!({ "slug": "no-such-tenant" }),
-        "authorize_forge_connection" => json!({ "account": "acme" }),
         "patch_llm_provider" | "patch_mcp_server" | "update_intake_rule" | "update_schedule" => {
             json!({ "enabled": true })
         }

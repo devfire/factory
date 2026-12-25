@@ -300,11 +300,13 @@ In a second terminal, connect the App to your tenant (tenant admin only):
 
 ```sh
 docker compose exec factory factory login
-docker compose exec factory factory forge connect whatever_account_name_you_want
+docker compose exec factory factory forge connect
 ```
 
 Install the App from `install_url` if you have not, then open `authorize_url` in
-a browser signed in to Factory as the same user. Register a repository and run
+a browser signed in to Factory as the same user. It connects every installation
+on an account you administer. You can do the same from the Web UI:
+**Repositories** → **Connect GitHub**. Register a repository and run
 plan → review → implement → pull request on it:
 
 NOTE: You'll get back the connection ID - that's important for subsequent stages!

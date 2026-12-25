@@ -69,13 +69,13 @@ pub use work_items::{
 pub use oauth::OAuthAuthorizationResponse;
 pub use repo_url::{MAX_REPO_URL_BYTES, validate_base_commit_sha, validate_repo_url};
 pub use repositories::{
-    AvailableRepositoriesResponse, AvailableRepositoryResponse, AuthorizeForgeConnectionRequest,
-    BulkCreateRepositoriesRequest, CreateRepositoryRequest, ForgeAccountTypeDto,
-    ForgeAuthorizationResponse, ForgeConnectionListResponse, ForgeConnectionResponse,
-    MAX_FORGE_NAME_BYTES, MAX_RUN_ACCESS_USERS, RepositoryListResponse, RepositoryResponse,
-    ResolvedRefResponse, RunAccessDto, UpdateRepositoryRequest, WorkflowPolicyDto,
+    AvailableRepositoriesResponse, AvailableRepositoryResponse, BulkCreateRepositoriesRequest,
+    CreateRepositoryRequest, ForgeAccountTypeDto, ForgeAuthorizationResponse,
+    ForgeConnectionListResponse, ForgeConnectionResponse, MAX_FORGE_NAME_BYTES,
+    MAX_RUN_ACCESS_USERS, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
+    RunAccessDto, UpdateRepositoryRequest, WorkflowPolicyDto,
 };
-pub(crate) use repositories::{forge_git_ref, validate_ceiling, validate_forge_name};
+pub(crate) use repositories::{forge_git_ref, validate_ceiling};
 pub(crate) use requests::reject_nul;
 pub use requests::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT,

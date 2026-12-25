@@ -62,14 +62,8 @@ async fn state(pool: PgPool) -> ApiState {
 
 /// Starts a connect over HTTP and returns the OAuth `state` it issued.
 async fn authorize(app: &axum::Router, token: &str) -> String {
-    let (status, _, body) = request(
-        app,
-        "POST",
-        "/v1/forge/connections/authorize",
-        token,
-        Some(serde_json::json!({ "account": "acme" })),
-    )
-    .await;
+    let (status, _, body) =
+        request(app, "POST", "/v1/forge/connections/authorize", token, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let url = Url::parse(body["authorize_url"].as_str().unwrap()).unwrap();
     url.query_pairs()
@@ -92,7 +86,14 @@ async fn connect_register_and_run_stay_inside_one_tenant(pool: PgPool) {
     assert_eq!(stolen.unwrap_err().status, StatusCode::BAD_REQUEST);
     let connection = forge_connect::complete(&state, &alice, "admin", &oauth_state)
         .await
+        .unwrap()
+        .remove(0);
+    // Connecting again returns the same connection.
+    let again = authorize(&app, common::ALICE_TOKEN).await;
+    let repeated = forge_connect::complete(&state, &alice, "admin", &again)
+        .await
         .unwrap();
+    assert_eq!(repeated[0].id, connection.id);
     // Without admin rights on the account, nothing is connected.
     let bobs_state = authorize(&app, common::BOB_TOKEN).await;
     let denied = forge_connect::complete(&state, &bob, "member", &bobs_state).await;
@@ -209,7 +210,7 @@ async fn without_a_github_app_connecting_is_unavailable(pool: PgPool) {
         "POST",
         "/v1/forge/connections/authorize",
         common::ALICE_TOKEN,
-        Some(serde_json::json!({ "account": "acme" })),
+        None,
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -222,7 +223,8 @@ async fn registered(app: &axum::Router, state: &ApiState) -> String {
     let oauth_state = authorize(app, common::ALICE_TOKEN).await;
     let connection = forge_connect::complete(state, &alice, "admin", &oauth_state)
         .await
-        .unwrap();
+        .unwrap()
+        .remove(0);
     let body = serde_json::json!({ "connection_id": connection.id.as_uuid(), "name": "app" });
     let (status, _, repository) = request(
         app,
@@ -325,7 +327,8 @@ async fn available_repositories_discover_and_pick(pool: PgPool) {
     let oauth_state = authorize(&app, common::ALICE_TOKEN).await;
     let connection = forge_connect::complete(&state, &alice, "admin", &oauth_state)
         .await
-        .unwrap();
+        .unwrap()
+        .remove(0);
     let uri = format!(
         "/v1/forge/connections/{}/available-repositories",
         connection.id.as_uuid()

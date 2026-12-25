@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use factory_api::client::FactoryClient;
 use factory_api::dto::{
-    AuthorizeForgeConnectionRequest, BulkCreateRepositoriesRequest, CreateRepositoryRequest,
-    RunAccessDto, RunLimitsApiDto, UpdateRepositoryRequest, WorkflowPolicyDto,
+    BulkCreateRepositoriesRequest, CreateRepositoryRequest, RunAccessDto, RunLimitsApiDto,
+    UpdateRepositoryRequest, WorkflowPolicyDto,
 };
 use factory_core::model::CostUsd;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,12 +18,10 @@ use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ForgeCommand {
-    /// Print the URL that connects an account's App installation. Open it in a
-    /// browser signed in to Factory as the same user and tenant.
-    Connect {
-        /// GitHub organization or user name.
-        account: String,
-    },
+    /// Print the URL that connects the App installations of every account you
+    /// administer. Open it in a browser signed in to Factory as the same user
+    /// and tenant.
+    Connect,
     /// List connected installations.
     List,
     /// Disconnect an installation and remove its repositories.
@@ -167,9 +165,9 @@ pub(crate) enum RepoCommand {
 pub(crate) async fn cmd_forge(api: &ApiClientArgs, command: ForgeCommand) -> Result<()> {
     let client = build_client(api)?;
     match command {
-        ForgeCommand::Connect { account } => print_json(
+        ForgeCommand::Connect => print_json(
             &client
-                .authorize_forge_connection(&AuthorizeForgeConnectionRequest { account })
+                .authorize_forge_connection()
                 .await
                 .context("failed to start connecting")?,
         ),

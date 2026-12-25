@@ -573,16 +573,10 @@ paths:
       tags:
       - repositories
       summary: |-
-        Start connecting a GitHub App installation (tenant admin only). The
+        Start connecting GitHub App installations (tenant admin only). The
         browser that opens the returned URL must be signed in to Factory as the
         same user and tenant.
       operationId: authorize_forge_connection
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/AuthorizeForgeConnectionRequest"
-        required: true
       responses:
         "200":
           description: Where to authorize
@@ -595,27 +589,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ForgeAuthorizationResponse"
-        "400":
-          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           description: Tenant admin role required
-          headers:
-            X-Request-Id:
-              schema:
-                type: string
-              description: Request correlation id, echoed or generated
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
-        "413":
-          $ref: "#/components/responses/PayloadTooLarge"
-        "415":
-          $ref: "#/components/responses/UnsupportedMediaType"
-        "422":
-          description: Validation error
           headers:
             X-Request-Id:
               schema:
@@ -7153,19 +7130,6 @@ components:
         task_id:
           type: string
           format: uuid
-    AuthorizeForgeConnectionRequest:
-      type: object
-      description: Request body for `POST /v1/forge/connections/authorize`.
-      required:
-      - account
-      properties:
-        account:
-          type: string
-          description: GitHub organization or user whose App installation to connect.
-          maxLength: 100
-          minLength: 1
-          pattern: ^[A-Za-z0-9._-]+$
-      additionalProperties: false
     AvailableRepositoriesResponse:
       type: object
       required:
@@ -7933,7 +7897,7 @@ components:
       - organization
     ForgeAuthorizationResponse:
       type: object
-      description: Where to send the person to prove they administer the account.
+      description: Where to send the person to prove which accounts they administer.
       required:
       - authorize_url
       - install_url

@@ -261,14 +261,13 @@ impl RepositoryStore for PgStore {
             .map_err(map_sqlx_err)?;
         sqlx::query(
             "INSERT INTO forge_connect_requests \
-             (state_sha256, code_verifier, tenant_id, user_id, account, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             (state_sha256, code_verifier, tenant_id, user_id, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(request.state_sha256.as_str())
         .bind(request.code_verifier.expose_secret())
         .bind(auth.tenant_id)
         .bind(auth.user_id)
-        .bind(&request.account)
         .bind(request.expires_at)
         .bind(request.created_at)
         .execute(&self.pool)
@@ -283,10 +282,10 @@ impl RepositoryStore for PgStore {
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
     ) -> Result<Option<ForgeConnectRequest>, StoreError> {
-        let row: Option<(String, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        let row: Option<(String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "DELETE FROM forge_connect_requests \
              WHERE state_sha256 = $1 AND tenant_id = $2 AND user_id = $3 AND expires_at > $4 \
-             RETURNING code_verifier, account, expires_at, created_at",
+             RETURNING code_verifier, expires_at, created_at",
         )
         .bind(state_sha256.as_str())
         .bind(auth.tenant_id)
@@ -295,17 +294,16 @@ impl RepositoryStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(row.map(
-            |(verifier, account, expires_at, created_at)| ForgeConnectRequest {
+        Ok(
+            row.map(|(verifier, expires_at, created_at)| ForgeConnectRequest {
                 state_sha256: state_sha256.clone(),
                 code_verifier: SecretString::from(verifier),
                 tenant_id: auth.tenant_id,
                 user_id: auth.user_id,
-                account,
                 expires_at,
                 created_at,
-            },
-        ))
+            }),
+        )
     }
 
     async fn insert_connection(
