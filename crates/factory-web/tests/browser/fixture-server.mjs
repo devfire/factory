@@ -63,7 +63,9 @@ const repositoriesPage = layout(`<form method="post" action="/ui/repositories">
   ${['acme/factory', 'acme/docs'].map(label => `<tr data-repo="${label}">
     <td><input type="checkbox" name="names" value="${label}"></td><td>${label}</td></tr>`).join('')}
   <tr id="repoNoMatch" hidden><td colspan="2">No repositories match your search.</td></tr>
-</tbody></table><button type="submit">Register checked</button></form>`);
+</tbody></table><button type="submit">Register checked</button></form>
+<form id="disconnect" method="post" action="/ui/disconnect" data-confirm="Disconnect acme?">
+<button type="submit">Disconnect</button></form>`);
 
 export async function startFixtureServer(runs) {
   const script = await readFile(DASHBOARD_JS);

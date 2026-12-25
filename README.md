@@ -201,6 +201,10 @@ token. [Create the App](https://github.com/settings/apps/new) with:
 
 - Callback URL `http://127.0.0.1:8888/auth/forge/github/callback` (use your
   `FACTORY_PUBLIC_BASE_URL` origin if set)
+- Setup URL `http://127.0.0.1:8888/auth/forge/github/setup` (same origin), with
+  **Redirect on update** checked, so that installing from Factory also connects.
+  Leave **Request user authorization (OAuth) during installation** unchecked:
+  it disables the setup URL
 - Webhook disabled (to start runs from issues, see [GitHub webhooks](#github-webhooks))
 - Repository permissions: Contents (read and write), Pull requests (read and write)
 - Organization permissions: Members (read), to check that whoever connects an
@@ -306,7 +310,9 @@ docker compose exec factory factory forge connect
 Install the App from `install_url` if you have not, then open `authorize_url` in
 a browser signed in to Factory as the same user. It connects every installation
 on an account you administer. You can do the same from the Web UI:
-**Repositories** → **Connect GitHub**. Register a repository and run
+**Repositories** → **Install the App**, which connects the installation when
+GitHub sends you back, or **Connect GitHub** if it is already installed. **Disconnect** removes a
+connection and its repositories. Register a repository and run
 plan → review → implement → pull request on it:
 
 NOTE: You'll get back the connection ID - that's important for subsequent stages!

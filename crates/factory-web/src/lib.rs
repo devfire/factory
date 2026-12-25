@@ -31,7 +31,7 @@ use crate::middleware::{
 /// Paths outside `/ui` that only a browser (or a scraper, for `/metrics`)
 /// uses. Exact matches, so that `/auth/device` does not admit the API's
 /// `/auth/device/code` and `/auth/device/token`.
-const BROWSER_PATHS: [&str; 13] = [
+const BROWSER_PATHS: [&str; 15] = [
     "/",
     "/metrics",
     "/auth/github",
@@ -40,6 +40,8 @@ const BROWSER_PATHS: [&str; 13] = [
     "/auth/device/approve",
     "/auth/forge/github/callback",
     "/auth/forge/github/connect",
+    "/auth/forge/github/install",
+    "/auth/forge/github/setup",
     "/auth/llm/{kind}/connect",
     "/auth/llm/connections/{id}/relogin",
     "/auth/llm/{kind}/callback",
@@ -182,6 +184,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
     // live in `factory-api`.
     let oauth_routes = Router::new()
         .ui_route("/auth/forge/github/connect", post(forge_auth::connect))
+        .ui_route("/auth/forge/github/install", post(forge_auth::install))
         .ui_route("/auth/llm/{kind}/connect", post(llm_auth::connect))
         .ui_route(
             "/auth/llm/connections/{id}/relogin",
@@ -228,6 +231,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
         with_capacity_limits(
             Router::new()
                 .ui_route("/auth/forge/github/callback", get(forge_auth::callback))
+                .ui_route("/auth/forge/github/setup", get(forge_auth::setup))
                 .with_state(browser_flows)
                 .layer(axum_mw::from_fn_with_state(
                     origin_policy.clone(),
@@ -290,6 +294,10 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                 .ui_route(
                     "/ui/repositories",
                     get(ui::list_repositories).post(ui::register_repositories),
+                )
+                .ui_route(
+                    "/ui/repositories/connections/{connection_id}/disconnect",
+                    post(ui::disconnect_connection),
                 )
                 .ui_route(
                     "/ui/schedules/{schedule_id}/enabled",

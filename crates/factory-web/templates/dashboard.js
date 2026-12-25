@@ -53,6 +53,12 @@
   }
   activeNav?.classList.add('active');
 
+  // Destructive forms name their consequences before they are sent.
+  document.addEventListener('submit', event => {
+    const message = event.target.dataset.confirm;
+    if (message && !window.confirm(message)) event.preventDefault();
+  });
+
   // Narrow the pickable repositories as the user types. Hidden rows stay
   // checked and are still submitted.
   const repoSearch = document.getElementById('repoSearch');

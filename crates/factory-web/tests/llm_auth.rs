@@ -13,9 +13,14 @@ use factory_api::github::GithubProvider;
 use factory_api::llm_openrouter::OpenRouterEnrollment;
 use factory_api::{ApiConfig, ApiState, ReadinessCheck, build_router};
 use factory_core::error::StoreError;
+use factory_core::forge::{
+    ForgeAccountType, ForgeConnectApi, ForgeError, ForgeRepository, RepositoryGrant,
+    VerifiedInstallation,
+};
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
+use factory_core::ids::CommitSha;
 use factory_core::llm_crypto::{SecretDecryptionRing, canonical_aad};
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
 use factory_core::ports::Clock;
@@ -80,6 +85,126 @@ async fn seed_admin(store: &PgStore) -> AuthContext {
     }
 }
 
+#[derive(Debug)]
+struct InstallOnlyForge;
+
+#[async_trait]
+impl ForgeConnectApi for InstallOnlyForge {
+    fn host(&self) -> &'static str {
+        "github.com"
+    }
+    fn app_slug(&self) -> &'static str {
+        "factory"
+    }
+    fn authorize_url(&self, state: &str, _: &str) -> url::Url {
+        url::Url::parse_with_params("https://github.example/authorize", [("state", state)]).unwrap()
+    }
+    fn install_url(&self) -> url::Url {
+        url::Url::parse("https://github.example/install").unwrap()
+    }
+    async fn verify_installations(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<VerifiedInstallation>, ForgeError> {
+        unimplemented!()
+    }
+    async fn find_repository(
+        &self,
+        _: i64,
+        _: &str,
+        _: &str,
+    ) -> Result<ForgeRepository, ForgeError> {
+        unimplemented!()
+    }
+    async fn list_installation_repositories(
+        &self,
+        _: i64,
+    ) -> Result<Vec<ForgeRepository>, ForgeError> {
+        unimplemented!()
+    }
+    async fn resolve_commit(&self, _: &RepositoryGrant, _: &str) -> Result<CommitSha, ForgeError> {
+        unimplemented!()
+    }
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn installing_from_factory_starts_a_connect_on_return(pool: PgPool) {
+    let (_store, router, _alice, _key) = setup(pool).await;
+    let get = |cookie: String, query: &str| {
+        Request::builder()
+            .uri(format!("/auth/forge/github/setup?{query}"))
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let session = format!("factory_session={ADMIN_BROWSER}");
+
+    let (status, headers, body) = post_form(&router, "/auth/forge/github/install").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("https://github.example/install"), "{body}");
+    let marker = headers[header::SET_COOKIE].to_str().unwrap();
+    let marker = marker.split(';').next().unwrap();
+    let installed = "installation_id=1&setup_action=install";
+
+    let (status, headers, body) =
+        send(&router, get(format!("{session}; {marker}"), installed)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("https://github.example/authorize?state="),
+        "{body}"
+    );
+    assert!(
+        headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+
+    // A bare link, someone else's marker, an unapproved request and a signed
+    // out browser start nothing.
+    for (cookie, query) in [
+        (session.clone(), installed),
+        (format!("{session}; factory_forge_install=other"), installed),
+        (format!("{session}; {marker}"), "setup_action=request"),
+        (marker.to_owned(), installed),
+    ] {
+        let (status, headers, _) = send(&router, get(cookie, query)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), "/ui/repositories");
+    }
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn disconnecting_from_the_page_drops_the_connection(pool: PgPool) {
+    let (store, router, alice, _key) = setup(pool).await;
+    let installation = VerifiedInstallation {
+        installation_id: 42,
+        account_id: 7,
+        account_login: "acme".to_owned(),
+        account_type: ForgeAccountType::Organization,
+    };
+    let connection = factory_core::repository::RepositoryStore::insert_connection(
+        store.as_ref(),
+        &alice,
+        "github.com",
+        &installation,
+        FixedClock.now(),
+    )
+    .await
+    .unwrap();
+    let uri = format!("/ui/repositories/connections/{}/disconnect", connection.id);
+
+    let (status, headers, _) = post_form(&router, &uri).await;
+
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location(&headers), "/ui/repositories");
+    let left = factory_core::repository::RepositoryStore::list_connections(store.as_ref(), &alice)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 0);
+}
+
 async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String) {
     let store = Arc::new(PgStore::new(pool));
     let alice = seed_admin(&store).await;
@@ -124,7 +249,7 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
         schedule_store: store.clone(),
         webhook_store: store.clone(),
         status_outbox_store: store.clone(),
-        forge: None,
+        forge: Some(Arc::new(InstallOnlyForge)),
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: store.clone(),

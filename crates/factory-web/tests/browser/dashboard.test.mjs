@@ -119,3 +119,22 @@ test('typing narrows the pickable repositories and keeps hidden ones checked', a
   assert.equal(await page.evaluate("document.getElementById('repoNoMatch').hidden"), true);
   assert.equal(await page.evaluate("new FormData(document.querySelector('form')).getAll('names').join()"), 'acme/factory');
 });
+
+test('a form with a confirmation is sent only when it is accepted', async t => {
+  const { page } = await open(t, '/ui/repositories', []);
+  const submit = accepted => page.evaluate(`{
+    window.confirm = message => { window.asked = message; return ${accepted}; };
+    const form = document.getElementById('disconnect');
+    let prevented;
+    form.addEventListener('submit', event => { prevented = event.defaultPrevented; }, { once: true });
+    document.addEventListener('submit', event => { prevented = event.defaultPrevented; event.preventDefault(); }, { once: true });
+    form.requestSubmit();
+    window.prevented = prevented;
+  }`);
+
+  await submit(false);
+  assert.equal(await page.evaluate('window.prevented'), true);
+  assert.equal(await page.evaluate('window.asked'), 'Disconnect acme?');
+  await submit(true);
+  assert.equal(await page.evaluate('window.prevented'), false);
+});

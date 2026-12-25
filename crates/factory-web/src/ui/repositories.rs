@@ -4,7 +4,7 @@
 //! `RepositoryService::create_many`.
 
 use askama::Template;
-use axum::extract::{Extension, Form, Query, State};
+use axum::extract::{Extension, Form, Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::common::{fmt_ts, render_html, require_csrf};
+use super::work_items::CsrfOnlyForm;
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -42,7 +43,7 @@ struct RepositoriesTemplate {
     available: Vec<AvailableView>,
     selected_connection: Option<Uuid>,
     can_discover: bool,
-    install_url: Option<String>,
+    app_configured: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,12 +113,30 @@ pub async fn list_repositories(
         available,
         selected_connection: query.connection,
         can_discover,
-        install_url: state
-            .api
-            .forge
-            .as_ref()
-            .map(|forge| forge.install_url().to_string()),
+        app_configured: state.api.forge.is_some(),
     })
+}
+
+/// `POST /ui/repositories/connections/{id}/disconnect` — drops a connection
+/// and its repositories (admin only, enforced by the store).
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF, authz, an unknown connection, or store failure.
+pub async fn disconnect_connection(
+    State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(csrf): Extension<CsrfToken>,
+    Path(id): Path<Uuid>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Result<Response, ApiError> {
+    require_csrf(&csrf, Some(&form.csrf_token))?;
+    state
+        .api
+        .repositories()
+        .disconnect(&auth, ForgeConnectionId::from_uuid(id))
+        .await?;
+    Ok(Redirect::to("/ui/repositories").into_response())
 }
 
 /// The register form's body. Built from key/value pairs because the form

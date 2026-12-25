@@ -37,13 +37,13 @@
         <div class="form-section-head">
           <div>
             <h2 class="form-title">Connected installations</h2>
-            <p class="form-sub">Installing the App is not enough: connect to add the accounts you administer.</p>
+            <p class="form-sub">Install the App to add an account. If it is already installed, connect it.</p>
           </div>
         </div>
         <form method="post" action="/auth/forge/github/connect">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           <div class="form-foot">
-            {% if let Some(url) = install_url %}<a class="btn btn-ghost" href="{{ url }}" target="_blank" rel="noopener">Install the App</a>{% endif %}
+            {% if app_configured %}<button class="btn btn-ghost" type="submit" formaction="/auth/forge/github/install">Install the App</button>{% endif %}
             <button class="btn btn-primary" type="submit">Connect GitHub</button>
           </div>
         </form>
@@ -54,7 +54,15 @@
               {% for connection in connections %}
               <tr>
                 <td>{{ connection.label }}{% if connection.selected %} (selected){% endif %}</td>
-                <td><a class="btn btn-ghost" href="/ui/repositories?connection={{ connection.id }}">Pick repositories</a></td>
+                <td>
+                  <div class="form-inline">
+                    <a class="btn btn-ghost" href="/ui/repositories?connection={{ connection.id }}">Pick repositories</a>
+                    <form method="post" action="/ui/repositories/connections/{{ connection.id }}/disconnect" data-confirm="Disconnect {{ connection.label }}? Its repositories are removed from Factory and their pending work is cancelled. The App stays installed on GitHub.">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                      <button class="btn btn-ghost" type="submit">Disconnect</button>
+                    </form>
+                  </div>
+                </td>
               </tr>
               {% endfor %}
               {% if connections.is_empty() %}
