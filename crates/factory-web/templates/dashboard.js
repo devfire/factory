@@ -52,6 +52,27 @@
     if (contains && item.pathname.length > (activeNav?.pathname.length ?? 0)) activeNav = item;
   }
   activeNav?.classList.add('active');
+
+  // Narrow the pickable repositories as the user types. Hidden rows stay
+  // checked and are still submitted.
+  const repoSearch = document.getElementById('repoSearch');
+  function filterRepos() {
+    const query = repoSearch.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of document.querySelectorAll('tr[data-repo]')) {
+      row.hidden = !row.dataset.repo.toLowerCase().includes(query);
+      if (!row.hidden) visible++;
+    }
+    document.getElementById('repoNoMatch').hidden = visible !== 0;
+  }
+  if (repoSearch) {
+    repoSearch.addEventListener('input', filterRepos);
+    // Enter would submit the register form around the field.
+    repoSearch.addEventListener('keydown', event => {
+      if (event.key === 'Enter') event.preventDefault();
+    });
+    filterRepos(); // the browser may restore the query on back-navigation
+  }
   const search = document.getElementById('searchInput');
   const filters = document.querySelectorAll('[data-filter]');
   const runRows = () => document.querySelectorAll('tr[data-run-id]');

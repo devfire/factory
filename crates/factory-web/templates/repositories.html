@@ -77,16 +77,25 @@
               <p class="form-sub">Check the repositories to register under default settings.</p>
             </div>
           </div>
+          {% if !available.is_empty() %}
+          <div class="table-toolbar">
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="search" id="repoSearch" class="search-input" placeholder="Search repositories..." aria-label="Search repositories" autocomplete="off" />
+            </div>
+          </div>
+          {% endif %}
           <div class="table-wrap">
             <table>
               <thead><tr><th></th><th>Repository</th></tr></thead>
               <tbody>
                 {% for repo in available %}
-                <tr>
+                <tr data-repo="{{ repo.label }}">
                   <td><input type="checkbox" name="names" value="{{ repo.name }}" /></td>
                   <td>{{ repo.label }}</td>
                 </tr>
                 {% endfor %}
+                <tr id="repoNoMatch" hidden><td colspan="2" class="empty-state">No repositories match your search.</td></tr>
                 {% if available.is_empty() %}
                 <tr><td colspan="2" class="empty-state">Everything this installation can reach is already registered.</td></tr>
                 {% endif %}

@@ -97,3 +97,25 @@ test('keyboard focus stays on a run link across a live list update', async t => 
     await page.evaluate("[...document.querySelectorAll('tr[data-run-id]')].map(row => row.dataset.runId)"),
     [NEWEST, FIRST, SECOND]);
 });
+
+test('typing narrows the pickable repositories and keeps hidden ones checked', async t => {
+  const { page } = await open(t, '/ui/repositories', []);
+  const type = query => page.evaluate(`{
+    const search = document.getElementById('repoSearch');
+    search.value = ${JSON.stringify(query)};
+    search.dispatchEvent(new Event('input'));
+  }`);
+  const shown = () => page.evaluate(
+    "[...document.querySelectorAll('tr[data-repo]')].filter(row => !row.hidden).map(row => row.dataset.repo)");
+
+  await page.evaluate("document.querySelector('input[value=\"acme/factory\"]').click()");
+  await type(' DOC ');
+  assert.deepEqual(await shown(), ['acme/docs']);
+  await type('nothing');
+  assert.deepEqual(await shown(), []);
+  assert.equal(await page.evaluate("document.getElementById('repoNoMatch').hidden"), false);
+  await type('');
+  assert.deepEqual(await shown(), ['acme/factory', 'acme/docs']);
+  assert.equal(await page.evaluate("document.getElementById('repoNoMatch').hidden"), true);
+  assert.equal(await page.evaluate("new FormData(document.querySelector('form')).getAll('names').join()"), 'acme/factory');
+});

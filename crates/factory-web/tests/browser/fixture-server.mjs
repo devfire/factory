@@ -57,6 +57,14 @@ const runPage = item => layout(`<div id="workflow">${pipeline(item)}</div>
   <div class="detail-body"><section id="plan">Plan</section></div>
 </section>`);
 
+const repositoriesPage = layout(`<form method="post" action="/ui/repositories">
+<input type="search" id="repoSearch">
+<table><tbody>
+  ${['acme/factory', 'acme/docs'].map(label => `<tr data-repo="${label}">
+    <td><input type="checkbox" name="names" value="${label}"></td><td>${label}</td></tr>`).join('')}
+  <tr id="repoNoMatch" hidden><td colspan="2">No repositories match your search.</td></tr>
+</tbody></table><button type="submit">Register checked</button></form>`);
+
 export async function startFixtureServer(runs) {
   const script = await readFile(DASHBOARD_JS);
   const streams = new Map(); // SSE path -> set of open responses
@@ -80,6 +88,7 @@ export async function startFixtureServer(runs) {
       response.on('close', () => open.delete(response));
       return undefined;
     }
+    if (pathname === '/ui/repositories') return reply(200, 'text/html', repositoriesPage);
     if (pathname === '/ui') return reply(200, 'text/html', indexPage(state.runs));
     const item = state.runs.find(candidate => pathname === `/ui/runs/${candidate.id}`);
     if (!item) return reply(404, 'text/plain', 'Not found');
