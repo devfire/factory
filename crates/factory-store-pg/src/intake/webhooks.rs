@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::forge::RepositoryGrant;
 use factory_core::identity::{AuthContext, TenantRole};
-use factory_core::ids::{RepositoryId, WorkItemId};
+use factory_core::ids::{IntakeRuleId, RepositoryId, WorkItemId};
 use factory_core::intake::{
     EnqueueOutcome, NewWorkItem, OutboxRenderContext, WebhookDeliveryRecord, WebhookDeliveryStore,
     WebhookIngestOutcome, WebhookOutcome, WebhookRepoTarget, WorkSourceKind,
@@ -385,6 +385,7 @@ impl WebhookDeliveryStore for PgStore {
         repository_id: RepositoryId,
         dedup_key: &str,
         reason: &str,
+        rule_ids: Option<&[IntakeRuleId]>,
         now: DateTime<Utc>,
     ) -> Result<WebhookIngestOutcome, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
@@ -399,6 +400,7 @@ impl WebhookDeliveryStore for PgStore {
              WHERE tenant_id = $3 \
                AND repository_id = $4 \
                AND external_dedup_key = $5 \
+               AND ($6::uuid[] IS NULL OR rule_id = ANY($6)) \
                AND status IN ('pending_triage', 'triaging', 'queued') \
              RETURNING id, source_kind, external_issue_number",
         )
@@ -407,6 +409,7 @@ impl WebhookDeliveryStore for PgStore {
         .bind(tenant_id)
         .bind(repository_id.as_uuid())
         .bind(dedup_key)
+        .bind(rule_ids.map(|ids| ids.iter().map(IntakeRuleId::as_uuid).collect::<Vec<_>>()))
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;

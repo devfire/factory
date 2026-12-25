@@ -8,6 +8,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use factory_core::forge::{ForgeConnectApi, ForgeIssueApi};
 use factory_core::identity::AuthContext;
+use factory_core::ids::IntakeRuleId;
 use factory_core::intake::{
     IntakeRule, IntakeRuleStore, TriggerKind, WebhookDeliveryRecord, WebhookDeliveryStore,
     WebhookOutcome, WebhookRepoTarget,
@@ -17,8 +18,8 @@ use secrecy::{ExposeSecret, SecretString};
 use tracing::warn;
 
 use super::github_intake_match::{
-    build_github_issue_work_item, find_assigned_rule, find_labeled_rule, find_mention_rule,
-    is_payload_too_old, map_ingest_outcome, validate_github_headers,
+    build_github_issue_work_item, find_assigned_rule, find_labeled_rule, find_labeled_rule_ids,
+    find_mention_rule, is_payload_too_old, map_ingest_outcome, validate_github_headers,
 };
 use crate::dto::webhooks::{
     GithubIssuePayload, GithubUserRef, GithubWebhookPayload, WebhookAckResponse, WebhookOutcomeDto,
@@ -258,6 +259,7 @@ impl GithubIntakeService {
                     sender,
                     issue,
                     None,
+                    None,
                     find_labeled_rule(rules, label),
                     default_branch,
                     meta,
@@ -279,6 +281,7 @@ impl GithubIntakeService {
                     target,
                     sender,
                     issue,
+                    None,
                     None,
                     find_assigned_rule(rules, assignee),
                     default_branch,
@@ -346,6 +349,7 @@ impl GithubIntakeService {
             sender,
             issue,
             Some(comment.id),
+            Some(comment.body.as_str()),
             matched,
             default_branch,
             meta,
@@ -361,6 +365,7 @@ impl GithubIntakeService {
         sender: &GithubUserRef,
         issue: &GithubIssuePayload,
         trigger_comment_id: Option<i64>,
+        trigger_comment: Option<&str>,
         matched_rule: Option<IntakeRule>,
         default_branch: Option<&str>,
         meta: &DeliveryMeta,
@@ -391,6 +396,7 @@ impl GithubIntakeService {
             auth,
             issue,
             trigger_comment_id,
+            trigger_comment,
             rule,
             default_branch,
         );
@@ -424,7 +430,7 @@ impl GithubIntakeService {
                 )
                 .await;
         };
-        if action == "unlabeled" {
+        let rule_scope: Option<Vec<IntakeRuleId>> = if action == "unlabeled" {
             let removed = payload.label.as_ref().map_or("", |l| l.name.as_str());
             let rules = self
                 .rule_store
@@ -434,7 +440,8 @@ impl GithubIntakeService {
                     TriggerKind::GithubIssueLabeled,
                 )
                 .await?;
-            if find_labeled_rule(rules, removed).is_none() {
+            let ids = find_labeled_rule_ids(rules, removed);
+            if ids.is_empty() {
                 return self
                     .record_ignored(
                         &meta.record(WebhookOutcome::IgnoredUnmatched, Some(target.tenant_id)),
@@ -442,7 +449,10 @@ impl GithubIntakeService {
                     )
                     .await;
             }
-        }
+            Some(ids)
+        } else {
+            None
+        };
         let dedup_key = format!("gh:issue:{}", issue.number);
         let reason = format!("cancelled via GitHub issues.{action}");
         let outcome = self
@@ -453,6 +463,7 @@ impl GithubIntakeService {
                 target.repository_id,
                 &dedup_key,
                 &reason,
+                rule_scope.as_deref(),
                 now,
             )
             .await?;

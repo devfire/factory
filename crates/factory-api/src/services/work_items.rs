@@ -79,7 +79,7 @@ impl WorkItemService {
         }
         let prompt = match input.prompt {
             Some(explicit) => explicit,
-            None => render_work_item_prompt("", &input.title, &input.body, None),
+            None => render_work_item_prompt("", &input.title, &input.body, None, None),
         };
         let _limits = validate_work_item_run_inputs(&prompt, &input.verify_command, &input.limits)?;
 

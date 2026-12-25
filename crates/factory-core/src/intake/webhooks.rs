@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::error::StoreError;
 use crate::forge::RepositoryGrant;
 use crate::identity::AuthContext;
-use crate::ids::{RepositoryId, WorkItemId};
+use crate::ids::{IntakeRuleId, RepositoryId, WorkItemId};
 use crate::repository::{RepositorySettings, RunAccess};
 
 use super::types::{NewWorkItem, WorkItem};
@@ -155,6 +155,10 @@ pub trait WebhookDeliveryStore: Send + Sync + 'static {
     /// Atomically checks/records `delivery` and cancels any pre-run active work
     /// item matching `(tenant_id, repository_id, dedup_key)` in the SAME
     /// transaction (e.g. on `issues.unlabeled` or `issues.closed`).
+    /// When `rule_ids` is `Some`, only items created by one of those rules
+    /// are cancelled, so removing a label cannot cancel an item started by
+    /// a mention or assignment for the same issue; `None` cancels any rule.
+    #[allow(clippy::too_many_arguments)]
     async fn record_webhook_and_cancel(
         &self,
         delivery: &WebhookDeliveryRecord,
@@ -162,6 +166,7 @@ pub trait WebhookDeliveryStore: Send + Sync + 'static {
         repository_id: RepositoryId,
         dedup_key: &str,
         reason: &str,
+        rule_ids: Option<&[IntakeRuleId]>,
         now: DateTime<Utc>,
     ) -> Result<WebhookIngestOutcome, StoreError>;
 

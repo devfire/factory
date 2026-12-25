@@ -424,4 +424,74 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     let (st, recovered) = send_webhook(r, "d-forge-down", "issues", &payload_44, true).await;
     assert_eq!(st, 200, "{recovered}");
     assert_eq!(recovered["outcome"], "accepted");
+
+    // 9. #254: a mention comment's text reaches the prompt delimited, and
+    // removing the label afterwards does not cancel the mention-started item.
+    factory_core::intake::IntakeRuleStore::create_intake_rule(
+        store.as_ref(),
+        &auth,
+        &factory_core::intake::NewIntakeRule {
+            repository_id: repo.id,
+            name: "mention-factory".to_owned(),
+            enabled: true,
+            filter: factory_core::intake::TriggerFilter::GithubIssueCommentMention {
+                mention_handle: Some("factory".to_owned()),
+            },
+            workflow_id: wf.workflow.id,
+            target_ref: "main".to_owned(),
+            priority: factory_core::intake::WorkPriority::High,
+            prompt_template: String::new(),
+            verify_command: Vec::new(),
+            limits: factory_core::model::LimitCeiling::default(),
+            triage_config_json: json!({ "mode": "none" }),
+        },
+        common::fixed_now(),
+    )
+    .await
+    .unwrap();
+    let mention_payload = json!({
+        "action": "created",
+        "installation": { "id": 901 },
+        "repository": { "id": 9010, "default_branch": "main" },
+        "sender": { "id": 7001, "login": "ghalice", "type": "User" },
+        "issue": {
+            "id": 45000,
+            "number": 45,
+            "title": "Mention issue",
+            "body": "body text",
+            "html_url": "https://github.com/acme/demo/issues/45",
+        },
+        "comment": {
+            "id": 999,
+            "body": "@factory only fix the parser, leave the CLI alone",
+        },
+    });
+    let (st, mention) = send_webhook(
+        r,
+        "d-issue-45-mention",
+        "issue_comment",
+        &mention_payload,
+        true,
+    )
+    .await;
+    assert_eq!(st, 200, "{mention}");
+    assert_eq!(mention["outcome"], "accepted");
+    let mention_id: WorkItemId =
+        WorkItemId::from_uuid(mention["work_item_id"].as_str().unwrap().parse().unwrap());
+    let mention_item = store.get_work_item(&auth, mention_id).await.unwrap();
+    assert!(mention_item.prompt.contains(
+        "<untrusted_work_item_comment>\n@factory only fix the parser, leave the CLI alone\n</untrusted_work_item_comment>"
+    ));
+    let unlabel_45 = json!({
+        "action": "unlabeled",
+        "installation": { "id": 901 },
+        "repository": { "id": 9010 },
+        "sender": { "id": 7001, "login": "ghalice", "type": "User" },
+        "issue": { "id": 45000, "number": 45, "title": "Mention issue" },
+        "label": { "name": "factory" },
+    });
+    let (st, canc45) = send_webhook(r, "d-issue-45-unlabel", "issues", &unlabel_45, true).await;
+    assert_eq!(st, 200, "{canc45}");
+    let kept = store.get_work_item(&auth, mention_id).await.unwrap();
+    assert_eq!(kept.status, factory_core::intake::WorkItemStatus::Queued);
 }

@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use factory_core::identity::AuthContext;
+use factory_core::ids::IntakeRuleId;
 use factory_core::intake::{
     IntakeRule, MAX_WORK_ITEM_BODY_BYTES, MAX_WORK_ITEM_TITLE_BYTES, NewWorkItem, TriggerFilter,
     WebhookIngestOutcome, WebhookRepoTarget, WorkItemCreator, WorkItemStatus, WorkSourceKind,
@@ -67,6 +68,20 @@ pub(crate) fn find_labeled_rule(rules: Vec<IntakeRule>, label_name: &str) -> Opt
     })
 }
 
+pub(crate) fn find_labeled_rule_ids(rules: Vec<IntakeRule>, label_name: &str) -> Vec<IntakeRuleId> {
+    rules
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                &r.filter,
+                TriggerFilter::GithubIssueLabeled { label }
+                    if label.eq_ignore_ascii_case(label_name)
+            )
+        })
+        .map(|r| r.id)
+        .collect()
+}
+
 pub(crate) fn find_assigned_rule(rules: Vec<IntakeRule>, assignee: &str) -> Option<IntakeRule> {
     rules.into_iter().find(|r| {
         matches!(
@@ -126,6 +141,7 @@ pub(crate) fn build_github_issue_work_item(
     auth: AuthContext,
     issue: &GithubIssuePayload,
     trigger_comment_id: Option<i64>,
+    trigger_comment: Option<&str>,
     rule: IntakeRule,
     default_branch: Option<&str>,
 ) -> NewWorkItem {
@@ -145,7 +161,13 @@ pub(crate) fn build_github_issue_work_item(
         .as_deref()
         .filter(|u| url::Url::parse(u).is_ok_and(|parsed| parsed.scheme() == "https"))
         .map(str::to_owned);
-    let prompt = render_work_item_prompt(&rule.prompt_template, &title, &body, url.as_deref());
+    let prompt = render_work_item_prompt(
+        &rule.prompt_template,
+        &title,
+        &body,
+        url.as_deref(),
+        trigger_comment,
+    );
     let target_ref = if rule.target_ref.trim().is_empty() {
         default_branch
             .filter(|b| factory_dsl::is_valid_branch(b))
