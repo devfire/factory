@@ -289,17 +289,98 @@ pub fn render_status_comment(ctx: &OutboxRenderContext, public_base_url: Option<
     {
         let safe = truncate_chars(&neutralize_forge_text(reason), 500);
         lines.push(format!("- **Reason**: {safe}"));
-    } else if let Some(detail) = item
-        .status_detail
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        && matches!(
-            item.status,
-            WorkItemStatus::Failed | WorkItemStatus::TimedOut | WorkItemStatus::Cancelled
-        )
-    {
-        let safe = truncate_chars(&neutralize_forge_text(detail), 500);
-        lines.push(format!("- **Detail**: {safe}"));
+    } else if let Some(failure) = match item.status {
+        WorkItemStatus::Failed => Some("The run failed. Details are available in Factory."),
+        WorkItemStatus::TimedOut => {
+            Some("The run timed out. Details are available in Factory.")
+        }
+        WorkItemStatus::Cancelled => Some("The work item was cancelled."),
+        WorkItemStatus::PendingTriage
+        | WorkItemStatus::Triaging
+        | WorkItemStatus::Declined
+        | WorkItemStatus::Queued
+        | WorkItemStatus::Running
+        | WorkItemStatus::WaitingApproval
+        | WorkItemStatus::Succeeded => None,
+    } {
+        // `status_detail` is deliberately never rendered: it may contain
+        // run output (e.g. the tail of a failed step's stderr) that is
+        // only visible to tenant members, while this comment is posted
+        // wherever the source issue is visible.
+        lines.push(format!("- **Detail**: {failure}"));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_core::forge::RepositoryGrant;
+    use factory_core::ids::{RepositoryId, RunId, WorkItemId, WorkflowId};
+    use factory_core::intake::{WorkItem, WorkItemCreator, WorkPriority};
+    use factory_core::model::LimitCeiling;
+    use uuid::Uuid;
+
+    #[test]
+    fn failed_comment_omits_run_output() {
+        let run_id = RunId::from_uuid(Uuid::from_u128(7));
+        let ctx = OutboxRenderContext {
+            work_item: WorkItem {
+                id: WorkItemId::from_uuid(Uuid::from_u128(3)),
+                tenant_id: Uuid::from_u128(1),
+                repository_id: RepositoryId::from_uuid(Uuid::from_u128(2)),
+                rule_id: None,
+                schedule_id: None,
+                source_id: None,
+                source_kind: WorkSourceKind::GithubIssue,
+                external_dedup_key: None,
+                external_id: None,
+                external_url: None,
+                external_issue_number: Some(9),
+                trigger_comment_id: None,
+                status_comment_id: None,
+                title: "Fix parser".to_owned(),
+                body: String::new(),
+                prompt: "Fix parser".to_owned(),
+                target_ref: "main".to_owned(),
+                workflow_id: WorkflowId::from_uuid(Uuid::from_u128(4)),
+                verify_command: Vec::new(),
+                limits: LimitCeiling::default(),
+                priority: WorkPriority::Normal,
+                status: WorkItemStatus::Failed,
+                triage_required: false,
+                triage_passed: true,
+                status_detail: Some(
+                    "step `verify` exited with code 1: internal-db-42 connection refused"
+                        .to_owned(),
+                ),
+                decline_reason: None,
+                triage_result_json: None,
+                creator: WorkItemCreator::User {
+                    user_id: Uuid::from_u128(5),
+                    login: "alice".to_owned(),
+                },
+                run_id: Some(run_id),
+                dispatch_attempts: 0,
+                dispatch_error_count: 0,
+                next_dispatch_at: chrono::Utc::now(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            },
+            grant: RepositoryGrant {
+                host: "github.com".to_owned(),
+                installation_id: 1,
+                forge_repository_id: 2,
+                owner: "acme".to_owned(),
+                name: "widget".to_owned(),
+            },
+            change_request_url: None,
+        };
+        let base = Url::parse("https://factory.example.com").unwrap();
+        let comment = render_status_comment(&ctx, Some(&base));
+        assert!(!comment.contains("internal-db-42"));
+        assert!(!comment.contains("connection refused"));
+        assert!(comment.contains("The run failed."));
+        assert!(comment.contains(&format!("/ui/runs/{run_id}")));
+    }
 }
