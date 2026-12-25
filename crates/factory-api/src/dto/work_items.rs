@@ -147,9 +147,8 @@ pub struct CreateWorkItemRequest {
     #[serde(default = "default_target_ref")]
     #[schema(min_length = 1, max_length = 255)]
     pub target_ref: String,
-    /// Saved workflow UUID; omit to use the repository's default workflow.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
+    /// Saved workflow UUID to execute when dispatched.
+    pub workflow_id: Uuid,
     #[serde(default)]
     #[schema(schema_with = schema::verify_command)]
     pub verify_command: Vec<String>,
@@ -200,8 +199,7 @@ pub struct WorkItemResponse {
     pub external_issue_number: Option<u64>,
     pub title: String,
     pub target_ref: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
+    pub workflow_id: Uuid,
     pub priority: WorkPriorityDto,
     pub status: WorkItemStatusDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,7 +228,7 @@ impl From<WorkItem> for WorkItemResponse {
             external_issue_number: item.external_issue_number,
             title: item.title,
             target_ref: item.target_ref,
-            workflow_id: item.workflow_id.map(|id| id.as_uuid()),
+            workflow_id: item.workflow_id.as_uuid(),
             priority: item.priority.into(),
             status: item.status.into(),
             status_detail: item.status_detail,

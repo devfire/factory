@@ -126,8 +126,6 @@ pub enum RunWorkflowSource {
         workflow_id: WorkflowId,
         revision: Option<u32>,
     },
-    /// The target repository's default workflow.
-    RepositoryDefault,
 }
 
 /// What a new run works on.

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::forge::RepositoryGrant;
 use factory_core::identity::{AuthContext, TenantRole};
-use factory_core::ids::{RepositoryId, WorkItemId, WorkflowId};
+use factory_core::ids::{RepositoryId, WorkItemId};
 use factory_core::intake::{
     EnqueueOutcome, NewWorkItem, OutboxRenderContext, WebhookDeliveryRecord, WebhookDeliveryStore,
     WebhookIngestOutcome, WebhookOutcome, WebhookRepoTarget, WorkSourceKind,
@@ -34,7 +34,6 @@ struct RepoTargetRow {
     forge_repository_id: i64,
     owner: String,
     name: String,
-    default_workflow_id: Option<Uuid>,
     environment_json: serde_json::Value,
     limits_json: serde_json::Value,
     run_access: String,
@@ -200,7 +199,7 @@ impl WebhookDeliveryStore for PgStore {
     ) -> Result<Option<WebhookRepoTarget>, StoreError> {
         let row = sqlx::query_as::<_, RepoTargetRow>(
             "SELECT r.tenant_id, r.id AS repository_id, c.host, c.installation_id, \
-                    r.forge_repository_id, r.owner, r.name, r.default_workflow_id, \
+                    r.forge_repository_id, r.owner, r.name, \
                     r.environment_json, r.limits_json, r.run_access, r.workflow_policy, \
                     r.max_concurrent_runs, \
                     COALESCE((SELECT array_agg(u.user_id ORDER BY u.user_id) \
@@ -254,9 +253,7 @@ impl WebhookDeliveryStore for PgStore {
                 message: e.to_string(),
                 source: Some(Box::new(e)),
             })?;
-        let default_workflow_id = row.default_workflow_id.map(WorkflowId::from_uuid);
         let settings = RepositorySettings {
-            default_workflow_id,
             environment,
             limits,
             run_access: run_access.clone(),
@@ -271,7 +268,6 @@ impl WebhookDeliveryStore for PgStore {
             forge_repository_id: row.forge_repository_id,
             owner: row.owner,
             name: row.name,
-            default_workflow_id,
             run_access,
             settings,
         }))

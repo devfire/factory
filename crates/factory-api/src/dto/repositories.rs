@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use factory_core::forge::{ForgeAccountType, ForgeRepository};
-use factory_core::ids::{ForgeConnectionId, WorkflowId};
+use factory_core::ids::ForgeConnectionId;
 use factory_core::model::{CostUsd, LimitCeiling, RunLimits};
 use factory_core::repository::{
     ForgeConnection, MAX_CONCURRENT_RUNS_CAP, Repository, RepositorySettings,
     RepositorySettingsPatch, RunAccess, WorkflowPolicy,
 };
 use factory_dsl::{MAX_ENV_VARS, is_valid_env_name, is_valid_env_value};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -156,8 +156,6 @@ pub struct CreateRepositoryRequest {
     /// Repository name within the connection's account.
     #[schema(min_length = 1, max_length = 100, pattern = "^[A-Za-z0-9._-]+$")]
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_workflow_id: Option<Uuid>,
     /// Non-secret environment for `command` steps.
     #[serde(default)]
     #[schema(schema_with = schema::environment)]
@@ -175,30 +173,11 @@ pub struct CreateRepositoryRequest {
     pub max_concurrent_runs: Option<u32>,
 }
 
-// Outer `None`: field omitted. `Some(None)`: explicit `null`.
-#[allow(clippy::option_option)]
-fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
 /// Request body for `PATCH /v1/repositories/{repository_id}`. Omitted fields
 /// are unchanged.
-#[allow(clippy::option_option)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateRepositoryRequest {
-    /// `null` removes the default workflow.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<Uuid>)]
-    pub default_workflow_id: Option<Option<Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::optional_environment)]
     pub environment: Option<BTreeMap<String, String>>,
@@ -310,7 +289,6 @@ impl UpdateRepositoryRequest {
     /// Returns [`ValidationError`] for invalid environment, limits or access.
     pub fn into_patch(self) -> Result<RepositorySettingsPatch, ValidationError> {
         let Self {
-            default_workflow_id,
             environment,
             limits,
             run_access: access,
@@ -325,7 +303,6 @@ impl UpdateRepositoryRequest {
             )));
         }
         Ok(RepositorySettingsPatch {
-            default_workflow_id: default_workflow_id.map(|id| id.map(WorkflowId::from_uuid)),
             environment: environment.map(validate_environment).transpose()?,
             limits: limits.as_ref().map(validate_ceiling).transpose()?,
             run_access: access.map(run_access).transpose()?,
@@ -346,7 +323,6 @@ impl CreateRepositoryRequest {
     ) -> Result<(ForgeConnectionId, String, RepositorySettings), ValidationError> {
         validate_forge_name(&self.name, "name")?;
         let request = UpdateRepositoryRequest {
-            default_workflow_id: Some(self.default_workflow_id),
             environment: Some(self.environment),
             limits: self.limits,
             run_access: self.run_access,
@@ -369,8 +345,6 @@ pub struct RepositoryResponse {
     pub owner: String,
     pub name: String,
     pub clone_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_workflow_id: Option<Uuid>,
     pub environment: BTreeMap<String, String>,
     pub limits: RunLimitsApiDto,
     pub run_access: RunAccessDto,
@@ -394,7 +368,6 @@ impl From<Repository> for RepositoryResponse {
             updated_at,
         } = repository;
         let RepositorySettings {
-            default_workflow_id,
             environment,
             limits,
             run_access,
@@ -407,7 +380,6 @@ impl From<Repository> for RepositoryResponse {
             owner,
             name,
             clone_url,
-            default_workflow_id: default_workflow_id.map(|id| id.as_uuid()),
             environment,
             limits: RunLimitsApiDto {
                 max_transitions: limits.max_transitions,

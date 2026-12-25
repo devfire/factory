@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::error::StoreError;
 use crate::forge::RepositoryGrant;
 use crate::identity::AuthContext;
-use crate::ids::{RepositoryId, WorkItemId, WorkflowId};
+use crate::ids::{RepositoryId, WorkItemId};
 use crate::repository::{RepositorySettings, RunAccess};
 
 use super::types::{NewWorkItem, WorkItem};
@@ -73,7 +73,6 @@ pub struct WebhookRepoTarget {
     pub forge_repository_id: i64,
     pub owner: String,
     pub name: String,
-    pub default_workflow_id: Option<WorkflowId>,
     pub run_access: RunAccess,
     pub settings: RepositorySettings,
 }

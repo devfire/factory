@@ -79,7 +79,7 @@ pub struct IntakeRule {
     pub name: String,
     pub enabled: bool,
     pub filter: TriggerFilter,
-    pub workflow_id: Option<WorkflowId>,
+    pub workflow_id: WorkflowId,
     pub target_ref: String,
     pub priority: WorkPriority,
     pub prompt_template: String,
@@ -98,7 +98,7 @@ pub struct NewIntakeRule {
     pub name: String,
     pub enabled: bool,
     pub filter: TriggerFilter,
-    pub workflow_id: Option<WorkflowId>,
+    pub workflow_id: WorkflowId,
     pub target_ref: String,
     pub priority: WorkPriority,
     pub prompt_template: String,
@@ -108,14 +108,12 @@ pub struct NewIntakeRule {
 }
 
 /// Patch applied atomically to an existing [`IntakeRule`].
-#[allow(clippy::option_option)]
 #[derive(Debug, Clone, Default)]
 pub struct IntakeRulePatch {
     pub name: Option<String>,
     pub enabled: Option<bool>,
     pub filter: Option<TriggerFilter>,
-    /// `Some(None)` clears the explicit workflow so the repository default is used.
-    pub workflow_id: Option<Option<WorkflowId>>,
+    pub workflow_id: Option<WorkflowId>,
     pub target_ref: Option<String>,
     pub priority: Option<WorkPriority>,
     pub prompt_template: Option<String>,

@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::db::{map_sqlx_err, notify_change_tx};
 use crate::intake::outbox::upsert_outbox_tx;
+use crate::intake::rules::validate_workflow_ref_tx;
 use crate::repositories::lock_repository_tx;
 
 #[derive(FromRow)]
@@ -37,7 +38,7 @@ pub(crate) struct WorkItemRow {
     pub(crate) body: String,
     pub(crate) prompt: String,
     pub(crate) target_ref: String,
-    pub(crate) workflow_id: Option<Uuid>,
+    pub(crate) workflow_id: Uuid,
     pub(crate) verify_command_json: serde_json::Value,
     pub(crate) limits_json: serde_json::Value,
     pub(crate) priority: i16,
@@ -142,7 +143,7 @@ impl WorkItemRow {
             body: self.body,
             prompt: self.prompt,
             target_ref: self.target_ref,
-            workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
+            workflow_id: WorkflowId::from_uuid(self.workflow_id),
             verify_command,
             limits,
             priority,
@@ -178,22 +179,7 @@ async fn check_enqueue_preconditions_tx(
     // Canonical lock order: repositories FOR SHARE first, preventing a race
     // with repository archiving that would strand a new item in `queued`.
     let _repo = lock_repository_tx(tx, item.tenant_id, item.repository_id).await?;
-
-    if let Some(workflow_id) = item.workflow_id {
-        let active: Option<bool> = sqlx::query_scalar(
-            "SELECT archived_at IS NULL FROM workflows WHERE tenant_id = $1 AND id = $2 FOR SHARE",
-        )
-        .bind(item.tenant_id)
-        .bind(workflow_id.as_uuid())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        match active {
-            None => return Err(StoreError::WorkflowNotFound(workflow_id)),
-            Some(false) => return Err(StoreError::WorkflowArchived(workflow_id)),
-            Some(true) => {}
-        }
-    }
+    validate_workflow_ref_tx(tx, item.tenant_id, item.workflow_id).await?;
 
     let active_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM work_items \
@@ -271,7 +257,7 @@ pub(crate) async fn enqueue_work_item_tx(
         .bind(&item.body)
         .bind(&item.prompt)
         .bind(&item.target_ref)
-        .bind(item.workflow_id.map(|w| w.as_uuid()))
+        .bind(item.workflow_id.as_uuid())
         .bind(&verify_json)
         .bind(&limits_json)
         .bind(item.priority.as_score())

@@ -108,7 +108,7 @@ impl ScheduleStore for PgStore {
         .bind(ScheduleId::new().as_uuid())
         .bind(auth.tenant_id)
         .bind(spec.repository_id.as_uuid())
-        .bind(spec.workflow_id.map(|w| w.as_uuid()))
+        .bind(spec.workflow_id.as_uuid())
         .bind(&spec.name)
         .bind(spec.enabled)
         .bind(&spec.cron_expr)
@@ -219,7 +219,7 @@ impl ScheduleStore for PgStore {
                 last_error = CASE WHEN $13 THEN NULL ELSE last_error END, updated_at = $14 \
              WHERE tenant_id = $15 AND id = $16 RETURNING {SCHEDULE_COLUMNS}"
         ))
-        .bind(spec.workflow_id.map(|w| w.as_uuid()))
+        .bind(spec.workflow_id.as_uuid())
         .bind(&spec.name)
         .bind(spec.enabled)
         .bind(&spec.cron_expr)

@@ -100,8 +100,8 @@ pub async fn delete_forge_connection(
     responses(
         (status = 201, description = "Registered repository", body = RepositoryResponse),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
-        (status = 404, description = "Connection or default workflow not found", body = ProblemDetails),
-        (status = 409, description = "Already registered, access revoked, or workflow archived", body = ProblemDetails),
+        (status = 404, description = "Connection not found", body = ProblemDetails),
+        (status = 409, description = "Already registered or access revoked", body = ProblemDetails),
         (status = 422, description = "Validation error or repository not accessible", body = ProblemDetails),
         (status = 503, description = "GitHub unavailable or no App configured", body = ProblemDetails),
     )
@@ -287,8 +287,7 @@ pub async fn resolve_repository_ref(
     responses(
         (status = 200, description = "Updated repository", body = RepositoryResponse),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
-        (status = 404, description = "Repository or default workflow not found", body = ProblemDetails),
-        (status = 409, description = "Default workflow is archived", body = ProblemDetails),
+        (status = 404, description = "Repository not found", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails),
     )
 )]

@@ -292,8 +292,8 @@ deployment-wide forge token.
 - A tenant admin connects a GitHub App installation. Connecting needs the Factory
   session that started it and proof, from GitHub, of being the account or an admin
   of the organization. An installation belongs to at most one tenant.
-- A repository is a tenant resource under a connection: default workflow,
-  environment, budget ceilings, run access and workflow policy.
+- A repository is a tenant resource under a connection: environment, budget
+  ceilings, run access and workflow policy.
 - Workers resolve credentials by (tenant, repository) and mint installation tokens
   limited to that repository: read-only for checkout, write just before publishing,
   revoked after use and never passed into the sandbox. A bare `repo_url` run gets

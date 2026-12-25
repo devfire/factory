@@ -25,7 +25,7 @@ struct IntakeRuleRow {
     name: String,
     enabled: bool,
     filter_json: serde_json::Value,
-    workflow_id: Option<Uuid>,
+    workflow_id: Uuid,
     target_ref: String,
     priority: i16,
     prompt_template: String,
@@ -63,7 +63,7 @@ impl IntakeRuleRow {
             name: self.name,
             enabled: self.enabled,
             filter,
-            workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
+            workflow_id: WorkflowId::from_uuid(self.workflow_id),
             target_ref: self.target_ref,
             priority,
             prompt_template: self.prompt_template,
@@ -112,11 +112,8 @@ fn check_triage_supported(triage_config_json: &serde_json::Value) -> Result<(), 
 pub(crate) async fn validate_workflow_ref_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
-    workflow_id: Option<WorkflowId>,
+    workflow_id: WorkflowId,
 ) -> Result<(), StoreError> {
-    let Some(workflow_id) = workflow_id else {
-        return Ok(());
-    };
     let active: Option<bool> = sqlx::query_scalar(
         "SELECT archived_at IS NULL FROM workflows WHERE tenant_id = $1 AND id = $2 FOR SHARE",
     )
@@ -179,7 +176,7 @@ impl IntakeRuleStore for PgStore {
         .bind(rule.enabled)
         .bind(rule.filter.trigger_kind().as_str())
         .bind(encode_json(&rule.filter)?)
-        .bind(rule.workflow_id.map(|w| w.as_uuid()))
+        .bind(rule.workflow_id.as_uuid())
         .bind(&rule.target_ref)
         .bind(rule.priority.as_score())
         .bind(&rule.prompt_template)
@@ -306,7 +303,7 @@ impl IntakeRuleStore for PgStore {
         .bind(enabled)
         .bind(filter.trigger_kind().as_str())
         .bind(encode_json(&filter)?)
-        .bind(workflow_id.map(|w| w.as_uuid()))
+        .bind(workflow_id.as_uuid())
         .bind(&target_ref)
         .bind(priority.as_score())
         .bind(&prompt_template)

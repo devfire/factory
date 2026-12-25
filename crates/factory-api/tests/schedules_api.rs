@@ -5,7 +5,7 @@
 mod common;
 
 use axum::http::Method;
-use common::driver::{Call, world};
+use common::driver::{Call, WORKFLOW, world};
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore};
@@ -54,7 +54,38 @@ async fn schedules_api_lifecycle(pool: PgPool) {
         call.body = body.map(|v| v.to_string());
         call.send(&w.router).await
     };
-    let body = |name: &str, cron: &str| json!({ "repository_id": repo_id, "name": name, "cron_expr": cron, "prompt": "p" });
+    let (st, wf) = send(
+        Method::POST,
+        "/v1/workflows",
+        Some(json!({ "workflow_yaml": WORKFLOW })),
+    )
+    .await;
+    assert_eq!(st, 201, "{wf}");
+    let wf_id: Uuid = wf["workflow"]["id"].as_str().unwrap().parse().unwrap();
+
+    let body = |name: &str, cron: &str| {
+        json!({
+            "repository_id": repo_id,
+            "workflow_id": wf_id,
+            "name": name,
+            "cron_expr": cron,
+            "prompt": "p",
+        })
+    };
+
+    // Omitting workflow_id is rejected rather than falling back to any default.
+    let (st, missing_wf) = send(
+        Method::POST,
+        "/v1/schedules",
+        Some(json!({
+            "repository_id": repo_id,
+            "name": "missing-wf",
+            "cron_expr": "0 3 * * *",
+            "prompt": "p",
+        })),
+    )
+    .await;
+    assert_eq!(st, 422, "{missing_wf}");
 
     let (st, nightly) = send(
         Method::POST,
@@ -63,6 +94,7 @@ async fn schedules_api_lifecycle(pool: PgPool) {
     )
     .await;
     assert_eq!(st, 201, "{nightly}");
+    assert_eq!(nightly["workflow_id"], json!(wf_id));
     let uri = format!("/v1/schedules/{}", nightly["id"].as_str().unwrap());
     let weekly = body("weekly", "0 3 * * 1");
     assert_eq!(

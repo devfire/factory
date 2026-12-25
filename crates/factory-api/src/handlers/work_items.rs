@@ -74,7 +74,7 @@ pub async fn create_work_item(
         body: body.body,
         prompt: body.prompt,
         target_ref: body.target_ref,
-        workflow_id: body.workflow_id.map(WorkflowId::from_uuid),
+        workflow_id: WorkflowId::from_uuid(body.workflow_id),
         verify_command: body.verify_command,
         limits,
         priority: body.priority.into(),

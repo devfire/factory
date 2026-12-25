@@ -184,6 +184,19 @@ async fn connect_register_and_run_stay_inside_one_tenant(pool: PgPool) {
     assert_eq!(created["repository_id"], id);
     assert_eq!(created["requested_by"], "alice");
 
+    // Omitting both workflow_id and workflow_yaml on a repository run is rejected.
+    let mut no_workflow = run.clone();
+    no_workflow.as_object_mut().unwrap().remove("workflow_yaml");
+    let (status, _, _) = request(
+        &app,
+        "POST",
+        "/v1/runs",
+        common::ALICE_TOKEN,
+        Some(no_workflow),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
     // Exactly one of the two targets.
     let mut both = run;
     both["repo_url"] = "https://github.com/acme/app.git".into();

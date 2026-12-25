@@ -3,7 +3,7 @@
 use crate::error::StoreError;
 use crate::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
 use crate::identity::AuthContext;
-use crate::ids::{ForgeConnectionId, RepositoryId, Sha256Hex, WorkflowId};
+use crate::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
 use crate::model::LimitCeiling;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -66,7 +66,6 @@ db_enum!(WorkflowPolicy, parse_opt {
 /// Admin-controlled settings of a repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositorySettings {
-    pub default_workflow_id: Option<WorkflowId>,
     /// Non-secret environment for `command` steps; a step's own `env` wins.
     pub environment: BTreeMap<String, String>,
     pub limits: LimitCeiling,
@@ -81,7 +80,6 @@ pub struct RepositorySettings {
 impl Default for RepositorySettings {
     fn default() -> Self {
         Self {
-            default_workflow_id: None,
             environment: BTreeMap::new(),
             limits: LimitCeiling::default(),
             run_access: RunAccess::Members,
@@ -92,11 +90,8 @@ impl Default for RepositorySettings {
 }
 
 /// A change to some [`RepositorySettings`]; `None` leaves a field as it is.
-#[allow(clippy::option_option)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepositorySettingsPatch {
-    /// `Some(None)` removes the default workflow.
-    pub default_workflow_id: Option<Option<WorkflowId>>,
     pub environment: Option<BTreeMap<String, String>>,
     pub limits: Option<LimitCeiling>,
     pub run_access: Option<RunAccess>,
@@ -108,7 +103,6 @@ impl RepositorySettingsPatch {
     #[must_use]
     pub fn apply(self, current: RepositorySettings) -> RepositorySettings {
         let Self {
-            default_workflow_id,
             environment,
             limits,
             run_access,
@@ -116,7 +110,6 @@ impl RepositorySettingsPatch {
             max_concurrent_runs,
         } = self;
         RepositorySettings {
-            default_workflow_id: default_workflow_id.unwrap_or(current.default_workflow_id),
             environment: environment.unwrap_or(current.environment),
             limits: limits.unwrap_or(current.limits),
             run_access: run_access.unwrap_or(current.run_access),

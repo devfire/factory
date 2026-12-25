@@ -1,6 +1,8 @@
 //! Recurring schedules UI (`/ui/schedules*`), using the same request DTO
 //! validation and `ScheduleService` as `/v1/schedules`.
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::extract::{Extension, Form, Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -19,6 +21,9 @@ use crate::auth::CsrfToken;
 struct ScheduleRowView {
     id: Uuid,
     name: String,
+    repository_label: String,
+    workflow_id: Uuid,
+    workflow_name: String,
     cron_expr: String,
     enabled: bool,
     next_fire: String,
@@ -26,11 +31,28 @@ struct ScheduleRowView {
     last_error: Option<String>,
 }
 
-impl From<Schedule> for ScheduleRowView {
-    fn from(schedule: Schedule) -> Self {
+impl ScheduleRowView {
+    fn from_schedule(
+        schedule: Schedule,
+        repo_labels: &HashMap<Uuid, String>,
+        workflow_names: &HashMap<Uuid, String>,
+    ) -> Self {
+        let repo_id = schedule.spec.repository_id.as_uuid();
+        let workflow_id = schedule.spec.workflow_id.as_uuid();
+        let repository_label = repo_labels
+            .get(&repo_id)
+            .cloned()
+            .unwrap_or_else(|| short_uuid(repo_id));
+        let workflow_name = workflow_names
+            .get(&workflow_id)
+            .cloned()
+            .unwrap_or_else(|| short_uuid(workflow_id));
         Self {
             id: schedule.id.as_uuid(),
             name: schedule.spec.name,
+            repository_label,
+            workflow_id,
+            workflow_name,
             cron_expr: schedule.spec.cron_expr,
             enabled: schedule.spec.enabled,
             next_fire: fmt_ts(schedule.next_fire_at),
@@ -40,9 +62,18 @@ impl From<Schedule> for ScheduleRowView {
     }
 }
 
+fn short_uuid(id: Uuid) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
 struct RepoOption {
     id: Uuid,
     label: String,
+}
+
+struct WorkflowOption {
+    id: Uuid,
+    name: String,
 }
 
 #[derive(Template)]
@@ -52,6 +83,7 @@ struct SchedulesTemplate {
     is_admin: bool,
     schedules: Vec<ScheduleRowView>,
     repositories: Vec<RepoOption>,
+    workflows: Vec<WorkflowOption>,
 }
 
 /// `GET /ui/schedules` — list schedules, with a create form for admins.
@@ -64,15 +96,12 @@ pub async fn list_schedules(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let schedules = state
+    let raw_schedules = state
         .api
         .schedules()
         .list(&auth, None, MAX_SCHEDULES_PAGE)
-        .await?
-        .into_iter()
-        .map(ScheduleRowView::from)
-        .collect();
-    let repositories = state
+        .await?;
+    let repositories: Vec<RepoOption> = state
         .api
         .repositories()
         .list(&auth, 200)
@@ -83,23 +112,56 @@ pub async fn list_schedules(
             label: format!("{}/{}", repo.owner, repo.name),
         })
         .collect();
+    let workflows: Vec<WorkflowOption> = state
+        .api
+        .workflows()
+        .list(&auth, None, 200)
+        .await?
+        .into_iter()
+        .map(|wf| WorkflowOption {
+            id: wf.id.as_uuid(),
+            name: wf.name,
+        })
+        .collect();
+    let repo_labels: HashMap<Uuid, String> = repositories
+        .iter()
+        .map(|r| (r.id, r.label.clone()))
+        .collect();
+    let workflow_names: HashMap<Uuid, String> =
+        workflows.iter().map(|w| (w.id, w.name.clone())).collect();
+    let schedules = raw_schedules
+        .into_iter()
+        .map(|s| ScheduleRowView::from_schedule(s, &repo_labels, &workflow_names))
+        .collect();
     render_html(&SchedulesTemplate {
         csrf_token: csrf.0,
         is_admin: auth.role.is_admin(),
         schedules,
         repositories,
+        workflows,
     })
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ScheduleForm {
     pub csrf_token: String,
-    pub repository_id: Uuid,
+    #[serde(default)]
+    pub repository_id: String,
+    #[serde(default)]
+    pub workflow_id: String,
     pub name: String,
     pub cron_expr: String,
     pub prompt: String,
     pub priority: WorkPriorityDto,
     pub overlap_policy: OverlapPolicyDto,
+}
+
+fn parse_required_uuid(raw: &str, field: &str) -> Result<Uuid, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::unprocessable(format!("{field} is required")));
+    }
+    Uuid::parse_str(trimmed).map_err(|_| ApiError::unprocessable(format!("invalid {field} UUID")))
 }
 
 /// `POST /ui/schedules` — create a schedule.
@@ -115,14 +177,16 @@ pub async fn create_schedule(
 ) -> Result<Response, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
     auth.require_admin("creating schedules")?;
+    let repository_id = parse_required_uuid(&form.repository_id, "repository_id")?;
+    let workflow_id = parse_required_uuid(&form.workflow_id, "workflow_id")?;
     let spec = CreateScheduleRequest {
-        repository_id: form.repository_id,
+        repository_id,
         name: form.name,
         enabled: true,
         cron_expr: form.cron_expr,
         target_ref: "HEAD".to_owned(),
         prompt: form.prompt,
-        workflow_id: None,
+        workflow_id,
         verify_command: Vec::new(),
         limits: None,
         priority: form.priority,

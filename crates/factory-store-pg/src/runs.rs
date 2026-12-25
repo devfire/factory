@@ -176,27 +176,7 @@ impl PgStore {
                 )
             }
         };
-        let default_workflow;
-        let workflow_source = match &req.workflow {
-            RunWorkflowSource::RepositoryDefault => {
-                let workflow_id = repository
-                    .as_ref()
-                    .and_then(|r| r.settings.default_workflow_id)
-                    .ok_or_else(|| StoreError::InvalidRepositoryRequest {
-                        reason: "no workflow given and the repository has no default workflow"
-                            .to_owned(),
-                    })?;
-                default_workflow = RunWorkflowSource::Saved {
-                    workflow_id,
-                    revision: None,
-                };
-                &default_workflow
-            }
-            explicit @ (RunWorkflowSource::Inline { .. } | RunWorkflowSource::Saved { .. }) => {
-                explicit
-            }
-        };
-        let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match workflow_source {
+        let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match &req.workflow {
             RunWorkflowSource::Inline {
                 workflow_name,
                 workflow_yaml,
@@ -213,12 +193,6 @@ impl PgStore {
                     resolved.workflow_name,
                     resolved.workflow_yaml,
                 )
-            }
-            // Replaced by a saved workflow above.
-            RunWorkflowSource::RepositoryDefault => {
-                return Err(StoreError::InvalidRepositoryRequest {
-                    reason: "the repository default workflow was not resolved".to_owned(),
-                });
             }
         };
         let workflow_revision_i32 = workflow_revision

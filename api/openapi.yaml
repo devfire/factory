@@ -2625,7 +2625,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: Connection or default workflow not found
+          description: Connection not found
           headers:
             X-Request-Id:
               schema:
@@ -2636,7 +2636,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
-          description: Already registered, access revoked, or workflow archived
+          description: Already registered or access revoked
           headers:
             X-Request-Id:
               schema:
@@ -2933,18 +2933,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
-          description: Repository or default workflow not found
-          headers:
-            X-Request-Id:
-              schema:
-                type: string
-              description: Request correlation id, echoed or generated
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
-        "409":
-          description: Default workflow is archived
+          description: Repository not found
           headers:
             X-Request-Id:
               schema:
@@ -7259,6 +7248,7 @@ components:
       - repository_id
       - name
       - filter
+      - workflow_id
       properties:
         enabled:
           type: boolean
@@ -7292,9 +7282,7 @@ components:
             minLength: 1
           maxItems: 64
         workflow_id:
-          type:
-          - string
-          - "null"
+          type: string
           format: uuid
       additionalProperties: false
     CreateLocalUserRequest:
@@ -7355,11 +7343,6 @@ components:
         connection_id:
           type: string
           format: uuid
-        default_workflow_id:
-          type:
-          - string
-          - "null"
-          format: uuid
         environment:
           type: object
           description: Non-secret environment for `command` steps.
@@ -7407,10 +7390,9 @@ components:
 
         Target: exactly one of `repository_id` and `repo_url`.
 
-        Workflow, one of:
+        Workflow, exactly one of:
         - saved: `workflow_id`, optionally `workflow_revision`;
-        - inline: `workflow_yaml`, optionally `workflow_name`;
-        - the repository's default: none of those four fields, with `repository_id`.
+        - inline: `workflow_yaml`, optionally `workflow_name`.
       required:
       - base_commit_sha
       - prompt
@@ -7496,9 +7478,9 @@ components:
           type:
           - string
           - "null"
-          description: |-
-            Inline workflow definition YAML, at most 65536 bytes. Omit together
-            with `workflow_id` to run the repository's default workflow.
+          description: >-
+            Inline workflow definition YAML, at most 65536 bytes (mutually exclusive with
+            `workflow_id`).
           maxLength: 65536
           minLength: 1
       additionalProperties: false
@@ -7510,6 +7492,7 @@ components:
       - name
       - cron_expr
       - prompt
+      - workflow_id
       properties:
         cron_expr:
           type: string
@@ -7552,9 +7535,7 @@ components:
             minLength: 1
           maxItems: 64
         workflow_id:
-          type:
-          - string
-          - "null"
+          type: string
           format: uuid
       additionalProperties: false
     CreateSkillApiRequest:
@@ -7575,6 +7556,7 @@ components:
       required:
       - repository_id
       - title
+      - workflow_id
       properties:
         body:
           type: string
@@ -7619,11 +7601,9 @@ components:
             minLength: 1
           maxItems: 64
         workflow_id:
-          type:
-          - string
-          - "null"
+          type: string
           format: uuid
-          description: Saved workflow UUID; omit to use the repository's default workflow.
+          description: Saved workflow UUID to execute when dispatched.
       additionalProperties: false
     CreateWorkflowApiRequest:
       type: object
@@ -7993,6 +7973,7 @@ components:
       - enabled
       - trigger_kind
       - filter
+      - workflow_id
       - target_ref
       - priority
       - prompt_template
@@ -8034,9 +8015,7 @@ components:
           items:
             type: string
         workflow_id:
-          type:
-          - string
-          - "null"
+          type: string
           format: uuid
     JsonPreviewResponse:
       type: object
@@ -8751,11 +8730,6 @@ components:
         created_at:
           type: string
           format: date-time
-        default_workflow_id:
-          type:
-          - string
-          - "null"
-          format: uuid
         environment:
           type: object
           additionalProperties:
@@ -9144,6 +9118,7 @@ components:
       - cron_expr
       - target_ref
       - prompt
+      - workflow_id
       - verify_command
       - limits
       - priority
@@ -9205,9 +9180,7 @@ components:
           items:
             type: string
         workflow_id:
-          type:
-          - string
-          - "null"
+          type: string
           format: uuid
     SetLocalPasswordRequest:
       type: object
@@ -9681,7 +9654,6 @@ components:
           - string
           - "null"
           format: uuid
-          description: "`null` clears the explicit workflow so the repository default is used."
       additionalProperties: false
     UpdateRepositoryRequest:
       type: object
@@ -9689,12 +9661,6 @@ components:
         Request body for `PATCH /v1/repositories/{repository_id}`. Omitted fields
         are unchanged.
       properties:
-        default_workflow_id:
-          type:
-          - string
-          - "null"
-          format: uuid
-          description: "`null` removes the default workflow."
         environment:
           type:
           - object
@@ -9792,7 +9758,6 @@ components:
           - string
           - "null"
           format: uuid
-          description: "`null` clears the explicit workflow so the repository default is used."
       additionalProperties: false
     UpdateTenantMemberRequest:
       type: object
@@ -9932,6 +9897,7 @@ components:
       - source_kind
       - title
       - target_ref
+      - workflow_id
       - priority
       - status
       - requested_by
@@ -10010,9 +9976,7 @@ components:
           type: string
           format: date-time
         workflow_id:
-          type:
-          - string
-          - "null"
+          type: string
           format: uuid
     WorkItemStatusDto:
       type: string

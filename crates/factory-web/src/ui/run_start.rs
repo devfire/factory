@@ -22,7 +22,6 @@ use crate::auth::CsrfToken;
 struct RepoOption {
     id: Uuid,
     label: String,
-    has_default_workflow: bool,
 }
 
 struct WorkflowOption {
@@ -59,7 +58,6 @@ pub async fn run_new(
         .map(|repo| RepoOption {
             id: repo.id.as_uuid(),
             label: format!("{}/{}", repo.owner, repo.name),
-            has_default_workflow: repo.settings.default_workflow_id.is_some(),
         })
         .collect();
     let workflows = state
@@ -163,6 +161,9 @@ pub async fn create_run(
         let repo_id = repository_id.ok_or_else(|| {
             ApiError::unprocessable("repository_id is required when enqueuing to the backlog")
         })?;
+        let wf_id = workflow_id.ok_or_else(|| {
+            ApiError::unprocessable("workflow_id is required when enqueuing to the backlog")
+        })?;
         let target_ref = opt_non_empty(&form.git_ref).unwrap_or_else(|| "HEAD".to_owned());
         let title = opt_non_empty(&form.title).unwrap_or_else(|| {
             form.prompt
@@ -179,7 +180,7 @@ pub async fn create_run(
             body: String::new(),
             prompt: Some(form.prompt),
             target_ref,
-            workflow_id: workflow_id.map(WorkflowId::from_uuid),
+            workflow_id: WorkflowId::from_uuid(wf_id),
             verify_command: Vec::new(),
             limits: LimitCeiling::default(),
             priority: parse_priority(&form.priority)?,

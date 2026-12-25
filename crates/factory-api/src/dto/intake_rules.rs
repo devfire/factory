@@ -6,7 +6,7 @@ use factory_core::intake::{
     IntakeRule, IntakeRulePatch, NewIntakeRule, TriggerFilter, TriggerKind, WorkPriority,
 };
 use factory_core::model::{CostUsd, LimitCeiling};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -20,16 +20,6 @@ pub const MAX_RULE_NAME_BYTES: usize = 128;
 pub const MAX_PROMPT_TEMPLATE_BYTES: usize = 16 * 1024;
 /// Maximum byte length of a GitHub label or handle filter value.
 pub const MAX_FILTER_TOKEN_BYTES: usize = 128;
-
-// Outer `None`: field omitted. `Some(None)`: explicit `null`.
-#[allow(clippy::option_option)]
-pub(super) fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -176,8 +166,7 @@ pub struct CreateIntakeRuleRequest {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub filter: TriggerFilterDto,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
+    pub workflow_id: Uuid,
     #[serde(default = "default_target_ref")]
     #[schema(min_length = 1, max_length = 255)]
     pub target_ref: String,
@@ -198,7 +187,6 @@ const fn default_true() -> bool {
 }
 
 /// Request body for `PATCH /v1/intake-rules/{rule_id}`.
-#[allow(clippy::option_option)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateIntakeRuleRequest {
@@ -209,14 +197,8 @@ pub struct UpdateIntakeRuleRequest {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<TriggerFilterDto>,
-    /// `null` clears the explicit workflow so the repository default is used.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<Uuid>)]
-    pub workflow_id: Option<Option<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_length = 1, max_length = 255)]
     pub target_ref: Option<String>,
@@ -278,7 +260,7 @@ impl CreateIntakeRuleRequest {
             name,
             enabled: self.enabled,
             filter,
-            workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
+            workflow_id: WorkflowId::from_uuid(self.workflow_id),
             target_ref: self.target_ref,
             priority: self.priority.into(),
             prompt_template,
@@ -303,7 +285,7 @@ impl UpdateIntakeRuleRequest {
             name: self.name.as_deref().map(validate_rule_name).transpose()?,
             enabled: self.enabled,
             filter: self.filter.map(TriggerFilterDto::into_domain).transpose()?,
-            workflow_id: self.workflow_id.map(|opt| opt.map(WorkflowId::from_uuid)),
+            workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
             target_ref: self.target_ref,
             priority: self.priority.map(WorkPriority::from),
             prompt_template: self
@@ -327,8 +309,7 @@ pub struct IntakeRuleResponse {
     pub enabled: bool,
     pub trigger_kind: TriggerKindDto,
     pub filter: TriggerFilterDto,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
+    pub workflow_id: Uuid,
     pub target_ref: String,
     pub priority: WorkPriorityDto,
     pub prompt_template: String,
@@ -358,7 +339,7 @@ impl From<IntakeRule> for IntakeRuleResponse {
             enabled: rule.enabled,
             trigger_kind: rule.filter.trigger_kind().into(),
             filter: rule.filter.into(),
-            workflow_id: rule.workflow_id.map(|id| id.as_uuid()),
+            workflow_id: rule.workflow_id.as_uuid(),
             target_ref: rule.target_ref,
             priority: rule.priority.into(),
             prompt_template: rule.prompt_template,

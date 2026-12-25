@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::api_args::ApiClientArgs;
 use crate::client_cmds::build_client;
 use crate::intake_cmds::CliPriority;
+use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum CliOverlap {
@@ -36,8 +37,9 @@ pub(crate) enum ScheduleCommand {
         cron: String,
         #[arg(long)]
         prompt: String,
+        /// Saved workflow UUID or exact active name.
         #[arg(long)]
-        workflow: Option<Uuid>,
+        workflow: String,
         #[arg(long, default_value = "HEAD")]
         target_ref: String,
         #[arg(long, value_enum, default_value_t = CliPriority::Normal)]
@@ -65,6 +67,9 @@ pub(crate) enum ScheduleCommand {
         cron: Option<String>,
         #[arg(long)]
         prompt: Option<String>,
+        /// Saved workflow UUID or exact active name.
+        #[arg(long)]
+        workflow: Option<String>,
     },
     /// Delete a schedule (tenant admin).
     Delete { id: Uuid },
@@ -84,6 +89,7 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
             overlap,
             misfire,
         } => {
+            let workflow_id = resolve_workflow_id(&client, &workflow).await?;
             let request = CreateScheduleRequest {
                 repository_id: repository,
                 name,
@@ -91,7 +97,7 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
                 cron_expr: cron,
                 target_ref,
                 prompt,
-                workflow_id: workflow,
+                workflow_id,
                 verify_command: Vec::new(),
                 limits: None,
                 priority: priority.into(),
@@ -129,11 +135,17 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
             enabled,
             cron,
             prompt,
+            workflow,
         } => {
+            let workflow_id = match workflow {
+                Some(target) => Some(resolve_workflow_id(&client, &target).await?),
+                None => None,
+            };
             let request = UpdateScheduleRequest {
                 enabled,
                 cron_expr: cron,
                 prompt,
+                workflow_id,
                 ..UpdateScheduleRequest::default()
             };
             let schedule = client

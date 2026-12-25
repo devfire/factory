@@ -3,7 +3,6 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use factory_api::client::FactoryClient;
 use factory_api::dto::{
     BulkCreateRepositoriesRequest, CreateRepositoryRequest, RunAccessDto, RunLimitsApiDto,
     UpdateRepositoryRequest, WorkflowPolicyDto,
@@ -14,7 +13,6 @@ use uuid::Uuid;
 
 use crate::ApiClientArgs;
 use crate::client_cmds::{build_client, print_json};
-use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ForgeCommand {
@@ -36,9 +34,6 @@ pub(crate) enum RunAccessArg {
 
 #[derive(Debug, Args)]
 pub(crate) struct SettingsArgs {
-    /// Saved workflow (UUID or name) used when a run names none.
-    #[arg(long)]
-    default_workflow: Option<String>,
     /// `NAME=VALUE` for `command` steps (repeatable; replaces the whole set).
     /// Not for secrets.
     #[arg(long = "env", value_parser = parse_env)]
@@ -70,11 +65,7 @@ fn parse_env(raw: &str) -> Result<(String, String), String> {
 }
 
 /// The settings the flags name; unnamed ones stay unchanged.
-async fn settings(client: &FactoryClient, args: SettingsArgs) -> Result<UpdateRepositoryRequest> {
-    let default_workflow_id = match args.default_workflow {
-        Some(target) => Some(Some(resolve_workflow_id(client, &target).await?)),
-        None => None,
-    };
+fn settings(args: SettingsArgs) -> Result<UpdateRepositoryRequest> {
     let max_cost_micros_usd = args
         .max_cost_usd
         .map(|usd| CostUsd::try_from_usd_f64(usd).map(CostUsd::as_micros))
@@ -98,7 +89,6 @@ async fn settings(client: &FactoryClient, args: SettingsArgs) -> Result<UpdateRe
         })
     };
     Ok(UpdateRepositoryRequest {
-        default_workflow_id,
         environment: (!args.environment.is_empty())
             .then(|| args.environment.into_iter().collect::<BTreeMap<_, _>>()),
         limits,
@@ -154,9 +144,6 @@ pub(crate) enum RepoCommand {
         repository_id: Uuid,
         #[command(flatten)]
         settings: SettingsArgs,
-        /// Remove the default workflow.
-        #[arg(long, conflicts_with = "default_workflow")]
-        no_default_workflow: bool,
     },
     /// Remove a repository.
     Remove { repository_id: Uuid },
@@ -191,15 +178,13 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
                 bail!("at least one repository name is required");
             }
             let UpdateRepositoryRequest {
-                default_workflow_id,
                 environment,
                 limits,
                 run_access,
                 workflow_policy,
                 max_concurrent_runs,
-            } = settings(&client, args).await?;
-            let has_settings = default_workflow_id.is_some()
-                || environment.is_some()
+            } = settings(args)?;
+            let has_settings = environment.is_some()
                 || limits.is_some()
                 || run_access.is_some()
                 || workflow_policy.is_some()
@@ -211,7 +196,6 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
                 let request = CreateRepositoryRequest {
                     connection_id: connection,
                     name: name.clone(),
-                    default_workflow_id: default_workflow_id.flatten(),
                     environment: environment.unwrap_or_default(),
                     limits,
                     run_access,
@@ -248,14 +232,9 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
         RepoCommand::Update {
             repository_id,
             settings: args,
-            no_default_workflow,
         } => {
-            let mut request = settings(&client, args).await?;
-            if no_default_workflow {
-                request.default_workflow_id = Some(None);
-            }
-            if request.default_workflow_id.is_none()
-                && request.environment.is_none()
+            let request = settings(args)?;
+            if request.environment.is_none()
                 && request.limits.is_none()
                 && request.run_access.is_none()
                 && request.workflow_policy.is_none()

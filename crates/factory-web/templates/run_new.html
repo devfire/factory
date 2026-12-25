@@ -33,7 +33,7 @@
                     <select class="form-input" id="repository_id" name="repository_id">
                       <option value="">Use bare repo URL below</option>
                       {% for repo in repositories %}
-                      <option value="{{ repo.id }}">{{ repo.label }}{% if repo.has_default_workflow %} (has default workflow){% endif %}</option>
+                      <option value="{{ repo.id }}">{{ repo.label }}</option>
                       {% endfor %}
                     </select>
                   </span>
@@ -72,15 +72,17 @@
             </div>
             <div class="form-section-body">
               <div class="form-field">
-                <label class="form-label" for="workflow_id">Saved workflow <span class="form-optional">(leave unset for repository default)</span></label>
+                <label class="form-label" for="workflow_id">Saved workflow</label>
                 <span class="form-select-wrap">
-                  <select class="form-input" id="workflow_id" name="workflow_id">
-                    <option value="">Repository default / inline YAML</option>
+                  <select class="form-input" id="workflow_id" name="workflow_id" required>
                     {% for wf in workflows %}
                     <option value="{{ wf.id }}">{{ wf.name }}</option>
                     {% endfor %}
                   </select>
                 </span>
+                {% if workflows.is_empty() %}
+                <span class="form-note">No saved workflows yet. <a href="/ui/workflows/new">Create one</a> first.</span>
+                {% endif %}
               </div>
               <div class="form-field">
                 <label class="form-label" for="prompt">Prompt</label>
@@ -124,7 +126,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
               Starts immediately unless enqueued to the backlog.
             </span>
-            <button class="btn btn-primary" type="submit">
+            <button class="btn btn-primary" type="submit" {% if workflows.is_empty() %}disabled{% endif %}>
               <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20"/></svg>
               Start Run
             </button>

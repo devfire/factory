@@ -58,7 +58,7 @@ pub struct ScheduleSpec {
     pub cron_expr: String,
     pub target_ref: String,
     pub prompt: String,
-    pub workflow_id: Option<WorkflowId>,
+    pub workflow_id: WorkflowId,
     pub verify_command: Vec<String>,
     pub limits: LimitCeiling,
     pub priority: WorkPriority,
@@ -67,7 +67,6 @@ pub struct ScheduleSpec {
 }
 
 /// Partial update of a [`Schedule`]; the repository cannot change.
-#[allow(clippy::option_option)]
 #[derive(Debug, Clone, Default)]
 pub struct SchedulePatch {
     pub name: Option<String>,
@@ -75,8 +74,7 @@ pub struct SchedulePatch {
     pub cron_expr: Option<String>,
     pub target_ref: Option<String>,
     pub prompt: Option<String>,
-    /// `Some(None)` clears the explicit workflow.
-    pub workflow_id: Option<Option<WorkflowId>>,
+    pub workflow_id: Option<WorkflowId>,
     pub verify_command: Option<Vec<String>>,
     pub limits: Option<LimitCeiling>,
     pub priority: Option<WorkPriority>,

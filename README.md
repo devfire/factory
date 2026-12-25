@@ -335,10 +335,10 @@ GitHub App, so your machine needs no access to it. It is
 runs against the repository. Without `--max-cost-usd` a run gets the server's
 default budget; a repository ceiling always applies.
 
-`factory repo update --help` lists per-repository settings: default workflow,
-environment, budget ceilings, who may start runs, and whether inline workflows
-are accepted. `--repo <url>` still runs against an unregistered repository, with
-no forge credential. GitLab repositories cannot be connected yet.
+`factory repo update --help` lists per-repository settings: environment, budget
+ceilings, who may start runs, and whether inline workflows are accepted.
+`--repo <url>` still runs against an unregistered repository, with no forge
+credential. GitLab repositories cannot be connected yet.
 
 Watch it at <http://127.0.0.1:8888/ui>.
 

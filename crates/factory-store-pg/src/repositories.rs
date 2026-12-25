@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
 use factory_core::identity::AuthContext;
-use factory_core::ids::{ForgeConnectionId, RepositoryId, Sha256Hex, WorkflowId};
+use factory_core::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
 use factory_core::model::LimitCeiling;
 use factory_core::repository::{
     ForgeConnectRequest, ForgeConnection, NewRepository, Repository, RepositorySettings,
@@ -63,7 +63,6 @@ pub(crate) struct RepositoryRow {
     owner: String,
     name: String,
     clone_url: String,
-    default_workflow_id: Option<Uuid>,
     environment_json: serde_json::Value,
     limits_json: serde_json::Value,
     run_access: String,
@@ -124,7 +123,6 @@ impl RepositoryRow {
             name: self.name,
             clone_url: self.clone_url,
             settings: RepositorySettings {
-                default_workflow_id: self.default_workflow_id.map(WorkflowId::from_uuid),
                 environment,
                 limits,
                 run_access,
@@ -141,7 +139,7 @@ macro_rules! select_repository {
     ($tail:literal) => {
         concat!(
             "SELECT r.id, r.connection_id, r.forge_repository_id, r.owner, r.name, r.clone_url, \
-                    r.default_workflow_id, r.environment_json, r.limits_json, r.run_access, \
+                    r.environment_json, r.limits_json, r.run_access, \
                     r.workflow_policy, r.max_concurrent_runs, r.created_at, r.updated_at, \
                     ARRAY(SELECT u.user_id FROM repository_run_users u \
                           WHERE u.tenant_id = r.tenant_id AND u.repository_id = r.id) AS run_users \
@@ -196,21 +194,6 @@ async fn write_references_tx(
     let invalid = |reason: &str| StoreError::InvalidRepositoryRequest {
         reason: reason.to_owned(),
     };
-    if let Some(workflow_id) = settings.default_workflow_id {
-        let active: Option<bool> = sqlx::query_scalar(
-            "SELECT archived_at IS NULL FROM workflows WHERE tenant_id = $1 AND id = $2 FOR SHARE",
-        )
-        .bind(tenant_id)
-        .bind(workflow_id.as_uuid())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        match active {
-            None => return Err(StoreError::WorkflowNotFound(workflow_id)),
-            Some(false) => return Err(StoreError::WorkflowArchived(workflow_id)),
-            Some(true) => {}
-        }
-    }
     sqlx::query("DELETE FROM repository_run_users WHERE tenant_id = $1 AND repository_id = $2")
         .bind(tenant_id)
         .bind(repository_id)
@@ -466,9 +449,9 @@ impl RepositoryStore for PgStore {
         let inserted = sqlx::query(
             "INSERT INTO repositories \
              (id, tenant_id, connection_id, forge_repository_id, owner, name, clone_url, \
-              default_workflow_id, environment_json, limits_json, run_access, workflow_policy, \
+              environment_json, limits_json, run_access, workflow_policy, \
               max_concurrent_runs, created_by_user_id, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10, $11, $12, $13, $14, $14)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
         )
         .bind(id.as_uuid())
         .bind(auth.tenant_id)
@@ -496,12 +479,6 @@ impl RepositoryStore for PgStore {
             });
         }
         write_references_tx(&mut tx, auth.tenant_id, id.as_uuid(), settings).await?;
-        sqlx::query("UPDATE repositories SET default_workflow_id = $1 WHERE id = $2")
-            .bind(settings.default_workflow_id.map(|w| w.as_uuid()))
-            .bind(id.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
         let created = lock_repository_tx(&mut tx, auth.tenant_id, id).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(created)
@@ -572,12 +549,11 @@ impl RepositoryStore for PgStore {
             }
         })?;
         sqlx::query(
-            "UPDATE repositories SET default_workflow_id = $1, environment_json = $2, \
-                    limits_json = $3, run_access = $4, workflow_policy = $5, \
-                    max_concurrent_runs = $6, updated_at = $7 \
-             WHERE tenant_id = $8 AND id = $9",
+            "UPDATE repositories SET environment_json = $1, \
+                    limits_json = $2, run_access = $3, workflow_policy = $4, \
+                    max_concurrent_runs = $5, updated_at = $6 \
+             WHERE tenant_id = $7 AND id = $8",
         )
-        .bind(settings.default_workflow_id.map(|w| w.as_uuid()))
         .bind(encode_json(&settings.environment)?)
         .bind(encode_json(&settings.limits)?)
         .bind(settings.run_access.mode_str())

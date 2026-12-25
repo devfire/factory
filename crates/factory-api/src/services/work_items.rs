@@ -24,7 +24,7 @@ pub struct ManualWorkItemInput {
     pub body: String,
     pub prompt: Option<String>,
     pub target_ref: String,
-    pub workflow_id: Option<WorkflowId>,
+    pub workflow_id: WorkflowId,
     pub verify_command: Vec<String>,
     pub limits: LimitCeiling,
     pub priority: WorkPriority,

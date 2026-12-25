@@ -218,12 +218,9 @@ impl PgStore {
                     return Ok(DispatchOutcome::FailedPermanent { reason });
                 }
             };
-        let workflow = match item.workflow_id {
-            Some(workflow_id) => RunWorkflowSource::Saved {
-                workflow_id,
-                revision: None,
-            },
-            None => RunWorkflowSource::RepositoryDefault,
+        let workflow = RunWorkflowSource::Saved {
+            workflow_id: item.workflow_id,
+            revision: None,
         };
         let req = CreateRunRequest {
             workflow,

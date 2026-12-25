@@ -291,6 +291,32 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
     assert_eq!(retried["status"], "queued");
 
     // Repo run_access=Admins blocks regular member with 403 on all mutations.
+    let org_admin = AuthContext {
+        user_id: w.member_user,
+        tenant_id: w.member_tenant,
+        tenant_slug: "org".to_owned(),
+        role: TenantRole::Admin,
+        login: "admin".to_owned(),
+    };
+    let (_, org_wf_sha) = factory_core::dsl_exec::parse_workflow(WORKFLOW).unwrap();
+    let org_wf = factory_core::ports::WorkflowStore::create_workflow_idempotent(
+        store.as_ref(),
+        &org_admin,
+        &factory_core::ids::IdempotencyKey::parse("org-wf").unwrap(),
+        &factory_core::model::CreateWorkflowRequest {
+            name: "sweep".to_owned(),
+            description: String::new(),
+            workflow_yaml: WORKFLOW.to_owned(),
+            workflow_sha256: org_wf_sha,
+            layout: None,
+        },
+        common::fixed_now(),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let org_wf_id: Uuid = org_wf.workflow.id.as_uuid();
+
     let org_repo_id = seed_repo(
         &store,
         w.member_tenant,
@@ -317,7 +343,7 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
                 body: String::new(),
                 prompt: "Do it".to_owned(),
                 target_ref: "main".to_owned(),
-                workflow_id: None,
+                workflow_id: factory_core::ids::WorkflowId::from_uuid(org_wf_id),
                 verify_command: Vec::new(),
                 limits: LimitCeiling::default(),
                 priority: WorkPriority::Normal,
@@ -343,7 +369,10 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
             "/v1/work-items",
             &w.member,
             Some(json!({
-                "repository_id": org_repo_id, "title": "Blocked", "prompt": "Blocked",
+                "repository_id": org_repo_id,
+                "workflow_id": org_wf_id,
+                "title": "Blocked",
+                "prompt": "Blocked",
             }))
         )
         .await

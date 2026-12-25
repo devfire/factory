@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::intake_rules::{ceiling_dto, present};
+use super::intake_rules::ceiling_dto;
 use super::repositories::{forge_git_ref, validate_ceiling};
 use super::work_items::{WorkPriorityDto, default_target_ref};
 use super::{MAX_PROMPT_BYTES, RunLimitsApiDto, ValidationError, reject_nul, schema};
@@ -117,8 +117,7 @@ pub struct CreateScheduleRequest {
     pub target_ref: String,
     #[schema(min_length = 1, max_length = 65_536)]
     pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
+    pub workflow_id: Uuid,
     #[serde(default)]
     #[schema(schema_with = schema::verify_command)]
     pub verify_command: Vec<String>,
@@ -151,7 +150,7 @@ impl CreateScheduleRequest {
             cron_expr: validate_cron(&self.cron_expr)?,
             target_ref: self.target_ref,
             prompt: validate_prompt(self.prompt)?,
-            workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
+            workflow_id: WorkflowId::from_uuid(self.workflow_id),
             verify_command: self.verify_command,
             limits: self
                 .limits
@@ -167,7 +166,6 @@ impl CreateScheduleRequest {
 }
 
 /// Request body for `PATCH /v1/schedules/{schedule_id}`.
-#[allow(clippy::option_option)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleRequest {
@@ -186,14 +184,8 @@ pub struct UpdateScheduleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_length = 1, max_length = 65_536)]
     pub prompt: Option<String>,
-    /// `null` clears the explicit workflow so the repository default is used.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<Uuid>)]
-    pub workflow_id: Option<Option<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::verify_command)]
     pub verify_command: Option<Vec<String>>,
@@ -223,7 +215,7 @@ impl UpdateScheduleRequest {
             cron_expr: self.cron_expr.as_deref().map(validate_cron).transpose()?,
             target_ref: self.target_ref,
             prompt: self.prompt.map(validate_prompt).transpose()?,
-            workflow_id: self.workflow_id.map(|w| w.map(WorkflowId::from_uuid)),
+            workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
             verify_command: self.verify_command,
             limits: self.limits.as_ref().map(validate_ceiling).transpose()?,
             priority: self.priority.map(WorkPriority::from),
@@ -243,8 +235,7 @@ pub struct ScheduleResponse {
     pub cron_expr: String,
     pub target_ref: String,
     pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<Uuid>,
+    pub workflow_id: Uuid,
     pub verify_command: Vec<String>,
     pub limits: RunLimitsApiDto,
     pub priority: WorkPriorityDto,
@@ -271,7 +262,7 @@ impl From<Schedule> for ScheduleResponse {
             cron_expr: spec.cron_expr,
             target_ref: spec.target_ref,
             prompt: spec.prompt,
-            workflow_id: spec.workflow_id.map(|w| w.as_uuid()),
+            workflow_id: spec.workflow_id.as_uuid(),
             verify_command: spec.verify_command,
             limits: ceiling_dto(&spec.limits),
             priority: spec.priority.into(),

@@ -10,11 +10,13 @@
       <section class="table-card" aria-label="Recurring schedules">
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Name</th><th>Cron (UTC)</th><th>State</th><th>Next</th><th>Last fired</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Name</th><th>Repository</th><th>Workflow</th><th>Cron (UTC)</th><th>State</th><th>Next</th><th>Last fired</th><th>Actions</th></tr></thead>
             <tbody>
               {% for s in schedules %}
               <tr>
                 <td>{{ s.name }}{% if let Some(err) = s.last_error %}<div class="detail-sub">{{ err }}</div>{% endif %}</td>
+                <td>{{ s.repository_label }}</td>
+                <td><a class="run-id-link" href="/ui/workflows/{{ s.workflow_id }}">{{ s.workflow_name }}</a></td>
                 <td class="font-mono">{{ s.cron_expr }}</td>
                 <td>{% if s.enabled %}enabled{% else %}disabled{% endif %}</td>
                 <td class="created-cell">{% if s.enabled %}{{ s.next_fire }}{% else %}—{% endif %}</td>
@@ -35,7 +37,7 @@
               </tr>
               {% endfor %}
               {% if schedules.is_empty() %}
-              <tr><td colspan="6" class="empty-state">No schedules yet.</td></tr>
+              <tr><td colspan="8" class="empty-state">No schedules yet.</td></tr>
               {% endif %}
             </tbody>
           </table>
@@ -64,18 +66,33 @@
                   <input class="form-input font-mono" id="cron_expr" name="cron_expr" type="text" maxlength="128" placeholder="0 3 * * 1" required />
                 </div>
               </div>
-              <div class="form-field">
-                <label class="form-label" for="repository_id">Registered repository <span class="form-optional">(uses its default workflow)</span></label>
-                <span class="form-select-wrap">
-                  <select class="form-input" id="repository_id" name="repository_id" required>
-                    {% for repo in repositories %}
-                    <option value="{{ repo.id }}">{{ repo.label }}</option>
-                    {% endfor %}
-                  </select>
-                </span>
-                {% if repositories.is_empty() %}
-                <span class="form-note">No repositories registered. <a href="/ui/repositories">Register one</a> to schedule work.</span>
-                {% endif %}
+              <div class="form-row">
+                <div class="form-field">
+                  <label class="form-label" for="repository_id">Registered repository</label>
+                  <span class="form-select-wrap">
+                    <select class="form-input" id="repository_id" name="repository_id" required>
+                      {% for repo in repositories %}
+                      <option value="{{ repo.id }}">{{ repo.label }}</option>
+                      {% endfor %}
+                    </select>
+                  </span>
+                  {% if repositories.is_empty() %}
+                  <span class="form-note">No repositories registered. <a href="/ui/repositories">Register one</a> to schedule work.</span>
+                  {% endif %}
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="workflow_id">Saved workflow</label>
+                  <span class="form-select-wrap">
+                    <select class="form-input" id="workflow_id" name="workflow_id" required>
+                      {% for wf in workflows %}
+                      <option value="{{ wf.id }}">{{ wf.name }}</option>
+                      {% endfor %}
+                    </select>
+                  </span>
+                  {% if workflows.is_empty() %}
+                  <span class="form-note">No saved workflows yet. <a href="/ui/workflows/new">Create one</a> to schedule work.</span>
+                  {% endif %}
+                </div>
               </div>
               <div class="form-field">
                 <label class="form-label" for="prompt">Prompt</label>
@@ -106,7 +123,7 @@
             </div>
           </div>
           <div class="form-foot">
-            <button class="btn btn-primary" type="submit">Create schedule</button>
+            <button class="btn btn-primary" type="submit" {% if repositories.is_empty() || workflows.is_empty() %}disabled{% endif %}>Create schedule</button>
           </div>
         </form>
       </section>

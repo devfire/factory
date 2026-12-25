@@ -181,9 +181,9 @@ impl BacklogDispatcher {
                     .await;
             }
             Err(err) => {
-                // Non-transient run-creation failure (archived workflow, missing
-                // default workflow, unconnected MCP server, etc.): fail cleanly
-                // instead of spinning every tick.
+                // Non-transient run-creation failure (archived workflow,
+                // unconnected MCP server, etc.): fail cleanly instead of
+                // spinning every tick.
                 self.fail_permanent(&candidate, &err.to_string(), self.clock.now())
                     .await;
             }

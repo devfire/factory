@@ -287,7 +287,7 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
             filter: factory_core::intake::TriggerFilter::GithubIssueLabeled {
                 label: "factory".to_owned(),
             },
-            workflow_id: Some(wf.workflow.id),
+            workflow_id: wf.workflow.id,
             target_ref: "main".to_owned(),
             priority: factory_core::intake::WorkPriority::High,
             prompt_template: String::new(),

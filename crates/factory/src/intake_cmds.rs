@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::api_args::ApiClientArgs;
 use crate::client_cmds::build_client;
+use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum CliPriority {
@@ -76,8 +77,9 @@ pub(crate) enum WorkItemCommand {
         prompt: Option<String>,
         #[arg(long, default_value = "HEAD")]
         target_ref: String,
+        /// Saved workflow UUID or exact active name.
         #[arg(long)]
-        workflow: Option<Uuid>,
+        workflow: String,
         #[arg(long, value_enum, default_value_t = CliPriority::Normal)]
         priority: CliPriority,
         #[arg(long)]
@@ -125,8 +127,9 @@ pub(crate) enum IntakeRuleCommand {
         /// Trigger on `@bot` comment mention.
         #[arg(long)]
         on_mention: bool,
+        /// Saved workflow UUID or exact active name.
         #[arg(long)]
-        workflow: Option<Uuid>,
+        workflow: String,
         #[arg(long, default_value = "HEAD")]
         target_ref: String,
         #[arg(long, value_enum, default_value_t = CliPriority::Normal)]
@@ -166,6 +169,7 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
             priority,
             dedup_key,
         } => {
+            let workflow_id = resolve_workflow_id(&client, &workflow).await?;
             let item = client
                 .create_work_item(&CreateWorkItemRequest {
                     repository_id: repository,
@@ -173,7 +177,7 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
                     body,
                     prompt,
                     target_ref,
-                    workflow_id: workflow,
+                    workflow_id,
                     verify_command: Vec::new(),
                     limits: None,
                     priority: priority.into(),
@@ -259,13 +263,14 @@ pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleComm
                 },
                 _ => anyhow::bail!("specify exactly one of --label, --on-assign, or --on-mention"),
             };
+            let workflow_id = resolve_workflow_id(&client, &workflow).await?;
             let rule = client
                 .create_intake_rule(&CreateIntakeRuleRequest {
                     repository_id: repository,
                     name,
                     enabled: true,
                     filter,
-                    workflow_id: workflow,
+                    workflow_id,
                     target_ref,
                     priority: priority.into(),
                     prompt_template,

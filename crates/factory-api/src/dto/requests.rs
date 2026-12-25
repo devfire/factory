@@ -1,8 +1,6 @@
 use super::repo_url::{validate_base_commit_sha, validate_repo_url};
 use factory_core::ids::{ApprovalId, RepositoryId};
-use factory_core::model::{
-    ApprovalDecision, CostUsd, CreateRunRequest, RunLimits, RunTarget, RunWorkflowSource,
-};
+use factory_core::model::{ApprovalDecision, CostUsd, CreateRunRequest, RunLimits, RunTarget};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
@@ -72,10 +70,9 @@ pub struct RunLimitsApiDto {
 ///
 /// Target: exactly one of `repository_id` and `repo_url`.
 ///
-/// Workflow, one of:
+/// Workflow, exactly one of:
 /// - saved: `workflow_id`, optionally `workflow_revision`;
-/// - inline: `workflow_yaml`, optionally `workflow_name`;
-/// - the repository's default: none of those four fields, with `repository_id`.
+/// - inline: `workflow_yaml`, optionally `workflow_name`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRunApiRequest {
@@ -107,8 +104,7 @@ pub struct CreateRunApiRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_length = 1, max_length = 128)]
     pub workflow_name: Option<String>,
-    /// Inline workflow definition YAML, at most 65536 bytes. Omit together
-    /// with `workflow_id` to run the repository's default workflow.
+    /// Inline workflow definition YAML, at most 65536 bytes (mutually exclusive with `workflow_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_length = 1, max_length = 65_536)]
     pub workflow_yaml: Option<String>,
@@ -166,20 +162,12 @@ impl CreateRunApiRequest {
             )));
         }
 
-        let names_no_workflow = self.workflow_id.is_none()
-            && self.workflow_revision.is_none()
-            && self.workflow_name.is_none()
-            && self.workflow_yaml.is_none();
-        let workflow = if names_no_workflow && matches!(target, RunTarget::Repository(_)) {
-            RunWorkflowSource::RepositoryDefault
-        } else {
-            resolve_run_workflow_source(
-                self.workflow_id,
-                self.workflow_revision,
-                self.workflow_name,
-                self.workflow_yaml,
-            )?
-        };
+        let workflow = resolve_run_workflow_source(
+            self.workflow_id,
+            self.workflow_revision,
+            self.workflow_name,
+            self.workflow_yaml,
+        )?;
 
         if self.verify_command.len() > MAX_VERIFY_ARGS {
             return Err(ValidationError::Invalid(format!(

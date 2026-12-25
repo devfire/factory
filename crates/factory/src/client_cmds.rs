@@ -29,8 +29,7 @@ pub(crate) struct RunCmdArgs {
     )]
     pub repo: Option<String>,
     /// Registered repository UUID (see `factory repo list`); required to
-    /// open pull requests. Without --workflow/--workflow-file its default
-    /// workflow runs.
+    /// open pull requests.
     #[arg(long)]
     pub repository: Option<Uuid>,
     /// Full commit SHA, or a ref resolved to one before submitting. With
@@ -180,7 +179,6 @@ pub(crate) async fn cmd_run(api: &ApiClientArgs, args: RunCmdArgs) -> Result<()>
             let yaml = read_bounded_workflow_file(&file)?;
             (None, None, name, Some(yaml))
         }
-        (None, None, None, None) if args.repository.is_some() => (None, None, None, None),
         _ => anyhow::bail!(
             "provide either --workflow <id|name> (with optional --workflow-revision) or --workflow-file <yaml> (with optional --workflow-name)"
         ),
