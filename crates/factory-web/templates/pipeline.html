@@ -89,6 +89,7 @@
                   {% if stage.visits > 1 %}<span class="fsm-chip is-visit">×{{ stage.visits }}</span>{% endif %}
                 </div>
               {% else %}
+                <div class="fsm-node-name" title="{{ stage.name }}">{{ stage.name }}</div>
                 <div class="fsm-node-head">
                   <span class="fsm-node-badges">
                     {% if stage.is_start %}<span class="fsm-chip">START</span>{% endif %}
@@ -105,7 +106,6 @@
                     {% else %}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>{% endif %}
                   </span>
                 </div>
-                <div class="fsm-node-name" title="{{ stage.name }}">{{ stage.name }}</div>
                 {% if stage.expanded %}
                 <div class="stage-wheel-wrap"><div class="stage-wheel" data-wheel data-stage="{{ stage.name }}" role="log" aria-label="Live events for {{ stage.name }}" tabindex="0">
                   {% if stage.events.is_empty() %}

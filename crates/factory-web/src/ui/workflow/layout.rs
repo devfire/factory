@@ -85,7 +85,7 @@ fn state_sublabel(state: &StateDef) -> String {
 
 fn node_dimensions(name: &str, state: &StateDef, expanded: bool) -> (i32, i32) {
     if expanded {
-        return (220, 164);
+        return (220, 200);
     }
     let long_name = name.chars().count() > 14;
     match state {

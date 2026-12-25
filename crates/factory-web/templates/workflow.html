@@ -125,6 +125,7 @@
                     <div class="fsm-node-name" title="{{ stage.name }}">{{ stage.name }}</div>
                     <div class="fsm-node-sub">{{ stage.sublabel }}</div>
                   {% else %}
+                    <div class="fsm-node-name" title="{{ stage.name }}">{{ stage.name }}</div>
                     <div class="fsm-node-head">
                       <span class="fsm-node-badges">
                         {% if stage.is_start %}<span class="fsm-chip">START</span>{% endif %}
@@ -132,7 +133,6 @@
                       </span>
                       <span class="fsm-node-sub">{{ stage.kind }}</span>
                     </div>
-                    <div class="fsm-node-name" title="{{ stage.name }}">{{ stage.name }}</div>
                     <div class="fsm-node-sub">{{ stage.sublabel }}</div>
                   {% endif %}
                 </div>

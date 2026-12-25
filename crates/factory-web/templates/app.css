@@ -861,6 +861,7 @@ h1, h2, h3, .font-display {
 }
 
 .fsm-node-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -915,6 +916,7 @@ h1, h2, h3, .font-display {
 .fsm-node.is-failed .fsm-node-icon    { background: var(--rose-bg); color: var(--rose-ink); }
 
 .fsm-node-name {
+  flex-shrink: 0;
   font-family: 'Plus Jakarta Sans', sans-serif;
   font-size: 13px;
   font-weight: 700;
@@ -933,6 +935,7 @@ h1, h2, h3, .font-display {
 }
 
 .fsm-node-sub {
+  flex-shrink: 0;
   font-family: 'JetBrains Mono', monospace;
   font-size: 10px;
   color: var(--ink-faint);
@@ -942,6 +945,7 @@ h1, h2, h3, .font-display {
 }
 
 .fsm-node-foot {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
