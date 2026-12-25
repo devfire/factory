@@ -40,30 +40,7 @@ pub(super) fn connection_header_names(headers: &HeaderMap) -> Vec<String> {
 /// Percent-decodes a query key name for comparison only (never re-encoded
 /// or forwarded), so encoded spellings of key cannot slip through.
 fn decoded_query_key(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let decoded = match (bytes.get(i), bytes.get(i + 1), bytes.get(i + 2)) {
-            (Some(b'%'), Some(&hi), Some(&lo)) => {
-                match ((hi as char).to_digit(16), (lo as char).to_digit(16)) {
-                    (Some(hi), Some(lo)) => u8::try_from(hi * 16 + lo).ok(),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        if let Some(byte) = decoded {
-            out.push(byte);
-            i += 3;
-        } else if let Some(&byte) = bytes.get(i) {
-            out.push(byte);
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy(&factory_core::percent_encoding::decode_rfc3986(raw)).into_owned()
 }
 
 /// Query string with every key parameter removed, case- and

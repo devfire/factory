@@ -38,24 +38,7 @@ fn transient(reason: String) -> CredentialResolveError {
     CredentialResolveError::Transient { reason }
 }
 
-/// Percent-encodes one form value (unreserved set passes through).
-fn form_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                use std::fmt::Write as _;
-                // Writing to a `String` is infallible.
-                let written = write!(out, "%{byte:02X}");
-                debug_assert!(written.is_ok());
-            }
-        }
-    }
-    out
-}
+
 
 /// Extracts `<tag>…</tag>` text content (STS XML is flat for the
 /// fields we need; no XML parser dep for four tags).
@@ -93,35 +76,16 @@ async fn read_capped_body(
     response: reqwest::Response,
     conn_id: &str,
 ) -> Result<Zeroizing<String>, CredentialResolveError> {
-    use futures_util::StreamExt as _;
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_STS_RESPONSE_BYTES as u64)
-    {
-        return Err(transient(format!(
-            "sts AssumeRole response for connection {conn_id} exceeds size cap"
-        )));
-    }
-    let mut body = Zeroizing::new(Vec::new());
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| {
-            transient(format!(
-                "sts AssumeRole response for connection {conn_id} failed to read"
-            ))
-        })?;
-        if body
-            .len()
-            .checked_add(chunk.len())
-            .is_none_or(|total| total > MAX_STS_RESPONSE_BYTES)
-        {
-            return Err(transient(format!(
+    let raw = crate::body::read_body_capped(response, MAX_STS_RESPONSE_BYTES)
+        .await
+        .map_err(|err| match err {
+            crate::body::BodyReadError::TooLarge => transient(format!(
                 "sts AssumeRole response for connection {conn_id} exceeds size cap"
-            )));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let raw = std::mem::take(&mut *body);
+            )),
+            crate::body::BodyReadError::Failed => transient(format!(
+                "sts AssumeRole response for connection {conn_id} failed to read"
+            )),
+        })?;
     String::from_utf8(raw).map(Zeroizing::new).map_err(|_| {
         failed(format!(
             "sts AssumeRole response for connection {conn_id} is not UTF-8"
@@ -266,9 +230,9 @@ impl CredentialSource for BedrockFederatedSource {
         // `AssumeRole` always presents the confused-deputy guard.
         let form = format!(
             "Action=AssumeRole&Version=2011-06-15&RoleArn={}&RoleSessionName={}&DurationSeconds={ASSUME_ROLE_DURATION_SECS}&ExternalId={}",
-            form_encode(&config.role_arn),
-            form_encode(&session_name),
-            form_encode(&config.external_id),
+            factory_core::percent_encoding::encode_rfc3986(config.role_arn.as_bytes()),
+            factory_core::percent_encoding::encode_rfc3986(session_name.as_bytes()),
+            factory_core::percent_encoding::encode_rfc3986(config.external_id.as_bytes()),
         );
         let headers = vec![(
             "content-type".to_owned(),

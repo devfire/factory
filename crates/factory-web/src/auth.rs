@@ -105,7 +105,7 @@ pub(crate) fn render_login_opts(
 ) -> Response {
     // Sanitize to a same-origin UI path and percent-encode so `&`/`#` in a
     // query/fragment cannot mangle the `?next=` parameter in login.html.
-    let next = crate::oauth::percent_encode(&safe_next(Some(next)));
+    let next = factory_core::percent_encoding::encode_rfc3986(safe_next(Some(next)).as_bytes());
     let (csrf_seed, new_cookie) = if let Some(seed) = cookie_named(headers, LOGIN_CSRF_COOKIE) {
         (seed, None)
     } else {

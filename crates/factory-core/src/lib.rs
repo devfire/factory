@@ -72,6 +72,7 @@ pub mod local_auth;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod model;
+pub mod percent_encoding;
 pub mod ports;
 pub mod repository;
 pub mod skill;

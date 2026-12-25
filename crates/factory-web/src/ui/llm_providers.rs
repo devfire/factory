@@ -215,7 +215,7 @@ pub async fn disconnect_llm_provider(
     let redirect = match gone.key_label.as_deref().filter(|s| !s.is_empty()) {
         Some(label) => format!(
             "/ui/llm-providers?disconnected=1&key_label={}",
-            crate::oauth::percent_encode(label)
+            factory_core::percent_encoding::encode_rfc3986(label.as_bytes())
         ),
         None => "/ui/llm-providers?disconnected=1".to_owned(),
     };

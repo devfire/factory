@@ -15,6 +15,7 @@
 //! pure types, validation, and signing.
 
 use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::Value;
@@ -25,6 +26,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::llm_enrollment::{LlmLoginError, LlmProviderEnrollment, LlmProviderKind};
+use crate::percent_encoding::{decode_rfc3986, encode_rfc3986};
 
 fn invalid(reason: impl Into<String>) -> LlmLoginError {
     LlmLoginError::InvalidResponse {
@@ -389,35 +391,21 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-/// HMAC-SHA256 (RFC 2104) over `sha2` — avoids a dedicated dep for the
-/// four `SigV4` signing keys.
+/// HMAC-SHA256 (RFC 2104) via the `hmac` crate — the four `SigV4` signing
+/// keys. The caller keeps secret material in `Zeroizing` wrappers, so
+/// intermediate keys are wiped alongside the key schedule above.
+///
+/// # Panics
+///
+/// Never: `Hmac::new_from_slice` accepts a key of any length.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    // Key material lives in `Zeroizing` buffers so the padded key block
-    // and the ipad/opad pads are wiped on drop instead of lingering on
-    // the stack/heap.
-    let mut block = Zeroizing::new([0u8; 64]);
-    let hashed: Zeroizing<[u8; 32]>;
-    let key_block: &[u8] = if key.len() > 64 {
-        hashed = Zeroizing::new(Sha256::digest(key).into());
-        &hashed[..]
-    } else {
-        key
-    };
-    // key_block is at most 64 bytes (hashed above when longer).
-    for (dst, src) in block.iter_mut().zip(key_block.iter()) {
-        *dst = *src;
-    }
-    let ipad = Zeroizing::new(block.map(|b| b ^ 0x36));
-    let mut inner = Sha256::new();
-    inner.update(&ipad[..]);
-    inner.update(data);
-    let inner_hash: Zeroizing<[u8; 32]> = Zeroizing::new(inner.finalize().into());
-    let opad = Zeroizing::new(block.map(|b| b ^ 0x5c));
-    let mut outer = Sha256::new();
-    outer.update(&opad[..]);
-    outer.update(&inner_hash[..]);
-    outer.finalize().into()
+    // HMAC accepts a key of any length, so construction cannot fail.
+    #[allow(clippy::expect_used)]
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .expect("HMAC accepts a key of any length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
 }
 
 fn sigv4_key(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] {
@@ -428,60 +416,7 @@ fn sigv4_key(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] 
     hmac_sha256(&k_service[..], b"aws4_request")
 }
 
-/// RFC 3986 percent-encoding of raw bytes (unreserved set passes through,
-/// uppercase hex for all other octets).
-fn sigv4_encode_bytes(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &byte in input {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                use std::fmt::Write as _;
-                let written = write!(out, "%{byte:02X}");
-                debug_assert!(written.is_ok());
-            }
-        }
-    }
-    out
-}
 
-/// RFC 3986 percent-encoding (unreserved set passes through).
-fn sigv4_encode(input: &str) -> String {
-    sigv4_encode_bytes(input.as_bytes())
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Percent-decodes valid `%XX` sequences into raw bytes without turning `+`
-/// into space (RFC 3986 / `SigV4` semantics). Malformed `%` escapes pass through
-/// as literal `%` bytes so the subsequent encoder emits `%25`.
-fn percent_decode_bytes(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while let Some(&byte) = bytes.get(i) {
-        if byte == b'%'
-            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
-            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
-        {
-            out.push((h << 4) | l);
-            i += 3;
-            continue;
-        }
-        out.push(byte);
-        i += 1;
-    }
-    out
-}
 
 /// Canonical URI: empty path normalizes to `/`.
 ///
@@ -498,9 +433,9 @@ fn canonical_uri(path: &str, single_encode: bool) -> String {
         .split('/')
         .map(|segment| {
             if single_encode {
-                sigv4_encode_bytes(&percent_decode_bytes(segment))
+                encode_rfc3986(&decode_rfc3986(segment))
             } else {
-                sigv4_encode(segment)
+                encode_rfc3986(segment.as_bytes())
             }
         })
         .collect::<Vec<_>>()
@@ -525,8 +460,8 @@ fn canonical_query(query: &str) -> String {
         .map(|pair| {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             (
-                sigv4_encode_bytes(&percent_decode_bytes(name)),
-                sigv4_encode_bytes(&percent_decode_bytes(value)),
+                encode_rfc3986(&decode_rfc3986(name)),
+                encode_rfc3986(&decode_rfc3986(value)),
             )
         })
         .collect();

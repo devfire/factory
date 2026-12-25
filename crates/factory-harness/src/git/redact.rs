@@ -7,29 +7,7 @@ fn redact_stderr(stderr: &str) -> String {
     redact_userinfo(stderr).chars().take(512).collect()
 }
 
-/// RFC 3986 percent-encoding of bytes outside the unreserved set so a
-/// brokered token containing reserved characters (`/`, `+`, `=`, etc.) is
-/// still scrubbed if git/libcurl echoes its URL-encoded form in stderr.
-fn percent_encode_secret(secret: &str, uppercase: bool) -> String {
-    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    const LOWER: &[u8; 16] = b"0123456789abcdef";
-    let hex = if uppercase { UPPER } else { LOWER };
-    let mut out = String::with_capacity(secret.len());
-    for byte in secret.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            if let Some(&hi) = hex.get(usize::from(byte >> 4)) {
-                out.push(char::from(hi));
-            }
-            if let Some(&lo) = hex.get(usize::from(byte & 0x0f)) {
-                out.push(char::from(lo));
-            }
-        }
-    }
-    out
-}
+
 
 /// Scrub the brokered token wherever git echoes it (raw or
 /// percent-encoded, not only in URL userinfo — issue #80), then apply
@@ -39,10 +17,10 @@ pub(super) fn git_stderr(stderr: &str, token: Option<&str>) -> String {
     let scrubbed = match token {
         Some(secret) if !secret.is_empty() => {
             let mut s = factory_core::forge::scrub_secret(stderr, secret);
-            let encoded_upper = percent_encode_secret(secret, true);
+            let encoded_upper = factory_core::percent_encoding::encode_rfc3986(secret.as_bytes());
             if encoded_upper != secret {
                 s = factory_core::forge::scrub_secret(&s, &encoded_upper);
-                let encoded_lower = percent_encode_secret(secret, false);
+                let encoded_lower = factory_core::percent_encoding::encode_rfc3986_lower(secret.as_bytes());
                 if encoded_lower != encoded_upper {
                     s = factory_core::forge::scrub_secret(&s, &encoded_lower);
                 }

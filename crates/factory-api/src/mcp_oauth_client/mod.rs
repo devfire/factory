@@ -327,7 +327,7 @@ pub(crate) fn parse_token_response(
         let mut map = HashMap::new();
         for pair in text.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                map.insert(k.to_owned(), urlencoding_decode(v));
+                map.insert(k.to_owned(), factory_core::percent_encoding::decode_form(v));
             }
         }
         TokenWire {
@@ -375,61 +375,29 @@ pub(crate) fn parse_token_response(
     })
 }
 
-fn urlencoding_decode(v: &str) -> String {
-    // Minimal percent/+ decoding for form-encoded token bodies.
-    let bytes = v.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while let Some(&byte) = bytes.get(i) {
-        match byte {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hex = bytes
-                    .get(i + 1..i + 3)
-                    .and_then(|s| std::str::from_utf8(s).ok())
-                    .unwrap_or("");
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                } else {
-                    out.push(byte);
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
-pub(crate) async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, McpOAuthError> {
-    if let Some(len) = resp.content_length()
-        && usize::try_from(len).is_ok_and(|n| n > MAX_OAUTH_RESPONSE_BYTES)
-    {
-        return Err(McpOAuthError::Transient(
-            "oauth response too large".to_owned(),
-        ));
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
+
+pub(crate) async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, McpOAuthError> {
+    crate::client::read_bounded_bytes(resp, MAX_OAUTH_RESPONSE_BYTES)
         .await
-        .map_err(|e| McpOAuthError::Transient(e.to_string()))?
-    {
-        if buf.len().saturating_add(chunk.len()) > MAX_OAUTH_RESPONSE_BYTES {
-            return Err(McpOAuthError::Transient(
+        .map_err(|err| match err {
+            crate::client::ClientError::ResponseTooLarge { .. } => McpOAuthError::Transient(
                 "oauth response too large".to_owned(),
-            ));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+            ),
+            crate::client::ClientError::Transport(inner) => {
+                McpOAuthError::Transient(inner.to_string())
+            }
+            crate::client::ClientError::InvalidUrl(_)
+            | crate::client::ClientError::Config(_)
+            | crate::client::ClientError::Decode(_)
+            | crate::client::ClientError::Api { .. }
+            | crate::client::ClientError::UnexpectedStatus { .. }
+            | crate::client::ClientError::DeviceFlow { .. }
+            | crate::client::ClientError::DeadlineExceeded
+            | crate::client::ClientError::StreamClosed => {
+                McpOAuthError::Transient("oauth response decode failed".to_owned())
+            }
+        })
 }
 
 /// Longest token lifetime taken from a token endpoint; larger values are capped, not rejected,

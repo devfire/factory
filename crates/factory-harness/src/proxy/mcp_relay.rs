@@ -137,24 +137,18 @@ pub(super) async fn build_mcp_response(
 }
 
 async fn read_bounded(upstream: reqwest::Response) -> Result<Vec<u8>, Response<Body>> {
-    let mut stream = upstream.bytes_stream();
-    let mut buf = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            return Err(error_response(
-                StatusCode::BAD_GATEWAY,
-                "MCP upstream read failed",
-            ));
-        };
-        if buf.len() + chunk.len() > MAX_MCP_RESPONSE_BYTES {
-            return Err(error_response(
+    crate::body::read_body_capped(upstream, MAX_MCP_RESPONSE_BYTES)
+        .await
+        .map_err(|err| match err {
+            crate::body::BodyReadError::TooLarge => error_response(
                 StatusCode::BAD_GATEWAY,
                 "MCP upstream response too large",
-            ));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+            ),
+            crate::body::BodyReadError::Failed => error_response(
+                StatusCode::BAD_GATEWAY,
+                "MCP upstream read failed",
+            ),
+        })
 }
 
 /// Answers a request whose upstream payload was dropped entirely. An upstream

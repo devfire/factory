@@ -200,22 +200,7 @@ pub async fn github_callback(
     res
 }
 
-/// Percent-encodes everything outside the RFC 3986 unreserved set, for
-/// embedding a path+query as a single query parameter value.
-pub(crate) fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let hex_digit = |n: u8| char::from(if n < 10 { b'0' + n } else { b'A' + (n - 10) });
-            out.push('%');
-            out.push(hex_digit(b >> 4));
-            out.push(hex_digit(b & 0x0f));
-        }
-    }
-    out
-}
+
 
 /// One tenant `<option>` on the device approval page.
 struct DeviceTenantOption {
@@ -259,7 +244,7 @@ pub async fn device_page(
             }
             _ => "/auth/device".to_owned(),
         };
-        return Redirect::to(&format!("/ui/login?next={}", percent_encode(&destination)))
+        return Redirect::to(&format!("/ui/login?next={}", factory_core::percent_encoding::encode_rfc3986(destination.as_bytes())))
             .into_response();
     };
     let tenants = auth
