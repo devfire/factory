@@ -2,8 +2,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
+use factory_core::ids::McpServerId;
 use factory_core::mcp::{
-    ConsumedMcpOAuthRequest, McpOAuthFlowStore, McpServerId, McpServerRecord, NewMcpOAuthRequest,
+    ConsumedMcpOAuthRequest, McpOAuthFlowStore, McpServerRecord, NewMcpOAuthRequest,
     StoreMcpOAuthTokens,
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -23,7 +24,7 @@ impl McpOAuthFlowStore for PgStore {
         let m = &request.oauth_metadata;
         sqlx::query(
             "INSERT INTO mcp_oauth_auth_requests (state_sha256, code_verifier, mcp_server_id, tenant_id, user_id, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested, oauth_config_generation, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)")
-            .bind(&request.state_sha256).bind(request.code_verifier.expose_secret()).bind(request.mcp_server_id.0)
+            .bind(&request.state_sha256).bind(request.code_verifier.expose_secret()).bind(request.mcp_server_id.as_uuid())
             .bind(request.tenant_id).bind(request.user_id)
             .bind(&m.issuer).bind(&m.resource).bind(&m.authorization_endpoint).bind(&m.token_endpoint)
             .bind(&m.registration_endpoint).bind(&m.client_id).bind(&m.client_profile)
@@ -64,7 +65,7 @@ impl McpOAuthFlowStore for PgStore {
             .bind(state_sha256).bind(auth.tenant_id).bind(auth.user_id).bind(now).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(row.map(|r| ConsumedMcpOAuthRequest {
             tenant_id: r.tenant_id,
-            mcp_server_id: McpServerId(r.mcp_server_id),
+            mcp_server_id: McpServerId::from_uuid(r.mcp_server_id),
             user_id: r.user_id,
             code_verifier: SecretString::from(r.code_verifier),
             oauth_metadata: factory_core::mcp::McpOAuthMetadata {
@@ -111,15 +112,15 @@ impl McpOAuthFlowStore for PgStore {
             "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2 FOR UPDATE"
         ))
         .bind(auth.tenant_id)
-        .bind(id.0)
+        .bind(id.as_uuid())
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::McpServerNotFound(id.0))?;
+        .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
         // Tokens were issued for the configuration the login started from; saving
         // them on a reconfigured server would send them to another endpoint.
         if existing.oauth_config_generation != tokens.expected_config_generation {
-            return Err(StoreError::McpServerConfigChanged(id.0));
+            return Err(StoreError::McpServerConfigChanged(id.as_uuid()));
         }
         let was_connected = existing.secret_encrypted.is_some();
         let scopes = tokens
@@ -133,7 +134,7 @@ impl McpOAuthFlowStore for PgStore {
              oauth_client_profile=COALESCE($7, oauth_client_profile), token_expires_at=$8, has_refresh_token=$9, \
              last_auth_error=NULL, refresh_lease_until=NULL, token_generation=token_generation+1, auth_status='connected', \
              connected_by_user_id=$10, connected_at=$11, updated_at=$11 WHERE tenant_id=$1 AND id=$2 RETURNING {COLUMNS}"))
-            .bind(auth.tenant_id).bind(id.0).bind(&tokens.secret_encrypted).bind(&tokens.key_id)
+            .bind(auth.tenant_id).bind(id.as_uuid()).bind(&tokens.secret_encrypted).bind(&tokens.key_id)
             .bind(metadata_json(Some(&tokens.oauth_metadata))?).bind(&scopes).bind(&profile)
             .bind(tokens.token_expires_at).bind(tokens.has_refresh_token).bind(tokens.connected_by_user_id).bind(now)
             .fetch_one(&mut *tx).await.map_err(map_sqlx_err)?;
@@ -141,7 +142,7 @@ impl McpOAuthFlowStore for PgStore {
             &mut tx,
             auth.tenant_id,
             Some(auth.user_id),
-            Some(id.0),
+            Some(id.as_uuid()),
             if was_connected {
                 "oauth_relogin"
             } else {

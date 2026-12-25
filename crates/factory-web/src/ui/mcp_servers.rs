@@ -8,7 +8,8 @@ use factory_api::services::mcp_servers::{
     MCP_REVOKE_INSTRUCTION, McpServerChanges, McpServerDraft,
 };
 use factory_core::identity::AuthContext;
-use factory_core::mcp::{McpAuthMode, McpAuthStatus, McpServerId, McpServerRecord, McpTransport};
+use factory_core::ids::McpServerId;
+use factory_core::mcp::{McpAuthMode, McpAuthStatus, McpServerRecord, McpTransport};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -208,7 +209,7 @@ pub async fn set_mcp_server_enabled(
     state
         .api
         .mcp_servers()
-        .patch(&auth, McpServerId(id), changes)
+        .patch(&auth, McpServerId::from_uuid(id), changes)
         .await?;
     Ok(Redirect::to("/ui/mcp-servers"))
 }
@@ -229,7 +230,7 @@ pub async fn clear_mcp_oauth(
     state
         .api
         .mcp_servers()
-        .clear_oauth(&auth, McpServerId(id))
+        .clear_oauth(&auth, McpServerId::from_uuid(id))
         .await?;
     Ok(Redirect::to("/ui/mcp-servers?notice=cleared"))
 }
@@ -250,7 +251,7 @@ pub async fn delete_mcp_server(
     state
         .api
         .mcp_servers()
-        .delete(&auth, McpServerId(id))
+        .delete(&auth, McpServerId::from_uuid(id))
         .await?;
     Ok(Redirect::to("/ui/mcp-servers?notice=deleted"))
 }

@@ -19,6 +19,7 @@ use factory_core::identity::{
     IdentityStore, NewSession, ProviderKind, SessionKind, TenantRole,
 };
 use factory_core::identity_memory::InMemoryIdentityStore;
+use factory_core::ids::McpServerId;
 use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkflowId};
 use factory_core::llm_crypto::{
     SecretDecryptionRing, SecretEncryption, canonical_mcp_aad, generate_keypair,
@@ -29,9 +30,9 @@ use factory_core::llm_provider::{
 };
 use factory_core::mcp::{
     ConsumedMcpOAuthRequest, McpAdminStore, McpAuthMode, McpAuthStatus, McpEndpointUrl,
-    McpOAuthFlowStore, McpOAuthMetadata, McpOAuthSecretBundle, McpServerId, McpServerName,
-    McpServerPatch, McpServerRecord, McpTransport, NewMcpOAuthRequest, NewMcpServer,
-    StoreMcpOAuthTokens, WorkflowMcpBinding,
+    McpOAuthFlowStore, McpOAuthMetadata, McpOAuthSecretBundle, McpServerName, McpServerPatch,
+    McpServerRecord, McpTransport, NewMcpOAuthRequest, NewMcpServer, StoreMcpOAuthTokens,
+    WorkflowMcpBinding,
 };
 use factory_core::mcp_oauth::{McpOperatorConfig, OperatorOAuthClientRegistry};
 use factory_core::model::{
@@ -110,7 +111,7 @@ impl FakeMcp {
         Ok(())
     }
     fn insert(&self, r: McpServerRecord) {
-        self.servers.lock().unwrap().insert(r.id.0, r);
+        self.servers.lock().unwrap().insert(r.id.as_uuid(), r);
     }
 }
 fn record(auth: &AuthContext, name: &str, has_refresh: bool) -> McpServerRecord {
@@ -199,7 +200,7 @@ impl McpAdminStore for FakeMcp {
         let r = g
             .values_mut()
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
-            .ok_or(StoreError::McpServerNotFound(id.0))?;
+            .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
         if let Some(v) = patch.enabled {
             r.enabled = v;
         }
@@ -211,7 +212,7 @@ impl McpAdminStore for FakeMcp {
         id: McpServerId,
         _n: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        Ok(self.servers.lock().unwrap().remove(&id.0).is_some())
+        Ok(self.servers.lock().unwrap().remove(&id.as_uuid()).is_some())
     }
     async fn clear_mcp_oauth_tokens(
         &self,
@@ -219,7 +220,7 @@ impl McpAdminStore for FakeMcp {
         id: McpServerId,
         _n: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        if let Some(r) = self.servers.lock().unwrap().get_mut(&id.0) {
+        if let Some(r) = self.servers.lock().unwrap().get_mut(&id.as_uuid()) {
             r.secret_encrypted = None;
             r.auth_status = McpAuthStatus::PendingAuth;
         }
@@ -252,7 +253,7 @@ impl McpAdminStore for FakeMcp {
         let name = self
             .get_mcp_server(auth, sid)
             .await?
-            .ok_or(StoreError::McpServerNotFound(sid.0))?
+            .ok_or(StoreError::McpServerNotFound(sid.as_uuid()))?
             .name
             .as_str()
             .to_owned();
@@ -345,9 +346,9 @@ impl McpOAuthFlowStore for FakeMcp {
         let r = g
             .values_mut()
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
-            .ok_or(StoreError::McpServerNotFound(id.0))?;
+            .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
         if r.oauth_config_generation != tokens.expected_config_generation {
-            return Err(StoreError::McpServerConfigChanged(id.0));
+            return Err(StoreError::McpServerConfigChanged(id.as_uuid()));
         }
         *self.stored.lock().unwrap() = Some(tokens.clone());
         r.secret_encrypted = Some(tokens.secret_encrypted.clone());
@@ -412,10 +413,7 @@ impl McpOAuthEngine for FakeEngine {
 struct FakeLlmStore;
 #[async_trait]
 impl LlmProviderStore for FakeLlmStore {
-    async fn create_llm_auth_request(
-        &self,
-        _: &NewLlmAuthRequest,
-    ) -> Result<(), StoreError> {
+    async fn create_llm_auth_request(&self, _: &NewLlmAuthRequest) -> Result<(), StoreError> {
         unimplemented!()
     }
     async fn consume_llm_auth_request(
@@ -880,7 +878,7 @@ async fn pkce_flow_csrf_state_admin_and_sealed_bundle() {
     assert!(!stored.has_refresh_token);
     let mut ring = SecretDecryptionRing::new();
     ring.insert_base64("v1", &s.private_key).unwrap();
-    let aad = canonical_mcp_aad(s.ctx.tenant_id, s.server_id.0, "oauth2", "v1");
+    let aad = canonical_mcp_aad(s.ctx.tenant_id, s.server_id.as_uuid(), "oauth2", "v1");
     let opened = ring.open("v1", &stored.secret_encrypted, &aad).unwrap();
     let bundle = McpOAuthSecretBundle::from_json_bytes(opened.expose_secret()).unwrap();
     assert_eq!(bundle.access_token.expose_secret(), ACCESS);
@@ -915,7 +913,7 @@ async fn callback_after_reconfiguration_or_demotion_persists_nothing() {
         } else {
             let mut servers = s.fake.servers.lock().unwrap();
             servers
-                .get_mut(&s.server_id.0)
+                .get_mut(&s.server_id.as_uuid())
                 .unwrap()
                 .oauth_config_generation += 1;
         }
@@ -1129,7 +1127,7 @@ async fn injected_clients_and_private_allowlist_reach_the_oauth_engine() {
             .servers
             .lock()
             .unwrap()
-            .get_mut(&s.server_id.0)
+            .get_mut(&s.server_id.as_uuid())
             .unwrap()
             .endpoint_url = McpEndpointUrl::parse(&endpoint).unwrap();
         let accept = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });

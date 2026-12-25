@@ -125,7 +125,12 @@ impl LeasedRefresh<'_> {
                 row.name
             ))
         })?;
-        let aad = canonical_mcp_aad(self.tenant_id, row.id.0, row.auth_mode.as_db_str(), key_id);
+        let aad = canonical_mcp_aad(
+            self.tenant_id,
+            row.id.as_uuid(),
+            row.auth_mode.as_db_str(),
+            key_id,
+        );
         let sealed = ring.seal_with_key_id(key_id, &bytes, &aad).map_err(|e| {
             non_retryable(format!(
                 "failed to reseal refreshed MCP tokens for `{}`: {e}",

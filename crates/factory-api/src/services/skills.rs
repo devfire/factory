@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use factory_core::identity::AuthContext;
+use factory_core::ids::SkillId;
 use factory_core::ports::{Clock, SkillStore};
 use factory_core::skill::{
     CreateSkillRequest, MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_MARKDOWN_BYTES,
-    MAX_SKILLS_PAGE_QUERY, ParsedSkill, PatchSkillRequest, Skill, SkillId, parse_skill_markdown,
+    MAX_SKILLS_PAGE_QUERY, ParsedSkill, PatchSkillRequest, Skill, parse_skill_markdown,
     render_skill_md,
 };
 

@@ -7,9 +7,10 @@
 
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
+use factory_core::ids::McpServerId;
 use factory_core::llm_crypto::{SecretEncryption, canonical_mcp_aad};
 use factory_core::mcp::{
-    McpAuthMode, McpOAuthSecretBundle, McpServerId, NewMcpOAuthRequest, StoreMcpOAuthTokens,
+    McpAuthMode, McpOAuthSecretBundle, NewMcpOAuthRequest, StoreMcpOAuthTokens,
 };
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
@@ -69,7 +70,7 @@ pub async fn start(
     let (oauth, _) = configured(state)?;
     let server = state
         .mcp_store
-        .get_mcp_server(auth, McpServerId(id))
+        .get_mcp_server(auth, McpServerId::from_uuid(id))
         .await?
         .ok_or(StoreError::McpServerNotFound(id))?;
     if server.auth_mode != McpAuthMode::OAuth2 {
@@ -200,7 +201,7 @@ pub async fn complete(
     let plaintext = bundle.to_json_bytes().map_err(|_| save_failed())?;
     let aad = canonical_mcp_aad(
         consumed.tenant_id,
-        consumed.mcp_server_id.0,
+        consumed.mcp_server_id.as_uuid(),
         "oauth2",
         sealer.key_id(),
     );

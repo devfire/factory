@@ -1,5 +1,6 @@
 use crate::error::{HarnessError, StoreError};
 use crate::identity::AuthContext;
+use crate::ids::SkillId;
 use crate::ids::{
     ArtifactId, IdempotencyKey, RelativeArtifactPath, RunId, Sha256Hex, TaskId, WorkflowId,
 };
@@ -8,7 +9,7 @@ use crate::model::{
     HarnessRequest, IdempotentOutcome, RunSummary, TaskOutcome, UpdateWorkflowMetadataRequest,
     Workflow, WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary,
 };
-use crate::skill::{CreateSkillRequest, PatchSkillRequest, Skill, SkillId};
+use crate::skill::{CreateSkillRequest, PatchSkillRequest, Skill};
 mod queue;
 mod run_store;
 mod transitions;

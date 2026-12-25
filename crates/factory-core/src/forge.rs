@@ -233,18 +233,10 @@ impl ChangeRequestInput {
                 return Err(ForgeError::InvalidBranch);
             }
         }
-        if title.trim().is_empty()
-            || title.chars().count() > 200
-            || title.chars().any(char::is_control)
-        {
+        if !factory_dsl::is_valid_change_request_title(&title) {
             return Err(ForgeError::InvalidTitle);
         }
-        if body.trim().is_empty()
-            || body.len() > 16_384
-            || body
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        {
+        if !factory_dsl::is_valid_change_request_body(&body) {
             return Err(ForgeError::InvalidBody);
         }
         Ok(Self {

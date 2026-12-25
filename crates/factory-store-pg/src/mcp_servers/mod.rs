@@ -7,9 +7,10 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
+use factory_core::ids::McpServerId;
 use factory_core::mcp::{
-    McpAuthMode, McpAuthStatus, McpEndpointUrl, McpOAuthMetadata, McpServerId, McpServerName,
-    McpServerRecord, McpTransport,
+    McpAuthMode, McpAuthStatus, McpEndpointUrl, McpOAuthMetadata, McpServerName, McpServerRecord,
+    McpTransport,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -76,7 +77,7 @@ impl McpServerRow {
             )?)
         };
         Ok(McpServerRecord {
-            id: McpServerId(self.id),
+            id: McpServerId::from_uuid(self.id),
             tenant_id: self.tenant_id,
             name: decode("mcp_servers", McpServerName::parse(&self.name))?,
             transport: decode(

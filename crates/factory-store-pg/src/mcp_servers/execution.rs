@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{AttemptId, LeaseEpoch, RunId, TaskId, WorkerId};
+use factory_core::ids::{AttemptId, LeaseEpoch, McpServerId, RunId, TaskId, WorkerId};
 use factory_core::mcp::{
-    McpAuthMode, McpExecutionStore, McpServerId, McpServerRecord, ResolvedMcpServerRef,
+    McpAuthMode, McpExecutionStore, McpServerRecord, ResolvedMcpServerRef,
     RunMcpServerSnapshotEntry, effective_step_allowed_tools,
 };
 use factory_dsl::{OmpYoloAction, StateDef, TaskAction, WorkflowDef};
@@ -43,7 +43,7 @@ impl McpExecutionStore for PgStore {
         rows.into_iter()
             .map(|r| {
                 Ok(RunMcpServerSnapshotEntry {
-                    mcp_server_id: McpServerId(r.mcp_server_id),
+                    mcp_server_id: McpServerId::from_uuid(r.mcp_server_id),
                     name: r.name,
                     transport: factory_core::mcp::McpTransport::from_str(r.transport.as_str())
                         .map_err(StoreError::from)?,
@@ -73,7 +73,7 @@ impl McpExecutionStore for PgStore {
             "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2"
         ))
         .bind(tenant_id)
-        .bind(mcp_server_id.0)
+        .bind(mcp_server_id.as_uuid())
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -92,7 +92,7 @@ impl McpExecutionStore for PgStore {
              WHERE tenant_id=$1 AND id=$2 AND enabled=true AND secret_encrypted IS NOT NULL \
                AND token_generation=$3 AND (refresh_lease_until IS NULL OR refresh_lease_until <= NOW()) \
              RETURNING refresh_lease_until")
-            .bind(tenant_id).bind(mcp_server_id.0).bind(expected_generation).bind(lease_ttl_secs)
+            .bind(tenant_id).bind(mcp_server_id.as_uuid()).bind(expected_generation).bind(lease_ttl_secs)
             .fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(lease)
     }
@@ -113,7 +113,7 @@ impl McpExecutionStore for PgStore {
             "UPDATE mcp_servers SET secret_encrypted=$5, key_id=$6, token_expires_at=$7, has_refresh_token=$8, \
              last_auth_error=NULL, refresh_lease_until=NULL, token_generation=token_generation+1, auth_status='connected', updated_at=NOW() \
              WHERE tenant_id=$1 AND id=$2 AND token_generation=$3 AND refresh_lease_until=$4")
-            .bind(tenant_id).bind(mcp_server_id.0).bind(expected_generation).bind(expected_lease_until)
+            .bind(tenant_id).bind(mcp_server_id.as_uuid()).bind(expected_generation).bind(expected_lease_until)
             .bind(&secret_encrypted).bind(&key_id).bind(token_expires_at).bind(has_refresh_token)
             .execute(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(res.rows_affected() == 1)
@@ -130,7 +130,7 @@ impl McpExecutionStore for PgStore {
         let res = sqlx::query(
             "UPDATE mcp_servers SET last_auth_error=$5, auth_status='refresh_failed', refresh_lease_until=NULL, updated_at=NOW() \
              WHERE tenant_id=$1 AND id=$2 AND token_generation=$3 AND refresh_lease_until=$4")
-            .bind(tenant_id).bind(mcp_server_id.0).bind(expected_generation).bind(expected_lease_until).bind(&error_summary)
+            .bind(tenant_id).bind(mcp_server_id.as_uuid()).bind(expected_generation).bind(expected_lease_until).bind(&error_summary)
             .execute(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(res.rows_affected() == 1)
     }
@@ -147,7 +147,7 @@ impl McpExecutionStore for PgStore {
              WHERE tenant_id=$1 AND id=$2 AND token_generation=$3 AND refresh_lease_until=$4",
         )
         .bind(tenant_id)
-        .bind(mcp_server_id.0)
+        .bind(mcp_server_id.as_uuid())
         .bind(expected_generation)
         .bind(expected_lease_until)
         .execute(&self.pool)

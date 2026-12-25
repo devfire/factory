@@ -1,8 +1,9 @@
 use super::*;
 use crate::error::StoreError;
+use crate::ids::McpServerId;
 use crate::ids::RunId;
 use crate::llm_crypto::{SecretEncryption, generate_keypair};
-use crate::mcp::{McpAuthStatus, McpOAuthMetadata, McpServerId, McpServerName, McpTransport};
+use crate::mcp::{McpAuthStatus, McpOAuthMetadata, McpServerName, McpTransport};
 use crate::mcp_oauth::{McpRefreshError, McpRefreshedTokens};
 use async_trait::async_trait;
 use std::sync::Mutex;
@@ -180,7 +181,7 @@ fn fixture(expiry: Option<DateTime<Utc>>, refresh: Option<&str>, mode: RefreshMo
         .unwrap();
     let ring = Arc::new(ring_inner);
     let b = bundle("old-access", refresh);
-    let aad = canonical_mcp_aad(tenant, id.0, "oauth2", "v1");
+    let aad = canonical_mcp_aad(tenant, id.as_uuid(), "oauth2", "v1");
     let sealed = enc.seal(&b.to_json_bytes().unwrap(), &aad).unwrap();
     let endpoint = McpEndpointUrl::parse("https://mcp.example.com/mcp").unwrap();
     let row = McpServerRecord {
@@ -334,7 +335,7 @@ async fn refresh_reseals_under_same_key_id() {
     assert_eq!(g.commits.len(), 1);
     assert_eq!(g.commits[0].key_id, "v1");
     assert!(g.commits[0].expires.is_some());
-    let aad = canonical_mcp_aad(f.tenant, f.snap.mcp_server_id.0, "oauth2", "v1");
+    let aad = canonical_mcp_aad(f.tenant, f.snap.mcp_server_id.as_uuid(), "oauth2", "v1");
     let plain = f.ring.open("v1", &g.commits[0].sealed, &aad).unwrap();
     let back = McpOAuthSecretBundle::from_json_bytes(plain.expose_secret()).unwrap();
     assert_eq!(back.access_token.expose_secret(), "new-access");

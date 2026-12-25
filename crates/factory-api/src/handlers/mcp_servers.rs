@@ -5,7 +5,7 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
-use factory_core::mcp::McpServerId;
+use factory_core::ids::McpServerId;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -87,7 +87,10 @@ pub async fn get_mcp_server(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<McpServerResponse>, ApiError> {
-    let row = state.mcp_servers().get(&auth, McpServerId(id)).await?;
+    let row = state
+        .mcp_servers()
+        .get(&auth, McpServerId::from_uuid(id))
+        .await?;
     Ok(Json(McpServerResponse::from(&row)))
 }
 
@@ -113,7 +116,7 @@ pub async fn patch_mcp_server(
 ) -> Result<Json<McpServerResponse>, ApiError> {
     let row = state
         .mcp_servers()
-        .patch(&auth, McpServerId(id), body.into())
+        .patch(&auth, McpServerId::from_uuid(id), body.into())
         .await?;
     Ok(Json(McpServerResponse::from(&row)))
 }
@@ -134,7 +137,10 @@ pub async fn delete_mcp_server(
     Extension(auth): Extension<AuthContext>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<DeleteMcpServerResponse>, ApiError> {
-    state.mcp_servers().delete(&auth, McpServerId(id)).await?;
+    state
+        .mcp_servers()
+        .delete(&auth, McpServerId::from_uuid(id))
+        .await?;
     Ok(Json(DeleteMcpServerResponse {
         deleted: true,
         revoke_instruction: MCP_REVOKE_INSTRUCTION.to_owned(),
@@ -159,7 +165,7 @@ pub async fn clear_mcp_oauth(
 ) -> Result<Json<ClearMcpOAuthResponse>, ApiError> {
     state
         .mcp_servers()
-        .clear_oauth(&auth, McpServerId(id))
+        .clear_oauth(&auth, McpServerId::from_uuid(id))
         .await?;
     Ok(Json(ClearMcpOAuthResponse {
         cleared: true,
@@ -248,7 +254,7 @@ pub async fn bind_workflow_mcp_server(
         .bind_workflow(
             &auth,
             workflow_id,
-            McpServerId(mcp_server_id),
+            McpServerId::from_uuid(mcp_server_id),
             body.allowed_tools,
         )
         .await?;
@@ -280,7 +286,7 @@ pub async fn unbind_workflow_mcp_server(
 ) -> Result<Response, ApiError> {
     state
         .mcp_servers()
-        .unbind_workflow(&auth, workflow_id, McpServerId(mcp_server_id))
+        .unbind_workflow(&auth, workflow_id, McpServerId::from_uuid(mcp_server_id))
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

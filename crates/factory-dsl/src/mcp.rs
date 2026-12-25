@@ -6,6 +6,8 @@ use std::fmt;
 pub const MAX_MCP_SERVER_NAME_LEN: usize = 64;
 /// Maximum byte length of an MCP tool name.
 pub const MAX_MCP_TOOL_NAME_LEN: usize = 128;
+/// Maximum number of tool names in one MCP server's `allowed_tools`.
+pub const MAX_MCP_ALLOWED_TOOLS: usize = 128;
 
 /// Returns whether `s` matches `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`.
 #[must_use]
@@ -23,7 +25,7 @@ pub fn validate_mcp_server_name(s: &str) -> bool {
 /// [`MAX_MCP_TOOL_NAME_LEN`] bytes, all bytes ASCII graphic (no controls,
 /// spaces, DEL, or non-ASCII).
 #[must_use]
-pub fn valid_mcp_tool_name(s: &str) -> bool {
+pub fn validate_mcp_tool_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_MCP_TOOL_NAME_LEN && s.bytes().all(|b| b.is_ascii_graphic())
 }
 

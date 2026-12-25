@@ -1,7 +1,8 @@
 //! Wire DTOs for MCP server admin + workflow binding endpoints. Metadata only — no secrets.
 
 use chrono::{DateTime, Utc};
-use factory_core::mcp::{McpOAuthMetadata, McpServerId, McpServerRecord, WorkflowMcpBinding};
+use factory_core::ids::McpServerId;
+use factory_core::mcp::{McpOAuthMetadata, McpServerRecord, WorkflowMcpBinding};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -67,7 +68,7 @@ pub struct McpServerResponse {
 impl From<&McpServerRecord> for McpServerResponse {
     fn from(r: &McpServerRecord) -> Self {
         Self {
-            id: r.id.0,
+            id: r.id.as_uuid(),
             tenant_id: r.tenant_id,
             name: r.name.as_str().to_owned(),
             transport: r.transport.into(),
@@ -200,7 +201,7 @@ impl From<&WorkflowMcpBinding> for McpBindingResponse {
     fn from(b: &WorkflowMcpBinding) -> Self {
         Self {
             workflow_id: b.workflow_id,
-            mcp_server_id: b.mcp_server_id.0,
+            mcp_server_id: b.mcp_server_id.as_uuid(),
             name: b.name.clone(),
             allowed_tools: b.allowed_tools.clone(),
         }
@@ -240,7 +241,7 @@ impl ReplaceWorkflowMcpBindingsRequest {
             .iter()
             .map(|b| WorkflowMcpBinding {
                 workflow_id,
-                mcp_server_id: McpServerId(b.mcp_server_id),
+                mcp_server_id: McpServerId::from_uuid(b.mcp_server_id),
                 name: String::new(),
                 allowed_tools: b.allowed_tools.clone(),
             })

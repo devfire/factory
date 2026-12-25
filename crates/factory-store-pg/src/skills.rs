@@ -2,11 +2,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{RunId, Sha256Hex};
+use factory_core::ids::{RunId, Sha256Hex, SkillId};
 use factory_core::ports::SkillStore;
 use factory_core::skill::{
     CreateSkillRequest, MAX_SKILLS_PAGE_QUERY, MAX_SNAPSHOT_SKILLS, PatchSkillRequest, Skill,
-    SkillId, SkillSnapshotEntry, parse_skill_markdown, render_skill_md,
+    SkillSnapshotEntry, parse_skill_markdown, render_skill_md,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;

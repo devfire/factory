@@ -9,7 +9,8 @@ use factory_api::dto::ParsedSkillResponse;
 use factory_api::error::ApiError;
 use factory_api::services::skills::parse_import;
 use factory_core::identity::AuthContext;
-use factory_core::skill::{Skill, SkillId};
+use factory_core::ids::SkillId;
+use factory_core::skill::Skill;
 use serde::Deserialize;
 use uuid::Uuid;
 

@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use factory_core::identity::AuthContext;
+use factory_core::ids::McpServerId;
 use factory_core::mcp::{
-    MAX_MCP_SERVERS_PER_SET, McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerId,
-    McpServerName, McpServerPatch, McpServerRecord, McpTransport, NewMcpServer, WorkflowMcpBinding,
+    MAX_MCP_SERVERS_PER_SET, McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerName,
+    McpServerPatch, McpServerRecord, McpTransport, NewMcpServer, WorkflowMcpBinding,
     validate_allowed_tools,
 };
 use factory_core::ports::Clock;

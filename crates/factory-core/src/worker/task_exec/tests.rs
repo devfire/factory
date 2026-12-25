@@ -1,4 +1,5 @@
 use super::*;
+use crate::ids::SkillId;
 use crate::ids::{AttemptId, LeaseEpoch, TaskId};
 use crate::model::TaskAttempt;
 use crate::model::{NetworkAccess, OutputByteLimit, WorkspaceMode};
@@ -6,7 +7,7 @@ use crate::ports::{
     HarnessRunner, RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SkillStore,
 };
 use crate::skill::ResolvedSkillRef;
-use crate::skill::{Skill, SkillId, SkillSnapshotEntry};
+use crate::skill::{Skill, SkillSnapshotEntry};
 use crate::test_support::{
     FixedClock, StubArtifacts, StubRunQueryStore, StubRunWorkerStore, test_claimed_task,
 };

@@ -15,9 +15,10 @@ use factory_api::mcp_oauth_client::{
 use factory_core::egress::EgressNetworkPolicy;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
+use factory_core::ids::McpServerId;
 use factory_core::mcp::{
-    McpAdminStore, McpAuthMode, McpAuthStatus, McpEndpointUrl, McpServerId, McpServerName,
-    McpServerPatch, McpServerRecord, NewMcpServer, WorkflowMcpBinding,
+    McpAdminStore, McpAuthMode, McpAuthStatus, McpEndpointUrl, McpServerName, McpServerPatch,
+    McpServerRecord, NewMcpServer, WorkflowMcpBinding,
 };
 use factory_core::mcp_oauth::{
     McpRefreshError, McpTokenRefreshRequest, McpTokenRefresher, OperatorOAuthClientRegistry,
@@ -77,7 +78,10 @@ impl McpAdminStore for FakeMcp {
         _now: DateTime<Utc>,
     ) -> Result<McpServerRecord, StoreError> {
         let r = record(auth, new);
-        self.servers.lock().unwrap().insert(r.id.0, r.clone());
+        self.servers
+            .lock()
+            .unwrap()
+            .insert(r.id.as_uuid(), r.clone());
         Ok(r)
     }
     async fn get_mcp_server(
@@ -117,7 +121,7 @@ impl McpAdminStore for FakeMcp {
         let r = g
             .values_mut()
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
-            .ok_or(StoreError::McpServerNotFound(id.0))?;
+            .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
         // Mirror the real store: OAuth resets only on an actual change.
         let resets = patch
             .endpoint_url
@@ -155,7 +159,7 @@ impl McpAdminStore for FakeMcp {
         id: McpServerId,
         _now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        Ok(self.servers.lock().unwrap().remove(&id.0).is_some())
+        Ok(self.servers.lock().unwrap().remove(&id.as_uuid()).is_some())
     }
     async fn clear_mcp_oauth_tokens(
         &self,
@@ -192,7 +196,7 @@ impl McpAdminStore for FakeMcp {
         let name = self
             .get_mcp_server(auth, sid)
             .await?
-            .ok_or(StoreError::McpServerNotFound(sid.0))?
+            .ok_or(StoreError::McpServerNotFound(sid.as_uuid()))?
             .name
             .as_str()
             .to_owned();

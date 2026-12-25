@@ -8,11 +8,11 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 use crate::identity::AuthContext;
-use crate::ids::RunId;
+use crate::ids::{McpServerId, RunId};
 
 use super::types::{
-    McpAuthMode, McpEndpointUrl, McpOAuthMetadata, McpServerId, McpServerName, McpServerRecord,
-    McpTransport, RunMcpServerSnapshotEntry, WorkflowMcpBinding, validate_allowed_tools,
+    McpAuthMode, McpEndpointUrl, McpOAuthMetadata, McpServerName, McpServerRecord, McpTransport,
+    RunMcpServerSnapshotEntry, WorkflowMcpBinding, validate_allowed_tools,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,7 +257,7 @@ mod tests {
     fn oauth_request_debug_redacts_pkce_verifier() {
         let consumed = ConsumedMcpOAuthRequest {
             tenant_id: Uuid::nil(),
-            mcp_server_id: McpServerId(Uuid::nil()),
+            mcp_server_id: McpServerId::from_uuid(Uuid::nil()),
             user_id: Uuid::nil(),
             code_verifier: SecretString::from("canary-verifier"),
             oauth_metadata: serde_json::from_str("{}").unwrap(),

@@ -134,7 +134,12 @@ fn open_bundle(
             row.name
         )));
     };
-    let aad = canonical_mcp_aad(tenant_id, row.id.0, row.auth_mode.as_db_str(), key_id);
+    let aad = canonical_mcp_aad(
+        tenant_id,
+        row.id.as_uuid(),
+        row.auth_mode.as_db_str(),
+        key_id,
+    );
     let plain = ring.open(key_id, secret, &aad).map_err(|e| {
         non_retryable(format!(
             "failed to decrypt MCP tokens for `{}`: {e}",

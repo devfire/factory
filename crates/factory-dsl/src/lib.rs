@@ -21,8 +21,8 @@ pub use env::{
 pub use error::{DslError, JsonError, YamlError};
 pub use hash::{canonical_json, canonical_sha256};
 pub use mcp::{
-    MAX_MCP_SERVER_NAME_LEN, MAX_MCP_TOOL_NAME_LEN, McpServerRef, McpServerStepConfig,
-    valid_mcp_tool_name, validate_mcp_server_name,
+    MAX_MCP_ALLOWED_TOOLS, MAX_MCP_SERVER_NAME_LEN, MAX_MCP_TOOL_NAME_LEN, McpServerRef,
+    McpServerStepConfig, validate_mcp_server_name, validate_mcp_tool_name,
 };
 pub use parser::{
     MAX_WORKFLOW_YAML_BYTES, parse_and_validate, parse_and_validate_existing,
@@ -30,7 +30,8 @@ pub use parser::{
 };
 pub use serialize::to_yaml;
 pub use validate::{
-    MAX_MCP_ALLOWED_TOOLS, MAX_TASK_MCP_SERVERS, MAX_TASK_SKILLS, explicit_model_provider,
-    is_valid_branch, is_valid_relative_artifact_path, is_valid_state_name, validate,
-    validate_existing, validate_task_mcp_servers,
+    MAX_CHANGE_REQUEST_TITLE_LEN, MAX_TASK_MCP_SERVERS, MAX_TASK_SKILLS, explicit_model_provider,
+    is_valid_branch, is_valid_change_request_body, is_valid_change_request_title,
+    is_valid_relative_artifact_path, is_valid_state_name, validate, validate_existing,
+    validate_task_mcp_servers,
 };

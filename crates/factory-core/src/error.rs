@@ -1,7 +1,7 @@
+use crate::ids::SkillId;
 use crate::ids::{ApprovalId, ArtifactId, LeaseEpoch, RunId, ScheduleId, TaskId, WorkflowId};
 use crate::ids::{ForgeConnectionId, IntakeRuleId, RepositoryId, WorkItemId};
 use crate::model::CostUsd;
-use crate::skill::SkillId;
 use thiserror::Error;
 use uuid::Uuid;
 

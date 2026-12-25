@@ -1,9 +1,10 @@
 use crate::ast::{
     ChoiceCondition, ChoiceState, CommandAction, FACTORY_MAX_OUTPUT_BYTES, GitPublishAction,
-    McpServerRef, NetworkPolicy, OmpYoloAction, OutputByteLimit, PassState, SUPPORTED_VERSION,
-    StateDef, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
+    NetworkPolicy, OmpYoloAction, OutputByteLimit, PassState, SUPPORTED_VERSION, StateDef,
+    TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
 };
 use crate::error::DslError;
+use crate::mcp::{MAX_MCP_ALLOWED_TOOLS, McpServerRef};
 use std::collections::{BTreeSet, VecDeque};
 
 pub const MAX_STATES: usize = 128;
@@ -13,6 +14,8 @@ pub const MAX_STATE_NAME_LEN: usize = 64;
 pub const MAX_INTERVAL_SECS: u64 = 86_400;
 pub const MAX_TIMEOUT_SECS: u64 = 604_800;
 pub const MAX_TEXT_LEN: usize = 16_384;
+/// Maximum length, in characters, of a `git_publish` change-request title.
+pub const MAX_CHANGE_REQUEST_TITLE_LEN: usize = 200;
 pub const MAX_CHILDREN: usize = 32;
 pub const MAX_ERROR_PATTERN_LEN: usize = 128;
 pub const MAX_CHOICE_DEPTH: usize = 8;
@@ -27,8 +30,6 @@ pub const MAX_ARTIFACT_PATH_LEN: usize = 256;
 pub const MAX_TASK_SKILLS: usize = 64;
 /// Maximum number of MCP servers one `omp_yolo` task may reference.
 pub const MAX_TASK_MCP_SERVERS: usize = 16;
-/// Maximum number of tool names in one MCP server's `allowed_tools`.
-pub const MAX_MCP_ALLOWED_TOOLS: usize = 128;
 
 /// Validates the `mcp_servers` list of an `omp_yolo` step, appending issues.
 pub fn validate_task_mcp_servers(
@@ -75,7 +76,7 @@ pub fn validate_task_mcp_servers(
             }
             let mut seen_tools = BTreeSet::new();
             for tool in tools {
-                if !crate::mcp::valid_mcp_tool_name(tool) {
+                if !crate::mcp::validate_mcp_tool_name(tool) {
                     issues.push(format!(
                         "state `{state_name}`: omp_yolo.mcp_servers server `{name}` allowed_tools entry `{tool}` is not a valid MCP tool name"
                     ));
@@ -116,6 +117,33 @@ pub fn is_valid_branch(s: &str) -> bool {
                 && !c.is_whitespace()
                 && !matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
         })
+}
+
+/// Returns whether `title` is a valid `git_publish` change-request title:
+/// 1..=[`MAX_CHANGE_REQUEST_TITLE_LEN`] characters, non-blank, no controls.
+///
+/// The only definition of the bound: DSL validation and the forge broker's
+/// `ChangeRequestInput::new` both call this.
+#[must_use]
+pub fn is_valid_change_request_title(title: &str) -> bool {
+    !title.trim().is_empty()
+        && title.chars().count() <= MAX_CHANGE_REQUEST_TITLE_LEN
+        && !title.chars().any(char::is_control)
+}
+
+/// Returns whether `body` is a valid `git_publish` change-request body:
+/// non-blank, at most [`MAX_TEXT_LEN`] bytes, and free of control characters
+/// other than `\n`, `\r` and `\t`.
+///
+/// The only definition of the bound: DSL validation and the forge broker's
+/// `ChangeRequestInput::new` both call this.
+#[must_use]
+pub fn is_valid_change_request_body(body: &str) -> bool {
+    !body.trim().is_empty()
+        && body.len() <= MAX_TEXT_LEN
+        && !body
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 /// Validates a parsed [`WorkflowDef`] for schema version, bounds, safety, and graph soundness.
@@ -560,20 +588,14 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
                 ));
             }
             if let Some(title) = change_request_title
-                && (title.trim().is_empty()
-                    || title.chars().count() > 200
-                    || title.chars().any(char::is_control))
+                && !is_valid_change_request_title(title)
             {
                 issues.push(format!(
                     "state `{name}`: git_publish change_request_title must be 1..=200 non-whitespace chars without control characters"
                 ));
             }
             if let Some(body) = change_request_body
-                && (body.trim().is_empty()
-                    || body.len() > 16_384
-                    || body
-                        .chars()
-                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+                && !is_valid_change_request_body(body)
             {
                 issues.push(format!(
                     "state `{name}`: git_publish change_request_body must be non-empty, <= 16384 bytes, and free of NUL/control characters"

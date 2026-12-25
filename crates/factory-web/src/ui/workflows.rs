@@ -12,8 +12,8 @@ use factory_api::error::ApiError;
 use factory_api::handlers::{ApiJson, idempotency_key};
 use factory_api::services::runs::WorkflowSnapshot;
 use factory_core::identity::AuthContext;
-use factory_core::ids::WorkflowId;
-use factory_core::mcp::{McpServerId, McpServerRecord, WorkflowMcpBinding};
+use factory_core::ids::{McpServerId, WorkflowId};
+use factory_core::mcp::{McpServerRecord, WorkflowMcpBinding};
 use factory_core::model::{IdempotentOutcome, Workflow, WorkflowDetail, WorkflowRevision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -449,7 +449,7 @@ pub async fn bind_workflow_mcp(
         .bind_workflow(
             &auth,
             workflow_id,
-            McpServerId(server_id),
+            McpServerId::from_uuid(server_id),
             parse_allowed_tools(form.allowed_tools.as_deref()),
         )
         .await?;
@@ -472,7 +472,7 @@ pub async fn unbind_workflow_mcp(
     state
         .api
         .mcp_servers()
-        .unbind_workflow(&auth, workflow_id, McpServerId(server_id))
+        .unbind_workflow(&auth, workflow_id, McpServerId::from_uuid(server_id))
         .await?;
     Ok(Redirect::to(&format!("/ui/workflows/{workflow_id}")))
 }

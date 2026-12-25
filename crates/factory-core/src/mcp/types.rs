@@ -7,31 +7,19 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-pub const MAX_MCP_SERVER_NAME_LEN: usize = 64;
-pub const MAX_MCP_TOOL_NAME_LEN: usize = 128;
-pub const MAX_MCP_ALLOWED_TOOLS: usize = 128;
+use crate::ids::McpServerId;
+
 pub const MAX_MCP_ENDPOINT_BYTES: usize = 2048;
 /// Most MCP servers one workflow binding set or inline run may name.
 pub const MAX_MCP_SERVERS_PER_SET: usize = 64;
 
-#[must_use]
-pub fn validate_mcp_server_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_MCP_SERVER_NAME_LEN
-        && s != "."
-        && s != ".."
-        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-#[must_use]
-pub fn valid_mcp_tool_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_MCP_TOOL_NAME_LEN
-        && s.bytes()
-            .all(|b| b.is_ascii_graphic() && !b.is_ascii_control())
-}
+/// MCP server/tool name rules and limits. The only definitions live in
+/// `factory_dsl`; this re-export keeps the `factory_core::mcp::*` paths
+/// working for existing callers.
+pub use factory_dsl::{
+    MAX_MCP_ALLOWED_TOOLS, MAX_MCP_SERVER_NAME_LEN, MAX_MCP_TOOL_NAME_LEN,
+    validate_mcp_server_name, validate_mcp_tool_name,
+};
 
 /// Validates an optional tool ceiling/list: `Some([])` invalid, <=128, valid names, no dups.
 /// # Errors
@@ -46,7 +34,7 @@ pub fn validate_allowed_tools(tools: Option<&[String]>) -> Result<(), McpValidat
         }
         let mut seen = std::collections::HashSet::new();
         for t in tools {
-            if !valid_mcp_tool_name(t) {
+            if !validate_mcp_tool_name(t) {
                 return Err(McpValidationError::InvalidToolName(t.clone()));
             }
             if !seen.insert(t.as_str()) {
@@ -77,27 +65,6 @@ pub enum McpValidationError {
 }
 
 pub type McpToolPolicyError = McpValidationError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct McpServerId(pub Uuid);
-
-impl McpServerId {
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Uuid::new_v4())
-    }
-}
-impl Default for McpServerId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-impl std::fmt::Display for McpServerId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]

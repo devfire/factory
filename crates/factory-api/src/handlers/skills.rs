@@ -7,7 +7,7 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
-use factory_core::skill::SkillId;
+use factory_core::ids::SkillId;
 use uuid::Uuid;
 
 use crate::ApiState;

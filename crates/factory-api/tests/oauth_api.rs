@@ -16,11 +16,11 @@ use factory_api::client::FactoryClient;
 use factory_api::error::ProblemDetails;
 use factory_api::mcp_engine::McpOAuth;
 use factory_core::identity::{AuthContext, IdentityStore, NewSession, SessionKind};
+use factory_core::ids::McpServerId;
 use factory_core::llm_crypto::{SecretEncryption, generate_keypair};
 use factory_core::llm_provider::{LlmProviderKind, LlmProviderStore, NewLlmProviderConnection};
 use factory_core::mcp::{
-    McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerId, McpServerName, McpTransport,
-    NewMcpServer,
+    McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerName, McpTransport, NewMcpServer,
 };
 use factory_core::mcp_oauth::OperatorOAuthClientRegistry;
 use secrecy::SecretString;
@@ -50,7 +50,7 @@ async fn create_server(
         .create_mcp_server(
             auth,
             &NewMcpServer {
-                id: McpServerId(id),
+                id: McpServerId::from_uuid(id),
                 name: McpServerName::parse(name).unwrap(),
                 transport: McpTransport::Http,
                 endpoint_url: McpEndpointUrl::parse("https://mcp.example.com/mcp").unwrap(),

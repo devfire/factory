@@ -15,12 +15,12 @@ use serde_saphyr::options::DuplicateKeyPolicy;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::ids::SkillId;
+
 /// Maximum accepted `SKILL.md` size (128 KiB, decoded).
 pub const MAX_SKILL_MARKDOWN_BYTES: usize = 128 * 1024;
 /// Maximum accepted YAML frontmatter size (16 KiB).
 pub const MAX_SKILL_FRONTMATTER_BYTES: usize = 16 * 1024;
-/// Maximum skill name length (characters).
-pub const MAX_SKILL_NAME_LEN: usize = 128;
 /// Maximum skill description size (bytes).
 pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 1024;
 /// Maximum page size for `list_skills` (server-clamped).
@@ -57,40 +57,6 @@ impl From<SkillError> for crate::error::StoreError {
         Self::InvalidSkill {
             reason: err.to_string(),
         }
-    }
-}
-
-/// Identifier for a persisted skill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SkillId(Uuid);
-
-impl SkillId {
-    #[allow(clippy::new_without_default)]
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Uuid::new_v4())
-    }
-
-    #[must_use]
-    pub const fn from_uuid(id: Uuid) -> Self {
-        Self(id)
-    }
-
-    #[must_use]
-    pub const fn as_uuid(&self) -> Uuid {
-        self.0
-    }
-}
-
-impl std::fmt::Display for SkillId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl From<Uuid> for SkillId {
-    fn from(id: Uuid) -> Self {
-        Self(id)
     }
 }
 
@@ -268,19 +234,16 @@ fn skill_parse_options() -> serde_saphyr::Options {
 }
 
 fn validate_name(name: &str) -> Result<(), SkillError> {
-    if name.is_empty() || name.chars().count() > MAX_SKILL_NAME_LEN {
+    if !factory_dsl::is_valid_skill_name(name) {
         return Err(SkillError::InvalidName(
-            "name must be 1..=128 characters".to_owned(),
-        ));
-    }
-    if name == "."
-        || name == ".."
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(SkillError::InvalidName(
-            "name may only contain ASCII letters, digits, '-', '_' and '.'".to_owned(),
+            if name.is_empty() || name.chars().count() > factory_dsl::MAX_SKILL_NAME_LEN {
+                format!(
+                    "name must be 1..={} characters",
+                    factory_dsl::MAX_SKILL_NAME_LEN
+                )
+            } else {
+                "name may only contain ASCII letters, digits, '-', '_' and '.'".to_owned()
+            },
         ));
     }
     Ok(())

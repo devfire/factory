@@ -2,10 +2,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::WorkflowId;
+use factory_core::ids::{McpServerId, WorkflowId};
 use factory_core::mcp::{
-    McpAdminStore, McpAuthMode, McpAuthStatus, McpServerId, McpServerPatch, McpServerRecord,
-    NewMcpServer, WorkflowMcpBinding, validate_binding_ceiling,
+    McpAdminStore, McpAuthMode, McpAuthStatus, McpServerPatch, McpServerRecord, NewMcpServer,
+    WorkflowMcpBinding, validate_binding_ceiling,
 };
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -27,7 +27,7 @@ struct BindingRow {
 fn binding(row: BindingRow) -> Result<WorkflowMcpBinding, StoreError> {
     Ok(WorkflowMcpBinding {
         workflow_id: row.workflow_id,
-        mcp_server_id: McpServerId(row.mcp_server_id),
+        mcp_server_id: McpServerId::from_uuid(row.mcp_server_id),
         name: row.name,
         allowed_tools: crate::mcp_servers::parse_tools_opt(row.allowed_tools_json.as_ref())?,
     })
@@ -53,7 +53,7 @@ impl McpAdminStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let row = sqlx::query_as::<_, McpServerRow>(&format!(
             "INSERT INTO mcp_servers (id, tenant_id, name, transport, endpoint_url, auth_mode, auth_status, oauth_scopes, oauth_client_profile, created_by_user_id, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11) RETURNING {COLUMNS}"))
-            .bind(new.id.0).bind(auth.tenant_id).bind(new.name.as_str()).bind(new.transport.as_db_str())
+            .bind(new.id.as_uuid()).bind(auth.tenant_id).bind(new.name.as_str()).bind(new.transport.as_db_str())
             .bind(new.endpoint_url.as_str()).bind(new.auth_mode.as_db_str()).bind(status.as_db_str())
             .bind(&new.oauth_scopes).bind(&new.oauth_client_profile).bind(auth.user_id).bind(now)
             .fetch_one(&mut *tx).await.map_err(|e| map_name_conflict(e, new.name.as_str()))?;
@@ -61,7 +61,7 @@ impl McpAdminStore for PgStore {
             &mut tx,
             auth.tenant_id,
             Some(auth.user_id),
-            Some(new.id.0),
+            Some(new.id.as_uuid()),
             "created",
             now,
         )
@@ -79,7 +79,7 @@ impl McpAdminStore for PgStore {
             "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2"
         ))
         .bind(auth.tenant_id)
-        .bind(id.0)
+        .bind(id.as_uuid())
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -113,11 +113,11 @@ impl McpAdminStore for PgStore {
             "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2 FOR UPDATE"
         ))
         .bind(auth.tenant_id)
-        .bind(id.0)
+        .bind(id.as_uuid())
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::McpServerNotFound(id.0))?;
+        .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
         let current = cur.into_record()?;
         // Only an actual change resets OAuth (same-value patch is a no-op for tokens).
         let resets = (patch
@@ -156,14 +156,14 @@ impl McpAdminStore for PgStore {
                  secret_encrypted=NULL, key_id=NULL, token_expires_at=NULL, has_refresh_token=false, last_auth_error=NULL, \
                  refresh_lease_until=NULL, token_generation=token_generation+1, oauth_config_generation=oauth_config_generation+1, auth_status=$9, connected_by_user_id=NULL, connected_at=NULL, updated_at=$10 \
                  WHERE tenant_id=$1 AND id=$2 RETURNING {COLUMNS}"))
-                .bind(auth.tenant_id).bind(id.0).bind(name.as_str()).bind(endpoint.as_str()).bind(transport.as_db_str())
+                .bind(auth.tenant_id).bind(id.as_uuid()).bind(name.as_str()).bind(endpoint.as_str()).bind(transport.as_db_str())
                 .bind(&profile).bind(&scopes).bind(enabled).bind(status.as_db_str()).bind(now)
                 .fetch_one(&mut *tx).await.map_err(|e| map_name_conflict(e, name.as_str()))?
         } else {
             sqlx::query_as::<_, McpServerRow>(&format!(
                 "UPDATE mcp_servers SET name=$3, endpoint_url=$4, transport=$5, oauth_client_profile=$6, oauth_scopes=$7, enabled=$8, updated_at=$9 \
                  WHERE tenant_id=$1 AND id=$2 RETURNING {COLUMNS}"))
-                .bind(auth.tenant_id).bind(id.0).bind(name.as_str()).bind(endpoint.as_str()).bind(transport.as_db_str())
+                .bind(auth.tenant_id).bind(id.as_uuid()).bind(name.as_str()).bind(endpoint.as_str()).bind(transport.as_db_str())
                 .bind(&profile).bind(&scopes).bind(enabled).bind(now)
                 .fetch_one(&mut *tx).await.map_err(|e| map_name_conflict(e, name.as_str()))?
         };
@@ -171,7 +171,7 @@ impl McpAdminStore for PgStore {
             &mut tx,
             auth.tenant_id,
             Some(auth.user_id),
-            Some(id.0),
+            Some(id.as_uuid()),
             action,
             now,
         )
@@ -190,7 +190,7 @@ impl McpAdminStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let res = sqlx::query("DELETE FROM mcp_servers WHERE tenant_id=$1 AND id=$2")
             .bind(auth.tenant_id)
-            .bind(id.0)
+            .bind(id.as_uuid())
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
@@ -201,7 +201,7 @@ impl McpAdminStore for PgStore {
             &mut tx,
             auth.tenant_id,
             Some(auth.user_id),
-            Some(id.0),
+            Some(id.as_uuid()),
             "deleted",
             now,
         )
@@ -223,15 +223,15 @@ impl McpAdminStore for PgStore {
              last_auth_error=NULL, refresh_lease_until=NULL, token_generation=token_generation+1, \
              auth_status=CASE WHEN auth_mode='oauth2' THEN 'pending_auth' ELSE 'not_required' END, \
              connected_by_user_id=NULL, connected_at=NULL, updated_at=$3 WHERE tenant_id=$1 AND id=$2")
-            .bind(auth.tenant_id).bind(id.0).bind(now).execute(&mut *tx).await.map_err(map_sqlx_err)?;
+            .bind(auth.tenant_id).bind(id.as_uuid()).bind(now).execute(&mut *tx).await.map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(StoreError::McpServerNotFound(id.0));
+            return Err(StoreError::McpServerNotFound(id.as_uuid()));
         }
         insert_audit_tx(
             &mut tx,
             auth.tenant_id,
             Some(auth.user_id),
-            Some(id.0),
+            Some(id.as_uuid()),
             "oauth_disconnected",
             now,
         )
@@ -275,20 +275,20 @@ impl McpAdminStore for PgStore {
         let name: String =
             sqlx::query_scalar("SELECT name FROM mcp_servers WHERE tenant_id=$1 AND id=$2")
                 .bind(auth.tenant_id)
-                .bind(mcp_server_id.0)
+                .bind(mcp_server_id.as_uuid())
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?
-                .ok_or(StoreError::McpServerNotFound(mcp_server_id.0))?;
+                .ok_or(StoreError::McpServerNotFound(mcp_server_id.as_uuid()))?;
         sqlx::query("INSERT INTO workflow_mcp_servers (tenant_id, workflow_id, mcp_server_id, allowed_tools_json, created_by_user_id, created_at) VALUES ($1,$2,$3,$4,$5,$6) \
                      ON CONFLICT (tenant_id, workflow_id, mcp_server_id) DO UPDATE SET allowed_tools_json=EXCLUDED.allowed_tools_json, created_by_user_id=EXCLUDED.created_by_user_id, created_at=EXCLUDED.created_at")
-            .bind(auth.tenant_id).bind(workflow_id).bind(mcp_server_id.0).bind(tools_json(allowed_tools.as_deref())?).bind(auth.user_id).bind(now)
+            .bind(auth.tenant_id).bind(workflow_id).bind(mcp_server_id.as_uuid()).bind(tools_json(allowed_tools.as_deref())?).bind(auth.user_id).bind(now)
             .execute(&mut *tx).await.map_err(map_sqlx_err)?;
         insert_audit_tx(
             &mut tx,
             auth.tenant_id,
             Some(auth.user_id),
-            Some(mcp_server_id.0),
+            Some(mcp_server_id.as_uuid()),
             "bound",
             now,
         )
@@ -313,7 +313,7 @@ impl McpAdminStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_workflow_tx(&mut tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id)).await?;
         let res = sqlx::query("DELETE FROM workflow_mcp_servers WHERE tenant_id=$1 AND workflow_id=$2 AND mcp_server_id=$3")
-            .bind(auth.tenant_id).bind(workflow_id).bind(mcp_server_id.0).execute(&mut *tx).await.map_err(map_sqlx_err)?;
+            .bind(auth.tenant_id).bind(workflow_id).bind(mcp_server_id.as_uuid()).execute(&mut *tx).await.map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
             return Ok(false);
         }
@@ -321,7 +321,7 @@ impl McpAdminStore for PgStore {
             &mut tx,
             auth.tenant_id,
             Some(auth.user_id),
-            Some(mcp_server_id.0),
+            Some(mcp_server_id.as_uuid()),
             "unbound",
             now,
         )
@@ -351,7 +351,7 @@ impl McpAdminStore for PgStore {
         }
         let mut seen = std::collections::HashSet::new();
         for b in bindings {
-            if !seen.insert(b.mcp_server_id.0) {
+            if !seen.insert(b.mcp_server_id.as_uuid()) {
                 return Err(StoreError::InvalidMcpServer {
                     reason: format!("duplicate MCP server binding {}", b.mcp_server_id),
                 });
@@ -365,11 +365,11 @@ impl McpAdminStore for PgStore {
             let name: String =
                 sqlx::query_scalar("SELECT name FROM mcp_servers WHERE tenant_id=$1 AND id=$2")
                     .bind(auth.tenant_id)
-                    .bind(b.mcp_server_id.0)
+                    .bind(b.mcp_server_id.as_uuid())
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(map_sqlx_err)?
-                    .ok_or(StoreError::McpServerNotFound(b.mcp_server_id.0))?;
+                    .ok_or(StoreError::McpServerNotFound(b.mcp_server_id.as_uuid()))?;
             names.push(name);
         }
         sqlx::query("DELETE FROM workflow_mcp_servers WHERE tenant_id=$1 AND workflow_id=$2")
@@ -380,7 +380,7 @@ impl McpAdminStore for PgStore {
             .map_err(map_sqlx_err)?;
         for b in bindings {
             sqlx::query("INSERT INTO workflow_mcp_servers (tenant_id, workflow_id, mcp_server_id, allowed_tools_json, created_by_user_id, created_at) VALUES ($1,$2,$3,$4,$5,$6)")
-                .bind(auth.tenant_id).bind(workflow_id).bind(b.mcp_server_id.0).bind(tools_json(b.allowed_tools.as_deref())?).bind(auth.user_id).bind(now)
+                .bind(auth.tenant_id).bind(workflow_id).bind(b.mcp_server_id.as_uuid()).bind(tools_json(b.allowed_tools.as_deref())?).bind(auth.user_id).bind(now)
                 .execute(&mut *tx).await.map_err(map_sqlx_err)?;
         }
         insert_audit_tx(
