@@ -5,12 +5,11 @@
 use askama::Template;
 use axum::extract::{Extension, Form, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use factory_api::dto::CreateRunApiRequest;
+use factory_api::dto::{CreateRunApiRequest, WorkPriorityDto};
 use factory_api::error::ApiError;
 use factory_api::services::work_items::ManualWorkItemInput;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RepositoryId, WorkflowId};
-use factory_core::intake::WorkPriority;
 use factory_core::model::LimitCeiling;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -100,7 +99,7 @@ pub struct UiCreateRunForm {
     pub title: String,
     pub prompt: String,
     #[serde(default)]
-    pub priority: String,
+    pub priority: WorkPriorityDto,
     #[serde(default)]
     pub enqueue_backlog: Option<String>,
 }
@@ -116,18 +115,6 @@ fn parse_opt_uuid(raw: &str, field: &str) -> Result<Option<Uuid>, ApiError> {
         Some(val) => Uuid::parse_str(&val)
             .map(Some)
             .map_err(|_| ApiError::unprocessable(format!("invalid {field} UUID"))),
-    }
-}
-
-fn parse_priority(raw: &str) -> Result<WorkPriority, ApiError> {
-    match raw.trim() {
-        "" | "normal" => Ok(WorkPriority::Normal),
-        "low" => Ok(WorkPriority::Low),
-        "high" => Ok(WorkPriority::High),
-        "urgent" => Ok(WorkPriority::Urgent),
-        other => Err(ApiError::unprocessable(format!(
-            "invalid priority `{other}`"
-        ))),
     }
 }
 
@@ -151,6 +138,10 @@ pub async fn create_run(
         .enqueue_backlog
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+    let raw_key =
+        opt_non_empty(&form.idempotency_key).unwrap_or_else(|| Uuid::new_v4().to_string());
+    let key =
+        IdempotencyKey::parse(&raw_key).map_err(|e| ApiError::unprocessable(e.to_string()))?;
 
     if enqueue {
         if workflow_yaml.is_some() {
@@ -165,35 +156,25 @@ pub async fn create_run(
             ApiError::unprocessable("workflow_id is required when enqueuing to the backlog")
         })?;
         let target_ref = opt_non_empty(&form.git_ref).unwrap_or_else(|| "HEAD".to_owned());
-        let title = opt_non_empty(&form.title).unwrap_or_else(|| {
-            form.prompt
-                .lines()
-                .next()
-                .unwrap_or("Manual work item")
-                .chars()
-                .take(120)
-                .collect()
-        });
+        // Title derivation and text validation live in `WorkItemService`, so
+        // the form and `/v1` cannot disagree; the form's idempotency key is
+        // passed through as the service dedup key.
         let input = ManualWorkItemInput {
             repository_id: RepositoryId::from_uuid(repo_id),
-            title,
+            title: form.title,
             body: String::new(),
             prompt: Some(form.prompt),
             target_ref,
             workflow_id: WorkflowId::from_uuid(wf_id),
             verify_command: Vec::new(),
             limits: LimitCeiling::default(),
-            priority: parse_priority(&form.priority)?,
+            priority: form.priority.into(),
             external_dedup_key: None,
+            idempotency_key: key,
         };
         state.api.work_items().submit_manual(&auth, input).await?;
         return Ok(Redirect::to("/ui/work-items").into_response());
     }
-
-    let raw_key =
-        opt_non_empty(&form.idempotency_key).unwrap_or_else(|| Uuid::new_v4().to_string());
-    let key =
-        IdempotencyKey::parse(&raw_key).map_err(|e| ApiError::unprocessable(e.to_string()))?;
 
     let base_commit_sha = match (repository_id, opt_non_empty(&form.base_commit_sha)) {
         (_, Some(sha)) => sha,

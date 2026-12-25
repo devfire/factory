@@ -5196,10 +5196,18 @@ paths:
       - work-items
       summary: Enqueue a new work item into the prioritised backlog.
       description: |-
-        When `external_dedup_key` matches an already-active work item on the same
-        repository, returns `200 OK` with that existing active item instead of
-        creating a duplicate.
+        Requires an `Idempotency-Key` header. When `external_dedup_key` is set it
+        is the deduplication key; otherwise the idempotency key is. When the key
+        matches an already-active work item on the same repository, returns
+        `200 OK` with that existing active item instead of creating a duplicate.
       operationId: create_work_item
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: Client-generated idempotency key scoped per authenticated principal
+        required: true
+        schema:
+          type: string
       requestBody:
         content:
           application/json:
@@ -5230,7 +5238,16 @@ paths:
               schema:
                 $ref: "#/components/schemas/WorkItemResponse"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: Bad request or missing Idempotency-Key
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -5258,6 +5275,10 @@ paths:
         "409":
           description: Workflow archived or tenant active backlog cap reached
           headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait while the same idempotency key is still in progress
             X-Request-Id:
               schema:
                 type: string
@@ -9939,6 +9960,8 @@ components:
       - repository_id
       - source_kind
       - title
+      - body
+      - prompt
       - target_ref
       - workflow_id
       - priority
@@ -9948,6 +9971,8 @@ components:
       - created_at
       - updated_at
       properties:
+        body:
+          type: string
         created_at:
           type: string
           format: date-time
@@ -9978,6 +10003,8 @@ components:
           format: uuid
         priority:
           $ref: "#/components/schemas/WorkPriorityDto"
+        prompt:
+          type: string
         repository_id:
           type: string
           format: uuid

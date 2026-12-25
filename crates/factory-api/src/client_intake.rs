@@ -1,5 +1,6 @@
 //! Typed [`FactoryClient`] helpers for `/v1/work-items` and `/v1/intake-rules`.
 
+use factory_core::ids::IdempotencyKey;
 use reqwest::Method;
 use uuid::Uuid;
 
@@ -27,9 +28,10 @@ impl FactoryClient {
     /// Returns [`ClientError`] on HTTP or decode failure.
     pub async fn create_work_item(
         &self,
+        idempotency_key: &IdempotencyKey,
         req: &CreateWorkItemRequest,
     ) -> Result<WorkItemResponse, ClientError> {
-        self.post_json("v1/work-items", None, req).await
+        self.post_json("v1/work-items", Some(idempotency_key), req).await
     }
 
     /// Lists work items in the active tenant's backlog.

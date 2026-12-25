@@ -10,7 +10,7 @@ use factory_api::dto::{
 use uuid::Uuid;
 
 use crate::api_args::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json};
+use crate::client_cmds::{build_client, print_json, resolve_idempotency_key};
 use crate::terminal::print_untrusted;
 use crate::workflow_cmds::resolve_workflow_id;
 
@@ -85,6 +85,8 @@ pub(crate) enum WorkItemCommand {
         priority: CliPriority,
         #[arg(long)]
         dedup_key: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
     /// List work items in the active tenant's backlog.
     List {
@@ -169,10 +171,12 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
             workflow,
             priority,
             dedup_key,
+            idempotency_key,
         } => {
             let workflow_id = resolve_workflow_id(&client, &workflow).await?;
+            let key = resolve_idempotency_key(idempotency_key, "wi-create")?;
             let item = client
-                .create_work_item(&CreateWorkItemRequest {
+                .create_work_item(&key, &CreateWorkItemRequest {
                     repository_id: repository,
                     title,
                     body,

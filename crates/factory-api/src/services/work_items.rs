@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use factory_core::identity::AuthContext;
-use factory_core::ids::{RepositoryId, WorkItemId, WorkflowId};
+use factory_core::ids::{IdempotencyKey, RepositoryId, WorkItemId, WorkflowId};
 use factory_core::intake::{
     EnqueueOutcome, NewWorkItem, WorkItem, WorkItemCreator, WorkItemFilter, WorkItemPatch,
     WorkItemStatus, WorkItemStore, WorkPriority, WorkSourceKind, render_work_item_prompt,
@@ -13,7 +13,7 @@ use factory_core::model::LimitCeiling;
 use factory_core::ports::Clock;
 use factory_core::repository::RepositoryStore;
 
-use crate::dto::{forge_git_ref, reject_nul};
+use crate::dto::{forge_git_ref, reject_nul, validate_work_item_text};
 use crate::error::ApiError;
 
 /// Validated domain input for manually enqueuing a work item into the backlog.
@@ -29,6 +29,8 @@ pub struct ManualWorkItemInput {
     pub limits: LimitCeiling,
     pub priority: WorkPriority,
     pub external_dedup_key: Option<String>,
+    /// Client idempotency key; used as the dedup key when `external_dedup_key` is unset.
+    pub idempotency_key: IdempotencyKey,
 }
 
 #[derive(Clone)]
@@ -69,7 +71,35 @@ impl WorkItemService {
             ));
         }
         let _ = forge_git_ref(&input.target_ref)?;
-        if let Some(ref key) = input.external_dedup_key {
+        // Derive a default title from the prompt (or body) when blank, so the
+        // web form and `/v1` share one rule; then validate the result.
+        let title = {
+            let trimmed = input.title.trim();
+            if trimmed.is_empty() {
+                let source = input.prompt.as_deref().unwrap_or(&input.body);
+                let derived: String = source
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(120)
+                    .collect();
+                if derived.is_empty() {
+                    "Manual work item".to_owned()
+                } else {
+                    derived
+                }
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        validate_work_item_text(&title, &input.body)?;
+        // An explicit dedup key wins; otherwise the idempotency key deduplicates.
+        let external_dedup_key = input
+            .external_dedup_key
+            .or_else(|| Some(input.idempotency_key.as_str().to_owned()));
+        if let Some(ref key) = external_dedup_key {
             reject_nul(key, "external_dedup_key")?;
             if key.trim().is_empty() || key.len() > 255 || key.chars().any(char::is_control) {
                 return Err(ApiError::unprocessable(
@@ -79,7 +109,7 @@ impl WorkItemService {
         }
         let prompt = match input.prompt {
             Some(explicit) => explicit,
-            None => render_work_item_prompt("", &input.title, &input.body, None, None),
+            None => render_work_item_prompt("", &title, &input.body, None, None),
         };
         let _limits = validate_work_item_run_inputs(&prompt, &input.verify_command, &input.limits)?;
 
@@ -90,12 +120,12 @@ impl WorkItemService {
             schedule_id: None,
             source_id: None,
             source_kind: WorkSourceKind::Manual,
-            external_dedup_key: input.external_dedup_key,
+            external_dedup_key,
             external_id: None,
             external_url: None,
             external_issue_number: None,
             trigger_comment_id: None,
-            title: input.title,
+            title,
             body: input.body,
             prompt,
             target_ref: input.target_ref,

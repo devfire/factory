@@ -170,6 +170,8 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
     )
     .await;
     assert_eq!(st, 201, "{created}");
+    assert_eq!(created["prompt"], "Investigate and fix");
+    assert_eq!(created["body"], "");
     let item_id = created["id"].as_str().unwrap().to_owned();
 
     let (st, deduped) = send(r, Method::POST, "/v1/work-items", &w.admin, Some(payload)).await;
@@ -190,6 +192,20 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
         .0,
         409
     );
+    // A blank title is derived from the prompt by the service, not rejected.
+    let (st, derived) = send(
+        r,
+        Method::POST,
+        "/v1/work-items",
+        &w.admin,
+        Some(json!({
+            "repository_id": repo_id, "workflow_id": wf_id, "title": "   ", "prompt": "Run",
+        })),
+    )
+    .await;
+    assert_eq!(st, 201, "{derived}");
+    assert_eq!(derived["title"], "Run");
+    // Control characters in the title are rejected by the service.
     assert_eq!(
         send(
             r,
@@ -197,7 +213,8 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
             "/v1/work-items",
             &w.admin,
             Some(json!({
-                "repository_id": repo_id, "workflow_id": wf_id, "title": "   ", "prompt": "Run",
+                "repository_id": repo_id, "workflow_id": wf_id,
+                "title": "bad\u{1b}title", "prompt": "Run",
             }))
         )
         .await

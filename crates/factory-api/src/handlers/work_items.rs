@@ -15,10 +15,9 @@ use crate::ApiState;
 use crate::dto::{
     CreateWorkItemRequest, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT, UpdateWorkItemRequest,
     WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto, validate_ceiling,
-    validate_work_item_text,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath, ApiQuery, validate_limit};
+use crate::handlers::{ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, validate_limit};
 use crate::services::work_items::ManualWorkItemInput;
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -38,18 +37,23 @@ pub struct ListWorkItemsQuery {
 
 /// Enqueue a new work item into the prioritised backlog.
 ///
-/// When `external_dedup_key` matches an already-active work item on the same
-/// repository, returns `200 OK` with that existing active item instead of
-/// creating a duplicate.
+/// Requires an `Idempotency-Key` header. When `external_dedup_key` is set it
+/// is the deduplication key; otherwise the idempotency key is. When the key
+/// matches an already-active work item on the same repository, returns
+/// `200 OK` with that existing active item instead of creating a duplicate.
 #[utoipa::path(
     post,
     path = "/v1/work-items",
     tag = "work-items",
     security(("bearer" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per authenticated principal"),
+    ),
     request_body = CreateWorkItemRequest,
     responses(
         (status = 201, description = "Work item enqueued", body = WorkItemResponse),
         (status = 200, description = "Deduplicated against an existing active work item", body = WorkItemResponse),
+        (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
         (status = 403, description = "Not permitted to enqueue work on this repository", body = ProblemDetails),
         (status = 404, description = "Repository or workflow not found", body = ProblemDetails),
         (status = 409, description = "Workflow archived or tenant active backlog cap reached", body = ProblemDetails),
@@ -59,9 +63,9 @@ pub struct ListWorkItemsQuery {
 pub async fn create_work_item(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
+    IdempotencyKeyHeader(idempotency_key): IdempotencyKeyHeader,
     ApiJson(body): ApiJson<CreateWorkItemRequest>,
 ) -> Result<Response, ApiError> {
-    validate_work_item_text(&body.title, &body.body)?;
     let limits = body
         .limits
         .as_ref()
@@ -79,6 +83,7 @@ pub async fn create_work_item(
         limits,
         priority: body.priority.into(),
         external_dedup_key: body.external_dedup_key,
+        idempotency_key,
     };
     let outcome = state.work_items().submit_manual(&auth, input).await?;
     match outcome {

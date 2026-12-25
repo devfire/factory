@@ -198,6 +198,8 @@ pub struct WorkItemResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_issue_number: Option<u64>,
     pub title: String,
+    pub body: String,
+    pub prompt: String,
     pub target_ref: String,
     pub workflow_id: Uuid,
     pub priority: WorkPriorityDto,
@@ -227,6 +229,8 @@ impl From<WorkItem> for WorkItemResponse {
             external_url: item.external_url,
             external_issue_number: item.external_issue_number,
             title: item.title,
+            body: item.body,
+            prompt: item.prompt,
             target_ref: item.target_ref,
             workflow_id: item.workflow_id.as_uuid(),
             priority: item.priority.into(),

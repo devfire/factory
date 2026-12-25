@@ -4,6 +4,7 @@
 use askama::Template;
 use axum::extract::{Extension, Form, Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
+use factory_api::dto::WorkPriorityDto;
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkItemId;
@@ -158,7 +159,7 @@ pub struct CsrfOnlyForm {
 #[derive(Debug, Deserialize)]
 pub struct PriorityForm {
     pub csrf_token: String,
-    pub priority: String,
+    pub priority: WorkPriorityDto,
 }
 
 /// `POST /ui/work-items/{id}/cancel` — cancel a queued work item.
@@ -216,17 +217,7 @@ pub async fn update_work_item_priority(
     Form(form): Form<PriorityForm>,
 ) -> Result<Response, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    let priority = match form.priority.trim() {
-        "low" => WorkPriority::Low,
-        "normal" => WorkPriority::Normal,
-        "high" => WorkPriority::High,
-        "urgent" => WorkPriority::Urgent,
-        other => {
-            return Err(ApiError::unprocessable(format!(
-                "invalid priority `{other}`"
-            )));
-        }
-    };
+    let priority = form.priority.into();
     state
         .api
         .work_items()
