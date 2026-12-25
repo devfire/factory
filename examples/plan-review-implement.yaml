@@ -13,6 +13,8 @@ states:
         /out/plan.md containing a clear, actionable implementation plan.
         You MUST write the plan to /out/plan.md using your file-writing tools;
         do not only describe the plan in your reply text.
+        Keep the plan proportionate to the request: a small task needs a
+        short plan. Do not add features or hardening it does not call for.
 
         Request:
         {{run.prompt}}
@@ -36,10 +38,14 @@ states:
       kind: omp_yolo
       model: openrouter/meta/muse-ember-1.1
       prompt: |
-        Revise the implementation plan at /in/plan.md addressing every
-        point in the reviewer feedback at /in/review.md. Write the
-        revised plan to /out/plan.md (overwrite) using your file-writing
-        tools; do not only describe the changes in your reply text.
+        Revise the implementation plan at /in/plan.md to resolve the
+        blocking findings in /in/review.md. You may reject a finding that
+        is wrong or goes beyond the request: say why in one line, in a
+        "Rejected findings" section. Edit the plan in place instead of
+        appending to it, and keep it as short as the request allows.
+        Write the revised plan to /out/plan.md (overwrite) using your
+        file-writing tools; do not only describe the changes in your reply
+        text.
 
         Request:
         {{run.prompt}}
@@ -58,7 +64,7 @@ states:
         initial_interval_secs: 5
         max_interval_secs: 60
         backoff_rate: 2.0
-    next: Review
+    next: ReReview
 
   Review:
     type: task
@@ -66,21 +72,71 @@ states:
       kind: omp_yolo
       model: openrouter/deepseek/deepseek-v4.1-flash-1214
       prompt: |
-        Review the implementation plan at /in/plan.md against the repo
-        at /workspace (read-only). Focus on significant issues, i.e. security violations, 
-        architecturally bad choices, etc. No nitpicking.
-        Write detailed, actionable feedback
-        to /out/review.md using your file-writing tools, whether or not
-        the plan is approved. Your final reply MUST be exactly the
-        structured JSON verdict: {"verdict": "approved"} if the plan is
-        ready to implement, or {"verdict": "changes_requested"} with a
-        "summary" string if it is not.
+        Review the implementation plan at /in/plan.md for the request below,
+        against the repo at /workspace (read-only).
+        Block only on problems that would make this request fail, be
+        unsafe, or contradict the repository. Judge against what was asked:
+        do not demand extra features, hardening or tests beyond it. List
+        anything else under "Non-blocking notes"; notes alone never justify
+        changes_requested.
+        Write your findings to /out/review.md using your file-writing
+        tools, whether or not the plan is approved. Your final reply MUST
+        be exactly the structured JSON verdict: {"verdict": "approved"} if
+        the plan is ready to implement, or {"verdict": "changes_requested"}
+        with a "summary" string if it is not.
+
+        Request:
+        {{run.prompt}}
       workspace: read_only
       network: enabled
       # Review transcripts run verbose; allow up to 8 MiB for this step.
       max_output_bytes: 8388608
       inputs:
         - plan.md
+      outputs:
+        - review.md
+      output_schema: '{"type":"object","properties":{"verdict":{"type":"string","enum":["approved","changes_requested"]},"summary":{"type":"string"}},"required":["verdict"],"additionalProperties":false}'
+    idempotency: safe_to_repeat
+    retry:
+      - error_equals:
+          - HarnessError
+        max_attempts: 3
+        initial_interval_secs: 5
+        max_interval_secs: 60
+        backoff_rate: 2.0
+    next: Decide
+
+  ReReview:
+    type: task
+    action:
+      kind: omp_yolo
+      model: openrouter/deepseek/deepseek-v4.1-flash-1214
+      prompt: |
+        /in/review.md is the previous review of this plan, and
+        /in/plan.md has been revised since. Check only that its blocking
+        findings are resolved (accept a reasonable rejection of one) and
+        that the revision introduced no new blocking problem. Do not audit
+        the unchanged parts again. The repo is at /workspace (read-only).
+        Block only on problems that would make this request fail, be
+        unsafe, or contradict the repository. Judge against what was asked:
+        do not demand extra features, hardening or tests beyond it. List
+        anything else under "Non-blocking notes"; notes alone never justify
+        changes_requested.
+        Write your findings to /out/review.md using your file-writing
+        tools, whether or not the plan is approved. Your final reply MUST
+        be exactly the structured JSON verdict: {"verdict": "approved"} if
+        the plan is ready to implement, or {"verdict": "changes_requested"}
+        with a "summary" string if it is not.
+
+        Request:
+        {{run.prompt}}
+      workspace: read_only
+      network: enabled
+      # Review transcripts run verbose; allow up to 8 MiB for this step.
+      max_output_bytes: 8388608
+      inputs:
+        - plan.md
+        - review.md
       outputs:
         - review.md
       output_schema: '{"type":"object","properties":{"verdict":{"type":"string","enum":["approved","changes_requested"]},"summary":{"type":"string"}},"required":["verdict"],"additionalProperties":false}'
@@ -115,8 +171,51 @@ states:
           string_equals:
             variable: $.structured_output.verdict
             value: changes_requested
-        next: Escalate
-    default: Escalate
+        next: ApprovePlan
+    default: ApprovePlan
+
+  # Reached when the reviewer still objects after the last round: a person
+  # decides instead of the run failing and discarding the plan.
+  ApprovePlan:
+    type: wait_for_approval
+    prompt: >-
+      The reviewer did not approve this plan. Read plan.md and review.md,
+      then approve to implement it as is, or reject with feedback.
+    plan_artifact: plan.md
+    timeout_secs: 86400
+    on_approve: Implement
+    on_reject: HumanRevise
+
+  HumanRevise:
+    type: task
+    action:
+      kind: omp_yolo
+      model: openrouter/meta/muse-ember-1.1
+      prompt: |
+        Revise the implementation plan at /in/plan.md as the human reviewer
+        asks below. Their feedback overrides /in/review.md. Keep the plan
+        short and write it to /out/plan.md (overwrite) using your
+        file-writing tools.
+
+        Request:
+        {{run.prompt}}
+        {{input.approval_feedback_section}}
+      workspace: read_only
+      network: enabled
+      inputs:
+        - plan.md
+        - review.md
+      outputs:
+        - plan.md
+    idempotency: safe_to_repeat
+    retry:
+      - error_equals:
+          - HarnessError
+        max_attempts: 3
+        initial_interval_secs: 5
+        max_interval_secs: 60
+        backoff_rate: 2.0
+    next: ApprovePlan
 
   Implement:
     type: task
@@ -151,8 +250,3 @@ states:
       network: enabled
     idempotency: requires_reconciliation
     end: true
-
-  Escalate:
-    type: fail
-    error_code: ReviewLoopsExhausted
-    cause: "reviewer requested changes again after the maximum review rounds"
