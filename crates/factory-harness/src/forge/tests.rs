@@ -306,3 +306,28 @@ async fn refs_resolve_with_a_read_token_for_one_repository() {
     assert_eq!(revoked, 2, "every minted token is revoked");
     assert!(requests.iter().all(|r| !r.url.path().contains("user")));
 }
+
+#[tokio::test]
+async fn discovery_mints_a_metadata_token_and_revokes_it_on_failure() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/7/access_tokens"))
+        .and(body_json(json!({ "permissions": { "metadata": "read" } })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "token": "ghs_x" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    respond(&server, "GET", "/installation/repositories", 500, json!({})).await;
+    respond(&server, "DELETE", "/installation/token", 204, json!(null)).await;
+    let err = app(&server)
+        .list_installation_repositories(7)
+        .await
+        .unwrap_err();
+    assert_eq!(err, ForgeError::Api);
+    let requests = server.received_requests().await.unwrap();
+    let revoked = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .count();
+    assert_eq!(revoked, 1, "a failed discovery still revokes its token");
+}

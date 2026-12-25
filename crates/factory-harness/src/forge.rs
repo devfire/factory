@@ -416,6 +416,45 @@ impl GitHubApp {
         decode(&send(request).await.map_err(|e| e.into_error(refused))?)
     }
 
+    /// Pages one discovery crawl over the installation repository list with an
+    /// already-minted token. The caller owns the token and must revoke it.
+    async fn list_installation_repositories_with_token(
+        &self,
+        token: &ForgeToken,
+    ) -> Result<Vec<ForgeRepository>, ForgeError> {
+        #[derive(Deserialize)]
+        struct InstallationRepositories {
+            repositories: Vec<Repo>,
+        }
+        let mut collected = Vec::new();
+        for page in 1..=10u32 {
+            let request = self
+                .request(Method::GET, "/installation/repositories")
+                .bearer_auth(token.expose())
+                .query(&[("per_page", "100"), ("page", &page.to_string())]);
+            let listed: InstallationRepositories = decode(
+                &send(request)
+                    .await
+                    .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
+            )?;
+            let count = listed.repositories.len();
+            collected.extend(listed.repositories.into_iter().filter_map(|r| {
+                (is_path_segment(&r.name) && is_path_segment(&r.owner.login)).then_some(
+                    ForgeRepository {
+                        forge_repository_id: r.id,
+                        clone_url: format!("{}/{}/{}.git", self.web_base, r.owner.login, r.name),
+                        owner: r.owner.login,
+                        name: r.name,
+                    },
+                )
+            }));
+            if count < 100 {
+                break;
+            }
+        }
+        Ok(collected)
+    }
+
     /// The App's installations that `user_token` can see, which includes
     /// accounts the person merely collaborates on.
     async fn user_installations(
@@ -719,45 +758,20 @@ impl ForgeConnectApi for GitHubApp {
         &self,
         installation_id: i64,
     ) -> Result<Vec<ForgeRepository>, ForgeError> {
-        #[derive(Deserialize)]
-        struct InstallationRepositories {
-            repositories: Vec<Repo>,
-        }
-        // Mint an installation token scoped to everything the installation can
-        // reach; /installation/repositories rejects the App JWT. GitHub
-        // paginates at 100/page; 10 pages bounds the crawl at 1000 repos.
+        // Mint a token narrowed to repository metadata: listing names needs
+        // nothing else, and /installation/repositories rejects the App JWT.
         let minted = self
-            .access_token(installation_id, &json!({}), ForgeError::AccessRevoked)
+            .access_token(
+                installation_id,
+                &json!({ "permissions": { "metadata": "read" } }),
+                ForgeError::AccessRevoked,
+            )
             .await?;
-        let token = minted.token;
-        let mut collected = Vec::new();
-        for page in 1..=10u32 {
-            let request = self
-                .request(Method::GET, "/installation/repositories")
-                .bearer_auth(&token)
-                .query(&[("per_page", "100"), ("page", &page.to_string())]);
-            let listed: InstallationRepositories = decode(
-                &send(request)
-                    .await
-                    .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
-            )?;
-            let count = listed.repositories.len();
-            collected.extend(listed.repositories.into_iter().filter_map(|r| {
-                (is_path_segment(&r.name) && is_path_segment(&r.owner.login)).then_some(
-                    ForgeRepository {
-                        forge_repository_id: r.id,
-                        clone_url: format!("{}/{}/{}.git", self.web_base, r.owner.login, r.name),
-                        owner: r.owner.login,
-                        name: r.name,
-                    },
-                )
-            }));
-            if count < 100 {
-                break;
-            }
-        }
-        self.revoke_token(&ForgeToken::new(token)).await;
-        Ok(collected)
+        let token = ForgeToken::new(minted.token);
+        let result = self.list_installation_repositories_with_token(&token).await;
+        // Always revoke the short-lived installation token, on failure too.
+        self.revoke_token(&token).await;
+        result
     }
 
     async fn resolve_commit(
