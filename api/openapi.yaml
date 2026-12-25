@@ -6978,7 +6978,18 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "503":
-          $ref: "#/components/responses/ServiceUnavailable"
+          description: >-
+            GitHub write-permission check unavailable; delivery not recorded, safe to
+            redeliver
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "504":
           $ref: "#/components/responses/GatewayTimeout"
       security: []

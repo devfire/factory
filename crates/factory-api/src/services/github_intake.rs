@@ -474,11 +474,16 @@ impl GithubIntakeService {
         if !target.run_access.permits(&auth) {
             return Ok(None);
         }
+        // "Could not check" is not "not authorized": a missing or failing
+        // live check must surface as 503 (before any delivery is recorded)
+        // so GitHub can redeliver, never as `ignored_unauthorized` (#247).
         let Some(issues_api) = &self.forge_issues else {
             warn!(
                 "rejecting GitHub webhook trigger: ForgeIssueApi unavailable for live write check"
             );
-            return Ok(None);
+            return Err(ApiError::service_unavailable(
+                "GitHub write-permission check unavailable: ForgeIssueApi not configured",
+            ));
         };
         match issues_api
             .sender_has_repo_write_access(&target.grant(), &sender.login)
@@ -488,7 +493,9 @@ impl GithubIntakeService {
             Ok(false) => Ok(None),
             Err(err) => {
                 warn!(error = %err, "live GitHub collaborator permission check failed; failing closed");
-                Ok(None)
+                Err(ApiError::service_unavailable(format!(
+                    "GitHub write-permission check failed: {err}"
+                )))
             }
         }
     }
