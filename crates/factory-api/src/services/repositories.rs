@@ -98,7 +98,14 @@ impl RepositoryService {
         let accessible = forge
             .list_installation_repositories(connection.installation_id)
             .await?;
-        let registered = self.store.list_repositories(auth, 500).await?;
+        let forge_repository_ids: Vec<i64> = accessible
+            .iter()
+            .map(|repo| repo.forge_repository_id)
+            .collect();
+        let registered = self
+            .store
+            .repositories_by_forge_ids(auth, &forge_repository_ids)
+            .await?;
         Ok(accessible
             .into_iter()
             .filter(|repo| {

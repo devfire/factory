@@ -228,6 +228,14 @@ pub trait RepositoryStore: Send + Sync + 'static {
         limit: u32,
     ) -> Result<Vec<Repository>, StoreError>;
 
+    /// Active registered repositories among `forge_repository_ids`, for
+    /// discovery filtering without loading a capped list.
+    async fn repositories_by_forge_ids(
+        &self,
+        auth: &AuthContext,
+        forge_repository_ids: &[i64],
+    ) -> Result<Vec<Repository>, StoreError>;
+
     async fn get_repository(
         &self,
         auth: &AuthContext,

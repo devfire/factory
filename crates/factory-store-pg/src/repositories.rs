@@ -502,6 +502,27 @@ impl RepositoryStore for PgStore {
         .collect()
     }
 
+    async fn repositories_by_forge_ids(
+        &self,
+        auth: &AuthContext,
+        forge_repository_ids: &[i64],
+    ) -> Result<Vec<Repository>, StoreError> {
+        if forge_repository_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, RepositoryRow>(select_repository!(
+            "AND r.forge_repository_id = ANY($2) ORDER BY r.owner, r.name, r.id"
+        ))
+        .bind(auth.tenant_id)
+        .bind(forge_repository_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .into_iter()
+        .map(RepositoryRow::into_domain)
+        .collect()
+    }
+
     async fn get_repository(
         &self,
         auth: &AuthContext,

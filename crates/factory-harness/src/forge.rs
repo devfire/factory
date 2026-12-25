@@ -26,6 +26,11 @@ use tokio::sync::OnceCell;
 use url::Url;
 
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+/// Repository discovery page size: a full GitHub repository object is about
+/// 5.5 KiB, so 30 fit under the response cap where 100 do not.
+const REPOSITORY_PAGE_SIZE: usize = 30;
+/// Discovery cap, in pages: 34 * 30 >= the documented 1,000-repository maximum.
+const MAX_REPOSITORY_PAGES: u32 = 34;
 /// Most pages of 100 installations read for one person.
 const MAX_INSTALLATION_PAGES: u32 = 10;
 const PUBLIC_HOST: &str = "github.com";
@@ -427,11 +432,14 @@ impl GitHubApp {
             repositories: Vec<Repo>,
         }
         let mut collected = Vec::new();
-        for page in 1..=10u32 {
+        for page in 1..=MAX_REPOSITORY_PAGES {
             let request = self
                 .request(Method::GET, "/installation/repositories")
                 .bearer_auth(token.expose())
-                .query(&[("per_page", "100"), ("page", &page.to_string())]);
+                .query(&[
+                    ("per_page", REPOSITORY_PAGE_SIZE.to_string()),
+                    ("page", page.to_string()),
+                ]);
             let listed: InstallationRepositories = decode(
                 &send(request)
                     .await
@@ -448,7 +456,7 @@ impl GitHubApp {
                     },
                 )
             }));
-            if count < 100 {
+            if count < REPOSITORY_PAGE_SIZE {
                 break;
             }
         }

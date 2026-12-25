@@ -308,6 +308,47 @@ async fn refs_resolve_with_a_read_token_for_one_repository() {
 }
 
 #[tokio::test]
+async fn discovery_pages_realistic_repositories_under_the_response_cap() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/7/access_tokens"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "token": "ghs_x" })))
+        .mount(&server)
+        .await;
+    // 100 repositories at ~5.5 KiB of realistic payload each: one page of
+    // 100 would exceed the response cap, pages of 30 do not.
+    let page = |from: i64, count: i64| {
+        json!({ "repositories": (from..from + count).map(|id| json!({
+            "id": id,
+            "name": format!("repo-{id}"),
+            "owner": { "id": 1, "login": "org", "type": "Organization" },
+            "description": "x".repeat(5_500),
+        })).collect::<Vec<_>>() })
+    };
+    for (page_no, body) in [
+        (1, page(0, 30)),
+        (2, page(30, 30)),
+        (3, page(60, 30)),
+        (4, page(90, 10)),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/installation/repositories"))
+            .and(query_param("per_page", "30"))
+            .and(query_param("page", page_no.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    respond(&server, "DELETE", "/installation/token", 204, json!(null)).await;
+    let repos = app(&server)
+        .list_installation_repositories(7)
+        .await
+        .unwrap();
+    assert_eq!(repos.len(), 100);
+    assert_eq!(repos[99].name, "repo-99");
+}
+
+#[tokio::test]
 async fn discovery_mints_a_metadata_token_and_revokes_it_on_failure() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
