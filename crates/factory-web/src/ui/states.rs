@@ -72,23 +72,25 @@ fn state_details(state: &StateDef) -> String {
             let (action, workspace, network) = match task.action {
                 TaskAction::OmpYolo(OmpYoloAction {
                     workspace, network, ..
-                }) => ("omp_yolo", workspace, network),
+                }) => ("omp_yolo", Some(workspace), network),
                 TaskAction::Command(CommandAction {
                     workspace, network, ..
-                }) => ("command", workspace, network),
-                TaskAction::GitPublish(GitPublishAction {
-                    workspace, network, ..
-                }) => ("git_publish", workspace, network),
+                }) => ("command", Some(workspace), network),
+                TaskAction::GitPublish(GitPublishAction { network, .. }) => {
+                    ("git_publish", None, network)
+                }
             };
-            let mut parts = vec![
-                format!("action: {action}"),
-                format!("workspace: {}", workspace_label(workspace)),
-                format!("network: {}", network_label(network)),
-                format!(
-                    "idempotency: {}",
-                    idempotency_label(task.effective_idempotency())
-                ),
-            ];
+            // `git_publish` always runs in a writable worktree, so there
+            // is no author-configurable workspace to show for it.
+            let mut parts = vec![format!("action: {action}")];
+            if let Some(workspace) = workspace {
+                parts.push(format!("workspace: {}", workspace_label(workspace)));
+            }
+            parts.push(format!("network: {}", network_label(network)));
+            parts.push(format!(
+                "idempotency: {}",
+                idempotency_label(task.effective_idempotency())
+            ));
             if !task.retry.is_empty() {
                 parts.push(format!("retry: {} rule(s)", task.retry.len()));
             }

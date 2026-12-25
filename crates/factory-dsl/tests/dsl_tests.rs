@@ -522,6 +522,15 @@ states:
 }
 
 #[test]
+fn git_publish_rejects_workspace_field() {
+    let yaml = "version: \"1\"\nname: pub\nstart_at: Pub\nstates:\n  Pub:\n    type: task\n    action:\n      kind: git_publish\n      workspace: read_only\n    end: true\n";
+    assert!(
+        matches!(parse_str(yaml), Err(DslError::YamlParse(_))),
+        "git_publish.workspace must be rejected, not silently ignored"
+    );
+}
+
+#[test]
 fn git_publish_branch_validation_rejects_invalid_git_refs() {
     for bad in [
         "a//b",

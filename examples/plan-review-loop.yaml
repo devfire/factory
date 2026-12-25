@@ -216,7 +216,6 @@ states:
     type: task
     action:
       kind: git_publish
-      workspace: read_only
       network: enabled
     idempotency: requires_reconciliation
     end: true

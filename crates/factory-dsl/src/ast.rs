@@ -268,8 +268,6 @@ pub struct CommandAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitPublishAction {
-    #[serde(default)]
-    pub workspace: WorkspaceAccess,
     #[serde(default = "default_network_enabled")]
     pub network: NetworkPolicy,
     /// When set (all three together), open/reuse a forge change
