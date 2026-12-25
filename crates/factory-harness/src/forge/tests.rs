@@ -372,3 +372,64 @@ async fn discovery_mints_a_metadata_token_and_revokes_it_on_failure() {
         .count();
     assert_eq!(revoked, 1, "a failed discovery still revokes its token");
 }
+
+/// #249: a marker past the first 100 comments must be found and updated,
+/// not missed (creating a duplicate status comment).
+#[tokio::test]
+async fn status_comment_marker_on_second_page_is_updated_not_duplicated() {
+    use factory_core::forge::ForgeIssueApi;
+    use factory_core::ids::WorkItemId;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/7/access_tokens"))
+        .and(body_json(json!({
+            "repository_ids": [99],
+            "permissions": { "issues": "write" },
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "token": "ghs_x" })))
+        .mount(&server)
+        .await;
+    let work_item_id = WorkItemId::from_uuid(uuid::Uuid::from_u128(3));
+    let marker = format!("<!-- factory:work-item:{work_item_id} -->");
+    let page1: Vec<Value> = (0_i64..100)
+        .map(|i| json!({ "id": i + 1, "body": "noise", "performed_via_github_app": { "id": 42 } }))
+        .collect();
+    for (page_no, body) in [
+        (1, json!(page1)),
+        (
+            2,
+            json!([{ "id": 777, "body": marker, "performed_via_github_app": { "id": 42 } }]),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/issues/5/comments"))
+            .and(query_param("per_page", "100"))
+            .and(query_param("page", page_no.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("PATCH"))
+        .and(path("/repos/o/r/issues/comments/777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 777, "body": "new" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    respond(&server, "DELETE", "/installation/token", 204, json!(null)).await;
+
+    let id = app(&server)
+        .upsert_issue_comment(&grant(), 5, work_item_id, None, "new body")
+        .await
+        .unwrap();
+    assert_eq!(id, 777);
+    let requests = server.received_requests().await.unwrap();
+    let created = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/comments"))
+        .count();
+    assert_eq!(
+        created, 0,
+        "second-page marker must be updated, not duplicated"
+    );
+}

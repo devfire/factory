@@ -109,24 +109,10 @@ impl StatusOutboxStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        // Persist status_comment_id even if generation advanced while in flight
-        // so the next delivery updates the same bot comment in place.
-        if let Some(comment_id) = status_comment_id {
-            sqlx::query(
-                "UPDATE work_items SET status_comment_id = $1, updated_at = $2 \
-                 WHERE id = $3",
-            )
-            .bind(comment_id)
-            .bind(now)
-            .bind(work_item_id.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-        }
         // Only the holder of `claim_token` may release the lease. If a newer
         // generation arrived during the outbound call, keep status = 'pending'
         // and reset next_attempt_at = NOW() for immediate re-delivery.
-        sqlx::query(
+        let released = sqlx::query(
             "UPDATE intake_status_outbox \
              SET status = CASE WHEN generation = $3 THEN 'delivered' ELSE 'pending' END, \
                  next_attempt_at = CASE WHEN generation = $3 THEN next_attempt_at ELSE NOW() END, \
@@ -142,6 +128,24 @@ impl StatusOutboxStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        // Persist status_comment_id (even if generation advanced, so the
+        // next delivery updates the same bot comment in place) only when
+        // this call still held the lease: a reporter whose claim expired
+        // and was re-claimed must not overwrite the current holder's id.
+        if released.rows_affected() == 1
+            && let Some(comment_id) = status_comment_id
+        {
+            sqlx::query(
+                "UPDATE work_items SET status_comment_id = $1, updated_at = $2 \
+                 WHERE id = $3",
+            )
+            .bind(comment_id)
+            .bind(now)
+            .bind(work_item_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
         tx.commit().await.map_err(map_sqlx_err)
     }
 

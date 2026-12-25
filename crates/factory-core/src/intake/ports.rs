@@ -178,7 +178,9 @@ pub trait StatusOutboxStore: Send + Sync + 'static {
     ) -> Result<Vec<ClaimedOutboxItem>, StoreError>;
 
     /// Marks the claimed generation delivered (and persists `status_comment_id`
-    /// if returned). If a newer generation arrived in flight, keeps the row
+    /// if returned, but only while `claim_token` still matches: a reporter
+    /// that lost its lease must not overwrite the current holder's id).
+    /// If a newer generation arrived in flight, keeps the row
     /// `pending` and clears the lease for immediate re-delivery.
     async fn mark_delivered(
         &self,

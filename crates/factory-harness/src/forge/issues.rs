@@ -10,6 +10,12 @@ use serde_json::json;
 
 use super::{Failed, GitHubApp, decode, is_path_segment, send};
 
+/// Issue-comment scan page size (GitHub's maximum).
+const COMMENT_PAGE_SIZE: usize = 100;
+/// Scan cap, in pages: bounds the marker search on very busy issues instead
+/// of paging without limit.
+const MAX_COMMENT_PAGES: u32 = 34;
+
 #[derive(Deserialize)]
 struct IssueComment {
     id: i64,
@@ -130,35 +136,47 @@ impl GitHubApp {
             "/repos/{}/{}/issues/{issue_number}/comments",
             grant.owner, grant.name
         );
-        let list_req = self
-            .request(Method::GET, &list_path)
-            .query(&[("per_page", "100")])
-            .bearer_auth(token);
-        let comments: Vec<IssueComment> = decode(
-            &send(list_req)
-                .await
-                .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
-        )?;
-        if let Some(found) = comments.into_iter().rev().find(|c| {
-            c.performed_via_github_app
-                .as_ref()
-                .is_some_and(|app| app.id == self.app_id)
-                && c.body.contains(&marker)
-        }) {
-            let patch_path = format!(
-                "/repos/{}/{}/issues/comments/{}",
-                grant.owner, grant.name, found.id
-            );
-            let req = self
-                .request(Method::PATCH, &patch_path)
-                .bearer_auth(token)
-                .json(&json!({ "body": body }));
-            let updated: IssueComment = decode(
-                &send(req)
+        // Follow pagination: on a busy issue the marker can sit past the
+        // first 100 (oldest) comments; stopping there would create a
+        // second status comment instead of updating the existing one.
+        for page in 1..=MAX_COMMENT_PAGES {
+            let list_req = self
+                .request(Method::GET, &list_path)
+                .query(&[
+                    ("per_page", COMMENT_PAGE_SIZE.to_string()),
+                    ("page", page.to_string()),
+                ])
+                .bearer_auth(token);
+            let comments: Vec<IssueComment> = decode(
+                &send(list_req)
                     .await
                     .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
             )?;
-            return Ok(updated.id);
+            let page_len = comments.len();
+            if let Some(found) = comments.into_iter().rev().find(|c| {
+                c.performed_via_github_app
+                    .as_ref()
+                    .is_some_and(|app| app.id == self.app_id)
+                    && c.body.contains(&marker)
+            }) {
+                let patch_path = format!(
+                    "/repos/{}/{}/issues/comments/{}",
+                    grant.owner, grant.name, found.id
+                );
+                let req = self
+                    .request(Method::PATCH, &patch_path)
+                    .bearer_auth(token)
+                    .json(&json!({ "body": body }));
+                let updated: IssueComment = decode(
+                    &send(req)
+                        .await
+                        .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
+                )?;
+                return Ok(updated.id);
+            }
+            if page_len < COMMENT_PAGE_SIZE {
+                break;
+            }
         }
 
         // 3. Create a fresh status comment.
