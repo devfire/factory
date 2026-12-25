@@ -311,8 +311,9 @@ Install the App from `install_url` if you have not, then open `authorize_url` in
 a browser signed in to Factory as the same user. It connects every installation
 on an account you administer. You can do the same from the Web UI:
 **Repositories** → **Install the App**, which connects the installation when
-GitHub sends you back, or **Connect GitHub** if it is already installed. **Disconnect** removes a
-connection and its repositories. Register a repository and run
+GitHub sends you back, or **Connect GitHub** if it is already installed. **Remove**
+deregisters a single repository; **Disconnect** removes a connection and its
+repositories. Register a repository and run
 plan → review → implement → pull request on it:
 
 NOTE: You'll get back the connection ID - that's important for subsequent stages!

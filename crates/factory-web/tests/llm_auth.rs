@@ -24,6 +24,7 @@ use factory_core::ids::CommitSha;
 use factory_core::llm_crypto::{SecretDecryptionRing, canonical_aad};
 use factory_core::llm_provider::{LlmEnrollmentRegistry, LlmProviderStore};
 use factory_core::ports::Clock;
+use factory_core::repository::{NewRepository, RepositorySettings};
 use factory_store_pg::PgStore;
 use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::PgPool;
@@ -203,6 +204,61 @@ async fn disconnecting_from_the_page_drops_the_connection(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left.len(), 0);
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn removing_from_the_page_deregisters_only_that_repository(pool: PgPool) {
+    let (store, router, alice, _key) = setup(pool).await;
+    let store = store.as_ref();
+    let installation = VerifiedInstallation {
+        installation_id: 42,
+        account_id: 7,
+        account_login: "acme".to_owned(),
+        account_type: ForgeAccountType::Organization,
+    };
+    let connection = factory_core::repository::RepositoryStore::insert_connection(
+        store,
+        &alice,
+        "github.com",
+        &installation,
+        FixedClock.now(),
+    )
+    .await
+    .unwrap();
+    let mut ids = Vec::new();
+    for (forge_repository_id, name) in [(1, "widgets"), (2, "gadgets")] {
+        let repository = NewRepository {
+            connection_id: connection.id,
+            forge_repository_id,
+            owner: "acme".to_owned(),
+            name: name.to_owned(),
+            clone_url: format!("https://github.com/acme/{name}.git"),
+            settings: RepositorySettings::default(),
+        };
+        let created = factory_core::repository::RepositoryStore::create_repository(
+            store,
+            &alice,
+            &repository,
+            FixedClock.now(),
+        )
+        .await
+        .unwrap();
+        ids.push(created.id);
+    }
+    let uri = format!("/ui/repositories/{}/remove", ids[0]);
+
+    let (status, headers, _) = post_form(&router, &uri).await;
+
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location(&headers), "/ui/repositories");
+    let left = factory_core::repository::RepositoryStore::list_repositories(store, &alice, 10)
+        .await
+        .unwrap();
+    assert_eq!(left.iter().map(|r| r.id).collect::<Vec<_>>(), [ids[1]]);
+    let connections = factory_core::repository::RepositoryStore::list_connections(store, &alice)
+        .await
+        .unwrap();
+    assert_eq!(connections.len(), 1);
 }
 
 async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String) {

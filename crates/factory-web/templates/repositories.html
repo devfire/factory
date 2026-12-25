@@ -16,16 +16,24 @@
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Repository</th><th>Registered</th></tr></thead>
+            <thead><tr><th>Repository</th><th>Registered</th>{% if is_admin %}<th>Actions</th>{% endif %}</tr></thead>
             <tbody>
               {% for repo in registered %}
               <tr>
                 <td>{{ repo.label }}</td>
                 <td>{{ repo.created }}</td>
+                {% if is_admin %}
+                <td>
+                  <form method="post" action="/ui/repositories/{{ repo.id }}/remove" data-confirm="Remove {{ repo.label }}? Its settings are discarded and its pending work is cancelled. You can register it again later.">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Remove</button>
+                  </form>
+                </td>
+                {% endif %}
               </tr>
               {% endfor %}
               {% if registered.is_empty() %}
-              <tr><td colspan="2" class="empty-state">No repositories registered yet. Pick them from a connected installation below.</td></tr>
+              <tr><td colspan="{% if is_admin %}3{% else %}2{% endif %}" class="empty-state">No repositories registered yet. Pick them from a connected installation below.</td></tr>
               {% endif %}
             </tbody>
           </table>

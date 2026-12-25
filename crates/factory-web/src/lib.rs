@@ -300,6 +300,10 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     post(ui::disconnect_connection),
                 )
                 .ui_route(
+                    "/ui/repositories/{repository_id}/remove",
+                    post(ui::remove_repository),
+                )
+                .ui_route(
                     "/ui/schedules/{schedule_id}/enabled",
                     post(ui::set_schedule_enabled),
                 )

@@ -8,7 +8,7 @@ use axum::extract::{Extension, Form, Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::ForgeConnectionId;
+use factory_core::ids::{ForgeConnectionId, RepositoryId};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -24,6 +24,7 @@ struct ConnectionView {
 }
 
 struct RegisteredView {
+    id: Uuid,
     label: String,
     created: String,
 }
@@ -84,6 +85,7 @@ pub async fn list_repositories(
         .await?
         .into_iter()
         .map(|repo| RegisteredView {
+            id: repo.id.as_uuid(),
             label: format!("{}/{}", repo.owner, repo.name),
             created: fmt_ts(repo.created_at),
         })
@@ -135,6 +137,28 @@ pub async fn disconnect_connection(
         .api
         .repositories()
         .disconnect(&auth, ForgeConnectionId::from_uuid(id))
+        .await?;
+    Ok(Redirect::to("/ui/repositories").into_response())
+}
+
+/// `POST /ui/repositories/{id}/remove` — deregisters one repository (admin
+/// only, enforced by the store). Its connection stays.
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF, authz, an unknown repository, or store failure.
+pub async fn remove_repository(
+    State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(csrf): Extension<CsrfToken>,
+    Path(id): Path<Uuid>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Result<Response, ApiError> {
+    require_csrf(&csrf, Some(&form.csrf_token))?;
+    state
+        .api
+        .repositories()
+        .delete(&auth, RepositoryId::from_uuid(id))
         .await?;
     Ok(Redirect::to("/ui/repositories").into_response())
 }
