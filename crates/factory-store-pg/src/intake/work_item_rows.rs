@@ -171,22 +171,31 @@ fn encode_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, Stor
     })
 }
 
-async fn check_enqueue_preconditions_tx(
+/// Shared preconditions for putting a work item into an active state
+/// (enqueue and retry): valid run inputs, a live repository share-locked
+/// against archiving, a non-archived workflow, and room under the
+/// per-tenant active-item cap.
+pub(crate) async fn check_active_enqueue_preconditions_tx(
     tx: &mut Transaction<'_, Postgres>,
-    item: &NewWorkItem,
+    tenant_id: Uuid,
+    repository_id: RepositoryId,
+    workflow_id: WorkflowId,
+    prompt: &str,
+    verify_command: &[String],
+    limits: &LimitCeiling,
 ) -> Result<(), StoreError> {
-    let _limits = validate_work_item_run_inputs(&item.prompt, &item.verify_command, &item.limits)?;
+    let _limits = validate_work_item_run_inputs(prompt, verify_command, limits)?;
     // Canonical lock order: repositories FOR SHARE first, preventing a race
     // with repository archiving that would strand a new item in `queued`.
-    let _repo = lock_repository_tx(tx, item.tenant_id, item.repository_id).await?;
-    validate_workflow_ref_tx(tx, item.tenant_id, item.workflow_id).await?;
+    let _repo = lock_repository_tx(tx, tenant_id, repository_id).await?;
+    validate_workflow_ref_tx(tx, tenant_id, workflow_id).await?;
 
     let active_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM work_items \
          WHERE tenant_id = $1 \
            AND status IN ('pending_triage', 'triaging', 'queued', 'running', 'waiting_approval')",
     )
-    .bind(item.tenant_id)
+    .bind(tenant_id)
     .fetch_one(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
@@ -198,6 +207,22 @@ async fn check_enqueue_preconditions_tx(
         });
     }
     Ok(())
+}
+
+async fn check_enqueue_preconditions_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    item: &NewWorkItem,
+) -> Result<(), StoreError> {
+    check_active_enqueue_preconditions_tx(
+        tx,
+        item.tenant_id,
+        item.repository_id,
+        item.workflow_id,
+        &item.prompt,
+        &item.verify_command,
+        &item.limits,
+    )
+    .await
 }
 
 /// Inserts a work item inside `tx` using `ON CONFLICT DO NOTHING` on the active

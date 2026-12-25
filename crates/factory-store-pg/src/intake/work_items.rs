@@ -15,7 +15,9 @@ use uuid::Uuid;
 use crate::PgStore;
 use crate::db::{map_sqlx_err, notify_change_tx};
 use crate::intake::outbox::upsert_outbox_tx;
-use crate::intake::work_item_rows::{WORK_ITEM_COLUMNS, WorkItemRow, enqueue_work_item_tx};
+use crate::intake::work_item_rows::{
+    WORK_ITEM_COLUMNS, WorkItemRow, check_active_enqueue_preconditions_tx, enqueue_work_item_tx,
+};
 
 #[async_trait]
 impl WorkItemStore for PgStore {
@@ -198,6 +200,42 @@ impl WorkItemStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<WorkItem, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Peek without locking to learn the repository and workflow, then
+        // run the enqueue preconditions (repository FOR SHARE first, per
+        // the canonical lock order) before locking the work item itself,
+        // so a retry cannot strand an item on an archived repository,
+        // resurrect one for an archived workflow, or exceed the
+        // per-tenant active-item cap.
+        let peeked = sqlx::query_as::<_, WorkItemRow>(&format!(
+            "SELECT {WORK_ITEM_COLUMNS} FROM work_items \
+             WHERE tenant_id = $1 AND id = $2"
+        ))
+        .bind(auth.tenant_id)
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(StoreError::WorkItemNotFound(id))?
+        .into_domain()?;
+        if !peeked.status.is_retryable() {
+            return Err(StoreError::WorkItemConflict {
+                reason: format!(
+                    "work item {id} in status `{}` cannot be retried",
+                    peeked.status.as_str()
+                ),
+            });
+        }
+        check_active_enqueue_preconditions_tx(
+            &mut tx,
+            peeked.tenant_id,
+            peeked.repository_id,
+            peeked.workflow_id,
+            &peeked.prompt,
+            &peeked.verify_command,
+            &peeked.limits,
+        )
+        .await?;
+
         let current = sqlx::query_as::<_, WorkItemRow>(&format!(
             "SELECT {WORK_ITEM_COLUMNS} FROM work_items \
              WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
