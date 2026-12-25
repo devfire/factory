@@ -2688,8 +2688,9 @@ paths:
       - repositories
       summary: |-
         Register several repositories of a connected installation at once
-        (tenant admin only). The first failure aborts; earlier entries stay
-        registered.
+        (tenant admin only). Every name is attempted and reported on its own:
+        a failed name does not abort the rest, and an already-registered name
+        counts as success, so the same request can be retried as-is.
       operationId: create_repositories_bulk
       requestBody:
         content:
@@ -2698,8 +2699,8 @@ paths:
               $ref: "#/components/schemas/BulkCreateRepositoriesRequest"
         required: true
       responses:
-        "201":
-          description: Registered repositories
+        "200":
+          description: Per-name registration results
           headers:
             X-Request-Id:
               schema:
@@ -2708,7 +2709,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RepositoryListResponse"
+                $ref: "#/components/schemas/BulkCreateRepositoriesResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -2735,23 +2736,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
-        "409":
-          description: Already registered or access revoked
-          headers:
-            X-Request-Id:
-              schema:
-                type: string
-              description: Request correlation id, echoed or generated
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "415":
           $ref: "#/components/responses/UnsupportedMediaType"
         "422":
-          description: Validation error or repository not accessible
+          description: Validation error
           headers:
             X-Request-Id:
               schema:
@@ -2764,7 +2754,7 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
-          description: GitHub unavailable or no App configured
+          description: No GitHub App configured
           headers:
             Retry-After:
               schema:
@@ -7170,6 +7160,13 @@ components:
           minItems: 1
           uniqueItems: true
       additionalProperties: false
+    BulkCreateOutcomeDto:
+      type: string
+      description: How one name in a bulk registration ended up.
+      enum:
+      - registered
+      - already_registered
+      - failed
     BulkCreateRepositoriesRequest:
       type: object
       description: Request body for `POST /v1/repositories/bulk`.
@@ -7189,6 +7186,41 @@ components:
           description: Repository names within the connection's account.
           maxItems: 100
       additionalProperties: false
+    BulkCreateRepositoriesResponse:
+      type: object
+      description: |-
+        Response body for `POST /v1/repositories/bulk`: one result per
+        requested name, in request order.
+      required:
+      - results
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkCreateRepositoryResult"
+    BulkCreateRepositoryResult:
+      type: object
+      description: Per-name result of `POST /v1/repositories/bulk`.
+      required:
+      - name
+      - outcome
+      properties:
+        error:
+          type:
+          - string
+          - "null"
+          description: Why registration failed, when it did.
+        name:
+          type: string
+          description: The requested repository name.
+        outcome:
+          $ref: "#/components/schemas/BulkCreateOutcomeDto"
+          description: How this name ended up.
+        repository:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/RepositoryResponse"
+            description: The registered repository, when it is registered.
     ChangePasswordRequest:
       type: object
       required:

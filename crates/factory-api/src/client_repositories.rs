@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::{
-    AvailableRepositoriesResponse, BulkCreateRepositoriesRequest, CreateRepositoryRequest,
+    AvailableRepositoriesResponse, BulkCreateRepositoriesRequest, BulkCreateRepositoriesResponse,
+    CreateRepositoryRequest,
     ForgeAuthorizationResponse, ForgeConnectionListResponse, RepositoryListResponse,
     RepositoryResponse, ResolvedRefResponse, UpdateRepositoryRequest,
 };
@@ -78,7 +79,7 @@ impl FactoryClient {
     pub async fn create_repositories_bulk(
         &self,
         req: &BulkCreateRepositoriesRequest,
-    ) -> Result<RepositoryListResponse, ClientError> {
+    ) -> Result<BulkCreateRepositoriesResponse, ClientError> {
         self.post_json("v1/repositories/bulk", None, req).await
     }
 

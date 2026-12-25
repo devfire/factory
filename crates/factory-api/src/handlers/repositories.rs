@@ -15,12 +15,14 @@ use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{
-    AvailableRepositoriesResponse, BulkCreateRepositoriesRequest, CreateRepositoryRequest,
+    AvailableRepositoriesResponse, BulkCreateOutcomeDto, BulkCreateRepositoriesRequest,
+    BulkCreateRepositoriesResponse, BulkCreateRepositoryResult, CreateRepositoryRequest,
     ForgeAuthorizationResponse, ForgeConnectionListResponse, RepositoryListResponse,
     RepositoryResponse, ResolvedRefResponse, UpdateRepositoryRequest,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::forge_connect;
+use crate::services::repositories::{BulkCreateOutcome, BulkCreateOutcomeKind};
 use crate::handlers::{ApiJson, ApiPath, ApiQuery, validate_limit};
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -153,39 +155,54 @@ pub async fn list_available_repositories(
 }
 
 /// Register several repositories of a connected installation at once
-/// (tenant admin only). The first failure aborts; earlier entries stay
-/// registered.
+/// (tenant admin only). Every name is attempted and reported on its own:
+/// a failed name does not abort the rest, and an already-registered name
+/// counts as success, so the same request can be retried as-is.
 #[utoipa::path(
     post, path = "/v1/repositories/bulk", tag = "repositories",
     security(("bearer" = [])),
     request_body = BulkCreateRepositoriesRequest,
     responses(
-        (status = 201, description = "Registered repositories", body = RepositoryListResponse),
+        (status = 200, description = "Per-name registration results", body = BulkCreateRepositoriesResponse),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Connection not found", body = ProblemDetails),
-        (status = 409, description = "Already registered or access revoked", body = ProblemDetails),
-        (status = 422, description = "Validation error or repository not accessible", body = ProblemDetails),
-        (status = 503, description = "GitHub unavailable or no App configured", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
+        (status = 503, description = "No GitHub App configured", body = ProblemDetails),
     )
 )]
 pub async fn create_repositories_bulk(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
     ApiJson(body): ApiJson<BulkCreateRepositoriesRequest>,
-) -> Result<Response, ApiError> {
+) -> Result<Json<BulkCreateRepositoriesResponse>, ApiError> {
     auth.require_admin("registering repositories")?;
     let (connection_id, names) = body.into_parts()?;
-    let repositories = state
+    let outcomes = state
         .repositories()
         .create_many(&auth, connection_id, names)
         .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(RepositoryListResponse {
-            repositories: repositories.into_iter().map(Into::into).collect(),
-        }),
-    )
-        .into_response())
+    Ok(Json(BulkCreateRepositoriesResponse {
+        results: outcomes.into_iter().map(bulk_result).collect(),
+    }))
+}
+
+fn bulk_result(outcome: BulkCreateOutcome) -> BulkCreateRepositoryResult {
+    let BulkCreateOutcome {
+        name,
+        kind,
+        repository,
+        error,
+    } = outcome;
+    BulkCreateRepositoryResult {
+        name,
+        outcome: match kind {
+            BulkCreateOutcomeKind::Registered => BulkCreateOutcomeDto::Registered,
+            BulkCreateOutcomeKind::AlreadyRegistered => BulkCreateOutcomeDto::AlreadyRegistered,
+            BulkCreateOutcomeKind::Failed => BulkCreateOutcomeDto::Failed,
+        },
+        repository: repository.map(Into::into),
+        error,
+    }
 }
 
 /// List the tenant's repositories.

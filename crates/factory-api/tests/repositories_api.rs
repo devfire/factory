@@ -352,35 +352,39 @@ async fn available_repositories_discover_and_pick(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{available}");
     assert_eq!(available["repositories"][0]["name"], "listed");
 
-    let (status, _, created) = request(
-        &app,
-        "POST",
-        "/v1/repositories/bulk",
-        common::ALICE_TOKEN,
-        Some(serde_json::json!({
-            "connection_id": connection.id.as_uuid(),
-            "names": ["listed"],
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(created["repositories"].as_array().unwrap().len(), 1);
+    let bulk = |names: serde_json::Value| {
+        request(
+            &app,
+            "POST",
+            "/v1/repositories/bulk",
+            common::ALICE_TOKEN,
+            Some(serde_json::json!({
+                "connection_id": connection.id.as_uuid(),
+                "names": names,
+            })),
+        )
+    };
+    let (status, _, created) = bulk(serde_json::json!(["listed"])).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["results"].as_array().unwrap().len(), 1);
+    assert_eq!(created["results"][0]["outcome"], "registered");
+
+    // One inaccessible name fails on its own; the repeat of the same
+    // request succeeds, reporting the registered name as already there.
+    let (status, _, mixed) = bulk(serde_json::json!(["listed", "missing"])).await;
+    assert_eq!(status, StatusCode::OK, "{mixed}");
+    assert_eq!(mixed["results"][0]["outcome"], "already_registered");
+    assert_eq!(mixed["results"][1]["outcome"], "failed");
+    assert!(mixed["results"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot access"));
 
     // Registered repos no longer appear as available.
     let (_, _, available) = request(&app, "GET", &uri, common::ALICE_TOKEN, None).await;
     assert_eq!(available["repositories"].as_array().unwrap().len(), 0);
 
-    let (status, _, _) = request(
-        &app,
-        "POST",
-        "/v1/repositories/bulk",
-        common::ALICE_TOKEN,
-        Some(serde_json::json!({
-            "connection_id": connection.id.as_uuid(),
-            "names": [],
-        })),
-    )
-    .await;
+    let (status, _, _) = bulk(serde_json::json!([])).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
     // Bob is admin of his own tenant, not alice's: cross-tenant ids 404.

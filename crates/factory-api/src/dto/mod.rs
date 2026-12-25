@@ -69,7 +69,8 @@ pub use work_items::{
 pub use oauth::OAuthAuthorizationResponse;
 pub use repo_url::{MAX_REPO_URL_BYTES, validate_base_commit_sha, validate_repo_url};
 pub use repositories::{
-    AvailableRepositoriesResponse, AvailableRepositoryResponse, BulkCreateRepositoriesRequest,
+    AvailableRepositoriesResponse, AvailableRepositoryResponse, BulkCreateOutcomeDto,
+    BulkCreateRepositoriesRequest, BulkCreateRepositoriesResponse, BulkCreateRepositoryResult,
     CreateRepositoryRequest, ForgeAccountTypeDto, ForgeAuthorizationResponse,
     ForgeConnectionListResponse, ForgeConnectionResponse, MAX_FORGE_NAME_BYTES,
     MAX_RUN_ACCESS_USERS, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,

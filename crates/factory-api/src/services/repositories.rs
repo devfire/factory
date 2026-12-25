@@ -11,9 +11,37 @@ use factory_core::repository::{
     ForgeConnection, NewRepository, Repository, RepositorySettings, RepositorySettingsPatch,
     RepositoryStore,
 };
+use tokio::sync::Semaphore;
 
 use crate::dto::forge_git_ref;
 use crate::error::ApiError;
+
+/// How one name in a bulk registration ended up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkCreateOutcomeKind {
+    /// Newly registered.
+    Registered,
+    /// Already registered; returned as-is so a retry succeeds.
+    AlreadyRegistered,
+    /// Not registered; `error` carries why.
+    Failed,
+}
+
+/// Per-name result of a bulk registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkCreateOutcome {
+    /// The requested repository name.
+    pub name: String,
+    /// How this name ended up.
+    pub kind: BulkCreateOutcomeKind,
+    /// The registered (or already-registered) repository, if any.
+    pub repository: Option<Repository>,
+    /// Why registration failed, if it did.
+    pub error: Option<String>,
+}
+
+/// Forge lookups per bulk request stay bounded like backlog dispatches.
+const MAX_BULK_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub struct RepositoryService {
@@ -119,22 +147,140 @@ impl RepositoryService {
     }
 
     /// Registers several repositories under default settings (tenant admin
-    /// only). The first failure aborts; earlier entries stay registered.
+    /// only). Every name is attempted independently, in input order in the
+    /// result, with bounded concurrency: a failure is reported for that
+    /// name instead of aborting the rest, and an already-registered name
+    /// counts as success so the request can be retried as-is.
     pub async fn create_many(
         &self,
         auth: &AuthContext,
         connection_id: ForgeConnectionId,
         names: Vec<String>,
-    ) -> Result<Vec<Repository>, ApiError> {
+    ) -> Result<Vec<BulkCreateOutcome>, ApiError> {
         auth.require_admin("registering repositories")?;
-        let mut created = Vec::with_capacity(names.len());
-        for name in names {
-            created.push(
-                self.create(auth, connection_id, &name, RepositorySettings::default())
-                    .await?,
-            );
+        let connection = Arc::new(self.store.get_connection(auth, connection_id).await?);
+        let forge: Arc<dyn ForgeConnectApi> = self
+            .forge
+            .clone()
+            .ok_or_else(|| ApiError::service_unavailable("no GitHub App is configured"))?;
+        let semaphore = Arc::new(Semaphore::new(MAX_BULK_CONCURRENCY));
+        let mut handles = Vec::with_capacity(names.len());
+        for name in &names {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("bulk registration semaphore closed"))?;
+            let service = self.clone();
+            let auth = auth.clone();
+            let connection = Arc::clone(&connection);
+            let forge = Arc::clone(&forge);
+            let name = name.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                service
+                    .register_bulk_one(&auth, &connection, &forge, &name)
+                    .await
+            }));
         }
-        Ok(created)
+        let mut outcomes = Vec::with_capacity(handles.len());
+        for (name, handle) in names.into_iter().zip(handles) {
+            outcomes.push(match handle.await {
+                Ok(outcome) => outcome,
+                Err(err) => BulkCreateOutcome {
+                    name,
+                    kind: BulkCreateOutcomeKind::Failed,
+                    repository: None,
+                    error: Some(format!("bulk registration task failed: {err}")),
+                },
+            });
+        }
+        Ok(outcomes)
+    }
+
+    async fn register_bulk_one(
+        &self,
+        auth: &AuthContext,
+        connection: &ForgeConnection,
+        forge: &Arc<dyn ForgeConnectApi>,
+        name: &str,
+    ) -> BulkCreateOutcome {
+        let failed = |error: String| BulkCreateOutcome {
+            name: name.to_owned(),
+            kind: BulkCreateOutcomeKind::Failed,
+            repository: None,
+            error: Some(error),
+        };
+        let found = match forge
+            .find_repository(connection.installation_id, &connection.account_login, name)
+            .await
+        {
+            Ok(found) => found,
+            Err(err) => return failed(err.to_string()),
+        };
+        if let Some(existing) = self.find_registered(auth, &found).await {
+            return BulkCreateOutcome {
+                name: name.to_owned(),
+                kind: BulkCreateOutcomeKind::AlreadyRegistered,
+                repository: Some(existing),
+                error: None,
+            };
+        }
+        match self
+            .store
+            .create_repository(
+                auth,
+                &NewRepository {
+                    connection_id: connection.id,
+                    forge_repository_id: found.forge_repository_id,
+                    owner: found.owner.clone(),
+                    name: found.name.clone(),
+                    clone_url: found.clone_url.clone(),
+                    settings: RepositorySettings::default(),
+                },
+                self.clock.now(),
+            )
+            .await
+        {
+            Ok(repository) => BulkCreateOutcome {
+                name: name.to_owned(),
+                kind: BulkCreateOutcomeKind::Registered,
+                repository: Some(repository),
+                error: None,
+            },
+            Err(err) => {
+                let api = ApiError::from(err);
+                // Lost a registration race: the winner is already there.
+                if api.status == axum::http::StatusCode::CONFLICT
+                    && let Some(existing) = self.find_registered(auth, &found).await
+                {
+                    return BulkCreateOutcome {
+                        name: name.to_owned(),
+                        kind: BulkCreateOutcomeKind::AlreadyRegistered,
+                        repository: Some(existing),
+                        error: None,
+                    };
+                }
+                failed(api.detail)
+            }
+        }
+    }
+
+    async fn find_registered(
+        &self,
+        auth: &AuthContext,
+        found: &ForgeRepository,
+    ) -> Option<Repository> {
+        self.store
+            .repositories_by_forge_ids(auth, &[found.forge_repository_id])
+            .await
+            .ok()?
+            .into_iter()
+            .find(|existing| {
+                existing.forge_repository_id == found.forge_repository_id
+                    || (existing.owner.eq_ignore_ascii_case(&found.owner)
+                        && existing.name.eq_ignore_ascii_case(&found.name))
+            })
     }
 
     pub async fn get(&self, auth: &AuthContext, id: RepositoryId) -> Result<Repository, ApiError> {
