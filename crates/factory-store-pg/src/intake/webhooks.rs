@@ -13,7 +13,7 @@ use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::{IntakeRuleId, RepositoryId, WorkItemId};
 use factory_core::intake::{
     EnqueueOutcome, NewWorkItem, OutboxRenderContext, WebhookDeliveryRecord, WebhookDeliveryStore,
-    WebhookIngestOutcome, WebhookOutcome, WebhookRepoTarget, WorkSourceKind,
+    WebhookIngestOutcome, WebhookOutcome, WebhookRepoTarget,
 };
 use factory_core::model::LimitCeiling;
 use factory_core::repository::{RepositorySettings, RunAccess, WorkflowPolicy};
@@ -22,8 +22,9 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
-use crate::intake::outbox::upsert_outbox_tx;
-use crate::intake::work_item_rows::{WORK_ITEM_COLUMNS, WorkItemRow, enqueue_work_item_tx};
+use crate::intake::work_item_rows::{
+    WORK_ITEM_COLUMNS, WorkItemRow, enqueue_work_item_tx, notify_cancelled_tx,
+};
 
 #[derive(FromRow)]
 struct RepoTargetRow {
@@ -414,13 +415,7 @@ impl WebhookDeliveryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        for (id, source_kind, issue_num) in &cancelled_ids {
-            if WorkSourceKind::parse(source_kind) == Some(WorkSourceKind::GithubIssue)
-                && issue_num.is_some()
-            {
-                upsert_outbox_tx(&mut tx, tenant_id, WorkItemId::from_uuid(*id)).await?;
-            }
-        }
+        notify_cancelled_tx(&mut tx, tenant_id, &cancelled_ids).await?;
         let count = u64::try_from(cancelled_ids.len()).unwrap_or(0);
         let first_id = cancelled_ids
             .first()

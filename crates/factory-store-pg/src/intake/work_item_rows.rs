@@ -347,8 +347,34 @@ async fn find_active_dedup_id_tx(
     Ok(existing.map(WorkItemId::from_uuid))
 }
 
-/// Cancels all queued/pending/triaging work items for a repository inside the
-/// archive transaction.
+/// Queues the status-reporter outbox row (for GitHub-issue items) and the
+/// change event for every item cancelled in the caller's transaction, so the
+/// source issue stops showing a stale status. Cancelled rows are the
+/// `(id, source_kind, external_issue_number)` tuples from the cancelling UPDATE.
+pub(crate) async fn notify_cancelled_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    cancelled: &[(Uuid, String, Option<i64>)],
+) -> Result<(), StoreError> {
+    for (id, source_kind, issue_number) in cancelled {
+        let work_item_id = WorkItemId::from_uuid(*id);
+        if WorkSourceKind::parse(source_kind) == Some(WorkSourceKind::GithubIssue)
+            && issue_number.is_some()
+        {
+            upsert_outbox_tx(tx, tenant_id, work_item_id).await?;
+        }
+        notify_change_tx(
+            tx,
+            &ChangeEvent::WorkItem {
+                tenant_id,
+                work_item_id,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn cancel_pending_for_repository_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
@@ -356,24 +382,23 @@ pub(crate) async fn cancel_pending_for_repository_tx(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    sqlx::query(
+    let cancelled: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
         "UPDATE work_items \
          SET status = 'cancelled', status_detail = $1, updated_at = $2 \
          WHERE tenant_id = $3 AND repository_id = $4 \
-           AND status IN ('pending_triage', 'triaging', 'queued')",
+           AND status IN ('pending_triage', 'triaging', 'queued') \
+         RETURNING id, source_kind, external_issue_number",
     )
     .bind(reason)
     .bind(now)
     .bind(tenant_id)
     .bind(repository_id.as_uuid())
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-    Ok(())
+    notify_cancelled_tx(tx, tenant_id, &cancelled).await
 }
 
-/// Cancels all queued/pending/triaging work items for every repository under a
-/// forge connection being disconnected.
 pub(crate) async fn cancel_pending_for_connection_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
@@ -381,20 +406,21 @@ pub(crate) async fn cancel_pending_for_connection_tx(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    sqlx::query(
+    let cancelled: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
         "UPDATE work_items w \
          SET status = 'cancelled', status_detail = $1, updated_at = $2 \
          FROM repositories r \
          WHERE w.tenant_id = $3 AND r.tenant_id = w.tenant_id AND r.id = w.repository_id \
            AND r.connection_id = $4 \
-           AND w.status IN ('pending_triage', 'triaging', 'queued')",
+           AND w.status IN ('pending_triage', 'triaging', 'queued') \
+         RETURNING w.id, w.source_kind, w.external_issue_number",
     )
     .bind(reason)
     .bind(now)
     .bind(tenant_id)
     .bind(connection_id)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-    Ok(())
+    notify_cancelled_tx(tx, tenant_id, &cancelled).await
 }
