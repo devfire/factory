@@ -44,8 +44,15 @@ pub enum LlmCryptoError {
     OpenFailed,
 }
 
-fn canonical_aad_for_domain(domain: &str, tenant_id: Uuid, id: Uuid, field: &str, key_id: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(domain.len() + 4 + 16 + 4 + 16 + 4 + field.len() + 4 + key_id.len());
+fn canonical_aad_for_domain(
+    domain: &str,
+    tenant_id: Uuid,
+    id: Uuid,
+    field: &str,
+    key_id: &str,
+) -> Vec<u8> {
+    let mut aad =
+        Vec::with_capacity(domain.len() + 4 + 16 + 4 + 16 + 4 + field.len() + 4 + key_id.len());
     aad.extend_from_slice(domain.as_bytes());
     for value in [tenant_id.as_bytes().as_slice(), id.as_bytes().as_slice()] {
         aad.extend_from_slice(&u32::try_from(value.len()).unwrap_or(u32::MAX).to_be_bytes());

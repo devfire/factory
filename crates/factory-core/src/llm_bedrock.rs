@@ -402,8 +402,7 @@ fn sha256_hex(data: &[u8]) -> String {
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     // HMAC accepts a key of any length, so construction cannot fail.
     #[allow(clippy::expect_used)]
-    let mut mac = Hmac::<Sha256>::new_from_slice(key)
-        .expect("HMAC accepts a key of any length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a key of any length");
     mac.update(data);
     mac.finalize().into_bytes().into()
 }
@@ -415,8 +414,6 @@ fn sigv4_key(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] 
     let k_service = Zeroizing::new(hmac_sha256(&k_region[..], service.as_bytes()));
     hmac_sha256(&k_service[..], b"aws4_request")
 }
-
-
 
 /// Canonical URI: empty path normalizes to `/`.
 ///

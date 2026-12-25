@@ -13,9 +13,8 @@ pub(super) async fn resolve_repository_grant(
     req: &mut HarnessRequest,
 ) -> Option<HarnessError> {
     let repository_id = claimed.run.repository_id?;
-    let failed = |message: String, retryable: bool| {
-        Some(HarnessError::launch_failed(message, retryable))
-    };
+    let failed =
+        |message: String, retryable: bool| Some(HarnessError::launch_failed(message, retryable));
     let Some(store) = &deps.repositories else {
         return failed(
             "run targets a connected repository but this worker has no repository store".to_owned(),

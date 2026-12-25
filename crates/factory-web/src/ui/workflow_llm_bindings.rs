@@ -55,11 +55,10 @@ pub async fn load_workflow_llm_bindings(
     let bindings = bindings
         .into_iter()
         .map(|b| {
-            let name = by_id
-                .get(&b.llm_provider_id)
-                .map_or_else(|| b.kind.as_str().to_owned(), |c| {
-                    option_name(&c.display_name, &c.provider_ref())
-                });
+            let name = by_id.get(&b.llm_provider_id).map_or_else(
+                || b.kind.as_str().to_owned(),
+                |c| option_name(&c.display_name, &c.provider_ref()),
+            );
             LlmBindingRow {
                 provider_id: b.llm_provider_id.to_string(),
                 name,

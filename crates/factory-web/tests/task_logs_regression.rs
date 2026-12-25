@@ -301,7 +301,9 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
     assert_eq!(art_page_resp.status(), StatusCode::OK);
     assert_eq!(art_page_resp.headers().get("x-offset").unwrap(), "100");
     assert_eq!(art_page_resp.headers().get("x-has-more").unwrap(), "true");
-    let art_page_bytes = to_bytes(art_page_resp.into_body(), 64 * 1024).await.unwrap();
+    let art_page_bytes = to_bytes(art_page_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
     assert_eq!(art_page_bytes.as_ref(), &artifact_body[100..1124]);
 
     let bad_limit = app

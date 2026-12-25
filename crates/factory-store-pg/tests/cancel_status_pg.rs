@@ -106,10 +106,7 @@ async fn archive_cancels_and_queues_status_update(pool: PgPool) {
         .get_work_item(&auth, WorkItemId::from_uuid(item_id))
         .await
         .unwrap();
-    assert_eq!(
-        item.status,
-        factory_core::intake::WorkItemStatus::Cancelled
-    );
+    assert_eq!(item.status, factory_core::intake::WorkItemStatus::Cancelled);
 
     // The reporter must find the cancelled item claimable, and the context
     // it renders the comment from must still load for the archived repo.

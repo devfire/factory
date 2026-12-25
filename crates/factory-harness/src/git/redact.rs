@@ -7,8 +7,6 @@ fn redact_stderr(stderr: &str) -> String {
     redact_userinfo(stderr).chars().take(512).collect()
 }
 
-
-
 /// Scrub the brokered token wherever git echoes it (raw or
 /// percent-encoded, not only in URL userinfo — issue #80), then apply
 /// [`redact_stderr`]. Scrubbing runs before truncation so a token
@@ -20,7 +18,8 @@ pub(super) fn git_stderr(stderr: &str, token: Option<&str>) -> String {
             let encoded_upper = factory_core::percent_encoding::encode_rfc3986(secret.as_bytes());
             if encoded_upper != secret {
                 s = factory_core::forge::scrub_secret(&s, &encoded_upper);
-                let encoded_lower = factory_core::percent_encoding::encode_rfc3986_lower(secret.as_bytes());
+                let encoded_lower =
+                    factory_core::percent_encoding::encode_rfc3986_lower(secret.as_bytes());
                 if encoded_lower != encoded_upper {
                     s = factory_core::forge::scrub_secret(&s, &encoded_lower);
                 }

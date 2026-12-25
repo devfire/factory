@@ -375,15 +375,13 @@ pub(crate) fn parse_token_response(
     })
 }
 
-
-
 pub(crate) async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, McpOAuthError> {
     crate::client::read_bounded_bytes(resp, MAX_OAUTH_RESPONSE_BYTES)
         .await
         .map_err(|err| match err {
-            crate::client::ClientError::ResponseTooLarge { .. } => McpOAuthError::Transient(
-                "oauth response too large".to_owned(),
-            ),
+            crate::client::ClientError::ResponseTooLarge { .. } => {
+                McpOAuthError::Transient("oauth response too large".to_owned())
+            }
             crate::client::ClientError::Transport(inner) => {
                 McpOAuthError::Transient(inner.to_string())
             }

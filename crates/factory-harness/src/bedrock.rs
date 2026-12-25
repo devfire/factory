@@ -38,8 +38,6 @@ fn transient(reason: String) -> CredentialResolveError {
     CredentialResolveError::Transient { reason }
 }
 
-
-
 /// Extracts `<tag>…</tag>` text content (STS XML is flat for the
 /// fields we need; no XML parser dep for four tags).
 fn xml_tag(xml: &str, tag: &str) -> Option<String> {

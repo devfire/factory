@@ -200,8 +200,6 @@ pub async fn github_callback(
     res
 }
 
-
-
 /// One tenant `<option>` on the device approval page.
 struct DeviceTenantOption {
     slug: String,
@@ -244,8 +242,11 @@ pub async fn device_page(
             }
             _ => "/auth/device".to_owned(),
         };
-        return Redirect::to(&format!("/ui/login?next={}", factory_core::percent_encoding::encode_rfc3986(destination.as_bytes())))
-            .into_response();
+        return Redirect::to(&format!(
+            "/ui/login?next={}",
+            factory_core::percent_encoding::encode_rfc3986(destination.as_bytes())
+        ))
+        .into_response();
     };
     let tenants = auth
         .identity_store

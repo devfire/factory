@@ -126,7 +126,10 @@ async fn retry_respects_cap_and_live_repo_and_workflow(pool: PgPool) {
     );
 
     // An archived workflow refuses the retry.
-    store.archive_workflow(&auth, workflow.id, now).await.unwrap();
+    store
+        .archive_workflow(&auth, workflow.id, now)
+        .await
+        .unwrap();
     let err = store
         .retry_work_item(&auth, WorkItemId::from_uuid(item_id), now)
         .await

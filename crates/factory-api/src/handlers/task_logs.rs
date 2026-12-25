@@ -55,14 +55,18 @@ async fn load_task_in_run(
     task_id: TaskId,
 ) -> Result<WorkflowTask, ApiError> {
     // Tenant-scoped single-task fetch so foreign or missing runs/tasks return 404.
-    state.run_store.get_task(auth, run_id, task_id).await.map_err(|err| {
-        // Keep the run context in the 404 body for the common not-found case.
-        if matches!(err, factory_core::error::StoreError::TaskNotFound(_)) {
-            ApiError::not_found(format!("task {task_id} not found for run {run_id}"))
-        } else {
-            ApiError::from_store(err, None)
-        }
-    })
+    state
+        .run_store
+        .get_task(auth, run_id, task_id)
+        .await
+        .map_err(|err| {
+            // Keep the run context in the 404 body for the common not-found case.
+            if matches!(err, factory_core::error::StoreError::TaskNotFound(_)) {
+                ApiError::not_found(format!("task {task_id} not found for run {run_id}"))
+            } else {
+                ApiError::from_store(err, None)
+            }
+        })
 }
 
 /// List downloadable log metadata for a task without loading raw payloads.

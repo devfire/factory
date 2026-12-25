@@ -276,12 +276,11 @@ fn prepare_git_publish_action(
                     .collect::<String>(),
                 200,
             );
-            let rendered_body =
-                crate::intake::truncate_utf8_bytes(
-                    &render_work_item_placeholders(body, claimed.run.origin.as_ref()),
-                    16_000,
-                )
-                .to_owned();
+            let rendered_body = crate::intake::truncate_utf8_bytes(
+                &render_work_item_placeholders(body, claimed.run.origin.as_ref()),
+                16_000,
+            )
+            .to_owned();
             Some(
                 crate::forge::ChangeRequestInput::new(
                     format!("factory/{}", claimed.run.id),

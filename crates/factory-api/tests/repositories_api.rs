@@ -375,10 +375,12 @@ async fn available_repositories_discover_and_pick(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{mixed}");
     assert_eq!(mixed["results"][0]["outcome"], "already_registered");
     assert_eq!(mixed["results"][1]["outcome"], "failed");
-    assert!(mixed["results"][1]["error"]
-        .as_str()
-        .unwrap()
-        .contains("cannot access"));
+    assert!(
+        mixed["results"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot access")
+    );
 
     // Registered repos no longer appear as available.
     let (_, _, available) = request(&app, "GET", &uri, common::ALICE_TOKEN, None).await;
