@@ -6,6 +6,7 @@
 use askama::Template;
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
+use factory_api::dto::BulkCreateRepositoriesRequest;
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ForgeConnectionId, RepositoryId};
@@ -210,10 +211,16 @@ pub async fn register_repositories(
     auth.require_admin("registering repositories")?;
     let connection_id = ForgeConnectionId::from_uuid(form.connection_id);
     if !form.names.is_empty() {
+        // Same validation as POST /v1/repositories/bulk.
+        let (_, names) = BulkCreateRepositoriesRequest {
+            connection_id: form.connection_id,
+            names: form.names,
+        }
+        .into_parts()?;
         state
             .api
             .repositories()
-            .create_many(&auth, connection_id, form.names)
+            .create_many(&auth, connection_id, names)
             .await?;
     }
     Ok(Redirect::to(&format!(
@@ -248,5 +255,17 @@ mod tests {
             assert_eq!(form.names, names);
             assert_eq!(form.connection_id, id);
         }
+    }
+
+    #[test]
+    fn names_are_validated_like_the_bulk_endpoint() {
+        let id = Uuid::new_v4();
+        let request = |names: Vec<&str>| BulkCreateRepositoriesRequest {
+            connection_id: id,
+            names: names.iter().map(ToString::to_string).collect(),
+        };
+        assert!(request(vec!["factory"]).into_parts().is_ok());
+        assert!(request(vec!["bad name"]).into_parts().is_err());
+        assert!(request(vec![""]).into_parts().is_err());
     }
 }
