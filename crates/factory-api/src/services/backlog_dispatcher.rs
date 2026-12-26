@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::dto::forge_git_ref;
 use factory_core::error::StoreError;
+use factory_core::events::{ChangeEvent, ChangeSubscription, ResourceKind, idle_delay, next_wake};
 use factory_core::forge::ForgeConnectApi;
 use factory_core::intake::{DispatchCandidate, DispatchOutcome, WorkItemStore};
 use factory_core::model::RetryPolicy;
@@ -17,7 +18,10 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Bounds how long a missed notification can delay a dispatch.
+const FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_IDLE: Duration = Duration::from_millis(500);
+const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const BATCH_LIMIT: u32 = 16;
 const MAX_CONCURRENT_DISPATCHES: usize = 4;
 const BASE_BACKOFF_SECS: u64 = 5;
@@ -56,65 +60,76 @@ impl BacklogDispatcher {
         }
     }
 
-    /// Runs the dispatch loop until `cancel` triggers, then drains in-flight
-    /// dispatch tasks cleanly.
-    pub async fn run_until_cancelled(self, cancel: CancellationToken) {
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DISPATCHES));
-        let mut join_set: JoinSet<()> = JoinSet::new();
-        let mut ticker = tokio::time::interval(POLL_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            while let Some(joined) = join_set.try_join_next() {
-                if let Err(err) = joined {
-                    error!(error = %err, "backlog dispatch task panicked");
-                }
-            }
-
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                _ = ticker.tick() => {}
-            }
-
-            if self.forge.is_none() {
-                continue;
-            }
-            let candidates = match self
-                .work_items
-                .list_dispatch_candidates(self.clock.now(), BATCH_LIMIT)
-                .await
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    warn!(error = %err, "backlog candidate scan failed");
-                    continue;
-                }
-            };
-
-            for candidate in candidates {
-                let permit = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    res = Arc::clone(&semaphore).acquire_owned() => match res {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    }
-                };
-                let dispatcher = self.clone();
-                join_set.spawn(async move {
-                    let _permit = permit;
-                    dispatcher.dispatch_one(candidate).await;
-                });
-            }
+    /// Runs the dispatch loop until `cancel` triggers, finishing the round in
+    /// progress. Sleeps until `changes` reports new work or room for it, or a
+    /// deferred item falls due.
+    pub async fn run_until_cancelled(
+        self,
+        mut changes: ChangeSubscription,
+        cancel: CancellationToken,
+    ) {
+        if self.forge.is_none() {
+            // Nothing can be dispatched without resolving refs.
+            cancel.cancelled().await;
+            return;
         }
-
-        while let Some(joined) = join_set.join_next().await {
-            if let Err(err) = joined {
-                error!(error = %err, "backlog dispatch task panicked during drain");
+        while !cancel.is_cancelled() {
+            let delay = self.dispatch_round(&cancel).await;
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                () = tokio::time::sleep(delay) => {}
+                () = next_wake(Some(&mut changes), changes_backlog) => {}
             }
         }
         info!("backlog dispatcher drained cleanly");
+    }
+
+    /// Dispatches one batch, at most [`MAX_CONCURRENT_DISPATCHES`] at a time,
+    /// and returns how long to sleep if nothing changes. A round completes
+    /// before the next scan, so no item is dispatched twice concurrently.
+    async fn dispatch_round(&self, cancel: &CancellationToken) -> Duration {
+        let candidates = match self
+            .work_items
+            .list_dispatch_candidates(self.clock.now(), BATCH_LIMIT)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                warn!(error = %err, "backlog candidate scan failed");
+                return ERROR_BACKOFF;
+            }
+        };
+
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DISPATCHES));
+        let mut round: JoinSet<()> = JoinSet::new();
+        for candidate in candidates {
+            let permit = tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                res = Arc::clone(&semaphore).acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
+            let dispatcher = self.clone();
+            round.spawn(async move {
+                let _permit = permit;
+                dispatcher.dispatch_one(candidate).await;
+            });
+        }
+        while let Some(joined) = round.join_next().await {
+            if let Err(err) = joined {
+                error!(error = %err, "backlog dispatch task panicked");
+            }
+        }
+
+        match self.work_items.next_dispatch_due(self.clock.now()).await {
+            Ok(due) => idle_delay(due, MIN_IDLE, FALLBACK_INTERVAL),
+            Err(err) => {
+                warn!(error = %err, "next dispatch lookup failed");
+                ERROR_BACKOFF
+            }
+        }
     }
 
     /// Processes a single candidate (also callable directly in tests).
@@ -245,4 +260,18 @@ impl BacklogDispatcher {
             warn!(work_item_id = %candidate.work_item_id, error = %err, "failed to mark dispatch permanent failure");
         }
     }
+}
+
+/// Whether a change may have queued work or made room for it.
+fn changes_backlog(event: &ChangeEvent) -> bool {
+    matches!(
+        event,
+        ChangeEvent::WorkItem { .. }
+            | ChangeEvent::CapacityFreed
+            | ChangeEvent::Resource {
+                resource: ResourceKind::Repository,
+                ..
+            }
+            | ChangeEvent::Resync
+    )
 }

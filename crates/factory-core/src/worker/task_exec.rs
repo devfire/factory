@@ -11,6 +11,7 @@ use super::WorkerDeps;
 use super::commit::{claimed_fence, fail_claimed};
 use super::failure_report::EffectiveCommand;
 use super::lease::LeaseHeartbeater;
+use super::live_output::LiveOutput;
 use super::outcome::{FailureStage, OutcomeContext, handle_task_outcome};
 use crate::dsl_exec;
 use crate::error::{HarnessError, StoreError};
@@ -330,12 +331,17 @@ pub(super) async fn execute_dsl_task_state(
         },
     };
 
-    let (stage, outcome_res) = match preflight_error {
-        Some(herr) => (FailureStage::PreFlight, Err(herr)),
-        None => (
-            FailureStage::Execution,
-            deps.harness.execute(req, deadline, exec_cancel).await,
-        ),
+    let (stage, outcome_res) = if let Some(herr) = preflight_error {
+        (FailureStage::PreFlight, Err(herr))
+    } else {
+        let live = LiveOutput::start(deps, claimed, attempt.id, &req.command);
+        let executed = deps
+            .harness
+            .execute(req, deadline, exec_cancel, live.sink())
+            .await;
+        // Flushed while the attempt still holds the lease.
+        live.finish().await;
+        (FailureStage::Execution, executed)
     };
     // Debit before the lease check: spend counts even if this worker lost
     // the right to commit the outcome.

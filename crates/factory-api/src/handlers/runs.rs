@@ -13,14 +13,16 @@ use uuid::Uuid;
 use crate::ApiState;
 use crate::dto::{
     CreateRunApiRequest, DEFAULT_EVENTS_LIST_LIMIT, DEFAULT_RUNS_LIST_LIMIT, EventListResponse,
-    EventResponse, MAX_EVENTS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT, RUN_STREAM_DONE, RUN_STREAM_EVENT,
-    RunDetailResponse, RunListResponse, RunResponse, RunStreamDoneResponse, TaskResponse,
+    EventResponse, MAX_EVENTS_LIST_LIMIT, MAX_RUNS_LIST_LIMIT, RUN_OUTPUT_EVENT, RUN_STREAM_DONE,
+    RUN_STREAM_EVENT, RunDetailResponse, RunListResponse, RunResponse, RunStreamDoneResponse,
+    TaskOutputResponse, TaskResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{
     ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, cursor_offset, idempotent_json, paginate,
     validate_limit,
 };
+use crate::services::output_stream::OutputStreamItem;
 use crate::services::run_stream::{RunStreamItem, initial_cursor};
 use crate::services::runs::validate_event_cursor;
 use crate::services::stream::SessionRef;
@@ -268,6 +270,61 @@ pub async fn stream_events(
     Ok(Sse::new(events)
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+/// Follow the output of a run's steps while they work, as Server-Sent Events.
+///
+/// Each `output` event carries a `TaskOutputResponse` whose `seq` is its event
+/// id. A `done` event carrying a `RunStreamDoneResponse` closes the stream once
+/// the run finishes. Only recent output is retained; a step's complete output
+/// is available from its logs after it ends.
+#[utoipa::path(
+    get,
+    path = "/v1/runs/{run_id}/output/stream",
+    tag = "runs",
+    security(("bearer" = [])),
+    params(
+        ("run_id" = Uuid, Path, description = "Workflow run UUID"),
+        ("Last-Event-ID" = Option<i64>, Header, description = "Sequence number of the last output already received"),
+        StreamEventsQuery
+    ),
+    responses(
+        (status = 200, description = "Event stream", body = String, content_type = "text/event-stream"),
+        (status = 404, description = "Workflow run not found", body = ProblemDetails),
+        (status = 422, description = "Invalid cursor", body = ProblemDetails),
+        (status = 503, description = "Too many open streams", body = ProblemDetails),
+    )
+)]
+pub async fn stream_output(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(session): Extension<SessionRef>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<StreamEventsQuery>,
+) -> Result<Response, ApiError> {
+    let cursor = initial_cursor(headers.get("last-event-id"), query.after_seq)?;
+    let items = state
+        .follow_run_output(auth, session, RunId::from_uuid(run_id), cursor)
+        .await?;
+    let events = items.map(move |item| output_frame(run_id, item));
+    Ok(Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+fn output_frame(run_id: Uuid, item: OutputStreamItem) -> Result<Event, axum::Error> {
+    match item {
+        OutputStreamItem::Chunk(chunk) => Event::default()
+            .id(chunk.seq.to_string())
+            .event(RUN_OUTPUT_EVENT)
+            .json_data(TaskOutputResponse::from(chunk)),
+        OutputStreamItem::Done { seq } => Event::default()
+            .id(seq.to_string())
+            .event(RUN_STREAM_DONE)
+            .json_data(RunStreamDoneResponse { run_id, seq }),
+        OutputStreamItem::Retry(delay) => Ok(Event::default().retry(delay)),
+    }
 }
 
 #[cfg(test)]

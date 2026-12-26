@@ -48,7 +48,10 @@ pub struct StreamWorkItemsQuery {
 }
 
 /// Frames each snapshot as a `snapshot` event carrying `wire(snapshot)`.
-fn sse<T, W>(items: SnapshotStream<T>, wire: impl Fn(T) -> W + Send + 'static) -> Response
+pub(crate) fn sse<T, W>(
+    items: SnapshotStream<T>,
+    wire: impl Fn(T) -> W + Send + 'static,
+) -> Response
 where
     T: Send + 'static,
     W: Serialize,

@@ -10,7 +10,7 @@ use factory_core::ports::SweepReport;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{is_retryable_store_error, map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::db::{due_in, is_retryable_store_error, map_sqlx_err, push_event_tx, set_run_status_tx};
 use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow};
 
 /// Completed idempotency keys are replayable for this long, then pruned.
@@ -43,9 +43,37 @@ impl PgStore {
         report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
         self.prune_webhook_deliveries(now, limit).await?;
         self.prune_schedule_firings(now, limit).await?;
+        self.prune_task_output(now, limit).await?;
         report.pruned_skill_blobs = self.prune_skill_blobs(batch_limit).await?;
 
         Ok(report)
+    }
+
+    /// The earliest time any time-based sweep step has work. The predicates
+    /// mirror the steps of [`Self::sweep_maintenance_impl`]; `LEAST` skips
+    /// the `NULL` of a step with nothing scheduled.
+    pub(crate) async fn next_maintenance_due_impl(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<std::time::Duration>, StoreError> {
+        let millis: Option<i64> = sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM LEAST( \
+                 (SELECT MIN(lease_expires_at) - NOW() FROM workflow_tasks \
+                  WHERE status = 'running'), \
+                 (SELECT MIN(next_run_at) - $1 FROM workflow_tasks t \
+                  WHERE status = 'retry_scheduled' \
+                    AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
+                                AND r.status IN ('pending', 'running', 'waiting_approval'))), \
+                 (SELECT MIN(expires_at) - $1 FROM approval_requests WHERE status = 'pending'), \
+                 (SELECT MIN(wall_clock_deadline_at) - $1 FROM workflow_runs \
+                  WHERE status IN ('pending', 'running', 'waiting_approval')) \
+             )) * 1000)::BIGINT",
+        )
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(due_in(millis))
     }
 
     /// Step 5: prune `idempotency_keys` — completed keys past the replay

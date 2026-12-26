@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use factory_core::events::{ChangeEvent, ChangeSubscription, TryRecvEvent};
+use factory_core::events::{ChangeEvent, ChangeSubscription, idle_delay, next_wake};
 use factory_core::forge::{ForgeIssueApi, neutralize_forge_text, truncate_chars};
 use factory_core::intake::{
     ClaimedOutboxItem, OutboxRenderContext, StatusOutboxStore, WebhookDeliveryStore,
@@ -21,9 +21,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::Url;
 
-/// Wake-up for what no change announces: retry backoffs falling due and
-/// claims left by a dead replica expiring. New updates arrive as events.
-const RETRY_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// Bounds how long a retry scheduled by another replica, or a missed
+/// notification, can wait. New updates arrive as events; retries and expired
+/// claims are slept for.
+const FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_IDLE: Duration = Duration::from_millis(500);
 const LEASE_TTL: Duration = Duration::from_secs(60);
 const BATCH_LIMIT: u32 = 20;
 const MAX_ATTEMPTS: u32 = 10;
@@ -80,12 +82,22 @@ impl StatusReporter {
                 Ok(_) => {}
                 Err(err) => warn!(error = %err, "status reporter tick failed"),
             }
+            let delay = idle_delay(self.next_due().await, MIN_IDLE, FALLBACK_INTERVAL);
             tokio::select! {
                 () = cancel.cancelled() => break,
-                () = tokio::time::sleep(RETRY_SWEEP_INTERVAL) => {}
-                () = next_work_item_change(&mut changes) => {}
+                () = tokio::time::sleep(delay) => {}
+                () = next_wake(Some(&mut changes), queues_update) => {}
             }
         }
+    }
+
+    async fn next_due(&self) -> Option<Duration> {
+        // Without a forge nothing is ever claimed, so due rows stay due.
+        self.forge_issues.as_ref()?;
+        self.outbox.next_outbox_due().await.unwrap_or_else(|err| {
+            warn!(error = %err, "status reporter next-due lookup failed");
+            None
+        })
     }
 
     /// Processes up to [`BATCH_LIMIT`] due outbox items once (useful in tests).
@@ -242,18 +254,17 @@ impl StatusReporter {
     }
 }
 
-/// Resolves on the next change that may have queued a status update. A closed
-/// bus never resolves, leaving the sweep timer and `cancel`.
-async fn next_work_item_change(changes: &mut ChangeSubscription) {
-    loop {
-        match changes.recv().await {
-            Some(ChangeEvent::WorkItem { .. } | ChangeEvent::Resync) => break,
-            Some(ChangeEvent::Run { .. } | ChangeEvent::Workflow { .. }) => {}
-            None => std::future::pending().await,
-        }
+/// Whether a change may have queued a status update.
+fn queues_update(event: &ChangeEvent) -> bool {
+    match event {
+        ChangeEvent::WorkItem { .. } | ChangeEvent::Resync => true,
+        ChangeEvent::Run { .. }
+        | ChangeEvent::Workflow { .. }
+        | ChangeEvent::Resource { .. }
+        | ChangeEvent::TaskReady
+        | ChangeEvent::CapacityFreed
+        | ChangeEvent::TaskOutput { .. } => false,
     }
-    // One change to many items needs one pass.
-    while matches!(changes.try_recv(), TryRecvEvent::Event(_)) {}
 }
 
 /// Renders the single neutralized Markdown status comment posted onto a source

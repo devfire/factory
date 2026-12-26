@@ -6,11 +6,13 @@
           <h1 class="page-title">MCP Servers</h1>
           <span class="env-badge"><span class="status-dot"></span>Production Line</span>
         </div>
-        <div class="topbar-actions"><a class="btn btn-ghost" href="/ui/mcp-servers">Refresh</a></div>
+        <div class="topbar-actions"><span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span></div>
       </header>
+      <div class="live-region" data-live="/ui/mcp-servers/events">
       <section class="kpi-grid" aria-label="Summary metrics">
         <div class="kpi-card"><span class="kpi-label">Servers</span><span class="kpi-value">{{ servers.len() }}</span></div>
       </section>
+      </div>
       {% if let Some(notice) = notice %}
       <section class="table-card" aria-label="Revocation notice" role="status">
         <div class="table-toolbar"><p class="detail-sub">{{ notice }}</p></div>
@@ -23,6 +25,7 @@
       {% if is_admin %}
       {% include "mcp_server_form.html" %}
       {% endif %}
+      <div class="live-region" data-live="/ui/mcp-servers/events">
       <section class="table-card" aria-label="MCP servers">
         <div class="table-toolbar"><div class="detail-sub">Remote MCP Servers (shared tenant integration identity)</div></div>
         <div class="table-wrap">
@@ -76,4 +79,5 @@
           </table>
         </div>
       </section>
+      </div>
 {% endblock %}

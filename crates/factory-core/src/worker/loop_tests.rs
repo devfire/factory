@@ -204,6 +204,7 @@ impl HarnessRunner for StubHarness {
         _: HarnessRequest,
         _: Instant,
         _: CancellationToken,
+        _output: crate::model::OutputSink,
     ) -> Result<TaskOutcome, HarnessError> {
         unimplemented!()
     }
@@ -217,6 +218,7 @@ impl HarnessRunner for AwaitCancelHarness {
         _: HarnessRequest,
         _: Instant,
         cancel: CancellationToken,
+        _output: crate::model::OutputSink,
     ) -> Result<TaskOutcome, HarnessError> {
         cancel.cancelled().await;
         Err(HarnessError::new(HarnessErrorKind::Cancelled)

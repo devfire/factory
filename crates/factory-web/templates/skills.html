@@ -11,10 +11,11 @@
         </div>
         <div class="topbar-actions">
           <a class="btn btn-primary" href="/ui/skills/new">+ New Skill</a>
-          <a class="btn btn-ghost" href="/ui/skills">Refresh</a>
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
         </div>
       </header>
 
+      <div class="live-region" data-live="/ui/skills/events">
       <section class="kpi-grid" aria-label="Summary metrics">
         <div class="kpi-card">
           <span class="kpi-label">Saved Skills</span>
@@ -46,4 +47,5 @@
           </table>
         </div>
       </section>
+      </div>
 {% endblock %}

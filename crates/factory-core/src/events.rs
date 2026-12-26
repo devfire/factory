@@ -1,6 +1,8 @@
 //! Domain change-notification bus used to drive real-time SSE streams without
 //! per-connection database polling.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::warn;
@@ -38,9 +40,35 @@ pub enum ChangeEvent {
         tenant_id: Uuid,
         work_item_id: WorkItemId,
     },
+    /// A tenant resource listed on its own page changed.
+    Resource {
+        tenant_id: Uuid,
+        resource: ResourceKind,
+    },
+    /// A task became claimable. Wakes idle workers; carries no identity
+    /// because claiming is tenant-agnostic.
+    TaskReady,
+    /// A run of a repository finished, so its `max_concurrent_runs` has room.
+    CapacityFreed,
+    /// A running step of this run wrote output.
+    TaskOutput { tenant_id: Uuid, run_id: RunId },
     /// The underlying listener reconnected or this subscriber lagged;
     /// consumers should resync their view from the store.
     Resync,
+}
+
+/// The kind of resource named by [`ChangeEvent::Resource`].
+///
+/// The serialized names are written by the triggers in migration 0034.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    Schedule,
+    Repository,
+    ForgeConnection,
+    LlmProvider,
+    McpServer,
+    Skill,
 }
 
 /// Non-blocking receive outcome for [`ChangeSubscription::try_recv`].
@@ -88,6 +116,37 @@ impl ChangeSubscription {
             Err(broadcast::error::TryRecvError::Closed) => TryRecvEvent::Closed,
         }
     }
+}
+
+/// Resolves on the next change `wakes` accepts and drops the rest of the
+/// backlog: one pass over durable state answers any number of them. Never
+/// resolves without a subscription or once its bus is gone, leaving the
+/// caller's fallback timer.
+///
+/// Cancellation-safe, as [`ChangeSubscription::recv`] is.
+pub async fn next_wake(
+    changes: Option<&mut ChangeSubscription>,
+    wakes: impl Fn(&ChangeEvent) -> bool,
+) {
+    let Some(changes) = changes else {
+        return std::future::pending().await;
+    };
+    loop {
+        match changes.recv().await {
+            Some(event) if wakes(&event) => break,
+            Some(_) => {}
+            None => return std::future::pending().await,
+        }
+    }
+    while matches!(changes.try_recv(), TryRecvEvent::Event(_)) {}
+}
+
+/// How long an event-driven loop sleeps: until its next item is due, at least
+/// `floor` (so an item that stays due cannot spin it) and at most `fallback`
+/// (so a missed notification cannot stall it).
+#[must_use]
+pub fn idle_delay(next_due: Option<Duration>, floor: Duration, fallback: Duration) -> Duration {
+    next_due.unwrap_or(fallback).max(floor).min(fallback)
 }
 
 /// Port for subscribing to real-time domain change notifications.
@@ -139,6 +198,34 @@ impl EventBus for BroadcastEventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trigger_payloads_decode() {
+        let tenant_id = Uuid::from_u128(1);
+        let decode = |json: String| serde_json::from_str::<ChangeEvent>(&json).unwrap();
+        for (name, resource) in [
+            ("schedule", ResourceKind::Schedule),
+            ("repository", ResourceKind::Repository),
+            ("forge_connection", ResourceKind::ForgeConnection),
+            ("llm_provider", ResourceKind::LlmProvider),
+            ("mcp_server", ResourceKind::McpServer),
+            ("skill", ResourceKind::Skill),
+        ] {
+            let json =
+                format!(r#"{{"kind":"resource","tenant_id":"{tenant_id}","resource":"{name}"}}"#);
+            assert_eq!(
+                decode(json),
+                ChangeEvent::Resource {
+                    tenant_id,
+                    resource
+                }
+            );
+        }
+        assert_eq!(
+            decode(r#"{"kind":"task_ready"}"#.to_owned()),
+            ChangeEvent::TaskReady
+        );
+    }
 
     #[tokio::test]
     async fn broadcast_bus_delivers_and_signals_lag_as_resync() {

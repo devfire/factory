@@ -2,13 +2,14 @@
 
 use anyhow::{Context, Result};
 use clap::{Subcommand, ValueEnum};
+use factory_api::client::FactoryClient;
 use factory_api::dto::{
     CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, UpdateScheduleRequest,
 };
 use uuid::Uuid;
 
 use crate::api_args::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json};
+use crate::client_cmds::{build_client, print_json, print_snapshots};
 use crate::intake_cmds::CliPriority;
 use crate::terminal::print_untrusted;
 use crate::workflow_cmds::resolve_workflow_id;
@@ -59,6 +60,9 @@ pub(crate) enum ScheduleCommand {
         /// Pagination cursor from a previous page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
+        /// Keep running and print the list again each time it changes.
+        #[arg(long, conflicts_with = "cursor")]
+        watch: bool,
     },
     /// Show one schedule, including its next firing and last error.
     Get { id: Uuid },
@@ -77,6 +81,28 @@ pub(crate) enum ScheduleCommand {
     },
     /// Delete a schedule (tenant admin).
     Delete { id: Uuid },
+}
+
+/// One page of schedules, or with `watch` the newest page on every change.
+async fn list_schedules(
+    client: &FactoryClient,
+    repository: Option<Uuid>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+    watch: bool,
+) -> Result<()> {
+    if watch {
+        let stream = client
+            .stream_schedules(repository, limit)
+            .await
+            .context("failed to watch schedules")?;
+        return print_snapshots(stream).await;
+    }
+    let list = client
+        .list_schedules(repository, limit, cursor.as_deref())
+        .await
+        .context("failed to list schedules")?;
+    print_json(&list)
 }
 
 pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) -> Result<()> {
@@ -124,13 +150,8 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
             repository,
             limit,
             cursor,
-        } => {
-            let list = client
-                .list_schedules(repository, limit, cursor.as_deref())
-                .await
-                .context("failed to list schedules")?;
-            print_json(&list)?;
-        }
+            watch,
+        } => list_schedules(&client, repository, limit, cursor, watch).await?,
         ScheduleCommand::Get { id } => {
             let schedule = client
                 .get_schedule(id)

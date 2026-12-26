@@ -376,6 +376,7 @@ Every `/v1/*` resource can be driven from the CLI (after `factory login`):
 factory runs --limit 20                      # then: status, plan, approve, reject, events
 factory artifacts list <run_id>              # also: download <run_id> <artifact_id> -o file
 factory logs list <run_id> <task_id>         # also: download ... <log_id> --offset --limit
+factory logs follow <run_id>                 # output of running steps, as they write it
 factory workflow list                        # also: get, create, update, describe, delete,
                                              # revisions, convert, snapshot, set-llm, set-mcp
 factory skill list                           # also: get, create, update, delete, parse
@@ -400,7 +401,14 @@ per line, until the run finishes. It uses
 live views (8 per session, 32 per tenant, 128 in total), and end when the
 session ends.
 
-The run list and the backlog can be followed the same way. Each `snapshot` event
+`factory logs follow <run_id>` prints what a run's steps write while they work,
+from `GET /v1/runs/{run_id}/output/stream`; the run page shows the same under
+"Live output". For an agent step that is the model's text, the tools it runs and
+any errors. It is redacted like stored output, and only the newest part (at
+most 256 KiB per attempt, less if the step's output limit is smaller) is kept,
+until a few minutes after the step ends. A step's complete output is in its logs.
+
+Lists can be followed the same way. Each `snapshot` event
 carries the whole current state, so a reconnect needs no cursor:
 
 | CLI | Endpoint |
@@ -408,8 +416,17 @@ carries the whole current state, so a reconnect needs no cursor:
 | `factory runs --watch` | `GET /v1/runs/events/stream` |
 | `factory work-item watch` | `GET /v1/work-items/events/stream` |
 | `factory work-item watch <id>` | `GET /v1/work-items/{id}/events/stream` |
+| `factory workflow list --watch` | `GET /v1/workflows/events/stream` |
+| `factory schedule list --watch` | `GET /v1/schedules/events/stream` |
+| `factory repo list --watch` | `GET /v1/repositories/events/stream` |
+| `factory forge list --watch` | `GET /v1/forge/connections/events/stream` |
+| `factory llm list --watch` | `GET /v1/llm-providers/events/stream` |
+| `factory mcp list --watch` | `GET /v1/mcp-servers/events/stream` |
+| `factory skill list --watch` | `GET /v1/skills/events/stream` |
 
 Updates are driven by PostgreSQL notifications; nothing re-reads on a timer.
+Something that changes only with time, such as a provider credential expiring,
+shows at the next change or reload.
 
 # Changing the API
 

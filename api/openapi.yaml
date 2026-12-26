@@ -623,6 +623,50 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/forge/connections/events/stream:
+    get:
+      tags:
+      - repositories
+      summary: Follow the connected forge installations live as Server-Sent Events.
+      description: |-
+        A `snapshot` event carries a `ForgeConnectionListResponse`: one on
+        connecting, then one each time that list changes.
+      operationId: stream_forge_connections
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/forge/connections/{connection_id}":
     delete:
       tags:
@@ -1131,6 +1175,50 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/llm-providers/events/stream:
+    get:
+      tags:
+      - llm-providers
+      summary: Follow the LLM provider connections live as Server-Sent Events.
+      description: |-
+        A `snapshot` event carries a `LlmProviderListResponse`: one on connecting,
+        then one each time a connection's state or spend changes.
+      operationId: stream_llm_providers
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "504":
           $ref: "#/components/responses/GatewayTimeout"
       security:
@@ -2065,6 +2153,50 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/mcp-servers/events/stream:
+    get:
+      tags:
+      - mcp-servers
+      summary: Follow the MCP servers live as Server-Sent Events.
+      description: |-
+        A `snapshot` event carries a `McpServerListResponse`: one on connecting,
+        then one each time a server or its OAuth state changes.
+      operationId: stream_mcp_servers
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/mcp-servers/{id}":
     get:
       tags:
@@ -2767,6 +2899,73 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           description: No GitHub App configured
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/repositories/events/stream:
+    get:
+      tags:
+      - repositories
+      summary: Follow the registered repositories live as Server-Sent Events.
+      description: |-
+        A `snapshot` event carries a `RepositoryListResponse`: one on connecting,
+        then one each time that list changes.
+      operationId: stream_repositories
+      parameters:
+      - name: limit
+        in: query
+        description: Maximum number of repositories in each snapshot (default 100).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 500
+          minimum: 1
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
           headers:
             Retry-After:
               schema:
@@ -3815,6 +4014,103 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  "/v1/runs/{run_id}/output/stream":
+    get:
+      tags:
+      - runs
+      summary: Follow the output of a run's steps while they work, as Server-Sent Events.
+      description: |-
+        Each `output` event carries a `TaskOutputResponse` whose `seq` is its event
+        id. A `done` event carrying a `RunStreamDoneResponse` closes the stream once
+        the run finishes. Only recent output is retained; a step's complete output
+        is available from its logs after it ends.
+      operationId: stream_output
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Last-Event-ID
+        in: header
+        description: Sequence number of the last output already received
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int64
+      - name: after_seq
+        in: query
+        description: |-
+          Deliver events with `seq > after_seq` (default 0). The
+          `Last-Event-ID` header wins over this.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid cursor
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/runs/{run_id}/plan":
     get:
       tags:
@@ -4217,6 +4513,80 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/schedules/events/stream:
+    get:
+      tags:
+      - schedules
+      summary: Follow the schedules live as Server-Sent Events.
+      description: |-
+        A `snapshot` event carries a `ScheduleListResponse`: one on connecting,
+        then one each time a listed schedule changes or fires.
+      operationId: stream_schedules
+      parameters:
+      - name: repository_id
+        in: query
+        description: Filter by registered repository UUID.
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: limit
+        in: query
+        description: Maximum number of schedules in each snapshot (1..=200, default 50).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 200
+          minimum: 1
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/schedules/{schedule_id}":
     get:
       tags:
@@ -4508,6 +4878,50 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/skills/events/stream:
+    get:
+      tags:
+      - skills
+      summary: Follow the tenant's skills live as Server-Sent Events.
+      description: |-
+        A `snapshot` event carries a `SkillListResponse`: one on connecting, then
+        one each time that list changes.
+      operationId: stream_skills
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "504":
           $ref: "#/components/responses/GatewayTimeout"
       security:
@@ -6057,6 +6471,79 @@ paths:
                 $ref: "#/components/schemas/WorkflowDraftProblem"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/workflows/events/stream:
+    get:
+      tags:
+      - workflows
+      summary: Follow the saved workflows live as Server-Sent Events.
+      description: |-
+        A `snapshot` event carries a `WorkflowListResponse`: one on connecting,
+        then one each time that list changes.
+      operationId: stream_workflows
+      parameters:
+      - name: name
+        in: query
+        description: Only the active workflow with exactly this name.
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        description: Maximum number of workflows in each snapshot (1..=200, default 50).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 200
+          minimum: 1
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "504":
           $ref: "#/components/responses/GatewayTimeout"
       security:

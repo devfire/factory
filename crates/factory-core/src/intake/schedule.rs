@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::error::StoreError;
@@ -187,6 +188,9 @@ pub trait ScheduleStore: Send + Sync + 'static {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<DueSchedule>, StoreError>;
+
+    /// How long until the next enabled schedule fires or retries.
+    async fn next_schedule_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, StoreError>;
 
     /// Fires one schedule in its own transaction, at most once per occurrence
     /// across all replicas. `Err` means a transient failure worth retrying.

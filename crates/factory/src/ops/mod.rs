@@ -124,7 +124,14 @@ pub(crate) async fn run_dev(
     let dev_loopback = serve_opts.bind.ip().is_loopback();
     let mut bg_loops = srv.spawn_background_loops();
     let metrics_server = srv.metrics.start(srv.store.clone(), srv.clock.clone())?;
-    let (worker, wid) = build_worker(worker_opts, srv.store, srv.clock, dev_loopback, sandbox)?;
+    let (worker, wid) = build_worker(
+        worker_opts,
+        srv.store,
+        srv.clock,
+        dev_loopback,
+        sandbox,
+        srv.event_bus,
+    )?;
 
     info!(bind = %serve_opts.bind, worker_id = %wid, "starting factory dev (API + Web UI + worker)");
 

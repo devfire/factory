@@ -118,7 +118,12 @@ async fn drive_runs_stream(mut sse: ListLoop) {
             .wait_for_change(|ev| match ev {
                 ChangeEvent::Run { tenant_id, .. } => *tenant_id == my_tenant,
                 ChangeEvent::Resync => true,
-                ChangeEvent::Workflow { .. } | ChangeEvent::WorkItem { .. } => false,
+                ChangeEvent::Workflow { .. }
+                | ChangeEvent::WorkItem { .. }
+                | ChangeEvent::Resource { .. }
+                | ChangeEvent::TaskReady
+                | ChangeEvent::CapacityFreed
+                | ChangeEvent::TaskOutput { .. } => false,
             })
             .await
         {
@@ -238,7 +243,11 @@ async fn drive_workflows_stream(mut sse: ListLoop, workflows: WorkflowService) {
                 // A newly created run (seq == 1) may add an inline workflow snapshot.
                 ChangeEvent::Run { tenant_id, seq, .. } => *tenant_id == my_tenant && *seq == 1,
                 ChangeEvent::Resync => true,
-                ChangeEvent::WorkItem { .. } => false,
+                ChangeEvent::WorkItem { .. }
+                | ChangeEvent::Resource { .. }
+                | ChangeEvent::TaskReady
+                | ChangeEvent::CapacityFreed
+                | ChangeEvent::TaskOutput { .. } => false,
             })
             .await
         {

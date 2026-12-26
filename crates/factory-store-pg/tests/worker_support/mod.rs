@@ -64,6 +64,7 @@ impl HarnessRunner for StubHarness {
         req: HarnessRequest,
         _deadline: Instant,
         _cancel: CancellationToken,
+        _output: factory_core::model::OutputSink,
     ) -> Result<TaskOutcome, HarnessError> {
         if let HarnessCommand::OmpYolo { ref prompt, .. } = req.command {
             self.seen_prompts.lock().unwrap().push(prompt.clone());

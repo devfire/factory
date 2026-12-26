@@ -138,6 +138,12 @@ pub(crate) fn checked_deadline(
         })
 }
 
+/// The delay of a "next due" query: milliseconds from now, negative when
+/// overdue, `NULL` when nothing is scheduled.
+pub(crate) fn due_in(millis: Option<i64>) -> Option<std::time::Duration> {
+    millis.map(|ms| std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+}
+
 /// `ttl` for `NOW() + $n * INTERVAL '1 microsecond'`. Lease expiry is written
 /// and judged on the database clock only.
 pub(crate) fn lease_ttl_micros(ttl: std::time::Duration) -> Result<i64, StoreError> {

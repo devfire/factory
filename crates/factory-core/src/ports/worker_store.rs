@@ -6,7 +6,9 @@ use super::{
 };
 use crate::error::StoreError;
 use crate::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, TaskId, WorkerId};
-use crate::model::{AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, TaskAttempt};
+use crate::model::{
+    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, OutputChunk, TaskAttempt,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::time::Duration;
@@ -100,6 +102,22 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Appends live output of a running attempt, fenced by
+    /// `(lease_owner, lease_epoch)`, keeping at most `keep_bytes` of the
+    /// attempt. Default drops it, like the audit records above; durable
+    /// stores override.
+    async fn append_attempt_output(
+        &self,
+        _attempt_id: AttemptId,
+        _task_id: TaskId,
+        _lease_owner: &WorkerId,
+        _lease_epoch: LeaseEpoch,
+        _chunks: &[OutputChunk],
+        _keep_bytes: usize,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Adds observed spend to the attempt, its run and each LLM connection in
     /// one transaction. Not lease-fenced (the money is spent whoever owns the
     /// task now) and idempotent per attempt: repeat calls change nothing.
@@ -143,4 +161,11 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         now: DateTime<Utc>,
         batch_limit: u32,
     ) -> Result<SweepReport, StoreError>;
+
+    /// How long until [`Self::sweep_maintenance`] next has something to
+    /// reclaim, promote or expire; `None` when nothing is scheduled.
+    async fn next_maintenance_due(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Duration>, StoreError>;
 }

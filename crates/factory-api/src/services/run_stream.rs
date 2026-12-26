@@ -183,7 +183,12 @@ pub async fn drive_run_events(mut stream: StreamLoop<RunStreamItem>, id: RunId, 
                     seq,
                 } => *tenant_id == my_tenant && *run_id == id && *seq >= current_cursor,
                 ChangeEvent::Resync => true,
-                ChangeEvent::Workflow { .. } | ChangeEvent::WorkItem { .. } => false,
+                ChangeEvent::Workflow { .. }
+                | ChangeEvent::WorkItem { .. }
+                | ChangeEvent::Resource { .. }
+                | ChangeEvent::TaskReady
+                | ChangeEvent::CapacityFreed
+                | ChangeEvent::TaskOutput { .. } => false,
             })
             .await
         {

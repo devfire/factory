@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use factory_core::events::EventBus;
 use factory_core::forge::ForgeTaskApi;
 use factory_core::ids::WorkerId;
 use factory_core::llm_crypto::SecretDecryptionRing;
@@ -14,7 +15,7 @@ use factory_core::worker::{Worker, WorkerConfig};
 use factory_harness::{
     BubblewrapConfig, BubblewrapRunner, GitHubApp, GitHubAppConfig, ProviderConfig,
 };
-use factory_store_pg::PgStore;
+use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::{ExposeSecret, SecretString};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -137,6 +138,7 @@ pub(super) fn build_worker(
     clock: Arc<SystemClock>,
     dev_loopback: bool,
     sandbox: SandboxPolicy,
+    events: Arc<dyn EventBus>,
 ) -> Result<(Worker, WorkerId)> {
     let wid_raw = opts
         .worker_id
@@ -223,6 +225,7 @@ pub(super) fn build_worker(
     );
     worker = worker.with_repository_store(store.clone());
     worker = worker.with_skill_store(store);
+    worker = worker.with_event_bus(events);
     Ok((worker, wid))
 }
 
@@ -293,8 +296,11 @@ pub(crate) async fn run_worker(
     let store = connect_pg_store(database_url, auto_migrate).await?;
     let metrics_server = metrics.start(store.clone(), Arc::new(SystemClock))?;
     let drain_timeout = Duration::from_secs(opts.worker_drain_timeout_secs.get());
-    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, sandbox)?;
     let cancel = CancellationToken::new();
+    let events = PgEventBus::connect(store.pool().clone(), cancel.clone())
+        .await
+        .context("failed to start PostgreSQL event listener")?;
+    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, sandbox, events)?;
     spawn_shutdown_signal_listener(cancel.clone());
 
     info!(worker_id = %wid, "starting factory worker");

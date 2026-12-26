@@ -1,32 +1,17 @@
 //! Live backlog streams for the work-item pages. Each `change` event tells the
 //! page to refetch its server-rendered content.
 
-use std::convert::Infallible;
-
 use axum::extract::{Extension, Path, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use factory_api::error::ApiError;
-use factory_api::services::list_stream::{SnapshotItem, SnapshotStream};
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkItemId;
-use tokio_stream::StreamExt;
 use uuid::Uuid;
 
-use super::session_ref;
+use super::{session_ref, signal as sse};
 use crate::WebState;
 use crate::ui::backlog_filter;
-
-fn sse<T: Send + 'static>(items: SnapshotStream<T>) -> impl IntoResponse {
-    let events = items.map(|item| {
-        Ok::<_, Infallible>(match item {
-            SnapshotItem::Snapshot(_) => Event::default().event("change").data("{}"),
-            SnapshotItem::Retry(delay) => Event::default().retry(delay),
-        })
-    });
-    Sse::new(events).keep_alive(KeepAlive::default())
-}
 
 /// Signals changes to the items the backlog page lists.
 ///

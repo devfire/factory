@@ -6,8 +6,9 @@ use crate::ids::{
 };
 use crate::model::{
     Artifact, ArtifactSummary, CreateWorkflowRequest, CreateWorkflowRevisionRequest,
-    HarnessRequest, IdempotentOutcome, RunSummary, TaskOutcome, UpdateWorkflowMetadataRequest,
-    Workflow, WorkflowDetail, WorkflowRevision, WorkflowRevisionSummary,
+    HarnessRequest, IdempotentOutcome, OutputSink, RunSummary, TaskOutcome,
+    UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
+    WorkflowRevisionSummary,
 };
 use crate::skill::{CreateSkillRequest, PatchSkillRequest, Skill};
 mod queue;
@@ -136,6 +137,7 @@ pub trait HarnessRunner: Send + Sync + 'static {
         req: HarnessRequest,
         deadline: Instant,
         cancel: CancellationToken,
+        output: OutputSink,
     ) -> Result<TaskOutcome, HarnessError>;
 }
 

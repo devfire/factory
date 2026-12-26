@@ -14,7 +14,7 @@ use crate::proxy::{CredentialProxy, Provider};
 use async_trait::async_trait;
 use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::forge::TokenScope;
-use factory_core::model::{HarnessCommand, HarnessRequest, TaskOutcome};
+use factory_core::model::{HarnessCommand, HarnessRequest, OutputSink, TaskOutcome};
 use factory_core::ports::HarnessRunner;
 use secrecy::{ExposeSecret as _, SecretString};
 use std::path::Path;
@@ -78,6 +78,7 @@ impl HarnessRunner for BubblewrapRunner {
         req: HarnessRequest,
         deadline: Instant,
         cancel: CancellationToken,
+        output: OutputSink,
     ) -> Result<TaskOutcome, HarnessError> {
         // Fail fast before doing any work (incl. scratch creation) if the
         // task is already cancelled or past its deadline.
@@ -94,7 +95,15 @@ impl HarnessRunner for BubblewrapRunner {
         let in_dir = scratch.path().join("in");
         let scratch_dir = scratch.path().to_path_buf();
         let result = self
-            .execute_inner(req, &workspace_dir, &in_dir, &out_dir, deadline, cancel)
+            .execute_inner(
+                req,
+                &workspace_dir,
+                &in_dir,
+                &out_dir,
+                deadline,
+                cancel,
+                &output,
+            )
             .await;
         // `TempDir::drop` recursively deletes the workspace (potentially
         // multi-GiB incl. `target/`); offload it to the blocking pool so a
@@ -106,6 +115,8 @@ impl HarnessRunner for BubblewrapRunner {
 }
 
 impl BubblewrapRunner {
+    // The private half of `execute`: its arguments are that call's.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_inner(
         &self,
         req: HarnessRequest,
@@ -114,6 +125,7 @@ impl BubblewrapRunner {
         out_dir: &Path,
         deadline: Instant,
         cancel: CancellationToken,
+        output: &OutputSink,
     ) -> Result<TaskOutcome, HarnessError> {
         let workspace_dir = workspace_dir.to_path_buf();
         let in_dir = in_dir.to_path_buf();
@@ -185,6 +197,7 @@ impl BubblewrapRunner {
                 workspace_dir: &workspace_dir,
                 out_dir: &out_dir,
             },
+            output,
         )
         .await?;
         limits
@@ -435,7 +448,12 @@ mod tests {
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let outcome = runner
-            .execute(req, deadline, tokio_util::sync::CancellationToken::new())
+            .execute(
+                req,
+                deadline,
+                tokio_util::sync::CancellationToken::new(),
+                factory_core::model::OutputSink::discard(),
+            )
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, 0);

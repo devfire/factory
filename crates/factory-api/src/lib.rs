@@ -9,6 +9,7 @@ mod client_llm;
 mod client_logs;
 mod client_mcp;
 mod client_repositories;
+mod client_resource_streams;
 mod client_schedules;
 mod client_skills;
 mod client_stream;
@@ -297,7 +298,16 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(runs::get_run_detail))
         .routes(routes!(runs::list_events))
         .routes(routes!(runs::stream_events))
+        .routes(routes!(runs::stream_output))
         .routes(routes!(handlers::streams::stream_runs))
+        .routes(routes!(handlers::resource_streams::stream_workflows))
+        .routes(routes!(handlers::resource_streams::stream_repositories))
+        .routes(routes!(
+            handlers::resource_streams::stream_forge_connections
+        ))
+        .routes(routes!(handlers::resource_streams::stream_llm_providers))
+        .routes(routes!(handlers::resource_streams::stream_mcp_servers))
+        .routes(routes!(handlers::resource_streams::stream_skills))
         .routes(routes!(workflows::convert_workflow))
         .routes(routes!(workflows::get_workflow_snapshot))
         .routes(routes!(skills::parse_skill))

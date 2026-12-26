@@ -15,8 +15,9 @@ use crate::client::{
 };
 use crate::client_intake::ListWorkItemsParams;
 use crate::dto::{
-    EventResponse, RUN_STREAM_DONE, RUN_STREAM_EVENT, RunListResponse, RunStreamDoneResponse,
-    SNAPSHOT_STREAM_EVENT, WorkItemListResponse, WorkItemResponse,
+    EventResponse, RUN_OUTPUT_EVENT, RUN_STREAM_DONE, RUN_STREAM_EVENT, RunListResponse,
+    RunStreamDoneResponse, SNAPSHOT_STREAM_EVENT, TaskOutputResponse, WorkItemListResponse,
+    WorkItemResponse,
 };
 
 /// The server sends a keep-alive every 15 s; silence for this long means the
@@ -263,6 +264,41 @@ impl RunEventStream<'_> {
     }
 }
 
+/// A live subscription to the output of a run's steps. Reconnects from the
+/// last delivered sequence number when the connection drops.
+pub struct RunOutputStream<'a> {
+    connection: SseConnection<'a>,
+    finished: bool,
+}
+
+impl RunOutputStream<'_> {
+    /// The next piece of output, or `None` once the run has finished.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunEventStream::next`].
+    pub async fn next(&mut self) -> Result<Option<TaskOutputResponse>, ClientError> {
+        while !self.finished {
+            let (event, data) = self.connection.frame().await?;
+            match event.as_str() {
+                RUN_OUTPUT_EVENT => {
+                    let chunk: TaskOutputResponse = serde_json::from_str(&data)?;
+                    self.connection
+                        .url
+                        .set_query(Some(&format!("after_seq={}", chunk.seq)));
+                    return Ok(Some(chunk));
+                }
+                RUN_STREAM_DONE => {
+                    self.finished = true;
+                    self.connection.response = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// A live subscription to the current state of something: each item is a whole
 /// snapshot, so a reconnect loses nothing.
 pub struct SnapshotStream<'a, T> {
@@ -305,6 +341,26 @@ impl FactoryClient {
         url.query_pairs_mut()
             .append_pair("after_seq", &after_seq.unwrap_or(0).to_string());
         Ok(RunEventStream {
+            connection: SseConnection::open(self, url).await?,
+            finished: false,
+        })
+    }
+
+    /// Follows the output of a run's steps with `seq > after_seq` via
+    /// `GET /v1/runs/{run_id}/output/stream`.
+    ///
+    /// # Errors
+    ///
+    /// As [`FactoryClient::stream_run_events`].
+    pub async fn stream_run_output(
+        &self,
+        run_id: Uuid,
+        after_seq: Option<i64>,
+    ) -> Result<RunOutputStream<'_>, ClientError> {
+        let mut url = self.join_url(&format!("v1/runs/{run_id}/output/stream"))?;
+        url.query_pairs_mut()
+            .append_pair("after_seq", &after_seq.unwrap_or(0).to_string());
+        Ok(RunOutputStream {
             connection: SseConnection::open(self, url).await?,
             finished: false,
         })
@@ -361,7 +417,10 @@ impl FactoryClient {
         self.open_snapshots(url).await
     }
 
-    async fn open_snapshots<T>(&self, url: Url) -> Result<SnapshotStream<'_, T>, ClientError> {
+    pub(crate) async fn open_snapshots<T>(
+        &self,
+        url: Url,
+    ) -> Result<SnapshotStream<'_, T>, ClientError> {
         Ok(SnapshotStream {
             connection: SseConnection::open(self, url).await?,
             item: PhantomData,

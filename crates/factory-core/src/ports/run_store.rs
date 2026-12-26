@@ -4,8 +4,8 @@ use crate::error::StoreError;
 use crate::identity::AuthContext;
 use crate::ids::{ApprovalId, IdempotencyKey, RunId, Sha256Hex, TaskId, WorkflowId};
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary,
-    WorkflowRun, WorkflowTask,
+    ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, LiveOutputChunk,
+    RunEvent, RunSummary, WorkflowRun, WorkflowTask,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -170,6 +170,18 @@ pub trait RunQueryStore: Send + Sync + 'static {
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<RunEvent>, StoreError>;
+
+    /// Live output of a run's steps with `seq > after_seq`, oldest first.
+    /// The default has none, for stores that record no live output.
+    async fn list_task_output(
+        &self,
+        _auth: &AuthContext,
+        _run_id: RunId,
+        _after_seq: i64,
+        _limit: u32,
+    ) -> Result<Vec<LiveOutputChunk>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// Lists the newest `limit` events of a run, oldest first, bounded to
     /// `1..=MAX_RECENT_EVENTS_QUERY`.

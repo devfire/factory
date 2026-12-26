@@ -3,6 +3,7 @@ mod enums;
 mod identity;
 mod identity_admin;
 mod intake_rules;
+mod live_output;
 mod llm;
 pub mod mcp;
 mod oauth;
@@ -79,6 +80,7 @@ pub use work_items::{
     WorkItemListResponse, WorkItemResponse, WorkItemStatusDto, WorkPriorityDto, WorkSourceKindDto,
 };
 
+pub use live_output::{ProcessStreamDto, RUN_OUTPUT_EVENT, TaskOutputResponse};
 pub use oauth::OAuthAuthorizationResponse;
 pub use repo_url::{MAX_REPO_URL_BYTES, validate_base_commit_sha, validate_repo_url};
 pub use repositories::{

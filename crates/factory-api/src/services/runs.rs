@@ -6,8 +6,8 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, WorkflowId};
 use factory_core::mcp::MAX_MCP_SERVERS_PER_SET;
 use factory_core::model::{
-    ApprovalRequest, CreateRunRequest, IdempotentOutcome, RunEvent, RunSummary, RunWorkflowSource,
-    WorkflowRun, WorkflowTask,
+    ApprovalRequest, CreateRunRequest, IdempotentOutcome, LiveOutputChunk, RunEvent, RunSummary,
+    RunWorkflowSource, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{Clock, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunQueryStore};
 
@@ -197,6 +197,23 @@ impl RunService {
         Ok(self
             .runs
             .list_recent_events(auth, id, MAX_RECENT_EVENTS_QUERY)
+            .await?)
+    }
+
+    /// Live output of the run's steps with `seq > after_seq`.
+    ///
+    /// `404` for a run the tenant cannot see.
+    pub async fn output_after(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<LiveOutputChunk>, ApiError> {
+        self.get(auth, run_id).await?;
+        Ok(self
+            .runs
+            .list_task_output(auth, run_id, after_seq, limit)
             .await?)
     }
 

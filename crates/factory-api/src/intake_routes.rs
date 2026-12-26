@@ -8,7 +8,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::ApiState;
-use crate::handlers::{intake_rules, schedules, streams, work_items};
+use crate::handlers::{intake_rules, resource_streams, schedules, streams, work_items};
 use crate::openapi::ApiDoc;
 
 /// Builds the authenticated `/v1` intake router and its `OpenAPI` fragment.
@@ -39,6 +39,7 @@ pub(crate) fn router() -> (Router<ApiState>, utoipa::openapi::OpenApi) {
             schedules::create_schedule,
             schedules::list_schedules
         ))
+        .routes(routes!(resource_streams::stream_schedules))
         .routes(routes!(
             schedules::get_schedule,
             schedules::update_schedule,

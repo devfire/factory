@@ -2,12 +2,14 @@ mod commit;
 mod dispatch;
 mod failure_report;
 mod lease;
+mod live_output;
 mod llm_credentials;
 #[cfg(test)]
 mod loop_tests;
 mod mcp_credentials;
 mod outcome;
 mod output;
+mod sweeper;
 mod task_exec;
 #[cfg(test)]
 mod verify_fix_loop_tests;
@@ -16,6 +18,7 @@ pub use failure_report::MAX_FAILURE_EXCERPT_BYTES;
 pub use output::{MAX_INLINE_STDOUT_BYTES, MAX_INLINE_STRUCTURED_OUTPUT_BYTES};
 
 use crate::error::StoreError;
+use crate::events::{ChangeEvent, EventBus, next_wake};
 use crate::ids::WorkerId;
 use crate::model::RetryPolicy;
 use crate::ports::{
@@ -36,8 +39,13 @@ use tracing::{error, warn};
 pub struct WorkerConfig {
     pub worker_id: WorkerId,
     pub max_concurrent_tasks: NonZeroUsize,
+    /// Claim cadence of a worker without an event bus.
     pub poll_interval: Duration,
+    /// Sweep cadence of a worker without an event bus.
     pub sweep_interval: Duration,
+    /// With an event bus, the longest an idle worker waits for a
+    /// notification before claiming or sweeping anyway.
+    pub fallback_interval: Duration,
     pub lease_ttl: Duration,
     pub step_timeout: Duration,
     pub retry_policy: RetryPolicy,
@@ -58,6 +66,7 @@ impl WorkerConfig {
             max_concurrent_tasks: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
             poll_interval: Duration::from_millis(500),
             sweep_interval: Duration::from_secs(5),
+            fallback_interval: Duration::from_secs(30),
             lease_ttl: Duration::from_secs(60),
             step_timeout: Duration::from_secs(900),
             retry_policy: RetryPolicy::default(),
@@ -99,6 +108,8 @@ pub(super) struct WorkerDeps {
 /// Active-active task-claiming worker loop.
 pub struct Worker {
     deps: WorkerDeps,
+    /// Wakes claiming and sweeping; `None` falls back to fixed cadences.
+    events: Option<Arc<dyn EventBus>>,
 }
 
 impl Worker {
@@ -123,7 +134,16 @@ impl Worker {
                 skills: None,
                 repositories: None,
             },
+            events: None,
         }
+    }
+
+    /// Claims as soon as a task becomes ready and sweeps when something
+    /// falls due, instead of on fixed cadences.
+    #[must_use]
+    pub fn with_event_bus(mut self, events: Arc<dyn EventBus>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     /// Enables task-start MCP resolution/refresh (issue #106).
@@ -177,7 +197,7 @@ impl Worker {
         self
     }
 
-    /// Runs the polling & execution loop until `cancel` is triggered, then drains in-flight tasks.
+    /// Runs the claim & execution loop until `cancel` is triggered, then drains in-flight tasks.
     ///
     /// # Errors
     ///
@@ -189,35 +209,20 @@ impl Worker {
     pub async fn run_until_cancelled(&self, cancel: CancellationToken) -> Result<(), StoreError> {
         let semaphore = Arc::new(Semaphore::new(self.deps.config.max_concurrent_tasks.get()));
         let mut join_set: JoinSet<Result<(), StoreError>> = JoinSet::new();
-        // Maintenance sweeps run on an independent timer so they never starve
+        // Maintenance sweeps run in their own task so they never starve
         // when every concurrency permit is held by long-running tasks.
-        let sweep_interval = self
-            .deps
-            .config
-            .sweep_interval
-            .max(Duration::from_millis(10));
-        let sweep_store = Arc::clone(&self.deps.store);
-        let sweep_clock = Arc::clone(&self.deps.clock);
         let sweep_cancel = cancel.child_token();
-        let sweep_cancel_loop = sweep_cancel.clone();
-        // Exposed from the start, so the first failure shows as an increase.
-        let sweep_failures = metrics::counter!("factory_worker_sweep_failures_total");
-        sweep_failures.increment(0);
-        let mut sweep_handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(sweep_interval);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = sweep_cancel_loop.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if let Err(err) = sweep_store.sweep_maintenance(sweep_clock.now(), 50).await {
-                            sweep_failures.increment(1);
-                            warn!(error = %err, "maintenance sweep failed");
-                        }
-                    }
-                }
-            }
-        });
+        let mut sweep_handle = tokio::spawn(sweeper::run(
+            sweeper::Sweeper::new(&self.deps, self.events.as_deref()),
+            sweep_cancel.clone(),
+        ));
+        // Subscribed before the first claim, so no ready task falls between.
+        let mut changes = self.events.as_ref().map(|bus| bus.subscribe());
+        let idle = if changes.is_some() {
+            self.deps.config.fallback_interval
+        } else {
+            self.deps.config.poll_interval
+        };
         let mut consecutive_claim_failures: u32 = 0;
         let mut fatal_err: Option<StoreError> = None;
         // In-flight tasks are cancelled only after the drain deadline,
@@ -276,7 +281,8 @@ impl Worker {
                     drop(permit);
                     tokio::select! {
                         () = cancel.cancelled() => break,
-                        () = tokio::time::sleep(self.deps.config.poll_interval) => {}
+                        () = tokio::time::sleep(idle) => {}
+                        () = next_wake(changes.as_mut(), readies_task) => {}
                     }
                 }
                 Err(err) => {
@@ -415,6 +421,11 @@ fn record_task_join_error(join_err: &tokio::task::JoinError) {
     };
     metrics::counter!("factory_worker_tasks_total", "outcome" => outcome).increment(1);
     error!(error = %join_err, outcome, "isolated worker task join error");
+}
+
+/// Whether a change may have made a task claimable.
+fn readies_task(event: &ChangeEvent) -> bool {
+    matches!(event, ChangeEvent::TaskReady | ChangeEvent::Resync)
 }
 
 /// Joins every in-flight task, isolating panics/aborts per task and keeping

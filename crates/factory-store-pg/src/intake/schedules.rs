@@ -1,6 +1,8 @@
 //! PostgreSQL [`ScheduleStore`]: tenant-admin CRUD and the due scan. Firing
 //! lives in `schedule_fire`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
@@ -331,6 +333,19 @@ impl ScheduleStore for PgStore {
                 },
             )
             .collect())
+    }
+
+    async fn next_schedule_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, StoreError> {
+        // `GREATEST` ignores a `NULL` retry time.
+        let millis: Option<i64> = sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM MIN(GREATEST(next_fire_at, retry_at)) - $1) * 1000)::BIGINT \
+             FROM schedules WHERE enabled = true AND archived_at IS NULL",
+        )
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(crate::db::due_in(millis))
     }
 
     async fn fire_schedule(

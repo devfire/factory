@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::driver::{Call, world};
 use factory_api::client::{ClientError, FactoryClient, RunStreamMessage, SnapshotStream};
 use factory_api::client_intake::ListWorkItemsParams;
-use factory_api::dto::{RunStatusResponse, WorkItemStatusDto};
+use factory_api::dto::{ProcessStreamDto, RunStatusResponse, WorkItemStatusDto};
 use factory_api::services::stream::StreamHub;
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{AuthContext, TenantRole};
@@ -19,7 +19,7 @@ use factory_core::intake::{
     DispatchCandidate, DispatchOutcome, EnqueueOutcome, NewWorkItem, WorkItemCreator,
     WorkItemStore, WorkPriority, WorkSourceKind,
 };
-use factory_core::model::{CostUsd, LimitCeiling, RunStatus};
+use factory_core::model::{CostUsd, LimitCeiling, OutputChunk, ProcessStream, RunStatus};
 use factory_core::ports::{CompleteTaskTransition, LeaseFence, NextRunAction, RunWorkerStore};
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore};
 use factory_store_pg::PgEventBus;
@@ -224,6 +224,42 @@ async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
         )
         .await
         .unwrap();
+    let mut output = client
+        .stream_run_output(run_id.as_uuid(), None)
+        .await
+        .unwrap();
+    store
+        .append_attempt_output(
+            attempt.id,
+            claimed.task.id,
+            &worker,
+            claimed.task.lease_epoch,
+            &[OutputChunk {
+                stream: ProcessStream::Stderr,
+                content: "compiling".to_owned(),
+            }],
+            1024,
+        )
+        .await
+        .unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("live output while the step runs")
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.content, "compiling");
+    assert_eq!(chunk.stream, ProcessStreamDto::Stderr);
+    assert_eq!(chunk.task_id, claimed.task.id.as_uuid());
+    let refused = outsider
+        .stream_run_output(run_id.as_uuid(), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&refused, ClientError::Api { status, .. } if status.as_u16() == 404),
+        "{refused:?}"
+    );
+
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut wanted = vec!["AttemptStarted", "SpendRecorded"];
         while !wanted.is_empty() {
@@ -269,6 +305,13 @@ async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
     })
     .await;
 
+    // The finished run closes its output stream.
+    let end = tokio::time::timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("output stream end")
+        .unwrap();
+    assert_eq!(end, None);
+
     let unknown = client
         .stream_runs(Some(Uuid::new_v4()), None)
         .await
@@ -282,5 +325,40 @@ async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
     // Another tenant saw none of it.
     let leaked = tokio::time::timeout(Duration::from_millis(300), other.next()).await;
     assert!(leaked.is_err(), "{leaked:?}");
+    cancel.cancel();
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn resource_lists_follow_writes(pool: PgPool) {
+    let cancel = CancellationToken::new();
+    let bus = PgEventBus::connect(pool.clone(), cancel.clone())
+        .await
+        .unwrap();
+    let streams = StreamHub::new(bus, cancel.clone());
+    let w = world(pool.clone(), |state| state.streams = streams).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = w.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = FactoryClient::new(&base, SecretString::from(w.admin.clone())).unwrap();
+
+    let mut workflows = client.stream_workflows(None, None).await.unwrap();
+    until(&mut workflows, |list| list.workflows.is_empty()).await;
+    let mut schedules = client.stream_schedules(None, None).await.unwrap();
+    until(&mut schedules, |list| list.schedules.is_empty()).await;
+    client.stream_repositories(None).await.unwrap();
+    client.stream_forge_connections().await.unwrap();
+    client.stream_llm_providers().await.unwrap();
+    client.stream_mcp_servers().await.unwrap();
+    client.stream_skills().await.unwrap();
+
+    let mut create = Call::new(axum::http::Method::POST, "/v1/workflows", &w.admin);
+    create.body = Some(
+        json!({ "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml") })
+            .to_string(),
+    );
+    let (status, workflow) = create.send(&w.router).await;
+    assert_eq!(status, 201, "{workflow}");
+    until(&mut workflows, |list| list.workflows.len() == 1).await;
     cancel.cancel();
 }

@@ -456,8 +456,9 @@ impl PreparedHttpServer {
             Arc::clone(&self.clock) as Arc<dyn factory_core::ports::Clock>,
         );
         let cancel = self.cancel.clone();
+        let changes = self.event_bus.subscribe();
         loops.spawn(async move {
-            dispatcher.run_until_cancelled(cancel).await;
+            dispatcher.run_until_cancelled(changes, cancel).await;
         });
         let reporter = StatusReporter::new(
             Arc::clone(&self.store) as Arc<dyn factory_core::intake::StatusOutboxStore>,
@@ -476,8 +477,9 @@ impl PreparedHttpServer {
             Arc::clone(&self.clock) as Arc<dyn factory_core::ports::Clock>,
         );
         let cancel_sched = self.cancel.clone();
+        let changes = self.event_bus.subscribe();
         loops.spawn(async move {
-            scheduler.run_until_cancelled(cancel_sched).await;
+            scheduler.run_until_cancelled(changes, cancel_sched).await;
         });
         loops
     }
