@@ -1703,7 +1703,7 @@ body:has(dialog[open]) { overflow: hidden; }
 .llm-message-header span { color: var(--ink-faint); font-size: 10.5px; }
 .llm-text { margin-top: 8px; color: var(--ink-secondary); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .llm-thinking, .llm-tool, .llm-raw { margin-top: 8px; } .llm-thinking summary, .llm-tool summary, .llm-raw summary { cursor: pointer; color: var(--ink-muted); font-size: 12px; font-weight: 600; }
-.live-output:empty::before { content: "No live output."; opacity: .6; }
+.live-output:not(.is-unavailable):empty::before { content: "No live output."; opacity: .6; }
 .live-output .is-stderr { color: #ffb4a8; }
 .llm-thinking .llm-text { color: var(--ink-muted); font-size: 12px; } .llm-tool .json-block, .llm-raw .json-block { margin-top: 8px; }
 .llm-raw { padding-top: 8px; border-top: 1px solid var(--border); }

@@ -138,3 +138,40 @@ test('a form with a confirmation is sent only when it is accepted', async t => {
   await submit(true);
   assert.equal(await page.evaluate('window.prevented'), false);
 });
+
+const OUTPUT = `/ui/runs/${FIRST}/output`;
+const panel = "document.querySelector('[data-run-output]')";
+const failure = "document.querySelector('[data-output-error]')";
+
+test('live output stays where the reader scrolled to across a page refresh', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}#output`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await subscribed(server, OUTPUT);
+  const content = Array.from({ length: 50 }, (_, line) => `line ${line}\n`).join('');
+  server.send(OUTPUT, 'output', { seq: 1, stream: 'stdout', content });
+  await page.waitFor(`${panel}.textContent.includes('line 49')`);
+  await page.evaluate(`window.before = ${panel}; new Promise(done => {
+    ${panel}.addEventListener('scroll', () => done(), { once: true });
+    ${panel}.scrollTop = 30;
+  })`);
+
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor(`${panel} !== window.before && ${panel}.childElementCount === 1`);
+
+  assert.equal(await page.evaluate(`${panel}.scrollTop`), 30);
+});
+
+test('a refused output stream says so and can be retried', async t => {
+  const server = await startFixtureServer([run(FIRST, 'running')]);
+  t.after(() => server.close());
+  server.state.refuseOutput = true;
+  const page = await browser.newPage(`${server.url}/ui/runs/${FIRST}#output`);
+  t.after(() => page.close());
+  await page.waitFor(`!${failure}.hidden`);
+
+  server.state.refuseOutput = false;
+  await page.evaluate("document.querySelector('[data-output-retry]').click()");
+
+  await subscribed(server, OUTPUT);
+  await page.waitFor(`${failure}.hidden`);
+});

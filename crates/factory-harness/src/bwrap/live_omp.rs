@@ -15,6 +15,8 @@ const MAX_ARGS_CHARS: usize = 200;
 pub(super) struct OmpText {
     line: Vec<u8>,
     oversized: bool,
+    /// The last text shown did not end its line.
+    mid_line: bool,
     secrets: Vec<String>,
 }
 
@@ -23,6 +25,7 @@ impl OmpText {
         Self {
             line: Vec::new(),
             oversized: false,
+            mid_line: false,
             secrets: secrets.to_vec(),
         }
     }
@@ -53,10 +56,14 @@ impl OmpText {
 
     fn take_line(&mut self) -> Vec<u8> {
         let line = std::mem::take(&mut self.line);
-        match serde_json::from_slice::<Value>(&line) {
+        let text = match serde_json::from_slice::<Value>(&line) {
             Ok(event) if event.get("type").is_some() => self.describe(&event).into_bytes(),
             Ok(_) | Err(_) => line,
+        };
+        if let Some(&last) = text.last() {
+            self.mid_line = last != b'\n';
         }
+        text
     }
 
     fn describe(&self, event: &Value) -> String {
@@ -67,6 +74,9 @@ impl OmpText {
                 .unwrap_or_default()
                 .to_owned()
         };
+        // Ends an unfinished line of model text, whose own end may have been
+        // too long to read.
+        let lead = if self.mid_line { "\n" } else { "" };
         match field(event, "type").as_str() {
             "message_update" => {
                 let Some(update) = event.get("assistantMessageEvent") else {
@@ -89,16 +99,16 @@ impl OmpText {
                     .chars()
                     .take(MAX_ARGS_CHARS)
                     .collect();
-                format!("> {} {about}\n", field(event, "toolName"))
+                format!("{lead}> {} {about}\n", field(event, "toolName"))
             }
             "tool_execution_end" if event.get("isError") == Some(&Value::Bool(true)) => {
-                format!("> {} failed\n", field(event, "toolName"))
+                format!("{lead}> {} failed\n", field(event, "toolName"))
             }
             "message_end" => event
                 .get("message")
                 .map(|message| field(message, "errorMessage"))
                 .filter(|error| !error.is_empty())
-                .map(|error| format!("error: {error}\n"))
+                .map(|error| format!("{lead}error: {error}\n"))
                 .unwrap_or_default(),
             _ => String::new(),
         }
@@ -141,6 +151,18 @@ mod tests {
             read(stream, &[]),
             "Looking.\n> bash {\"command\":\"ls\"}\n> bash failed\nplain warning\n"
         );
+    }
+
+    #[test]
+    fn a_tool_line_starts_its_own_line_when_the_text_end_was_too_long() {
+        let stream = format!(
+            "{}\n{{\"type\":\"message_update\",\"assistantMessageEvent\":\
+             {{\"type\":\"text_end\",\"content\":\"{}\"}}}}\n{}\n",
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hi"}}"#,
+            "x".repeat(MAX_LINE_BYTES),
+            r#"{"type":"tool_execution_start","toolName":"bash","args":{}}"#,
+        );
+        assert_eq!(read(&stream, &[]), "Hi\n> bash {}\n");
     }
 
     #[test]

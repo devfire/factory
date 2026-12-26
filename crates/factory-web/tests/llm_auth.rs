@@ -194,6 +194,19 @@ async fn disconnecting_from_the_page_drops_the_connection(pool: PgPool) {
     )
     .await
     .unwrap();
+    // The page's live refetch must not list the installation again, which this
+    // forge would refuse to do.
+    let request = Request::get(format!(
+        "/ui/repositories?connection={}&live=true",
+        connection.id
+    ))
+    .header(header::COOKIE, format!("factory_session={ADMIN_BROWSER}"))
+    .body(Body::empty())
+    .unwrap();
+    let (status, _, body) = send(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("live=true&amp;connection="), "{body}");
+    assert!(!body.contains("Register checked"), "{body}");
     let uri = format!("/ui/repositories/connections/{}/disconnect", connection.id);
 
     let (status, headers, _) = post_form(&router, &uri).await;

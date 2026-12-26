@@ -158,10 +158,27 @@ async fn output_is_fenced_bounded_announced_and_pruned(pool: PgPool) {
     let running = store.list_task_output(&auth, run_id, 0, 100).await.unwrap();
     assert_eq!(running.len(), 2);
 
-    sqlx::query("UPDATE task_attempts SET status = 'completed'")
+    // Retention counts from the end of the step, however old its output is.
+    sqlx::query("UPDATE task_attempts SET status = 'completed', finished_at = $1")
+        .bind(later)
         .execute(store.pool())
         .await
         .unwrap();
+    store.sweep_maintenance(later, 50).await.unwrap();
+    let recent = store.list_task_output(&auth, run_id, 0, 100).await.unwrap();
+    assert_eq!(recent.len(), 2);
+
+    // More than one batch goes in a single sweep.
+    sqlx::query(
+        "INSERT INTO task_output_chunks \
+             (run_id, seq, task_id, attempt_id, stream, content, end_offset, created_at) \
+         SELECT run_id, seq + n, task_id, attempt_id, stream, content, end_offset, created_at \
+         FROM task_output_chunks, generate_series(10, 1200) AS n WHERE seq = 3",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let later = later + chrono::Duration::hours(1);
     store.sweep_maintenance(later, 50).await.unwrap();
     let finished = store.list_task_output(&auth, run_id, 0, 100).await.unwrap();
     assert_eq!(finished, []);

@@ -52,6 +52,10 @@ struct RepositoriesTemplate {
 pub struct ListQuery {
     #[serde(default)]
     pub connection: Option<Uuid>,
+    /// Set by the page's live refetch, which swaps in only the registered and
+    /// connected lists and so must not list the installation again.
+    #[serde(default)]
+    pub live: bool,
 }
 
 /// `GET /ui/repositories` — registered repositories, connections, and the
@@ -89,7 +93,7 @@ pub async fn list_repositories(
         })
         .collect::<Vec<_>>();
     let (available, can_discover) = match (is_admin, query.connection) {
-        (true, Some(connection)) => {
+        (true, Some(connection)) if !query.live => {
             let available = state
                 .api
                 .repositories()

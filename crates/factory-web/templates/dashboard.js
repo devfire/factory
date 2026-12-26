@@ -822,7 +822,9 @@
   // is data, never markup: it is rendered as text nodes.
   const LIVE_OUTPUT_LIMIT = 256 * 1024;
   let outputSource = null;
-  let output = { runId: null, chunks: [], size: 0, seq: 0 };
+  const newOutput = runId => ({ runId, chunks: [], size: 0, seq: 0, top: 0, follow: true, failed: false });
+  let output = newOutput(null);
+  const atOutputEnd = pre => pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
 
   function outputNode(chunk) {
     return element('span', chunk.stream === 'stderr' ? 'is-stderr' : '', chunk.content);
@@ -840,18 +842,35 @@
     if (output.runId !== runId) {
       outputSource?.close();
       outputSource = null;
-      output = { runId, chunks: [], size: 0, seq: 0 };
+      output = newOutput(runId);
     }
-    // A swapped-in page starts with an empty panel.
-    if (pre.childElementCount !== output.chunks.length) {
-      pre.replaceChildren(...output.chunks.map(outputNode));
-      pre.scrollTop = pre.scrollHeight;
-    }
-    if (outputSource && outputSource.readyState !== EventSource.CLOSED) return;
-    if (output.done) return;
     const target = output;
+    // A swapped-in page starts with an empty panel. It is returned to where
+    // the reader was, or to the end if that is where they were.
+    if (pre.childElementCount !== target.chunks.length) {
+      pre.replaceChildren(...target.chunks.map(outputNode));
+      pre.scrollTop = target.follow ? pre.scrollHeight : target.top;
+    }
+    pre.onscroll = () => {
+      target.top = pre.scrollTop;
+      target.follow = atOutputEnd(pre);
+    };
+    showOutputFailure(target.failed);
+    if (outputSource && outputSource.readyState !== EventSource.CLOSED) return;
+    if (target.done) return;
     const source = new EventSource(`/ui/runs/${runId}/output?after_seq=${target.seq}`);
     outputSource = source;
+    source.onopen = () => {
+      target.failed = false;
+      showOutputFailure(false);
+    };
+    // CLOSED means the browser gave up, as on a refused stream; after other
+    // errors it reconnects by itself.
+    source.onerror = () => {
+      if (target !== output || source.readyState !== EventSource.CLOSED) return;
+      target.failed = true;
+      showOutputFailure(true);
+    };
     source.addEventListener('output', event => appendOutput(target, JSON.parse(event.data)));
     source.addEventListener('done', () => {
       target.done = true;
@@ -859,13 +878,24 @@
     });
   }
 
+  function showOutputFailure(failed) {
+    const root = drawer?.open ? drawer : document;
+    const notice = root.querySelector('[data-output-error]');
+    if (notice) notice.hidden = !failed;
+    root.querySelector('[data-run-output]')?.classList.toggle('is-unavailable', failed);
+  }
+
+  document.addEventListener('click', event => {
+    if (event.target.closest?.('[data-output-retry]')) syncOutput();
+  });
+
   function appendOutput(target, chunk) {
     if (target !== output || chunk.seq <= target.seq) return;
     target.seq = chunk.seq;
     target.chunks.push(chunk);
     target.size += chunk.content.length;
     const pre = (drawer?.open ? drawer : document).querySelector('[data-run-output]');
-    const atEnd = pre && pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+    const atEnd = pre && atOutputEnd(pre);
     pre?.append(outputNode(chunk));
     while (target.size > LIVE_OUTPUT_LIMIT && target.chunks.length > 1) {
       target.size -= target.chunks.shift().content.length;
@@ -976,7 +1006,7 @@
       try {
         while (stale) {
           stale = false;
-          const response = await fetch(location.pathname + location.search);
+          const response = await fetch(liveRegions[0].dataset.livePage ?? location.pathname + location.search);
           if (response.status === 401) {
             source.close();
             updateLiveIndicator('stopped');

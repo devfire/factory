@@ -97,19 +97,20 @@ async fn write_output(
     mut chunks: mpsc::Receiver<OutputChunk>,
 ) {
     while let Some(first) = chunks.recv().await {
-        let mut batch = vec![first];
+        let mut batch = Vec::new();
+        let mut dropped = push_bounded(&mut batch, first, keep_bytes);
         let coalesce = tokio::time::sleep(COALESCE);
         tokio::pin!(coalesce);
         loop {
             tokio::select! {
                 () = &mut coalesce => break,
                 next = chunks.recv() => match next {
-                    Some(chunk) => push_bounded(&mut batch, chunk, keep_bytes),
+                    Some(chunk) => dropped |= push_bounded(&mut batch, chunk, keep_bytes),
                     None => break,
                 }
             }
         }
-        let batch = split_bounded(batch, keep_bytes);
+        let batch = split_bounded(batch, keep_bytes, dropped);
         match store
             .append_attempt_output(
                 attempt_id,
@@ -130,26 +131,33 @@ async fn write_output(
 }
 
 /// Adds `chunk`, joining it to the previous one of the same stream, and drops
-/// the oldest output once the batch could not be kept anyway.
-fn push_bounded(batch: &mut Vec<OutputChunk>, chunk: OutputChunk, keep_bytes: usize) {
+/// the oldest output once the batch could not be kept anyway. Returns whether
+/// output was dropped.
+#[must_use]
+fn push_bounded(batch: &mut Vec<OutputChunk>, chunk: OutputChunk, keep_bytes: usize) -> bool {
     match batch.last_mut() {
         Some(last) if last.stream == chunk.stream => last.content.push_str(&chunk.content),
         _ => batch.push(chunk),
     }
     let mut total: usize = batch.iter().map(|c| c.content.len()).sum();
+    let mut dropped = false;
     while total > keep_bytes.saturating_mul(2) && batch.len() > 1 {
         total -= batch.remove(0).content.len();
+        dropped = true;
     }
     if let [only] = batch.as_mut_slice()
         && only.content.len() > keep_bytes.saturating_mul(2)
     {
         only.content = tail(&only.content, keep_bytes).to_owned();
+        dropped = true;
     }
+    dropped
 }
 
 /// Keeps the newest `keep_bytes` of the batch and cuts it into chunks of at
-/// most [`MAX_CHUNK_BYTES`], marking where output was left out.
-fn split_bounded(batch: Vec<OutputChunk>, keep_bytes: usize) -> Vec<OutputChunk> {
+/// most [`MAX_CHUNK_BYTES`], marking where output was left out, here or
+/// (`dropped`) while the batch was gathered.
+fn split_bounded(batch: Vec<OutputChunk>, keep_bytes: usize, dropped: bool) -> Vec<OutputChunk> {
     let mut remaining = keep_bytes;
     let mut newest_first = Vec::new();
     let mut truncated = false;
@@ -176,7 +184,9 @@ fn split_bounded(batch: Vec<OutputChunk>, keep_bytes: usize) -> Vec<OutputChunk>
         }
     }
     newest_first.reverse();
-    if truncated && let Some(oldest) = newest_first.first_mut() {
+    if (truncated || dropped)
+        && let Some(oldest) = newest_first.first_mut()
+    {
         oldest.content.insert_str(0, OUTPUT_SKIPPED_MARKER);
     }
     newest_first
@@ -207,10 +217,14 @@ mod tests {
     fn a_batch_keeps_the_newest_output_within_the_limit() {
         let mut batch = Vec::new();
         for content in ["aaaa", "bbbb"] {
-            push_bounded(&mut batch, chunk(ProcessStream::Stdout, content), 6);
+            assert!(!push_bounded(
+                &mut batch,
+                chunk(ProcessStream::Stdout, content),
+                6
+            ));
         }
-        push_bounded(&mut batch, chunk(ProcessStream::Stderr, "éé"), 6);
-        let kept = split_bounded(batch, 6);
+        let dropped = push_bounded(&mut batch, chunk(ProcessStream::Stderr, "éé"), 6);
+        let kept = split_bounded(batch, 6, dropped);
         assert_eq!(
             kept,
             vec![
@@ -221,9 +235,31 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_cut_to_exactly_the_limit_is_still_marked() {
+        for contents in [&["abcdefghijklm"][..], &["aaaaaaaaaaaa", "b"]] {
+            let mut batch = Vec::new();
+            let mut dropped = false;
+            for (index, content) in contents.iter().enumerate() {
+                let stream = if index == 0 {
+                    ProcessStream::Stdout
+                } else {
+                    ProcessStream::Stderr
+                };
+                dropped |= push_bounded(&mut batch, chunk(stream, content), 6);
+            }
+            let kept = split_bounded(batch, 6, dropped);
+            assert!(
+                kept.first()
+                    .is_some_and(|c| c.content.starts_with(OUTPUT_SKIPPED_MARKER)),
+                "{kept:?}"
+            );
+        }
+    }
+
+    #[test]
     fn large_output_is_cut_into_bounded_chunks_in_order() {
         let text = "x".repeat(MAX_CHUNK_BYTES) + "y";
-        let kept = split_bounded(vec![chunk(ProcessStream::Stdout, &text)], usize::MAX);
+        let kept = split_bounded(vec![chunk(ProcessStream::Stdout, &text)], usize::MAX, false);
         assert_eq!(kept.len(), 2);
         assert_eq!(
             kept.iter().map(|c| c.content.as_str()).collect::<String>(),

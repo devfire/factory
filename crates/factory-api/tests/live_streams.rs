@@ -11,7 +11,7 @@ use common::driver::{Call, world};
 use factory_api::client::{ClientError, FactoryClient, RunStreamMessage, SnapshotStream};
 use factory_api::client_intake::ListWorkItemsParams;
 use factory_api::dto::{ProcessStreamDto, RunStatusResponse, WorkItemStatusDto};
-use factory_api::services::stream::StreamHub;
+use factory_api::services::stream::{MAX_SSE_PER_SESSION, StreamHub};
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::{CommitSha, ExternalExecutionId, WorkerId, WorkflowId};
@@ -360,5 +360,49 @@ async fn resource_lists_follow_writes(pool: PgPool) {
     let (status, workflow) = create.send(&w.router).await;
     assert_eq!(status, 201, "{workflow}");
     until(&mut workflows, |list| list.workflows.len() == 1).await;
+    cancel.cancel();
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn streams_refuse_bad_parameters_and_exhausted_quotas(pool: PgPool) {
+    let cancel = CancellationToken::new();
+    let bus = PgEventBus::connect(pool.clone(), cancel.clone())
+        .await
+        .unwrap();
+    let streams = StreamHub::new(bus, cancel.clone());
+    let w = world(pool, |state| state.streams = streams).await;
+    let get = |uri: &str| Call::new(axum::http::Method::GET, uri, &w.admin);
+
+    for path in [
+        "/v1/workflows/events/stream?limit=0",
+        "/v1/workflows/events/stream?limit=201",
+        "/v1/schedules/events/stream?limit=0",
+        "/v1/repositories/events/stream?limit=501",
+    ] {
+        let (status, body) = get(path).send(&w.router).await;
+        assert_eq!(status, 422, "{path}: {body}");
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = w.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = FactoryClient::new(&base, SecretString::from(w.admin.clone())).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..MAX_SSE_PER_SESSION {
+        held.push(client.stream_skills().await.unwrap());
+    }
+    for path in [
+        "/v1/workflows/events/stream",
+        "/v1/schedules/events/stream",
+        "/v1/repositories/events/stream",
+        "/v1/forge/connections/events/stream",
+        "/v1/llm-providers/events/stream",
+        "/v1/mcp-servers/events/stream",
+        "/v1/skills/events/stream",
+    ] {
+        let (status, body) = get(path).send(&w.router).await;
+        assert_eq!(status, 503, "{path}: {body}");
+    }
     cancel.cancel();
 }

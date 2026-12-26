@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 
 const DASHBOARD_JS = new URL('../../templates/dashboard.js', import.meta.url);
-const CSP = "default-src 'none'; script-src 'self'; connect-src 'self'";
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'";
 
 const titleCase = word => word.charAt(0).toUpperCase() + word.slice(1);
 const pill = status =>
@@ -31,7 +31,7 @@ const pipeline = item =>
 <div data-wheel data-stage="Plan"><div class="wheel-row is-latest">Started</div></div></div>`;
 
 const layout = main => `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<script defer src="/ui/dashboard.js"></script></head><body><main>${main}</main>
+<link rel="stylesheet" href="/ui/fixture.css"><script defer src="/ui/dashboard.js"></script></head><body><main>${main}</main>
 <dialog id="artifactDialog"><h2 id="artifactTitle">Artifact</h2><div id="artifactBody"></div></dialog>
 </body></html>`;
 
@@ -53,8 +53,11 @@ const indexPage = runs => layout(`${liveIndicator}
 const runPage = item => layout(`<div id="workflow">${pipeline(item)}</div>
 <section id="details" data-run-id="${item.id}">
   <div class="detail-header">${liveIndicator}</div>
-  <nav class="detail-tabs"><a class="detail-tab" href="#plan">Plan</a></nav>
-  <div class="detail-body"><section id="plan">Plan</section></div>
+  <nav class="detail-tabs"><a class="detail-tab" href="#plan">Plan</a><a class="detail-tab" href="#output">Live output</a></nav>
+  <div class="detail-body"><section id="plan">Plan</section><section id="output">
+    <p data-output-error hidden>Live output is unavailable. <button type="button" data-output-retry>Retry</button></p>
+    <pre data-run-output></pre>
+  </section></div>
 </section>`);
 
 const repositoriesPage = layout(`<form method="post" action="/ui/repositories">
@@ -70,7 +73,7 @@ const repositoriesPage = layout(`<form method="post" action="/ui/repositories">
 export async function startFixtureServer(runs) {
   const script = await readFile(DASHBOARD_JS);
   const streams = new Map(); // SSE path -> set of open responses
-  const state = { runs, sessionExpired: false, failRunFetches: 0 };
+  const state = { runs, sessionExpired: false, failRunFetches: 0, refuseOutput: false };
 
   const server = createServer((request, response) => {
     const { pathname } = new URL(request.url, 'http://fixture');
@@ -79,10 +82,16 @@ export async function startFixtureServer(runs) {
       response.end(body);
     };
     if (pathname === '/ui/dashboard.js') return reply(200, 'text/javascript', script);
+    if (pathname === '/ui/fixture.css') {
+      return reply(200, 'text/css', '[data-run-output] { height: 40px; overflow: auto; }');
+    }
     if (state.sessionExpired) {
       return reply(401, 'text/html', '<!DOCTYPE html><div class="login-card">Sign in</div>');
     }
-    if (pathname.endsWith('/events')) {
+    if (pathname.endsWith('/output') && state.refuseOutput) {
+      return reply(503, 'text/plain', 'Too many open streams');
+    }
+    if (pathname.endsWith('/events') || pathname.endsWith('/output')) {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.write('retry: 50\n\n');
       const open = streams.get(pathname) ?? new Set();

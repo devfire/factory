@@ -15,6 +15,7 @@ mod llm_providers;
 mod maintenance;
 mod mapping;
 mod mcp_servers;
+mod prune;
 mod queries;
 mod queue_stats;
 mod repositories;

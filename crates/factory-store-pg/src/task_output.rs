@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{lock_fenced_task_tx, map_sqlx_err, notify_change_tx};
+use crate::prune::PRUNE_BATCH;
 
 /// How long a finished attempt's chunks stay for followers still reading.
 const FINISHED_OUTPUT_RETENTION: chrono::Duration = chrono::Duration::minutes(10);
@@ -131,30 +132,29 @@ impl PgStore {
         rows.iter().map(chunk_from_row).collect()
     }
 
-    /// Drops the chunks of attempts that finished a while ago.
-    pub(crate) async fn prune_task_output(
-        &self,
-        now: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<(), StoreError> {
+    /// Drops a batch of chunks of attempts that finished a while ago.
+    pub(crate) async fn prune_task_output(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
         let Some(cutoff) = now.checked_sub_signed(FINISHED_OUTPUT_RETENTION) else {
-            return Ok(());
+            return Ok(0);
         };
-        sqlx::query(
+        // A chunk is never newer than its attempt's end, so the `created_at`
+        // bound only lets the index skip recent rows.
+        let removed = sqlx::query(
             "DELETE FROM task_output_chunks \
              WHERE (run_id, seq) IN ( \
                  SELECT c.run_id, c.seq FROM task_output_chunks c \
                  JOIN task_attempts a ON a.id = c.attempt_id \
                  WHERE c.created_at <= $1 AND a.status <> 'running' \
+                   AND COALESCE(a.finished_at, c.created_at) <= $1 \
                  ORDER BY c.created_at ASC LIMIT $2 \
              )",
         )
         .bind(cutoff)
-        .bind(limit.clamp(1, 500))
+        .bind(PRUNE_BATCH)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(())
+        Ok(removed.rows_affected())
     }
 }
 

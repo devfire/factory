@@ -10,7 +10,7 @@
         </div>
       </header>
 
-      <div class="live-region" data-live="/ui/repositories/events">
+      <div class="live-region" data-live="/ui/repositories/events" data-live-page="/ui/repositories?live=true{% if let Some(connection) = selected_connection %}&amp;connection={{ connection }}{% endif %}">
       <section class="table-card" aria-label="Registered repositories">
         <div class="form-section-head">
           <div>
