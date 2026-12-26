@@ -44,6 +44,7 @@ impl HarnessRunner for VerifyFixHarness {
         req: HarnessRequest,
         _: Instant,
         _: CancellationToken,
+        _: crate::model::OutputSink,
     ) -> Result<TaskOutcome, HarnessError> {
         match req.command {
             HarnessCommand::Command { argv, .. }

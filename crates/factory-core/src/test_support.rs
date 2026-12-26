@@ -244,6 +244,11 @@ define_stub_trait! {
             now: DateTime<Utc>,
             batch_limit: u32,
         ) -> Result<SweepReport, StoreError>;
+
+        async fn next_maintenance_due(
+            &self,
+            now: DateTime<Utc>,
+        ) -> Result<Option<Duration>, StoreError>;
     }
 }
 

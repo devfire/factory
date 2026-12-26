@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json, read_bounded_file};
+use crate::client_cmds::{build_client, print_json, print_snapshots, read_bounded_file};
 
 /// Largest `SKILL.md` the API accepts.
 const MAX_SKILL_BYTES: usize = 131_072;
@@ -16,7 +16,11 @@ const MAX_SKILL_BYTES: usize = 131_072;
 #[derive(Debug, Subcommand)]
 pub(crate) enum SkillCommand {
     /// List the tenant's skills.
-    List,
+    List {
+        /// Keep running and print the list again each time it changes.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Show one skill.
     Get {
         /// Skill UUID or exact name.
@@ -72,7 +76,8 @@ async fn resolve_skill_id(client: &FactoryClient, target: &str) -> Result<Uuid> 
 pub(crate) async fn cmd_skill(api: &ApiClientArgs, command: SkillCommand) -> Result<()> {
     let client = build_client(api)?;
     match command {
-        SkillCommand::List => print_json(&client.list_skills().await?),
+        SkillCommand::List { watch: false } => print_json(&client.list_skills().await?),
+        SkillCommand::List { watch: true } => print_snapshots(client.stream_skills().await?).await,
         SkillCommand::Get { target } => {
             let id = resolve_skill_id(&client, &target).await?;
             print_json(&client.get_skill(id).await?)

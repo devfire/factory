@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::ApiClientArgs;
 use crate::client_cmds::{
-    build_client, print_json, read_bounded_workflow_file, resolve_idempotency_key,
+    build_client, print_json, print_snapshots, read_bounded_workflow_file, resolve_idempotency_key,
 };
 use crate::terminal::print_untrusted;
 
@@ -25,6 +25,9 @@ pub(crate) enum WorkflowCommand {
         /// Maximum workflows to return (1..=200).
         #[arg(long)]
         limit: Option<u32>,
+        /// Keep running and print the list again each time it changes.
+        #[arg(long)]
+        watch: bool,
     },
     /// Fetch a saved workflow by UUID or active name (optionally a specific revision).
     Get {
@@ -292,7 +295,22 @@ fn parse_mcp_binding(raw: &str) -> (&str, Option<Vec<String>>) {
 pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> Result<()> {
     let client = build_client(api)?;
     match sub {
-        WorkflowCommand::List { name, limit } => {
+        WorkflowCommand::List {
+            name,
+            limit,
+            watch: true,
+        } => {
+            let stream = client
+                .stream_workflows(name.as_deref(), limit)
+                .await
+                .context("failed to watch workflows")?;
+            print_snapshots(stream).await?;
+        }
+        WorkflowCommand::List {
+            name,
+            limit,
+            watch: false,
+        } => {
             let resp = client
                 .list_workflows(name.as_deref(), limit)
                 .await

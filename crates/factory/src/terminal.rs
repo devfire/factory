@@ -39,6 +39,17 @@ pub(crate) fn write_untrusted_bytes(bytes: &[u8]) -> std::io::Result<()> {
     stdout.flush()
 }
 
+/// [`write_untrusted_bytes`] for text bound for standard error.
+pub(crate) fn write_untrusted_stderr(text: &str) -> std::io::Result<()> {
+    let mut stderr = std::io::stderr();
+    if stderr.is_terminal() {
+        write!(stderr, "{}", escape_controls(text))?;
+    } else {
+        stderr.write_all(text.as_bytes())?;
+    }
+    stderr.flush()
+}
+
 /// Control characters can move the cursor, erase or set the clipboard; bidi
 /// controls make text display in a different order than it is stored.
 fn is_unsafe(c: char) -> bool {

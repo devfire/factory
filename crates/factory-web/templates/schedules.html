@@ -5,8 +5,12 @@
         <div class="page-title-group">
           <h1 class="page-title">Schedules</h1>
         </div>
+        <div class="topbar-actions">
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
+        </div>
       </header>
 
+      <div class="live-region" data-live="/ui/schedules/events">
       <section class="table-card" aria-label="Recurring schedules">
         <div class="table-wrap">
           <table>
@@ -43,6 +47,7 @@
           </table>
         </div>
       </section>
+      </div>
 
       {% if is_admin %}
       <section class="table-card" aria-label="New schedule">

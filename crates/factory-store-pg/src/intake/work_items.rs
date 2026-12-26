@@ -1,5 +1,7 @@
 //! PostgreSQL [`WorkItemStore`] implementation (CRUD, cancel, retry, dedup).
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
@@ -290,6 +292,18 @@ impl WorkItemStore for PgStore {
     ) -> Result<DispatchOutcome, StoreError> {
         self.dispatch_work_item_impl(candidate, base_commit_sha, now)
             .await
+    }
+
+    async fn next_dispatch_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, StoreError> {
+        let millis: Option<i64> = sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM MIN(next_dispatch_at) - $1) * 1000)::BIGINT \
+             FROM work_items WHERE status = 'queued' AND next_dispatch_at > $1",
+        )
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(crate::db::due_in(millis))
     }
 
     async fn defer_dispatch_retry(

@@ -14,6 +14,7 @@ pub mod llm_providers;
 pub mod mcp_oauth;
 pub mod mcp_servers;
 pub mod repositories;
+pub mod resource_streams;
 pub mod runs;
 pub mod schedules;
 pub mod skills;

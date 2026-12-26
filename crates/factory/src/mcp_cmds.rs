@@ -19,7 +19,7 @@ use factory_api::dto::{
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json};
+use crate::client_cmds::{build_client, print_json, print_snapshots};
 
 pub(crate) const ALL_TOOLS_NOTICE: &str =
     "All tools (includes any current and future tools exposed by this server)";
@@ -27,7 +27,11 @@ pub(crate) const ALL_TOOLS_NOTICE: &str =
 #[derive(Debug, Subcommand)]
 pub(crate) enum McpCommand {
     /// List tenant MCP servers (metadata only; never token material).
-    List,
+    List {
+        /// Keep running and print the list again each time it changes.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Fetch one MCP server by UUID or exact name.
     Get {
         /// MCP server UUID or exact name.
@@ -156,7 +160,14 @@ pub(crate) async fn resolve_mcp_server_id(client: &FactoryClient, target: &str) 
 pub(crate) async fn cmd_mcp(api: &ApiClientArgs, sub: McpCommand) -> Result<()> {
     let client = build_client(api)?;
     match sub {
-        McpCommand::List => {
+        McpCommand::List { watch: true } => {
+            let stream = client
+                .stream_mcp_servers()
+                .await
+                .context("failed to watch MCP servers")?;
+            print_snapshots(stream).await?;
+        }
+        McpCommand::List { watch: false } => {
             let resp = client
                 .list_mcp_servers(None)
                 .await

@@ -120,6 +120,8 @@ impl ForgeConnectApi for FakeForge {
     ) -> Result<CommitSha, ForgeError> {
         assert_eq!(grant.forge_repository_id, 1000);
         match reference {
+            // A lookup that never returns.
+            "stuck" | "heads/stuck" => std::future::pending().await,
             "revoked" => Err(ForgeError::AccessRevoked),
             "HEAD" | "main" | "heads/main" => Ok(CommitSha::parse(&"a".repeat(40)).unwrap()),
             _ => Err(ForgeError::RefNotFound),

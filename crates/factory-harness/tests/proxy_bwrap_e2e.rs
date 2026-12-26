@@ -195,6 +195,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             ),
             deadline,
             CancellationToken::new(),
+            factory_core::model::OutputSink::discard(),
         )
         .await
         .expect("sandboxed omp execution");
@@ -233,6 +234,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             ),
             deadline,
             CancellationToken::new(),
+            factory_core::model::OutputSink::discard(),
         )
         .await
         .expect("command execution");
@@ -295,6 +297,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             ),
             deadline,
             CancellationToken::new(),
+            factory_core::model::OutputSink::discard(),
         )
         .await
         .expect("loopback egress execution");
@@ -331,6 +334,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                 ),
                 deadline,
                 CancellationToken::new(),
+                factory_core::model::OutputSink::discard(),
             )
             .await
             .expect("denied egress execution");
@@ -376,6 +380,7 @@ async fn orphans_are_reaped_by_the_sandbox_init_not_the_bridge() {
             ),
             Instant::now() + Duration::from_secs(60),
             CancellationToken::new(),
+            factory_core::model::OutputSink::discard(),
         )
         .await
         .expect("command execution");
@@ -385,4 +390,41 @@ async fn orphans_are_reaped_by_the_sandbox_init_not_the_bridge() {
         outcome.stdout,
         "bridge=2 factory-netbrid init=bwrap\nreaped\n"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires bwrap on the host"]
+async fn command_output_is_delivered_while_the_step_runs() {
+    let runner = BubblewrapRunner::new(BubblewrapConfig {
+        bridge_bin: std::path::PathBuf::from(env!("CARGO_BIN_EXE_factory-netbridge")),
+        ..BubblewrapConfig::default()
+    });
+    let repo = make_repo();
+    let (sink, mut live) = factory_core::model::OutputSink::channel(64);
+    let command = HarnessCommand::Command {
+        argv: ["sh", "-c", "echo started; sleep 3; echo finished >&2"]
+            .map(str::to_owned)
+            .to_vec(),
+        env: std::collections::BTreeMap::new(),
+        max_output_bytes: test_output_limit(),
+    };
+    let execution = runner.execute(
+        request(repo.path(), command, NetworkAccess::Disabled),
+        Instant::now() + Duration::from_secs(60),
+        CancellationToken::new(),
+        sink,
+    );
+    tokio::pin!(execution);
+
+    let first = tokio::select! {
+        chunk = live.recv() => chunk.expect("live output"),
+        _ = &mut execution => panic!("the step ended before any live output"),
+    };
+    assert_eq!(first.content, "started\n");
+
+    let outcome = execution.await.expect("command execution");
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    let last = live.recv().await.expect("trailing output");
+    assert_eq!(last.stream, factory_core::model::ProcessStream::Stderr);
+    assert_eq!(last.content, "finished\n");
 }

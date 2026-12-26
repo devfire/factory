@@ -1,26 +1,36 @@
-# The "what"
+# Intro
 This is a readme written by a human, for other humans. If you are a machine, you don't need a readme anyway, you can read the [`.serena/`](.serena/) folder for the latest memories.
 
-But if you mean, "what is this project?", then this is an autonomous software factory implementation, built on workflows-as-code, running in sandboxed coding agents.
+# What this is
+You can think of this project as an Operating System for (semi)-autonomous coding at scale.
 
-All you need is a machine and postgres.
+As LLMs take on the ever greater share of software engineering tasks, a number of problems have emerged:
 
-# The "why"
-If you believe "coding is mostly solved for a large number of use cases", then this project is for you.
+1. AI tools are fragmented. Engineers run Claude Code, Codex, Kiro, orca, omp, t3, herdr, etc and everyone sets up their skills, MCPs, AGENT.md files individually, with little re-use.
+2. Costs are opaque. Token spend is up but where exactly all that money is going is largely unknown. Especially true for spend-to-feature cost allocation.
+3. Little to no insight into agentic dev work. Dozens of agents writing code, modifying existing code, spending tokens on various tasks, making assumptions and acting on them, with no observability or evals between releases or model changes.
+4. Security is unknown. Folks bring in random harnesses, download various MCP servers, and skills, setup long-lived credentials to external systems and paste all of that into the LLM chat. Whatever comes back from the internet is injected straight into the prompt with no filtering.
+5. Everyone is running the same inefficient playbook, manually. Create a story to work on, assign to engineer that sprint, clone a repo, do the work, test some stuff, push the code, open a PR, review the PR, fix the bugs, push again, review again, merge, deploy. Multiply by engineers, by stories. Meanwhile, the value delivered to customers is mostly the same.
 
-So, if coding can be largely automated, then how can we do this in a "proper", somewhat opinionated, structured, secure way?
+This project attempts to fix all of the above problems, at significant scale.
 
-This is an answer to that question.
+It centralizes coding harnesses, tracks LLM costs per feature developed, offers deep insights into the agentic SDLC, enforces security best practices at every step, and codifies the manual SDLC as a series of automated tasks.
 
-NOTE: there are a large number of use cases where a software factory does not make sense and that's ok! This is for all the other use cases.
+And all you need to run this factory is a VM and a postgres.
 
+# What this is NOT
+An attempt to replace Claude Code, codex, omp or any of the dozens of coding harnesses.
+
+Basically, if you are a solo dev, it is unlikely you need this. 
+
+Keep rocking your `codex` or `claude` or whatever the current harness hotness is!
 # Screenshots
-Everyone loves these.
+Don't have time to run `docker compose up`? No worries, screenshots are below.
 ## Main menu
 ![alt text](<images/Screenshot From 2026-12-23 21-45-35.png>)
-## Failed run
-A sample run that failed
-![failed_run](<images/Screenshot From 2026-12-23 21-42-23.png>)
+## Many runs
+A mix of success and failures
+![failed_run](<images/workflowrunsmulti.png>)
 ## Skills menu
 ![skills](<images/Screenshot From 2026-12-23 21-47-28.png>)
 ## LLM Providers
@@ -28,9 +38,9 @@ A sample run that failed
 ## Visual workflow designer
 ![alt text](<images/Screenshot From 2026-12-23 22-49-09.png>)
 ## New workflow run 
-![alt text](workflow_run.png)
+![alt text](images/workflow_run.png)
 ## Scheduled run 
-![alt text](schedules.png)
+![alt text](images/schedules.png)
 
 # The "how"
 Believe it or not, this wasn't built via, "Claude build me a software factory make no mistakes let me know when done thanks".
@@ -376,6 +386,7 @@ Every `/v1/*` resource can be driven from the CLI (after `factory login`):
 factory runs --limit 20                      # then: status, plan, approve, reject, events
 factory artifacts list <run_id>              # also: download <run_id> <artifact_id> -o file
 factory logs list <run_id> <task_id>         # also: download ... <log_id> --offset --limit
+factory logs follow <run_id>                 # output of running steps, as they write it
 factory workflow list                        # also: get, create, update, describe, delete,
                                              # revisions, convert, snapshot, set-llm, set-mcp
 factory skill list                           # also: get, create, update, delete, parse
@@ -400,7 +411,14 @@ per line, until the run finishes. It uses
 live views (8 per session, 32 per tenant, 128 in total), and end when the
 session ends.
 
-The run list and the backlog can be followed the same way. Each `snapshot` event
+`factory logs follow <run_id>` prints what a run's steps write while they work,
+from `GET /v1/runs/{run_id}/output/stream`; the run page shows the same under
+"Live output". For an agent step that is the model's text, the tools it runs and
+any errors. It is redacted like stored output, and only the newest part (at
+most 256 KiB per attempt, less if the step's output limit is smaller) is kept,
+until a few minutes after the step ends. A step's complete output is in its logs.
+
+Lists can be followed the same way. Each `snapshot` event
 carries the whole current state, so a reconnect needs no cursor:
 
 | CLI | Endpoint |
@@ -408,8 +426,17 @@ carries the whole current state, so a reconnect needs no cursor:
 | `factory runs --watch` | `GET /v1/runs/events/stream` |
 | `factory work-item watch` | `GET /v1/work-items/events/stream` |
 | `factory work-item watch <id>` | `GET /v1/work-items/{id}/events/stream` |
+| `factory workflow list --watch` | `GET /v1/workflows/events/stream` |
+| `factory schedule list --watch` | `GET /v1/schedules/events/stream` |
+| `factory repo list --watch` | `GET /v1/repositories/events/stream` |
+| `factory forge list --watch` | `GET /v1/forge/connections/events/stream` |
+| `factory llm list --watch` | `GET /v1/llm-providers/events/stream` |
+| `factory mcp list --watch` | `GET /v1/mcp-servers/events/stream` |
+| `factory skill list --watch` | `GET /v1/skills/events/stream` |
 
 Updates are driven by PostgreSQL notifications; nothing re-reads on a timer.
+Something that changes only with time, such as a provider credential expiring,
+shows at the next change or reload.
 
 # Changing the API
 

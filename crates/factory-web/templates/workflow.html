@@ -10,6 +10,7 @@
           </span>
         </div>
         <div class="topbar-actions">
+          {% if workflow_id.is_some() %}<span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>{% endif %}
           {% if let Some(id) = workflow_id %}
             {% if archived_at.is_none() %}
               {% if revision == latest_revision %}
@@ -39,6 +40,7 @@
       <section class="table-card"><div class="table-toolbar"><div class="detail-sub">{{ description }}</div></div></section>
       {% endif %}
 
+      {% if let Some(id) = workflow_id %}<div class="live-region" data-live="/ui/workflows/{{ id }}/events">{% endif %}
       <section class="kpi-grid" aria-label="Workflow summary">
         {% if let Some(rev) = revision %}
         <div class="kpi-card"><span class="kpi-label">Revision</span><span class="kpi-value font-mono">r{{ rev }}</span></div>
@@ -57,6 +59,7 @@
           <span class="kpi-value accent-teal">{{ runs.len() }}</span>
         </div>
       </section>
+      {% if workflow_id.is_some() %}</div>{% endif %}
 
       <section class="table-card" aria-label="Workflow definition">
         <div class="table-toolbar"><div class="detail-sub">SHA-256: <code class="font-mono">{{ sha256 }}</code></div></div>
@@ -253,6 +256,7 @@
         </div>
       </section>
 
+      {% if let Some(id) = workflow_id %}<div class="live-region" data-live="/ui/workflows/{{ id }}/events">{% endif %}
       <section class="table-card" aria-label="Runs using this workflow">
         <div class="table-wrap">
           <table>
@@ -281,6 +285,7 @@
           </table>
         </div>
       </section>
+      {% if workflow_id.is_some() %}</div>{% endif %}
 
       <section class="plan-box" aria-label="Workflow definition YAML">
         <h2 class="detail-title">Definition</h2>

@@ -15,12 +15,14 @@ mod llm_providers;
 mod maintenance;
 mod mapping;
 mod mcp_servers;
+mod prune;
 mod queries;
 mod queue_stats;
 mod repositories;
 mod runs;
 mod skills;
 mod spend;
+mod task_output;
 mod transitions;
 mod workflow_rows;
 mod workflows;
@@ -37,7 +39,7 @@ use factory_core::ids::{
 };
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ClaimedTask, CostUsd, CreateRunRequest, IdempotentOutcome,
-    RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
+    LiveOutputChunk, OutputChunk, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, RunControlStore,
@@ -144,6 +146,17 @@ impl RunControlStore for PgStore {
 
 #[async_trait]
 impl RunQueryStore for PgStore {
+    async fn list_task_output(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<LiveOutputChunk>, StoreError> {
+        self.list_task_output_impl(auth, run_id, after_seq, limit)
+            .await
+    }
+
     async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
         self.get_run_impl(auth, run_id).await
     }
@@ -339,6 +352,33 @@ impl RunWorkerStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         self.schedule_retry_fenced_impl(retry, now).await
+    }
+
+    async fn append_attempt_output(
+        &self,
+        attempt_id: AttemptId,
+        task_id: TaskId,
+        lease_owner: &WorkerId,
+        lease_epoch: LeaseEpoch,
+        chunks: &[OutputChunk],
+        keep_bytes: usize,
+    ) -> Result<(), StoreError> {
+        self.append_attempt_output_impl(
+            attempt_id,
+            task_id,
+            lease_owner,
+            lease_epoch,
+            chunks,
+            keep_bytes,
+        )
+        .await
+    }
+
+    async fn next_maintenance_due(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Duration>, StoreError> {
+        self.next_maintenance_due_impl(now).await
     }
 
     async fn sweep_maintenance(

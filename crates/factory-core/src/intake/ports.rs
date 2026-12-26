@@ -80,6 +80,11 @@ pub trait WorkItemStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<DispatchOutcome, StoreError>;
 
+    /// How long until the next deferred queued item becomes dispatchable.
+    /// Items already due are excluded: they wait for capacity, which is
+    /// announced as a change.
+    async fn next_dispatch_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, StoreError>;
+
     /// Records a transient dispatch failure and advances `next_dispatch_at`.
     async fn defer_dispatch_retry(
         &self,
@@ -159,6 +164,10 @@ pub trait StatusOutboxStore: Send + Sync + 'static {
         lease_ttl: Duration,
         limit: u32,
     ) -> Result<Vec<ClaimedOutboxItem>, StoreError>;
+
+    /// How long until a pending entry can next be claimed, on the database
+    /// clock: its retry time, or the expiry of another replica's claim.
+    async fn next_outbox_due(&self) -> Result<Option<Duration>, StoreError>;
 
     /// Marks the claimed generation delivered (and persists `status_comment_id`
     /// if returned, but only while `claim_token` still matches: a reporter

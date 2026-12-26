@@ -19,10 +19,11 @@
           </form>
           {% endif %}
           {% endfor %}
-          <a class="btn btn-ghost" href="/ui/llm-providers">Refresh</a>
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
         </div>
       </header>
 
+      <div class="live-region" data-live="/ui/llm-providers/events">
       <section class="kpi-grid" aria-label="Summary metrics">
         <div class="kpi-card">
           <span class="kpi-label">Connections</span>
@@ -92,4 +93,5 @@
           </table>
         </div>
       </section>
+      </div>
 {% endblock %}

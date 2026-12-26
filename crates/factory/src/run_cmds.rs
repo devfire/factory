@@ -2,12 +2,14 @@
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
+use factory_api::client::FactoryClient;
+use factory_api::dto::ProcessStreamDto;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
 use crate::client_cmds::{build_client, print_json, print_snapshots};
-use crate::terminal::write_untrusted_bytes;
+use crate::terminal::{write_untrusted_bytes, write_untrusted_stderr};
 use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Args)]
@@ -65,6 +67,8 @@ pub(crate) enum ArtifactCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum LogCommand {
+    /// Print the output of a run's steps while they work, until it finishes.
+    Follow { run_id: Uuid },
     /// List a task's logs (`factory status` shows the task ids).
     List { run_id: Uuid, task_id: Uuid },
     /// Download one log, or a byte range of it.
@@ -128,6 +132,7 @@ pub(crate) async fn cmd_artifacts(api: &ApiClientArgs, command: ArtifactCommand)
 pub(crate) async fn cmd_logs(api: &ApiClientArgs, command: LogCommand) -> Result<()> {
     let client = build_client(api)?;
     match command {
+        LogCommand::Follow { run_id } => follow_output(&client, run_id).await,
         LogCommand::List { run_id, task_id } => print_json(
             &client
                 .list_task_logs(run_id, task_id)
@@ -148,4 +153,24 @@ pub(crate) async fn cmd_logs(api: &ApiClientArgs, command: LogCommand) -> Result
                 .context("failed to download the task log")?,
         ),
     }
+}
+
+/// Writes each stream of the followed steps to the matching stream of this
+/// process.
+async fn follow_output(client: &FactoryClient, run_id: Uuid) -> Result<()> {
+    let mut stream = client
+        .stream_run_output(run_id, None)
+        .await
+        .context("failed to follow the run output")?;
+    while let Some(chunk) = stream.next().await.context("live output failed")? {
+        let written = match chunk.stream {
+            ProcessStreamDto::Stdout => write_untrusted_bytes(chunk.content.as_bytes()),
+            ProcessStreamDto::Stderr => write_untrusted_stderr(&chunk.content),
+        };
+        // A closed pipe, such as `| head`, ends the follow.
+        if written.is_err() {
+            break;
+        }
+    }
+    Ok(())
 }

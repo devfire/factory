@@ -1,3 +1,4 @@
+use super::live::LiveTap;
 use super::nul::{strip_nul, strip_nul_json};
 use super::outcome::with_grant_spend;
 use super::quota::{DiskQuotaDirs, next_check_delay, over_disk_quota, workspace_size};
@@ -9,7 +10,7 @@ use crate::omp::{
 use crate::path::{TailReadOutput, read_tail_async};
 use crate::proxy::{redact_json_value, redact_secrets};
 use factory_core::error::{HarnessError, HarnessErrorKind};
-use factory_core::model::{CostUsd, HarnessCommand, MAX_ARTIFACT_BYTES};
+use factory_core::model::{CostUsd, HarnessCommand, MAX_ARTIFACT_BYTES, OutputSink, ProcessStream};
 use tokio::io::AsyncRead;
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -138,6 +139,33 @@ pub(super) fn finish_captured_output(
     )
 }
 
+/// Drains the child's stdout and stderr, relaying both to `output` as they
+/// arrive.
+fn spawn_output_readers(
+    child: &mut tokio::process::Child,
+    max_bytes: usize,
+    stdout_mode: StdoutMode,
+    secrets: &[String],
+    output: &OutputSink,
+) -> (TailReaderTask, TailReaderTask) {
+    let tap = LiveTap::new(output, ProcessStream::Stdout, secrets);
+    let tap = match stdout_mode {
+        StdoutMode::OmpJsonStream => tap.decoding_omp(),
+        StdoutMode::Raw => tap,
+    };
+    let stdout = spawn_tail_reader(child.stdout.take(), max_bytes, stdout_mode, tap);
+    let stderr = spawn_tail_reader(
+        child.stderr.take(),
+        max_bytes,
+        StdoutMode::Raw,
+        LiveTap::new(output, ProcessStream::Stderr, secrets),
+    );
+    (stdout, stderr)
+}
+
+// Each argument is a distinct input of the one launch, and its steps
+// (spawn, drain, quota, parse) share the child's lifetime.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) async fn run_bwrap_and_capture(
     cmd: &mut Command,
     max_output_bytes: factory_core::model::OutputByteLimit,
@@ -146,6 +174,7 @@ pub(super) async fn run_bwrap_and_capture(
     deadline: Instant,
     cancel: CancellationToken,
     quota_dirs: DiskQuotaDirs<'_>,
+    output: &OutputSink,
 ) -> Result<CapturedOutput, HarnessError> {
     let workspace_dir = quota_dirs.workspace_dir;
     let out_dir = quota_dirs.out_dir;
@@ -179,9 +208,13 @@ pub(super) async fn run_bwrap_and_capture(
     let mut child = cmd
         .spawn()
         .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
-    let stdout_task = spawn_tail_reader(child.stdout.take(), max_output_bytes.get(), stdout_mode);
-    let stderr_task =
-        spawn_tail_reader(child.stderr.take(), max_output_bytes.get(), StdoutMode::Raw);
+    let (stdout_task, stderr_task) = spawn_output_readers(
+        &mut child,
+        max_output_bytes.get(),
+        stdout_mode,
+        &session.redaction_secrets,
+        output,
+    );
 
     // Proxy-observed spend is carried on every failure path too, so a
     // timed-out/cancelled attempt still debits the run. The snapshot is
@@ -264,6 +297,7 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
     handle: Option<R>,
     max_bytes: usize,
     mode: StdoutMode,
+    mut live: LiveTap,
 ) -> TailReaderTask {
     tokio::spawn(async move {
         let Some(r) = handle else {
@@ -281,9 +315,12 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
         };
         match mode {
             StdoutMode::Raw => {
-                let tail = read_tail_async(r, max_bytes, |_| {}).await.map_err(|e| {
-                    launch_err(format!("failed reading harness stream: {e}"), false)
-                })?;
+                let tail = read_tail_async(r, max_bytes, |chunk| live.push(chunk))
+                    .await
+                    .map_err(|e| {
+                        launch_err(format!("failed reading harness stream: {e}"), false)
+                    })?;
+                live.finish();
                 Ok(StreamCapture {
                     tail,
                     omp_summary: None,
@@ -291,11 +328,13 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
             }
             StdoutMode::OmpJsonStream => {
                 let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES.max(max_bytes));
-                let tail = read_tail_async(r, max_bytes, |chunk| parser.push(chunk))
-                    .await
-                    .map_err(|e| {
-                        launch_err(format!("failed reading harness stream: {e}"), false)
-                    })?;
+                let tail = read_tail_async(r, max_bytes, |chunk| {
+                    parser.push(chunk);
+                    live.push(chunk);
+                })
+                .await
+                .map_err(|e| launch_err(format!("failed reading harness stream: {e}"), false))?;
+                live.finish();
                 Ok(StreamCapture {
                     tail,
                     omp_summary: Some(parser.finish()),
@@ -347,6 +386,14 @@ pub(super) async fn kill_and_reap(child: &mut tokio::process::Child) {
 
 #[cfg(test)]
 mod tests {
+    fn no_tap() -> super::LiveTap {
+        super::LiveTap::new(
+            &factory_core::model::OutputSink::discard(),
+            factory_core::model::ProcessStream::Stdout,
+            &[],
+        )
+    }
+
     #[tokio::test]
     async fn unmeasurable_workspace_baseline_prevents_launch() {
         let root = tempfile::tempdir().unwrap();
@@ -376,6 +423,7 @@ mod tests {
                 workspace_dir: &workspace_dir,
                 out_dir: root.path(),
             },
+            &factory_core::model::OutputSink::discard(),
         )
         .await;
 
@@ -392,6 +440,7 @@ mod tests {
             Some(std::io::Cursor::new(b"hello".to_vec())),
             5,
             super::StdoutMode::Raw,
+            no_tap(),
         )
         .await
         .unwrap()
@@ -403,6 +452,7 @@ mod tests {
             Some(std::io::Cursor::new(b"hello!".to_vec())),
             5,
             super::StdoutMode::Raw,
+            no_tap(),
         )
         .await
         .unwrap()
@@ -437,6 +487,7 @@ mod tests {
             Some(std::io::Cursor::new(stream.as_bytes().to_vec())),
             128,
             super::StdoutMode::OmpJsonStream,
+            no_tap(),
         )
         .await
         .unwrap()

@@ -3,6 +3,8 @@ mod command;
 mod config;
 mod hardening;
 mod limits;
+mod live;
+mod live_omp;
 mod nul;
 mod outcome;
 mod providers;

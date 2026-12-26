@@ -2,22 +2,27 @@
 //! and `factory dev`). Resolves git refs outside any DB transaction, then
 //! dispatches atomically under `repositories (FOR NO KEY UPDATE)`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::dto::forge_git_ref;
 use factory_core::error::StoreError;
+use factory_core::events::{ChangeEvent, ChangeSubscription, ResourceKind, idle_delay, next_wake};
 use factory_core::forge::ForgeConnectApi;
+use factory_core::ids::WorkItemId;
 use factory_core::intake::{DispatchCandidate, DispatchOutcome, WorkItemStore};
 use factory_core::model::RetryPolicy;
 use factory_core::ports::Clock;
 use factory_core::repository::RepositoryStore;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{Id, JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Bounds how long a missed notification can delay a dispatch.
+const FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_IDLE: Duration = Duration::from_millis(500);
+const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const BATCH_LIMIT: u32 = 16;
 const MAX_CONCURRENT_DISPATCHES: usize = 4;
 const BASE_BACKOFF_SECS: u64 = 5;
@@ -30,6 +35,35 @@ const BACKOFF_POLICY: RetryPolicy = RetryPolicy {
     max_interval: Duration::from_secs(MAX_BACKOFF_SECS),
     backoff_multiplier: 2.0,
 };
+
+/// The dispatches in progress.
+#[derive(Default)]
+struct Dispatches {
+    tasks: JoinSet<()>,
+    running: Vec<(Id, WorkItemId)>,
+    /// Finished since the last change or timer. They are left alone until the
+    /// next one, so an item that stays listed is not dispatched in a loop.
+    tried: HashSet<WorkItemId>,
+}
+
+impl Dispatches {
+    fn is_running(&self, item: WorkItemId) -> bool {
+        self.running.iter().any(|&(_, running)| running == item)
+    }
+
+    fn finished(&mut self, joined: Result<(Id, ()), JoinError>) {
+        let task = match joined {
+            Ok((task, ())) => task,
+            Err(err) => {
+                error!(error = %err, "backlog dispatch task panicked");
+                err.id()
+            }
+        };
+        if let Some(at) = self.running.iter().position(|&(id, _)| id == task) {
+            self.tried.insert(self.running.swap_remove(at).1);
+        }
+    }
+}
 
 /// Dependencies for [`BacklogDispatcher`].
 #[derive(Clone)]
@@ -56,65 +90,78 @@ impl BacklogDispatcher {
         }
     }
 
-    /// Runs the dispatch loop until `cancel` triggers, then drains in-flight
-    /// dispatch tasks cleanly.
-    pub async fn run_until_cancelled(self, cancel: CancellationToken) {
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DISPATCHES));
-        let mut join_set: JoinSet<()> = JoinSet::new();
-        let mut ticker = tokio::time::interval(POLL_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
+    /// Runs the dispatch loop until `cancel` triggers, finishing the
+    /// dispatches in progress. Sleeps until `changes` reports new work or room
+    /// for it, a deferred item falls due, or a dispatch slot frees up.
+    pub async fn run_until_cancelled(
+        self,
+        mut changes: ChangeSubscription,
+        cancel: CancellationToken,
+    ) {
+        if self.forge.is_none() {
+            // Nothing can be dispatched without resolving refs.
+            cancel.cancelled().await;
+            return;
+        }
+        let mut dispatches = Dispatches::default();
+        let mut delay = self.start_dispatches(&mut dispatches).await;
         loop {
-            while let Some(joined) = join_set.try_join_next() {
-                if let Err(err) = joined {
-                    error!(error = %err, "backlog dispatch task panicked");
-                }
-            }
-
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
-                _ = ticker.tick() => {}
+                Some(joined) = dispatches.tasks.join_next_with_id() => dispatches.finished(joined),
+                () = tokio::time::sleep(delay) => dispatches.tried.clear(),
+                () = next_wake(Some(&mut changes), changes_backlog) => dispatches.tried.clear(),
             }
-
-            if self.forge.is_none() {
-                continue;
-            }
-            let candidates = match self
-                .work_items
-                .list_dispatch_candidates(self.clock.now(), BATCH_LIMIT)
-                .await
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    warn!(error = %err, "backlog candidate scan failed");
-                    continue;
-                }
-            };
-
-            for candidate in candidates {
-                let permit = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    res = Arc::clone(&semaphore).acquire_owned() => match res {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    }
-                };
-                let dispatcher = self.clone();
-                join_set.spawn(async move {
-                    let _permit = permit;
-                    dispatcher.dispatch_one(candidate).await;
-                });
-            }
+            delay = self.start_dispatches(&mut dispatches).await;
         }
-
-        while let Some(joined) = join_set.join_next().await {
-            if let Err(err) = joined {
-                error!(error = %err, "backlog dispatch task panicked during drain");
-            }
+        while let Some(joined) = dispatches.tasks.join_next_with_id().await {
+            dispatches.finished(joined);
         }
         info!("backlog dispatcher drained cleanly");
+    }
+
+    /// Fills the free dispatch slots, at most [`MAX_CONCURRENT_DISPATCHES`] in
+    /// all, and returns how long to sleep if nothing else happens. A slow
+    /// dispatch holds only its own slot.
+    async fn start_dispatches(&self, dispatches: &mut Dispatches) -> Duration {
+        if dispatches.tasks.len() >= MAX_CONCURRENT_DISPATCHES {
+            return FALLBACK_INTERVAL;
+        }
+        let candidates = match self
+            .work_items
+            .list_dispatch_candidates(self.clock.now(), BATCH_LIMIT)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                warn!(error = %err, "backlog candidate scan failed");
+                return ERROR_BACKOFF;
+            }
+        };
+
+        for candidate in candidates {
+            if dispatches.tasks.len() >= MAX_CONCURRENT_DISPATCHES {
+                break;
+            }
+            let item = candidate.work_item_id;
+            if dispatches.tried.contains(&item) || dispatches.is_running(item) {
+                continue;
+            }
+            let this = self.clone();
+            let task = dispatches
+                .tasks
+                .spawn(async move { this.dispatch_one(candidate).await });
+            dispatches.running.push((task.id(), item));
+        }
+
+        match self.work_items.next_dispatch_due(self.clock.now()).await {
+            Ok(due) => idle_delay(due, MIN_IDLE, FALLBACK_INTERVAL),
+            Err(err) => {
+                warn!(error = %err, "next dispatch lookup failed");
+                ERROR_BACKOFF
+            }
+        }
     }
 
     /// Processes a single candidate (also callable directly in tests).
@@ -245,4 +292,18 @@ impl BacklogDispatcher {
             warn!(work_item_id = %candidate.work_item_id, error = %err, "failed to mark dispatch permanent failure");
         }
     }
+}
+
+/// Whether a change may have queued work or made room for it.
+fn changes_backlog(event: &ChangeEvent) -> bool {
+    matches!(
+        event,
+        ChangeEvent::WorkItem { .. }
+            | ChangeEvent::CapacityFreed
+            | ChangeEvent::Resource {
+                resource: ResourceKind::Repository,
+                ..
+            }
+            | ChangeEvent::Resync
+    )
 }

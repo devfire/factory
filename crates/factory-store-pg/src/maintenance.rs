@@ -2,23 +2,14 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::identity::IdentityStore;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
-use factory_core::mcp::McpOAuthFlowStore as _;
 use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunStatus};
 use factory_core::ports::SweepReport;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{is_retryable_store_error, map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::db::{due_in, is_retryable_store_error, map_sqlx_err, push_event_tx, set_run_status_tx};
 use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow};
-
-/// Completed idempotency keys are replayable for this long, then pruned.
-const IDEMPOTENCY_COMPLETED_RETENTION: chrono::Duration = chrono::Duration::days(30);
-/// An `in_progress` claim this old never completed; prune it so the key frees up.
-const IDEMPOTENCY_ABANDONED_RETENTION: chrono::Duration = chrono::Duration::days(1);
-/// Recorded webhook deliveries are retained for 180 days before batched pruning.
-const WEBHOOK_DELIVERY_RETENTION: chrono::Duration = chrono::Duration::days(180);
 
 impl PgStore {
     pub(crate) async fn sweep_maintenance_impl(
@@ -35,106 +26,36 @@ impl PgStore {
             .await?;
         self.enforce_wall_clock_deadlines(now, limit, &mut report)
             .await?;
-        report.expired_sessions = self.purge_identity_transients(now, batch_limit).await?;
-        self.purge_expired_llm_auth_requests_impl(now, batch_limit)
-            .await?;
-        self.purge_expired_mcp_oauth_requests(now, batch_limit)
-            .await?;
-        report.pruned_idempotency_keys = self.prune_idempotency_keys(now, limit).await?;
-        self.prune_webhook_deliveries(now, limit).await?;
-        self.prune_schedule_firings(now, limit).await?;
-        report.pruned_skill_blobs = self.prune_skill_blobs(batch_limit).await?;
+        self.prune_expired(now, &mut report).await?;
 
         Ok(report)
     }
 
-    /// Step 5: prune `idempotency_keys` — completed keys past the replay
-    /// retention and abandoned `in_progress` claims (a committed claim is
-    /// only abandoned if its transaction never completed it; without
-    /// pruning it would block the key as `IdempotencyInProgress` forever).
-    /// Batched and bounded by `created_at`, mirroring the session purge.
-    async fn prune_idempotency_keys(
+    /// The earliest time any time-based sweep step has work. The predicates
+    /// mirror the steps of [`Self::sweep_maintenance_impl`]; `LEAST` skips
+    /// the `NULL` of a step with nothing scheduled.
+    pub(crate) async fn next_maintenance_due_impl(
         &self,
         now: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<u64, StoreError> {
-        // `checked_sub_signed` overflow: prune nothing rather than everything.
-        let Some(completed_before) = now.checked_sub_signed(IDEMPOTENCY_COMPLETED_RETENTION) else {
-            return Ok(0);
-        };
-        let Some(abandoned_before) = now.checked_sub_signed(IDEMPOTENCY_ABANDONED_RETENTION) else {
-            return Ok(0);
-        };
-        let clamped = limit.clamp(1, 500);
-        let res = sqlx::query(
-            "DELETE FROM idempotency_keys \
-             WHERE (scope, key) IN ( \
-                 SELECT scope, key FROM idempotency_keys \
-                 WHERE (state = 'completed' AND created_at <= $1) \
-                    OR (state = 'in_progress' AND created_at <= $2) \
-                 ORDER BY created_at ASC \
-                 LIMIT $3 \
-             )",
+    ) -> Result<Option<std::time::Duration>, StoreError> {
+        let millis: Option<i64> = sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM LEAST( \
+                 (SELECT MIN(lease_expires_at) - NOW() FROM workflow_tasks \
+                  WHERE status = 'running'), \
+                 (SELECT MIN(next_run_at) - $1 FROM workflow_tasks t \
+                  WHERE status = 'retry_scheduled' \
+                    AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
+                                AND r.status IN ('pending', 'running', 'waiting_approval'))), \
+                 (SELECT MIN(expires_at) - $1 FROM approval_requests WHERE status = 'pending'), \
+                 (SELECT MIN(wall_clock_deadline_at) - $1 FROM workflow_runs \
+                  WHERE status IN ('pending', 'running', 'waiting_approval')) \
+             )) * 1000)::BIGINT",
         )
-        .bind(completed_before)
-        .bind(abandoned_before)
-        .bind(clamped)
-        .execute(&self.pool)
+        .bind(now)
+        .fetch_one(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(res.rows_affected())
-    }
-
-    /// Prunes `schedule_firings` older than 30 days in bounded batches. A
-    /// schedule's `next_fire_at` only moves forward, so old rows guard nothing.
-    async fn prune_schedule_firings(
-        &self,
-        now: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<u64, StoreError> {
-        let Some(cutoff) = now.checked_sub_signed(chrono::TimeDelta::days(30)) else {
-            return Ok(0);
-        };
-        let res = sqlx::query(
-            "DELETE FROM schedule_firings \
-             WHERE (schedule_id, scheduled_for) IN ( \
-                 SELECT schedule_id, scheduled_for FROM schedule_firings \
-                 WHERE fired_at <= $1 ORDER BY fired_at ASC LIMIT $2 \
-             )",
-        )
-        .bind(cutoff)
-        .bind(limit.clamp(1, 500))
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(res.rows_affected())
-    }
-
-    /// Prunes `webhook_deliveries` older than 180 days in bounded batches.
-    async fn prune_webhook_deliveries(
-        &self,
-        now: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<u64, StoreError> {
-        let Some(cutoff) = now.checked_sub_signed(WEBHOOK_DELIVERY_RETENTION) else {
-            return Ok(0);
-        };
-        let clamped = limit.clamp(1, 500);
-        let res = sqlx::query(
-            "DELETE FROM webhook_deliveries \
-             WHERE (source_scope, delivery_id) IN ( \
-                 SELECT source_scope, delivery_id FROM webhook_deliveries \
-                 WHERE received_at <= $1 \
-                 ORDER BY received_at ASC \
-                 LIMIT $2 \
-             )",
-        )
-        .bind(cutoff)
-        .bind(clamped)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(res.rows_affected())
+        Ok(due_in(millis))
     }
 
     /// 1. Reclaim expired running leases (`SKIP LOCKED` across active-active replicas).

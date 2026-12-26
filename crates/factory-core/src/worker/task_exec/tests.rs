@@ -100,6 +100,7 @@ impl HarnessRunner for StubHarness {
         _: crate::model::HarnessRequest,
         _: Instant,
         _: CancellationToken,
+        _: crate::model::OutputSink,
     ) -> Result<crate::model::TaskOutcome, HarnessError> {
         unimplemented!()
     }

@@ -53,6 +53,18 @@ struct OutboxClaimRow {
 
 #[async_trait]
 impl StatusOutboxStore for PgStore {
+    async fn next_outbox_due(&self) -> Result<Option<Duration>, StoreError> {
+        let millis: Option<i64> = sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM \
+                 MIN(GREATEST(next_attempt_at, lease_expires_at)) - NOW()) * 1000)::BIGINT \
+             FROM intake_status_outbox WHERE status = 'pending'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(crate::db::due_in(millis))
+    }
+
     async fn claim_due_outbox(
         &self,
         lease_ttl: Duration,

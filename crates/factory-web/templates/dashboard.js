@@ -183,6 +183,8 @@
       panel.hidden = !current;
       if (current) count += panel.querySelectorAll('.step-visit').length;
     }
+    // Deferred: a drawer is opened just after its first section is chosen.
+    queueMicrotask(syncOutput);
     const step = root.querySelector('#step');
     if (step) step.hidden = !stage;
     const empty = root.querySelector('#stepEmpty');
@@ -814,6 +816,94 @@
     }
   }
 
+  // ---------- Live step output ----------
+  // `/ui/runs/{id}/output` streams what running steps write. It is followed
+  // only while its tab is showing, to spare the browser's connections. Output
+  // is data, never markup: it is rendered as text nodes.
+  const LIVE_OUTPUT_LIMIT = 256 * 1024;
+  let outputSource = null;
+  const newOutput = runId => ({ runId, chunks: [], size: 0, seq: 0, top: 0, follow: true, failed: false });
+  let output = newOutput(null);
+  const atOutputEnd = pre => pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+
+  function outputNode(chunk) {
+    return element('span', chunk.stream === 'stderr' ? 'is-stderr' : '', chunk.content);
+  }
+
+  function syncOutput() {
+    const root = drawer?.open ? drawer : document.getElementById('details');
+    const pre = root?.querySelector('[data-run-output]');
+    const runId = drawer?.open ? drawerRunId : root?.dataset.runId;
+    if (!pre || !runId || pre.closest('#output').hidden) {
+      outputSource?.close();
+      outputSource = null;
+      return;
+    }
+    if (output.runId !== runId) {
+      outputSource?.close();
+      outputSource = null;
+      output = newOutput(runId);
+    }
+    const target = output;
+    // A swapped-in page starts with an empty panel. It is returned to where
+    // the reader was, or to the end if that is where they were.
+    if (pre.childElementCount !== target.chunks.length) {
+      pre.replaceChildren(...target.chunks.map(outputNode));
+      pre.scrollTop = target.follow ? pre.scrollHeight : target.top;
+    }
+    pre.onscroll = () => {
+      target.top = pre.scrollTop;
+      target.follow = atOutputEnd(pre);
+    };
+    showOutputFailure(target.failed);
+    if (outputSource && outputSource.readyState !== EventSource.CLOSED) return;
+    if (target.done) return;
+    const source = new EventSource(`/ui/runs/${runId}/output?after_seq=${target.seq}`);
+    outputSource = source;
+    source.onopen = () => {
+      target.failed = false;
+      showOutputFailure(false);
+    };
+    // CLOSED means the browser gave up, as on a refused stream; after other
+    // errors it reconnects by itself.
+    source.onerror = () => {
+      if (target !== output || source.readyState !== EventSource.CLOSED) return;
+      target.failed = true;
+      showOutputFailure(true);
+    };
+    source.addEventListener('output', event => appendOutput(target, JSON.parse(event.data)));
+    source.addEventListener('done', () => {
+      target.done = true;
+      source.close();
+    });
+  }
+
+  function showOutputFailure(failed) {
+    const root = drawer?.open ? drawer : document;
+    const notice = root.querySelector('[data-output-error]');
+    if (notice) notice.hidden = !failed;
+    root.querySelector('[data-run-output]')?.classList.toggle('is-unavailable', failed);
+  }
+
+  document.addEventListener('click', event => {
+    if (event.target.closest?.('[data-output-retry]')) syncOutput();
+  });
+
+  function appendOutput(target, chunk) {
+    if (target !== output || chunk.seq <= target.seq) return;
+    target.seq = chunk.seq;
+    target.chunks.push(chunk);
+    target.size += chunk.content.length;
+    const pre = (drawer?.open ? drawer : document).querySelector('[data-run-output]');
+    const atEnd = pre && atOutputEnd(pre);
+    pre?.append(outputNode(chunk));
+    while (target.size > LIVE_OUTPUT_LIMIT && target.chunks.length > 1) {
+      target.size -= target.chunks.shift().content.length;
+      pre?.firstElementChild?.remove();
+    }
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
+  }
+
   // ---------- Workflows index live updates ----------
   // `/ui/workflows/events` pushes saved-workflow snapshots; rebuild the
   // table/KPIs from text nodes only (snapshot strings are data, never
@@ -882,25 +972,28 @@
   // ---------- Server-rendered live regions (backlog pages) ----------
   // The stream only says that something changed; the page refetches itself
   // and swaps the region, so markup and CSRF forms come from the server.
-  const liveRegion = document.querySelector('[data-live]');
-  if (liveRegion) {
-    const source = new EventSource(liveRegion.dataset.live);
+  // A page may mark several regions; the first one names the stream.
+  const liveRegions = document.querySelectorAll('[data-live]');
+  if (liveRegions.length) {
+    const source = new EventSource(liveRegions[0].dataset.live);
     let reading = false;
     let stale = false;
 
     const swap = page => {
-      const fresh = page.querySelector('[data-live]');
-      if (!fresh) return;
-      // A choice the user has not submitted yet survives the swap.
-      const picked = Array.from(liveRegion.querySelectorAll('select[name]'))
-        .filter(select => !select.selectedOptions[0]?.defaultSelected)
-        .map(select => [select.name, select.value]);
+      const fresh = page.querySelectorAll('[data-live]');
+      if (fresh.length !== liveRegions.length) return;
       const state = document.getElementById('liveStatus')?.dataset.state;
-      liveRegion.replaceChildren(...fresh.childNodes);
-      for (const [name, value] of picked) {
-        const select = liveRegion.querySelector(`select[name="${name}"]`);
-        if (select) select.value = value;
-      }
+      liveRegions.forEach((region, index) => {
+        // A choice the user has not submitted yet survives the swap.
+        const picked = Array.from(region.querySelectorAll('select[name]'))
+          .filter(select => !select.selectedOptions[0]?.defaultSelected)
+          .map(select => [select.name, select.value]);
+        region.replaceChildren(...fresh[index].childNodes);
+        for (const [name, value] of picked) {
+          const select = region.querySelector(`select[name="${name}"]`);
+          if (select) select.value = value;
+        }
+      });
       // The swap reset the indicator to its server-rendered state.
       if (state) updateLiveIndicator(state);
     };
@@ -913,7 +1006,7 @@
       try {
         while (stale) {
           stale = false;
-          const response = await fetch(location.pathname);
+          const response = await fetch(liveRegions[0].dataset.livePage ?? location.pathname + location.search);
           if (response.status === 401) {
             source.close();
             updateLiveIndicator('stopped');
@@ -1099,6 +1192,7 @@
     if (artifactDialog.open) artifactDialog.close();
     drawerRunId = null;
     drawer.replaceChildren();
+    queueMicrotask(syncOutput);
     watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
   });
   // Select one run at a time. A slower, earlier response must never replace a newer selection.

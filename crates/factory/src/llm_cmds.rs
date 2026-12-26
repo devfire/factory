@@ -7,7 +7,7 @@ use factory_api::dto::{EnrollLlmProviderRequest, PatchLlmProviderRequest};
 use factory_core::model::CostUsd;
 
 use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json};
+use crate::client_cmds::{build_client, print_json, print_snapshots};
 use crate::workflow_cmds::resolve_llm_provider_id;
 
 #[derive(Debug, Args)]
@@ -66,7 +66,11 @@ impl LlmChanges {
 #[derive(Debug, Subcommand)]
 pub(crate) enum LlmCommand {
     /// List connections (metadata only).
-    List,
+    List {
+        /// Keep running and print the list again each time it changes.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Show one connection.
     Get {
         /// Connection UUID, provider ref, kind or display name.
@@ -113,7 +117,10 @@ pub(crate) enum LlmCommand {
 pub(crate) async fn cmd_llm(api: &ApiClientArgs, command: LlmCommand) -> Result<()> {
     let client = build_client(api)?;
     match command {
-        LlmCommand::List => print_json(&client.list_llm_providers(None).await?),
+        LlmCommand::List { watch: false } => print_json(&client.list_llm_providers(None).await?),
+        LlmCommand::List { watch: true } => {
+            print_snapshots(client.stream_llm_providers().await?).await
+        }
         LlmCommand::Get { connection } => {
             let id = resolve_llm_provider_id(&client, &connection, false).await?;
             print_json(&client.get_llm_provider(id).await?)

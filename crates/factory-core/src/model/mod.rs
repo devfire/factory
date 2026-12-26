@@ -2,6 +2,7 @@ mod approval;
 mod cost;
 mod harness;
 mod limits;
+mod live_output;
 mod retry;
 mod run;
 mod status;
@@ -15,6 +16,10 @@ pub use harness::{
     TaskOutcome,
 };
 pub use limits::{LimitCeiling, RunLimits, RunLimitsBuilder};
+pub use live_output::{
+    LiveOutputChunk, MAX_LIVE_OUTPUT_BYTES, OUTPUT_SKIPPED_MARKER, OutputChunk, OutputSink,
+    ProcessStream,
+};
 pub use retry::RetryPolicy;
 pub use run::{
     ClaimedTask, CreateRunRequest, IdempotentOutcome, RunCreator, RunSummary, RunTarget,

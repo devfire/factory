@@ -31,6 +31,16 @@ pub enum SnapshotItem<T> {
     Retry(Duration),
 }
 
+impl<T> SnapshotItem<T> {
+    /// The same item with its snapshot converted by `f`.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> SnapshotItem<U> {
+        match self {
+            Self::Snapshot(snapshot) => SnapshotItem::Snapshot(f(snapshot)),
+            Self::Retry(delay) => SnapshotItem::Retry(delay),
+        }
+    }
+}
+
 /// The items of one snapshot stream.
 pub type SnapshotStream<T> = ReceiverStream<SnapshotItem<T>>;
 
@@ -100,7 +110,12 @@ impl ApiState {
             move |event| match event {
                 ChangeEvent::Run { tenant_id, .. } => *tenant_id == tenant,
                 ChangeEvent::Resync => true,
-                ChangeEvent::Workflow { .. } | ChangeEvent::WorkItem { .. } => false,
+                ChangeEvent::Workflow { .. }
+                | ChangeEvent::WorkItem { .. }
+                | ChangeEvent::Resource { .. }
+                | ChangeEvent::TaskReady
+                | ChangeEvent::CapacityFreed
+                | ChangeEvent::TaskOutput { .. } => false,
             },
             move || {
                 let (service, auth) = (service.clone(), auth.clone());
@@ -115,7 +130,7 @@ impl ApiState {
         .await
     }
 
-    async fn follow_snapshots<T, M, R, F>(
+    pub(crate) async fn follow_snapshots<T, M, R, F>(
         &self,
         auth: AuthContext,
         session: SessionRef,
@@ -154,7 +169,12 @@ fn matches_work_item(event: &ChangeEvent, tenant: uuid::Uuid, id: Option<WorkIte
             work_item_id,
         } => *tenant_id == tenant && id.is_none_or(|id| id == *work_item_id),
         ChangeEvent::Resync => true,
-        ChangeEvent::Run { .. } | ChangeEvent::Workflow { .. } => false,
+        ChangeEvent::Run { .. }
+        | ChangeEvent::Workflow { .. }
+        | ChangeEvent::Resource { .. }
+        | ChangeEvent::TaskReady
+        | ChangeEvent::CapacityFreed
+        | ChangeEvent::TaskOutput { .. } => false,
     }
 }
 

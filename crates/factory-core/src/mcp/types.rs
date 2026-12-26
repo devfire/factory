@@ -271,7 +271,7 @@ impl std::fmt::Debug for McpOAuthSecretBundle {
 }
 
 /// Internal MCP server row (includes ciphertext + fencing state).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct McpServerRecord {
     pub id: McpServerId,
     pub tenant_id: Uuid,

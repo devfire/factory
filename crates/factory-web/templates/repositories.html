@@ -5,8 +5,12 @@
         <div class="page-title-group">
           <h1 class="page-title">Repositories</h1>
         </div>
+        <div class="topbar-actions">
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
+        </div>
       </header>
 
+      <div class="live-region" data-live="/ui/repositories/events" data-live-page="/ui/repositories?live=true{% if let Some(connection) = selected_connection %}&amp;connection={{ connection }}{% endif %}">
       <section class="table-card" aria-label="Registered repositories">
         <div class="form-section-head">
           <div>
@@ -81,6 +85,7 @@
         </div>
       </section>
       {% endif %}
+      </div>
 
       {% if can_discover %}
       <section class="table-card" aria-label="Available repositories">

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json};
+use crate::client_cmds::{build_client, print_json, print_snapshots};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ForgeCommand {
@@ -21,7 +21,11 @@ pub(crate) enum ForgeCommand {
     /// and tenant.
     Connect,
     /// List connected installations.
-    List,
+    List {
+        /// Keep running and print the list again each time it changes.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Disconnect an installation and remove its repositories.
     Disconnect { connection_id: Uuid },
 }
@@ -132,6 +136,9 @@ pub(crate) enum RepoCommand {
         /// Pagination cursor from a previous page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
+        /// Keep running and print the list again each time it changes.
+        #[arg(long, conflicts_with = "cursor")]
+        watch: bool,
     },
     /// Show the commit a ref points at (needs permission to run against the
     /// repository).
@@ -161,7 +168,10 @@ pub(crate) async fn cmd_forge(api: &ApiClientArgs, command: ForgeCommand) -> Res
                 .await
                 .context("failed to start connecting")?,
         ),
-        ForgeCommand::List => print_json(&client.list_forge_connections().await?),
+        ForgeCommand::List { watch: false } => print_json(&client.list_forge_connections().await?),
+        ForgeCommand::List { watch: true } => {
+            print_snapshots(client.stream_forge_connections().await?).await
+        }
         ForgeCommand::Disconnect { connection_id } => {
             client.delete_forge_connection(connection_id).await?;
             Ok(())
@@ -220,9 +230,14 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
         RepoCommand::Available { connection } => {
             print_json(&client.list_available_repositories(connection).await?)
         }
-        RepoCommand::List { limit, cursor } => {
-            print_json(&client.list_repositories(limit, cursor.as_deref()).await?)
-        }
+        RepoCommand::List {
+            limit, watch: true, ..
+        } => print_snapshots(client.stream_repositories(limit).await?).await,
+        RepoCommand::List {
+            limit,
+            cursor,
+            watch: false,
+        } => print_json(&client.list_repositories(limit, cursor.as_deref()).await?),
         RepoCommand::Resolve {
             repository_id,
             git_ref,
