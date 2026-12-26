@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="brand" gradientUnits="userSpaceOnUse" x1="1" y1="1" x2="31" y2="31">
+      <stop offset="0%" stop-color="#5b7cff" />
+      <stop offset="100%" stop-color="#a855f7" />
+    </linearGradient>
+    <linearGradient id="gloss" gradientUnits="userSpaceOnUse" x1="0" y1="1" x2="0" y2="31">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.32" />
+      <stop offset="48%" stop-color="#ffffff" stop-opacity="0" />
+      <stop offset="68%" stop-color="#3b1b78" stop-opacity="0" />
+      <stop offset="100%" stop-color="#3b1b78" stop-opacity="0.28" />
+    </linearGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="0" y1="1" x2="0" y2="31">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.52" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.08" />
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="30" height="30" rx="8.5" fill="url(#brand)" />
+  <rect x="1" y="1" width="30" height="30" rx="8.5" fill="url(#gloss)" />
+  <rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="none" stroke="url(#rim)" stroke-width="1" />
+  <path d="M8.5 8.5h2.6a.6.6 0 0 1 .6.55l.45 5.7 5.75-3.45a.5.5 0 0 1 .75.43v3.02l5.6-3.45a.5.5 0 0 1 .75.43V22.8a1.2 1.2 0 0 1-1.2 1.2H8.2A1.2 1.2 0 0 1 7 22.8V14.75l.9-5.7a.6.6 0 0 1 .6-.55Z" fill="#ffffff" />
+  <rect x="9.875" y="18.375" width="2.75" height="2.75" rx="0.65" fill="url(#brand)" />
+  <rect x="14.625" y="18.375" width="2.75" height="2.75" rx="0.65" fill="url(#brand)" />
+  <rect x="19.375" y="18.375" width="2.75" height="2.75" rx="0.65" fill="url(#brand)" />
+  <path d="M21.25 5.75l.9 2.35 2.35.9-2.35.9-.9 2.35-.9-2.35L18 9l2.35-.9Z" fill="#63e6d2" />
+</svg>

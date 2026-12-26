@@ -357,3 +357,89 @@ async fn cross_origin_device_approve_posts_do_not_spend_rate_limit_budget() {
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_security_and_request_id(res.headers());
 }
+
+#[tokio::test]
+async fn favicon_is_served_unauthenticated_with_hardened_headers_and_linked() {
+    let (app, _api_state) = mounted_test_app(test_store(), Arc::new(FakeClock::new()));
+
+    let favicon = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/favicon.svg")
+                .header(header::HOST, "factory.internal")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(favicon.status(), StatusCode::OK);
+    assert_eq!(
+        favicon.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/svg+xml; charset=utf-8"
+    );
+    assert_eq!(
+        favicon.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-cache"
+    );
+    assert_eq!(
+        favicon.headers().get(&X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        favicon.headers().get(&CSP_HEADER).unwrap(),
+        "default-src 'none'; frame-ancestors 'none'"
+    );
+    let svg = axum::body::to_bytes(favicon.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let svg = String::from_utf8(svg.to_vec()).unwrap();
+    assert!(svg.starts_with("<svg "), "unexpected svg prefix: {svg:.60}");
+    assert!(svg.contains("</svg>"));
+
+    // Both strict and loopback CSP allow same-origin favicon images.
+    assert!(STRICT_UI_CSP.contains("img-src 'self'"));
+    assert!(loopback_csp(Some("8888")).contains("img-src 'self'"));
+
+    let expected_link = r#"<link rel="icon" type="image/svg+xml" href="/ui/favicon.svg" />"#;
+    let login = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui/login")
+                .header(header::HOST, "factory.internal")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let login_html = axum::body::to_bytes(login.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let login_html = String::from_utf8(login_html.to_vec()).unwrap();
+    assert!(login_html.contains(expected_link));
+
+    // Every standalone HTML layout links the same favicon.
+    for (name, template) in [
+        ("base.html", include_str!("../../templates/base.html")),
+        ("login.html", include_str!("../../templates/login.html")),
+        ("device.html", include_str!("../../templates/device.html")),
+        (
+            "device_approved.html",
+            include_str!("../../templates/device_approved.html"),
+        ),
+        (
+            "forge_connect.html",
+            include_str!("../../templates/forge_connect.html"),
+        ),
+        (
+            "authorize_handoff.html",
+            include_str!("../../templates/authorize_handoff.html"),
+        ),
+    ] {
+        assert!(
+            template.contains(expected_link),
+            "{name} is missing favicon link"
+        );
+    }
+}

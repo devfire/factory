@@ -25,7 +25,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::middleware::{
     css_asset, js_asset, login_rate_limit, red_metrics_middleware, security_headers_middleware,
-    with_capacity_limits, with_observability_and_security, with_observability_layers,
+    svg_asset, with_capacity_limits, with_observability_and_security, with_observability_layers,
     with_post_guards, with_skill_post_guards,
 };
 
@@ -221,6 +221,10 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     .ui_route(
                         "/ui/app.css",
                         css_asset(include_str!("../templates/app.css")),
+                    )
+                    .ui_route(
+                        "/ui/favicon.svg",
+                        svg_asset(include_str!("../templates/favicon.svg")),
                     )
                     .with_state(auth_state.clone())
                     .merge(oauth_routes)
