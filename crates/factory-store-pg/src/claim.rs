@@ -64,15 +64,27 @@ impl PgStore {
     ) -> Result<Attempt, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
+        // Fair across tenants: fewest running tasks first, then the tenant served
+        // least recently (which decides when a single slot frees up), then FIFO.
+        // Concurrent claims may read the same counts; the order self-corrects on
+        // the next claim.
         // Fetched untyped so the ids survive a row that fails to decode.
         let maybe_row = sqlx::query(
-            "SELECT * FROM workflow_tasks t \
-             WHERE status = 'ready' \
-               AND (quarantined_until IS NULL OR quarantined_until <= $1) \
-               AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
-                           AND r.status IN ('pending', 'running', 'waiting_approval')) \
-             ORDER BY created_at ASC, id ASC \
-             FOR UPDATE SKIP LOCKED \
+            "WITH busy AS ( \
+                 SELECT r.tenant_id, COUNT(*) AS running \
+                 FROM workflow_tasks t JOIN workflow_runs r ON r.id = t.run_id \
+                 WHERE t.status = 'running' \
+                 GROUP BY r.tenant_id \
+             ) \
+             SELECT t.* FROM workflow_tasks t \
+             JOIN workflow_runs r ON r.id = t.run_id \
+             LEFT JOIN busy b ON b.tenant_id = r.tenant_id \
+             LEFT JOIN tenant_claim_turns c ON c.tenant_id = r.tenant_id \
+             WHERE t.status = 'ready' \
+               AND (t.quarantined_until IS NULL OR t.quarantined_until <= $1) \
+               AND r.status IN ('pending', 'running', 'waiting_approval') \
+             ORDER BY COALESCE(b.running, 0), c.turn NULLS FIRST, t.created_at, t.id \
+             FOR UPDATE OF t SKIP LOCKED \
              LIMIT 1",
         )
         .bind(now)
@@ -248,6 +260,18 @@ async fn lease_row_tx(
         now,
     )
     .await?;
+
+    // Last write of the transaction: the tenant's row lock is held only until
+    // commit, and nothing is locked after it, so it cannot deadlock.
+    sqlx::query(
+        "INSERT INTO tenant_claim_turns (tenant_id, turn) \
+         VALUES ($1, nextval('tenant_claim_turn_seq')) \
+         ON CONFLICT (tenant_id) DO UPDATE SET turn = EXCLUDED.turn",
+    )
+    .bind(run.tenant_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
 
     Ok(ClaimedTask {
         tenant_id: run.tenant_id,

@@ -33,6 +33,10 @@ pub trait RunWorkerStore: Send + Sync + 'static {
     /// Atomically claims the next `Ready` task using `FOR UPDATE SKIP LOCKED`,
     /// incrementing `lease_epoch` and setting `lease_expires_at`. The expiry
     /// comes from the store's clock, never `now`, so worker skew cannot move it.
+    ///
+    /// Selection is fair across tenants: the one with the fewest running tasks
+    /// goes first, then the one served least recently, then the oldest task. A
+    /// newly backlogged tenant therefore gets one of the next slots to free up.
     async fn claim_next_task(
         &self,
         worker_id: &WorkerId,

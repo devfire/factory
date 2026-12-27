@@ -148,3 +148,51 @@ async fn pg_undecodable_oldest_task_is_quarantined_and_next_is_claimed(pool: PgP
     .unwrap();
     assert_eq!(events, 1);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_backlogged_tenant_does_not_starve_a_later_one(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let flood = common::test_auth(&store).await;
+    let mut late = flood.clone();
+    late.tenant_id = uuid::Uuid::new_v4();
+    late.tenant_slug = "late".to_owned();
+    sqlx::query(
+        "INSERT INTO tenants (id, kind, display_name, slug) \
+         SELECT $1, kind, 'late', 'late' FROM tenants WHERE id = $2",
+    )
+    .bind(late.tenant_id)
+    .bind(flood.tenant_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let request = request(RunLimits::default());
+    for (offset, auth) in (0..).zip([&flood, &flood, &flood, &late, &late]) {
+        let key = IdempotencyKey::parse(&format!("run-{offset}")).unwrap();
+        let created_at = now + chrono::Duration::seconds(offset);
+        store
+            .create_run_idempotent(auth, &key, &request, created_at)
+            .await
+            .unwrap();
+    }
+
+    let worker = WorkerId::parse("w1").unwrap();
+    let claim = || async {
+        store
+            .claim_next_task(&worker, Duration::from_secs(60), now)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(claim().await.tenant_id, flood.tenant_id);
+    let second = claim().await;
+    assert_eq!(second.tenant_id, late.tenant_id);
+    // It is the flooding tenant's turn, but it still occupies a slot.
+    sqlx::query("UPDATE workflow_tasks SET status = 'succeeded' WHERE id = $1")
+        .bind(second.task.id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(claim().await.tenant_id, late.tenant_id);
+}
