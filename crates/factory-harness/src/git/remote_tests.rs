@@ -2,7 +2,7 @@
 //! when git connects, and permitted connections go to the checked address.
 
 use super::*;
-use crate::git::{checkout_revision, publish_revision};
+use crate::git::{CheckoutPolicy, checkout_revision, publish_revision};
 use factory_core::egress::parse_egress_allowlist;
 use factory_core::ids::CommitSha;
 use std::collections::VecDeque;
@@ -97,9 +97,17 @@ async fn names_resolving_to_internal_addresses_are_refused_without_connecting() 
     for (i, ips) in answers.iter().enumerate() {
         for (j, url) in urls.iter().enumerate() {
             let dest = tmp.path().join(format!("{i}-{j}")).join("workspace");
-            let err = checkout_revision(url, &any_commit(), None, &dest, None, &guard("", ips))
-                .await
-                .unwrap_err();
+            let err = checkout_revision(
+                url,
+                &any_commit(),
+                None,
+                &dest,
+                None,
+                &guard("", ips),
+                &CheckoutPolicy::unbounded(),
+            )
+            .await
+            .unwrap_err();
             assert!(!err.is_retryable(), "{url} {ips:?}: {err}");
             assert!(
                 err.to_string().contains("non-public address"),
@@ -118,9 +126,17 @@ async fn publish_resolves_again_and_refuses_a_rebound_name() {
     let sha = source_repo(&src);
     let ws = tmp.path().join("workspace");
     let url = src.to_string_lossy().into_owned();
-    checkout_revision(&url, &sha, None, &ws, None, &RemoteGuard::default())
-        .await
-        .unwrap();
+    checkout_revision(
+        &url,
+        &sha,
+        None,
+        &ws,
+        None,
+        &RemoteGuard::default(),
+        &CheckoutPolicy::unbounded(),
+    )
+    .await
+    .unwrap();
 
     for remote in ["https://forge.test/o/r.git", "git@forge.test:o/r.git"] {
         let err = publish_revision(
@@ -213,6 +229,7 @@ async fn http_connects_to_the_checked_address() {
         &ws,
         None,
         &guard,
+        &CheckoutPolicy::unbounded(),
     )
     .await
     .unwrap();
@@ -245,6 +262,7 @@ async fn ssh_connects_to_the_checked_address() {
         &tmp.path().join("workspace"),
         None,
         &guard,
+        &CheckoutPolicy::unbounded(),
     )
     .await
     .unwrap_err();

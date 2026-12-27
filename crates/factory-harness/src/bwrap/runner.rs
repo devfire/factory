@@ -8,7 +8,7 @@ use super::quota::DiskQuotaDirs;
 use super::repo_token::with_repository_token;
 use super::{launch_err, memfd, ws_err};
 use crate::forge::GitAuth;
-use crate::git::{self, RemoteGuard};
+use crate::git::{self, CheckoutPolicy, MirrorSource, RemoteGuard};
 use crate::path::write_input_file;
 use crate::proxy::{CredentialProxy, Provider};
 use async_trait::async_trait;
@@ -245,6 +245,14 @@ impl BubblewrapRunner {
                     out_dir,
                     auth.as_ref(),
                     &self.config.remote_guard,
+                    &CheckoutPolicy {
+                        deadline,
+                        max_bytes: self.config.max_checkout_bytes,
+                        mirror: self.config.mirror_dir.as_deref().map(|root| MirrorSource {
+                            root,
+                            tenant: req.tenant_id,
+                        }),
+                    },
                 )
                 .await
             },
@@ -309,6 +317,7 @@ async fn prepare_sandbox_dirs_and_checkout(
     out_dir: &Path,
     git_auth: Option<&GitAuth>,
     remote_guard: &RemoteGuard,
+    policy: &CheckoutPolicy<'_>,
 ) -> Result<(), HarnessError> {
     // Directory creation + input-file writes are blocking FS I/O: run them
     // on the blocking pool, not a Tokio worker.
@@ -331,6 +340,7 @@ async fn prepare_sandbox_dirs_and_checkout(
         workspace_dir,
         git_auth,
         remote_guard,
+        policy,
     )
     .await?;
     if !req.input_files.is_empty() {
@@ -428,6 +438,7 @@ mod tests {
         let req = HarnessRequest {
             run_id,
             task_id: factory_core::ids::TaskId::new(),
+            tenant_id: uuid::Uuid::nil(),
             external_id: factory_core::ids::ExternalExecutionId::parse("publish-test").unwrap(),
             repo_url: src.to_string_lossy().into_owned(),
             repository: None,

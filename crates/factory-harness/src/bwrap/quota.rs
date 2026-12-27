@@ -32,7 +32,7 @@ fn vanished(error: &io::Error) -> bool {
 /// # Errors
 ///
 /// Any other I/O error: the size of the tree is then unknown.
-fn dir_size_capped(root: &Path, cap: u64) -> io::Result<u64> {
+pub(crate) fn dir_size_capped(root: &Path, cap: u64) -> io::Result<u64> {
     let mut total: u64 = 0;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -80,7 +80,7 @@ pub(super) async fn workspace_size(workspace_dir: &Path) -> io::Result<u64> {
 /// Pause before the next quota check. A check walks both trees, so the pause
 /// grows with the last walk to keep the watchdog mostly idle on large
 /// repositories; the upper bound limits how long growth goes unnoticed.
-pub(super) fn next_check_delay(last_check: Duration) -> Duration {
+pub(crate) fn next_check_delay(last_check: Duration) -> Duration {
     last_check.saturating_mul(4).clamp(
         SANDBOX_QUOTA_CHECK_INTERVAL,
         SANDBOX_QUOTA_CHECK_INTERVAL_MAX,

@@ -193,6 +193,15 @@ pub(crate) struct WorkerArgs {
     /// `$HOME/.cargo` is never used.
     #[arg(long, env = "FACTORY_TOOLCHAIN_DIR")]
     pub toolchain_dir: Option<PathBuf>,
+    /// Host-only directory of per-tenant repository mirrors that task
+    /// checkouts are cloned from, or `FACTORY_GIT_MIRROR_DIR`. Defaults to
+    /// `$HOME/.cache/factory/git-mirrors`.
+    #[arg(long, env = "FACTORY_GIT_MIRROR_DIR")]
+    pub git_mirror_dir: Option<PathBuf>,
+    /// Largest repository a task may check out, in bytes (or
+    /// `FACTORY_MAX_CHECKOUT_BYTES`; default 10 GiB).
+    #[arg(long, env = "FACTORY_MAX_CHECKOUT_BYTES")]
+    pub max_checkout_bytes: Option<NonZeroU64>,
     /// Comma-separated extra egress endpoints (host[:port], `*.suffix`
     /// wildcards allowed) sandboxed tasks may reach through the credential
     /// proxy, e.g. MCP server endpoints (or `FACTORY_EGRESS_ALLOWLIST`).

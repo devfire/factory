@@ -120,6 +120,7 @@ fn omp_request(skills: Option<Vec<String>>) -> crate::model::HarnessRequest {
     crate::model::HarnessRequest {
         run_id: crate::ids::RunId::new(),
         task_id: TaskId::new(),
+        tenant_id: uuid::Uuid::nil(),
         external_id: ExternalExecutionId::fresh(),
         repo_url: "https://example.com/repo.git".to_owned(),
         repository: None,

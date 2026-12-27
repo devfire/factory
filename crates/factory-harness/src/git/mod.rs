@@ -1,4 +1,5 @@
 mod askpass;
+mod mirror;
 mod nested;
 mod redact;
 mod remote;
@@ -12,6 +13,7 @@ use askpass::apply_askpass;
 use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::forge::CommitAuthor;
 use factory_core::ids::CommitSha;
+pub use mirror::{CheckoutPolicy, MirrorSource};
 use nested::assert_no_nested_repository;
 use redact::{git_config_has_credentialed_remote, git_stderr, url_embeds_credentials};
 pub use remote::{HostResolver, RemoteGuard, SystemResolver};
@@ -20,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::time::Instant;
 use transport::{is_transient, push_reconciled, run_git_retrying};
 
 fn ws_err(message: impl Into<String>, retryable: bool) -> HarnessError {
@@ -38,7 +41,12 @@ fn ws_err(message: impl Into<String>, retryable: bool) -> HarnessError {
 /// is off by default (`file` transport, no ssh) and granted per invocation
 /// by [`remote`] after the destination address has been checked.
 const GIT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Bound on a git command outside a checkout (publish).
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+tokio::task_local! {
+    /// Set for the duration of a checkout; replaces [`GIT_TIMEOUT`].
+    static CHECKOUT_DEADLINE: Instant;
+}
 const MAX_GIT_OUTPUT: usize = 4 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const GIT_ISOLATION: &[&str] = &[
@@ -122,14 +130,15 @@ fn unreadable_git_config() -> HarnessError {
     )
 }
 
-/// Clones `repo_url` into `dest` and checks out exactly `commit`.
-/// `fetch_ref` only brings objects in: a ref that has moved cannot change
-/// what is checked out, and a commit that is gone fails closed.
+/// Clones `repo_url` (through its mirror, when `policy` has one) into `dest`
+/// and checks out exactly `commit`. `fetch_ref` only brings objects in: a
+/// ref that has moved cannot change what is checked out, and a commit that is
+/// neither cached nor served fails closed.
 ///
 /// # Errors
 ///
 /// `WorkspaceFailed` on `-`-prefixed/credentialed args, a `repo_url` host
-/// that `guard` refuses, or git failure.
+/// that `guard` refuses, a checkout over `policy.max_bytes`, or git failure.
 pub async fn checkout_revision(
     repo_url: &str,
     commit: &CommitSha,
@@ -137,6 +146,7 @@ pub async fn checkout_revision(
     dest: &Path,
     auth: Option<&GitAuth>,
     guard: &RemoteGuard,
+    policy: &CheckoutPolicy<'_>,
 ) -> Result<(), HarnessError> {
     if url_embeds_credentials(repo_url) {
         return Err(ws_err("repo_url must not embed credentials", false));
@@ -150,23 +160,48 @@ pub async fn checkout_revision(
 
     let remote = Remote::parse(repo_url, auth, guard)?;
 
+    CHECKOUT_DEADLINE
+        .scope(policy.deadline, async {
+            let mirror = match policy.mirror {
+                Some(source) => Some(mirror::refresh(source, &remote, policy.max_bytes).await?),
+                None => None,
+            };
+            let trees = [dest.to_path_buf(), host_git_dir(dest)];
+            let checkout = clone_and_checkout(&remote, mirror.as_ref(), commit, fetch_ref, dest);
+            mirror::capped(&trees, policy.max_bytes, checkout).await
+        })
+        .await
+}
+
+async fn clone_and_checkout(
+    remote: &Remote<'_>,
+    mirror: Option<&mirror::Mirror>,
+    commit: &CommitSha,
+    fetch_ref: Option<&str>,
+    dest: &Path,
+) -> Result<(), HarnessError> {
     let git_dir_arg = format!(
         "--separate-git-dir={}",
         host_git_dir(dest).to_string_lossy()
     );
-    run_git_retrying(
-        None,
-        &[
-            "clone",
-            "--quiet",
-            &git_dir_arg,
-            "--",
-            remote.url(),
-            &dest.to_string_lossy(),
-        ],
-        &remote,
-    )
-    .await?;
+    let source = mirror.map_or_else(
+        || remote.url().into(),
+        |mirror| mirror.path.to_string_lossy(),
+    );
+    let dest_arg = dest.to_string_lossy();
+    let clone = [
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        &git_dir_arg,
+        "--",
+        &source,
+        &dest_arg,
+    ];
+    match mirror {
+        Some(_) => run_git(None, &clone).await?,
+        None => run_git_retrying(None, &clone, remote).await?,
+    };
     // Prove host clone config is credential-free pre-bind-mount.
     assert_no_credentialed_remote(dest).await?;
 
@@ -186,7 +221,7 @@ pub async fn checkout_revision(
         run_git_retrying(
             Some(dest),
             &["fetch", "--quiet", remote.url(), "--", wanted],
-            &remote,
+            remote,
         )
         .await?;
     }
@@ -334,7 +369,10 @@ async fn attempt_git(
         let status = child.wait().await.map_err(spawn_err)?;
         Ok::<_, HarnessError>((status, out, err))
     };
-    let (status, out, err) = tokio::time::timeout(GIT_TIMEOUT, collected)
+    let limit = CHECKOUT_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(GIT_TIMEOUT);
+    let (status, out, err) = tokio::time::timeout(limit, collected)
         .await
         .map_err(|_| fail("git timed out".to_owned(), true))??;
     if !status.success() {

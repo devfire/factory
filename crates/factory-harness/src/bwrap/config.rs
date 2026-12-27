@@ -6,6 +6,9 @@ use factory_core::forge::ForgeTaskApi;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Default [`BubblewrapConfig::max_checkout_bytes`].
+pub const DEFAULT_MAX_CHECKOUT_BYTES: u64 = 10 << 30;
+
 /// Configuration for the Bubblewrap (`bwrap`) sandbox harness.
 #[derive(Debug, Clone)]
 pub struct BubblewrapConfig {
@@ -48,6 +51,12 @@ pub struct BubblewrapConfig {
     /// discovered or mounted, so host credentials and other tenants'
     /// cached sources cannot leak into a sandbox.
     pub toolchain_dir: Option<PathBuf>,
+    /// Host-only directory of per-tenant repository mirrors that checkouts
+    /// are cloned from. `None` clones from the remote for every task. It
+    /// must never be inside anything bound into a sandbox.
+    pub mirror_dir: Option<PathBuf>,
+    /// Largest mirror, git directory or worktree a checkout may produce.
+    pub max_checkout_bytes: u64,
     /// Memory, process-count and CPU limits for each sandbox.
     pub resource_limits: SandboxLimits,
     /// Seccomp filter and nested user namespace lockdown for each sandbox.
@@ -73,6 +82,8 @@ impl Default for BubblewrapConfig {
             forge: None,
             remote_guard: RemoteGuard::default(),
             toolchain_dir: None,
+            mirror_dir: None,
+            max_checkout_bytes: DEFAULT_MAX_CHECKOUT_BYTES,
             resource_limits: SandboxLimits::default(),
             hardening: SandboxHardening::default(),
         }

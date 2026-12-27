@@ -1,5 +1,6 @@
 //! `factory worker`: task execution composition.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -162,6 +163,12 @@ pub(super) fn build_worker(
     }
     if let Some(bridge) = opts.bridge_bin {
         bwrap_cfg.bridge_bin = bridge;
+    }
+    bwrap_cfg.mirror_dir = opts.git_mirror_dir.or_else(|| {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/factory/git-mirrors"))
+    });
+    if let Some(max) = opts.max_checkout_bytes {
+        bwrap_cfg.max_checkout_bytes = max.get();
     }
     if let Some(toolchain_dir) = opts.toolchain_dir {
         bwrap_cfg.toolchain_dir = Some(toolchain_dir);

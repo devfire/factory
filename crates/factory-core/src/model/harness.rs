@@ -58,6 +58,8 @@ pub enum HarnessCommand {
 pub struct HarnessRequest {
     pub run_id: RunId,
     pub task_id: TaskId,
+    /// Owner of the run; scopes anything the worker caches between tasks.
+    pub tenant_id: uuid::Uuid,
     pub external_id: ExternalExecutionId,
     pub repo_url: String,
     /// Set for runs on a registered repository: the only source of forge

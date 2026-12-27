@@ -259,6 +259,7 @@ mod tests {
         let req = HarnessRequest {
             run_id: factory_core::ids::RunId::new(),
             task_id: factory_core::ids::TaskId::new(),
+            tenant_id: uuid::Uuid::nil(),
             external_id: factory_core::ids::ExternalExecutionId::parse("cancel-test").unwrap(),
             repo_url: "https://github.com/acme/app".to_owned(),
             repository: Some(RepositoryGrant {

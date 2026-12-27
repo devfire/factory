@@ -9,13 +9,13 @@ mod nul;
 mod outcome;
 mod providers;
 mod publish;
-mod quota;
+pub(crate) mod quota;
 mod repo_token;
 mod runner;
 mod seccomp;
 mod session;
 
-pub use config::BubblewrapConfig;
+pub use config::{BubblewrapConfig, DEFAULT_MAX_CHECKOUT_BYTES};
 pub use hardening::SandboxHardening;
 pub use limits::SandboxLimits;
 pub use runner::BubblewrapRunner;

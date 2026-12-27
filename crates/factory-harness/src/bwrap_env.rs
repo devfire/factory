@@ -78,6 +78,7 @@ mod tests {
         let req = HarnessRequest {
             run_id: RunId::new(),
             task_id: TaskId::new(),
+            tenant_id: uuid::Uuid::nil(),
             external_id: ExternalExecutionId::parse("test-env").unwrap(),
             repo_url: "https://example.com/repo.git".to_owned(),
             repository: None,

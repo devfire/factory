@@ -98,6 +98,7 @@ pub async fn build_task_harness_request(
     Ok(HarnessRequest {
         run_id: claimed.run.id,
         task_id: claimed.task.id,
+        tenant_id: claimed.tenant_id,
         external_id: external_id.clone(),
         repo_url: claimed.run.repo_url.clone(),
         // Resolved by the worker, which holds the repository store.

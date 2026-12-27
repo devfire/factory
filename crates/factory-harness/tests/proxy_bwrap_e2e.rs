@@ -102,6 +102,7 @@ fn request(repo: &Path, command: HarnessCommand, network: NetworkAccess) -> Harn
         skills: Vec::new(),
         run_id: RunId::new(),
         task_id: TaskId::new(),
+        tenant_id: uuid::Uuid::nil(),
         external_id: ExternalExecutionId::parse("e2e-exec")
             .unwrap_or_else(|e| panic!("external id: {e:?}")),
         repo_url: repo.to_string_lossy().into_owned(),

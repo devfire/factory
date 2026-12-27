@@ -66,6 +66,7 @@ async fn moved_ref_cannot_change_the_checked_out_commit() {
         &ws,
         None,
         &RemoteGuard::default(),
+        &CheckoutPolicy::unbounded(),
     )
     .await
     .unwrap();
@@ -86,6 +87,7 @@ async fn moved_ref_cannot_change_the_checked_out_commit() {
         &ws,
         None,
         &RemoteGuard::default(),
+        &CheckoutPolicy::unbounded(),
     )
     .await
     .unwrap_err();
@@ -113,6 +115,7 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
         &ws,
         None,
         &RemoteGuard::default(),
+        &CheckoutPolicy::unbounded(),
     )
     .await
     .unwrap();
@@ -168,6 +171,7 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
         &ws,
         None,
         &RemoteGuard::default(),
+        &CheckoutPolicy::unbounded(),
     )
     .await
     .unwrap();
@@ -248,6 +252,7 @@ async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
         &ws,
         None,
         &local_http(),
+        &CheckoutPolicy::unbounded(),
     )
     .await
     .unwrap();
@@ -261,6 +266,7 @@ async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
         &ws,
         None,
         &local_http(),
+        &CheckoutPolicy::unbounded(),
     )
     .await
     .unwrap_err();
