@@ -53,5 +53,5 @@ pub use workflows::{
 pub(crate) use common::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS};
 pub(crate) use run_detail::artifact_detail;
 pub(crate) use runs::pipeline;
-pub(crate) use snapshot::runs_snapshot;
-pub(crate) use workflows::workflows_snapshot;
+pub(crate) use snapshot::{RunsSnapshot, runs_snapshot};
+pub(crate) use workflows::{WorkflowsSnapshot, workflows_snapshot};

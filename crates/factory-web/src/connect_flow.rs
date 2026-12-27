@@ -1,0 +1,153 @@
+//! What the browser connect flows (LLM, MCP, forge) share: the connect-form
+//! gate, the callback's session and parameters, and the hand-off to the
+//! provider.
+
+use askama::Template;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use factory_api::ApiState;
+use factory_api::error::ApiError;
+use factory_core::identity::AuthContext;
+use serde::Deserialize;
+use url::Url;
+
+use crate::auth::{AuthState, authenticate_request, csrf_token_for, tokens_match};
+use crate::origin::{MaybeConnectInfo, connect_peer};
+
+/// State of the browser half of a connect flow that `factory-api` runs.
+#[derive(Clone)]
+pub struct BrowserFlowState {
+    pub auth: AuthState,
+    pub api: ApiState,
+}
+
+/// A failed flow as the browser shows it.
+pub(crate) fn error_page(err: ApiError) -> Response {
+    (err.status, err.detail).into_response()
+}
+
+/// Gate of a connect form: live session, its CSRF token, tenant admin.
+pub(crate) async fn require_admin_form(
+    auth: &AuthState,
+    headers: &HeaderMap,
+    csrf_token: &str,
+    action: &str,
+) -> Result<AuthContext, Response> {
+    let Some((context, seed)) = authenticate_request(headers, auth).await else {
+        return Err((StatusCode::UNAUTHORIZED, "Unauthorized").into_response());
+    };
+    if !tokens_match(&csrf_token_for(&seed), csrf_token) {
+        return Err((StatusCode::FORBIDDEN, "CSRF validation failed.").into_response());
+    }
+    context
+        .require_admin(action)
+        .map_err(|_| (StatusCode::FORBIDDEN, "Tenant admin role required.").into_response())?;
+    Ok(context)
+}
+
+/// The session a provider callback acts as. Checked before the state is
+/// consumed, so signing in and reopening the link still works.
+pub(crate) async fn callback_session(
+    auth: &AuthState,
+    headers: &HeaderMap,
+) -> Result<AuthContext, Response> {
+    authenticate_request(headers, auth)
+        .await
+        .map(|(context, _)| context)
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Sign in to Factory as the user who started this connect, then open the link \
+                 again.",
+            )
+                .into_response()
+        })
+}
+
+/// The query of a provider callback.
+#[derive(Debug, Deserialize)]
+pub struct ProviderCallback {
+    code: Option<String>,
+    state: Option<String>,
+}
+
+impl ProviderCallback {
+    /// The `(code, state)` pair, both of which a callback must carry.
+    pub(crate) fn into_code_and_state(self) -> Result<(String, String), Response> {
+        let (Some(code), Some(state)) = (self.code, self.state) else {
+            return Err((StatusCode::BAD_REQUEST, "Missing code or state.").into_response());
+        };
+        Ok((code, state))
+    }
+}
+
+/// The origin a provider must send this browser back to.
+pub(crate) fn callback_origin(
+    api: &ApiState,
+    headers: &HeaderMap,
+    peer: MaybeConnectInfo,
+) -> Result<Url, Response> {
+    api.origin_policy()
+        .callback_origin(headers, connect_peer(peer))
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Cannot determine callback URL.").into_response())
+}
+
+/// Sends the browser on to a provider authorize page. A page that
+/// navigates, not a `303`: `form-action 'self'` also covers a form
+/// redirect, so a cross-origin redirect after a connect form can be
+/// blocked on non-loopback hosts (issue #258).
+#[derive(Template)]
+#[template(path = "authorize_handoff.html")]
+struct AuthorizeHandoffTemplate {
+    url: String,
+}
+
+pub(crate) fn authorize_handoff(authorize_url: &str) -> Response {
+    // The URL lands in an `href` and a meta refresh: only http(s) may
+    // navigate there. HTML escaping alone would let a `javascript:` URL
+    // through.
+    let Ok(url) = Url::parse(authorize_url) else {
+        return (StatusCode::BAD_GATEWAY, "Invalid authorization URL.").into_response();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return (StatusCode::BAD_GATEWAY, "Invalid authorization URL.").into_response();
+    }
+    match (AuthorizeHandoffTemplate {
+        url: authorize_url.to_owned(),
+    })
+    .render()
+    {
+        Ok(body) => Html(body).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to render the page.",
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use axum::http::header;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn authorize_handoff_renders_a_navigation_page_not_a_redirect() {
+        let res = authorize_handoff("https://provider.example/authorize?state=abc");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::LOCATION).is_none());
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("href=\"https://provider.example/authorize?state=abc\""));
+    }
+
+    #[test]
+    fn authorize_handoff_rejects_a_non_http_url() {
+        let res = authorize_handoff("javascript:alert(1)");
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    }
+}

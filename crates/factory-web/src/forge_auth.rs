@@ -3,16 +3,17 @@
 //! `factory_api::forge_connect`, shared with
 //! `POST /v1/forge/connections/authorize`.
 
-use askama::Template;
 use axum::extract::{Form, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, header};
+use axum::response::{IntoResponse, Redirect, Response};
 use factory_api::forge_connect;
 use factory_core::identity::AuthContext;
 use serde::Deserialize;
 
-use crate::auth::{
-    BrowserFlowState, callback_session, cookie_named, error_page, require_admin_form,
+use crate::auth::cookie_named;
+use crate::connect_flow::{
+    BrowserFlowState, ProviderCallback, authorize_handoff, callback_session, error_page,
+    require_admin_form,
 };
 use crate::origin::{MaybeConnectInfo, connect_peer};
 
@@ -30,31 +31,6 @@ const INSTALL_TTL_SECS: u32 = 3600;
 #[derive(Debug, Deserialize)]
 pub struct ForgeSetupQuery {
     setup_action: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ForgeCallbackQuery {
-    code: Option<String>,
-    state: Option<String>,
-}
-
-/// Sends the browser on to GitHub. A page that navigates, not a `303`:
-/// `form-action 'self'` also covers a form's redirects.
-#[derive(Template)]
-#[template(path = "forge_connect.html")]
-struct ForgeRedirectTemplate {
-    url: String,
-}
-
-fn go_to(url: String) -> Response {
-    match (ForgeRedirectTemplate { url }).render() {
-        Ok(body) => Html(body).into_response(),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to render the page.",
-        )
-            .into_response(),
-    }
 }
 
 /// Ties an install round trip to the person and workspace that began it.
@@ -99,7 +75,7 @@ pub(crate) async fn install(
     let cookie = install_cookie(&install_marker(&context), INSTALL_TTL_SECS, secure);
     (
         [(header::SET_COOKIE, cookie)],
-        go_to(install_url.to_string()),
+        authorize_handoff(install_url.as_str()),
     )
         .into_response()
 }
@@ -137,7 +113,7 @@ pub(crate) async fn setup(
         .request_is_https(&headers, connect_peer(peer));
     (
         [(header::SET_COOKIE, install_cookie("", 0, secure))],
-        go_to(authorization.authorize_url),
+        authorize_handoff(&authorization.authorize_url),
     )
         .into_response()
 }
@@ -163,20 +139,21 @@ pub(crate) async fn connect(
         Ok(authorization) => authorization,
         Err(err) => return error_page(err),
     };
-    go_to(authorization.authorize_url)
+    authorize_handoff(&authorization.authorize_url)
 }
 
 pub(crate) async fn callback(
     State(state): State<BrowserFlowState>,
     headers: HeaderMap,
-    Query(query): Query<ForgeCallbackQuery>,
+    Query(query): Query<ProviderCallback>,
 ) -> Response {
     let context = match callback_session(&state.auth, &headers).await {
         Ok(context) => context,
         Err(res) => return res,
     };
-    let (Some(code), Some(oauth_state)) = (query.code, query.state) else {
-        return (StatusCode::BAD_REQUEST, "Missing code or state.").into_response();
+    let (code, oauth_state) = match query.into_code_and_state() {
+        Ok(pair) => pair,
+        Err(res) => return res,
     };
     match forge_connect::complete(&state.api, &context, &code, &oauth_state).await {
         // With one connection, go straight to picking its repositories.

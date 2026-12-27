@@ -6,9 +6,8 @@ use axum::extract::{Extension, Form, FromRequest, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
-use factory_api::ApiState;
 use factory_api::auth::{LoginAllowlist, hash_session_token};
-use factory_api::auth_service::{AuthError, AuthService, mint_session_id};
+use factory_api::auth_service::{AuthError, AuthService, IssuedSession, mint_session_id};
 use factory_api::dto::TenantSwitchRequest;
 use factory_api::error::ApiError;
 use factory_api::handlers::ApiJson;
@@ -19,6 +18,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
+
+pub use crate::connect_flow::BrowserFlowState;
 
 /// Name of the `HttpOnly` cookie carrying the UI session.
 pub const SESSION_COOKIE: &str = "factory_session";
@@ -278,6 +279,23 @@ pub(crate) fn append_cookie(res: &mut Response, value: &str) {
     }
 }
 
+/// Plants the cookie of a freshly issued browser session.
+pub(crate) fn append_session_cookie(res: &mut Response, session: &IssuedSession, secure: bool) {
+    let cookie = session_cookie_value(
+        session.token.expose_secret(),
+        secure,
+        Some(session.expires_in),
+    );
+    append_cookie(res, &cookie);
+}
+
+/// Lands a completed sign-in on `next` with its session cookie.
+pub(crate) fn start_session(session: &IssuedSession, secure: bool, next: &str) -> Response {
+    let mut res = Redirect::to(next).into_response();
+    append_session_cookie(&mut res, session, secure);
+    res
+}
+
 pub(crate) fn verify_state_cookie(
     headers: &HeaderMap,
     code: Option<String>,
@@ -345,90 +363,6 @@ pub(crate) async fn authenticate_request(
     };
     (record.kind == SessionKind::Browser)
         .then(|| (record.context(), token_sha256.as_str().to_owned()))
-}
-
-/// State of the browser half of a connect flow that `factory-api` runs.
-#[derive(Clone)]
-pub struct BrowserFlowState {
-    pub auth: AuthState,
-    pub api: ApiState,
-}
-
-/// A failed flow as the browser shows it.
-pub(crate) fn error_page(err: ApiError) -> Response {
-    (err.status, err.detail).into_response()
-}
-
-/// Gate of a connect form: live session, its CSRF token, tenant admin.
-pub(crate) async fn require_admin_form(
-    auth: &AuthState,
-    headers: &HeaderMap,
-    csrf_token: &str,
-    action: &str,
-) -> Result<AuthContext, Response> {
-    let Some((context, seed)) = authenticate_request(headers, auth).await else {
-        return Err((StatusCode::UNAUTHORIZED, "Unauthorized").into_response());
-    };
-    if !tokens_match(&csrf_token_for(&seed), csrf_token) {
-        return Err((StatusCode::FORBIDDEN, "CSRF validation failed.").into_response());
-    }
-    context
-        .require_admin(action)
-        .map_err(|_| (StatusCode::FORBIDDEN, "Tenant admin role required.").into_response())?;
-    Ok(context)
-}
-
-/// The session a provider callback acts as. Checked before the state is
-/// consumed, so signing in and reopening the link still works.
-pub(crate) async fn callback_session(
-    auth: &AuthState,
-    headers: &HeaderMap,
-) -> Result<AuthContext, Response> {
-    authenticate_request(headers, auth)
-        .await
-        .map(|(context, _)| context)
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                "Sign in to Factory as the user who started this connect, then open the link \
-                 again.",
-            )
-                .into_response()
-        })
-}
-
-/// Sends the browser on to a provider authorize page. A page that
-/// navigates, not a `303`: `form-action 'self'` also covers a form
-/// redirect, so a cross-origin redirect after a connect form can be
-/// blocked on non-loopback hosts (issue #258).
-#[derive(Template)]
-#[template(path = "authorize_handoff.html")]
-struct AuthorizeHandoffTemplate {
-    url: String,
-}
-
-pub(crate) fn authorize_handoff(authorize_url: &str) -> Response {
-    // The URL lands in an `href` and a meta refresh: only http(s) may
-    // navigate there. HTML escaping alone would let a `javascript:` URL
-    // through.
-    let Ok(url) = Url::parse(authorize_url) else {
-        return (StatusCode::BAD_GATEWAY, "Invalid authorization URL.").into_response();
-    };
-    if !matches!(url.scheme(), "http" | "https") {
-        return (StatusCode::BAD_GATEWAY, "Invalid authorization URL.").into_response();
-    }
-    match (AuthorizeHandoffTemplate {
-        url: authorize_url.to_owned(),
-    })
-    .render()
-    {
-        Ok(body) => Html(body).into_response(),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to render the page.",
-        )
-            .into_response(),
-    }
 }
 
 /// `GET /ui/csrf` — returns the active session's synchronizer CSRF token.
@@ -539,16 +473,7 @@ pub async fn local_login(
         }
     };
     let secure = auth.origin_policy().request_is_https(&headers, peer);
-    let mut res = Redirect::to(&next).into_response();
-    append_cookie(
-        &mut res,
-        &session_cookie_value(
-            session.token.expose_secret(),
-            secure,
-            Some(session.expires_in),
-        ),
-    );
-    res
+    start_session(&session, secure, &next)
 }
 
 /// `POST /ui/logout` — revokes the server-side session and clears the
@@ -697,14 +622,7 @@ pub async fn tenant_switch(
     };
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    append_cookie(
-        &mut res,
-        &session_cookie_value(
-            switched.session.token.expose_secret(),
-            secure,
-            Some(switched.session.expires_in),
-        ),
-    );
+    append_session_cookie(&mut res, &switched.session, secure);
     Ok(res)
 }
 
@@ -788,24 +706,6 @@ mod tests {
         assert_eq!(safe_next(None), "/ui");
         // Non-ASCII would make `Redirect::to` panic in axum 0.8.
         assert_eq!(safe_next(Some("/ui/runs/caf\u{e9}")), "/ui");
-    }
-
-    #[tokio::test]
-    async fn authorize_handoff_renders_a_navigation_page_not_a_redirect() {
-        let res = authorize_handoff("https://provider.example/authorize?state=abc");
-        assert_eq!(res.status(), StatusCode::OK);
-        assert!(res.headers().get(header::LOCATION).is_none());
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(body.contains("href=\"https://provider.example/authorize?state=abc\""));
-    }
-
-    #[test]
-    fn authorize_handoff_rejects_a_non_http_url() {
-        let res = authorize_handoff("javascript:alert(1)");
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[test]

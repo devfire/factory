@@ -77,6 +77,14 @@ pub struct UiDecisionForm {
     pub csrf_token: String,
 }
 
+/// The run page's plan panel; all empty when there is no plan to show.
+#[derive(Default)]
+struct PlanView {
+    html: Option<SanitizedHtml>,
+    truncated: bool,
+    artifact_id: Option<String>,
+}
+
 /// Loads and renders the run's plan artifact, if any. A load or render failure
 /// is logged and leaves the page without a plan.
 async fn load_plan_render(
@@ -84,7 +92,7 @@ async fn load_plan_render(
     auth: &AuthContext,
     id: RunId,
     approval: Option<&ApprovalRequest>,
-) -> (Option<SanitizedHtml>, bool, Option<String>) {
+) -> PlanView {
     let artifact = match state
         .api
         .approvals()
@@ -92,14 +100,14 @@ async fn load_plan_render(
         .await
     {
         Ok(Some(artifact)) => artifact,
-        Ok(None) => return (None, false, None),
+        Ok(None) => return PlanView::default(),
         Err(err) => {
             tracing::warn!(
                 run_id = %id,
                 error = %err.detail,
                 "failed to load plan artifact for run detail"
             );
-            return (None, false, None);
+            return PlanView::default();
         }
     };
     let artifact_id = artifact.id;
@@ -117,7 +125,11 @@ async fn load_plan_render(
                 (None, false)
             }
         };
-    (html, truncated, Some(artifact_id.to_string()))
+    PlanView {
+        html,
+        truncated,
+        artifact_id: Some(artifact_id.to_string()),
+    }
 }
 
 /// # Errors
@@ -138,8 +150,7 @@ pub async fn run_detail(
     let events = load_run_events(&state, &auth, id).await?;
     let artifacts = state.api.artifacts().summaries(&auth, id).await?;
 
-    let (plan_html, plan_truncated, plan_artifact_id) =
-        load_plan_render(&state, &auth, id, approval.as_ref()).await;
+    let plan = load_plan_render(&state, &auth, id, approval.as_ref()).await;
 
     let pipeline = Pipeline::new(&run, &tasks, &events);
     let definition = match factory_dsl::parse_and_validate_existing(&run.workflow_yaml) {
@@ -187,9 +198,9 @@ pub async fn run_detail(
         transitions_count: run.transitions_count,
         repo_url: run.repo_url,
         base_commit_sha: run.base_commit_sha.to_string(),
-        plan_html,
-        plan_truncated,
-        plan_artifact_id,
+        plan_html: plan.html,
+        plan_truncated: plan.truncated,
+        plan_artifact_id: plan.artifact_id,
         approval_id: approval
             .as_ref()
             .map(|req| req.id.to_string())

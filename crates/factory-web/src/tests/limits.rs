@@ -429,10 +429,6 @@ async fn favicon_is_served_unauthenticated_with_hardened_headers_and_linked() {
             include_str!("../../templates/device_approved.html"),
         ),
         (
-            "forge_connect.html",
-            include_str!("../../templates/forge_connect.html"),
-        ),
-        (
             "authorize_handoff.html",
             include_str!("../../templates/authorize_handoff.html"),
         ),

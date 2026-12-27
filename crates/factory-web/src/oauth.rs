@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use crate::auth::{
     AUTH_REQUEST_TTL_SECS, AuthState, append_cookie, authenticate_request,
-    clear_state_cookie_value, csrf_token_for, render_login, safe_next, session_cookie_value,
+    clear_state_cookie_value, csrf_token_for, render_login, safe_next, start_session,
     state_cookie_value, tokens_match, verify_state_cookie,
 };
 use crate::origin::{MaybeConnectInfo, connect_peer};
@@ -187,15 +187,7 @@ pub async fn github_callback(
             return login_error(StatusCode::SERVICE_UNAVAILABLE);
         }
     };
-    let mut res = Redirect::to(&safe_next(Some(&consumed.next))).into_response();
-    append_cookie(
-        &mut res,
-        &session_cookie_value(
-            session.token.expose_secret(),
-            secure,
-            Some(session.expires_in),
-        ),
-    );
+    let mut res = start_session(&session, secure, &safe_next(Some(&consumed.next)));
     append_cookie(&mut res, &clear_state_cookie_value(secure));
     res
 }

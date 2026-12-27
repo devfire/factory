@@ -1,4 +1,5 @@
 pub mod auth;
+mod connect_flow;
 mod forge_auth;
 pub mod llm_auth;
 pub mod mcp_auth;

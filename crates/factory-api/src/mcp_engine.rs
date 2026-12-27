@@ -60,6 +60,26 @@ impl McpOAuth {
     }
 }
 
+/// Why a [`McpOAuthEngine`] could not plan or exchange.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum McpEngineError {
+    #[error("configured operator OAuth profile is not available")]
+    ProfileUnavailable,
+    #[error("no client_id and no registration endpoint")]
+    NoClientIdentity,
+    #[error("invalid registration endpoint")]
+    InvalidRegistrationEndpoint,
+    #[error("missing token endpoint")]
+    MissingTokenEndpoint,
+    #[error("invalid token endpoint")]
+    InvalidTokenEndpoint,
+    #[error("missing client_id")]
+    MissingClientId,
+    #[error(transparent)]
+    OAuth(#[from] McpOAuthError),
+}
+
 /// Discovery/DCR/exchange port so tests can substitute a deterministic engine.
 #[async_trait]
 pub trait McpOAuthEngine: Send + Sync + 'static {
@@ -68,7 +88,7 @@ pub trait McpOAuthEngine: Send + Sync + 'static {
         &self,
         server: &McpServerRecord,
         callback_url: &str,
-    ) -> Result<ResolvedMcpOAuth, String>;
+    ) -> Result<ResolvedMcpOAuth, McpEngineError>;
     /// Exchanges `code` at the token endpoint described by `metadata`.
     /// `profile_secret` is supplied from process memory only.
     async fn exchange(
@@ -78,7 +98,7 @@ pub trait McpOAuthEngine: Send + Sync + 'static {
         redirect_uri: &str,
         code_verifier: &str,
         profile_secret: Option<&SecretString>,
-    ) -> Result<ExchangedTokens, String>;
+    ) -> Result<ExchangedTokens, McpEngineError>;
 }
 
 /// Non-secret result of discovery/DCR.
@@ -110,13 +130,13 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
         &self,
         server: &McpServerRecord,
         callback_url: &str,
-    ) -> Result<ResolvedMcpOAuth, String> {
+    ) -> Result<ResolvedMcpOAuth, McpEngineError> {
         let profile = server
             .oauth_client_profile
             .as_deref()
             .and_then(|p| self.registry.by_profile(p));
         if server.oauth_client_profile.is_some() && profile.is_none() {
-            return Err("configured operator OAuth profile is not available".to_owned());
+            return Err(McpEngineError::ProfileUnavailable);
         }
         let plan = resolve_mcp_oauth_plan(
             &self.client,
@@ -125,8 +145,7 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
             profile,
             server.oauth_scopes.as_deref(),
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         // Public-only DCR when discovery gave no client identity.
         let (client_id, auth_method) = if let Some(id) = plan.client_id.clone() {
             let method = profile.map_or("none", |p| p.token_endpoint_auth_method.as_str());
@@ -135,17 +154,16 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
             let reg_url = plan
                 .registration_endpoint
                 .as_deref()
-                .ok_or_else(|| "no client_id and no registration endpoint".to_owned())?;
+                .ok_or(McpEngineError::NoClientIdentity)?;
             let reg_url =
-                Url::parse(reg_url).map_err(|_| "invalid registration endpoint".to_owned())?;
+                Url::parse(reg_url).map_err(|_| McpEngineError::InvalidRegistrationEndpoint)?;
             let registered = register_dynamic_client(
                 &self.client,
                 &reg_url,
                 callback_url,
                 plan.scopes.as_deref(),
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
             (
                 Some(registered.client_id),
                 Some(registered.token_endpoint_auth_method),
@@ -175,17 +193,17 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
         redirect_uri: &str,
         code_verifier: &str,
         profile_secret: Option<&SecretString>,
-    ) -> Result<ExchangedTokens, String> {
+    ) -> Result<ExchangedTokens, McpEngineError> {
         let token_endpoint = metadata
             .token_endpoint
             .as_deref()
-            .ok_or_else(|| "missing token endpoint".to_owned())?;
+            .ok_or(McpEngineError::MissingTokenEndpoint)?;
         let token_url =
-            Url::parse(token_endpoint).map_err(|_| "invalid token endpoint".to_owned())?;
+            Url::parse(token_endpoint).map_err(|_| McpEngineError::InvalidTokenEndpoint)?;
         let client_id = metadata
             .client_id
             .as_deref()
-            .ok_or_else(|| "missing client_id".to_owned())?;
+            .ok_or(McpEngineError::MissingClientId)?;
         let auth_method = match metadata.token_endpoint_auth_method.as_deref() {
             Some("client_secret_post") => TokenEndpointAuthMethod::ClientSecretPost,
             Some("client_secret_basic") => TokenEndpointAuthMethod::ClientSecretBasic,
@@ -203,6 +221,6 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
             metadata.resource.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(McpEngineError::from)
     }
 }

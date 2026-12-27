@@ -3,29 +3,24 @@
 //! `factory_api::llm_connect`, shared with `/v1/llm-providers/*`.
 
 use axum::extract::{Form, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use factory_api::llm_connect::{self, LoginTarget};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::{
-    BrowserFlowState, authorize_handoff, callback_session, error_page, require_admin_form,
-    safe_next,
+use crate::auth::safe_next;
+use crate::connect_flow::{
+    BrowserFlowState, ProviderCallback, authorize_handoff, callback_origin, callback_session,
+    error_page, require_admin_form,
 };
-use crate::origin::{MaybeConnectInfo, connect_peer};
+use crate::origin::MaybeConnectInfo;
 
 #[derive(Debug, Deserialize)]
 pub struct LlmConnectForm {
     csrf_token: String,
     #[serde(default)]
     next: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct LlmCallbackQuery {
-    code: Option<String>,
-    state: Option<String>,
 }
 
 async fn start_login(
@@ -46,12 +41,9 @@ async fn start_login(
         Ok(context) => context,
         Err(res) => return res,
     };
-    let Some(origin) = state
-        .api
-        .origin_policy()
-        .callback_origin(headers, connect_peer(peer))
-    else {
-        return (StatusCode::BAD_REQUEST, "Cannot determine callback URL.").into_response();
+    let origin = match callback_origin(&state.api, headers, peer) {
+        Ok(origin) => origin,
+        Err(res) => return res,
     };
     let next = safe_next(form.next.as_deref());
     match llm_connect::start(&state.api, &context, target, &origin, next).await {
@@ -92,14 +84,15 @@ pub async fn callback(
     State(state): State<BrowserFlowState>,
     headers: HeaderMap,
     Path(kind): Path<String>,
-    Query(query): Query<LlmCallbackQuery>,
+    Query(query): Query<ProviderCallback>,
 ) -> Response {
     let context = match callback_session(&state.auth, &headers).await {
         Ok(context) => context,
         Err(res) => return res,
     };
-    let (Some(code), Some(oauth_state)) = (query.code, query.state) else {
-        return (StatusCode::BAD_REQUEST, "Missing code or state.").into_response();
+    let (code, oauth_state) = match query.into_code_and_state() {
+        Ok(pair) => pair,
+        Err(res) => return res,
     };
     match llm_connect::complete(&state.api, &context, &kind, &code, &oauth_state).await {
         Ok(next) => Redirect::to(&safe_next(Some(&next))).into_response(),

@@ -1,7 +1,7 @@
 //! Stand-ins for the outside services the API calls.
 
 use async_trait::async_trait;
-use factory_api::mcp_engine::{McpOAuthEngine, ResolvedMcpOAuth};
+use factory_api::mcp_engine::{McpEngineError, McpOAuthEngine, ResolvedMcpOAuth};
 use factory_api::mcp_oauth_client::ExchangedTokens;
 use factory_core::forge::{
     ForgeAccountType, ForgeConnectApi, ForgeError, ForgeRepository, RepositoryGrant,
@@ -20,7 +20,7 @@ impl McpOAuthEngine for FakeEngine {
         &self,
         _server: &McpServerRecord,
         _callback_url: &str,
-    ) -> Result<ResolvedMcpOAuth, String> {
+    ) -> Result<ResolvedMcpOAuth, McpEngineError> {
         Ok(ResolvedMcpOAuth {
             authorization_endpoint: "https://auth.example/authorize".to_owned(),
             metadata: McpOAuthMetadata {
@@ -37,8 +37,8 @@ impl McpOAuthEngine for FakeEngine {
         _redirect_uri: &str,
         _code_verifier: &str,
         _profile_secret: Option<&SecretString>,
-    ) -> Result<ExchangedTokens, String> {
-        Err("not exchanged by these tests".to_owned())
+    ) -> Result<ExchangedTokens, McpEngineError> {
+        Err(McpEngineError::MissingTokenEndpoint)
     }
 }
 

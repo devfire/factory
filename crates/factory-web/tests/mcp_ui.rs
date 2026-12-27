@@ -48,7 +48,7 @@ use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
 
-use factory_api::mcp_engine::{McpOAuth, McpOAuthEngine, ResolvedMcpOAuth};
+use factory_api::mcp_engine::{McpEngineError, McpOAuth, McpOAuthEngine, ResolvedMcpOAuth};
 use factory_web::auth::{AuthState, BrowserFlowState, CsrfToken, csrf_token_for};
 use factory_web::ui::mcp_servers::auth_status_copy;
 use factory_web::{WebState, mcp_auth, ui};
@@ -370,7 +370,7 @@ impl McpOAuthEngine for FakeEngine {
         &self,
         server: &McpServerRecord,
         _cb: &str,
-    ) -> Result<ResolvedMcpOAuth, String> {
+    ) -> Result<ResolvedMcpOAuth, McpEngineError> {
         let meta = McpOAuthMetadata {
             issuer: Some("https://github.com/login/oauth".to_owned()),
             resource: Some(server.endpoint_url.to_string()),
@@ -397,7 +397,7 @@ impl McpOAuthEngine for FakeEngine {
         _redir: &str,
         _ver: &str,
         secret: Option<&SecretString>,
-    ) -> Result<ExchangedTokens, String> {
+    ) -> Result<ExchangedTokens, McpEngineError> {
         *self.seen_secret.lock().unwrap() = secret.map(|s| s.expose_secret().to_owned());
         Ok(ExchangedTokens {
             access_token: SecretString::from(ACCESS),
@@ -728,7 +728,7 @@ async fn req(
 /// The authorize URL carried by the navigation page a connect form gets,
 /// with the HTML escaping undone.
 fn handoff_url(body: &str) -> String {
-    let start = body.find("href=\"").expect("handoff link") + 6;
+    let start = body.find("<a href=\"").expect("handoff link") + 9;
     let rest = &body[start..];
     rest[..rest.find('"').expect("handoff link end")].replace("&#38;", "&")
 }

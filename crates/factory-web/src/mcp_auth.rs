@@ -3,30 +3,21 @@
 //! `POST /v1/mcp-servers/{id}/oauth/authorize`.
 
 use axum::extract::{Form, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use factory_api::mcp_connect;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::{
-    BrowserFlowState, authorize_handoff, callback_session, error_page, require_admin_form,
+use crate::connect_flow::{
+    BrowserFlowState, ProviderCallback, authorize_handoff, callback_origin, callback_session,
+    error_page, require_admin_form,
 };
-use crate::origin::{MaybeConnectInfo, connect_peer};
+use crate::origin::MaybeConnectInfo;
 
 #[derive(Debug, Deserialize)]
 pub struct McpConnectForm {
     csrf_token: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct McpCallbackQuery {
-    code: Option<String>,
-    state: Option<String>,
-}
-
-fn no_callback_url() -> Response {
-    (StatusCode::BAD_REQUEST, "Cannot determine callback URL.").into_response()
 }
 
 /// `POST /auth/mcp/{id}/connect` — starts OAuth for an existing MCP server.
@@ -48,12 +39,9 @@ pub async fn connect(
         Ok(context) => context,
         Err(res) => return res,
     };
-    let Some(origin) = state
-        .api
-        .origin_policy()
-        .callback_origin(&headers, connect_peer(peer))
-    else {
-        return no_callback_url();
+    let origin = match callback_origin(&state.api, &headers, peer) {
+        Ok(origin) => origin,
+        Err(res) => return res,
     };
     match mcp_connect::start(&state.api, &context, id, &origin).await {
         Ok(authorization) => authorize_handoff(&authorization.authorize_url),
@@ -67,22 +55,20 @@ pub async fn callback(
     State(state): State<BrowserFlowState>,
     peer: MaybeConnectInfo,
     headers: HeaderMap,
-    Query(query): Query<McpCallbackQuery>,
+    Query(query): Query<ProviderCallback>,
 ) -> Response {
     let context = match callback_session(&state.auth, &headers).await {
         Ok(context) => context,
         Err(res) => return res,
     };
-    let (Some(code), Some(oauth_state)) = (query.code, query.state) else {
-        return (StatusCode::BAD_REQUEST, "Missing code or state.").into_response();
+    let (code, oauth_state) = match query.into_code_and_state() {
+        Ok(pair) => pair,
+        Err(res) => return res,
     };
     // The redirect URI must match the one sent at authorize time.
-    let Some(origin) = state
-        .api
-        .origin_policy()
-        .callback_origin(&headers, connect_peer(peer))
-    else {
-        return no_callback_url();
+    let origin = match callback_origin(&state.api, &headers, peer) {
+        Ok(origin) => origin,
+        Err(res) => return res,
     };
     match mcp_connect::complete(&state.api, &context, &code, &oauth_state, &origin).await {
         Ok(()) => Redirect::to("/ui/mcp-servers").into_response(),

@@ -383,7 +383,7 @@ async fn post_form(
 /// The authorize URL carried by the navigation page a connect form gets,
 /// with the HTML escaping undone.
 fn handoff_url(body: &str) -> String {
-    let start = body.find("href=\"").expect("handoff link") + 6;
+    let start = body.find("<a href=\"").expect("handoff link") + 9;
     let rest = &body[start..];
     rest[..rest.find('"').expect("handoff link end")].replace("&#38;", "&")
 }

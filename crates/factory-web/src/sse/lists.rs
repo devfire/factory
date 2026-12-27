@@ -12,10 +12,14 @@ use factory_api::services::stream::{
 use factory_api::services::workflows::WorkflowService;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
+use uuid::Uuid;
 
 use super::session_ref;
 use crate::WebState;
-use crate::ui::{MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, runs_snapshot, workflows_snapshot};
+use crate::ui::{
+    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, RunsSnapshot, WorkflowsSnapshot, runs_snapshot,
+    workflows_snapshot,
+};
 
 /// Streams the tenant's run list over SSE for the index page: an immediate
 /// snapshot, then a fresh `runs` event only when a domain change event
@@ -38,7 +42,7 @@ pub async fn stream_runs(
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = ActiveSseGuard::enter();
-        drive_runs_stream(sse).await;
+        drive_list_stream(sse, List::Runs).await;
     });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
@@ -67,22 +71,116 @@ fn retry(delay: std::time::Duration) -> Result<Event, Infallible> {
     Ok(Event::default().retry(delay))
 }
 
-async fn drive_runs_stream(mut sse: ListLoop) {
+/// One rendered read of a list.
+struct ListSnapshot {
+    signature: String,
+    json: String,
+}
+
+/// Why a read produced no snapshot: the step that failed and its error.
+struct ReadFailure {
+    step: &'static str,
+    error: String,
+}
+
+fn failed<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> ReadFailure {
+    move |error| ReadFailure {
+        step,
+        error: error.to_string(),
+    }
+}
+
+/// The lists this module streams.
+enum List {
+    Runs,
+    Workflows(WorkflowService),
+}
+
+impl List {
+    fn event_name(&self) -> &'static str {
+        match self {
+            Self::Runs => "runs",
+            Self::Workflows(_) => "workflows",
+        }
+    }
+
+    async fn read(&self, sse: &ListLoop) -> Result<ListSnapshot, ReadFailure> {
+        match self {
+            Self::Runs => {
+                let runs = sse
+                    .runs()
+                    .list_summaries(sse.auth(), MAX_UI_RUNS)
+                    .await
+                    .map_err(|err| failed("list_run_summaries")(err.detail))?;
+                let RunsSnapshot { signature, json } =
+                    runs_snapshot(&runs).map_err(failed("snapshot serialization"))?;
+                Ok(ListSnapshot { signature, json })
+            }
+            Self::Workflows(workflows) => {
+                let saved = workflows
+                    .list(sse.auth(), None, MAX_WORKFLOWS_LIST_LIMIT)
+                    .await
+                    .map_err(|err| failed("list_workflows")(err.detail))?;
+                // Snapshots are derived from the run list (any inline run adds
+                // one); count distinct shas over the same window the SSR
+                // page scans via the lightweight count query, without loading
+                // every run's YAML/prompt per tick per client.
+                let total = sse
+                    .runs()
+                    .count_inline_snapshots(sse.auth(), MAX_UI_WORKFLOW_RUNS)
+                    .await
+                    .map_err(|err| failed("snapshot count")(err.detail))?;
+                let total = usize::try_from(total).unwrap_or(usize::MAX);
+                let WorkflowsSnapshot { signature, json } =
+                    workflows_snapshot(&saved, total).map_err(failed("snapshot serialization"))?;
+                Ok(ListSnapshot { signature, json })
+            }
+        }
+    }
+
+    fn is_changed_by(&self, event: &ChangeEvent, my_tenant: Uuid) -> bool {
+        match event {
+            ChangeEvent::Run { tenant_id, seq, .. } => {
+                *tenant_id == my_tenant
+                    && match self {
+                        Self::Runs => true,
+                        // A newly created run (seq == 1) may add an inline
+                        // workflow snapshot.
+                        Self::Workflows(_) => *seq == 1,
+                    }
+            }
+            ChangeEvent::Workflow { tenant_id, .. } => {
+                matches!(self, Self::Workflows(_)) && *tenant_id == my_tenant
+            }
+            ChangeEvent::Resync => true,
+            ChangeEvent::WorkItem { .. }
+            | ChangeEvent::Resource { .. }
+            | ChangeEvent::TaskReady
+            | ChangeEvent::CapacityFreed
+            | ChangeEvent::TaskOutput { .. } => false,
+        }
+    }
+}
+
+async fn drive_list_stream(mut sse: ListLoop, list: List) {
     let my_tenant = sse.auth().tenant_id;
+    let event_name = list.event_name();
     let mut last_signature: Option<String> = None;
     loop {
         if !sse.revalidate_if_due().await {
             break;
         }
-        let runs = match sse.runs().list_summaries(sse.auth(), MAX_UI_RUNS).await {
-            Ok(runs) => runs,
-            Err(err) => {
+        let snapshot = match list.read(&sse).await {
+            Ok(snapshot) => snapshot,
+            Err(ReadFailure { step, error }) => {
                 // Keep the stream open and tell the client to back off;
                 // tearing it down would cause an immediate reconnect storm.
                 tracing::warn!(
                     tenant_id = %my_tenant,
-                    error = %err.detail,
-                    "sse runs stream list_run_summaries failed"
+                    stream = event_name,
+                    step,
+                    error = %error,
+                    "sse list stream read failed"
                 );
                 if !sse.backoff_and_sleep(retry).await {
                     break;
@@ -90,41 +188,18 @@ async fn drive_runs_stream(mut sse: ListLoop) {
                 continue;
             }
         };
+        // Only reset once the whole read succeeds, so a failing second query
+        // still escalates the backoff.
         sse.reset_backoff();
-        let snapshot = match runs_snapshot(&runs) {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                // Serialization of plain strings/numbers cannot
-                // fail; treat as a transient store error anyway.
-                tracing::warn!(
-                    tenant_id = %my_tenant,
-                    error = %err,
-                    "sse runs stream snapshot serialization failed"
-                );
-                if !sse.backoff_and_sleep(retry).await {
-                    break;
-                }
-                continue;
-            }
-        };
         if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
-            let sse_ev = Event::default().event("runs").data(snapshot.json);
+            let sse_ev = Event::default().event(event_name).data(snapshot.json);
             last_signature = Some(snapshot.signature);
             if !sse.send(Ok(sse_ev)).await {
                 break;
             }
         }
         match sse
-            .wait_for_change(|ev| match ev {
-                ChangeEvent::Run { tenant_id, .. } => *tenant_id == my_tenant,
-                ChangeEvent::Resync => true,
-                ChangeEvent::Workflow { .. }
-                | ChangeEvent::WorkItem { .. }
-                | ChangeEvent::Resource { .. }
-                | ChangeEvent::TaskReady
-                | ChangeEvent::CapacityFreed
-                | ChangeEvent::TaskOutput { .. } => false,
-            })
+            .wait_for_change(|ev| list.is_changed_by(ev, my_tenant))
             .await
         {
             WaitOutcome::Changed => {}
@@ -156,105 +231,10 @@ pub async fn stream_workflows(
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = ActiveSseGuard::enter();
-        drive_workflows_stream(sse, workflows).await;
+        drive_list_stream(sse, List::Workflows(workflows)).await;
     });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
-}
-
-async fn drive_workflows_stream(mut sse: ListLoop, workflows: WorkflowService) {
-    let my_tenant = sse.auth().tenant_id;
-    let mut last_signature: Option<String> = None;
-    loop {
-        if !sse.revalidate_if_due().await {
-            break;
-        }
-        let saved = match workflows
-            .list(sse.auth(), None, MAX_WORKFLOWS_LIST_LIMIT)
-            .await
-        {
-            Ok(saved) => saved,
-            Err(err) => {
-                // Keep the stream open and tell the client to back off;
-                // tearing it down would cause an immediate reconnect storm.
-                tracing::warn!(
-                    tenant_id = %my_tenant,
-                    error = %err.detail,
-                    "sse workflows stream list_workflows failed"
-                );
-                if !sse.backoff_and_sleep(retry).await {
-                    break;
-                }
-                continue;
-            }
-        };
-        // Snapshots are derived from the run list (any inline run adds
-        // one); count distinct shas over the same window the SSR
-        // page scans via the lightweight count query, without loading
-        // every run's YAML/prompt per tick per client.
-        // Backoff is only reset after *all* store queries succeed, so a
-        // failing snapshot count still escalates the backoff.
-        let snapshots_total = match sse
-            .runs()
-            .count_inline_snapshots(sse.auth(), MAX_UI_WORKFLOW_RUNS)
-            .await
-        {
-            Ok(count) => count,
-            Err(err) => {
-                tracing::warn!(
-                    tenant_id = %my_tenant,
-                    error = %err.detail,
-                    "sse workflows stream snapshot count failed"
-                );
-                if !sse.backoff_and_sleep(retry).await {
-                    break;
-                }
-                continue;
-            }
-        };
-        sse.reset_backoff();
-        let snapshots_total = usize::try_from(snapshots_total).unwrap_or(usize::MAX);
-        let snapshot = match workflows_snapshot(&saved, snapshots_total) {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                // Serialization of plain strings/numbers cannot
-                // fail; treat as a transient store error anyway.
-                tracing::warn!(
-                    tenant_id = %my_tenant,
-                    error = %err,
-                    "sse workflows stream snapshot serialization failed"
-                );
-                if !sse.backoff_and_sleep(retry).await {
-                    break;
-                }
-                continue;
-            }
-        };
-        if last_signature.as_deref() != Some(snapshot.signature.as_str()) {
-            let sse_ev = Event::default().event("workflows").data(snapshot.json);
-            last_signature = Some(snapshot.signature);
-            if !sse.send(Ok(sse_ev)).await {
-                break;
-            }
-        }
-        match sse
-            .wait_for_change(|ev| match ev {
-                ChangeEvent::Workflow { tenant_id, .. } => *tenant_id == my_tenant,
-                // A newly created run (seq == 1) may add an inline workflow snapshot.
-                ChangeEvent::Run { tenant_id, seq, .. } => *tenant_id == my_tenant && *seq == 1,
-                ChangeEvent::Resync => true,
-                ChangeEvent::WorkItem { .. }
-                | ChangeEvent::Resource { .. }
-                | ChangeEvent::TaskReady
-                | ChangeEvent::CapacityFreed
-                | ChangeEvent::TaskOutput { .. } => false,
-            })
-            .await
-        {
-            WaitOutcome::Changed => {}
-            WaitOutcome::Stopped => break,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -281,7 +261,7 @@ mod tests {
         let (sse, mut body, auth) =
             build_list_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
 
-        let driver = tokio::spawn(drive_runs_stream(sse));
+        let driver = tokio::spawn(drive_list_stream(sse, List::Runs));
 
         let mut buf = String::new();
         while !buf.contains("\"total\":0") {
@@ -318,7 +298,7 @@ mod tests {
         let (sse, mut body, auth) =
             build_list_loop(store.clone(), &bus, cancel.clone(), None, SSE_MIN_READ_GAP).await;
 
-        let driver = tokio::spawn(drive_runs_stream(sse));
+        let driver = tokio::spawn(drive_list_stream(sse, List::Runs));
 
         // Wait for initial snapshot (read #1 at t = 0).
         let first = body.next().await.unwrap().unwrap();
