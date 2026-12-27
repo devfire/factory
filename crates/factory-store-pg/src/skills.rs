@@ -12,7 +12,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{is_unique_violation, map_sqlx_err};
 
 #[derive(Debug, FromRow)]
 struct SkillRow {
@@ -115,11 +115,7 @@ impl SkillStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|err| {
-            let is_unique_violation = err
-                .as_database_error()
-                .and_then(sqlx::error::DatabaseError::code)
-                .is_some_and(|code| code.as_ref() == "23505");
-            if is_unique_violation {
+            if is_unique_violation(&err, None) {
                 StoreError::SkillNameConflict {
                     name: parsed.name.clone(),
                 }

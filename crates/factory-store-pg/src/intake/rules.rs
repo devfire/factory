@@ -14,7 +14,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{encode_json, is_unique_violation, map_sqlx_err};
+use crate::db::{decode_json, encode_json, is_unique_violation, map_sqlx_err};
 use crate::repositories::lock_repository_tx;
 
 #[derive(FromRow)]
@@ -39,17 +39,13 @@ struct IntakeRuleRow {
 
 impl IntakeRuleRow {
     fn into_domain(self) -> Result<IntakeRule, StoreError> {
-        let decode_err = |col: &str, err: serde_json::Error| StoreError::Decode {
-            entity: "intake_rule",
-            message: format!("invalid {col}: {err}"),
-            source: Some(Box::new(err)),
-        };
-        let filter: TriggerFilter =
-            serde_json::from_value(self.filter_json).map_err(|e| decode_err("filter_json", e))?;
-        let verify_command: Vec<String> = serde_json::from_value(self.verify_command_json)
-            .map_err(|e| decode_err("verify_command_json", e))?;
-        let limits: LimitCeiling =
-            serde_json::from_value(self.limits_json).map_err(|e| decode_err("limits_json", e))?;
+        let filter: TriggerFilter = decode_json(self.filter_json, "intake_rule", "filter_json")?;
+        let verify_command: Vec<String> = decode_json(
+            self.verify_command_json,
+            "intake_rule",
+            "verify_command_json",
+        )?;
+        let limits: LimitCeiling = decode_json(self.limits_json, "intake_rule", "limits_json")?;
         let priority =
             WorkPriority::from_score(self.priority).ok_or_else(|| StoreError::Decode {
                 entity: "intake_rule",
@@ -198,7 +194,7 @@ impl IntakeRuleStore for PgStore {
 
         let row = match inserted {
             Ok(row) => row,
-            Err(err) if is_unique_violation(&err) => {
+            Err(err) if is_unique_violation(&err, None) => {
                 return Err(StoreError::IntakeRuleConflict {
                     reason: format!(
                         "an active intake rule named `{}` already exists for this repository",
@@ -336,7 +332,7 @@ impl IntakeRuleStore for PgStore {
 
         let row = match updated {
             Ok(row) => row,
-            Err(err) if is_unique_violation(&err) => {
+            Err(err) if is_unique_violation(&err, None) => {
                 return Err(StoreError::IntakeRuleConflict {
                     reason: format!(
                         "an active intake rule named `{name}` already exists for this repository"

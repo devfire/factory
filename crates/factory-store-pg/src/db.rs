@@ -1,9 +1,7 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::events::ChangeEvent;
-use factory_core::ids::{
-    IdempotencyKey, LeaseEpoch, RunId, Sha256Hex, StateName, TaskId, WorkerId,
-};
+use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, StateName, TaskId};
 use factory_core::intake::WorkItemStatus;
 use factory_core::model::{IdempotencyPolicy, IdempotentOutcome, RunStatus, TaskStatus};
 use serde::Serialize;
@@ -12,7 +10,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::events::PG_EVENTS_CHANNEL;
-use crate::mapping::{IdempotencyKeyRow, TaskStateInputRow, encode_run_status};
+use crate::mapping::{IdempotencyKeyRow, encode_run_status};
 
 pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
     if matches!(
@@ -39,9 +37,6 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
     }
 }
 
-/// Postgres SQLSTATE for `unique_violation`.
-pub(crate) const PG_UNIQUE_VIOLATION: &str = "23505";
-
 /// Single definition of the JSON-encoding helper shared by intake and
 /// repository persistence.
 pub(crate) fn encode_json<T: Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
@@ -51,10 +46,26 @@ pub(crate) fn encode_json<T: Serialize>(value: &T) -> Result<serde_json::Value, 
     })
 }
 
-/// Single definition of the unique-violation classifier shared by intake and
-/// repository persistence.
-pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {
-    sqlstate(err).is_some_and(|code| code == PG_UNIQUE_VIOLATION)
+/// True for a unique violation; `constraint` narrows it to one named constraint
+/// or unique index, `None` accepts any.
+pub(crate) fn is_unique_violation(err: &sqlx::Error, constraint: Option<&str>) -> bool {
+    err.as_database_error().is_some_and(|db_err| {
+        db_err.code().as_deref() == Some("23505")
+            && constraint.is_none_or(|name| db_err.constraint() == Some(name))
+    })
+}
+
+/// Decodes a stored JSON column, naming the entity and column on failure.
+pub(crate) fn decode_json<T: DeserializeOwned>(
+    value: serde_json::Value,
+    entity: &'static str,
+    column: &str,
+) -> Result<T, StoreError> {
+    serde_json::from_value(value).map_err(|e| StoreError::Decode {
+        entity,
+        message: format!("invalid {column}: {e}"),
+        source: Some(Box::new(e)),
+    })
 }
 
 /// DB strings for a closed work-item status list, for `status = ANY($n)` binds.
@@ -79,35 +90,14 @@ pub(crate) fn work_item_status_list_sql(statuses: &[WorkItemStatus]) -> String {
     out
 }
 
-/// SQLSTATEs where retrying the transaction can succeed (deadlock / serialization failure).
-pub(crate) fn is_retryable_sqlstate(code: &str) -> bool {
-    matches!(code, "40P01" | "40001")
-}
-
 /// SQLSTATE class 22 (`data_exception`), e.g. a NUL in `jsonb`.
 fn is_data_exception_sqlstate(code: &str) -> bool {
     code.starts_with("22")
 }
 
-fn sqlstate(err: &sqlx::Error) -> Option<std::borrow::Cow<'_, str>> {
+pub(crate) fn sqlstate(err: &sqlx::Error) -> Option<std::borrow::Cow<'_, str>> {
     err.as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
-}
-
-fn is_retryable_sqlx_err(err: &sqlx::Error) -> bool {
-    sqlstate(err).is_some_and(|code| is_retryable_sqlstate(&code))
-}
-
-/// True when `err` is a deadlock/serialization failure that a transaction
-/// retry can resolve; other backend errors must not be retried blindly.
-pub(crate) fn is_retryable_store_error(err: &StoreError) -> bool {
-    let StoreError::Backend { source, .. } = err else {
-        return false;
-    };
-    source
-        .as_deref()
-        .and_then(|e| e.downcast_ref::<sqlx::Error>())
-        .is_some_and(is_retryable_sqlx_err)
 }
 
 /// `now + ttl` without silent truncation or overflow: sub-second TTLs are
@@ -347,32 +337,6 @@ pub(crate) async fn complete_idempotency_tx<T: Serialize>(
     Ok(())
 }
 
-/// Locks a running task row only if `lease_owner` and `lease_epoch` still match.
-///
-/// Returns `StoreError::StaleLease` when the task is missing, not running, or fenced.
-pub(crate) async fn lock_fenced_task_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    task_id: TaskId,
-    lease_owner: &WorkerId,
-    lease_epoch: LeaseEpoch,
-) -> Result<TaskStateInputRow, StoreError> {
-    sqlx::query_as::<_, TaskStateInputRow>(
-        "SELECT run_id, state_name, input_revision_id FROM workflow_tasks \
-         WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
-         FOR UPDATE",
-    )
-    .bind(task_id.as_uuid())
-    .bind(lease_owner.as_str())
-    .bind(lease_epoch.as_i64())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?
-    .ok_or(StoreError::StaleLease {
-        task_id,
-        expected: lease_epoch,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_workflow_task_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -489,14 +453,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_deadlock_and_serialization_sqlstates_are_retryable() {
-        assert!(is_retryable_sqlstate("40P01"));
-        assert!(is_retryable_sqlstate("40001"));
-        assert!(!is_retryable_sqlstate("23505"));
-        assert!(!is_retryable_sqlstate("57P01"));
-    }
 
     #[test]
     fn checked_deadline_preserves_subsecond_and_rejects_overflow() {

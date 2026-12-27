@@ -8,8 +8,9 @@ use factory_core::ports::SweepReport;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{due_in, is_retryable_store_error, map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::db::{due_in, map_sqlx_err, push_event_tx, set_run_status_tx};
 use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow};
+use crate::retry::retry_on_deadlock;
 
 impl PgStore {
     pub(crate) async fn sweep_maintenance_impl(
@@ -65,41 +66,32 @@ impl PgStore {
     /// Rows are re-ordered by `(run_id, id)` before acquiring
     /// `workflow_runs` locks (via `push_event_tx` / `set_run_status_tx`),
     /// so concurrent sweeps cannot deadlock on run locks in timestamp
-    /// order; deadlock/serialization failures (40P01 / 40001) retry
-    /// the whole batch up to 3 times.
+    /// order; [`retry_on_deadlock`] reruns the whole batch.
     async fn reclaim_expired_leases(
         &self,
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
-        let mut attempt: u8 = 0;
-        loop {
-            let snapshot = *report;
-            match self.reclaim_expired_leases_once(now, limit, report).await {
-                Ok(()) => {
-                    // Counted at commit: a later sweep step may still fail.
-                    metrics::counter!("factory_leases_reclaimed_total", "action" => "requeued")
-                        .increment(report.reclaimed_ready - snapshot.reclaimed_ready);
-                    metrics::counter!("factory_leases_reclaimed_total", "action" => "outcome_unknown")
-                        .increment(report.marked_outcome_unknown - snapshot.marked_outcome_unknown);
-                    return Ok(());
-                }
-                Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
-                    *report = snapshot;
-                    attempt += 1;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let (requeued, unknown) =
+            retry_on_deadlock(|| self.reclaim_expired_leases_once(now, limit)).await?;
+        // Counted at commit: a later sweep step may still fail.
+        metrics::counter!("factory_leases_reclaimed_total", "action" => "requeued")
+            .increment(requeued);
+        metrics::counter!("factory_leases_reclaimed_total", "action" => "outcome_unknown")
+            .increment(unknown);
+        report.reclaimed_ready += requeued;
+        report.marked_outcome_unknown += unknown;
+        Ok(())
     }
 
+    /// Returns how many tasks were `(requeued, marked outcome-unknown)`.
     async fn reclaim_expired_leases_once(
         &self,
         now: DateTime<Utc>,
         limit: i64,
-        report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(u64, u64), StoreError> {
+        let (mut requeued, mut unknown) = (0, 0);
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut expired = sqlx::query_as::<_, ExpiredLeaseRow>(
             "SELECT id, run_id, idempotency_policy FROM workflow_tasks \
@@ -170,7 +162,7 @@ impl PgStore {
                     now,
                 )
                 .await?;
-                report.marked_outcome_unknown += 1;
+                unknown += 1;
             } else {
                 push_event_tx(
                     &mut tx,
@@ -181,12 +173,12 @@ impl PgStore {
                     now,
                 )
                 .await?;
-                report.reclaimed_ready += 1;
+                requeued += 1;
             }
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(())
+        Ok((requeued, unknown))
     }
 
     /// 2. Promote due retries.
@@ -199,26 +191,17 @@ impl PgStore {
         limit: i64,
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
-        let mut attempt: u8 = 0;
-        loop {
-            let snapshot = *report;
-            match self.promote_due_retries_once(now, limit, report).await {
-                Ok(()) => return Ok(()),
-                Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
-                    *report = snapshot;
-                    attempt += 1;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        report.promoted_retries +=
+            retry_on_deadlock(|| self.promote_due_retries_once(now, limit)).await?;
+        Ok(())
     }
 
     async fn promote_due_retries_once(
         &self,
         now: DateTime<Utc>,
         limit: i64,
-        report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
+        let mut promoted = 0;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut due = sqlx::query_as::<_, DueTaskRow>(
             "SELECT id, run_id FROM workflow_tasks t \
@@ -255,11 +238,11 @@ impl PgStore {
                 now,
             )
             .await?;
-            report.promoted_retries += 1;
+            promoted += 1;
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(())
+        Ok(promoted)
     }
 
     /// 3. Expire pending approvals (serialized with `decide_approval_idempotent` via `FOR UPDATE`).
@@ -272,26 +255,17 @@ impl PgStore {
         limit: i64,
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
-        let mut attempt: u8 = 0;
-        loop {
-            let snapshot = *report;
-            match self.expire_pending_approvals_once(now, limit, report).await {
-                Ok(()) => return Ok(()),
-                Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
-                    *report = snapshot;
-                    attempt += 1;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        report.expired_approvals +=
+            retry_on_deadlock(|| self.expire_pending_approvals_once(now, limit)).await?;
+        Ok(())
     }
 
     async fn expire_pending_approvals_once(
         &self,
         now: DateTime<Utc>,
         limit: i64,
-        report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
+        let mut expired = 0;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut approvals = sqlx::query_as::<_, ExpiredApprovalRow>(
             "SELECT id, run_id, task_id FROM approval_requests \
@@ -345,11 +319,11 @@ impl PgStore {
                 now,
             )
             .await?;
-            report.expired_approvals += 1;
+            expired += 1;
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(())
+        Ok(expired)
     }
 
     /// 4. Enforce run `wall_clock_deadline_at`.
@@ -357,8 +331,7 @@ impl PgStore {
     /// Candidates are selected without locking; each run is then enforced
     /// in its own transaction with lock order approvals -> tasks -> runs
     /// (the canonical order documented in db.rs), so this sweep cannot
-    /// deadlock other writers. Deadlock/serialization failures (40P01 /
-    /// 40001) retry up to 3 times.
+    /// deadlock other writers; deadlock retry as in (1).
     async fn enforce_wall_clock_deadlines(
         &self,
         now: DateTime<Utc>,
@@ -376,19 +349,8 @@ impl PgStore {
         .map_err(map_sqlx_err)?;
 
         for run_uuid in runs {
-            let mut attempt: u8 = 0;
-            loop {
-                match self.enforce_one_wall_clock_deadline(now, run_uuid).await {
-                    Ok(false) => break,
-                    Ok(true) => {
-                        report.timed_out_runs += 1;
-                        break;
-                    }
-                    Err(err) if attempt < 2 && is_retryable_store_error(&err) => {
-                        attempt += 1;
-                    }
-                    Err(err) => return Err(err),
-                }
+            if retry_on_deadlock(|| self.enforce_one_wall_clock_deadline(now, run_uuid)).await? {
+                report.timed_out_runs += 1;
             }
         }
 

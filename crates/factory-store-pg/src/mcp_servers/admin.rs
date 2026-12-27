@@ -11,7 +11,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{is_unique_violation, map_sqlx_err};
 use crate::workflow_rows::{ensure_workflow_exists, lock_workflow_tx};
 
 use super::{COLUMNS, McpServerRow, insert_audit_tx, tools_json};
@@ -406,10 +406,7 @@ impl McpAdminStore for PgStore {
 }
 
 fn map_name_conflict(e: sqlx::Error, name: &str) -> StoreError {
-    let is_unique = e
-        .as_database_error()
-        .is_some_and(|d| d.code().as_deref() == Some(crate::db::PG_UNIQUE_VIOLATION));
-    if is_unique {
+    if is_unique_violation(&e, None) {
         StoreError::McpServerNameConflict {
             name: name.to_owned(),
         }

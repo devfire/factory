@@ -7,6 +7,8 @@ use factory_core::intake::{MisfirePolicy, OverlapPolicy, Schedule, ScheduleSpec,
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use crate::db::decode_json;
+
 #[derive(FromRow)]
 pub(super) struct ScheduleRow {
     id: Uuid,
@@ -50,10 +52,9 @@ fn decode_err(message: String) -> StoreError {
 
 impl ScheduleRow {
     pub(super) fn into_domain(self) -> Result<Schedule, StoreError> {
-        let verify_command = serde_json::from_value(self.verify_command_json)
-            .map_err(|e| decode_err(format!("invalid verify_command_json: {e}")))?;
-        let limits = serde_json::from_value(self.limits_json)
-            .map_err(|e| decode_err(format!("invalid limits_json: {e}")))?;
+        let verify_command =
+            decode_json(self.verify_command_json, "schedule", "verify_command_json")?;
+        let limits = decode_json(self.limits_json, "schedule", "limits_json")?;
         let priority = WorkPriority::from_score(self.priority)
             .ok_or_else(|| decode_err(format!("unknown priority {}", self.priority)))?;
         let overlap_policy = OverlapPolicy::parse(&self.overlap_policy)

@@ -15,9 +15,8 @@ use factory_core::model::{
 use factory_core::ports::FinishAttemptRequest;
 
 use crate::PgStore;
-use crate::db::{
-    lease_ttl_micros, lock_fenced_task_tx, map_sqlx_err, push_event_tx, set_run_status_tx,
-};
+use crate::db::{decode_json, lease_ttl_micros, map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::fence::{fence_task_tx, require_running_attempt};
 
 impl PgStore {
     pub(crate) async fn renew_lease_impl(
@@ -27,26 +26,20 @@ impl PgStore {
         lease_epoch: LeaseEpoch,
         lease_ttl: Duration,
     ) -> Result<(), StoreError> {
-        let res = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        fence_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
+        sqlx::query(
             "UPDATE workflow_tasks \
              SET lease_expires_at = NOW() + $1 * INTERVAL '1 microsecond', \
                  last_heartbeat_at = NOW(), updated_at = NOW() \
-             WHERE id = $2 AND status = 'running' AND lease_owner = $3 AND lease_epoch = $4",
+             WHERE id = $2",
         )
         .bind(lease_ttl_micros(lease_ttl)?)
         .bind(task_id.as_uuid())
-        .bind(lease_owner.as_str())
-        .bind(lease_epoch.as_i64())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-
-        if res.rows_affected() == 0 {
-            return Err(StoreError::StaleLease {
-                task_id,
-                expected: lease_epoch,
-            });
-        }
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -62,7 +55,7 @@ impl PgStore {
     ) -> Result<TaskAttempt, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        let task_row = lock_fenced_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
+        let task_row = fence_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
         let run_id = RunId::from_uuid(task_row.run_id);
 
         // Lock the parent run row so concurrent attempt starts cannot race past the cap.
@@ -72,12 +65,7 @@ impl PgStore {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
-        let limits: RunLimits =
-            serde_json::from_value(limits_json).map_err(|e| StoreError::Decode {
-                entity: "workflow_run",
-                message: format!("invalid limits_json: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let limits: RunLimits = decode_json(limits_json, "workflow_run", "limits_json")?;
 
         let run_attempts: i32 = sqlx::query_scalar(
             "SELECT COUNT(*)::int AS cnt \
@@ -198,30 +186,21 @@ impl PgStore {
             message: format!("attempt skills serialize failed: {e}"),
             source: Some(Box::new(e)),
         })?;
-        // Same lease fencing as `record_attempt_finished`: a reclaimed
-        // attempt must not be overwritten by its previous owner.
+        // A reclaimed attempt must not be overwritten by its previous owner.
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        fence_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
         let res = sqlx::query(
-            "UPDATE task_attempts a \
-             SET skills_json = $1 \
-             FROM workflow_tasks t \
-             WHERE a.id = $2 AND a.task_id = $3 AND a.status = 'running' \
-               AND t.id = a.task_id AND t.status = 'running' \
-               AND t.lease_owner = $4 AND t.lease_epoch = $5",
+            "UPDATE task_attempts SET skills_json = $1 \
+             WHERE id = $2 AND task_id = $3 AND status = 'running'",
         )
         .bind(skills_json)
         .bind(attempt_id.as_uuid())
         .bind(task_id.as_uuid())
-        .bind(lease_owner.as_str())
-        .bind(lease_epoch.as_i64())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        if res.rows_affected() == 0 {
-            return Err(StoreError::StaleLease {
-                task_id,
-                expected: lease_epoch,
-            });
-        }
+        require_running_attempt(res.rows_affected(), task_id, lease_epoch)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -241,14 +220,19 @@ impl PgStore {
         // Fenced on the live lease: a worker whose lease was reclaimed
         // (attempt already `lease_expired`, task re-claimed under a new
         // epoch) must not overwrite the recorded outcome.
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        fence_task_tx(
+            &mut tx,
+            fence.task_id,
+            &fence.lease_owner,
+            fence.lease_epoch,
+        )
+        .await?;
         let res = sqlx::query(
-            "UPDATE task_attempts a \
+            "UPDATE task_attempts \
              SET status = $1, exit_code = $2, error_kind = $3, finished_at = $4, \
-                 llm_provider_id = $9 \
-             FROM workflow_tasks t \
-             WHERE a.id = $5 AND a.task_id = $6 AND a.status = 'running' \
-               AND t.id = a.task_id AND t.status = 'running' \
-               AND t.lease_owner = $7 AND t.lease_epoch = $8",
+                 llm_provider_id = $7 \
+             WHERE id = $5 AND task_id = $6 AND status = 'running'",
         )
         .bind(status.as_db_str())
         .bind(exit_code)
@@ -256,18 +240,12 @@ impl PgStore {
         .bind(now)
         .bind(attempt_id.as_uuid())
         .bind(fence.task_id.as_uuid())
-        .bind(fence.lease_owner.as_str())
-        .bind(fence.lease_epoch.as_i64())
         .bind(llm_provider_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        if res.rows_affected() == 0 {
-            return Err(StoreError::StaleLease {
-                task_id: fence.task_id,
-                expected: fence.lease_epoch,
-            });
-        }
+        require_running_attempt(res.rows_affected(), fence.task_id, fence.lease_epoch)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 }

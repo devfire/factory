@@ -15,7 +15,7 @@ use factory_core::mcp::{
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::db::map_sqlx_err;
+use crate::db::{decode_json, map_sqlx_err};
 
 pub(crate) const COLUMNS: &str = "id, tenant_id, name, transport, endpoint_url, auth_mode, \
     auth_status, oauth_config_json, oauth_scopes, oauth_client_profile, secret_encrypted, \
@@ -141,13 +141,7 @@ pub(crate) fn parse_tools_opt(
     if v.is_null() {
         return Ok(None);
     }
-    serde_json::from_value(v.clone())
-        .map(Some)
-        .map_err(|e| StoreError::Decode {
-            entity: "workflow_mcp_servers",
-            message: format!("invalid allowed_tools_json: {e}"),
-            source: Some(Box::new(e)),
-        })
+    decode_json(v.clone(), "workflow_mcp_servers", "allowed_tools_json").map(Some)
 }
 
 pub(crate) async fn insert_audit_tx(

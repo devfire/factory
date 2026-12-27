@@ -16,6 +16,8 @@ use factory_core::ports::ArtifactSlice;
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use crate::db::decode_json;
+
 pub(crate) fn encode_run_status(status: &RunStatus) -> (&'static str, serde_json::Value) {
     match status {
         RunStatus::Pending => ("pending", serde_json::json!({})),
@@ -157,18 +159,9 @@ pub(crate) struct RunRow {
 impl RunRow {
     pub(crate) fn into_domain(self) -> Result<WorkflowRun, StoreError> {
         let r = self;
-        let limits: RunLimits =
-            serde_json::from_value(r.limits_json).map_err(|e| StoreError::Decode {
-                entity: "workflow_run",
-                message: format!("invalid limits_json: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let limits: RunLimits = decode_json(r.limits_json, "workflow_run", "limits_json")?;
         let verify_command: Vec<String> =
-            serde_json::from_value(r.verify_command_json).map_err(|e| StoreError::Decode {
-                entity: "workflow_run",
-                message: format!("invalid verify_command_json: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+            decode_json(r.verify_command_json, "workflow_run", "verify_command_json")?;
         let workflow_revision = r
             .workflow_revision
             .map(|rev| {
@@ -196,24 +189,12 @@ impl RunRow {
             workflow_sha256: Sha256Hex::parse(&r.workflow_sha256)?,
             repo_url: r.repo_url,
             repository_id: r.repository_id.map(RepositoryId::from_uuid),
-            environment: serde_json::from_value(r.environment_json).map_err(|e| {
-                StoreError::Decode {
-                    entity: "workflow_run",
-                    message: format!("invalid environment_json: {e}"),
-                    source: Some(Box::new(e)),
-                }
-            })?,
+            environment: decode_json(r.environment_json, "workflow_run", "environment_json")?,
             requested_by: r.requested_by,
             work_item_id: r.work_item_id.map(WorkItemId::from_uuid),
             origin: r
                 .source_issue_json
-                .map(|val| {
-                    serde_json::from_value::<RunWorkOrigin>(val).map_err(|e| StoreError::Decode {
-                        entity: "workflow_run",
-                        message: format!("invalid source_issue_json: {e}"),
-                        source: Some(Box::new(e)),
-                    })
-                })
+                .map(|val| decode_json::<RunWorkOrigin>(val, "workflow_run", "source_issue_json"))
                 .transpose()?,
             change_request_url: r.change_request_url,
             base_commit_sha: CommitSha::parse(&r.base_commit_sha)?,

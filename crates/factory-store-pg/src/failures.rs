@@ -5,11 +5,11 @@ use factory_core::error::StoreError;
 use factory_core::ids::RunId;
 use factory_core::model::{RunStatus, TaskStatus};
 use factory_core::ports::{FailTaskTransition, ScheduleRetryTransition};
-use uuid::Uuid;
 
 use crate::PgStore;
 use crate::artifacts::insert_artifact_tx;
-use crate::db::{lock_fenced_task_tx, map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::db::{map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::fence::fence_task_tx;
 use crate::transitions::{
     RunMetricsDelta, apply_run_metrics_tx, check_post_step_budgets, fail_run_budget_exceeded_tx,
 };
@@ -22,27 +22,27 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        // Update the fenced task row and derive `run_id` from it so the
-        // caller-supplied run id cannot redirect run metrics/events.
-        let owner_run_id: Uuid = sqlx::query_scalar(
+        // Derive `run_id` from the fenced task row so the caller-supplied
+        // run id cannot redirect run metrics/events.
+        let task_row = fence_task_tx(
+            &mut tx,
+            failure.fence.task_id,
+            &failure.fence.lease_owner,
+            failure.fence.lease_epoch,
+        )
+        .await?;
+        let run_id = RunId::from_uuid(task_row.run_id);
+        sqlx::query(
             "UPDATE workflow_tasks \
              SET status = $1, lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 \
-             WHERE id = $3 AND status = 'running' AND lease_owner = $4 AND lease_epoch = $5 \
-             RETURNING run_id",
+             WHERE id = $3",
         )
         .bind(failure.task_status.as_db_str())
         .bind(now)
         .bind(failure.fence.task_id.as_uuid())
-        .bind(failure.fence.lease_owner.as_str())
-        .bind(failure.fence.lease_epoch.as_i64())
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await
-        .map_err(map_sqlx_err)?
-        .ok_or(StoreError::StaleLease {
-            task_id: failure.fence.task_id,
-            expected: failure.fence.lease_epoch,
-        })?;
-        let run_id = RunId::from_uuid(owner_run_id);
+        .map_err(map_sqlx_err)?;
         for artifact in &failure.artifacts {
             insert_artifact_tx(&mut tx, run_id, failure.fence.task_id, artifact, now).await?;
         }
@@ -93,7 +93,7 @@ impl PgStore {
         // Derive `run_id` from the locked task row so the caller-supplied
         // run id cannot redirect run metrics/events.
         let task_id = retry.fence.task_id;
-        let task_row = lock_fenced_task_tx(
+        let task_row = fence_task_tx(
             &mut tx,
             task_id,
             &retry.fence.lease_owner,

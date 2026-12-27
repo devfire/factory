@@ -13,7 +13,9 @@ use factory_core::model::LimitCeiling;
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::db::{encode_json, map_sqlx_err, work_item_status_list_sql, work_item_status_values};
+use crate::db::{
+    decode_json, encode_json, map_sqlx_err, work_item_status_list_sql, work_item_status_values,
+};
 use crate::intake::outbox::upsert_outbox_tx;
 use crate::intake::rules::validate_workflow_ref_tx;
 use crate::repositories::lock_repository_tx;
@@ -84,18 +86,9 @@ impl WorkItemRow {
             .external_issue_number
             .map(|n| u64::try_from(n).map_err(|_| dec(format!("negative issue number {n}"))))
             .transpose()?;
-        let verify_command: Vec<String> = serde_json::from_value(self.verify_command_json)
-            .map_err(|e| StoreError::Decode {
-                entity: "work_item",
-                message: format!("invalid verify_command_json: {e}"),
-                source: Some(Box::new(e)),
-            })?;
-        let limits: LimitCeiling =
-            serde_json::from_value(self.limits_json).map_err(|e| StoreError::Decode {
-                entity: "work_item",
-                message: format!("invalid limits_json: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let verify_command: Vec<String> =
+            decode_json(self.verify_command_json, "work_item", "verify_command_json")?;
+        let limits: LimitCeiling = decode_json(self.limits_json, "work_item", "limits_json")?;
         let creator = match self.creator_kind.as_str() {
             "user" => {
                 let user_id = self

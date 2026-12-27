@@ -14,7 +14,8 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{decode_json, map_sqlx_err};
+use crate::fence::{fence_task_tx, require_running_attempt};
 
 use super::{COLUMNS, McpServerRow};
 
@@ -197,15 +198,11 @@ impl BoundRow {
         {
             None
         } else {
-            Some(
-                serde_json::from_value(self.oauth_config_json.clone()).map_err(|e| {
-                    StoreError::Decode {
-                        entity: "mcp_servers",
-                        message: e.to_string(),
-                        source: Some(Box::new(e)),
-                    }
-                })?,
-            )
+            Some(decode_json(
+                self.oauth_config_json.clone(),
+                "mcp_servers",
+                "oauth_config_json",
+            )?)
         };
         sqlx::query("INSERT INTO run_mcp_servers (tenant_id, run_id, mcp_server_id, name, transport, endpoint_url, auth_mode, connected_by_user_id, oauth_client_id, oauth_resource, binding_allowed_tools_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (tenant_id, run_id, mcp_server_id) DO NOTHING")
             .bind(tenant_id).bind(run_id).bind(self.mcp_server_id).bind(&self.name).bind(&self.transport)
@@ -368,17 +365,20 @@ impl PgStore {
             message: format!("attempt mcp servers serialize failed: {e}"),
             source: Some(Box::new(e)),
         })?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        fence_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
         let res = sqlx::query(
-            "UPDATE task_attempts a SET mcp_servers_json=$1 FROM workflow_tasks t \
-             WHERE a.id=$2 AND a.task_id=$3 AND a.status='running' AND t.id=a.task_id AND t.status='running' AND t.lease_owner=$4 AND t.lease_epoch=$5")
-            .bind(json).bind(attempt_id.as_uuid()).bind(task_id.as_uuid()).bind(lease_owner.as_str()).bind(lease_epoch.as_i64())
-            .execute(&self.pool).await.map_err(map_sqlx_err)?;
-        if res.rows_affected() == 0 {
-            return Err(StoreError::StaleLease {
-                task_id,
-                expected: lease_epoch,
-            });
-        }
+            "UPDATE task_attempts SET mcp_servers_json = $1 \
+             WHERE id = $2 AND task_id = $3 AND status = 'running'",
+        )
+        .bind(json)
+        .bind(attempt_id.as_uuid())
+        .bind(task_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        require_running_attempt(res.rows_affected(), task_id, lease_epoch)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 }

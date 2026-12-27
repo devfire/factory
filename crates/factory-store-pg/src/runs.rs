@@ -5,19 +5,24 @@ use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{CommitSha, IdempotencyKey, RevisionId, RunId, Sha256Hex, TaskId};
+use factory_core::ids::{
+    CommitSha, IdempotencyKey, RepositoryId, RevisionId, RunId, Sha256Hex, StateName, TaskId,
+    WorkflowId,
+};
 use factory_core::intake::RunWorkOrigin;
+use factory_core::llm_provider::LlmProviderKind;
 use factory_core::model::{
-    CostUsd, CreateRunRequest, IdempotentOutcome, RunCreator, RunLimits, RunStatus, RunTarget,
-    RunWorkflowSource, TaskStatus, WorkflowRun,
+    CostUsd, CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, RunCreator, RunLimits,
+    RunStatus, RunTarget, RunWorkflowSource, TaskStatus, WorkflowRun,
 };
 use factory_core::repository::WorkflowPolicy;
 use serde::Serialize;
 use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{
-    IdempotencyClaim, checked_deadline, claim_idempotency_tx, complete_idempotency_tx,
+    IdempotencyClaim, checked_deadline, claim_idempotency_tx, complete_idempotency_tx, encode_json,
     fingerprint_json, insert_workflow_task_tx, map_sqlx_err, push_event_tx, run_idempotent_tx,
 };
 use crate::llm_providers::parse_llm_kind;
@@ -117,8 +122,6 @@ impl PgStore {
         }
     }
 
-    // Cohesive single-transaction run insertion; splitting it would fragment the atomic SQL flow.
-    #[allow(clippy::too_many_lines)]
     async fn insert_run_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -128,104 +131,22 @@ impl PgStore {
         now: DateTime<Utc>,
     ) -> Result<WorkflowRun, StoreError> {
         let tenant_id = creator.tenant_id();
-        let llm_provider_ids = req.llm_provider_ids.as_slice();
-        let mcp_server_ids = req.mcp_server_ids.as_slice();
 
         // Validate inside the transaction, after the idempotency replay
         // lookup: a provider deleted/disabled after the original creation
         // must not break replays, and `FOR SHARE` prevents a concurrent
         // deletion from surfacing as a raw FK 23503 on insert below.
         let mut validated_llm = self
-            .validate_conn_ids_tx(tx, tenant_id, llm_provider_ids)
+            .validate_conn_ids_tx(tx, tenant_id, req.llm_provider_ids.as_slice())
             .await?;
 
-        // Permissions, policy and budgets of a registered repository are
-        // enforced in the same transaction that creates the run.
-        let repository = match &req.target {
-            RunTarget::Url(_) => None,
-            RunTarget::Repository(id) => Some(lock_repository_tx(tx, tenant_id, *id).await?),
-        };
-        let (repo_url, environment, limits) = match (&req.target, &repository) {
-            (RunTarget::Url(url), _) => (url.clone(), BTreeMap::new(), req.limits.clone()),
-            (RunTarget::Repository(id), found) => {
-                let Some(found) = found else {
-                    return Err(StoreError::RepositoryNotFound(*id));
-                };
-                let settings = &found.settings;
-                // Interactive user runs enforce `run_access`; system runs
-                // (schedules, security alerts, external sources) are already
-                // admin-authorized via their enabled rule/schedule.
-                if let Some(auth) = creator.user_auth()
-                    && !settings.run_access.permits(auth)
-                {
-                    return Err(StoreError::Forbidden {
-                        reason: "you may not start runs against this repository".to_owned(),
-                    });
-                }
-                if settings.workflow_policy == WorkflowPolicy::SavedOnly
-                    && matches!(req.workflow, RunWorkflowSource::Inline { .. })
-                {
-                    return Err(StoreError::Forbidden {
-                        reason: "this repository only runs saved workflows".to_owned(),
-                    });
-                }
-                (
-                    found.clone_url.clone(),
-                    settings.environment.clone(),
-                    settings.limits.clamp(&req.limits)?,
-                )
-            }
-        };
-        let (workflow_id, workflow_revision, workflow_name, workflow_yaml) = match &req.workflow {
-            RunWorkflowSource::Inline {
-                workflow_name,
-                workflow_yaml,
-            } => (None, None, workflow_name.clone(), workflow_yaml.clone()),
-            RunWorkflowSource::Saved {
-                workflow_id,
-                revision,
-            } => {
-                let resolved =
-                    resolve_saved_workflow_tx(tx, tenant_id, *workflow_id, *revision).await?;
-                (
-                    Some(resolved.workflow_id),
-                    Some(resolved.revision),
-                    resolved.workflow_name,
-                    resolved.workflow_yaml,
-                )
-            }
-        };
-        let workflow_revision_i32 = workflow_revision
-            .map(|rev| {
-                i32::try_from(rev).map_err(|_| StoreError::InvalidTransition {
-                    reason: format!("workflow revision {rev} out of range"),
-                })
-            })
-            .transpose()?;
-
-        // Snapshot a saved workflow's current LLM bindings onto the run
-        // (in this transaction) so a later admin rebind cannot change
-        // which connection an in-flight run bills. Inline runs already
-        // snapshot the submitter's explicit `llm_provider_ids`.
-        if let Some(saved_workflow_id) = workflow_id {
-            let bound = sqlx::query_as::<_, (uuid::Uuid, String)>(
-                "SELECT llm_provider_id, kind FROM workflow_llm_providers \
-                 WHERE tenant_id = $1 AND workflow_id = $2 ORDER BY created_at, llm_provider_id",
-            )
-            .bind(tenant_id)
-            .bind(saved_workflow_id.as_uuid())
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(map_sqlx_err)?;
-            for (llm_provider_id, kind) in bound {
-                validated_llm.push((
-                    llm_provider_id,
-                    parse_llm_kind("workflow_llm_providers", &kind)?,
-                ));
-            }
+        let target = resolve_run_target_tx(tx, &creator, req).await?;
+        let source = resolve_workflow_source_tx(tx, tenant_id, &req.workflow).await?;
+        if let Some(saved_workflow_id) = source.workflow_id {
+            validated_llm.extend(bound_llm_providers_tx(tx, tenant_id, saved_workflow_id).await?);
         }
 
-        let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&workflow_yaml)?;
+        let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&source.yaml)?;
         if let RunTarget::Url(url) = &req.target {
             dsl_exec::check_bare_url_publication(&workflow, url)?;
         }
@@ -237,154 +158,276 @@ impl PgStore {
             .resolve_run_snapshot_entries_tx(tx, tenant_id, &workflow)
             .await?;
 
-        let run_id = RunId::new();
         let wall_clock_deadline_at = checked_deadline(
             now,
-            Duration::from_secs(limits.max_wall_clock_seconds()),
+            Duration::from_secs(target.limits.max_wall_clock_seconds()),
             "wall clock",
         )?;
-        let limits_json = serde_json::to_value(&limits).map_err(|e| StoreError::Backend {
-            message: format!("limits serialize failed: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-        let verify_json =
-            serde_json::to_value(&req.verify_command).map_err(|e| StoreError::Backend {
-                message: format!("verify_command serialize failed: {e}"),
-                source: Some(Box::new(e)),
-            })?;
-        let source_issue_json = origin
-            .as_ref()
-            .map(|o| {
-                serde_json::to_value(o).map_err(|e| StoreError::Backend {
-                    message: format!("source_issue serialize failed: {e}"),
-                    source: Some(Box::new(e)),
-                })
-            })
-            .transpose()?;
-        let work_item_id = origin.as_ref().map(|o| o.work_item_id);
-
-        sqlx::query(
-            "INSERT INTO workflow_runs ( \
-                tenant_id, created_by_user_id, sod_blocked_user_id, \
-                id, workflow_id, workflow_revision, workflow_name, workflow_yaml, workflow_sha256, \
-                repo_url, base_commit_sha, prompt, verify_command_json, status, status_detail_json, \
-                limits_json, transitions_count, active_seconds, cost_usd, created_at, updated_at, \
-                wall_clock_deadline_at, llm_providers_snapshotted, \
-                repository_id, environment_json, requested_by, work_item_id, source_issue_json \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', '{}'::jsonb, $14, 0, 0, 0, $15, $15, $16, true, $17, $18, $19, $20, $21)",
-        )
-        .bind(tenant_id)
-        .bind(creator.created_by_user_id())
-        .bind(creator.sod_blocked_user_id())
-        .bind(run_id.as_uuid())
-        .bind(workflow_id.map(|id| id.as_uuid()))
-        .bind(workflow_revision_i32)
-        .bind(&workflow_name)
-        .bind(&workflow_yaml)
-        .bind(workflow_sha256.as_str())
-        .bind(&repo_url)
-        .bind(req.base_commit_sha.as_str())
-        .bind(&req.prompt)
-        .bind(verify_json)
-        .bind(limits_json)
-        .bind(now)
-        .bind(wall_clock_deadline_at)
-        .bind(repository.as_ref().map(|r| r.id.as_uuid()))
-        .bind(sqlx::types::Json(&environment))
-        .bind(creator.actor_label())
-        .bind(work_item_id.map(|w| w.as_uuid()))
-        .bind(source_issue_json)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        self.resolve_and_snapshot_run_mcp_servers_tx(
-            tx,
-            &crate::mcp_servers::execution::RunMcpSnapshotParams {
-                tenant_id,
-                caller: creator.user_auth(),
-                workflow_id: workflow_id.map(|id| id.as_uuid()),
-                workflow: &workflow,
-                run_id: run_id.as_uuid(),
-                mcp_server_ids,
-                now,
-            },
-        )
-        .await?;
-
-        self.insert_run_llm_providers_tx(tx, tenant_id, run_id.as_uuid(), &validated_llm, now)
-            .await?;
-
-        self.snapshot_run_skills_tx(tx, tenant_id, run_id, &skill_entries, now)
-            .await?;
-
-        let base_rev_id = RevisionId::new();
-        sqlx::query(
-            "INSERT INTO workspace_revisions ( \
-                id, run_id, repo_url, base_commit_sha, revision_ref, created_at \
-             ) VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(base_rev_id.as_uuid())
-        .bind(run_id.as_uuid())
-        .bind(&repo_url)
-        .bind(req.base_commit_sha.as_str())
-        .bind(req.base_commit_sha.as_str())
-        .bind(now)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let task_id = TaskId::new();
-        insert_workflow_task_tx(
-            tx,
-            task_id,
-            run_id,
-            &initial_state,
-            1,
-            TaskStatus::Ready,
-            initial_policy,
-            Some(base_rev_id.as_uuid()),
-            serde_json::json!({ "prompt": req.prompt }),
-            now,
-        )
-        .await?;
-
-        push_event_tx(
-            tx,
-            run_id,
-            Some(task_id),
-            "RunCreated",
-            serde_json::json!({ "workflow_name": workflow_name }),
-            now,
-        )
-        .await?;
-
-        Ok(WorkflowRun {
-            id: run_id,
+        let run = WorkflowRun {
+            id: RunId::new(),
             tenant_id,
-            workflow_id,
-            workflow_revision,
-            workflow_name,
-            workflow_yaml,
+            workflow_id: source.workflow_id,
+            workflow_revision: source.revision,
+            workflow_name: source.name,
+            workflow_yaml: source.yaml,
             workflow_sha256,
-            repo_url,
-            repository_id: repository.as_ref().map(|r| r.id),
-            environment,
+            repo_url: target.repo_url,
+            repository_id: target.repository_id,
+            environment: target.environment,
             requested_by: creator.actor_label().to_owned(),
-            work_item_id,
+            work_item_id: origin.as_ref().map(|o| o.work_item_id),
             origin,
             change_request_url: None,
             base_commit_sha: req.base_commit_sha.clone(),
             prompt: req.prompt.clone(),
             verify_command: req.verify_command.clone(),
             status: RunStatus::Pending,
-            limits,
+            limits: target.limits,
             transitions_count: 0,
             active_seconds: 0,
             cost_usd: CostUsd::ZERO,
             created_at: now,
             updated_at: now,
             wall_clock_deadline_at,
-        })
+        };
+        insert_run_row_tx(tx, &creator, &run).await?;
+
+        self.resolve_and_snapshot_run_mcp_servers_tx(
+            tx,
+            &crate::mcp_servers::execution::RunMcpSnapshotParams {
+                tenant_id,
+                caller: creator.user_auth(),
+                workflow_id: run.workflow_id.map(|id| id.as_uuid()),
+                workflow: &workflow,
+                run_id: run.id.as_uuid(),
+                mcp_server_ids: req.mcp_server_ids.as_slice(),
+                now,
+            },
+        )
+        .await?;
+        self.insert_run_llm_providers_tx(tx, tenant_id, run.id.as_uuid(), &validated_llm, now)
+            .await?;
+        self.snapshot_run_skills_tx(tx, tenant_id, run.id, &skill_entries, now)
+            .await?;
+
+        seed_first_task_tx(tx, &run, &initial_state, initial_policy).await?;
+        Ok(run)
     }
+}
+
+/// What a run executes against, after repository policy has been applied.
+struct ResolvedTarget {
+    repository_id: Option<RepositoryId>,
+    repo_url: String,
+    environment: BTreeMap<String, String>,
+    limits: RunLimits,
+}
+
+/// Enforces permissions, policy and budgets of a registered repository in the
+/// same transaction that creates the run.
+async fn resolve_run_target_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    creator: &RunCreator<'_>,
+    req: &CreateRunRequest,
+) -> Result<ResolvedTarget, StoreError> {
+    let id = match &req.target {
+        RunTarget::Url(url) => {
+            return Ok(ResolvedTarget {
+                repository_id: None,
+                repo_url: url.clone(),
+                environment: BTreeMap::new(),
+                limits: req.limits.clone(),
+            });
+        }
+        RunTarget::Repository(id) => *id,
+    };
+    let found = lock_repository_tx(tx, creator.tenant_id(), id).await?;
+    let settings = &found.settings;
+    // Interactive user runs enforce `run_access`; system runs
+    // (schedules, security alerts, external sources) are already
+    // admin-authorized via their enabled rule/schedule.
+    if let Some(auth) = creator.user_auth()
+        && !settings.run_access.permits(auth)
+    {
+        return Err(StoreError::Forbidden {
+            reason: "you may not start runs against this repository".to_owned(),
+        });
+    }
+    if settings.workflow_policy == WorkflowPolicy::SavedOnly
+        && matches!(req.workflow, RunWorkflowSource::Inline { .. })
+    {
+        return Err(StoreError::Forbidden {
+            reason: "this repository only runs saved workflows".to_owned(),
+        });
+    }
+    Ok(ResolvedTarget {
+        repository_id: Some(found.id),
+        repo_url: found.clone_url.clone(),
+        environment: settings.environment.clone(),
+        limits: settings.limits.clamp(&req.limits)?,
+    })
+}
+
+/// The workflow text a run snapshots; inline workflows have no id or revision.
+struct ResolvedSource {
+    workflow_id: Option<WorkflowId>,
+    revision: Option<u32>,
+    name: String,
+    yaml: String,
+}
+
+async fn resolve_workflow_source_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    source: &RunWorkflowSource,
+) -> Result<ResolvedSource, StoreError> {
+    match source {
+        RunWorkflowSource::Inline {
+            workflow_name,
+            workflow_yaml,
+        } => Ok(ResolvedSource {
+            workflow_id: None,
+            revision: None,
+            name: workflow_name.clone(),
+            yaml: workflow_yaml.clone(),
+        }),
+        RunWorkflowSource::Saved {
+            workflow_id,
+            revision,
+        } => {
+            let resolved =
+                resolve_saved_workflow_tx(tx, tenant_id, *workflow_id, *revision).await?;
+            Ok(ResolvedSource {
+                workflow_id: Some(resolved.workflow_id),
+                revision: Some(resolved.revision),
+                name: resolved.workflow_name,
+                yaml: resolved.workflow_yaml,
+            })
+        }
+    }
+}
+
+/// A saved workflow's current LLM bindings, snapshotted onto the run (in this
+/// transaction) so a later admin rebind cannot change which connection an
+/// in-flight run bills. Inline runs already snapshot the submitter's explicit
+/// `llm_provider_ids`.
+async fn bound_llm_providers_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    workflow_id: WorkflowId,
+) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
+    let bound = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT llm_provider_id, kind FROM workflow_llm_providers \
+         WHERE tenant_id = $1 AND workflow_id = $2 ORDER BY created_at, llm_provider_id",
+    )
+    .bind(tenant_id)
+    .bind(workflow_id.as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    bound
+        .into_iter()
+        .map(|(id, kind)| Ok((id, parse_llm_kind("workflow_llm_providers", &kind)?)))
+        .collect()
+}
+
+async fn insert_run_row_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    creator: &RunCreator<'_>,
+    run: &WorkflowRun,
+) -> Result<(), StoreError> {
+    let workflow_revision = run
+        .workflow_revision
+        .map(|rev| {
+            i32::try_from(rev).map_err(|_| StoreError::InvalidTransition {
+                reason: format!("workflow revision {rev} out of range"),
+            })
+        })
+        .transpose()?;
+    let source_issue_json = run.origin.as_ref().map(encode_json).transpose()?;
+
+    sqlx::query(
+        "INSERT INTO workflow_runs ( \
+            tenant_id, created_by_user_id, sod_blocked_user_id, \
+            id, workflow_id, workflow_revision, workflow_name, workflow_yaml, workflow_sha256, \
+            repo_url, base_commit_sha, prompt, verify_command_json, status, status_detail_json, \
+            limits_json, transitions_count, active_seconds, cost_usd, created_at, updated_at, \
+            wall_clock_deadline_at, llm_providers_snapshotted, \
+            repository_id, environment_json, requested_by, work_item_id, source_issue_json \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', '{}'::jsonb, $14, 0, 0, 0, $15, $15, $16, true, $17, $18, $19, $20, $21)",
+    )
+    .bind(run.tenant_id)
+    .bind(creator.created_by_user_id())
+    .bind(creator.sod_blocked_user_id())
+    .bind(run.id.as_uuid())
+    .bind(run.workflow_id.map(|id| id.as_uuid()))
+    .bind(workflow_revision)
+    .bind(&run.workflow_name)
+    .bind(&run.workflow_yaml)
+    .bind(run.workflow_sha256.as_str())
+    .bind(&run.repo_url)
+    .bind(run.base_commit_sha.as_str())
+    .bind(&run.prompt)
+    .bind(encode_json(&run.verify_command)?)
+    .bind(encode_json(&run.limits)?)
+    .bind(run.created_at)
+    .bind(run.wall_clock_deadline_at)
+    .bind(run.repository_id.map(|id| id.as_uuid()))
+    .bind(sqlx::types::Json(&run.environment))
+    .bind(&run.requested_by)
+    .bind(run.work_item_id.map(|id| id.as_uuid()))
+    .bind(source_issue_json)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+/// Records the base workspace revision, the initial task and `RunCreated`.
+async fn seed_first_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    run: &WorkflowRun,
+    initial_state: &StateName,
+    initial_policy: IdempotencyPolicy,
+) -> Result<(), StoreError> {
+    let base_rev_id = RevisionId::new();
+    sqlx::query(
+        "INSERT INTO workspace_revisions ( \
+            id, run_id, repo_url, base_commit_sha, revision_ref, created_at \
+         ) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(base_rev_id.as_uuid())
+    .bind(run.id.as_uuid())
+    .bind(&run.repo_url)
+    .bind(run.base_commit_sha.as_str())
+    .bind(run.base_commit_sha.as_str())
+    .bind(run.created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    let task_id = TaskId::new();
+    insert_workflow_task_tx(
+        tx,
+        task_id,
+        run.id,
+        initial_state,
+        1,
+        TaskStatus::Ready,
+        initial_policy,
+        Some(base_rev_id.as_uuid()),
+        serde_json::json!({ "prompt": run.prompt }),
+        run.created_at,
+    )
+    .await?;
+
+    push_event_tx(
+        tx,
+        run.id,
+        Some(task_id),
+        "RunCreated",
+        serde_json::json!({ "workflow_name": run.workflow_name }),
+        run.created_at,
+    )
+    .await
 }

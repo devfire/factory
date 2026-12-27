@@ -12,7 +12,8 @@ use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{lock_fenced_task_tx, map_sqlx_err, notify_change_tx};
+use crate::db::{map_sqlx_err, notify_change_tx};
+use crate::fence::fence_task_tx;
 use crate::prune::PRUNE_BATCH;
 
 /// How long a finished attempt's chunks stay for followers still reading.
@@ -34,7 +35,7 @@ impl PgStore {
             return Ok(());
         }
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let task = lock_fenced_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
+        let task = fence_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
         let tenant_id: Uuid =
             sqlx::query_scalar("SELECT tenant_id FROM workflow_runs WHERE id = $1")
                 .bind(task.run_id)

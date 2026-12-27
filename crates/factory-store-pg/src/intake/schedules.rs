@@ -32,7 +32,7 @@ fn first_fire(cron_expr: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, Stor
 }
 
 fn write_error(err: sqlx::Error, name: &str) -> StoreError {
-    if is_unique_violation(&err) {
+    if is_unique_violation(&err, None) {
         StoreError::ScheduleConflict {
             reason: format!("a schedule named `{name}` already exists for this repository"),
         }

@@ -13,9 +13,10 @@ use uuid::Uuid;
 use crate::PgStore;
 use crate::artifacts::insert_artifact_tx;
 use crate::db::{
-    checked_deadline, insert_workflow_task_tx, lock_fenced_task_tx, map_sqlx_err, push_event_tx,
+    checked_deadline, decode_json, insert_workflow_task_tx, map_sqlx_err, push_event_tx,
     set_run_status_tx,
 };
+use crate::fence::fence_task_tx;
 use crate::mapping::{RunBudgetsRow, encode_run_status};
 
 pub(crate) struct RunMetricsDelta {
@@ -61,7 +62,7 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
-        let task_row = lock_fenced_task_tx(
+        let task_row = fence_task_tx(
             &mut tx,
             transition.fence.task_id,
             &transition.fence.lease_owner,
@@ -275,12 +276,7 @@ pub(crate) async fn apply_run_metrics_tx(
     .await
     .map_err(map_sqlx_err)?;
 
-    let limits: RunLimits =
-        serde_json::from_value(row.limits_json).map_err(|e| StoreError::Decode {
-            entity: "workflow_run",
-            message: format!("invalid limits_json: {e}"),
-            source: Some(Box::new(e)),
-        })?;
+    let limits: RunLimits = decode_json(row.limits_json, "workflow_run", "limits_json")?;
 
     Ok(UpdatedRunBudgets {
         limits,

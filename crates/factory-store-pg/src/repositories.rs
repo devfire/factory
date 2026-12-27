@@ -19,7 +19,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{encode_json, is_unique_violation, map_sqlx_err};
+use crate::db::{decode_json, encode_json, is_unique_violation, map_sqlx_err};
 use crate::intake::work_item_rows::{
     cancel_pending_for_connection_tx, cancel_pending_for_repository_tx,
 };
@@ -73,17 +73,6 @@ pub(crate) struct RepositoryRow {
     run_users: Vec<Uuid>,
 }
 
-fn decode_json<T: serde::de::DeserializeOwned>(
-    value: serde_json::Value,
-    column: &str,
-) -> Result<T, StoreError> {
-    serde_json::from_value(value).map_err(|e| StoreError::Decode {
-        entity: "repository",
-        message: format!("invalid {column}: {e}"),
-        source: Some(Box::new(e)),
-    })
-}
-
 /// Shared decoding of the repositories settings columns, used by both
 /// `RepositoryRow` and the webhook repo-target lookup so invalid stored
 /// values (notably `max_concurrent_runs`) are rejected identically.
@@ -108,8 +97,9 @@ pub(crate) fn decode_repository_settings(
     };
     let workflow_policy = WorkflowPolicy::parse(workflow_policy)
         .ok_or_else(|| unknown("workflow_policy", workflow_policy))?;
-    let environment: BTreeMap<String, String> = decode_json(environment_json, "environment_json")?;
-    let limits: LimitCeiling = decode_json(limits_json, "limits_json")?;
+    let environment: BTreeMap<String, String> =
+        decode_json(environment_json, "repository", "environment_json")?;
+    let limits: LimitCeiling = decode_json(limits_json, "repository", "limits_json")?;
     let max_concurrent_runs =
         u32::try_from(max_concurrent_runs).map_err(|_| StoreError::Decode {
             entity: "repository",
@@ -333,7 +323,7 @@ impl RepositoryStore for PgStore {
                 account_type: installation.account_type,
                 created_at: now,
             }),
-            Err(err) if is_unique_violation(&err) => Err(StoreError::RepositoryConflict {
+            Err(err) if is_unique_violation(&err, None) => Err(StoreError::RepositoryConflict {
                 reason: "this installation is already connected".to_owned(),
             }),
             Err(err) => Err(map_sqlx_err(err)),
@@ -478,7 +468,7 @@ impl RepositoryStore for PgStore {
         .execute(&mut *tx)
         .await;
         if let Err(err) = inserted {
-            return Err(if is_unique_violation(&err) {
+            return Err(if is_unique_violation(&err, None) {
                 StoreError::RepositoryConflict {
                     reason: format!("{owner}/{name} is already registered"),
                 }
