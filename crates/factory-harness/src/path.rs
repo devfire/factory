@@ -478,9 +478,14 @@ mod tests {
     #[tokio::test]
     async fn read_tail_async_drains_all_chunks_and_keeps_bounded_tail() {
         let mut seen = Vec::new();
-        let out = read_tail_async(std::io::Cursor::new(b"0123456789".to_vec()), 5, 0, |chunk| {
-            seen.extend_from_slice(chunk);
-        })
+        let out = read_tail_async(
+            std::io::Cursor::new(b"0123456789".to_vec()),
+            5,
+            0,
+            |chunk| {
+                seen.extend_from_slice(chunk);
+            },
+        )
         .await
         .unwrap();
         assert_eq!(seen, b"0123456789");

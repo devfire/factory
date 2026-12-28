@@ -183,15 +183,11 @@ async fn merged_environment_over_the_cap_is_refused_before_launch() {
         outputs: Vec::new(),
         publish_revision: false,
     };
-    let Err(err) = prepare_command_action(&artifacts, &claimed, Some(1024), &action).await
-    else {
+    let Err(err) = prepare_command_action(&artifacts, &claimed, Some(1024), &action).await else {
         panic!("merged environment over the cap must be refused");
     };
     assert!(
-        matches!(
-            err,
-            StoreError::Domain(DomainError::InvalidWorkflow { .. })
-        ),
+        matches!(err, StoreError::Domain(DomainError::InvalidWorkflow { .. })),
         "{err}"
     );
 }

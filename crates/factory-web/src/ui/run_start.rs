@@ -14,7 +14,7 @@ use factory_core::model::LimitCeiling;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{TenantSwitcher, tenant_switcher,all_repositories, render_html, require_csrf};
+use super::common::{TenantSwitcher, all_repositories, render_html, require_csrf, tenant_switcher};
 use crate::WebState;
 use crate::auth::CsrfToken;
 

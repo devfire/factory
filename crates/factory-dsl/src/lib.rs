@@ -34,8 +34,7 @@ pub use serialize::to_yaml;
 pub use task_error_code::{ERROR_CODE_WILDCARD, TaskErrorCode};
 pub use validate::{
     MAX_CHANGE_REQUEST_TITLE_LEN, MAX_TASK_MCP_SERVERS, MAX_TASK_SKILLS, MAX_TEXT_LEN,
-    explicit_model_provider,
-    is_valid_branch, is_valid_change_request_body, is_valid_change_request_title,
-    is_valid_relative_artifact_path, is_valid_state_name, validate, validate_existing,
-    validate_task_mcp_servers,
+    explicit_model_provider, is_valid_branch, is_valid_change_request_body,
+    is_valid_change_request_title, is_valid_relative_artifact_path, is_valid_state_name, validate,
+    validate_existing, validate_task_mcp_servers,
 };

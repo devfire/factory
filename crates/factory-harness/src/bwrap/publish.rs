@@ -38,7 +38,10 @@ where
         match op().await {
             Ok(value) => return Ok(value),
             Err(err) if err.is_transient() && attempt + 1 < MAX_ATTEMPTS => {
-                let backoff = BACKOFF.get(usize::try_from(attempt).unwrap_or(0)).copied().unwrap_or(std::time::Duration::from_millis(100));
+                let backoff = BACKOFF
+                    .get(usize::try_from(attempt).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(std::time::Duration::from_millis(100));
                 tokio::time::sleep(backoff).await;
                 attempt += 1;
             }
@@ -143,7 +146,9 @@ impl Publication<'_> {
                 forge.create_change_request(auth.forge_token(), grant, input, &pr_trailer)
             })
             .await
-            .map_err(|e| forge_err("pull request creation failed", &e).with_side_effect_started())?;
+            .map_err(|e| {
+                forge_err("pull request creation failed", &e).with_side_effect_started()
+            })?;
             published.change_request_url = Some(created.url);
         }
         Ok(published)

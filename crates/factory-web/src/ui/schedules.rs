@@ -14,7 +14,9 @@ use factory_core::intake::{MAX_SCHEDULES_PAGE, Schedule, SchedulePatch};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{TenantSwitcher, tenant_switcher,all_repositories, fmt_ts, render_html, require_csrf};
+use super::common::{
+    TenantSwitcher, all_repositories, fmt_ts, render_html, require_csrf, tenant_switcher,
+};
 use crate::WebState;
 use crate::auth::CsrfToken;
 

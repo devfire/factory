@@ -15,8 +15,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::common::{
-    MAX_UI_EVENTS, SanitizedHtml, TenantSwitcher, fmt_ts, internal_error, render_html, require_csrf,
-    tenant_switcher,
+    MAX_UI_EVENTS, SanitizedHtml, TenantSwitcher, fmt_ts, internal_error, render_html,
+    require_csrf, tenant_switcher,
 };
 use super::rows::{EventRow, StepRow, TaskRow};
 use super::runs::load_run_events;

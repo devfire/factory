@@ -43,23 +43,21 @@ impl PgStore {
         // first would invert that order and deadlock with the sweeper.
         // `task_id` is immutable, so reading it unlocked to find the task
         // to lock is safe.
-        let task_uuid: Option<Uuid> = sqlx::query_scalar(
-            "SELECT task_id FROM task_attempts WHERE id = $1",
-        )
-        .bind(attempt_id.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        let task_uuid: Option<Uuid> =
+            sqlx::query_scalar("SELECT task_id FROM task_attempts WHERE id = $1")
+                .bind(attempt_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
         let Some(task_uuid) = task_uuid else {
             return Ok(());
         };
-        let locked_task: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM workflow_tasks WHERE id = $1 FOR KEY SHARE",
-        )
-        .bind(task_uuid)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        let locked_task: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM workflow_tasks WHERE id = $1 FOR KEY SHARE")
+                .bind(task_uuid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
         if locked_task.is_none() {
             return Ok(());
         }

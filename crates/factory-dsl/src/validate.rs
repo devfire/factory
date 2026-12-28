@@ -745,9 +745,7 @@ fn validate_artifact_wiring(def: &WorkflowDef, issues: &mut Vec<String>) {
                     TaskAction::GitPublish(_) => &[],
                 };
                 for path in inputs {
-                    if is_valid_relative_artifact_path(path)
-                        && !produced.contains(path.as_str())
-                    {
+                    if is_valid_relative_artifact_path(path) && !produced.contains(path.as_str()) {
                         issues.push(format!(
                             "state `{name}`: `inputs` entry `{path}` is never produced by any state's `outputs` or catch `failure_artifact`"
                         ));

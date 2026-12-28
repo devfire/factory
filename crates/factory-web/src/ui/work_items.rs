@@ -12,7 +12,7 @@ use factory_core::intake::{WorkItem, WorkItemFilter, WorkItemPatch, WorkItemStat
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{TenantSwitcher, tenant_switcher,fmt_ts, render_html, require_csrf};
+use super::common::{TenantSwitcher, fmt_ts, render_html, require_csrf, tenant_switcher};
 use crate::WebState;
 use crate::auth::CsrfToken;
 

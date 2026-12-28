@@ -252,7 +252,8 @@ async fn prepare_command_action(
         return Err(StoreError::Domain(DomainError::InvalidWorkflow {
             reason: format!(
                 "state `{}`: merged environment has {} entries (maximum {MAX_ENV_VARS})",
-                claimed.task.state_name, merged_env.len()
+                claimed.task.state_name,
+                merged_env.len()
             ),
         }));
     }

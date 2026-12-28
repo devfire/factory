@@ -639,7 +639,13 @@ pub async fn workflow_new(
     };
     let mcp_servers = editor_mcp_payload(&state, &auth, None).await?;
     let payload = json!({ "mode": "new", "csrfToken": csrf.0, "yaml": yaml, "def": def, "defError": def_error, "layout": null, "name": name, "description": "", "archived": false, "fromSnapshot": from_snapshot, "mcpServers": mcp_servers });
-    editor_page(csrf.0, tenant_switcher(&state, &auth).await, title, back_href, &payload)
+    editor_page(
+        csrf.0,
+        tenant_switcher(&state, &auth).await,
+        title,
+        back_href,
+        &payload,
+    )
 }
 
 /// `GET /ui/workflows/{workflow_id}/edit?revision=N` — editor preloaded with a revision.

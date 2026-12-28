@@ -353,7 +353,16 @@ pub(super) async fn execute_dsl_task_state(
         // pre-flight: a `RequiresReconciliation` step may retry/catch it
         // instead of ending as `OutcomeUnknown`.
         let stage = match &executed {
-            Err(err) if !err.side_effect_started && matches!(err.kind, HarnessErrorKind::LaunchFailed { .. } | HarnessErrorKind::WorkspaceFailed { .. }) => FailureStage::PreFlight,
+            Err(err)
+                if !err.side_effect_started
+                    && matches!(
+                        err.kind,
+                        HarnessErrorKind::LaunchFailed { .. }
+                            | HarnessErrorKind::WorkspaceFailed { .. }
+                    ) =>
+            {
+                FailureStage::PreFlight
+            }
             _ => FailureStage::Execution,
         };
         (stage, executed)
