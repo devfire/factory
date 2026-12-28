@@ -41,7 +41,7 @@ FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0
 # key at /home/factory/.ssh/id_ed25519 and known_hosts at
 # /home/factory/.ssh/known_hosts (read-only); host-key checking stays on.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bubblewrap git ca-certificates curl jq ripgrep python3 build-essential pkg-config \
+      bubblewrap git openssh-client ca-certificates curl jq ripgrep python3 build-essential pkg-config \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/bash factory \
     && mkdir -p /data && chown factory:factory /data
