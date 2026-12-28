@@ -142,7 +142,7 @@ async fn create_run(store: &PgStore, auth: &AuthContext) -> factory_core::model:
                 )
                 .unwrap(),
                 prompt: "alice work".to_owned(),
-                verify_command: vec![],
+                verify_command: vec!["true".to_owned()],
                 limits: RunLimits::default(),
                 llm_provider_ids: vec![],
                 mcp_server_ids: vec![],

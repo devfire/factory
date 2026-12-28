@@ -13,18 +13,27 @@ use factory_core::ports::RunQueryStore;
 use factory_store_pg::PgStore;
 use tokio::sync::Notify;
 
-/// Wrapper around `PgStore` that pauses `get_run` until notified, for deterministic shutdown tests.
+/// Wrapper around `PgStore` that pauses the first `get_run` until notified,
+/// for deterministic shutdown tests. Later `get_run` calls (a handler may
+/// fetch the run more than once) pass through: the pause models one slow
+/// in-flight request, not a stuck store.
 pub struct DelayStore {
     pub inner: Arc<PgStore>,
     pub entered: Arc<Notify>,
     pub release: Arc<Notify>,
+    pub delay_pending: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
 impl RunQueryStore for DelayStore {
     async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
-        self.entered.notify_one();
-        self.release.notified().await;
+        if self
+            .delay_pending
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
         self.inner.get_run(auth, run_id).await
     }
 

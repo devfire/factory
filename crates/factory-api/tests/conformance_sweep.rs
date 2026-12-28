@@ -163,8 +163,8 @@ async fn every_documented_refusal(pool: PgPool) {
 }
 
 /// Breaks storage while sessions still resolve: every table that resolution
-/// does not read is gone, the others refuse writes, and local accounts keep
-/// only the columns resolution reads.
+/// does not read is gone, the others refuse writes, and local accounts and
+/// tenants keep only the columns resolution reads.
 async fn break_storage(pool: &PgPool) {
     sqlx::raw_sql(
         "DO $$
@@ -188,7 +188,9 @@ async fn break_storage(pool: &PgPool) {
                       AND ((table_name = 'local_credentials'
                             AND column_name NOT IN ('user_id', 'disabled_at'))
                         OR (table_name = 'identities'
-                            AND column_name NOT IN ('user_id', 'provider', 'external_login')))
+                            AND column_name NOT IN ('user_id', 'provider', 'external_login'))
+                        OR (table_name = 'tenants'
+                            AND column_name NOT IN ('id', 'slug')))
            LOOP EXECUTE format('ALTER TABLE %I RENAME %I TO %I', t, c, c || '_gone');
            END LOOP;
          END $$;",

@@ -210,7 +210,7 @@ async fn custom_dsl_pass_choice_catch_and_succeed(pool: PgPool) {
         .unwrap()
         .into_inner();
 
-    // Seed (Pass) -> Route (Choice) -> RunCheck (Task -> Catch NonZeroExitCode) -> Recovered (Succeed)
+    // Seed (Pass) -> Route (Choice) -> RunCheck (Task -> Catch VerificationFailed) -> Recovered (Succeed)
     for _ in 0..4 {
         assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     }

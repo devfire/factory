@@ -281,7 +281,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
                 )
                 .unwrap(),
                 prompt: "p".to_owned(),
-                verify_command: vec![],
+                verify_command: vec!["true".to_owned()],
                 limits: RunLimits::default(),
                 llm_provider_ids: vec![],
                 mcp_server_ids: vec![],
@@ -372,7 +372,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
                 )
                 .unwrap(),
                 prompt: "p".to_owned(),
-                verify_command: vec![],
+                verify_command: vec!["true".to_owned()],
                 limits: RunLimits::default(),
                 llm_provider_ids: vec![],
                 mcp_server_ids: vec![],
@@ -415,7 +415,7 @@ async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool
         )
         .unwrap(),
         prompt: "p".to_owned(),
-        verify_command: vec![],
+        verify_command: vec!["true".to_owned()],
         limits: RunLimits::default(),
         llm_provider_ids: vec![],
         mcp_server_ids: vec![],

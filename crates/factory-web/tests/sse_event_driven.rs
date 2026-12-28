@@ -251,7 +251,7 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
                 )
                 .unwrap(),
                 prompt: "live push test".to_owned(),
-                verify_command: vec![],
+                verify_command: vec!["true".to_owned()],
                 limits: RunLimits::default(),
                 llm_provider_ids: vec![],
                 mcp_server_ids: vec![],

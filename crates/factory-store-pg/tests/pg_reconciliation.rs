@@ -42,7 +42,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 )
                 .unwrap(),
                 prompt: "p".to_owned(),
-                verify_command: vec![],
+                verify_command: vec!["true".to_owned()],
                 limits: RunLimits::default(),
                 llm_provider_ids: vec![],
                 mcp_server_ids: vec![],
@@ -186,7 +186,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                 )
                 .unwrap(),
                 prompt: "p".to_owned(),
-                verify_command: vec![],
+                verify_command: vec!["true".to_owned()],
                 limits: RunLimits::default(),
                 llm_provider_ids: vec![],
                 mcp_server_ids: vec![],
@@ -259,7 +259,7 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
         )
         .unwrap(),
         prompt: "p".to_owned(),
-        verify_command: vec![],
+        verify_command: vec!["true".to_owned()],
         limits: RunLimits::default(),
         llm_provider_ids: vec![],
         mcp_server_ids: vec![],

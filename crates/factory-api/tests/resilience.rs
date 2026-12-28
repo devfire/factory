@@ -161,6 +161,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
         "repo_url": "ssh://git@github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "idempotent work",
+        "verify_command": ["true"],
         "workflow_name": "walking-skeleton",
         "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
     }))
@@ -420,7 +421,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
                 )
                 .unwrap(),
                 prompt: "p".to_owned(),
-                verify_command: vec![],
+                verify_command: vec!["true".to_owned()],
                 limits: RunLimits::default(),
                 llm_provider_ids: vec![],
                 mcp_server_ids: vec![],
@@ -441,6 +442,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             inner: inner.clone(),
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
+            delay_pending: std::sync::atomic::AtomicBool::new(true),
         }),
         artifact_store: inner.clone(),
         identity_store: inner.clone(),
@@ -510,6 +512,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
             inner: inner.clone(),
             entered: Arc::clone(&entered2),
             release: Arc::clone(&release2),
+            delay_pending: std::sync::atomic::AtomicBool::new(true),
         }),
         artifact_store: inner.clone(),
         identity_store: inner.clone(),
@@ -777,6 +780,7 @@ async fn publishing_run_on_a_bare_https_url_is_refused(pool: PgPool) {
         "repo_url": "https://github.com/org/repo.git",
         "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
         "prompt": "work",
+        "verify_command": ["true"],
         "workflow_name": "walking-skeleton",
         "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
     });
