@@ -23,6 +23,10 @@ pub enum DomainError {
     InvalidArtifactPath { path: String },
     #[error("artifact `{path}` exceeds max size of {max_bytes} bytes")]
     ArtifactTooLarge { path: String, max_bytes: usize },
+    #[error("output artifact `{path}` was not written by the step")]
+    ArtifactMissing { path: String },
+    #[error("artifact `{path}` could not be read or written: {reason}")]
+    ArtifactIo { path: String, reason: String },
     #[error("approval binding mismatch: {reason}")]
     ApprovalBindingMismatch { reason: String },
     #[error("invalid workflow definition: {reason}")]
@@ -337,7 +341,13 @@ impl HarnessError {
         match &self.kind {
             HarnessErrorKind::LaunchFailed { retryable, .. }
             | HarnessErrorKind::WorkspaceFailed { retryable, .. } => *retryable,
-            HarnessErrorKind::Timeout => true,
+            // A step that simply did not write its declared output is
+            // retryable-by-nature; route_task_failure still gates the
+            // retry on the task being SafeToRepeat.
+            HarnessErrorKind::Timeout
+            | HarnessErrorKind::ArtifactCollection {
+                source: DomainError::ArtifactMissing { .. },
+            } => true,
             HarnessErrorKind::Cancelled
             | HarnessErrorKind::ArtifactCollection { .. }
             | HarnessErrorKind::OutputTooLarge { .. }

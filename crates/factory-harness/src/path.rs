@@ -1,5 +1,6 @@
 use factory_core::error::DomainError;
 use factory_core::ids::RelativeArtifactPath;
+use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
 use std::collections::VecDeque;
@@ -12,7 +13,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Debug)]
 pub(crate) enum BoundedReadError {
-    Io,
+    /// The target exists but is not a regular file (e.g. a planted FIFO):
+    /// a containment rejection, not an I/O failure.
+    NotRegularFile,
+    Io(String),
     TooLarge,
 }
 
@@ -111,14 +115,18 @@ where
 /// Reads an already-open file with a strict `max_bytes` cap (`MAX + 1`
 /// read, rejecting oversize files instead of truncating).
 fn read_bounded_from_file(file: File, max_bytes: usize) -> Result<Vec<u8>, BoundedReadError> {
-    if !file.metadata().map_err(|_| BoundedReadError::Io)?.is_file() {
-        return Err(BoundedReadError::Io);
+    if !file
+        .metadata()
+        .map_err(|e| BoundedReadError::Io(e.to_string()))?
+        .is_file()
+    {
+        return Err(BoundedReadError::NotRegularFile);
     }
     let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
     file.take(cap)
         .read_to_end(&mut buf)
-        .map_err(|_| BoundedReadError::Io)?;
+        .map_err(|e| BoundedReadError::Io(e.to_string()))?;
     if buf.len() > max_bytes {
         return Err(BoundedReadError::TooLarge);
     }
@@ -135,12 +143,39 @@ pub(crate) fn read_bounded_file(
         .read(true)
         .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits())
         .open(path)
-        .map_err(|_| BoundedReadError::Io)?;
+        .map_err(|e| BoundedReadError::Io(e.to_string()))?;
     read_bounded_from_file(file, max_bytes)
 }
 
 fn invalid_err(rel: &RelativeArtifactPath) -> DomainError {
     DomainError::InvalidArtifactPath { path: rel.as_str() }
+}
+
+fn missing_err(rel: &RelativeArtifactPath) -> DomainError {
+    DomainError::ArtifactMissing { path: rel.as_str() }
+}
+
+fn io_err(rel: &RelativeArtifactPath, reason: String) -> DomainError {
+    DomainError::ArtifactIo {
+        path: rel.as_str(),
+        reason,
+    }
+}
+
+/// Maps an `openat`/`mkdirat` errno to the domain error it actually is:
+/// `ENOENT` while reading means the step never wrote the artifact, `ELOOP`
+/// (symlink) or `ENOTDIR` (a traversal component is not a directory) are
+/// path/containment rejections, and anything else (permissions, disk
+/// full, …) is an I/O failure. Reporting all of them as a path escape
+/// sent operators hunting for a path bug that did not exist.
+fn errno_err(rel: &RelativeArtifactPath, errno: Errno, create: bool) -> DomainError {
+    if errno == Errno::ENOENT && !create {
+        missing_err(rel)
+    } else if errno == Errno::ELOOP || errno == Errno::ENOTDIR {
+        invalid_err(rel)
+    } else {
+        io_err(rel, errno.desc().to_owned())
+    }
 }
 
 /// Normal components of a relative artifact path, or `None` if any component
@@ -210,18 +245,18 @@ fn open_parent_dir(
             Mode::empty(),
         ) {
             Ok(next) => dir = next,
-            Err(e) if create && e == nix::errno::Errno::ENOENT => {
+            Err(e) if create && e == Errno::ENOENT => {
                 nix::sys::stat::mkdirat(&dir, component, Mode::from_bits_truncate(0o755))
-                    .map_err(|_| invalid_err(rel))?;
+                    .map_err(|e| errno_err(rel, e, true))?;
                 dir = openat(
                     &dir,
                     component,
                     OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                     Mode::empty(),
                 )
-                .map_err(|_| invalid_err(rel))?;
+                .map_err(|e| errno_err(rel, e, true))?;
             }
-            Err(_) => return Err(invalid_err(rel)),
+            Err(e) => return Err(errno_err(rel, e, create)),
         }
     }
     Ok(dir)
@@ -238,7 +273,7 @@ pub(crate) async fn read_bounded_async<R: AsyncRead + Unpin>(
         .take(cap)
         .read_to_end(&mut buf)
         .await
-        .map_err(|_| BoundedReadError::Io)?;
+        .map_err(|e| BoundedReadError::Io(e.to_string()))?;
     if buf.len() > max_bytes {
         return Err(BoundedReadError::TooLarge);
     }
@@ -260,10 +295,12 @@ pub(crate) async fn read_bounded_async<R: AsyncRead + Unpin>(
 ///
 /// # Errors
 ///
-/// Returns `DomainError::InvalidArtifactPath` if `base_dir` or the target
-/// cannot be opened beneath `base_dir`, the target is not a regular file, or
-/// it cannot be read. Returns `DomainError::ArtifactTooLarge` if the file
-/// contains more than `max_bytes` bytes.
+/// Returns `DomainError::ArtifactMissing` if the artifact was not written,
+/// `DomainError::ArtifactIo` for other open/read failures,
+/// `DomainError::InvalidArtifactPath` if `base_dir` cannot be opened, the
+/// path is not a plain relative path, or a symlink/non-regular file is
+/// rejected by containment. Returns `DomainError::ArtifactTooLarge` if the
+/// file contains more than `max_bytes` bytes.
 pub fn read_bounded_artifact(
     base_dir: &Path,
     rel: &RelativeArtifactPath,
@@ -278,9 +315,10 @@ pub fn read_bounded_artifact(
         OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|_| invalid_err(rel))?;
+    .map_err(|e| errno_err(rel, e, false))?;
     read_bounded_from_file(File::from(fd), max_bytes).map_err(|err| match err {
-        BoundedReadError::Io => invalid_err(rel),
+        BoundedReadError::NotRegularFile => invalid_err(rel),
+        BoundedReadError::Io(reason) => io_err(rel, reason),
         BoundedReadError::TooLarge => DomainError::ArtifactTooLarge {
             path: rel.as_str(),
             max_bytes,
@@ -297,8 +335,9 @@ pub fn read_bounded_artifact(
 /// # Errors
 ///
 /// Returns `DomainError::InvalidArtifactPath` if `rel` is not a plain
-/// relative path, the parent directories inside `base_dir` cannot be created
-/// or traversed, or the file cannot be written.
+/// relative path or a symlink is rejected by containment, and
+/// `DomainError::ArtifactIo` if the parent directories inside `base_dir`
+/// cannot be created or traversed, or the file cannot be written.
 pub fn write_input_file(
     base_dir: &Path,
     rel: &RelativeArtifactPath,
@@ -313,9 +352,10 @@ pub fn write_input_file(
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::from_bits_truncate(0o644),
     )
-    .map_err(|_| invalid_err(rel))?;
+    .map_err(|e| errno_err(rel, e, true))?;
     let mut file = File::from(fd);
-    file.write_all(body).map_err(|_| invalid_err(rel))?;
+    file.write_all(body)
+        .map_err(|e| io_err(rel, e.to_string()))?;
     Ok(base_dir.join(rel.as_path()))
 }
 
@@ -408,6 +448,16 @@ mod tests {
         // Overwriting an existing regular file still works.
         write_input_file(dir.path(), &rel_nested, b"v2").unwrap();
         assert_eq!(std::fs::read(&written).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn read_bounded_artifact_missing_file_is_reported_as_missing_not_a_path_escape() {
+        let dir = tempdir().unwrap();
+        let rel = RelativeArtifactPath::parse("plan.md").unwrap();
+        assert!(matches!(
+            read_bounded_artifact(dir.path(), &rel, 1024),
+            Err(DomainError::ArtifactMissing { .. })
+        ));
     }
 
     #[test]
