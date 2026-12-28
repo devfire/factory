@@ -1,8 +1,7 @@
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::grant::{ConnectionPermitSlot, grant_for};
@@ -10,86 +9,18 @@ use super::server::error_response;
 use super::usage::try_increment_below;
 use super::{ProxyError, ProxyState};
 
-pub(crate) type SharedOverrides = Arc<Mutex<HashMap<(String, u16), SocketAddr>>>;
+pub(crate) use factory_egress::SharedOverrides;
 
 use factory_core::egress::AddressScope;
 pub use factory_core::egress::{EgressHost, EgressNetworkPolicy};
+// The one pinned resolver for every outbound HTTP client (issue #139).
+pub use factory_egress::PinnedEgressResolver;
 
 /// Parses a comma-separated egress allowlist (`host[:port]` entries).
 /// # Errors
 /// Returns `ProxyError::InvalidEgress` if any entry fails to parse.
 pub fn parse_egress_allowlist(csv: &str) -> Result<Vec<EgressHost>, ProxyError> {
     factory_core::egress::parse_egress_allowlist(csv).map_err(|e| ProxyError::InvalidEgress(e.0))
-}
-
-/// `reqwest::dns::Resolve` pinning connections to addresses validated by
-/// `factory_core::egress::resolve_validated_addrs` (SSRF / DNS-rebinding).
-/// It never learns the port, so the caller picks `scope` from the request URL
-/// (`EgressNetworkPolicy::scope_for_url`).
-/// Production construction carries no overrides.
-#[derive(Debug)]
-pub struct PinnedEgressResolver {
-    scope: AddressScope,
-    overrides: Option<SharedOverrides>,
-}
-
-impl PinnedEgressResolver {
-    #[must_use]
-    pub fn new(scope: AddressScope) -> Self {
-        Self {
-            scope,
-            overrides: None,
-        }
-    }
-
-    /// Exact-host pins for integration tests (dev-only opt-in feature).
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn with_test_overrides(
-        scope: AddressScope,
-        overrides: HashMap<(String, u16), SocketAddr>,
-    ) -> Self {
-        Self {
-            scope,
-            overrides: Some(Arc::new(Mutex::new(overrides))),
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_shared_overrides(scope: AddressScope, overrides: SharedOverrides) -> Self {
-        Self {
-            scope,
-            overrides: Some(overrides),
-        }
-    }
-}
-
-impl reqwest::dns::Resolve for PinnedEgressResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        let scope = self.scope;
-        let overrides = self.overrides.clone();
-        Box::pin(async move {
-            if let Some(map) = &overrides {
-                let guard = map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let pinned: Vec<SocketAddr> = guard
-                    .iter()
-                    .filter(|((h, _), _)| h.eq_ignore_ascii_case(&host))
-                    .map(|(_, a)| *a)
-                    .collect();
-                if !pinned.is_empty() {
-                    return Ok(Box::new(pinned.into_iter()) as reqwest::dns::Addrs);
-                }
-            }
-            // Port 0: reqwest fills in the port from the URL.
-            let addrs = factory_core::egress::resolve_validated_addrs(scope, &host, 0)
-                .await
-                .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
 }
 
 // Cohesive CONNECT validation/resolution/tunnel sequence; splitting it would scatter the validated target across helpers.

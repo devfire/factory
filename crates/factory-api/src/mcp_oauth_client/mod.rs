@@ -23,66 +23,8 @@ use serde::Deserialize;
 
 pub const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
-/// Pinned DNS resolver delegating to `factory_core::egress::resolve_validated_addrs`.
-/// It never learns the port, so the caller picks `scope` from the request URL.
-#[derive(Debug)]
-pub struct PinnedEgressResolver {
-    scope: AddressScope,
-    #[cfg(any(test, feature = "test-support"))]
-    overrides: Option<HashMap<(String, u16), SocketAddr>>,
-    #[cfg(not(any(test, feature = "test-support")))]
-    #[allow(dead_code)] // cfg-symmetry placeholder; read only under test-support
-    overrides: Option<std::convert::Infallible>,
-}
-
-impl PinnedEgressResolver {
-    #[must_use]
-    pub fn new(scope: AddressScope) -> Self {
-        Self {
-            scope,
-            overrides: None,
-        }
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    #[allow(clippy::expect_used)]
-    pub fn with_test_overrides(
-        scope: AddressScope,
-        overrides: HashMap<(String, u16), SocketAddr>,
-    ) -> Self {
-        Self {
-            scope,
-            overrides: Some(overrides),
-        }
-    }
-}
-
-impl reqwest::dns::Resolve for PinnedEgressResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        let scope = self.scope;
-        #[cfg(any(test, feature = "test-support"))]
-        let overrides = self.overrides.clone();
-        Box::pin(async move {
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(map) = &overrides {
-                let pinned: Vec<SocketAddr> = map
-                    .iter()
-                    .filter(|((h, _), _)| h.eq_ignore_ascii_case(&host))
-                    .map(|(_, a)| *a)
-                    .collect();
-                if !pinned.is_empty() {
-                    return Ok(Box::new(pinned.into_iter()) as reqwest::dns::Addrs);
-                }
-            }
-            // Port 0: reqwest fills in the port from the URL.
-            let addrs = factory_core::egress::resolve_validated_addrs(scope, &host, 0)
-                .await
-                .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
+// The one pinned resolver for every outbound HTTP client (issue #139).
+use factory_egress::PinnedEgressResolver;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

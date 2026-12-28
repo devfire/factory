@@ -942,6 +942,7 @@ dependencies = [
  "factory-api",
  "factory-core",
  "factory-dsl",
+ "factory-egress",
  "factory-store-pg",
  "futures-util",
  "getrandom 0.4.4",
@@ -1016,6 +1017,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-egress"
+version = "0.1.0"
+dependencies = [
+ "factory-core",
+ "reqwest",
+ "tokio",
+]
+
+[[package]]
 name = "factory-harness"
 version = "0.1.0"
 dependencies = [
@@ -1026,6 +1036,7 @@ dependencies = [
  "command-fds",
  "factory-core",
  "factory-dsl",
+ "factory-egress",
  "factory-harness",
  "futures-util",
  "getrandom 0.4.4",

@@ -220,58 +220,19 @@ fn egress_parse_rejects_broad_or_malformed_entries() {
 
 #[test]
 fn blocked_egress_ip_covers_non_public_ranges() {
+    // Shared address table (`factory_core::egress::test_support`): the
+    // proxy's public scope refuses always-blocked and private alike.
+    use factory_core::egress::test_support::{ALWAYS_BLOCKED_IPS, PRIVATE_IPS, PUBLIC_IPS};
     use std::net::IpAddr;
     let is_blocked_egress_ip = |ip: IpAddr| {
         factory_core::egress::is_always_blocked_ip(ip) || factory_core::egress::is_private_ip(ip)
     };
 
-    for raw in [
-        "127.0.0.1",
-        "127.5.0.9",
-        "0.0.0.0",
-        "10.0.0.1",
-        "172.16.0.1",
-        "172.31.255.255",
-        "192.168.1.1",
-        "169.254.169.254",
-        "100.64.0.1",
-        "100.127.0.1",
-        "192.0.2.1",
-        "198.51.100.1",
-        "203.0.113.1",
-        "198.18.0.1",
-        "224.0.0.1",
-        "240.0.0.1",
-        "255.255.255.255",
-        "::1",
-        "::",
-        "fe80::1",
-        "febf::ffff",
-        "fc00::1",
-        "fd12:3456::1",
-        "ff02::1",
-        "2001:db8::1",
-        "::ffff:127.0.0.1",
-        "::ffff:10.0.0.1",
-        "::ffff:169.254.169.254",
-        "::127.0.0.1",
-        "64:ff9b::a9fe:a9fe",
-        "2002:7f00:1::1",
-        "2001::7f00:1",
-    ] {
+    for raw in ALWAYS_BLOCKED_IPS.iter().chain(PRIVATE_IPS) {
         let ip: IpAddr = raw.parse().expect("ip parses");
         assert!(is_blocked_egress_ip(ip), "expected blocked: {raw}");
     }
-    for raw in [
-        "8.8.8.8",
-        "1.1.1.1",
-        "93.184.216.34",
-        "172.32.0.1",
-        "100.128.0.1",
-        "2606:4700:4700::1111",
-        "2001:4860:4860::8888",
-        "::ffff:8.8.8.8",
-    ] {
+    for raw in PUBLIC_IPS {
         let ip: IpAddr = raw.parse().expect("ip parses");
         assert!(!is_blocked_egress_ip(ip), "expected public: {raw}");
     }

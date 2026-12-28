@@ -194,9 +194,17 @@ async fn private_forges_need_an_allowlist_entry_for_their_port() {
         assert!(allowed(literal, "10.0.0.7,[fd00::1]", "10.0.0.7").await);
         assert!(!allowed(literal, "", "10.0.0.7").await);
     }
-    // Never, even when listed.
-    assert!(!allowed(https, "forge.test", "127.0.0.1").await);
-    assert!(!allowed(https, "forge.test", "169.254.169.254").await);
+    // Never, even when listed: the shared address table
+    // (`factory_core::egress::test_support`) drives this entry point too.
+    for ip in factory_core::egress::test_support::ALWAYS_BLOCKED_IPS {
+        assert!(!allowed(https, "forge.test", ip).await, "{ip}");
+    }
+    for ip in factory_core::egress::test_support::PRIVATE_IPS {
+        assert!(!allowed(https, "", ip).await, "{ip}");
+    }
+    for ip in factory_core::egress::test_support::PUBLIC_IPS {
+        assert!(allowed(https, "", ip).await, "{ip}");
+    }
 }
 
 #[tokio::test]

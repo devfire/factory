@@ -1,0 +1,21 @@
+[package]
+name = "factory-egress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+factory-core.workspace = true
+reqwest.workspace = true
+
+[features]
+# Test-only DNS pins; never enabled in production builds.
+test-support = []
+
+[dev-dependencies]
+factory-core = { workspace = true, features = ["test-support"] }
+tokio.workspace = true

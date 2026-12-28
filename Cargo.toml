@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/factory-dsl",
     "crates/factory-core",
+    "crates/factory-egress",
     "crates/factory-store-pg",
     "crates/factory-harness",
     "crates/factory-api",
@@ -98,6 +99,7 @@ wiremock = "0.6"
 
 factory-dsl = { path = "crates/factory-dsl" }
 factory-core = { path = "crates/factory-core" }
+factory-egress = { path = "crates/factory-egress" }
 factory-store-pg = { path = "crates/factory-store-pg" }
 factory-harness = { path = "crates/factory-harness" }
 factory-api = { path = "crates/factory-api" }

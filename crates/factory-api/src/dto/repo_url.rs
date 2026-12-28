@@ -262,6 +262,34 @@ mod tests {
     }
 
     #[test]
+    fn shared_address_table_drives_repo_url_validation() {
+        // Repository syntax validation stays separate from address policy:
+        // it rejects only always-blocked literals from the shared table
+        // (`factory_core::egress::test_support`) and leaves private/public
+        // literals to the worker's allowlist-aware git guard.
+        use factory_core::egress::test_support::{ALWAYS_BLOCKED_IPS, PRIVATE_IPS, PUBLIC_IPS};
+        let url_for = |ip: &str| {
+            if ip.contains(':') {
+                format!("https://[{ip}]/o/r.git")
+            } else {
+                format!("https://{ip}/o/r.git")
+            }
+        };
+        for ip in ALWAYS_BLOCKED_IPS {
+            assert!(
+                validate_repo_url(&url_for(ip), false).is_err(),
+                "{ip} must be rejected"
+            );
+        }
+        for ip in PRIVATE_IPS.iter().chain(PUBLIC_IPS) {
+            assert!(
+                validate_repo_url(&url_for(ip), false).is_ok(),
+                "{ip} must be allowed"
+            );
+        }
+    }
+
+    #[test]
     fn extended_ip_ranges_and_mapped_forms_are_blocked() {
         for url in [
             "https://0.0.0.1/o/r.git",

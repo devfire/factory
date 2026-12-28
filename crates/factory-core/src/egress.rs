@@ -310,6 +310,72 @@ pub enum EgressResolveError {
     InvalidHost,
 }
 
+/// One address table for every outbound entry point (core resolver,
+/// `factory-egress` pinned clients, git guard, repository-URL validation).
+/// Entry-point tests iterate these lists and assert their own semantics
+/// against them, so a classification change is checked everywhere at once.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    /// Never dialed in any scope, even for allowlisted hosts.
+    pub const ALWAYS_BLOCKED_IPS: &[&str] = &[
+        "127.0.0.1",
+        "127.5.0.9",
+        "0.0.0.0",
+        "0.1.2.3",
+        "169.254.169.254",
+        "192.0.2.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "198.18.0.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fe80::1",
+        "febf::ffff",
+        "ff02::1",
+        "2001:db8::1",
+        "100::1",
+        "2001:2::1",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::1",
+        "2002:7f00:1::1",
+        "2001::7f00:1",
+        "fec0::1",
+        "2001:10::1",
+        "2001:20::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::127.0.0.1",
+    ];
+    /// Dialed only for allowlisted `host:port`s (`AddressScope::PrivateAllowed`).
+    pub const PRIVATE_IPS: &[&str] = &[
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.0.1",
+        "fc00::1",
+        "fd12:3456::1",
+        "::ffff:10.0.0.1",
+        "::ffff:192.168.1.1",
+    ];
+    /// Dialed in every scope.
+    pub const PUBLIC_IPS: &[&str] = &[
+        "8.8.8.8",
+        "1.1.1.1",
+        "93.184.216.34",
+        "172.32.0.1",
+        "100.128.0.1",
+        "2606:4700:4700::1111",
+        "2001:4860:4860::8888",
+        "::ffff:8.8.8.8",
+        "::8.8.8.8",
+    ];
+}
+
 /// Resolves `host:port`, keeping only addresses that `scope` allows.
 /// IP literals are checked without DNS. Deduped in resolver order.
 /// # Errors
@@ -357,22 +423,17 @@ mod tests {
 
     #[test]
     fn blocks_loopback_metadata_and_mapped_forms() {
-        for s in [
-            "127.0.0.1",
-            "169.254.169.254",
-            "::1",
-            "::ffff:127.0.0.1",
-            "::ffff:169.254.169.254",
-            "10.0.0.5",
-            "fe80::1",
-            "0.0.0.0",
-            "224.0.0.1",
-        ] {
-            assert!(is_always_blocked_ip(ip(s)) || is_private_ip(ip(s)), "{s}");
+        // The shared table (see `test_support`) classifies exactly:
+        // always-blocked is never private-only and never public.
+        for s in test_support::ALWAYS_BLOCKED_IPS {
+            assert!(is_always_blocked_ip(ip(s)), "{s}");
         }
-        assert!(is_always_blocked_ip(ip("127.0.0.1")));
-        assert!(is_always_blocked_ip(ip("169.254.169.254")));
-        assert!(is_always_blocked_ip(ip("::ffff:127.0.0.1")));
+        for s in test_support::PRIVATE_IPS {
+            assert!(!is_always_blocked_ip(ip(s)) && is_private_ip(ip(s)), "{s}");
+        }
+        for s in test_support::PUBLIC_IPS {
+            assert!(!is_always_blocked_ip(ip(s)) && !is_private_ip(ip(s)), "{s}");
+        }
         // Allowlist can never resurrect loopback/metadata.
         let policy =
             EgressNetworkPolicy::new(parse_egress_allowlist("127.0.0.1,169.254.169.254").unwrap());
