@@ -147,11 +147,14 @@ impl OmpStreamParser {
             return;
         }
         if trimmed.len() > STREAMING_THRESHOLD {
-            if let Some((cost, structured)) = streaming_summary(trimmed) {
+            if let Some((cost, structured, is_agent_end)) = streaming_summary(trimmed) {
                 if let Some(cost) = cost {
                     self.cost_usd = Some(cost);
                 }
-                if structured.is_some() {
+                // `agent_end` always decides `structured_output` (even with
+                // no confirmed `yield`), matching the DOM path; other large
+                // lines are not materialized as a DOM.
+                if is_agent_end || structured.is_some() {
                     self.structured_output = structured;
                 }
             }
@@ -247,15 +250,17 @@ struct StreamingEnvelope {
 /// Streaming equivalent of the DOM path for large lines: extracts cost and,
 /// for `agent_end`, only the confirmed `yield` payload. Non-`agent_end`
 /// large lines yield no structured output (returning the whole line as a
-/// DOM is exactly what this avoids); `None` means the line did not parse.
-fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json::Value>)> {
+/// DOM is exactly what this avoids); the `bool` reports whether the
+/// line was an `agent_end`, and `None` means the line did not parse.
+fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json::Value>, bool)> {
     let env: StreamingEnvelope = serde_json::from_slice(bytes).ok()?;
     let cost = env
         .cost_usd
         .or(env.total_cost_usd)
         .or_else(|| env.usage.and_then(|u| u.cost_usd))
         .and_then(|v| CostUsd::try_from_usd_f64(v).ok());
-    let structured = if env.type_.as_deref() == Some("agent_end") {
+    let is_agent_end = env.type_.as_deref() == Some("agent_end");
+    let structured = if is_agent_end {
         env.messages.0.and_then(|msg| {
             if msg.role.as_deref() == Some("toolResult")
                 && msg.tool_name.as_deref() == Some("yield")
@@ -271,7 +276,7 @@ fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json
     } else {
         None
     };
-    Some((cost, structured))
+    Some((cost, structured, is_agent_end))
 }
 
 /// Best-effort extraction of `cost_usd` and structured JSON payload from `omp --mode=json` stdout.
@@ -284,8 +289,9 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
     // Large single-object stdout: streaming extraction avoids a full DOM.
     if stdout.len() > STREAMING_THRESHOLD
         && let Some(summary) = streaming_summary(stdout.trim().as_bytes())
+        && let Some((cost, structured, _is_agent_end)) = streaming_summary(stdout.trim().as_bytes())
     {
-        return summary;
+        return (cost, structured);
     }
     // Try parsing the full stdout as a single JSON object first.
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
@@ -525,5 +531,28 @@ mod tests {
             summary.structured_output,
             Some(serde_json::json!({"verdict": "approved"}))
         );
+    }
+
+    #[test]
+    fn stream_parser_agent_end_without_yield_clears_previous_output() {
+        // Small (DOM) and large (streaming) paths must agree: a final
+        // `agent_end` with no confirmed `yield` clears earlier output.
+        for filler_len in [100, 300 * 1024] {
+            let envelope = serde_json::json!({
+                "type": "agent_end",
+                "messages": [
+                    {"role": "assistant", "content": [{"type": "text", "text": "x".repeat(filler_len)}]}
+                ]
+            });
+            let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
+            parser.push(b"{\"type\":\"turn_end\",\"usage\":{\"cost_usd\":0.1}}\n");
+            parser.push(envelope.to_string().as_bytes());
+            parser.push(b"\n");
+            assert_eq!(
+                parser.finish().structured_output,
+                None,
+                "filler_len={filler_len}"
+            );
+        }
     }
 }
