@@ -4,7 +4,7 @@ use crate::error::StoreError;
 use crate::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
 use crate::identity::AuthContext;
 use crate::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
-use crate::model::LimitCeiling;
+use crate::model::{LimitCeiling, LimitCeilingPatch};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use secrecy::SecretString;
@@ -93,7 +93,7 @@ impl Default for RepositorySettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepositorySettingsPatch {
     pub environment: Option<BTreeMap<String, String>>,
-    pub limits: Option<LimitCeiling>,
+    pub limits: Option<LimitCeilingPatch>,
     pub run_access: Option<RunAccess>,
     pub workflow_policy: Option<WorkflowPolicy>,
     pub max_concurrent_runs: Option<u32>,
@@ -109,9 +109,13 @@ impl RepositorySettingsPatch {
             workflow_policy,
             max_concurrent_runs,
         } = self;
+        let limits = match limits {
+            Some(patch) => patch.apply(&current.limits),
+            None => current.limits.clone(),
+        };
         RepositorySettings {
             environment: environment.unwrap_or(current.environment),
-            limits: limits.unwrap_or(current.limits),
+            limits,
             run_access: run_access.unwrap_or(current.run_access),
             workflow_policy: workflow_policy.unwrap_or(current.workflow_policy),
             max_concurrent_runs: max_concurrent_runs.unwrap_or(current.max_concurrent_runs),

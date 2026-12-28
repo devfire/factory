@@ -204,6 +204,50 @@ impl LimitCeiling {
     }
 }
 
+/// A field-by-field change to a [`LimitCeiling`]. Outer `None` leaves that
+/// ceiling alone; `Some(None)` clears it; `Some(Some(value))` sets it.
+#[allow(clippy::option_option)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LimitCeilingPatch {
+    pub max_transitions: Option<Option<u32>>,
+    pub max_agent_invocations: Option<Option<u32>>,
+    pub max_repair_iterations: Option<Option<u32>>,
+    pub max_cost_usd: Option<Option<CostUsd>>,
+    pub max_active_seconds: Option<Option<u64>>,
+    pub max_wall_clock_seconds: Option<Option<u64>>,
+}
+
+impl LimitCeilingPatch {
+    /// The ceiling after this patch is applied to `current`.
+    #[must_use]
+    pub fn apply(self, current: &LimitCeiling) -> LimitCeiling {
+        let Self {
+            max_transitions,
+            max_agent_invocations,
+            max_repair_iterations,
+            max_cost_usd,
+            max_active_seconds,
+            max_wall_clock_seconds,
+        } = self;
+        let LimitCeiling {
+            max_transitions: cur_transitions,
+            max_agent_invocations: cur_agents,
+            max_repair_iterations: cur_repairs,
+            max_cost_usd: cur_cost,
+            max_active_seconds: cur_active,
+            max_wall_clock_seconds: cur_wall,
+        } = current;
+        LimitCeiling {
+            max_transitions: max_transitions.unwrap_or(*cur_transitions),
+            max_agent_invocations: max_agent_invocations.unwrap_or(*cur_agents),
+            max_repair_iterations: max_repair_iterations.unwrap_or(*cur_repairs),
+            max_cost_usd: max_cost_usd.unwrap_or(*cur_cost),
+            max_active_seconds: max_active_seconds.unwrap_or(*cur_active),
+            max_wall_clock_seconds: max_wall_clock_seconds.unwrap_or(*cur_wall),
+        }
+    }
+}
+
 /// Builder for [`RunLimits`] initialized with default budgets; validated on [`Self::build`].
 // Setter/field names mirror the serialized `max_*` limits contract; see `RunLimits`.
 // Deserialized from PostgreSQL `limits_json`; intentionally omits `deny_unknown_fields`

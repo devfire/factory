@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use factory_api::dto::{
     BulkCreateRepositoriesRequest, CreateRepositoryRequest, RunAccessDto, RunLimitsApiDto,
-    UpdateRepositoryRequest, WorkflowPolicyDto,
+    RunLimitsPatchDto, UpdateRepositoryRequest, WorkflowPolicyDto,
 };
 use factory_core::model::CostUsd;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,10 +76,10 @@ fn settings(args: SettingsArgs) -> Result<UpdateRepositoryRequest> {
         .transpose()
         .context("invalid --max-cost-usd")?;
     let limits = (max_cost_micros_usd.is_some() || args.max_active_seconds.is_some()).then(|| {
-        RunLimitsApiDto {
-            max_cost_micros_usd,
-            max_active_seconds: args.max_active_seconds,
-            ..RunLimitsApiDto::default()
+        RunLimitsPatchDto {
+            max_cost_micros_usd: max_cost_micros_usd.map(Some),
+            max_active_seconds: args.max_active_seconds.map(Some),
+            ..RunLimitsPatchDto::default()
         }
     });
     let run_access = if args.allow_users.is_empty() {
@@ -210,7 +210,7 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
                     connection_id: connection,
                     name: name.clone(),
                     environment: environment.unwrap_or_default(),
-                    limits,
+                    limits: limits.map(RunLimitsApiDto::from),
                     run_access,
                     workflow_policy,
                     max_concurrent_runs,

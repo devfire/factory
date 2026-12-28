@@ -44,7 +44,7 @@ use crate::dto::{
     CreateRepositoryRequest, ForgeAccountTypeDto, ForgeAuthorizationResponse,
     ForgeConnectionListResponse, ForgeConnectionResponse, OAuthAuthorizationResponse,
     RepositoryListResponse, RepositoryResponse, ResolvedRefResponse, RunAccessDto,
-    UpdateRepositoryRequest, WorkflowPolicyDto,
+    RunLimitsPatchDto, UpdateRepositoryRequest, WorkflowPolicyDto,
 };
 use crate::dto::{
     CreateIntakeRuleRequest, CreateWorkItemRequest, IntakeRuleListResponse, IntakeRuleResponse,
@@ -403,6 +403,7 @@ fn add_retry_after(response: &mut Response, description: &str) {
         ForgeConnectionListResponse,
         CreateRepositoryRequest,
         UpdateRepositoryRequest,
+        RunLimitsPatchDto,
         RepositoryResponse,
         ResolvedRefResponse,
         RepositoryListResponse,

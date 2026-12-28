@@ -15,7 +15,7 @@ pub use harness::{
     HarnessCommand, HarnessRequest, LlmCredentialOffer, OutputByteLimit, PublishedRevision,
     TaskOutcome,
 };
-pub use limits::{LimitCeiling, RunLimits, RunLimitsBuilder};
+pub use limits::{LimitCeiling, LimitCeilingPatch, RunLimits, RunLimitsBuilder};
 pub use live_output::{
     LiveOutputChunk, MAX_LIVE_OUTPUT_BYTES, OUTPUT_SKIPPED_MARKER, OutputChunk, OutputSink,
     ProcessStream,

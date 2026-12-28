@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use factory_core::forge::{ForgeAccountType, ForgeRepository};
 use factory_core::ids::ForgeConnectionId;
-use factory_core::model::{CostUsd, LimitCeiling, RunLimits};
+use factory_core::model::{CostUsd, LimitCeiling, LimitCeilingPatch, RunLimits};
 use factory_core::repository::{
     ForgeConnection, MAX_CONCURRENT_RUNS_CAP, Repository, RepositorySettings,
     RepositorySettingsPatch, RunAccess, WorkflowPolicy,
@@ -173,6 +173,97 @@ pub struct CreateRepositoryRequest {
     pub max_concurrent_runs: Option<u32>,
 }
 
+/// Field-by-field change to the run ceilings of a repository. An omitted field
+/// leaves that ceiling unchanged; an explicit `null` clears it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunLimitsPatchDto {
+    #[serde(
+        default,
+        deserialize_with = "super::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<u32>, minimum = 1, maximum = 1000)]
+    pub max_transitions: Option<Option<u32>>,
+    #[serde(
+        default,
+        deserialize_with = "super::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<u32>, minimum = 1, maximum = 200)]
+    pub max_agent_invocations: Option<Option<u32>>,
+    #[serde(
+        default,
+        deserialize_with = "super::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<u32>, minimum = 0, maximum = 50)]
+    pub max_repair_iterations: Option<Option<u32>>,
+    #[serde(
+        default,
+        deserialize_with = "super::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<i64>, minimum = 1, maximum = 10_000_000_000_i64)]
+    pub max_cost_micros_usd: Option<Option<i64>>,
+    #[serde(
+        default,
+        deserialize_with = "super::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<u64>, minimum = 1, maximum = 86_400)]
+    pub max_active_seconds: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "super::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<u64>, minimum = 1, maximum = 2_592_000)]
+    pub max_wall_clock_seconds: Option<Option<u64>>,
+}
+
+impl From<RunLimitsApiDto> for RunLimitsPatchDto {
+    fn from(dto: RunLimitsApiDto) -> Self {
+        let RunLimitsApiDto {
+            max_transitions,
+            max_agent_invocations,
+            max_repair_iterations,
+            max_cost_micros_usd,
+            max_active_seconds,
+            max_wall_clock_seconds,
+        } = dto;
+        Self {
+            max_transitions: Some(max_transitions),
+            max_agent_invocations: Some(max_agent_invocations),
+            max_repair_iterations: Some(max_repair_iterations),
+            max_cost_micros_usd: Some(max_cost_micros_usd),
+            max_active_seconds: Some(max_active_seconds),
+            max_wall_clock_seconds: Some(max_wall_clock_seconds),
+        }
+    }
+}
+
+impl From<RunLimitsPatchDto> for RunLimitsApiDto {
+    fn from(dto: RunLimitsPatchDto) -> Self {
+        let RunLimitsPatchDto {
+            max_transitions,
+            max_agent_invocations,
+            max_repair_iterations,
+            max_cost_micros_usd,
+            max_active_seconds,
+            max_wall_clock_seconds,
+        } = dto;
+        Self {
+            max_transitions: max_transitions.flatten(),
+            max_agent_invocations: max_agent_invocations.flatten(),
+            max_repair_iterations: max_repair_iterations.flatten(),
+            max_cost_micros_usd: max_cost_micros_usd.flatten(),
+            max_active_seconds: max_active_seconds.flatten(),
+            max_wall_clock_seconds: max_wall_clock_seconds.flatten(),
+        }
+    }
+}
+
 /// Request body for `PATCH /v1/repositories/{repository_id}`. Omitted fields
 /// are unchanged.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -181,9 +272,9 @@ pub struct UpdateRepositoryRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::optional_environment)]
     pub environment: Option<BTreeMap<String, String>>,
-    /// Replaces the whole ceiling.
+    /// Field-by-field ceiling change: omitted ceilings stay, explicit null clears one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<RunLimitsApiDto>,
+    pub limits: Option<RunLimitsPatchDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_access: Option<RunAccessDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +321,50 @@ pub(crate) fn validate_ceiling(dto: &RunLimitsApiDto) -> Result<LimitCeiling, Va
         max_active_seconds,
         max_wall_clock_seconds,
     };
+    validate_limit_ceiling(&ceiling)
+}
+
+/// Validates the set values of a ceiling patch against the same bounds as a
+/// full ceiling.
+pub(crate) fn validate_ceiling_patch(
+    dto: &RunLimitsPatchDto,
+) -> Result<LimitCeilingPatch, ValidationError> {
+    let RunLimitsPatchDto {
+        max_transitions,
+        max_agent_invocations,
+        max_repair_iterations,
+        max_cost_micros_usd,
+        max_active_seconds,
+        max_wall_clock_seconds,
+    } = dto;
+    let ceiling = LimitCeiling {
+        max_transitions: max_transitions.flatten(),
+        max_agent_invocations: max_agent_invocations.flatten(),
+        max_repair_iterations: max_repair_iterations.flatten(),
+        max_cost_usd: max_cost_micros_usd
+            .flatten()
+            .map(CostUsd::try_from_micros)
+            .transpose()
+            .map_err(|e| ValidationError::Invalid(format!("limits.max_cost_micros_usd: {e}")))?,
+        max_active_seconds: max_active_seconds.flatten(),
+        max_wall_clock_seconds: max_wall_clock_seconds.flatten(),
+    };
+    validate_limit_ceiling(&ceiling)?;
+    Ok(LimitCeilingPatch {
+        max_transitions: *max_transitions,
+        max_agent_invocations: *max_agent_invocations,
+        max_repair_iterations: *max_repair_iterations,
+        max_cost_usd: max_cost_micros_usd
+            .map(|micros| micros.map(CostUsd::try_from_micros).transpose())
+            .transpose()
+            .map_err(|e| ValidationError::Invalid(format!("limits.max_cost_micros_usd: {e}")))?,
+        max_active_seconds: *max_active_seconds,
+        max_wall_clock_seconds: *max_wall_clock_seconds,
+    })
+}
+
+fn validate_limit_ceiling(ceiling: &LimitCeiling) -> Result<LimitCeiling, ValidationError> {
+    let ceiling = ceiling.clone();
     ceiling
         .clamp(&RunLimits::default())
         .map_err(|e| ValidationError::Invalid(e.to_string()))?;
@@ -304,7 +439,7 @@ impl UpdateRepositoryRequest {
         }
         Ok(RepositorySettingsPatch {
             environment: environment.map(validate_environment).transpose()?,
-            limits: limits.as_ref().map(validate_ceiling).transpose()?,
+            limits: limits.as_ref().map(validate_ceiling_patch).transpose()?,
             run_access: access.map(run_access).transpose()?,
             workflow_policy: policy.map(workflow_policy),
             max_concurrent_runs,
@@ -324,7 +459,7 @@ impl CreateRepositoryRequest {
         validate_forge_name(&self.name, "name")?;
         let request = UpdateRepositoryRequest {
             environment: Some(self.environment),
-            limits: self.limits,
+            limits: self.limits.map(RunLimitsPatchDto::from),
             run_access: self.run_access,
             workflow_policy: self.workflow_policy,
             max_concurrent_runs: self.max_concurrent_runs,
@@ -509,7 +644,9 @@ impl BulkCreateRepositoriesRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::forge_git_ref;
+    use super::{UpdateRepositoryRequest, forge_git_ref};
+    use factory_core::model::{CostUsd, LimitCeiling};
+    use factory_core::repository::RepositorySettings;
 
     #[test]
     fn refs_are_normalized_and_path_tricks_refused() {
@@ -532,5 +669,30 @@ mod tests {
             assert!(forge_git_ref(bad).is_err(), "{bad}");
         }
         assert!(forge_git_ref(&"a".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn patching_one_ceiling_keeps_the_others_and_null_clears_one() {
+        let current = RepositorySettings {
+            limits: LimitCeiling {
+                max_transitions: Some(20),
+                max_agent_invocations: Some(3),
+                max_cost_usd: Some(CostUsd::from_usd_whole(5)),
+                ..LimitCeiling::default()
+            },
+            ..RepositorySettings::default()
+        };
+        let patched = |body: serde_json::Value| {
+            let request: UpdateRepositoryRequest = serde_json::from_value(body).unwrap();
+            request.into_patch().unwrap().apply(current.clone()).limits
+        };
+        let updated = patched(serde_json::json!({ "limits": { "max_cost_micros_usd": 7_500_000 } }));
+        assert_eq!(updated.max_transitions, Some(20));
+        assert_eq!(updated.max_agent_invocations, Some(3));
+        assert_eq!(updated.max_cost_usd.map(CostUsd::as_micros), Some(7_500_000));
+        let cleared = patched(serde_json::json!({ "limits": { "max_agent_invocations": null } }));
+        assert_eq!(cleared.max_transitions, Some(20));
+        assert_eq!(cleared.max_agent_invocations, None);
+        assert_eq!(cleared.max_cost_usd.map(CostUsd::as_micros), Some(5_000_000));
     }
 }

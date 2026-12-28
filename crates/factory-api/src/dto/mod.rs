@@ -89,7 +89,7 @@ pub use repositories::{
     CreateRepositoryRequest, ForgeAccountTypeDto, ForgeAuthorizationResponse,
     ForgeConnectionListResponse, ForgeConnectionResponse, MAX_FORGE_NAME_BYTES,
     MAX_RUN_ACCESS_USERS, RepositoryListResponse, RepositoryResponse, ResolvedRefResponse,
-    RunAccessDto, UpdateRepositoryRequest, WorkflowPolicyDto,
+    RunAccessDto, RunLimitsPatchDto, UpdateRepositoryRequest, WorkflowPolicyDto,
 };
 pub(crate) use repositories::{forge_git_ref, validate_ceiling};
 pub(crate) use requests::reject_nul;
