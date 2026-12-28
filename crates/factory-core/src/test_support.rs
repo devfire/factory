@@ -206,6 +206,7 @@ define_stub_trait! {
             lease_owner: &WorkerId,
             lease_epoch: LeaseEpoch,
             external_id: &ExternalExecutionId,
+            kind: crate::model::AttemptKind,
             now: DateTime<Utc>,
         ) -> Result<TaskAttempt, StoreError>;
 

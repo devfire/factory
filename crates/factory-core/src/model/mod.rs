@@ -26,8 +26,8 @@ pub use run::{
     RunWorkflowSource, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 pub use status::{
-    AttemptErrorKind, AttemptStatus, IdempotencyPolicy, NetworkAccess, RunStatus, TaskStatus,
-    WorkspaceMode,
+    AttemptErrorKind, AttemptKind, AttemptStatus, IdempotencyPolicy, NetworkAccess, RunStatus,
+    TaskStatus, WorkspaceMode,
 };
 pub use workflow::{
     CreateWorkflowRequest, CreateWorkflowRevisionRequest, MAX_COORD,

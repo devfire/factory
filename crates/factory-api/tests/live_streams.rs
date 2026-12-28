@@ -19,7 +19,9 @@ use factory_core::intake::{
     DispatchCandidate, DispatchOutcome, EnqueueOutcome, NewWorkItem, WorkItemCreator,
     WorkItemStore, WorkPriority, WorkSourceKind,
 };
-use factory_core::model::{CostUsd, LimitCeiling, OutputChunk, ProcessStream, RunStatus};
+use factory_core::model::{
+    AttemptKind, CostUsd, LimitCeiling, OutputChunk, ProcessStream, RunStatus,
+};
 use factory_core::ports::{CompleteTaskTransition, LeaseFence, NextRunAction, RunWorkerStore};
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore};
 use factory_store_pg::PgEventBus;
@@ -211,6 +213,7 @@ async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
             &worker,
             claimed.task.lease_epoch,
             &ExternalExecutionId::fresh(),
+            AttemptKind::Agent,
             common::fixed_now(),
         )
         .await

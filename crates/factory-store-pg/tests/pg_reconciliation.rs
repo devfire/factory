@@ -6,8 +6,8 @@ use factory_core::ids::{
     ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
 };
 use factory_core::model::{
-    ApprovalBinding, ApprovalDecision, CostUsd, CreateRunRequest, RunLimits, RunStatus,
-    RunWorkflowSource, TaskStatus,
+    ApprovalBinding, ApprovalDecision, AttemptKind, CostUsd, CreateRunRequest, RunLimits,
+    RunStatus, RunWorkflowSource, TaskStatus,
 };
 use factory_core::ports::{
     ArtifactStore, CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction,
@@ -289,6 +289,7 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
             &w1,
             c1.lease_epoch,
             &ExternalExecutionId::fresh(),
+            AttemptKind::Agent,
             t0,
         )
         .await
@@ -344,6 +345,7 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
             &w1,
             c2.lease_epoch,
             &ExternalExecutionId::fresh(),
+            AttemptKind::Agent,
             t0,
         )
         .await

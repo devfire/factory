@@ -13,8 +13,8 @@ use factory_core::ids::{
     ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
 };
 use factory_core::model::{
-    ApprovalBinding, ApprovalDecision, ApprovalStatus, CreateRunRequest, RunLimits, RunStatus,
-    RunTarget, RunWorkflowSource,
+    ApprovalBinding, ApprovalDecision, ApprovalStatus, AttemptKind, CreateRunRequest, RunLimits,
+    RunStatus, RunTarget, RunWorkflowSource,
 };
 use factory_core::ports::{
     ArtifactStore, CompleteTaskTransition, LeaseFence, NewWorkspaceRevision, NextRunAction,
@@ -111,6 +111,7 @@ async fn admins_only_repository_refuses_member_decisions(pool: PgPool) {
             &claimed.lease_owner,
             claimed.lease_epoch,
             &ext_id,
+            AttemptKind::Agent,
             now,
         )
         .await

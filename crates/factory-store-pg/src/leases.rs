@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
 use factory_core::model::{
-    AttemptErrorKind, AttemptStatus, RunLimits, RunStatus, TaskAttempt, TaskStatus,
+    AttemptErrorKind, AttemptKind, AttemptStatus, RunLimits, RunStatus, TaskAttempt, TaskStatus,
 };
 use factory_core::ports::FinishAttemptRequest;
 use factory_dsl::TaskErrorCode;
@@ -52,6 +52,7 @@ impl PgStore {
         lease_owner: &WorkerId,
         lease_epoch: LeaseEpoch,
         external_id: &ExternalExecutionId,
+        kind: AttemptKind,
         now: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
@@ -68,18 +69,23 @@ impl PgStore {
                 .map_err(map_sqlx_err)?;
         let limits: RunLimits = decode_json(limits_json, "workflow_run", "limits_json")?;
 
+        // Only agent invocations count: command/publish attempts and
+        // attempts that failed in pre-flight (harness never started) are
+        // excluded, so a step's own retries cannot starve the run.
         let run_attempts: i32 = sqlx::query_scalar(
             "SELECT COUNT(*)::int AS cnt \
              FROM task_attempts a \
              JOIN workflow_tasks t ON t.id = a.task_id \
-             WHERE t.run_id = $1",
+             WHERE t.run_id = $1 AND a.is_agent_invocation \
+             AND a.error_kind IS DISTINCT FROM $2",
         )
         .bind(run_id.as_uuid())
+        .bind(AttemptErrorKind::PrepareFailed.as_db_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
         let used_invocations = u32::try_from(run_attempts).unwrap_or(u32::MAX);
-        if used_invocations >= limits.max_agent_invocations() {
+        if kind.is_agent() && used_invocations >= limits.max_agent_invocations() {
             let reason = format!(
                 "max_agent_invocations exceeded ({used_invocations}/{})",
                 limits.max_agent_invocations()
@@ -134,8 +140,8 @@ impl PgStore {
         let attempt_id = AttemptId::new();
 
         sqlx::query(
-            "INSERT INTO task_attempts (id, task_id, attempt_number, external_execution_id, status, started_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO task_attempts (id, task_id, attempt_number, external_execution_id, status, started_at, is_agent_invocation) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(attempt_id.as_uuid())
         .bind(task_id.as_uuid())
@@ -143,6 +149,7 @@ impl PgStore {
         .bind(external_id.as_str())
         .bind(AttemptStatus::Running.as_db_str())
         .bind(now)
+        .bind(kind.is_agent())
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;

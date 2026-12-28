@@ -17,12 +17,12 @@ use crate::dsl_exec;
 use crate::error::{HarnessError, StoreError};
 use crate::ids::ExternalExecutionId;
 use crate::model::{
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand, TaskAttempt,
-    TaskOutcome, TaskStatus,
+    AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand,
+    TaskAttempt, TaskOutcome, TaskStatus,
 };
 use crate::ports::FinishAttemptRequest;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use factory_dsl::{TaskErrorCode, TaskState, WorkflowDef};
+use factory_dsl::{TaskAction, TaskErrorCode, TaskState, WorkflowDef};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -149,6 +149,10 @@ pub(super) async fn execute_dsl_task_state(
     // so neither can build a collision-free ID here. Persist the fresh ID
     // via `record_attempt_started` and reuse it for the harness request.
     let external_id = ExternalExecutionId::fresh();
+    let attempt_kind = match &task_state.action {
+        TaskAction::OmpYolo(_) => AttemptKind::Agent,
+        TaskAction::Command(_) | TaskAction::GitPublish(_) => AttemptKind::NonAgent,
+    };
     let attempt = match deps
         .store
         .record_attempt_started(
@@ -156,6 +160,7 @@ pub(super) async fn execute_dsl_task_state(
             &claimed.lease_owner,
             claimed.lease_epoch,
             &external_id,
+            attempt_kind,
             started_at,
         )
         .await

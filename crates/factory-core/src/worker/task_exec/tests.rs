@@ -250,6 +250,7 @@ impl StubRunWorkerStore for BlipStore {
         _: &crate::ids::WorkerId,
         _: LeaseEpoch,
         external_id: &ExternalExecutionId,
+        _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
         if self.attempt_start_fails {

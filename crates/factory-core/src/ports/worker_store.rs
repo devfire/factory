@@ -7,7 +7,7 @@ use super::{
 use crate::error::StoreError;
 use crate::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, TaskId, WorkerId};
 use crate::model::{
-    AttemptErrorKind, AttemptStatus, ClaimedTask, CostUsd, OutputChunk, TaskAttempt,
+    AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, CostUsd, OutputChunk, TaskAttempt,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -55,7 +55,9 @@ pub trait RunWorkerStore: Send + Sync + 'static {
 
     /// Persists execution intent before launching an external harness.
     ///
-    /// Implementations may commit a run/task failure before returning
+    /// `kind` says whether this attempt invokes an agent; only `Agent`
+    /// attempts count toward `max_agent_invocations`. Implementations may
+    /// commit a run/task failure before returning
     /// `Err(StoreError::BudgetExceeded)` (the budget check and failure
     /// commit are one transaction); callers must not retry the call as if
     /// nothing was recorded.
@@ -65,6 +67,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         lease_owner: &WorkerId,
         lease_epoch: LeaseEpoch,
         external_id: &ExternalExecutionId,
+        kind: AttemptKind,
         now: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError>;
 

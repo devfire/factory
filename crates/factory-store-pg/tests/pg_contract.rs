@@ -8,8 +8,8 @@ use factory_core::ids::{
     ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
 };
 use factory_core::model::{
-    ApprovalBinding, ApprovalDecision, ApprovalStatus, CostUsd, CreateRunRequest, RunLimits,
-    RunStatus, RunWorkflowSource,
+    ApprovalBinding, ApprovalDecision, ApprovalStatus, AttemptErrorKind, AttemptKind,
+    AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, RunLimits, RunStatus, RunWorkflowSource,
 };
 use factory_core::ports::{
     ArtifactStore, CompleteTaskTransition, FinishAttemptRequest, LeaseFence, NewWorkspaceRevision,
@@ -99,6 +99,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
             &claimed.lease_owner,
             claimed.lease_epoch,
             &ext_id,
+            AttemptKind::Agent,
             now,
         )
         .await
@@ -302,6 +303,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
             &claimed.lease_owner,
             claimed.lease_epoch,
             &ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1),
+            AttemptKind::Agent,
             t0,
         )
         .await
@@ -548,4 +550,148 @@ async fn pg_tenant_display_name_follows_idp_rename(pool: PgPool) {
         .collect();
     assert!(names.contains(&("personal", "Alice New")), "{names:?}");
     assert!(names.contains(&("group", "Acme New")), "{names:?}");
+}
+
+async fn pg_agent_limit_fresh_claimed(
+    store: &PgStore,
+    auth: &factory_core::identity::AuthContext,
+    worker: &WorkerId,
+    key: &str,
+    now: chrono::DateTime<Utc>,
+) -> ClaimedTask {
+    let _run = store
+        .create_run_idempotent(
+            auth,
+            &IdempotencyKey::parse(key).unwrap(),
+            &CreateRunRequest {
+                workflow: RunWorkflowSource::Inline {
+                    workflow_name: "w".to_owned(),
+                    workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
+                        .to_owned(),
+                },
+                target: factory_core::model::RunTarget::Url("/r".to_owned()),
+                base_commit_sha: factory_core::ids::CommitSha::parse(
+                    "abc0000000000000000000000000000000000000",
+                )
+                .unwrap(),
+                prompt: "p".to_owned(),
+                verify_command: vec!["cargo".to_owned(), "test".to_owned()],
+                limits: RunLimits::builder()
+                    .max_agent_invocations(1)
+                    .build()
+                    .unwrap(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    store
+        .claim_next_task(worker, Duration::from_secs(60), now)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn pg_agent_limit_start(
+    store: &PgStore,
+    claimed: &ClaimedTask,
+    n: u32,
+    kind: AttemptKind,
+    now: chrono::DateTime<Utc>,
+) -> Result<factory_core::model::TaskAttempt, StoreError> {
+    store
+        .record_attempt_started(
+            claimed.task.id,
+            &claimed.lease_owner,
+            claimed.lease_epoch,
+            &ExternalExecutionId::for_attempt(claimed.run.id, claimed.task.id, n),
+            kind,
+            now,
+        )
+        .await
+}
+
+async fn pg_agent_limit_finish(
+    store: &PgStore,
+    claimed: &ClaimedTask,
+    attempt_id: factory_core::ids::AttemptId,
+    status: AttemptStatus,
+    error_kind: Option<AttemptErrorKind>,
+    now: chrono::DateTime<Utc>,
+) {
+    store
+        .record_attempt_finished(
+            FinishAttemptRequest {
+                attempt_id,
+                fence: LeaseFence {
+                    run_id: claimed.run.id,
+                    task_id: claimed.task.id,
+                    lease_owner: claimed.lease_owner.clone(),
+                    lease_epoch: claimed.lease_epoch,
+                },
+                status,
+                exit_code: None,
+                error_kind,
+                llm_provider_id: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_max_agent_invocations_counts_only_agent_attempts(pool: PgPool) {
+    // Issue #302: command/publish attempts and attempts that failed in
+    // pre-flight (harness never started) must not consume
+    // `max_agent_invocations`; agent attempts must.
+    let store = PgStore::new(pool);
+    let auth = test_auth(&store).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let w1 = WorkerId::parse("w1").unwrap();
+
+    // Run A: one agent attempt consumes the budget of 1; non-agent
+    // attempts are unlimited; the second agent attempt is refused.
+    let claimed = pg_agent_limit_fresh_claimed(&store, &auth, &w1, "agent-limit-a", now).await;
+    let agent = pg_agent_limit_start(&store, &claimed, 1, AttemptKind::Agent, now)
+        .await
+        .unwrap();
+    pg_agent_limit_finish(
+        &store,
+        &claimed,
+        agent.id,
+        AttemptStatus::Completed,
+        None,
+        now,
+    )
+    .await;
+    for n in 2..=4 {
+        pg_agent_limit_start(&store, &claimed, n, AttemptKind::NonAgent, now)
+            .await
+            .unwrap();
+    }
+    let refused = pg_agent_limit_start(&store, &claimed, 5, AttemptKind::Agent, now).await;
+    assert!(matches!(refused, Err(StoreError::BudgetExceeded { .. })));
+
+    // Run B: an agent attempt that failed in pre-flight never started
+    // the harness, so the next agent attempt is still within budget.
+    let claimed = pg_agent_limit_fresh_claimed(&store, &auth, &w1, "agent-limit-b", now).await;
+    let preflight = pg_agent_limit_start(&store, &claimed, 1, AttemptKind::Agent, now)
+        .await
+        .unwrap();
+    pg_agent_limit_finish(
+        &store,
+        &claimed,
+        preflight.id,
+        AttemptStatus::Failed,
+        Some(AttemptErrorKind::PrepareFailed),
+        now,
+    )
+    .await;
+    pg_agent_limit_start(&store, &claimed, 2, AttemptKind::Agent, now)
+        .await
+        .unwrap();
 }

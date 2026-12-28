@@ -147,6 +147,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         _: &WorkerId,
         _: LeaseEpoch,
         external_id: &ExternalExecutionId,
+        _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
         Ok(TaskAttempt {

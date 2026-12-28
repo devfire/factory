@@ -126,6 +126,23 @@ db_enum!(AttemptStatus, kind = "attempt_status" {
     Cancelled => "cancelled",
 });
 
+/// What an attempt executes, for budget accounting: `Agent` attempts alone
+/// count toward `RunLimits::max_agent_invocations`. Attempts that fail in
+/// pre-flight (`AttemptErrorKind::PrepareFailed`) never started the harness
+/// and are excluded from that count by the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptKind {
+    Agent,
+    NonAgent,
+}
+
+impl AttemptKind {
+    #[must_use]
+    pub const fn is_agent(self) -> bool {
+        matches!(self, Self::Agent)
+    }
+}
+
 /// Classification of why a task attempt failed before or during execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttemptErrorKind {

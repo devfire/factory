@@ -9,7 +9,8 @@ use factory_core::error::StoreError;
 use factory_core::events::{ChangeEvent, ChangeSubscription, EventBus, ResourceKind};
 use factory_core::ids::{CommitSha, ExternalExecutionId, IdempotencyKey, LeaseEpoch, WorkerId};
 use factory_core::model::{
-    CreateRunRequest, OutputChunk, ProcessStream, RunLimits, RunTarget, RunWorkflowSource,
+    AttemptKind, CreateRunRequest, OutputChunk, ProcessStream, RunLimits, RunTarget,
+    RunWorkflowSource,
 };
 use factory_core::ports::{RunControlStore, RunQueryStore, RunWorkerStore};
 use factory_store_pg::{PgEventBus, PgStore};
@@ -84,6 +85,7 @@ async fn output_is_fenced_bounded_announced_and_pruned(pool: PgPool) {
             &worker,
             claimed.lease_epoch,
             &ExternalExecutionId::fresh(),
+            AttemptKind::Agent,
             now,
         )
         .await

@@ -292,9 +292,10 @@ impl RunWorkerStore for PgStore {
         lease_owner: &WorkerId,
         lease_epoch: LeaseEpoch,
         external_id: &ExternalExecutionId,
+        kind: factory_core::model::AttemptKind,
         now: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
-        self.record_attempt_started_impl(task_id, lease_owner, lease_epoch, external_id, now)
+        self.record_attempt_started_impl(task_id, lease_owner, lease_epoch, external_id, kind, now)
             .await
     }
 
