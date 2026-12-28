@@ -239,6 +239,38 @@ async fn local_login_accepts_provisioned_user_and_rejects_wrong_password() {
 }
 
 #[tokio::test]
+async fn login_page_hidden_next_roundtrips_to_device_page() {
+    // Regression (#300): the hidden form field must carry the raw `next`.
+    // Browsers percent-encode form submissions, so an encoded value
+    // double-encodes and `safe_next` rejects it, landing local sign-in on
+    // `/ui` instead of the device-approval page. Only the GitHub link
+    // takes the encoded form.
+    let app = test_app();
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui/login?next=%2Fauth%2Fdevice%3Fuser_code%3DABCD2345")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body.contains(r#"name="next" value="/auth/device?user_code=ABCD2345""#),
+        "hidden next must be raw, got: {body:.500}"
+    );
+    assert!(
+        body.contains("/auth/github?next=%2Fauth%2Fdevice%3Fuser_code%3DABCD2345"),
+        "GitHub link next must be encoded, got: {body:.500}"
+    );
+}
+
+#[tokio::test]
 async fn ui_auth_and_security_headers_enforced() {
     let app = test_app();
 
