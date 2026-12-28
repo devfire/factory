@@ -13,7 +13,7 @@ use crate::ApiClientArgs;
 use crate::client_cmds::{
     build_client, print_json, print_snapshots, read_bounded_workflow_file, resolve_idempotency_key,
 };
-use crate::terminal::print_untrusted;
+use crate::terminal::{print_untrusted, write_untrusted_stderr};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WorkflowCommand {
@@ -530,7 +530,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .context("failed to bind MCP server to workflow (tenant admin required)")?;
             print_json(&resp)?;
             if resp.allowed_tools.is_none() {
-                println!("{}", crate::mcp_cmds::ALL_TOOLS_NOTICE);
+                eprintln!("{}", crate::mcp_cmds::ALL_TOOLS_NOTICE);
             }
         }
         WorkflowCommand::UnbindMcp { target, server } => {
@@ -551,11 +551,11 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             print_json(&resp)?;
             for binding in &resp.bindings {
                 if binding.allowed_tools.is_none() {
-                    print_untrusted(&format!(
+                    write_untrusted_stderr(&format!(
                         "{}: {}\n",
                         binding.name,
                         crate::mcp_cmds::ALL_TOOLS_NOTICE
-                    ));
+                    ))?;
                 }
             }
         }
