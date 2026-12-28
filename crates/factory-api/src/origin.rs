@@ -255,16 +255,6 @@ impl OriginPolicy {
         normalize_authority(authority, &scheme) == normalize_authority(&effective, &scheme)
     }
 
-    /// Canonical loopback location for an auth entry point, if the request
-    /// was addressed to a `localhost` alias: the same scheme/port/
-    /// path+query on the `127.0.0.1` literal. GitHub OAuth callbacks are
-    /// registered for the IP literal (README; RFC 8252 §7.3 prefers it over
-    /// `localhost`), and cookies are host-only — a flow started on
-    /// `localhost` loses the OAuth state (and session) cookie when GitHub
-    /// redirects back to `127.0.0.1`, so every sign-in failed with the
-    /// generic login error. Canonicalizing at the entry points keeps the
-    /// whole browser journey on the registered host. Public (non-loopback)
-    /// hosts and non-auth paths are untouched.
     #[must_use]
     pub fn canonical_loopback_location(
         &self,
@@ -272,8 +262,14 @@ impl OriginPolicy {
         peer: Option<IpAddr>,
         path_and_query: &str,
     ) -> Option<String> {
-        let authority = self.effective_authority(headers, peer)?;
-        let (host, port) = split_authority(&authority);
+        // Decide from the authority the browser actually addressed, not
+        // the configured anchor: with `FACTORY_PUBLIC_BASE_URL` set to
+        // `http://127.0.0.1:8888` (Compose default) the effective authority
+        // is already the IP literal, so checking it never redirects a
+        // browser that arrived on `localhost:8888` — and its form post is
+        // then rejected as cross-origin against the anchor.
+        let browser = self.forwarded_or_host_authority(headers, peer)?;
+        let (host, port) = split_authority(&browser);
         let bare = host
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
@@ -284,6 +280,16 @@ impl OriginPolicy {
             return None;
         }
         let scheme = self.request_scheme(headers, peer);
+        if self.public_base_url.is_some() {
+            // Anchored: redirect only to a loopback anchor on the same port.
+            // A public anchor must not bounce the browser to 127.0.0.1.
+            let effective = self.effective_authority(headers, peer)?;
+            let (effective_host, effective_port) = split_authority(&effective);
+            if port != effective_port || !authority_host_is_loopback(&effective_host) {
+                return None;
+            }
+            return Some(format!("{scheme}://{effective}{path_and_query}"));
+        }
         let port = port.map_or(String::new(), |p| format!(":{p}"));
         Some(format!("{scheme}://127.0.0.1{port}{path_and_query}"))
     }
@@ -606,6 +612,32 @@ mod tests {
         assert_eq!(
             anchored().canonical_loopback_location(
                 &headers_with(&[("host", "localhost:8888")]),
+                None,
+                "/ui/login"
+            ),
+            None
+        );
+        // Anchored to the 127.0.0.1 literal (Compose default): a browser on
+        // the localhost alias is still redirected to the anchor, otherwise
+        // its sign-in post fails the same-origin check against the anchor.
+        let anchored_loopback = OriginPolicy::new(
+            Vec::new(),
+            Some(Url::parse("http://127.0.0.1:8888").unwrap()),
+        );
+        assert_eq!(
+            anchored_loopback
+                .canonical_loopback_location(
+                    &headers_with(&[("host", "localhost:8888")]),
+                    None,
+                    "/ui/login"
+                )
+                .as_deref(),
+            Some("http://127.0.0.1:8888/ui/login")
+        );
+        // Port mismatch: no redirect across ports.
+        assert_eq!(
+            anchored_loopback.canonical_loopback_location(
+                &headers_with(&[("host", "localhost:9999")]),
                 None,
                 "/ui/login"
             ),
