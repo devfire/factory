@@ -257,12 +257,13 @@ fn resolve_upstream(
     route: &McpRoute,
     method: &Method,
 ) -> Result<url::Url, Response<Body>> {
-    let (allowed, token) = match route {
-        McpRoute::Server { .. } => (
+    let (allowed, name, token) = match route {
+        McpRoute::Server { name } => (
             matches!(*method, Method::GET | Method::POST | Method::DELETE),
+            name,
             None,
         ),
-        McpRoute::Messages { token, .. } => (*method == Method::POST, Some(token)),
+        McpRoute::Messages { name, token } => (*method == Method::POST, name, Some(token)),
     };
     if !allowed {
         return Err(error_response(
@@ -275,7 +276,7 @@ fn resolve_upstream(
     };
     grant
         .sse_endpoints
-        .get(token)
+        .get_for_server(name, token)
         .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "unknown MCP SSE endpoint token"))
 }
 

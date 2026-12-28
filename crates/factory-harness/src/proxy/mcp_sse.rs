@@ -24,25 +24,34 @@ pub enum SseTransformError {
 }
 
 /// Legacy-SSE message URLs of one grant, keyed by the opaque token the
-/// sandbox posts to. Clones share the same map.
+/// sandbox posts to. Each entry also records which MCP server issued it:
+/// a token must never resolve on another server's path, or one server's
+/// bearer token and allowlist would be used against a different server.
+/// Clones share the same map.
 #[derive(Debug, Clone, Default)]
-pub struct SseEndpoints(Arc<Mutex<HashMap<String, Url>>>);
+pub struct SseEndpoints(Arc<Mutex<HashMap<String, (String, Url)>>>);
 
 impl SseEndpoints {
-    fn map(&self) -> MutexGuard<'_, HashMap<String, Url>> {
+    fn map(&self) -> MutexGuard<'_, HashMap<String, (String, Url)>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn get(&self, token: &str) -> Option<Url> {
-        self.map().get(token).cloned()
+    /// Resolves `token` only for the server that issued it; a token presented
+    /// on any other server's path resolves to `None`.
+    pub(super) fn get_for_server(&self, server: &str, token: &str) -> Option<Url> {
+        self.map()
+            .get(token)
+            .filter(|(name, _)| name == server)
+            .map(|(_, url)| url.clone())
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.map().is_empty()
     }
 
-    /// Stores `url` under a fresh random token and returns the token.
-    fn register(&self, url: Url) -> Result<String, SseTransformError> {
+    /// Stores `url` under a fresh random token, bound to `server`, and
+    /// returns the token.
+    fn register(&self, server: &str, url: Url) -> Result<String, SseTransformError> {
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).map_err(SseTransformError::Entropy)?;
         let token = hex::encode(raw);
@@ -50,7 +59,7 @@ impl SseEndpoints {
         if map.len() >= MAX_SSE_ENDPOINTS {
             return Err(SseTransformError::TooManyEndpoints);
         }
-        map.insert(token.clone(), url);
+        map.insert(token.clone(), (server.to_owned(), url));
         Ok(token)
     }
 }
@@ -278,7 +287,10 @@ impl SseFrameTransformer {
         if !same_origin {
             return Err(SseTransformError::CrossOriginEndpoint);
         }
-        let token = self.config.endpoints.register(resolved)?;
+        let token = self
+            .config
+            .endpoints
+            .register(&self.config.server_name, resolved)?;
         let data = format!("/mcp/{}/messages/{token}", self.config.server_name);
         Ok(encode_event(Some("endpoint"), other_lines, Some(&data)))
     }
@@ -321,6 +333,15 @@ mod tests {
             },
             SseEndpoints::default(),
         )
+    }
+
+    #[test]
+    fn sse_token_resolves_only_for_its_own_server() {
+        let endpoints = SseEndpoints::default();
+        let url = Url::parse("https://a.example.com/messages?session=1").unwrap();
+        let token = endpoints.register("server-a", url.clone()).unwrap();
+        assert_eq!(endpoints.get_for_server("server-a", &token), Some(url));
+        assert_eq!(endpoints.get_for_server("server-b", &token), None);
     }
 
     #[test]
