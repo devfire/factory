@@ -108,6 +108,35 @@ pub struct ResolvedMcpOAuth {
     pub authorization_endpoint: String,
 }
 
+/// The previously registered dynamic client, reusable for a new login
+/// when discovery still describes the same issuer/endpoints. Reusing it
+/// keeps the `client_id` stable across logins, so runs started before a
+/// relogin do not fail with client-id drift (#308). Returns the stored
+/// (`client_id`, `token_endpoint_auth_method`) when every compared field
+/// matches verbatim; None forces a fresh registration.
+fn reusable_client_id(
+    stored: Option<&McpOAuthMetadata>,
+    issuer: &str,
+    resource: &str,
+    token_endpoint: &str,
+    registration_endpoint: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let stored = stored?;
+    let client_id = stored.client_id.as_deref()?;
+    if stored.issuer.as_deref() == Some(issuer)
+        && stored.resource.as_deref() == Some(resource)
+        && stored.token_endpoint.as_deref() == Some(token_endpoint)
+        && stored.registration_endpoint.as_deref() == registration_endpoint
+    {
+        Some((
+            client_id.to_owned(),
+            stored.token_endpoint_auth_method.clone(),
+        ))
+    } else {
+        None
+    }
+}
+
 /// Production engine backed by `factory-api`'s SSRF-hardened OAuth client.
 pub struct ApiMcpOAuthEngine {
     client: McpOAuthHttpClient,
@@ -150,6 +179,17 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
         let (client_id, auth_method) = if let Some(id) = plan.client_id.clone() {
             let method = profile.map_or("none", |p| p.token_endpoint_auth_method.as_str());
             (Some(id), Some(method.to_owned()))
+        } else if let Some((id, method)) = reusable_client_id(
+            server.oauth_metadata.as_ref(),
+            &plan.issuer,
+            &plan.resource,
+            &plan.token_endpoint,
+            plan.registration_endpoint.as_deref(),
+        ) {
+            // Reuse the client registered by the previous login: a fresh
+            // registration here would change client_id and break runs
+            // already in progress that snapshotted the old one (#308).
+            (Some(id), method)
         } else {
             let reg_url = plan
                 .registration_endpoint
@@ -222,5 +262,68 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
         )
         .await
         .map_err(McpEngineError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(issuer: &str) -> McpOAuthMetadata {
+        McpOAuthMetadata {
+            issuer: Some(issuer.to_owned()),
+            resource: Some("https://mcp.example/mcp".to_owned()),
+            authorization_endpoint: Some("https://auth.example/authorize".to_owned()),
+            token_endpoint: Some("https://auth.example/token".to_owned()),
+            registration_endpoint: Some("https://auth.example/register".to_owned()),
+            client_id: Some("cid-1".to_owned()),
+            client_profile: None,
+            token_endpoint_auth_method: Some("none".to_owned()),
+            scopes_requested: None,
+            scopes_granted: None,
+        }
+    }
+
+    #[test]
+    fn stored_client_id_reused_only_for_identical_endpoints() {
+        let meta = stored("https://auth.example");
+        let reused = reusable_client_id(
+            Some(&meta),
+            "https://auth.example",
+            "https://mcp.example/mcp",
+            "https://auth.example/token",
+            Some("https://auth.example/register"),
+        );
+        assert_eq!(reused.as_ref().map(|(id, _)| id.as_str()), Some("cid-1"));
+        assert!(
+            reusable_client_id(
+                Some(&meta),
+                "https://other.example",
+                "https://mcp.example/mcp",
+                "https://auth.example/token",
+                Some("https://auth.example/register"),
+            )
+            .is_none()
+        );
+        assert!(
+            reusable_client_id(
+                Some(&meta),
+                "https://auth.example",
+                "https://mcp.example/mcp",
+                "https://auth.example/other-token",
+                Some("https://auth.example/register"),
+            )
+            .is_none()
+        );
+        assert!(
+            reusable_client_id(
+                None,
+                "https://auth.example",
+                "https://mcp.example/mcp",
+                "https://auth.example/token",
+                Some("https://auth.example/register")
+            )
+            .is_none()
+        );
     }
 }

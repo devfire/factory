@@ -123,19 +123,17 @@ impl McpOAuthFlowStore for PgStore {
             return Err(StoreError::McpServerConfigChanged(id.as_uuid()));
         }
         let was_connected = existing.secret_encrypted.is_some();
-        let scopes = tokens
-            .oauth_metadata
-            .scopes_requested
-            .clone()
-            .or_else(|| tokens.oauth_metadata.scopes_granted.clone());
-        let profile = tokens.oauth_metadata.client_profile.clone();
+        // Never write oauth_scopes / oauth_client_profile here: they are the
+        // admin's configuration, not login results. Writing granted scopes
+        // (or an auto-matched profile) would make the next login resolve
+        // different scopes/profile than the admin set (#308).
         let row = sqlx::query_as::<_, McpServerRow>(&format!(
-            "UPDATE mcp_servers SET secret_encrypted=$3, key_id=$4, oauth_config_json=$5, oauth_scopes=COALESCE($6, oauth_scopes), \
-             oauth_client_profile=COALESCE($7, oauth_client_profile), token_expires_at=$8, has_refresh_token=$9, \
+            "UPDATE mcp_servers SET secret_encrypted=$3, key_id=$4, oauth_config_json=$5, \
+             token_expires_at=$6, has_refresh_token=$7, \
              last_auth_error=NULL, refresh_lease_until=NULL, token_generation=token_generation+1, auth_status='connected', \
-             connected_by_user_id=$10, connected_at=$11, updated_at=$11 WHERE tenant_id=$1 AND id=$2 RETURNING {COLUMNS}"))
+             connected_by_user_id=$8, connected_at=$9, updated_at=$9 WHERE tenant_id=$1 AND id=$2 RETURNING {COLUMNS}"))
             .bind(auth.tenant_id).bind(id.as_uuid()).bind(&tokens.secret_encrypted).bind(&tokens.key_id)
-            .bind(metadata_json(Some(&tokens.oauth_metadata))?).bind(&scopes).bind(&profile)
+            .bind(metadata_json(Some(&tokens.oauth_metadata))?)
             .bind(tokens.token_expires_at).bind(tokens.has_refresh_token).bind(tokens.connected_by_user_id).bind(now)
             .fetch_one(&mut *tx).await.map_err(map_sqlx_err)?;
         insert_audit_tx(
