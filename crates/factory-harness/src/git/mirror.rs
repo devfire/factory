@@ -9,6 +9,7 @@ use super::transport::run_git_retrying;
 use super::{Remote, run_git, ws_err};
 use crate::bwrap::quota::{dir_size_capped, next_check_delay};
 use factory_core::error::HarnessError;
+use factory_core::ids::CommitSha;
 use sha2::{Digest as _, Sha256};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -84,16 +85,65 @@ async fn lock_exclusive(path: &Path) -> Result<File, HarnessError> {
     }
 }
 
-/// Creates or updates the mirror of `remote`.
-///
-/// # Errors
-///
-/// The remote refuses the fetch, the mirror exceeds `max_bytes`, or the
-/// mirror directory cannot be used.
+/// Git object format of the repository being mirrored. A bare mirror's
+/// format is fixed at `git init` time and cannot change afterwards, so a
+/// mirror created for the wrong format must be recreated, not reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    /// The format the requested commit requires: 64 hex chars is SHA-256,
+    /// 40 is SHA-1 (`CommitSha` admits exactly these two lengths).
+    pub(super) fn for_commit(commit: &CommitSha) -> Self {
+        if commit.as_str().len() == 64 {
+            Self::Sha256
+        } else {
+            Self::Sha1
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    /// The format of an existing mirror, read from its config. Git records
+    /// `objectformat = sha256` there for SHA-256 repositories and omits the
+    /// key (the default) for SHA-1. An unreadable config means a broken
+    /// mirror, which the caller recreates.
+    fn of_mirror(path: &Path) -> Self {
+        let sha256 = std::fs::read_to_string(path.join("config")).is_ok_and(|config| {
+            config
+                .lines()
+                .any(|line| line.trim().eq_ignore_ascii_case("objectformat = sha256"))
+        });
+        if sha256 { Self::Sha256 } else { Self::Sha1 }
+    }
+}
+
+/// Whether a failed refresh must discard the mirror: only the size limit
+/// (the mirror grew past `max_bytes`) or reported corruption make the
+/// stored objects unusable. Every other failure - DNS, refusal, rejected
+/// credentials, a vanished source - leaves the last good state in place,
+/// so the mirror is kept and the next attempt resumes from it.
+fn discard_mirror(error: &HarnessError) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("exceeds the checkout limit")
+        || message.contains("corrupt")
+        || message.contains("bad object")
+        || message.contains("invalid object")
+}
+
 pub(super) async fn refresh(
     source: MirrorSource<'_>,
     remote: &Remote<'_>,
     max_bytes: u64,
+    format: ObjectFormat,
 ) -> Result<Mirror, HarnessError> {
     let tenant_dir = source.root.join(source.tenant.to_string());
     std::fs::DirBuilder::new()
@@ -111,10 +161,20 @@ pub(super) async fn refresh(
     if dirty.exists() {
         remove_tree(&path).map_err(|e| io_err(&e))?;
     }
+    // A mirror's object format is fixed at creation: one made for the
+    // other algorithm cannot fetch this repository at all, so recreate it.
+    if path.join("HEAD").exists() && ObjectFormat::of_mirror(&path) != format {
+        remove_tree(&path).map_err(|e| io_err(&e))?;
+    }
     std::fs::write(&dirty, []).map_err(|e| io_err(&e))?;
     let path_arg = path.to_string_lossy();
     if !path.join("HEAD").exists() {
-        run_git(None, &["init", "--quiet", "--bare", "--", &path_arg]).await?;
+        let init_format = format!("--object-format={}", format.as_str());
+        run_git(
+            None,
+            &["init", "--quiet", "--bare", &init_format, "--", &path_arg],
+        )
+        .await?;
     }
     let git_dir = format!("--git-dir={path_arg}");
     let fetch = [
@@ -135,7 +195,13 @@ pub(super) async fn refresh(
     let trees = [path.clone()];
     let fetched = capped(&trees, max_bytes, run_git_retrying(None, &fetch, remote)).await;
     if let Err(error) = fetched {
-        remove_tree(&path).map_err(|e| io_err(&e))?;
+        if discard_mirror(&error) {
+            remove_tree(&path).map_err(|e| io_err(&e))?;
+        } else if let Err(marker) = std::fs::remove_file(&dirty) {
+            // The kept mirror is still usable; a leftover marker only
+            // costs a recreate on the next refresh. Keep the real error.
+            tracing::warn!(%marker, "cannot clear mirror dirty marker after failed refresh");
+        }
         return Err(error);
     }
     std::fs::remove_file(&dirty).map_err(|e| io_err(&e))?;
@@ -257,5 +323,96 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("checkout limit"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn sha256_repository_checks_out_through_mirror() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let mirrors = tmp.path().join("mirrors");
+        std::fs::create_dir(&src).unwrap();
+        git(&src, &["init", "--quiet", "--object-format=sha256"]);
+        std::fs::write(src.join("file"), "sha256").unwrap();
+        git(&src, &["add", "file"]);
+        git(&src, &["commit", "--quiet", "-m", "one"]);
+        let sha = CommitSha::parse(&git(&src, &["rev-parse", "HEAD"])).unwrap();
+        assert_eq!(sha.as_str().len(), 64);
+        let policy = CheckoutPolicy {
+            deadline: Instant::now() + Duration::from_secs(60),
+            max_bytes: 1 << 20,
+            mirror: Some(MirrorSource {
+                root: &mirrors,
+                tenant: uuid::Uuid::new_v4(),
+            }),
+        };
+        let dest = tmp.path().join("ws");
+        checkout_revision(
+            src.to_str().unwrap(),
+            &sha,
+            None,
+            &dest,
+            None,
+            &RemoteGuard::default(),
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("file")).unwrap(),
+            "sha256"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_the_mirror() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let mirrors = tmp.path().join("mirrors");
+        std::fs::create_dir(&src).unwrap();
+        git(&src, &["init", "--quiet"]);
+        std::fs::write(src.join("file"), "one").unwrap();
+        git(&src, &["add", "file"]);
+        git(&src, &["commit", "--quiet", "-m", "one"]);
+        let sha = CommitSha::parse(&git(&src, &["rev-parse", "HEAD"])).unwrap();
+        let source = MirrorSource {
+            root: &mirrors,
+            tenant: uuid::Uuid::new_v4(),
+        };
+        let policy = CheckoutPolicy {
+            deadline: Instant::now() + Duration::from_secs(60),
+            max_bytes: 1 << 20,
+            mirror: Some(source),
+        };
+        let url = src.to_str().unwrap();
+        checkout_revision(
+            url,
+            &sha,
+            None,
+            &tmp.path().join("ok"),
+            None,
+            &RemoteGuard::default(),
+            &policy,
+        )
+        .await
+        .unwrap();
+        // A vanished source fails the next fetch; the mirror must survive
+        // so the following attempt does not re-download everything.
+        std::fs::remove_dir_all(&src).unwrap();
+        checkout_revision(
+            url,
+            &sha,
+            None,
+            &tmp.path().join("gone"),
+            None,
+            &RemoteGuard::default(),
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        let kept = std::fs::read_dir(mirrors.join(source.tenant.to_string()))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count();
+        assert_eq!(kept, 1);
     }
 }

@@ -170,7 +170,15 @@ pub async fn checkout_revision(
     CHECKOUT_DEADLINE
         .scope(policy.deadline, async {
             let mirror = match policy.mirror {
-                Some(source) => Some(mirror::refresh(source, &remote, policy.max_bytes).await?),
+                Some(source) => Some(
+                    mirror::refresh(
+                        source,
+                        &remote,
+                        policy.max_bytes,
+                        mirror::ObjectFormat::for_commit(commit),
+                    )
+                    .await?,
+                ),
                 None => None,
             };
             let trees = [dest.to_path_buf(), host_git_dir(dest)];
