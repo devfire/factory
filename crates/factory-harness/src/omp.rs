@@ -82,6 +82,7 @@ pub struct OmpStreamParser {
     discarding_oversized_line: bool,
     cost_usd: Option<CostUsd>,
     structured_output: Option<serde_json::Value>,
+    seen_agent_end: bool,
 }
 
 impl OmpStreamParser {
@@ -93,6 +94,7 @@ impl OmpStreamParser {
             discarding_oversized_line: false,
             cost_usd: None,
             structured_output: None,
+            seen_agent_end: false,
         }
     }
 
@@ -151,10 +153,14 @@ impl OmpStreamParser {
                 if let Some(cost) = cost {
                     self.cost_usd = Some(cost);
                 }
-                // `agent_end` always decides `structured_output` (even with
-                // no confirmed `yield`), matching the DOM path; other large
-                // lines are not materialized as a DOM.
-                if is_agent_end || structured.is_some() {
+                // An agent_end always decides structured_output (even
+                // with no confirmed yield), matching the DOM path; other
+                // large lines are not materialized as a DOM, and events
+                // after an agent_end never replace its answer.
+                if is_agent_end {
+                    self.structured_output = structured;
+                    self.seen_agent_end = true;
+                } else if !self.seen_agent_end && structured.is_some() {
                     self.structured_output = structured;
                 }
             }
@@ -164,7 +170,15 @@ impl OmpStreamParser {
             if let Some(cost) = extract_cost(&val) {
                 self.cost_usd = Some(cost);
             }
-            self.structured_output = normalize_structured_output(val);
+            // An agent_end is terminal: events printed after it carry
+            // no result and must not replace its answer.
+            let is_agent_end = val.get("type").and_then(serde_json::Value::as_str) == Some("agent_end");
+            if is_agent_end || !self.seen_agent_end {
+                self.structured_output = normalize_structured_output(val);
+            }
+            if is_agent_end {
+                self.seen_agent_end = true;
+            }
         }
     }
 }
@@ -179,6 +193,8 @@ struct StreamingUsage {
 struct StreamingDetails {
     #[serde(default)]
     status: Option<String>,
+    #[serde(default, rename = "type")]
+    type_: Option<serde_json::Value>,
     #[serde(default)]
     data: Option<serde_json::Value>,
 }
@@ -195,38 +211,46 @@ struct StreamingMessage {
     details: Option<StreamingDetails>,
 }
 
-/// `messages` array deserialized by keeping only its last element, so a
+/// `messages` array deserialized by keeping only the confirmed yield
+/// items, in order, so a
 /// large transcript never materializes as a `Vec` of all messages (nor as
 /// a DOM of their `content`).
 #[derive(Debug, Default)]
-struct LastMessageOnly(Option<StreamingMessage>);
+struct YieldItemsOnly(Vec<YieldItem>);
 
-impl<'de> Deserialize<'de> for LastMessageOnly {
+impl<'de> Deserialize<'de> for YieldItemsOnly {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         struct VisitorImpl;
         impl<'de> serde::de::Visitor<'de> for VisitorImpl {
-            type Value = LastMessageOnly;
+            type Value = YieldItemsOnly;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("messages array")
             }
             fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LastMessageOnly(None))
+                Ok(YieldItemsOnly(Vec::new()))
             }
             fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LastMessageOnly(None))
+                Ok(YieldItemsOnly(Vec::new()))
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut last = None;
+                let mut items = Vec::new();
                 while let Some(msg) = seq.next_element::<StreamingMessage>()? {
-                    last = Some(msg);
+                    if msg.role.as_deref() == Some("toolResult")
+                        && msg.tool_name.as_deref() == Some("yield")
+                        && msg.is_error != Some(true)
+                        && msg.details.as_ref().is_some_and(|d| d.status.as_deref() == Some("success"))
+                    {
+                        let details = msg.details.unwrap_or_default();
+                        items.push(YieldItem { type_: details.type_, data: details.data });
+                    }
                 }
-                Ok(LastMessageOnly(last))
+                Ok(YieldItemsOnly(items))
             }
         }
         deserializer.deserialize_any(VisitorImpl)
@@ -244,14 +268,14 @@ struct StreamingEnvelope {
     #[serde(default)]
     usage: Option<StreamingUsage>,
     #[serde(default)]
-    messages: LastMessageOnly,
+    messages: YieldItemsOnly,
 }
 
 /// Streaming equivalent of the DOM path for large lines: extracts cost and,
-/// for `agent_end`, only the confirmed `yield` payload. Non-`agent_end`
+/// for `agent_end`, only the assembled confirmed `yield` payload. Non-`agent_end`
 /// large lines yield no structured output (returning the whole line as a
-/// DOM is exactly what this avoids); the `bool` reports whether the
-/// line was an `agent_end`, and `None` means the line did not parse.
+/// DOM is exactly what this avoids); the `bool` reports whether the line
+/// was an `agent_end`, and `None` means the line did not parse.
 fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json::Value>, bool)> {
     let env: StreamingEnvelope = serde_json::from_slice(bytes).ok()?;
     let cost = env
@@ -261,29 +285,19 @@ fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json
         .and_then(|v| CostUsd::try_from_usd_f64(v).ok());
     let is_agent_end = env.type_.as_deref() == Some("agent_end");
     let structured = if is_agent_end {
-        env.messages.0.and_then(|msg| {
-            if msg.role.as_deref() == Some("toolResult")
-                && msg.tool_name.as_deref() == Some("yield")
-                && msg.is_error != Some(true)
-            {
-                msg.details
-                    .filter(|d| d.status.as_deref() == Some("success"))
-                    .and_then(|d| d.data)
-            } else {
-                None
-            }
-        })
+        assemble_yield_output(&env.messages.0)
     } else {
         None
     };
     Some((cost, structured, is_agent_end))
 }
 
-/// Best-effort extraction of `cost_usd` and structured JSON payload from `omp --mode=json` stdout.
+/// Best-effort extraction of `cost_usd` and structured JSON payload from omp JSON stdout.
 ///
-/// For `agent_end` envelopes, only a confirmed successful `yield` tool result is returned;
-/// envelopes without one yield `None` so full agent transcripts are never duplicated into
-/// `structured_output`.
+/// For `agent_end` envelopes, only an assembled confirmed successful `yield`
+/// result is returned; envelopes without one yield `None` so full agent
+/// transcripts are never duplicated into `structured_output`. Events after
+/// an `agent_end` never replace its answer.
 #[must_use]
 pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_json::Value>) {
     // Large single-object stdout: streaming extraction avoids a full DOM.
@@ -298,48 +312,133 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
         return (cost, normalize_structured_output(val));
     }
 
-    // Fallback: scan JSONL lines from the end for the final summary/result object.
-    let mut last_obj: Option<serde_json::Value> = None;
+    // Fallback: scan JSONL lines in order. An agent_end is terminal:
+    // events printed after it carry no result and must not replace
+    // the answer it carried.
+    let mut structured: Option<serde_json::Value> = None;
     let mut cost: Option<CostUsd> = None;
-    for line in stdout.lines().rev() {
+    let mut seen_agent_end = false;
+    for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if cost.is_none() {
-                cost = extract_cost(&val);
+            if let Some(line_cost) = extract_cost(&val) {
+                cost = Some(line_cost);
             }
-            if last_obj.is_none() {
-                last_obj = Some(val);
+            let is_agent_end = val.get("type").and_then(serde_json::Value::as_str) == Some("agent_end");
+            if is_agent_end || !seen_agent_end {
+                structured = normalize_structured_output(val);
             }
-            if cost.is_some() && last_obj.is_some() {
-                break;
+            if is_agent_end {
+                seen_agent_end = true;
             }
         }
     }
-    (cost, last_obj.and_then(normalize_structured_output))
+    (cost, structured)
 }
 
 fn normalize_structured_output(value: serde_json::Value) -> Option<serde_json::Value> {
     if value.get("type").and_then(serde_json::Value::as_str) != Some("agent_end") {
         return Some(value);
     }
-    value
+    let items: Vec<YieldItem> = value
         .get("messages")
         .and_then(serde_json::Value::as_array)
-        .and_then(|messages| messages.last())
-        .filter(|message| {
-            message.get("role").and_then(serde_json::Value::as_str) == Some("toolResult")
-                && message.get("toolName").and_then(serde_json::Value::as_str) == Some("yield")
-                && message.get("isError").and_then(serde_json::Value::as_bool) != Some(true)
-        })
-        .and_then(|message| message.get("details"))
-        .filter(|details| {
-            details.get("status").and_then(serde_json::Value::as_str) == Some("success")
-        })
-        .and_then(|details| details.get("data"))
-        .cloned()
+        .map(|messages| messages.iter().filter_map(yield_item_from_message).collect())
+        .unwrap_or_default();
+    assemble_yield_output(&items)
+}
+
+/// One confirmed `yield` tool result from an `agent_end` transcript, in
+/// transcript order. `type` is absent for a complete result, a non-empty
+/// string array for an incremental section, and `"result"` for a data-less
+/// finalizer; `data` is the submitted payload when present.
+#[derive(Debug)]
+struct YieldItem {
+    type_: Option<serde_json::Value>,
+    data: Option<serde_json::Value>,
+}
+
+fn yield_item_from_message(message: &serde_json::Value) -> Option<YieldItem> {
+    if message.get("role").and_then(serde_json::Value::as_str) != Some("toolResult")
+        || message.get("toolName").and_then(serde_json::Value::as_str) != Some("yield")
+        || message.get("isError").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let details = message.get("details")?;
+    if details.get("status").and_then(serde_json::Value::as_str) != Some("success") {
+        return None;
+    }
+    Some(YieldItem {
+        type_: details.get("type").cloned(),
+        data: details.get("data").cloned(),
+    })
+}
+
+fn is_incremental_type(type_: Option<&serde_json::Value>) -> bool {
+    matches!(type_, Some(serde_json::Value::Array(labels)) if !labels.is_empty() && labels.iter().all(serde_json::Value::is_string))
+}
+
+fn yield_labels(type_: Option<&serde_json::Value>) -> Vec<String> {
+    match type_ {
+        Some(serde_json::Value::Array(labels)) => labels
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Fold confirmed yield items into one payload, mirroring omp assembly:
+/// a terminal item carrying data is a complete result and replaces
+/// everything before it; incremental sections sent after it replace it
+/// in turn, accruing under their labels (a repeated label accumulates
+/// into a list); a data-less terminal item finalizes the sections sent
+/// since the last complete result.
+fn assemble_yield_output(items: &[YieldItem]) -> Option<serde_json::Value> {
+    let complete_index = items
+        .iter()
+        .rposition(|item| !is_incremental_type(item.type_.as_ref()) && item.data.is_some());
+    let mut sections = serde_json::Map::new();
+    let mut section_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut has_sections = false;
+    for item in items.iter().skip(complete_index.map_or(0, |i| i + 1)) {
+        if !is_incremental_type(item.type_.as_ref()) {
+            continue;
+        }
+        let labels = yield_labels(item.type_.as_ref());
+        if labels.is_empty() {
+            continue;
+        }
+        has_sections = true;
+        let value = item.data.clone().unwrap_or(serde_json::Value::Null);
+        for label in labels {
+            let count = section_counts.get(&label).copied().unwrap_or(0);
+            match (count, sections.remove(&label)) {
+                (0, _) => {
+                    sections.insert(label.clone(), value.clone());
+                }
+                (_, Some(serde_json::Value::Array(mut list))) => {
+                    list.push(value.clone());
+                    sections.insert(label.clone(), serde_json::Value::Array(list));
+                }
+                (_, Some(existing)) => {
+                    sections.insert(label.clone(), serde_json::Value::Array(vec![existing, value.clone()]));
+                }
+                (_, None) => {}
+            }
+            section_counts.insert(label, count + 1);
+        }
+    }
+    if has_sections {
+        return Some(serde_json::Value::Object(sections));
+    }
+    complete_index.and_then(|i| items.get(i)).and_then(|item| item.data.clone())
 }
 
 fn extract_cost(val: &serde_json::Value) -> Option<CostUsd> {
@@ -553,5 +652,46 @@ mod tests {
                 "filler_len={filler_len}"
             );
         }
+    }
+
+    #[test]
+    fn yield_answer_survives_trailing_messages_events_and_sectioned_submit() {
+        fn yield_result(details: &serde_json::Value) -> serde_json::Value {
+            serde_json::json!({
+                "role": "toolResult",
+                "toolName": "yield",
+                "isError": false,
+                "details": details,
+            })
+        }
+        let answer = serde_json::json!({"verdict": "approved"});
+        // (a) Another tool result follows the yield in the same turn.
+        let envelope = serde_json::json!({
+            "type": "agent_end",
+            "messages": [
+                yield_result(&serde_json::json!({"status": "success", "data": answer})),
+                {"role": "toolResult", "toolName": "read", "details": {"status": "success", "data": {"x": 1}}},
+            ],
+        });
+        assert_eq!(parse_omp_json_stdout(&envelope.to_string()).1, Some(answer.clone()));
+        // (b) Another event is printed after agent_end (stream + stdout paths).
+        let stream = format!("{envelope}\n{{\"type\":\"tool_execution_update\",\"data\":{{\"x\":2}}}}\n");
+        let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
+        parser.push(stream.as_bytes());
+        assert_eq!(parser.finish().structured_output, Some(answer.clone()));
+        assert_eq!(parse_omp_json_stdout(&stream).1, Some(answer));
+        // (c) The answer is submitted in sections, finalized data-less.
+        let sectioned = serde_json::json!({
+            "type": "agent_end",
+            "messages": [
+                yield_result(&serde_json::json!({"status": "success", "type": ["verdict"], "data": "approved"})),
+                yield_result(&serde_json::json!({"status": "success", "type": ["summary"], "data": "ok"})),
+                yield_result(&serde_json::json!({"status": "success", "type": "result"})),
+            ],
+        });
+        assert_eq!(
+            parse_omp_json_stdout(&sectioned.to_string()).1,
+            Some(serde_json::json!({"verdict": "approved", "summary": "ok"}))
+        );
     }
 }
