@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const PLAN_REVIEW_LOOP_YAML: &str = include_str!("../../../examples/plan-review-loop.yaml");
+const PLAN_REVIEW_LOOP_DEF_JSON: &str =
+    include_str!("../../../crates/factory-web/tests/browser/plan-review-loop.def.json");
 
 #[test]
 fn plan_review_loop_round_trips_with_identical_hash_and_compact_yaml() {
@@ -31,6 +33,16 @@ fn plan_review_loop_round_trips_with_identical_hash_and_compact_yaml() {
     assert_eq!(canonical_sha256(&reparsed).unwrap(), original_hash);
 
     insta::assert_snapshot!("plan_review_loop_compact_yaml", rendered);
+}
+
+/// The browser editor fixture must stay identical to the example it claims
+/// to mirror, so the editor is always tested against a definition the DSL
+/// accepts (#306).
+#[test]
+fn browser_fixture_matches_plan_review_loop_example() {
+    let from_json = parse_and_validate(PLAN_REVIEW_LOOP_DEF_JSON).unwrap();
+    let from_yaml = parse_and_validate(PLAN_REVIEW_LOOP_YAML).unwrap();
+    assert_eq!(from_json, from_yaml);
 }
 
 #[test]

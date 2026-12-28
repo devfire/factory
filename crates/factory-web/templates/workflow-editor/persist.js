@@ -48,6 +48,9 @@
       if (!d) return;
       Object.assign(S, { yaml: d.yaml ?? S.yaml, def: d.def ?? S.def, layout: d.layout ?? S.layout, description: d.description ?? S.description,
         visualDirty: Boolean(d.visualDirty), layoutDirty: Boolean(d.layoutDirty), yamlDirty: Boolean(d.yamlDirty) });
+      // Drafts saved by the old editor carry `workspace` on git_publish
+      // actions; the DSL rejects that field, so drop it on restore.
+      for (const st of Object.values(S.def.states || {})) if (st.action?.kind === 'git_publish') delete st.action.workspace;
       if (!isDirty()) return clearDraft();
       base = { revision: d.base_revision, sha256: d.base_sha256 };
       S.regenNotice = S.visualDirty; $('btnDiscard').hidden = false; $('wfeYaml').value = S.yaml; syncHeader();

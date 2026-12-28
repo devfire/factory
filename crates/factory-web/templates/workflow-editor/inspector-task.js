@@ -2,7 +2,7 @@
   const MAX_OUTPUT = 10485760;
   const ACTION_DEFAULTS = { omp_yolo: { kind: 'omp_yolo', prompt: '', model: '' }, command: { kind: 'command', argv: [] }, git_publish: { kind: 'git_publish' } };
   const HARNESS_FIELDS = ['workspace', 'network', 'inputs', 'outputs', 'publish_revision', 'max_output_bytes'];
-  const SHARED_FIELDS = { omp_yolo: HARNESS_FIELDS, command: HARNESS_FIELDS, git_publish: ['workspace', 'network'] };
+  const SHARED_FIELDS = { omp_yolo: HARNESS_FIELDS, command: HARNESS_FIELDS, git_publish: ['network'] };
   const actionMemory = new WeakMap(); // state -> fields of the kinds switched away from
 
   // Fields common to both kinds follow the switch; the rest comes back when the
@@ -100,11 +100,12 @@
     return [
       control('action.kind', 'Action', a.kind, kind => () => switchAction(st, kind), { type: 'select', options: Object.keys(ACTION_DEFAULTS).map(k => [k, k]) }),
       ...specific,
-      choiceControl(a, 'workspace', 'Workspace', 'read_only', ['read_only', 'writable_worktree']),
+      ...(harness ? [choiceControl(a, 'workspace', 'Workspace', 'read_only', ['read_only', 'writable_worktree'])] : []),
       choiceControl(a, 'network', 'Network', a.kind === 'command' ? 'disabled' : 'enabled', ['disabled', 'enabled']),
       ...(harness ? [
         pathList(a, 'inputs', 'Inputs'), pathList(a, 'outputs', 'Outputs'),
         a.kind === 'omp_yolo' && flag(a, 'require_approval_binding', 'Require approval binding'),
+        a.kind === 'omp_yolo' && flag(a, 'include_workflow_snapshot', 'Include workflow snapshot'),
         flag(a, 'publish_revision', 'Publish revision'),
         numberControl('action.max_output_bytes', 'Max output (bytes, optional)', a.max_output_bytes, MAX_OUTPUT, v => put(a, 'max_output_bytes', v),
           { placeholder: S.def.default_max_output_bytes ?? 'workflow default' }),

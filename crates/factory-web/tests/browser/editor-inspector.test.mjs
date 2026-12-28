@@ -140,6 +140,13 @@ test('#170: switching the action kind keeps the fields', async t => {
   assert.deepEqual((await ui.saved()).states.Work.action, action);
 });
 
+test('#170: switching to git_publish drops workspace, which the DSL rejects', async t => {
+  const ui = await open(t, oneTask({ kind: 'command', argv: ['make'], workspace: 'writable_worktree', network: 'enabled' }));
+  await ui.select('Work');
+  await ui.set('action.kind', 'git_publish');
+  assert.deepEqual((await ui.saved()).states.Work.action, { kind: 'git_publish', network: 'enabled' });
+});
+
 test('#172: a duplicate state name is kept in the field and explained', async t => {
   const ui = await open(t, oneTask({ kind: 'command', argv: [] }));
   await ui.select('Work');

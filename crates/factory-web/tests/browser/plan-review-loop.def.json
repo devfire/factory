@@ -65,9 +65,10 @@
       "action": {
         "kind": "omp_yolo",
         "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
-        "prompt": "Review the implementation plan at /in/plan.md against the repo\nat /workspace (read-only). Write detailed, actionable feedback\nto /out/review.md using your file-writing tools, whether or not\nthe plan is approved. Your final reply MUST be exactly the\nstructured JSON verdict: {\"verdict\": \"approved\"} if the plan is\nready to implement, or {\"verdict\": \"changes_requested\"} with a\n\"summary\" string if it is not.\n",
+        "prompt": "Review the implementation plan at /in/plan.md against the repo\nat /workspace (read-only). Also review the exact workflow revision\nbeing approved: /in/workflow.yaml (bound workflow_sha256\n{{run.workflow_sha256}}) and the host-generated effective commands\nin /in/workflow-review.md. Compare every command, argument, and\nenvironment variable the plan assumes (for example PYTHONPATH or\ntest-discovery flags) against those effective commands; a mismatch\nbetween the plan and the effective verification commands is a\nblocking finding. Write detailed, actionable feedback\nto /out/review.md using your file-writing tools, whether or not\nthe plan is approved. Your final reply MUST be exactly the\nstructured JSON verdict: {\"verdict\": \"approved\"} if the plan is\nready to implement, or {\"verdict\": \"changes_requested\"} with a\n\"summary\" string if it is not.\n",
         "workspace": "read_only",
         "network": "enabled",
+        "include_workflow_snapshot": true,
         "inputs": [
           "plan.md"
         ],
@@ -135,7 +136,7 @@
     },
     "ApprovePlan": {
       "type": "wait_for_approval",
-      "prompt": "Review /out/plan.md and approve to implement.",
+      "prompt": "Review /out/plan.md and the bound workflow revision (workflow SHA and effective commands shown with the plan) and approve to implement.",
       "plan_artifact": "plan.md",
       "timeout_secs": 86400,
       "on_approve": "Implement",
@@ -247,7 +248,6 @@
       "type": "task",
       "action": {
         "kind": "git_publish",
-        "workspace": "read_only",
         "network": "enabled"
       },
       "idempotency": "requires_reconciliation",
