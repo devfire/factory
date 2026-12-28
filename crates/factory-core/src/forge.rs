@@ -131,9 +131,10 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 /// Neutralizes untrusted forge text (issue titles, LLM decline reasons) so
 /// posting it into a GitHub PR body or issue comment cannot trigger accidental
-/// `@mentions`, markdown image tracking beacons `![...](...)`, or GitHub
+/// `@mentions`, markdown image tracking beacons `![...](...)`, GitHub
 /// auto-close/cross-reference links (`#N`, `owner/repo#N`, `GH-N`, or issue
-/// URLs).
+/// URLs), or raw HTML / character entities (e.g. `<!--`, `<img ...>`,
+/// `&#64;user`) that GitHub would render as markup or a mention.
 #[must_use]
 pub fn neutralize_forge_text(text: &str) -> String {
     // 1. Strip control characters except newline and tab.
@@ -141,13 +142,18 @@ pub fn neutralize_forge_text(text: &str) -> String {
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect();
-    // 2. Defang markdown image embeds `![...](...)` -> `[image: ...](...)`.
-    let no_images = cleaned.replace("![", "[image: ");
-    // 3. Defang GitHub issue/PR URLs so they cannot auto-close or cross-link.
+    // 2. Escape `&` and `<` first (`&` before `<`, so the `&` of the `&lt;`
+    //    produced here is not itself escaped): GitHub then renders them as
+    //    text, so no HTML comment/tag can hide the attribution trailer and
+    //    no entity can smuggle in `@`, `<`, or an image beacon.
+    let escaped = cleaned.replace('&', "&amp;").replace('<', "&lt;");
+    // 3. Defang markdown image embeds `![...](...)` -> `[image: ...](...)`.
+    let no_images = escaped.replace("![", "[image: ");
+    // 4. Defang GitHub issue/PR URLs so they cannot auto-close or cross-link.
     let no_gh_urls = no_images
         .replace("/issues/", "/\u{200B}issues/")
         .replace("/pull/", "/\u{200B}pull/");
-    // 4. Single-pass scan for `@mention`, `#123` (covers `owner/repo#123` too),
+    // 5. Single-pass scan for `@mention`, `#123` (covers `owner/repo#123` too),
     //    and `GH-123` / `gh-123`.
     let bytes = no_gh_urls.as_bytes();
     let mut out = String::with_capacity(no_gh_urls.len() + 16);
@@ -155,13 +161,20 @@ pub fn neutralize_forge_text(text: &str) -> String {
     while i < bytes.len() {
         let ch = no_gh_urls[i..].chars().next().unwrap_or('\0');
         let clen = ch.len_utf8();
-        let prev_is_word = i > 0
-            && no_gh_urls[..i]
-                .chars()
-                .next_back()
-                .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+        let prev = if i > 0 {
+            no_gh_urls[..i].chars().next_back()
+        } else {
+            None
+        };
+        // `_` does not shield `@` (GitHub still mentions after it), but it
+        // does shield `GH-` as a word character.
+        let prev_is_word = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+        let prev_shields_mention = prev.is_some_and(|p| p.is_ascii_alphanumeric());
         let next_byte = bytes.get(i + clen).copied();
-        if ch == '@' && !prev_is_word && next_byte.is_some_and(|b| b.is_ascii_alphanumeric()) {
+        if ch == '@'
+            && !prev_shields_mention
+            && next_byte.is_some_and(|b| b.is_ascii_alphanumeric())
+        {
             out.push('@');
             out.push('\u{200B}');
             i += clen;
@@ -440,6 +453,22 @@ mod tests {
         assert!(
             ChangeRequestInput::new("-bad".into(), "main".into(), "t".into(), "b".into()).is_err()
         );
+    }
+
+    #[test]
+    fn neutralize_defangs_html_entities_and_underscore_mentions() {
+        assert_eq!(neutralize_forge_text("<!--"), "&lt;!--");
+        assert_eq!(neutralize_forge_text("<img src=x>"), "&lt;img src=x>");
+        // Entity-encoded `@` / `<` render as literal text, never a mention/tag.
+        assert_eq!(
+            neutralize_forge_text("&#64;user"),
+            "&amp;#\u{200B}64;user"
+        );
+        assert_eq!(neutralize_forge_text("&lt;"), "&amp;lt;");
+        // `_` does not shield a mention; a word character still does.
+        assert_eq!(neutralize_forge_text("_@user"), "_@\u{200B}user");
+        assert_eq!(neutralize_forge_text("@user"), "@\u{200B}user");
+        assert_eq!(neutralize_forge_text("a@b"), "a@b");
     }
 
     #[test]
