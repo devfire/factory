@@ -68,6 +68,21 @@ pub(super) fn enforce(
 /// Why a generation request body is refused, or `None` when it only uses
 /// client-executed tools and inline content.
 fn violation(provider: Provider, body: &Map<String, Value>) -> Option<&'static str> {
+    if provider == Provider::OpenAi {
+        if body.get("background").and_then(Value::as_bool) == Some(true) {
+            return Some("background response");
+        }
+        if body.get("store").and_then(Value::as_bool) == Some(true) {
+            return Some("stored response");
+        }
+        if body
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .is_some_and(|tier| !matches!(tier, "auto" | "default"))
+        {
+            return Some("premium service tier");
+        }
+    }
     if CONNECTOR_FIELDS
         .iter()
         .any(|field| body.get(*field).is_some_and(|v| !is_blank(v)))
@@ -279,6 +294,12 @@ mod tests {
         for (provider, body) in denied {
             assert!(
                 violation(provider, body.as_object().unwrap()).is_some(),
+                "{body}"
+            );
+        }
+        for body in [json!({"background": true}), json!({"store": true})] {
+            assert!(
+                violation(OpenAi, body.as_object().unwrap()).is_some(),
                 "{body}"
             );
         }

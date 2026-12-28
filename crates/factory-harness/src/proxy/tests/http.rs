@@ -466,3 +466,48 @@ fn google_route_validates_model_segment_and_sse_alt() {
     assert!(!Provider::Google.route_allowed(&post, "v1beta/models/gemini-2.5-flash:delete", None));
     assert!(Provider::Google.route_allowed(&Method::GET, "v1beta/models", None));
 }
+
+#[tokio::test]
+async fn google_drops_fieldmask_headers_and_non_alt_query_parameters() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+        .and(query_param("alt", "json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::Google,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("gemini-2.5-flash".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/google/v1beta/models/gemini-2.5-flash:generateContent?alt=json&key=evil&foo=bar",
+        "{\"contents\":[]}",
+        &[
+            ("x-goog-fieldmask", "usageMetadata"),
+            ("x-http-method-override", "GET"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}

@@ -154,6 +154,11 @@ fn usage_extraction_covers_provider_dialects() {
     assert_eq!(or.tokens.reasoning_tokens, 20);
     assert_eq!(or.reported_cost_micros, Some(12_300));
 
+    let byok = extract_response_usage(
+        br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.002,"is_byok":true,"cost_details":{"upstream_inference_cost":0.01}}}"#,
+    );
+    assert_eq!(byok.reported_cost_micros, Some(12_000));
+
     // Anthropic SSE: input/cache from message_start, final cumulative
     // output from message_delta (max-merge, never summed).
     let anthropic = extract_response_usage(
@@ -174,6 +179,22 @@ fn usage_extraction_covers_provider_dialects() {
     assert_eq!(google.tokens.reasoning_tokens, 50);
 
     assert!(!extract_response_usage(b"no usage here").has_usage);
+    assert!(
+        !extract_response_usage(
+            br#"{"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}"#
+        )
+        .has_usage
+    );
+}
+
+#[test]
+fn fragment_usage_never_trusts_provider_cost() {
+    let usage = extract_response_usage(
+        br#"prefix \"usage\": {\"input_tokens\": 10, \"output_tokens\": 5, \"cost\": 99.0}"#,
+    );
+    assert_eq!(usage.tokens.input_tokens, 10);
+    assert_eq!(usage.reported_cost_micros, None);
+    assert!(!usage.is_final);
 }
 
 #[test]
@@ -272,6 +293,22 @@ fn pricing_respects_provider_cache_accounting() {
         210 + 9 + 625
     );
     assert!(pricing_for("some/unpriced-model-9000").is_none());
+}
+
+#[test]
+fn operator_pricing_overrides_unknown_models() {
+    unsafe {
+        std::env::set_var(
+            "FACTORY_PRICING_JSON",
+            r#"{"custom-model":{"input":1000000,"output":2000000,"cache_read":100000,"cache_write":1500000}}"#,
+        );
+    }
+    let pricing = pricing_for("custom-model").expect("operator pricing");
+    assert_eq!(pricing.input, 1_000_000);
+    assert_eq!(pricing.output, 2_000_000);
+    unsafe {
+        std::env::remove_var("FACTORY_PRICING_JSON");
+    }
 }
 
 #[test]

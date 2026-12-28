@@ -119,6 +119,11 @@ fn usage_from_fragment(fragment: &[u8]) -> ResponseUsage {
         "usageMetadata",
         USAGE_METADATA_FIELDS,
     ));
+    // A fragment scan cannot establish JSON depth.  Text echoed by a model or
+    // provider can contain a convincing usage object, so never trust a cost
+    // found this way. Token counts remain useful for a conservative estimate.
+    merged.reported_cost_micros = None;
+    merged.is_final = false;
     merged
 }
 
@@ -184,6 +189,9 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
         .get("usageMetadata")
         .filter(|v| is_non_empty_object(v))
     {
+        let has_candidate_count = meta
+            .get("candidatesTokenCount")
+            .is_some_and(serde_json::Value::is_number);
         return ResponseUsage {
             tokens: TokenUsage {
                 input_tokens: json_u64(meta.get("promptTokenCount")),
@@ -193,7 +201,7 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                 reasoning_tokens: json_u64(meta.get("thoughtsTokenCount")),
             },
             reported_cost_micros: None,
-            has_usage: true,
+            has_usage: has_candidate_count,
             // Every streamed chunk counts so far; the one that finishes a
             // candidate has the totals. A blocked prompt has no candidates.
             is_final: value
@@ -203,7 +211,7 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                     candidates.iter().any(|c| {
                         c.get("finishReason")
                             .is_some_and(serde_json::Value::is_string)
-                    })
+                    }) && has_candidate_count
                 }),
         };
     }
@@ -257,19 +265,29 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                     .and_then(|d| d.get("reasoning_tokens")),
             ),
         },
-        reported_cost_micros: usage
-            .get("cost")
-            .or_else(|| usage.get("total_cost"))
-            .and_then(serde_json::Value::as_f64)
-            .map(usd_f64_to_micros)
-            // OpenRouter with the tenant's own key: 0 is OpenRouter's fee,
-            // not the price of the generation.
-            .filter(|micros| {
-                *micros > 0 || usage.get("is_byok") != Some(&serde_json::Value::Bool(true))
-            }),
+        reported_cost_micros: reported_cost_micros(usage),
         has_usage: true,
         is_final,
     }
+}
+
+fn reported_cost_micros(usage: &serde_json::Value) -> Option<u64> {
+    let cost = usage
+        .get("cost")
+        .or_else(|| usage.get("total_cost"))
+        .and_then(serde_json::Value::as_f64)
+        .map(usd_f64_to_micros)
+        .unwrap_or(0);
+    if usage.get("is_byok") == Some(&serde_json::Value::Bool(true)) {
+        let upstream = usage
+            .get("cost_details")
+            .and_then(|details| details.get("upstream_inference_cost"))
+            .and_then(serde_json::Value::as_f64)
+            .map(usd_f64_to_micros)
+            .unwrap_or(0);
+        return (cost.saturating_add(upstream) > 0).then_some(cost.saturating_add(upstream));
+    }
+    Some(cost)
 }
 
 /// Extracts usage from a whole response body: a single JSON document, or
@@ -481,6 +499,13 @@ impl ResponsePump {
             (Some(_), None) => 0,
             (None, None) => price_usage_micros(self.provider, FALLBACK_PRICING, &billed),
         };
+        if pricing.is_none() {
+            tracing::warn!(
+                provider = self.provider.segment(),
+                model = self.model.as_deref().unwrap_or("unknown"),
+                "using conservative fallback pricing for unpriced model"
+            );
+        }
         self.usage.charge(self.provider, cost);
         // A dropped over-long line means even salvaged usage may be
         // incomplete, so the total is not authoritative either.
@@ -776,7 +801,30 @@ pub(crate) fn pricing_for(model: &str) -> Option<ModelPricing> {
     };
     // Exact id first: Nova's table keys carry their version, so another
     // Nova version stays unpriced rather than borrowing v1 rates.
-    lookup(id).or_else(|| lookup(strip_date_suffix(strip_bedrock_version(id))))
+    operator_pricing(id)
+        .or_else(|| lookup(id))
+        .or_else(|| operator_pricing(strip_date_suffix(strip_bedrock_version(id))))
+        .or_else(|| lookup(strip_date_suffix(strip_bedrock_version(id))))
+}
+
+/// Optional operator data lets prices change without rebuilding the harness.
+/// The value is a JSON object keyed by model id with numeric per-million rates.
+fn operator_pricing(model: &str) -> Option<ModelPricing> {
+    let raw = std::env::var("FACTORY_PRICING_JSON").ok()?;
+    let root: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let row = root.get(model)?.as_object()?;
+    Some(ModelPricing {
+        input: row.get("input")?.as_u64()?,
+        output: row.get("output")?.as_u64()?,
+        cache_read: row
+            .get("cache_read")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        cache_write: row
+            .get("cache_write")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    })
 }
 
 /// Prices one response's token usage in micro-USD, honouring each

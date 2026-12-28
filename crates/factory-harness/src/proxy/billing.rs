@@ -9,7 +9,7 @@ use super::usage::TokenUsage;
 /// Prose and code run at 3 to 4 bytes per token; the low end overestimates.
 const BYTES_PER_TOKEN: u64 = 3;
 /// Output assumed for a generation request that sets no limit of its own.
-const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4_096;
+const DEFAULT_MAX_OUTPUT_TOKENS: u64 = MAX_OUTPUT_TOKENS;
 /// Ceiling on a requested output limit. The sandbox picks that number, so an
 /// absurd one must not drain the tenant connection's spend ledger.
 const MAX_OUTPUT_TOKENS: u64 = 128_000;
