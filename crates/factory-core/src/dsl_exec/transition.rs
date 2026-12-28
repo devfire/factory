@@ -225,18 +225,6 @@ fn build_transition_input(
                     }
                 }
                 if let StateDef::Choice(choice) = target_state {
-                    for key in collect_choice_root_fields(choice) {
-                        if src.contains_key(key)
-                            && !out.contains_key(key)
-                            && !matches!(key, "stdout" | "visit_index")
-                        {
-                            return Err(StoreError::InvalidTransition {
-                                reason: format!(
-                                    "field `{key}` exceeds the {MAX_TRANSITION_FIELD_BYTES} byte transition limit"
-                                ),
-                            });
-                        }
-                    }
                     restore_choice_fields(
                         choice,
                         src,
