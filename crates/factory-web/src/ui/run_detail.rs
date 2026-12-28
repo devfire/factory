@@ -191,6 +191,7 @@ pub async fn run_detail(
     let runs = state.api.runs();
     let run = runs.get(&auth, id).await?;
     let tasks = runs.tasks(&auth, id).await?;
+    let attempts = runs.attempts(&auth, id).await?;
     let approval = runs.latest_approval(&auth, id).await?;
     let events = load_run_events(&state, &auth, id).await?;
     let artifacts = state.api.artifacts().summaries(&auth, id).await?;
@@ -214,7 +215,18 @@ pub async fn run_detail(
     };
     let mut grouped: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
     for task in tasks {
-        let row = TaskRow::new(task, &events, &artifacts, definition.as_ref());
+        let task_attempts: Vec<_> = attempts
+            .iter()
+            .filter(|attempt| attempt.task_id == task.id)
+            .cloned()
+            .collect();
+        let row = TaskRow::new(
+            task,
+            &events,
+            &artifacts,
+            &task_attempts,
+            definition.as_ref(),
+        );
         grouped.entry(row.state_name.clone()).or_default().push(row);
     }
     let mut steps: Vec<StepRow> = pipeline

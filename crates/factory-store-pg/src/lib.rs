@@ -218,6 +218,14 @@ impl RunQueryStore for PgStore {
         self.list_tasks_impl(auth, run_id).await
     }
 
+    async fn list_attempts(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<factory_core::model::TaskAttempt>, StoreError> {
+        self.list_attempts_impl(auth, run_id).await
+    }
+
     async fn get_task(
         &self,
         auth: &AuthContext,

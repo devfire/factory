@@ -37,8 +37,8 @@ pub use auth::{
     DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
 };
 pub use enums::{
-    ApprovalStatusDto, HealthStatusDto, IdempotencyPolicyDto, McpAuthModeDto, McpAuthStatusDto,
-    McpTransportDto, TaskStatusDto, TenantRoleDto,
+    ApprovalStatusDto, AttemptErrorKindDto, AttemptStatusDto, HealthStatusDto, IdempotencyPolicyDto,
+    McpAuthModeDto, McpAuthStatusDto, McpTransportDto, TaskStatusDto, TenantRoleDto,
 };
 pub use identity::{
     DEFAULT_MEMBERSHIP_AUDIT_LIMIT, MAX_MEMBERSHIP_AUDIT_LIMIT, MeResponse,
@@ -108,9 +108,9 @@ pub use responses::{
 };
 pub use task_logs::{
     DEFAULT_TASK_LOG_LIMIT_BYTES, JsonPreviewResponse, MAX_API_JSON_PREVIEW_BYTES,
-    MAX_TASK_LOG_LIMIT_BYTES, TaskDiagnosticsResponse, TaskLogKind, TaskLogListResponse,
-    TaskLogMetadataResponse, build_json_preview, build_task_diagnostics, build_task_log_metadata,
-    json_compact_byte_len,
+    MAX_TASK_LOG_LIMIT_BYTES, TaskAttemptResponse, TaskDiagnosticsResponse, TaskLogKind,
+    TaskLogListResponse, TaskLogMetadataResponse, build_json_preview, build_task_diagnostics,
+    build_task_diagnostics_with_attempts, build_task_log_metadata, json_compact_byte_len,
 };
 pub use workflows::{
     ConvertWorkflowApiRequest, ConvertWorkflowApiResponse, CreateWorkflowApiRequest,

@@ -1,7 +1,7 @@
 //! Template row types for run/task/event/artifact tables in the Web UI,
 //! plus the choice-decision summary rendered on task rows.
 
-use factory_core::model::{ArtifactSummary, RunEvent, RunSummary, WorkflowTask};
+use factory_core::model::{ArtifactSummary, RunEvent, RunSummary, TaskAttempt, WorkflowTask};
 use factory_dsl::{ChoiceCondition, ChoiceState, StateDef, WorkflowDef};
 
 use super::common::fmt_ts;
@@ -46,6 +46,8 @@ pub(super) struct TaskRow {
     pub(super) visit_index: u32,
     pub(super) status: Status,
     pub(super) lease_owner: String,
+    pub(super) exit_code: String,
+    pub(super) cost_usd: String,
     pub(super) input_json: PreviewBlock,
     pub(super) output_json: Option<PreviewBlock>,
     pub(super) decision: Option<String>,
@@ -148,8 +150,16 @@ impl TaskRow {
         task: WorkflowTask,
         events: &[RunEvent],
         artifacts: &[ArtifactSummary],
+        task_attempts: &[TaskAttempt],
         definition: Option<&WorkflowDef>,
     ) -> Self {
+        let latest_attempt = task_attempts.iter().max_by_key(|a| a.attempt_number);
+        let exit_code = latest_attempt
+            .and_then(|a| a.exit_code)
+            .map_or_else(String::new, |c| c.to_string());
+        let cost_usd = latest_attempt
+            .and_then(|a| a.cost_usd)
+            .map_or_else(String::new, |c| c.to_string());
         let state_name = task.state_name.to_string();
         let decision = definition
             .and_then(|def| def.states.get(task.state_name.as_str()))
@@ -186,6 +196,8 @@ impl TaskRow {
             visit_index: task.visit_index,
             status: Status::task(task.status),
             lease_owner: task.lease_owner.map_or_else(String::new, |w| w.to_string()),
+            exit_code,
+            cost_usd,
             input_json: PreviewBlock::from_json(&task.input_json, MAX_UI_TASK_JSON_PREVIEW_BYTES),
             output_json: task
                 .output_json
@@ -333,7 +345,7 @@ mod tests {
         let events = [claimed(1, &first), claimed(2, &second)];
 
         for (task, seq) in [(first, 1), (second, 2)] {
-            let row = TaskRow::new(task, &events, &[], None);
+            let row = TaskRow::new(task, &events, &[], &[], None);
             let listed: Vec<i64> = row.events.iter().map(|event| event.seq).collect();
             assert_eq!(listed, [seq]);
         }

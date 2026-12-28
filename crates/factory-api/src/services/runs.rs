@@ -7,7 +7,7 @@ use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, WorkflowId};
 use factory_core::mcp::MAX_MCP_SERVERS_PER_SET;
 use factory_core::model::{
     ApprovalRequest, CreateRunRequest, IdempotentOutcome, LiveOutputChunk, RunEvent, RunSummary,
-    RunWorkflowSource, WorkflowRun, WorkflowTask,
+    RunWorkflowSource, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{Clock, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunQueryStore};
 
@@ -178,6 +178,18 @@ impl RunService {
         id: RunId,
     ) -> Result<Vec<WorkflowTask>, ApiError> {
         Ok(self.runs.list_tasks(auth, id).await?)
+    }
+
+    /// Attempts of a run's tasks, oldest first per task.
+    pub async fn attempts(
+        &self,
+        auth: &AuthContext,
+        id: RunId,
+    ) -> Result<Vec<TaskAttempt>, ApiError> {
+        // 404 for a run the tenant cannot see, then the same-tenant join
+        // restricts the attempt rows (defense in depth).
+        self.get(auth, id).await?;
+        Ok(self.runs.list_attempts(auth, id).await?)
     }
 
     pub async fn latest_approval(

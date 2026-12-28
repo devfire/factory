@@ -12,7 +12,7 @@ use factory_core::identity_memory::InMemoryIdentityStore;
 use factory_core::ids::{ApprovalId, ArtifactId, IdempotencyKey, RunId, Sha256Hex};
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, CreateRunRequest,
-    IdempotentOutcome, RunEvent, RunSummary, WorkflowRun, WorkflowTask,
+    IdempotentOutcome, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
     ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
@@ -131,6 +131,16 @@ impl RunQueryStore for FixtureStore {
         } else {
             Vec::new()
         })
+    }
+
+    async fn list_attempts(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<TaskAttempt>, StoreError> {
+        self.check_tenant(auth)?;
+        let _ = &run_id;
+        Ok(Vec::new())
     }
 
     async fn get_latest_approval(

@@ -1,6 +1,9 @@
 use std::io;
 
-use factory_core::model::{ArtifactSummary, WorkflowTask};
+use chrono::{DateTime, Utc};
+use factory_core::model::{ArtifactSummary, TaskAttempt, WorkflowTask};
+
+use super::{AttemptErrorKindDto, AttemptStatusDto};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -49,6 +52,39 @@ pub struct TaskLogMetadataResponse {
     pub download_path: String,
 }
 
+/// Wire representation of one persisted `TaskAttempt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TaskAttemptResponse {
+    pub id: Uuid,
+    pub task_id: Uuid,
+    pub attempt_number: u32,
+    pub status: AttemptStatusDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros_usd: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<AttemptErrorKindDto>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl From<&TaskAttempt> for TaskAttemptResponse {
+    fn from(value: &TaskAttempt) -> Self {
+        Self {
+            id: value.id.as_uuid(),
+            task_id: value.task_id.as_uuid(),
+            attempt_number: value.attempt_number,
+            status: value.status.into(),
+            exit_code: value.exit_code,
+            cost_micros_usd: value.cost_usd.map(factory_core::model::CostUsd::as_micros),
+            error_kind: value.error_kind.map(Into::into),
+            started_at: value.started_at,
+            finished_at: value.finished_at,
+        }
+    }
+}
+
 /// Compact diagnostic summary attached to each task in `GET /v1/runs/{run_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TaskDiagnosticsResponse {
@@ -64,6 +100,9 @@ pub struct TaskDiagnosticsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_preview: Option<JsonPreviewResponse>,
     pub logs: Vec<TaskLogMetadataResponse>,
+    /// Persisted attempts of this task, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<TaskAttemptResponse>,
 }
 
 /// Response body for `GET /v1/runs/{run_id}/tasks/{task_id}/logs`.
@@ -215,21 +254,42 @@ pub fn build_task_diagnostics(
     task: &WorkflowTask,
     task_artifacts: &[&ArtifactSummary],
 ) -> TaskDiagnosticsResponse {
+    build_task_diagnostics_with_attempts(task, task_artifacts, &[])
+}
+
+/// Builds the compact diagnostic summary for a task, including its attempts.
+///
+/// `exit_code` / `cost_micros_usd` fall back to the newest attempt when the
+/// task's `output_json` does not carry them (the failed-step case, where the
+/// catch payload omits both but `task_attempts` holds them).
+#[must_use]
+pub fn build_task_diagnostics_with_attempts(
+    task: &WorkflowTask,
+    task_artifacts: &[&ArtifactSummary],
+    task_attempts: &[TaskAttempt],
+) -> TaskDiagnosticsResponse {
     let output_obj = task
         .output_json
         .as_ref()
         .and_then(serde_json::Value::as_object);
+    let latest_attempt: Option<&TaskAttempt> = task_attempts.iter().max_by_key(|a| a.attempt_number);
     let exit_code = output_obj
         .and_then(|o| o.get("exit_code"))
         .and_then(serde_json::Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok());
-    let cost_micros_usd = output_obj.and_then(|o| o.get("cost_usd")).and_then(|v| {
-        v.as_i64().or_else(|| {
-            v.as_object()
-                .and_then(|m| m.get("micros"))
-                .and_then(serde_json::Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .or_else(|| latest_attempt.and_then(|a| a.exit_code));
+    let cost_micros_usd = output_obj
+        .and_then(|o| o.get("cost_usd"))
+        .and_then(|v| {
+            v.as_i64().or_else(|| {
+                v.as_object()
+                    .and_then(|m| m.get("micros"))
+                    .and_then(serde_json::Value::as_i64)
+            })
         })
-    });
+        .or_else(|| {
+            latest_attempt.and_then(|a| a.cost_usd.map(factory_core::model::CostUsd::as_micros))
+        });
     let output_commit_sha = output_obj
         .and_then(|o| o.get("output_commit_sha"))
         .and_then(serde_json::Value::as_str)
@@ -250,5 +310,11 @@ pub fn build_task_diagnostics(
             .as_ref()
             .map(|v| build_json_preview(v, MAX_API_JSON_PREVIEW_BYTES, false)),
         logs: build_task_log_metadata(task, task_artifacts),
+        attempts: {
+            let mut wire: Vec<TaskAttemptResponse> =
+                task_attempts.iter().map(TaskAttemptResponse::from).collect();
+            wire.sort_by_key(|a| a.attempt_number);
+            wire
+        },
     }
 }

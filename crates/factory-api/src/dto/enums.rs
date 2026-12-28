@@ -3,7 +3,9 @@
 
 use factory_core::identity::TenantRole;
 use factory_core::mcp::{McpAuthMode, McpAuthStatus, McpTransport};
-use factory_core::model::{ApprovalStatus, IdempotencyPolicy, TaskStatus};
+use factory_core::model::{
+    ApprovalStatus, AttemptErrorKind, AttemptStatus, IdempotencyPolicy, TaskStatus,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -135,6 +137,26 @@ wire_enum!(
         Connected => "connected",
         Expired => "expired",
         RefreshFailed => "refresh_failed",
+    }
+);
+
+wire_enum!(
+    /// Durable execution status of a single task attempt.
+    AttemptStatusDto from AttemptStatus {
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        LeaseExpired => "lease_expired",
+        Cancelled => "cancelled",
+    }
+);
+
+wire_enum!(
+    /// Classification of why a task attempt failed before or during execution.
+    AttemptErrorKindDto from AttemptErrorKind {
+        BudgetExceeded => "BudgetExceeded",
+        PrepareFailed => "PrepareFailed",
+        HarnessError => "HarnessError",
     }
 );
 

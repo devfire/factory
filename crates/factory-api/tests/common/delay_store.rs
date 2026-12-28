@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RunId, Sha256Hex};
-use factory_core::model::{ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask};
+use factory_core::model::{
+    ApprovalRequest, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
+};
 use factory_core::ports::RunQueryStore;
 use factory_store_pg::PgStore;
 use tokio::sync::Notify;
@@ -74,6 +76,14 @@ impl RunQueryStore for DelayStore {
         run_id: RunId,
     ) -> Result<Vec<WorkflowTask>, StoreError> {
         self.inner.list_tasks(auth, run_id).await
+    }
+
+    async fn list_attempts(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<TaskAttempt>, StoreError> {
+        self.inner.list_attempts(auth, run_id).await
     }
 
     async fn get_latest_approval(

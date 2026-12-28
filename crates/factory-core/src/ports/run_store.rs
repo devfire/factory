@@ -5,7 +5,7 @@ use crate::identity::AuthContext;
 use crate::ids::{ApprovalId, IdempotencyKey, RunId, Sha256Hex, TaskId, WorkflowId};
 use crate::model::{
     ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, LiveOutputChunk,
-    RunEvent, RunSummary, WorkflowRun, WorkflowTask,
+    RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -131,6 +131,16 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         run_id: RunId,
     ) -> Result<Vec<WorkflowTask>, StoreError>;
+
+    /// Lists all attempts of a run's tasks, oldest first per task.
+    ///
+    /// Tenant-scoped like [`Self::list_tasks`]: attempts of a run outside
+    /// `auth.tenant_id` are never returned.
+    async fn list_attempts(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<TaskAttempt>, StoreError>;
 
     /// Fetches one task of a run without loading the run's other tasks.
     ///

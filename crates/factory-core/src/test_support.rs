@@ -146,6 +146,8 @@ define_stub_trait! {
 
         async fn list_tasks(&self, auth: &AuthContext, run_id: RunId) -> Result<Vec<WorkflowTask>, StoreError>;
 
+        async fn list_attempts(&self, auth: &AuthContext, run_id: RunId) -> Result<Vec<crate::model::TaskAttempt>, StoreError>;
+
         async fn get_latest_approval(
             &self,
             auth: &AuthContext,

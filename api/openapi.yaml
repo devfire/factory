@@ -7899,6 +7899,22 @@ components:
         task_id:
           type: string
           format: uuid
+    AttemptErrorKindDto:
+      type: string
+      description: Classification of why a task attempt failed before or during execution.
+      enum:
+      - BudgetExceeded
+      - PrepareFailed
+      - HarnessError
+    AttemptStatusDto:
+      type: string
+      description: Durable execution status of a single task attempt.
+      enum:
+      - running
+      - completed
+      - failed
+      - lease_expired
+      - cancelled
     AvailableRepositoriesResponse:
       type: object
       required:
@@ -10197,6 +10213,50 @@ components:
           format: uuid
         workflow_name:
           type: string
+    TaskAttemptResponse:
+      type: object
+      description: Wire representation of one persisted `TaskAttempt`.
+      required:
+      - id
+      - task_id
+      - attempt_number
+      - status
+      - started_at
+      properties:
+        attempt_number:
+          type: integer
+          format: int32
+          minimum: 0
+        cost_micros_usd:
+          type:
+          - integer
+          - "null"
+          format: int64
+        error_kind:
+          oneOf:
+          - type: "null"
+          - $ref: "#/components/schemas/AttemptErrorKindDto"
+        exit_code:
+          type:
+          - integer
+          - "null"
+          format: int32
+        finished_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        id:
+          type: string
+          format: uuid
+        started_at:
+          type: string
+          format: date-time
+        status:
+          $ref: "#/components/schemas/AttemptStatusDto"
+        task_id:
+          type: string
+          format: uuid
     TaskDiagnosticsResponse:
       type: object
       description: Compact diagnostic summary attached to each task in `GET /v1/runs/{run_id}`.
@@ -10204,6 +10264,11 @@ components:
       - input_preview
       - logs
       properties:
+        attempts:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskAttemptResponse"
+          description: Persisted attempts of this task, oldest first.
         change_request_url:
           type:
           - string

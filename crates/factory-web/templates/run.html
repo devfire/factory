@@ -94,6 +94,8 @@
           <article class="step-visit">
             <header class="step-visit-header"><div><h3>Visit {{ task.visit_index }}</h3><span class="font-mono">{{ task.id }}</span></div><span class="status-pill status-{{ task.status.class }}"><span class="status-dot"></span>{{ task.status.label }}</span></header>
             {% if !task.lease_owner.is_empty() %}<p class="detail-sub">Lease owner: {{ task.lease_owner }}</p>{% endif %}
+            {% if !task.exit_code.is_empty() %}<p class="detail-sub">Exit code: {{ task.exit_code }}</p>{% endif %}
+            {% if !task.cost_usd.is_empty() %}<p class="detail-sub">Cost: {{ task.cost_usd }}</p>{% endif %}
             <details class="step-section"><summary>Output <span>{% if let Some(output) = task.output_json %}LLM / task result · {{ output.total_size_label }}{% if output.truncated %} · preview truncated{% endif %}{% else %}LLM / task result{% endif %}</span></summary>
               {% if let Some(decision) = task.decision %}<p class="decision-summary"><strong>Decision:</strong> {{ decision }}</p>{% endif %}
               {% if let Some(output) = task.output_json %}

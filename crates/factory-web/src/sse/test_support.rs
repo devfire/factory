@@ -22,7 +22,7 @@ use factory_core::ids::{ApprovalId, IdempotencyKey, RunId, Sha256Hex, WorkflowId
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, CostUsd, CreateRunRequest, CreateWorkflowRequest,
     CreateWorkflowRevisionRequest, IdempotentOutcome, RunEvent, RunLimits, RunStatus, RunSummary,
-    UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
+    TaskAttempt, UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowRevision,
     WorkflowRevisionSummary, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{Clock, RunControlStore, RunQueryStore, WorkflowStore};
@@ -174,6 +174,14 @@ impl RunQueryStore for FakeStore {
 
     async fn list_tasks(&self, _: &AuthContext, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> {
         unimplemented!()
+    }
+
+    async fn list_attempts(
+        &self,
+        _: &AuthContext,
+        _: RunId,
+    ) -> Result<Vec<TaskAttempt>, StoreError> {
+        Ok(Vec::new())
     }
 
     async fn get_latest_approval(

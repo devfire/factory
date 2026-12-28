@@ -153,6 +153,7 @@ pub async fn get_run_detail(
     let runs = state.runs();
     let run = runs.get(&auth, id).await?;
     let tasks = runs.tasks(&auth, id).await?;
+    let attempts = runs.attempts(&auth, id).await?;
     let latest_approval = runs.latest_approval(&auth, id).await?;
     let artifacts = state.artifacts().summaries(&auth, id).await?;
 
@@ -163,7 +164,12 @@ pub async fn get_run_detail(
                 .iter()
                 .filter(|artifact| artifact.task_id == task.id)
                 .collect();
-            TaskResponse::from_task_and_artifacts(task, &task_artifacts)
+            let task_attempts: Vec<_> = attempts
+                .iter()
+                .filter(|attempt| attempt.task_id == task.id)
+                .cloned()
+                .collect();
+            TaskResponse::from_task_with_attempts(task, &task_artifacts, &task_attempts)
         })
         .collect();
 

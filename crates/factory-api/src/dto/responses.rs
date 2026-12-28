@@ -135,7 +135,9 @@ pub struct RunListResponse {
     pub next_cursor: Option<String>,
 }
 
-use crate::dto::task_logs::{TaskDiagnosticsResponse, build_task_diagnostics};
+use crate::dto::task_logs::{
+    TaskDiagnosticsResponse, build_task_diagnostics, build_task_diagnostics_with_attempts,
+};
 
 /// Wire representation of a `WorkflowTask`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -165,6 +167,22 @@ impl TaskResponse {
         task_artifacts: &[&ArtifactSummary],
     ) -> Self {
         let diagnostics = build_task_diagnostics(&task, task_artifacts);
+        Self::from_diagnostics(task, diagnostics)
+    }
+
+    /// Builds a wire task response including the task's persisted attempts.
+    #[must_use]
+    pub fn from_task_with_attempts(
+        task: WorkflowTask,
+        task_artifacts: &[&ArtifactSummary],
+        task_attempts: &[factory_core::model::TaskAttempt],
+    ) -> Self {
+        let diagnostics =
+            build_task_diagnostics_with_attempts(&task, task_artifacts, task_attempts);
+        Self::from_diagnostics(task, diagnostics)
+    }
+
+    fn from_diagnostics(task: WorkflowTask, diagnostics: TaskDiagnosticsResponse) -> Self {
         Self {
             id: task.id.as_uuid(),
             run_id: task.run_id.as_uuid(),

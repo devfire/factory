@@ -1,12 +1,69 @@
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{RunId, Sha256Hex, TaskId};
-use factory_core::model::{ApprovalRequest, RunEvent, RunSummary, WorkflowRun, WorkflowTask};
+use factory_core::ids::{
+    AttemptId, ExternalExecutionId, RunId, Sha256Hex, TaskId,
+};
+use factory_core::model::{
+    ApprovalRequest, AttemptErrorKind, AttemptStatus, CostUsd, RunEvent, RunSummary, TaskAttempt,
+    WorkflowRun, WorkflowTask,
+};
+use sqlx::FromRow;
+use uuid::Uuid;
 use factory_core::ports::{MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY};
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
-use crate::mapping::{ApprovalRow, EventRow, RunRow, RunSummaryRow, TaskRow, run_summary_query};
+use crate::mapping::{
+    ApprovalRow, EventRow, RunRow, RunSummaryRow, TaskRow, run_summary_query,
+};
+
+#[derive(FromRow)]
+struct AttemptRow {
+    id: Uuid,
+    task_id: Uuid,
+    attempt_number: i32,
+    external_execution_id: String,
+    status: String,
+    exit_code: Option<i32>,
+    cost_usd: Option<i64>,
+    error_kind: Option<String>,
+    started_at: DateTime<Utc>,
+    finished_at: Option<DateTime<Utc>>,
+}
+
+impl AttemptRow {
+    fn into_domain(self) -> Result<TaskAttempt, StoreError> {
+        let status = AttemptStatus::from_str(self.status.as_str())?;
+        let error_kind = self
+            .error_kind
+            .as_deref()
+            .map(AttemptErrorKind::from_str)
+            .transpose()?;
+        let cost_usd = self
+            .cost_usd
+            .map(CostUsd::try_from_micros)
+            .transpose()?;
+        Ok(TaskAttempt {
+            id: AttemptId::from_uuid(self.id),
+            task_id: TaskId::from_uuid(self.task_id),
+            attempt_number: u32::try_from(self.attempt_number).map_err(|_| StoreError::Decode {
+                entity: "task_attempt",
+                message: format!("invalid attempt_number: {}", self.attempt_number),
+                source: None,
+            })?,
+            external_execution_id: ExternalExecutionId::parse(&self.external_execution_id)?,
+            status,
+            exit_code: self.exit_code,
+            cost_usd,
+            error_kind,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+        })
+    }
+}
 
 impl PgStore {
     pub(crate) async fn get_run_impl(
@@ -118,6 +175,28 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         rows.into_iter().map(TaskRow::into_domain).collect()
+    }
+
+    pub(crate) async fn list_attempts_impl(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<Vec<TaskAttempt>, StoreError> {
+        let rows = sqlx::query_as::<_, AttemptRow>(
+            "SELECT a.id, a.task_id, a.attempt_number, a.external_execution_id, a.status, \
+             a.exit_code, a.cost_usd, a.error_kind, a.started_at, a.finished_at \
+             FROM task_attempts a \
+             JOIN workflow_tasks t ON t.id = a.task_id \
+             JOIN workflow_runs r ON r.id = t.run_id \
+             WHERE t.run_id = $1 AND r.tenant_id = $2 \
+             ORDER BY t.created_at ASC, t.id ASC, a.attempt_number ASC",
+        )
+        .bind(run_id.as_uuid())
+        .bind(auth.tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter().map(AttemptRow::into_domain).collect()
     }
 
     pub(crate) async fn get_task_impl(
