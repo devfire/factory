@@ -128,7 +128,8 @@ pub struct ForgeConnectionListResponse {
     pub connections: Vec<ForgeConnectionResponse>,
 }
 
-/// Who may start runs. Tenant admins and owners always may.
+/// Who may start runs and decide their approval gates. Tenant admins and
+/// owners always may.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunAccessDto {

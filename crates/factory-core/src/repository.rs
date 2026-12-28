@@ -18,8 +18,8 @@ pub const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 1;
 /// Hard ceiling for a repository's backlog dispatch concurrency limit.
 pub const MAX_CONCURRENT_RUNS_CAP: u32 = 50;
 
-/// Who may start runs against a repository. Tenant admins and owners always
-/// may.
+/// Who may start runs against a repository and decide their approval
+/// gates. Tenant admins and owners always may.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunAccess {
     Members,

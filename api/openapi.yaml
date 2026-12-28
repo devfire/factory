@@ -3606,6 +3606,9 @@ paths:
         `approval_id` names the approval whose plan was reviewed. If it is no longer the pending
         one, the decision is refused with `409` and the current plan stays undecided.
 
+        A reviewer the run's repository excludes through its run access, or a
+        creator blocked by separation of duties, is refused with `403`.
+
         The reviewer identity is always derived from the authenticated Bearer principal.
       operationId: decide_approval
       parameters:
@@ -3654,7 +3657,9 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          description: The run's creator cannot decide its approval
+          description: >-
+            The caller may not decide this approval (repository run access or separation of
+            duties)
           headers:
             X-Request-Id:
               schema:
@@ -9707,7 +9712,9 @@ components:
             maxItems: 200
             uniqueItems: true
         additionalProperties: false
-      description: Who may start runs. Tenant admins and owners always may.
+      description: |-
+        Who may start runs and decide their approval gates. Tenant admins and
+        owners always may.
     RunDetailResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}`.

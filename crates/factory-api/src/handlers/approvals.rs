@@ -58,6 +58,9 @@ pub async fn get_plan(
 /// `approval_id` names the approval whose plan was reviewed. If it is no longer the pending
 /// one, the decision is refused with `409` and the current plan stays undecided.
 ///
+/// A reviewer the run's repository excludes through its run access, or a
+/// creator blocked by separation of duties, is refused with `403`.
+///
 /// The reviewer identity is always derived from the authenticated Bearer principal.
 #[utoipa::path(
     post,
@@ -72,7 +75,7 @@ pub async fn get_plan(
     responses(
         (status = 200, description = "Approval decision recorded", body = ApprovalResponse),
         (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
-        (status = 403, description = "The run's creator cannot decide its approval", body = ProblemDetails),
+        (status = 403, description = "The caller may not decide this approval (repository run access or separation of duties)", body = ProblemDetails),
         (status = 404, description = "Workflow run not found", body = ProblemDetails),
         (status = 409, description = "Approval is not pending, idempotency conflict, or request in progress", body = ProblemDetails),
         (status = 422, description = "Validation error", body = ProblemDetails),

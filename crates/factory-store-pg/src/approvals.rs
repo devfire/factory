@@ -2,7 +2,8 @@ use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{ApprovalId, IdempotencyKey, RunId, TaskId};
+use factory_core::ids::{ApprovalId, IdempotencyKey, RepositoryId, RunId, TaskId};
+use factory_core::repository::RunAccess;
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotentOutcome, TaskStatus,
 };
@@ -77,42 +78,72 @@ impl PgStore {
     }
 }
 
-/// Tenant scoping and separation of duties for deciding on `run_id`.
+/// Tenant, creator, separation-of-duties blocker, and repository of a run.
+type RunDecisionRow = (uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>, Option<uuid::Uuid>);
+
+/// Tenant scoping, repository run access, and separation of duties for
+/// deciding on `run_id`.
 async fn check_reviewer_may_decide_tx(
     tx: &mut Transaction<'_, Postgres>,
     auth: &AuthContext,
     run_id: RunId,
 ) -> Result<(), StoreError> {
     // Cross-tenant runs are indistinguishable from missing runs.
-    let run_row: Option<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>)> = sqlx::query_as(
-        "SELECT tenant_id, created_by_user_id, sod_blocked_user_id \
+    let run_row: Option<RunDecisionRow> = sqlx::query_as(
+        "SELECT tenant_id, created_by_user_id, sod_blocked_user_id, repository_id \
          FROM workflow_runs WHERE id = $1",
     )
     .bind(run_id.as_uuid())
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-    let Some((run_tenant, run_creator, sod_blocked)) = run_row else {
+    let Some((run_tenant, run_creator, sod_blocked, repository_id)) = run_row else {
         return Err(StoreError::RunNotFound(run_id));
     };
     if run_tenant != auth.tenant_id {
         return Err(StoreError::RunNotFound(run_id));
     }
-    // Separation of duties (phase 3): the run's creator (or the owner of
-    // the schedule/rule that created a system run) may not decide its
-    // approval gate when another tenant member could review instead.
-    // Single-member tenants (personal) are exempt — nobody else can review.
+    // A repository's `run_access` gates who may decide its runs' approval
+    // gates, not only who may start runs. Runs started from a plain URL
+    // have no repository and stay unrestricted.
+    let access = match repository_id {
+        Some(id) => {
+            run_access_for_repository_tx(tx, auth.tenant_id, RepositoryId::from_uuid(id)).await?
+        }
+        None => RunAccess::Members,
+    };
+    if !access.permits(auth) {
+        return Err(StoreError::Forbidden {
+            reason: "you may not decide approvals for runs against this repository".to_owned(),
+        });
+    }
+    // Separation of duties: the run's creator (or the owner of the
+    // schedule/rule that created a system run) may not decide its approval
+    // gate when another member who could review instead exists. "Could
+    // review" means `run_access` permits them and they can sign in:
+    // otherwise an admin who started an admins-only run could never get it
+    // reviewed, because regular members are refused above. Single-member
+    // tenants (personal) are exempt — nobody else can review.
     if run_creator == Some(auth.user_id) || sod_blocked == Some(auth.user_id) {
-        let other_member: bool = sqlx::query_scalar(&format!(
+        let (mode, listed) = match &access {
+            RunAccess::Members => ("members", Vec::new()),
+            RunAccess::Admins => ("admins", Vec::new()),
+            RunAccess::Users(users) => ("users", users.iter().copied().collect()),
+        };
+        let other_reviewer: bool = sqlx::query_scalar(&format!(
             "SELECT EXISTS(SELECT 1 FROM tenant_memberships m \
-             WHERE m.tenant_id = $1 AND m.user_id <> $2 AND {CAN_SIGN_IN})",
+             WHERE m.tenant_id = $1 AND m.user_id <> $2 AND {CAN_SIGN_IN} \
+             AND (m.role IN ('owner', 'admin') OR $3 = 'members' \
+                  OR ($3 = 'users' AND m.user_id = ANY($4))))",
         ))
         .bind(auth.tenant_id)
         .bind(auth.user_id)
+        .bind(mode)
+        .bind(&listed)
         .fetch_one(&mut **tx)
         .await
         .map_err(map_sqlx_err)?;
-        if other_member {
+        if other_reviewer {
             return Err(StoreError::Forbidden {
                 reason: "run creator cannot decide its own approval (separation of duties)"
                     .to_owned(),
@@ -120,6 +151,41 @@ async fn check_reviewer_may_decide_tx(
         }
     }
     Ok(())
+}
+
+/// The `run_access` of a run's repository, in the decision transaction.
+/// A missing row fails closed: archived repositories keep their row, so a
+/// run with a repository id should always find it.
+async fn run_access_for_repository_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: uuid::Uuid,
+    repository_id: RepositoryId,
+) -> Result<RunAccess, StoreError> {
+    let row: Option<(String, Vec<uuid::Uuid>)> = sqlx::query_as(
+        "SELECT r.run_access, ARRAY(SELECT u.user_id FROM repository_run_users u \
+         WHERE u.tenant_id = r.tenant_id AND u.repository_id = r.id) \
+         FROM repositories r WHERE r.tenant_id = $1 AND r.id = $2",
+    )
+    .bind(tenant_id)
+    .bind(repository_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    let Some((mode, users)) = row else {
+        return Err(StoreError::Forbidden {
+            reason: "the run's repository no longer exists".to_owned(),
+        });
+    };
+    match mode.as_str() {
+        "members" => Ok(RunAccess::Members),
+        "admins" => Ok(RunAccess::Admins),
+        "users" => Ok(RunAccess::Users(users.into_iter().collect())),
+        other => Err(StoreError::Decode {
+            entity: "repository",
+            message: format!("unknown run_access {other:?}"),
+            source: None,
+        }),
+    }
 }
 
 /// Records the decision on the named approval, which must still be pending

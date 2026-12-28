@@ -63,7 +63,7 @@
             <details><summary>Bound workflow YAML</summary><pre>{{ approval_workflow_yaml }}</pre></details>
             {% endif %}
           </div>
-          {% if *status == ApprovalStatus::Pending %}
+          {% if *status == ApprovalStatus::Pending && can_decide %}
           <form method="post" action="/ui/runs/{{ line.id }}/decision">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
             <input type="hidden" name="approval_id" value="{{ approval_id }}" />

@@ -48,7 +48,7 @@ pub(crate) struct SettingsArgs {
     /// Ceiling on each run's active time.
     #[arg(long)]
     max_active_seconds: Option<u64>,
-    /// Who may start runs; admins always may.
+    /// Who may start runs and decide their approval gates; admins always may.
     #[arg(long, conflicts_with = "allow_users")]
     run_access: Option<RunAccessArg>,
     /// Let only admins and these member user ids start runs (repeatable).

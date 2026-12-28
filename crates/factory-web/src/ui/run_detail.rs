@@ -60,6 +60,7 @@ struct RunTemplate {
     plan_artifact_id: Option<String>,
     approval_id: String,
     approval_status: Option<ApprovalStatus>,
+    can_decide: bool,
     approval_plan_sha256: String,
     approval_workflow_sha256: String,
     approval_workflow_revision: Option<u32>,
@@ -250,6 +251,16 @@ pub async fn run_detail(
     let events_window_start = events
         .len()
         .saturating_sub(usize::try_from(MAX_UI_EVENTS).unwrap_or(usize::MAX));
+    // The decision is enforced by the store; the form is only shown to
+    // reviewers the run's repository does not exclude. A repository that
+    // cannot be loaded (e.g. archived) keeps the form visible.
+    let can_decide = match run.repository_id {
+        Some(id) => match state.api.repositories().get(&auth, id).await {
+            Ok(repository) => repository.settings.run_access.permits(&auth),
+            Err(_) => true,
+        },
+        None => true,
+    };
     render_html(&RunTemplate {
         csrf_token: csrf.0,
         line: pipeline,
@@ -266,6 +277,7 @@ pub async fn run_detail(
             .map(|req| req.id.to_string())
             .unwrap_or_default(),
         approval_status: approval.as_ref().map(|req| req.status),
+        can_decide,
         approval_plan_sha256: approval
             .as_ref()
             .map(|req| req.binding.plan_sha256.as_str().to_owned())
