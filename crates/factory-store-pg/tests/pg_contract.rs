@@ -2,7 +2,10 @@
 
 use chrono::{TimeZone, Utc};
 use factory_core::error::StoreError;
-use factory_core::identity::{IdentityStore, TenantRole};
+use factory_core::identity::{
+    ExternalIdentity, GroupSync, IdentityStore, TenantRole,
+};
+use factory_core::identity_admin::IdentityAdminStore;
 use factory_core::ids::{
     ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
 };
@@ -488,4 +491,60 @@ async fn pg_event_seq_is_per_run_and_dense_under_concurrent_writers(pool: PgPool
         rest.iter().map(|e| e.seq).collect::<Vec<_>>(),
         (6..=10).collect::<Vec<_>>()
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_disabling_last_usable_admin_refused_when_other_admin_cannot_sign_in(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let auth = test_auth(&store).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    store
+        .create_local_user(&auth, "alice", "hash", now)
+        .await
+        .unwrap();
+    // Alice can sign in; Bob is a local identity with no credential yet.
+    store
+        .grant_tenant_access("legacy", "local", "alice", TenantRole::Admin, now)
+        .await
+        .unwrap();
+    store
+        .grant_tenant_access("legacy", "local", "bob", TenantRole::Admin, now)
+        .await
+        .unwrap();
+    let err = store
+        .set_local_user_disabled(&auth, "alice", true, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::IdentityConflict { .. }), "{err:?}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_tenant_display_name_follows_idp_rename(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let login = |name: &str| ExternalIdentity {
+        subject: "alice".to_owned(),
+        login: name.to_owned(),
+        email: None,
+    };
+    let group = |name: &str| GroupSync {
+        external_group_id: "acme".to_owned(),
+        name: name.to_owned(),
+        role: TenantRole::Member,
+    };
+    store
+        .sync_login("github", &login("Alice Old"), &[group("Acme Old")], now)
+        .await
+        .unwrap();
+    let outcome = store
+        .sync_login("github", &login("Alice New"), &[group("Acme New")], now)
+        .await
+        .unwrap();
+    let tenants = store.list_user_tenants(outcome.user_id).await.unwrap();
+    let names: Vec<_> = tenants
+        .iter()
+        .map(|t| (t.kind.as_str(), t.display_name.as_str()))
+        .collect();
+    assert!(names.contains(&("personal", "Alice New")), "{names:?}");
+    assert!(names.contains(&("group", "Acme New")), "{names:?}");
 }

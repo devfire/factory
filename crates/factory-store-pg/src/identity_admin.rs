@@ -18,8 +18,8 @@ use uuid::Uuid;
 use crate::PgStore;
 use crate::db::map_sqlx_err;
 use crate::identity_helpers::{
-    MembershipSource, insert_membership_audit, insert_session, lock_identity, parse_role,
-    revoke_all_user_access, revoke_tenant_access, sync_login_in_tx, upsert_membership,
+    CAN_SIGN_IN, MembershipSource, insert_membership_audit, insert_session, lock_identity,
+    parse_role, revoke_all_user_access, revoke_tenant_access, sync_login_in_tx, upsert_membership,
 };
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -183,12 +183,11 @@ async fn has_other(
     user_id: Uuid,
     roles: &[&str],
 ) -> Result<bool, StoreError> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(&format!(
         "SELECT EXISTS(SELECT 1 FROM tenant_memberships m \
              WHERE m.tenant_id = $1 AND m.user_id <> $2 AND m.role = ANY($3::text[]) \
-               AND NOT EXISTS(SELECT 1 FROM local_credentials c \
-                   WHERE c.user_id = m.user_id AND c.disabled_at IS NOT NULL))",
-    )
+               AND {CAN_SIGN_IN})",
+    ))
     .bind(tenant_id)
     .bind(user_id)
     .bind(roles)

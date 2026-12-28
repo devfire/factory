@@ -70,7 +70,7 @@ impl Inner {
             *t == tenant_id
                 && *u != user_id
                 && (*role == TenantRole::Owner || (!owner_only && role.is_admin()))
-                && !self.is_disabled(*u)
+                && self.can_sign_in(*u)
         })
     }
 

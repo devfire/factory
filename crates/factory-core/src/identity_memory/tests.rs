@@ -6,6 +6,8 @@ use crate::identity::{
     AuthContext, DevicePoll, ExternalIdentity, GroupSync, IdentityStore, NewDeviceCode, NewSession,
     SessionKind, TenantRole,
 };
+use crate::error::StoreError;
+use crate::identity_admin::IdentityAdminStore;
 use crate::ids::Sha256Hex;
 
 #[tokio::test]
@@ -169,4 +171,88 @@ async fn revoke_user_sessions_clears_pending_device_codes() {
         (resolved.user_id, resolved.tenant_id),
         (bob.user_id, bob.personal_tenant_id)
     );
+}
+
+#[tokio::test]
+async fn local_only_admin_does_not_block_disabling_last_usable_admin() {
+    let store = InMemoryIdentityStore::new();
+    let now = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+    let actor = AuthContext {
+        user_id: Uuid::new_v4(),
+        tenant_id: Uuid::new_v4(),
+        tenant_slug: "op".to_owned(),
+        role: TenantRole::Owner,
+        login: "op".to_owned(),
+    };
+    let carol = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: "carol".to_owned(),
+                login: "carol".to_owned(),
+                email: None,
+            },
+            &[GroupSync {
+                external_group_id: "acme".to_owned(),
+                name: "Acme".to_owned(),
+                role: TenantRole::Member,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+    let group = carol
+        .memberships
+        .iter()
+        .find(|m| m.kind == "group")
+        .unwrap();
+    store
+        .create_local_user(&actor, "alice", "hash", now)
+        .await
+        .unwrap();
+    // Alice can sign in; Bob is a local identity with no credential yet.
+    store
+        .grant_tenant_access(&group.tenant_id.to_string(), "local", "alice", TenantRole::Admin, now)
+        .await
+        .unwrap();
+    store
+        .grant_tenant_access(&group.tenant_id.to_string(), "local", "bob", TenantRole::Admin, now)
+        .await
+        .unwrap();
+    let err = store
+        .set_local_user_disabled(&actor, "alice", true, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::IdentityConflict { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn tenant_display_name_follows_idp_rename() {
+    let store = InMemoryIdentityStore::new();
+    let now = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+    let login = |name: &str| ExternalIdentity {
+        subject: "alice".to_owned(),
+        login: name.to_owned(),
+        email: None,
+    };
+    let group = |name: &str| GroupSync {
+        external_group_id: "acme".to_owned(),
+        name: name.to_owned(),
+        role: TenantRole::Member,
+    };
+    store
+        .sync_login("github", &login("Alice Old"), &[group("Acme Old")], now)
+        .await
+        .unwrap();
+    let outcome = store
+        .sync_login("github", &login("Alice New"), &[group("Acme New")], now)
+        .await
+        .unwrap();
+    let names: Vec<_> = outcome
+        .memberships
+        .iter()
+        .map(|m| (m.kind.as_str(), m.display_name.as_str()))
+        .collect();
+    assert!(names.contains(&("personal", "Alice New")), "got {names:?}");
+    assert!(names.contains(&("group", "Acme New")), "got {names:?}");
 }

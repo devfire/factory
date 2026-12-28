@@ -13,6 +13,7 @@ use crate::PgStore;
 use crate::db::{
     fingerprint_json, insert_workflow_task_tx, map_sqlx_err, push_event_tx, run_idempotent_tx,
 };
+use crate::identity_helpers::CAN_SIGN_IN;
 use crate::mapping::{ApprovalRow, TaskStateInputRow};
 
 /// Idempotency scope for an approval decision. Keyed by tenant and
@@ -102,10 +103,10 @@ async fn check_reviewer_may_decide_tx(
     // approval gate when another tenant member could review instead.
     // Single-member tenants (personal) are exempt — nobody else can review.
     if run_creator == Some(auth.user_id) || sod_blocked == Some(auth.user_id) {
-        let other_member: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM tenant_memberships \
-             WHERE tenant_id = $1 AND user_id <> $2)",
-        )
+        let other_member: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM tenant_memberships m \
+             WHERE m.tenant_id = $1 AND m.user_id <> $2 AND {CAN_SIGN_IN})",
+        ))
         .bind(auth.tenant_id)
         .bind(auth.user_id)
         .fetch_one(&mut **tx)

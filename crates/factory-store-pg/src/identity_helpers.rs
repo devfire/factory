@@ -28,6 +28,15 @@ pub(crate) fn parse_kind(raw: &str) -> Result<SessionKind, StoreError> {
     SessionKind::parse(raw).ok_or_else(|| backend(format!("unknown session kind: {raw}")))
 }
 
+/// SQL predicate, over a `tenant_memberships` row aliased `m`, for "this
+/// user can sign in": a non-local identity, or an enabled local
+/// credential. Members who cannot sign in (disabled, or a local identity
+/// with no credential yet) must not count as someone else who could act.
+pub(crate) const CAN_SIGN_IN: &str = "(EXISTS(SELECT 1 FROM identities i \
+    WHERE i.user_id = m.user_id AND i.provider <> 'local') \
+    OR EXISTS(SELECT 1 FROM local_credentials c \
+    WHERE c.user_id = m.user_id AND c.disabled_at IS NULL))";
+
 #[derive(FromRow)]
 pub(crate) struct ResolvedRow {
     pub(crate) user_id: Uuid,
@@ -189,7 +198,9 @@ pub(crate) async fn ensure_tenant(
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO tenants (id, slug, display_name, kind, source_provider, source_external_group_id) \
          VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (slug) DO NOTHING RETURNING id",
+         ON CONFLICT (slug) DO UPDATE SET display_name = EXCLUDED.display_name \
+             WHERE tenants.display_name IS DISTINCT FROM EXCLUDED.display_name \
+             RETURNING id",
     )
     .bind(Uuid::new_v4())
     .bind(slug)

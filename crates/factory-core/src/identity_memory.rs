@@ -86,6 +86,19 @@ impl Inner {
             .any(|c| c.user_id == user_id && c.disabled)
     }
 
+    /// Whether the user can sign in: a non-local identity, or an enabled
+    /// local credential. Members who cannot sign in must not count as
+    /// someone else who could act (mirrors the PostgreSQL predicate).
+    pub(crate) fn can_sign_in(&self, user_id: Uuid) -> bool {
+        self.identities
+            .iter()
+            .any(|((provider, _), u)| *u == user_id && provider != "local")
+            || self
+                .local_credentials
+                .values()
+                .any(|c| c.user_id == user_id && !c.disabled)
+    }
+
     /// Ends sessions and unredeemed device approvals of a user.
     pub(crate) fn revoke_all_access(&mut self, user_id: Uuid, now: DateTime<Utc>) {
         self.device_codes
@@ -187,6 +200,11 @@ fn upsert_personal_tenant(
         .iter()
         .find(|(_, t)| t.slug == personal_slug)
         .map(|(id, _)| *id);
+    if let Some(id) = existing_personal
+        && let Some(rec) = inner.tenants.get_mut(&id)
+    {
+        rec.display_name.clone_from(&identity.login);
+    }
     let personal_tenant_id = if let Some(id) = existing_personal {
         id
     } else {
@@ -273,6 +291,11 @@ impl IdentityStore for InMemoryIdentityStore {
                         && t.source_group_id.as_deref() == Some(group.external_group_id.as_str())
                 })
                 .map(|(id, _)| *id);
+            if let Some(id) = existing_group
+                && let Some(rec) = inner.tenants.get_mut(&id)
+            {
+                rec.display_name.clone_from(&group.name);
+            }
             let tenant_id = if let Some(id) = existing_group {
                 id
             } else {
