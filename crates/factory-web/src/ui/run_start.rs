@@ -14,7 +14,7 @@ use factory_core::model::LimitCeiling;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{all_repositories, render_html, require_csrf};
+use super::common::{TenantSwitcher, tenant_switcher,all_repositories, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -32,6 +32,7 @@ struct WorkflowOption {
 #[template(path = "run_new.html")]
 struct RunNewTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     idempotency_key: String,
     repositories: Vec<RepoOption>,
     workflows: Vec<WorkflowOption>,
@@ -69,6 +70,7 @@ pub async fn run_new(
         .collect();
     render_html(&RunNewTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         idempotency_key: Uuid::new_v4().to_string(),
         repositories: repos,
         workflows,

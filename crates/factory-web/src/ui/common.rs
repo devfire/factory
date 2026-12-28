@@ -15,6 +15,64 @@ pub(crate) const MAX_UI_RUNS: u32 = 50;
 pub(crate) const MAX_UI_WORKFLOW_RUNS: u32 = 500;
 pub(super) const MAX_UI_EVENTS: u32 = 100;
 
+/// One tenant option in the sidebar tenant switcher.
+pub struct TenantOption {
+    pub slug: String,
+    pub label: String,
+    pub current: bool,
+}
+
+/// Sidebar tenant switcher: the current tenant plus every tenant the
+/// signed-in user belongs to, so browser users can leave their personal
+/// tenant (see #297). Rendered by `base.html` on every page.
+pub struct TenantSwitcher {
+    pub current_slug: String,
+    pub tenants: Vec<TenantOption>,
+}
+
+/// Builds the sidebar switcher from the authenticated context. Falls back
+/// to showing only the current tenant when the membership list fails, so
+/// a store hiccup never breaks page rendering.
+pub(super) async fn tenant_switcher(
+    state: &crate::WebState,
+    auth: &factory_core::identity::AuthContext,
+) -> TenantSwitcher {
+    let memberships = state
+        .api
+        .auth_service()
+        .list_tenants_for_user(auth.user_id)
+        .await
+        .unwrap_or_default();
+    tenant_switcher_from(auth, &memberships)
+}
+
+/// Pure mapping behind [`tenant_switcher`], so the sidebar options are
+/// testable without a store.
+fn tenant_switcher_from(
+    auth: &factory_core::identity::AuthContext,
+    memberships: &[factory_core::identity::TenantMembershipInfo],
+) -> TenantSwitcher {
+    let mut tenants: Vec<TenantOption> = memberships
+        .iter()
+        .map(|t| TenantOption {
+            slug: t.slug.clone(),
+            label: format!("{} ({})", t.display_name, t.role.as_str()),
+            current: t.tenant_id == auth.tenant_id,
+        })
+        .collect();
+    if !tenants.iter().any(|t| t.current) {
+        tenants.push(TenantOption {
+            slug: auth.tenant_slug.clone(),
+            label: auth.tenant_slug.clone(),
+            current: true,
+        });
+    }
+    TenantSwitcher {
+        current_slug: auth.tenant_slug.clone(),
+        tenants,
+    }
+}
+
 /// HTML that has passed through `ammonia::clean` at render time.
 /// The private inner field makes passing un-sanitized HTML to `|safe` unrepresentable.
 pub struct SanitizedHtml(String);
@@ -79,4 +137,54 @@ pub(super) fn render_html<T: Template>(tmpl: &T) -> Result<Response, ApiError> {
         .render()
         .map_err(|_| internal_error("failed to render HTML template"))?;
     Ok((StatusCode::OK, Html(body)).into_response())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use factory_core::identity::{AuthContext, TenantMembershipInfo, TenantRole};
+    use uuid::Uuid;
+
+    use super::tenant_switcher_from;
+
+    fn membership(slug: &str, tenant_id: Uuid) -> TenantMembershipInfo {
+        TenantMembershipInfo {
+            tenant_id,
+            slug: slug.to_owned(),
+            display_name: slug.to_owned(),
+            kind: "group".to_owned(),
+            role: TenantRole::Member,
+        }
+    }
+
+    #[test]
+    fn switcher_marks_the_current_tenant_and_falls_back_to_it() {
+        let current = Uuid::new_v4();
+        let auth = AuthContext {
+            user_id: Uuid::new_v4(),
+            tenant_id: current,
+            tenant_slug: "github-user-111".to_owned(),
+            role: TenantRole::Owner,
+            login: "alice".to_owned(),
+        };
+        let other = Uuid::new_v4();
+        let switcher = tenant_switcher_from(
+            &auth,
+            &[
+                membership("github-user-111", current),
+                membership("github-org-acme", other),
+            ],
+        );
+        assert_eq!(switcher.current_slug, "github-user-111");
+        assert_eq!(switcher.tenants.len(), 2);
+        assert!(switcher.tenants[0].current);
+        assert!(!switcher.tenants[1].current);
+        assert_eq!(switcher.tenants[1].slug, "github-org-acme");
+
+        // An empty membership list still names the current tenant.
+        let fallback = tenant_switcher_from(&auth, &[]);
+        assert_eq!(fallback.tenants.len(), 1);
+        assert!(fallback.tenants[0].current);
+        assert_eq!(fallback.tenants[0].slug, "github-user-111");
+    }
 }

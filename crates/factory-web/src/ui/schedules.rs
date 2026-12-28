@@ -14,7 +14,7 @@ use factory_core::intake::{MAX_SCHEDULES_PAGE, Schedule, SchedulePatch};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{all_repositories, fmt_ts, render_html, require_csrf};
+use super::common::{TenantSwitcher, tenant_switcher,all_repositories, fmt_ts, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -80,6 +80,7 @@ struct WorkflowOption {
 #[template(path = "schedules.html")]
 struct SchedulesTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     is_admin: bool,
     schedules: Vec<ScheduleRowView>,
     repositories: Vec<RepoOption>,
@@ -132,6 +133,7 @@ pub async fn list_schedules(
         .collect();
     render_html(&SchedulesTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin: auth.role.is_admin(),
         schedules,
         repositories,

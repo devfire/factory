@@ -10,7 +10,7 @@ use factory_core::ids::RunId;
 use factory_core::model::{RunEvent, WorkflowRun};
 use uuid::Uuid;
 
-use super::common::{MAX_UI_RUNS, render_html};
+use super::common::{MAX_UI_RUNS, TenantSwitcher, render_html, tenant_switcher};
 use super::rows::RunRow;
 use super::snapshot::summary_stats;
 use super::workflow::Pipeline;
@@ -21,6 +21,7 @@ use crate::auth::CsrfToken;
 #[template(path = "index.html")]
 struct IndexTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     runs: Vec<RunRow>,
     success_rate: String,
     total_cost: String,
@@ -54,6 +55,7 @@ pub async fn index(
     let summary = summary_stats(&runs);
     render_html(&IndexTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         runs: runs.iter().map(RunRow::from).collect(),
         success_rate: summary.success_rate,
         total_cost: summary.total_cost,

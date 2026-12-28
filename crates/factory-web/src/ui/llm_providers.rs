@@ -16,7 +16,7 @@ use factory_core::llm_provider::{LlmProviderConnection, LlmProviderPatch};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{fmt_ts, render_html, require_csrf};
+use super::common::{TenantSwitcher, tenant_switcher,fmt_ts, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -42,6 +42,7 @@ struct ConnectKindRow {
 #[template(path = "llm_providers.html")]
 struct LlmProvidersTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     is_admin: bool,
     disconnect_notice: Option<String>,
     providers: Vec<ProviderRow>,
@@ -189,6 +190,7 @@ pub async fn list_llm_providers(
         .collect();
     render_html(&LlmProvidersTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin: auth.role.is_admin(),
         disconnect_notice: disconnect_notice_for(&query),
         providers,

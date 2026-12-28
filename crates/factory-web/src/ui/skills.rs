@@ -14,7 +14,7 @@ use factory_core::skill::Skill;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{render_html, require_csrf};
+use super::common::{TenantSwitcher, tenant_switcher,render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -22,6 +22,7 @@ use crate::auth::CsrfToken;
 #[template(path = "skill_form.html")]
 struct SkillFormTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     error: String,
 }
 
@@ -29,6 +30,7 @@ struct SkillFormTemplate {
 #[template(path = "skills.html")]
 struct SkillsTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     skills: Vec<Skill>,
 }
 
@@ -45,6 +47,7 @@ pub async fn list_skills(
     let skills = state.api.skills().list(&auth).await?;
     render_html(&SkillsTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         skills,
     })
 }
@@ -54,9 +57,14 @@ pub async fn list_skills(
 /// # Errors
 ///
 /// Returns `ApiError` if rendering fails.
-pub async fn skill_new(Extension(csrf): Extension<CsrfToken>) -> Result<Response, ApiError> {
+pub async fn skill_new(
+    State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(csrf): Extension<CsrfToken>,
+) -> Result<Response, ApiError> {
     render_html(&SkillFormTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         error: String::new(),
     })
 }

@@ -13,7 +13,7 @@ use factory_core::mcp::{McpAuthMode, McpAuthStatus, McpServerRecord, McpTranspor
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{fmt_ts, render_html, require_csrf};
+use super::common::{TenantSwitcher, tenant_switcher,fmt_ts, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -35,6 +35,7 @@ pub struct McpServerRow {
 #[template(path = "mcp_servers.html")]
 struct McpServersTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     is_admin: bool,
     notice: Option<String>,
     servers: Vec<McpServerRow>,
@@ -270,6 +271,7 @@ pub async fn list_mcp_servers(
     let records = state.api.mcp_servers().list(&auth).await?;
     render_html(&McpServersTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin: auth.role.is_admin(),
         notice: notice_for(&query),
         servers: records.iter().map(server_row).collect(),

@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::common::{
-    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, fmt_ts, internal_error, render_html, require_csrf,
+    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, TenantSwitcher, fmt_ts, internal_error, render_html,
+    require_csrf, tenant_switcher,
 };
 use super::rows::RunRow;
 use super::states::{WorkflowStateRow, state_rows};
@@ -159,6 +160,7 @@ struct RevisionRow {
 #[template(path = "workflows.html")]
 struct WorkflowsTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     saved: Vec<SavedRow>,
     snapshots: Vec<SnapshotRow>,
 }
@@ -178,6 +180,7 @@ pub struct McpServerOption {
 #[template(path = "workflow.html")]
 struct WorkflowDetailTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     is_admin: bool,
     mcp_bindings: Vec<McpBindingRow>,
     mcp_servers: Vec<McpServerOption>,
@@ -204,6 +207,7 @@ struct WorkflowDetailTemplate {
 #[template(path = "workflow_editor.html")]
 struct WorkflowEditorTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     title: String,
     back_href: String,
     initial_json: SafeScriptJson,
@@ -245,12 +249,14 @@ async fn load_revision(
 
 fn editor_page(
     csrf: String,
+    tenant_switcher: TenantSwitcher,
     title: String,
     back_href: String,
     payload: &Value,
 ) -> Result<Response, ApiError> {
     render_html(&WorkflowEditorTemplate {
         csrf_token: csrf,
+        tenant_switcher,
         title,
         back_href,
         initial_json: SafeScriptJson::from_value(payload)?,
@@ -323,6 +329,7 @@ pub async fn workflows(
     }
     render_html(&WorkflowsTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         saved,
         snapshots,
     })
@@ -517,6 +524,7 @@ pub async fn workflow_detail(
     let (llm_bindings, llm_providers) = load_workflow_llm_bindings(&state, &auth, id).await?;
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin: auth.role.is_admin(),
         mcp_bindings,
         mcp_servers,
@@ -564,6 +572,7 @@ pub async fn workflow_snapshot(
     let (schema, start_at, preview, state_table) = fill_from_yaml(&yaml);
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin: false,
         mcp_bindings: Vec::new(),
         mcp_servers: Vec::new(),
@@ -630,7 +639,7 @@ pub async fn workflow_new(
     };
     let mcp_servers = editor_mcp_payload(&state, &auth, None).await?;
     let payload = json!({ "mode": "new", "csrfToken": csrf.0, "yaml": yaml, "def": def, "defError": def_error, "layout": null, "name": name, "description": "", "archived": false, "fromSnapshot": from_snapshot, "mcpServers": mcp_servers });
-    editor_page(csrf.0, title, back_href, &payload)
+    editor_page(csrf.0, tenant_switcher(&state, &auth).await, title, back_href, &payload)
 }
 
 /// `GET /ui/workflows/{workflow_id}/edit?revision=N` — editor preloaded with a revision.
@@ -653,6 +662,7 @@ pub async fn workflow_edit(
     let payload = json!({ "mode": "edit", "workflowId": id, "csrfToken": csrf.0, "name": detail.workflow.name, "description": detail.workflow.description, "editingRevision": rev.revision, "latestRevision": detail.workflow.latest_revision, "latestSha256": detail.revision.workflow_sha256.as_str(), "archived": detail.workflow.archived_at.is_some(), "yaml": rev.workflow_yaml, "def": def, "defError": def_error, "layout": rev.layout.map(WorkflowLayoutDto::from), "mcpServers": mcp_servers });
     editor_page(
         csrf.0,
+        tenant_switcher(&state, &auth).await,
         format!("Edit {} (r{})", detail.workflow.name, rev.revision),
         format!("/ui/workflows/{id}"),
         &payload,

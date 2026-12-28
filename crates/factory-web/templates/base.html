@@ -71,6 +71,17 @@
         </a>
       </nav>
 
+      <form class="tenant-switch-form" method="post" action="/ui/tenant/switch">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <label class="tenant-switch-label" for="tenant-switch-select">Tenant: <span class="tenant-switch-current">{{ tenant_switcher.current_slug }}</span></label>
+        <select id="tenant-switch-select" name="slug" aria-label="Switch tenant">
+          {% for tenant in tenant_switcher.tenants %}
+          <option value="{{ tenant.slug }}"{% if tenant.current %} selected{% endif %}>{{ tenant.label }}</option>
+          {% endfor %}
+        </select>
+        <button class="tenant-switch-btn" type="submit">Switch</button>
+      </form>
+
       <form class="logout-form" method="post" action="/ui/logout">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
         <button class="logout-btn" type="submit">

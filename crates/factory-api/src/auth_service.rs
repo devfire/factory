@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::{
     DevicePoll, ExternalIdentity, IdentityStore, NewDeviceCode, NewSession, ProviderKind,
-    ResolvedSession, SessionKind,
+    ResolvedSession, SessionKind, TenantMembershipInfo,
 };
 use factory_core::ids::Sha256Hex;
 use factory_core::local_auth;
@@ -353,7 +353,34 @@ impl AuthService {
             .ok_or(AuthError::Unauthenticated)
     }
 
-    /// Rotates a live session of `kind` onto another of its user's tenants,
+    /// Lists the tenants the session's user belongs to, for tenant pickers.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Unauthenticated`] or a storage error.
+    pub async fn list_tenants(
+        &self,
+        token_sha256: &Sha256Hex,
+        kind: SessionKind,
+    ) -> Result<Vec<TenantMembershipInfo>, AuthError> {
+        let record = self.resolve(token_sha256, kind).await?;
+        self.list_tenants_for_user(record.user_id).await
+    }
+
+    /// Lists the tenants `user_id` belongs to. Callers must already have
+    /// authenticated `user_id` (e.g. from a resolved browser session).
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub async fn list_tenants_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<TenantMembershipInfo>, AuthError> {
+        Ok(self.identity_store.list_user_tenants(user_id).await?)
+    }
+
+    /// Rotates a live session of kind onto another of its user's tenants,
     /// named by slug or UUID. The old token stops working.
     ///
     /// # Errors

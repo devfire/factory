@@ -34,7 +34,8 @@ where
 
 pub use auth::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
-    DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
+    DeviceTokenResponse, TenantListResponse, TenantMembershipDto, TenantSwitchRequest,
+    TenantSwitchResponse, TokenType,
 };
 pub use enums::{
     ApprovalStatusDto, AttemptErrorKindDto, AttemptStatusDto, HealthStatusDto,

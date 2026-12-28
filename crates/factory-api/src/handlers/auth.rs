@@ -17,7 +17,8 @@ use crate::auth::{extract_bearer_token, hash_session_token};
 use crate::auth_service::{AuthError, DeviceTokenPoll};
 use crate::dto::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
-    DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
+    DeviceTokenResponse, TenantListResponse, TenantMembershipDto, TenantSwitchRequest,
+    TenantSwitchResponse, TokenType,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::ApiJson;
@@ -161,6 +162,28 @@ pub async fn logout(
 ) -> Result<StatusCode, ApiError> {
     state.auth_service().logout(&bearer_hash(&headers)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// List the tenants the Bearer session's user belongs to, for tenant pickers.
+#[utoipa::path(
+    get, path = "/v1/auth/tenants", tag = "auth",
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "Tenants the caller belongs to", body = TenantListResponse),
+        (status = 401, description = "Invalid or expired session", body = ProblemDetails),
+    )
+)]
+pub async fn list_tenants(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<TenantListResponse>, ApiError> {
+    let tenants = state
+        .auth_service()
+        .list_tenants(&bearer_hash(&headers)?, SessionKind::Cli)
+        .await?;
+    Ok(Json(TenantListResponse {
+        tenants: tenants.iter().map(TenantMembershipDto::from).collect(),
+    }))
 }
 
 /// Move the Bearer session to another of the caller's tenants. The presented

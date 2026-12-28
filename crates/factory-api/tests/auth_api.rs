@@ -354,6 +354,62 @@ async fn session_routes_require_a_live_cli_bearer_token() {
 }
 
 #[tokio::test]
+async fn tenant_list_returns_only_the_callers_tenants() {
+    let (state, _) = state();
+    // Bob also belongs to a group tenant that Alice does not.
+    state
+        .browser_login()
+        .identity_store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: "222".to_owned(),
+                login: "bob".to_owned(),
+                email: None,
+            },
+            &[GroupSync {
+                external_group_id: "999".to_owned(),
+                name: "acme".to_owned(),
+                role: TenantRole::Member,
+            }],
+            fixed_now(),
+        )
+        .await
+        .unwrap();
+    let router = common::build_router(state);
+    let list = |token: Option<&str>| {
+        let mut req = request("GET", "/v1/auth/tenants", "203.0.113.1");
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        send(&router, req.body(Body::empty()).unwrap())
+    };
+
+    let (status, _, body) = list(Some(ALICE_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let alice_slugs: Vec<&str> = body["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(alice_slugs, ["github-user-111"]);
+
+    let (status, _, body) = list(Some(BOB_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bob_slugs: Vec<&str> = body["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["slug"].as_str().unwrap())
+        .collect();
+    assert!(bob_slugs.contains(&"github-org-999"), "{bob_slugs:?}");
+    assert!(bob_slugs.contains(&"github-user-222"), "{bob_slugs:?}");
+
+    assert_eq!(list(None).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn logout_revokes_only_the_presented_session() {
     let (state, _) = state();
     let router = common::build_router(state);

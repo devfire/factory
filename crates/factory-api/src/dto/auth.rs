@@ -4,6 +4,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::TenantRoleDto;
 
 /// Upper bound on the opaque `device_code` and on a tenant reference.
 const MAX_AUTH_FIELD_CHARS: usize = 128;
@@ -145,6 +148,34 @@ impl TenantSwitchRequest {
     pub fn is_within_bounds(&self) -> bool {
         !self.slug.is_empty() && self.slug.chars().count() <= MAX_AUTH_FIELD_CHARS
     }
+}
+
+/// One tenant the caller belongs to, for tenant pickers.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TenantMembershipDto {
+    pub tenant_id: Uuid,
+    pub slug: String,
+    pub display_name: String,
+    pub kind: String,
+    pub role: TenantRoleDto,
+}
+
+impl From<&factory_core::identity::TenantMembershipInfo> for TenantMembershipDto {
+    fn from(t: &factory_core::identity::TenantMembershipInfo) -> Self {
+        Self {
+            tenant_id: t.tenant_id,
+            slug: t.slug.clone(),
+            display_name: t.display_name.clone(),
+            kind: t.kind.clone(),
+            role: t.role.into(),
+        }
+    }
+}
+
+/// Response of `GET /v1/auth/tenants`: every tenant the caller belongs to.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TenantListResponse {
+    pub tenants: Vec<TenantMembershipDto>,
 }
 
 /// The rotated session. The previous token is revoked.

@@ -13,7 +13,7 @@ use factory_core::ids::{ForgeConnectionId, RepositoryId};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{all_repositories, fmt_ts, render_html, require_csrf};
+use super::common::{TenantSwitcher, tenant_switcher,all_repositories, fmt_ts, render_html, require_csrf};
 use super::work_items::CsrfOnlyForm;
 use crate::WebState;
 use crate::auth::CsrfToken;
@@ -39,6 +39,7 @@ struct AvailableView {
 #[template(path = "repositories.html")]
 struct RepositoriesTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     is_admin: bool,
     connections: Vec<ConnectionView>,
     registered: Vec<RegisteredView>,
@@ -111,6 +112,7 @@ pub async fn list_repositories(
     };
     render_html(&RepositoriesTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin,
         connections,
         registered,

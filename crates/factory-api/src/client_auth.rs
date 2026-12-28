@@ -12,7 +12,7 @@ use crate::client::{
 };
 use crate::dto::{
     DeviceCodeResponse as DeviceCodeWire, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
-    DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse,
+    DeviceTokenResponse, TenantListResponse, TenantSwitchRequest, TenantSwitchResponse,
 };
 use crate::error::ProblemDetails;
 
@@ -162,6 +162,16 @@ impl FactoryClient {
     pub async fn logout(&self) -> Result<(), ClientError> {
         self.request_empty::<()>(Method::POST, "v1/auth/logout", None, None)
             .await
+    }
+
+    /// Lists the tenants the Bearer session's user belongs to, via
+    /// `GET /v1/auth/tenants`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::create_run`].
+    pub async fn list_tenants(&self) -> Result<TenantListResponse, ClientError> {
+        self.get_json("v1/auth/tenants").await
     }
 
     /// Rotates the Bearer session onto another tenant via

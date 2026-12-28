@@ -60,7 +60,8 @@ use crate::dto::{
 };
 use crate::dto::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
-    DeviceTokenResponse, TenantSwitchRequest, TenantSwitchResponse, TokenType,
+    DeviceTokenResponse, TenantListResponse, TenantMembershipDto, TenantSwitchRequest,
+    TenantSwitchResponse, TokenType,
 };
 use crate::error::{PROBLEM_JSON, ProblemDetails};
 
@@ -471,6 +472,8 @@ fn add_retry_after(response: &mut Response, description: &str) {
         DeviceErrorResponse,
         TenantSwitchRequest,
         TenantSwitchResponse,
+        TenantListResponse,
+        TenantMembershipDto,
         TokenType,
         IdentityProviderDto,
         TenantMemberResponse,

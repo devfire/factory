@@ -15,7 +15,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::common::{
-    MAX_UI_EVENTS, SanitizedHtml, fmt_ts, internal_error, render_html, require_csrf,
+    MAX_UI_EVENTS, SanitizedHtml, TenantSwitcher, fmt_ts, internal_error, render_html, require_csrf,
+    tenant_switcher,
 };
 use super::rows::{EventRow, StepRow, TaskRow};
 use super::runs::load_run_events;
@@ -49,6 +50,7 @@ struct ArtifactTemplate {
 #[template(path = "run.html")]
 struct RunTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     line: Pipeline,
     cost_usd: String,
     created: String,
@@ -263,6 +265,7 @@ pub async fn run_detail(
     };
     render_html(&RunTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         line: pipeline,
         cost_usd: run.cost_usd.to_string(),
         created: fmt_ts(run.created_at),

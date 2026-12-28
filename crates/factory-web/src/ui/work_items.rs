@@ -12,7 +12,7 @@ use factory_core::intake::{WorkItem, WorkItemFilter, WorkItemPatch, WorkItemStat
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{fmt_ts, render_html, require_csrf};
+use super::common::{TenantSwitcher, tenant_switcher,fmt_ts, render_html, require_csrf};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -76,6 +76,7 @@ impl From<WorkItem> for WorkItemRowView {
 #[template(path = "work_items.html")]
 struct WorkItemsTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     items: Vec<WorkItemRowView>,
 }
 
@@ -83,6 +84,7 @@ struct WorkItemsTemplate {
 #[template(path = "work_item_detail.html")]
 struct WorkItemDetailTemplate {
     csrf_token: String,
+    tenant_switcher: TenantSwitcher,
     item: WorkItemRowView,
     target_ref: String,
     prompt: String,
@@ -122,6 +124,7 @@ pub async fn list_work_items(
         .collect();
     render_html(&WorkItemsTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         items,
     })
 }
@@ -149,6 +152,7 @@ pub async fn work_item_detail(
     let dispatch_attempts = item.dispatch_attempts;
     render_html(&WorkItemDetailTemplate {
         csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
         item: WorkItemRowView::from(item),
         target_ref,
         prompt,

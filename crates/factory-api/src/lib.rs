@@ -394,6 +394,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(workflow_revisions::get_workflow_revision))
         .routes(routes!(auth_handlers::logout))
         .routes(routes!(auth_handlers::switch_tenant))
+        .routes(routes!(auth_handlers::list_tenants))
         .split_for_parts();
     let (password_router, password_openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(identity_admin::change_password))
