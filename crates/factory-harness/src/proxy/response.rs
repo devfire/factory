@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 
 use super::billing::{RequestEstimate, estimate_tokens};
 use super::provider::Provider;
-use super::usage::{GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating};
+use super::usage::{
+    EstimateChargeGuard, GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating,
+};
 
 /// Cap on response bytes retained (rolling tail) for usage/cost extraction.
 /// Final SSE usage chunks live at the end; streaming is never buffered whole.
@@ -335,6 +337,9 @@ struct ResponsePump {
     finished: bool,
     /// Set for a successful response on a billable route.
     estimate: Option<RequestEstimate>,
+    /// Pre-charged estimate, refunded in `finish` before the real
+    /// usage is charged so the two never stack.
+    estimate_guard: Option<EstimateChargeGuard>,
     relayed_bytes: u64,
     truncation: TruncationState,
 }
@@ -422,6 +427,10 @@ impl ResponsePump {
             return;
         }
         self.finished = true;
+        // Replace the pre-charged estimate with the real usage below.
+        if let Some(guard) = self.estimate_guard.as_mut() {
+            guard.refund();
+        }
         if self.truncation.in_truncated_line() && !self.line.is_empty() {
             self.accumulated.merge(&usage_from_fragment(&self.line));
         }
@@ -493,6 +502,19 @@ impl ResponsePump {
 
 /// Charges a billable response that reported no usage at its estimated cost,
 /// so unknown spend still counts against the budget.
+/// Micro-USD charge for an estimate: the model price (or fallback rate)
+/// applied to the estimated usage after `relayed_bytes` of response.
+pub(crate) fn estimate_charge_micros(
+    provider: Provider,
+    model: Option<&str>,
+    estimate: RequestEstimate,
+    relayed_bytes: u64,
+) -> u64 {
+    let pricing = model.and_then(pricing_for).unwrap_or(FALLBACK_PRICING);
+    let tokens = estimate.unreported_usage(relayed_bytes);
+    price_usage_micros(provider, pricing, &tokens)
+}
+
 pub(crate) fn charge_unreported(
     usage: &GrantUsage,
     provider: Provider,
@@ -500,9 +522,10 @@ pub(crate) fn charge_unreported(
     estimate: RequestEstimate,
     relayed_bytes: u64,
 ) {
-    let pricing = model.and_then(pricing_for).unwrap_or(FALLBACK_PRICING);
-    let tokens = estimate.unreported_usage(relayed_bytes);
-    usage.charge(provider, price_usage_micros(provider, pricing, &tokens));
+    usage.charge(
+        provider,
+        estimate_charge_micros(provider, model, estimate, relayed_bytes),
+    );
     usage.cost_unknown.store(true, Ordering::SeqCst);
 }
 
@@ -512,6 +535,7 @@ pub(crate) fn pump_body(
     provider: Provider,
     model: Option<String>,
     estimate: Option<RequestEstimate>,
+    estimate_guard: Option<EstimateChargeGuard>,
     in_flight: InFlightGuard,
 ) -> Body {
     let initial = ResponsePump {
@@ -525,6 +549,7 @@ pub(crate) fn pump_body(
         accumulated: ResponseUsage::default(),
         finished: false,
         estimate,
+        estimate_guard,
         relayed_bytes: 0,
         truncation: TruncationState::Clean,
     };

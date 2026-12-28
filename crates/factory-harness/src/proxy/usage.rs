@@ -215,6 +215,38 @@ impl GrantUsage {
         }
     }
 
+    /// Reverses a previous [`GrantUsage::charge`]: saturating CAS
+    /// subtraction, never below zero. Used to refund an estimate guard
+    /// when the request certainly never reached the provider, or to
+    /// replace it with the real usage once known.
+    pub(crate) fn refund(&self, provider: Provider, micros: u64) {
+        fn sub(counter: &AtomicU64, delta: u64) {
+            if delta == 0 {
+                return;
+            }
+            let mut current = counter.load(Ordering::SeqCst);
+            loop {
+                let next = current.saturating_sub(delta);
+                if next == current {
+                    return;
+                }
+                match counter.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return,
+                    Err(observed) => current = observed,
+                }
+            }
+        }
+        sub(&self.known_cost_micros, micros);
+        if let Some(counter) = self.known_cost_micros_by_provider.get(provider.idx()) {
+            sub(counter, micros);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> GrantUsageSnapshot {
         let micros = |v: u64| {
             CostUsd::try_from_micros(i64::try_from(v).unwrap_or(i64::MAX)).unwrap_or(CostUsd::ZERO)
@@ -262,5 +294,52 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.usage.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Estimate charged to the grant when a billable request is handed to the
+/// HTTP client, so a request that ends before response headers (client
+/// disconnect, grant revocation, timeout) is still billed: the provider
+/// may have done the work. The response pump refunds it and charges the
+/// real usage on finish; it is refunded early only when the request
+/// certainly never reached the provider (failed connect, error status).
+/// Dropping the guard deliberately keeps the charge.
+pub(crate) struct EstimateChargeGuard {
+    usage: Arc<GrantUsage>,
+    provider: Provider,
+    micros: u64,
+    armed: bool,
+}
+
+impl EstimateChargeGuard {
+    pub(crate) fn charge(usage: &Arc<GrantUsage>, provider: Provider, micros: u64) -> Option<Self> {
+        (micros > 0).then(|| {
+            usage.charge(provider, micros);
+            Self {
+                usage: Arc::clone(usage),
+                provider,
+                micros,
+                armed: true,
+            }
+        })
+    }
+
+    pub(crate) fn refund(&mut self) {
+        if self.armed {
+            self.usage.refund(self.provider, self.micros);
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for EstimateChargeGuard {
+    /// An armed guard dropped without a refund means the charge stands
+    /// as an estimate (the request ended without real usage, possibly
+    /// by the future being aborted before any branch ran): the cost
+    /// must not be treated as authoritative.
+    fn drop(&mut self) {
+        if self.armed {
+            self.usage.cost_unknown.store(true, Ordering::SeqCst);
+        }
     }
 }

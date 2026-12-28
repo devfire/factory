@@ -9,8 +9,9 @@ use super::grant::{ConnectionPermitSlot, Grant, grant_for};
 use super::hosted;
 use super::provider::Provider;
 use super::response::{charge_unreported, pump_body};
+use super::send::{pre_charge_estimate, send_upstream};
 use super::upstream::{build_upstream_target, connection_header_names, is_hop_by_hop_header};
-use super::usage::{InFlightGuard, try_increment_below};
+use super::usage::{EstimateChargeGuard, InFlightGuard, try_increment_below};
 
 /// Maximum LLM request body the proxy buffers to inspect the `model` field.
 /// Deliberate hard cap: LLM contexts can be a few MiB, not tens of MiB.
@@ -213,36 +214,20 @@ pub(crate) async fn process_request(
     let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method");
     };
-    // In-flight cancellation: dropping the TokenGuard (task end, cancel, or
-    // deadline) aborts the upstream send immediately.
-    let send_fut = state
+    // Charge the estimate as the request is handed to the HTTP client:
+    // once sent, the provider may bill even if this ends before headers
+    // (disconnect, revocation, timeout). The pump replaces it with the
+    // real usage; it is refunded only on a failed connect / error status.
+    let mut estimate_guard =
+        pre_charge_estimate(&grant, provider, request_model.as_deref(), estimate);
+    let request = state
         .client
         .request(method, url)
         .headers(upstream_headers)
-        .body(body_bytes)
-        .send();
-    let upstream = tokio::select! {
-        () = grant.usage.cancel.cancelled() => {
-            return error_response(
-                StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_GATEWAY),
-                "request cancelled",
-            );
-        }
-        sent = send_fut => match sent {
-            Ok(r) => r,
-            Err(err) => {
-                // Sanitized: never echo upstream URLs/headers (which could
-                // carry credentials or internal endpoints) to the sandbox.
-                tracing::warn!(
-                    provider = provider.segment(),
-                    task = %grant.task_label,
-                    is_timeout = err.is_timeout(),
-                    is_connect = err.is_connect(),
-                    "credential proxy upstream request failed"
-                );
-                return error_response(StatusCode::BAD_GATEWAY, "upstream request failed");
-            }
-        },
+        .body(body_bytes);
+    let upstream = match send_upstream(&grant, provider, request, &mut estimate_guard).await {
+        Ok(upstream) => upstream,
+        Err(err_resp) => return err_resp,
     };
 
     build_upstream_response(
@@ -251,6 +236,7 @@ pub(crate) async fn process_request(
         provider,
         request_model,
         estimate,
+        estimate_guard,
         in_flight,
     )
 }
@@ -261,11 +247,18 @@ fn build_upstream_response(
     provider: Provider,
     request_model: Option<String>,
     estimate: Option<RequestEstimate>,
+    mut estimate_guard: Option<EstimateChargeGuard>,
     in_flight: InFlightGuard,
 ) -> Response<Body> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    // Providers bill successful generations only.
+    // Providers bill successful generations only. An error status
+    // certainly was not billed, so refund the pre-charged estimate.
+    if !status.is_success()
+        && let Some(guard) = estimate_guard.as_mut()
+    {
+        guard.refund();
+    }
     let estimate = estimate.filter(|_| status.is_success());
     // Fail closed on a non-identity Content-Encoding (including non-UTF-8
     // header values) despite requesting identity: relaying compressed bytes
@@ -284,6 +277,11 @@ fn build_upstream_response(
             })
         });
     if non_identity_encoding {
+        // Refund first: the charge below is the same estimate, so the
+        // two must not stack.
+        if let Some(guard) = estimate_guard.as_mut() {
+            guard.refund();
+        }
         if let Some(estimate) = estimate {
             charge_unreported(
                 &grant.usage,
@@ -324,6 +322,7 @@ fn build_upstream_response(
             provider,
             request_model,
             estimate,
+            estimate_guard,
             in_flight,
         ))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "failed to build response"))

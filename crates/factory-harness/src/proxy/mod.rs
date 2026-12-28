@@ -52,6 +52,7 @@ mod mcp_relay;
 pub(crate) mod mcp_sse;
 mod provider;
 mod response;
+mod send;
 mod server;
 mod upstream;
 mod usage;

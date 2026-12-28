@@ -592,3 +592,48 @@ fn models_yml_points_providers_at_proxy_with_token_only() {
     assert!(yml.contains("apiKey: factory-proxy.tok"));
     assert!(!yml.contains(REAL_KEY));
 }
+
+#[tokio::test]
+async fn request_cancelled_before_headers_still_charges_estimate() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{}")
+                .set_delay(Duration::from_secs(30)),
+        )
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let socket_path = socket.path().to_path_buf();
+    let call = tokio::spawn(async move {
+        socket_request(
+            &socket_path,
+            "POST",
+            "/openai/v1/chat/completions",
+            r#"{"model":"gpt-5.2","messages":[],"max_tokens":100000}"#,
+            &[],
+        )
+        .await
+    });
+    // Wait until the request reached the upstream (the estimate is
+    // charged before the send), then revoke the grant mid-flight.
+    for _ in 0..200 {
+        if !upstream
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let usage = guard.revoke();
+    let _result = call.await;
+    let snap = usage.snapshot();
+    // 100k output tokens @ $14/MTok, plus the input estimate.
+    assert!(snap.known_cost_usd.as_micros() >= 1_400_000, "{snap:?}");
+    assert!(!snap.cost_authoritative, "{snap:?}");
+}
