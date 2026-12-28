@@ -92,7 +92,7 @@ pub async fn resolve_next_action(
                 target_state,
                 &input.output_json,
                 input.pending_artifacts,
-            ),
+            )?, 
             use_output_revision: input.use_output_revision,
         }),
     }
@@ -174,12 +174,20 @@ pub fn matching_catch_target<'a>(task_state: &'a TaskState, error_code: &str) ->
 }
 
 /// Builds a compact, bounded `input_json` for the target state, excluding raw
-/// `stdout` and full agent-message envelopes.
+/// `stdout`. Choice and Pass targets receive the complete bounded input, so a
+/// field needed by a later Choice is not lost at this hop. Returns an error
+/// when a field referenced by a Choice had to be dropped for exceeding the
+/// per-field byte limit, rather than silently taking the Choice default.
+///
+/// # Errors
+///
+/// Returns `StoreError::InvalidTransition` when a Choice-referenced field
+/// present in `source` exceeds [`MAX_TRANSITION_FIELD_BYTES`].
 fn build_transition_input(
     target_state: &StateDef,
     source: &serde_json::Value,
     pending_artifacts: &[NewArtifact],
-) -> serde_json::Value {
+) -> Result<serde_json::Value, StoreError> {
     let mut out = serde_json::Map::new();
 
     if let Some(src) = source.as_object() {
@@ -200,20 +208,34 @@ fn build_transition_input(
 
     if let Some(src) = source.as_object() {
         match target_state {
-            StateDef::Choice(choice) => {
-                copy_bounded_field(src, "exit_code", &mut out);
-                copy_bounded_field(src, "structured_output", &mut out);
-                for key in collect_choice_root_fields(choice) {
-                    if !out.contains_key(key)
-                        && key != "stdout"
-                        && key != "structured_output"
-                        && key != "visit_index"
-                    {
+            StateDef::Choice(_) | StateDef::Pass(_) => {
+                // Forward every bounded field except those handled above or
+                // deliberately excluded, so downstream states can read fields
+                // this state does not need.
+                for key in src.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "stdout" | "visit_index" | "message" | "artifacts"
+                    ) {
                         copy_bounded_field(src, key, &mut out);
                     }
                 }
+                if let StateDef::Choice(choice) = target_state {
+                    for key in collect_choice_root_fields(choice) {
+                        if src.contains_key(key)
+                            && !out.contains_key(key)
+                            && !matches!(key, "stdout" | "visit_index")
+                        {
+                            return Err(StoreError::InvalidTransition {
+                                reason: format!(
+                                    "field `{key}` exceeds the {MAX_TRANSITION_FIELD_BYTES} byte transition limit"
+                                ),
+                            });
+                        }
+                    }
+                }
             }
-            StateDef::Pass(_) | StateDef::Succeed(_) => {
+            StateDef::Succeed(_) => {
                 copy_bounded_field(src, "exit_code", &mut out);
                 copy_bounded_field(src, "structured_output", &mut out);
             }
@@ -221,7 +243,7 @@ fn build_transition_input(
         }
     }
 
-    serde_json::Value::Object(out)
+    Ok(serde_json::Value::Object(out))
 }
 
 fn copy_bounded_field(
@@ -231,31 +253,10 @@ fn copy_bounded_field(
 ) {
     if let Some(val) = src.get(key)
         && !val.is_null()
-        && !is_agent_envelope(val)
         && fits_byte_limit(val, MAX_TRANSITION_FIELD_BYTES)
     {
         out.insert(key.to_owned(), val.clone());
     }
-}
-
-fn is_agent_envelope(value: &serde_json::Value) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    if obj.get("messages").is_some_and(serde_json::Value::is_array) {
-        return true;
-    }
-    matches!(
-        obj.get("type").and_then(serde_json::Value::as_str),
-        Some(
-            "agent_end"
-                | "turn_end"
-                | "message_start"
-                | "message_update"
-                | "message_end"
-                | "tool_execution_update"
-        )
-    )
 }
 
 fn artifact_refs_value(pending_artifacts: &[NewArtifact]) -> Option<serde_json::Value> {
@@ -499,6 +500,110 @@ mod tests {
         assert_eq!(
             factory_dsl::eval_choice("Decide", choice, &eval_ctx).unwrap(),
             "ApprovePlan"
+        );
+    }
+
+    #[tokio::test]
+    async fn pass_choice_choice_forwards_fields_and_keeps_messages_answer() {
+        let yaml = "version: \"1\"\nname: fwd\nstart_at: Seed\nstates:\n  Seed:\n    type: pass\n    result:\n      mode: a\n      target: b\n    next: ChooseMode\n  ChooseMode:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.mode\n            value: a\n        next: ChooseTarget\n    default: Done\n  ChooseTarget:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.target\n            value: b\n        next: Done\n    default: Failed\n  Done:\n    type: succeed\n  Failed:\n    type: fail\n    error_code: NoTarget\n    cause: target missing\n";
+        let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
+        let claimed = test_claimed_task(Utc::now());
+        let artifacts = EmptyArtifacts;
+
+        // Pass result -> ChooseMode: `target` survives even though ChooseMode
+        // only reads `mode`.
+        let first = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                next_target: Some("ChooseMode"),
+                end: false,
+                output_json: serde_json::json!({"mode": "a", "target": "b"}),
+                use_output_revision: false,
+                pending_artifacts: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let NextRunAction::ScheduleTask {
+            input_json: mode_input,
+            ..
+        } = first
+        else {
+            panic!("expected ScheduleTask for ChooseMode");
+        };
+        assert_eq!(mode_input["target"], "b");
+
+        // ChooseMode -> ChooseTarget: the second Choice reaches its branch.
+        let second = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                next_target: Some("ChooseTarget"),
+                end: false,
+                output_json: mode_input,
+                use_output_revision: false,
+                pending_artifacts: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let NextRunAction::ScheduleTask {
+            input_json: target_input,
+            ..
+        } = second
+        else {
+            panic!("expected ScheduleTask for ChooseTarget");
+        };
+        let StateDef::Choice(choice) = workflow.states.get("ChooseTarget").unwrap() else {
+            panic!("ChooseTarget must be a Choice state");
+        };
+        assert_eq!(
+            factory_dsl::eval_choice("ChooseTarget", choice, &target_input).unwrap(),
+            "Done"
+        );
+
+        // An answer containing `messages` is not discarded as an envelope.
+        let with_messages = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                next_target: Some("ChooseMode"),
+                end: false,
+                output_json: serde_json::json!({
+                    "mode": "a",
+                    "target": "b",
+                    "structured_output": {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "verdict": "ok"
+                    }
+                }),
+                use_output_revision: false,
+                pending_artifacts: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let NextRunAction::ScheduleTask {
+            input_json: msg_input,
+            ..
+        } = with_messages
+        else {
+            panic!("expected ScheduleTask for ChooseMode");
+        };
+        assert_eq!(
+            msg_input.pointer("/structured_output/messages/0/content"),
+            Some(&serde_json::json!("hi"))
+        );
+        let StateDef::Choice(mode_choice) = workflow.states.get("ChooseMode").unwrap() else {
+            panic!("ChooseMode must be a Choice state");
+        };
+        assert_eq!(
+            factory_dsl::eval_choice("ChooseMode", mode_choice, &msg_input).unwrap(),
+            "ChooseTarget"
         );
     }
 }
