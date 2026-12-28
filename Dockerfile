@@ -36,6 +36,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 
 # ---- Runtime ---------------------------------------------------------------
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+# openssh-client is present so ssh:// and git@host:path repository URLs can
+# be cloned and pushed. Operators using SSH repositories mount their deploy
+# key at /home/factory/.ssh/id_ed25519 and known_hosts at
+# /home/factory/.ssh/known_hosts (read-only); host-key checking stays on.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bubblewrap git ca-certificates curl jq ripgrep python3 build-essential pkg-config \
     && rm -rf /var/lib/apt/lists/* \
