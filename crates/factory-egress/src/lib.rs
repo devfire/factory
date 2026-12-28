@@ -29,9 +29,6 @@ pub struct PinnedEgressResolver {
     scope: AddressScope,
     #[cfg(any(test, feature = "test-support"))]
     overrides: Option<SharedOverrides>,
-    #[cfg(not(any(test, feature = "test-support")))]
-    #[allow(dead_code)] // cfg-symmetry placeholder; read only under test-support
-    overrides: Option<std::convert::Infallible>,
 }
 
 impl PinnedEgressResolver {
