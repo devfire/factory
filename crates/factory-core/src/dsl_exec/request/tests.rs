@@ -158,3 +158,54 @@ fn publish_ref_is_scoped_to_the_attempt() {
     claimed.lease_epoch = claimed.lease_epoch.next();
     assert_ne!(first, task_publish_ref(&claimed, true));
 }
+
+#[tokio::test]
+async fn merged_environment_over_the_cap_is_refused_before_launch() {
+    let (mut claimed, _, artifact) = fixture();
+    let artifacts = FakeArtifacts { artifact };
+    for i in 0..40 {
+        claimed
+            .run
+            .environment
+            .insert(format!("REPO_{i}"), "x".to_owned());
+    }
+    let mut env = std::collections::BTreeMap::new();
+    for i in 0..40 {
+        env.insert(format!("STEP_{i}"), "x".to_owned());
+    }
+    let action = CommandAction {
+        argv: vec!["true".to_owned()],
+        env,
+        workspace: WorkspaceAccess::ReadOnly,
+        network: NetworkPolicy::Disabled,
+        max_output_bytes: None,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        publish_revision: false,
+    };
+    let Err(err) = prepare_command_action(&artifacts, &claimed, Some(1024), &action).await
+    else {
+        panic!("merged environment over the cap must be refused");
+    };
+    assert!(
+        matches!(
+            err,
+            StoreError::Domain(DomainError::InvalidWorkflow { .. })
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn change_request_body_is_not_truncated_below_the_validated_cap() {
+    let (claimed, _, _) = fixture();
+    let body = "x".repeat(MAX_TEXT_LEN);
+    let action = GitPublishAction {
+        network: NetworkPolicy::Enabled,
+        change_request_base: Some("main".to_owned()),
+        change_request_title: Some("t".to_owned()),
+        change_request_body: Some(body.clone()),
+    };
+    let prepared = prepare_git_publish_action(&claimed, &action).unwrap();
+    assert_eq!(prepared.change_request.unwrap().body(), body);
+}

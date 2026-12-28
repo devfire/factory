@@ -1,7 +1,7 @@
 use crate::ast::{
     ChoiceCondition, ChoiceState, CommandAction, FACTORY_MAX_OUTPUT_BYTES, GitPublishAction,
     NetworkPolicy, OmpYoloAction, OutputByteLimit, PassState, SUPPORTED_VERSION, StateDef,
-    TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
+    TaskAction, TaskState, WaitForApprovalState, WorkflowDef, WorkspaceAccess,
 };
 use crate::error::DslError;
 use crate::mcp::{MAX_MCP_ALLOWED_TOOLS, McpServerRef};
@@ -205,6 +205,7 @@ fn validate_inner(def: &WorkflowDef, require_output_limits: bool) -> Result<(), 
         validate_state_name(name, &mut issues);
         validate_state(name, state, def, &mut issues);
     }
+    validate_artifact_wiring(def, &mut issues);
 
     if def.states.contains_key(&def.start_at) {
         validate_graph_reachability(def, &mut issues);
@@ -524,12 +525,24 @@ fn validate_omp_yolo_action(name: &str, action: &OmpYoloAction, issues: &mut Vec
         skills,
         mcp_servers,
         network,
+        workspace,
+        publish_revision,
         output_schema,
         inputs,
         outputs,
         ..
     } = action;
     validate_task_mcp_servers(name, mcp_servers, *network, issues);
+    if *network == NetworkPolicy::Disabled {
+        issues.push(format!(
+            "state `{name}`: omp_yolo requires network: enabled (the model is unreachable with network: disabled)"
+        ));
+    }
+    if *publish_revision && *workspace == WorkspaceAccess::ReadOnly {
+        issues.push(format!(
+            "state `{name}`: publish_revision: true requires workspace: writable_worktree (a read-only workspace has nothing to publish)"
+        ));
+    }
     validate_text(name, "omp_yolo.prompt", prompt, issues);
     validate_text(name, "omp_yolo.model", model, issues);
     if explicit_model_provider(model).is_none() {
@@ -560,6 +573,8 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
         TaskAction::Command(CommandAction {
             argv,
             env,
+            workspace,
+            publish_revision,
             inputs,
             outputs,
             ..
@@ -575,6 +590,11 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
                         "state `{name}`: command.argv entries must be NUL-free"
                     ));
                 }
+            }
+            if *publish_revision && *workspace == WorkspaceAccess::ReadOnly {
+                issues.push(format!(
+                    "state `{name}`: publish_revision: true requires workspace: writable_worktree (a read-only workspace has nothing to publish)"
+                ));
             }
             crate::env::validate_command_env(name, env, issues);
             validate_artifact_paths(name, "inputs", inputs, issues);
@@ -615,6 +635,20 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
             {
                 issues.push(format!(
                     "state `{name}`: git_publish change_request_body must be non-empty, <= 16384 bytes, and free of NUL/control characters"
+                ));
+            }
+            if let Some(title) = change_request_title
+                && !has_literal_text(title)
+            {
+                issues.push(format!(
+                    "state `{name}`: git_publish change_request_title is made only of `{{{{work_item.*}}}}` placeholders and renders empty without a work item"
+                ));
+            }
+            if let Some(body) = change_request_body
+                && !has_literal_text(body)
+            {
+                issues.push(format!(
+                    "state `{name}`: git_publish change_request_body is made only of `{{{{work_item.*}}}}` placeholders and renders empty without a work item"
                 ));
             }
         }
@@ -658,6 +692,91 @@ fn validate_artifact_paths(
     }
     for path in paths {
         validate_relative_artifact_path(state_name, field, path, issues);
+    }
+}
+
+/// Whether `text` has any literal content once the `{{work_item.*}}`
+/// placeholders are removed. A text made only of placeholders renders
+/// empty on runs without a work item, so it can only fail at publish time.
+fn has_literal_text(text: &str) -> bool {
+    let stripped = text
+        .replace("{{work_item.title}}", "")
+        .replace("{{work_item.url}}", "")
+        .replace("{{work_item.issue_number}}", "")
+        .replace("{{work_item.close_keyword}}", "");
+    !stripped.trim().is_empty()
+}
+
+/// Cross-checks artifact wiring: every `inputs` entry and every
+/// `wait_for_approval.plan_artifact` must be produced by some state
+/// (`outputs` or a catch `failure_artifact`), and a task with
+/// `require_approval_binding: true` must be the `on_approve` target of
+/// some approval gate (the only path that carries the binding).
+fn validate_artifact_wiring(def: &WorkflowDef, issues: &mut Vec<String>) {
+    let mut produced = BTreeSet::new();
+    let mut approved_targets = BTreeSet::new();
+    for state in def.states.values() {
+        match state {
+            StateDef::Task(task) => {
+                let outputs: &[String] = match &task.action {
+                    TaskAction::OmpYolo(action) => &action.outputs,
+                    TaskAction::Command(action) => &action.outputs,
+                    TaskAction::GitPublish(_) => &[],
+                };
+                produced.extend(outputs.iter().map(String::as_str));
+                for rule in &task.catch {
+                    if let Some(path) = &rule.failure_artifact {
+                        produced.insert(path.as_str());
+                    }
+                }
+            }
+            StateDef::WaitForApproval(wait) => {
+                approved_targets.insert(wait.on_approve.as_str());
+            }
+            StateDef::Choice(_) | StateDef::Pass(_) | StateDef::Succeed(_) | StateDef::Fail(_) => {}
+        }
+    }
+    for (name, state) in &def.states {
+        match state {
+            StateDef::Task(task) => {
+                let inputs: &[String] = match &task.action {
+                    TaskAction::OmpYolo(action) => &action.inputs,
+                    TaskAction::Command(action) => &action.inputs,
+                    TaskAction::GitPublish(_) => &[],
+                };
+                for path in inputs {
+                    if is_valid_relative_artifact_path(path)
+                        && !produced.contains(path.as_str())
+                    {
+                        issues.push(format!(
+                            "state `{name}`: `inputs` entry `{path}` is never produced by any state's `outputs` or catch `failure_artifact`"
+                        ));
+                    }
+                }
+                if let TaskAction::OmpYolo(action) = &task.action
+                    && action.require_approval_binding
+                    && !approved_targets.contains(name.as_str())
+                {
+                    issues.push(format!(
+                        "state `{name}`: `require_approval_binding: true` needs an approval gate whose `on_approve` targets this state (no other path carries the binding)"
+                    ));
+                }
+            }
+            StateDef::WaitForApproval(wait)
+                if is_valid_relative_artifact_path(&wait.plan_artifact)
+                    && !produced.contains(wait.plan_artifact.as_str()) =>
+            {
+                issues.push(format!(
+                    "state `{name}`: `plan_artifact` `{}` is never produced by any state's `outputs` or catch `failure_artifact`",
+                    wait.plan_artifact
+                ));
+            }
+            StateDef::WaitForApproval(_)
+            | StateDef::Choice(_)
+            | StateDef::Pass(_)
+            | StateDef::Succeed(_)
+            | StateDef::Fail(_) => {}
+        }
     }
 }
 

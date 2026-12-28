@@ -7,8 +7,8 @@ use crate::model::{
 };
 use crate::ports::{ArtifactStore, RunQueryStore};
 use factory_dsl::{
-    CommandAction, FACTORY_MAX_OUTPUT_BYTES, GitPublishAction, NetworkPolicy, OmpYoloAction,
-    TaskAction, TaskState, WorkspaceAccess,
+    CommandAction, FACTORY_MAX_OUTPUT_BYTES, GitPublishAction, MAX_ENV_VARS, MAX_TEXT_LEN,
+    NetworkPolicy, OmpYoloAction, TaskAction, TaskState, WorkspaceAccess,
 };
 use std::time::Duration;
 
@@ -244,6 +244,18 @@ async fn prepare_command_action(
     let mut input_files = Vec::new();
     load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
     let merged_env = super::review_context::resolve_command_env(action, &claimed.run);
+    // The repository environment is snapshotted at run creation and the
+    // step env is capped at MAX_ENV_VARS each, but the sandbox applies
+    // the same cap to the merged map; refuse here, before the harness
+    // launch, instead of failing opaquely inside it.
+    if merged_env.len() > MAX_ENV_VARS {
+        return Err(StoreError::Domain(DomainError::InvalidWorkflow {
+            reason: format!(
+                "state `{}`: merged environment has {} entries (maximum {MAX_ENV_VARS})",
+                claimed.task.state_name, merged_env.len()
+            ),
+        }));
+    }
     let resolved_argv = super::review_context::resolve_command_argv(action, &claimed.run)
         .ok_or_else(|| {
             StoreError::Domain(DomainError::InvalidWorkflow {
@@ -301,7 +313,7 @@ fn prepare_git_publish_action(
             );
             let rendered_body = crate::intake::truncate_utf8_bytes(
                 &render_work_item_placeholders(body, claimed.run.origin.as_ref()),
-                16_000,
+                MAX_TEXT_LEN,
             )
             .to_owned();
             Some(

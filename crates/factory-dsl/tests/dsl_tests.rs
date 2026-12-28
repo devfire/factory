@@ -774,3 +774,129 @@ states:
     assert!(msg.contains("$.stdout"), "{msg}");
     assert!(msg.contains("exit_code"), "{msg}");
 }
+
+#[test]
+fn git_publish_with_placeholder_only_title_is_rejected() {
+    let yaml = r#"
+version: "1"
+name: placeholder-title
+start_at: Publish
+states:
+  Publish:
+    type: task
+    action:
+      kind: git_publish
+      change_request_base: main
+      change_request_title: "{{work_item.title}}"
+      change_request_body: "Body"
+    end: true
+"#;
+    let err = parse_and_validate(yaml).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("placeholder"), "{msg}");
+}
+
+#[test]
+fn artifact_wiring_is_checked_against_outputs() {
+    let ghost_input = r#"
+version: "1"
+name: ghost-input
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      outputs: ["a.md"]
+    next: B
+  B:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      inputs: ["ghost.md"]
+    end: true
+"#;
+    let msg = parse_and_validate(ghost_input).unwrap_err().to_string();
+    assert!(msg.contains("never produced"), "{msg}");
+
+    let ghost_plan = r#"
+version: "1"
+name: ghost-plan
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+    next: Gate
+  Gate:
+    type: wait_for_approval
+    prompt: "ok?"
+    plan_artifact: "ghost.md"
+    on_approve: Done
+    on_reject: Done
+  Done:
+    type: succeed
+"#;
+    let msg = parse_and_validate(ghost_plan).unwrap_err().to_string();
+    assert!(msg.contains("plan_artifact"), "{msg}");
+    assert!(msg.contains("never produced"), "{msg}");
+
+    let unbound = r#"
+version: "1"
+name: unbound
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: p
+      require_approval_binding: true
+    end: true
+"#;
+    let msg = parse_and_validate(unbound).unwrap_err().to_string();
+    assert!(msg.contains("require_approval_binding"), "{msg}");
+}
+
+#[test]
+fn omp_yolo_with_network_disabled_is_rejected() {
+    let yaml = r#"
+version: "1"
+name: offline-model
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: p
+      network: disabled
+    end: true
+"#;
+    let msg = parse_and_validate(yaml).unwrap_err().to_string();
+    assert!(msg.contains("network: enabled"), "{msg}");
+}
+
+#[test]
+fn publish_revision_on_a_read_only_workspace_is_rejected() {
+    for action in [
+        "kind: command\n      argv: [\"true\"]\n      workspace: read_only\n      publish_revision: true",
+        "kind: omp_yolo\n      model: anthropic/claude-sonnet-4-5\n      prompt: p\n      publish_revision: true",
+    ] {
+        let yaml = format!(
+            "version: \"1\"\nname: ro-publish\ndefault_max_output_bytes: 1024\nstart_at: A\nstates:\n  A:\n    type: task\n    action:\n      {action}\n    end: true\n"
+        );
+        let msg = parse_and_validate(&yaml).unwrap_err().to_string();
+        assert!(msg.contains("writable_worktree"), "{msg}");
+    }
+}

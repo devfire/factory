@@ -59,6 +59,7 @@ states:
       kind: command
       argv: ["echo", "hi"]
       network: enabled
+      outputs: ["custom.md"]
     retry:
       - error_equals: ["HarnessError"]
         max_attempts: 5

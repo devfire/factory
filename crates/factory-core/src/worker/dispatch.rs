@@ -163,6 +163,7 @@ async fn execute_pass_state(
         deps.artifacts.as_ref(),
         claimed,
         dsl_exec::NextTransitionInput {
+            now: deps.clock.now(),
             next_target: pass.next.as_deref(),
             end: pass.end,
             output_json: output_json.clone(),
@@ -224,6 +225,7 @@ async fn execute_choice_state(
                 deps.artifacts.as_ref(),
                 claimed,
                 dsl_exec::NextTransitionInput {
+                    now: deps.clock.now(),
                     next_target: Some(&target),
                     end: false,
                     output_json: claimed.task.input_json.clone(),
@@ -285,6 +287,7 @@ async fn execute_wait_for_approval_state(
     let next = match dsl_exec::build_wait_for_approval_action(
         deps.artifacts.as_ref(),
         claimed,
+        deps.clock.now(),
         claimed.task.state_name.clone(),
         wait,
         &[],

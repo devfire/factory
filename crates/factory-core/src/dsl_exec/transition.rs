@@ -1,4 +1,5 @@
 use super::choice_fields::restore_choice_fields;
+use chrono::{DateTime, Utc};
 use crate::error::StoreError;
 use crate::identity::AuthContext;
 use crate::ids::{ArtifactId, RelativeArtifactPath, Sha256Hex, StateName};
@@ -28,6 +29,7 @@ const METADATA_KEYS: &[&str] = &[
 
 /// Transition target parameters passed into [`resolve_next_action`].
 pub struct NextTransitionInput<'a> {
+    pub now: DateTime<Utc>,
     pub next_target: Option<&'a str>,
     pub end: bool,
     pub output_json: serde_json::Value,
@@ -75,6 +77,7 @@ pub async fn resolve_next_action(
             build_wait_for_approval_action(
                 artifacts,
                 claimed,
+                input.now,
                 StateName::parse(target_name)?,
                 wait,
                 input.pending_artifacts,
@@ -108,6 +111,7 @@ pub async fn resolve_next_action(
 pub async fn build_wait_for_approval_action(
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
+    now: DateTime<Utc>,
     state_name: StateName,
     wait: &WaitForApprovalState,
     pending_artifacts: &[NewArtifact],
@@ -127,11 +131,20 @@ pub async fn build_wait_for_approval_action(
         base_commit_sha: claimed.run.base_commit_sha.clone(),
         workflow_sha256: claimed.run.workflow_sha256.clone(),
     };
+    // An approval timeout past the run's wall-clock deadline would be
+    // silently cut short (the run ends first), so clamp it to the time
+    // actually remaining; expires_at then matches what the operator sees.
+    let remaining = claimed
+        .run
+        .wall_clock_deadline_at
+        .signed_duration_since(now)
+        .to_std()
+        .unwrap_or_default();
     Ok(NextRunAction::WaitForApproval {
         state_name,
         binding,
         prompt: wait.prompt.clone(),
-        timeout: Duration::from_secs(wait.timeout_secs),
+        timeout: Duration::from_secs(wait.timeout_secs).min(remaining),
         use_output_revision,
     })
 }
@@ -368,6 +381,7 @@ mod tests {
             &artifacts,
             &claimed,
             NextTransitionInput {
+                now: Utc::now(),
                 next_target: Some("Verify"),
                 end: false,
                 output_json: implement_output,
@@ -419,6 +433,7 @@ mod tests {
             &artifacts,
             &claimed,
             NextTransitionInput {
+                now: Utc::now(),
                 next_target: Some("Decide"),
                 end: false,
                 output_json: review_output,
@@ -467,6 +482,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_timeout_is_clamped_to_the_remaining_wall_clock() {
+        let now = Utc::now();
+        let mut claimed = test_claimed_task(now);
+        claimed.run.wall_clock_deadline_at = now + chrono::Duration::seconds(3600);
+        let plan = NewArtifact::new(
+            RelativeArtifactPath::parse("plan.md").unwrap(),
+            "text/markdown",
+            b"plan".to_vec(),
+        )
+        .unwrap();
+        let wait = WaitForApprovalState {
+            prompt: "ok?".to_owned(),
+            plan_artifact: "plan.md".to_owned(),
+            timeout_secs: 86_400,
+            on_approve: "Next".to_owned(),
+            on_reject: "Next".to_owned(),
+        };
+        let action = build_wait_for_approval_action(
+            &EmptyArtifacts,
+            &claimed,
+            now,
+            StateName::parse("Gate").unwrap(),
+            &wait,
+            &[plan],
+            false,
+        )
+        .await
+        .unwrap();
+        let NextRunAction::WaitForApproval { timeout, .. } = action else {
+            panic!("expected WaitForApproval");
+        };
+        assert_eq!(timeout, Duration::from_secs(3600));
+    }
+
+    #[tokio::test]
     async fn pass_choice_choice_forwards_fields_and_keeps_messages_answer() {
         let yaml = "version: \"1\"\nname: fwd\nstart_at: Seed\nstates:\n  Seed:\n    type: pass\n    result:\n      mode: a\n      target: b\n    next: ChooseMode\n  ChooseMode:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.mode\n            value: a\n        next: ChooseTarget\n    default: Done\n  ChooseTarget:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.target\n            value: b\n        next: Done\n    default: Failed\n  Done:\n    type: succeed\n  Failed:\n    type: fail\n    error_code: NoTarget\n    cause: target missing\n";
         let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
@@ -480,6 +530,7 @@ mod tests {
             &artifacts,
             &claimed,
             NextTransitionInput {
+                now: Utc::now(),
                 next_target: Some("ChooseMode"),
                 end: false,
                 output_json: serde_json::json!({"mode": "a", "target": "b"}),
@@ -504,6 +555,7 @@ mod tests {
             &artifacts,
             &claimed,
             NextTransitionInput {
+                now: Utc::now(),
                 next_target: Some("ChooseTarget"),
                 end: false,
                 output_json: mode_input,
@@ -534,6 +586,7 @@ mod tests {
             &artifacts,
             &claimed,
             NextTransitionInput {
+                now: Utc::now(),
                 next_target: Some("ChooseMode"),
                 end: false,
                 output_json: serde_json::json!({
@@ -602,6 +655,7 @@ mod tests {
             &artifacts,
             &claimed,
             NextTransitionInput {
+                now: Utc::now(),
                 next_target: Some("Decide"),
                 end: false,
                 output_json: review_output,

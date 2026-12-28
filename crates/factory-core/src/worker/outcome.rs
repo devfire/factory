@@ -267,6 +267,7 @@ pub(super) async fn handle_task_outcome(
         deps.artifacts.as_ref(),
         claimed,
         dsl_exec::NextTransitionInput {
+            now: ctx.now,
             next_target: ctx.task_state.next.as_deref(),
             end: ctx.task_state.end,
             output_json: output_json.clone(),
@@ -349,6 +350,7 @@ pub(super) async fn transition_to_catch(
         deps.artifacts.as_ref(),
         claimed,
         dsl_exec::NextTransitionInput {
+            now: ctx.now,
             next_target: Some(catch.target),
             end: false,
             output_json: payload.clone(),

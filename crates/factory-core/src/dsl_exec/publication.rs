@@ -135,7 +135,6 @@ mod tests {
         for action in [
             "{kind: command}",
             "{kind: command, workspace: writable_worktree}",
-            "{kind: command, workspace: read_only, publish_revision: true}",
         ] {
             check_bare_url_publication(&workflow(action), "https://github.com/a/b").unwrap();
         }
