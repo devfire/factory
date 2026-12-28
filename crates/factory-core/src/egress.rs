@@ -166,15 +166,22 @@ pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
 }
 
 fn is_blocked_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     ip.is_loopback()
         || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_multicast()
         || ip.is_broadcast()
         || ip.is_documentation()
+        // Cloud metadata endpoints that look public/private:
+        // Alibaba Cloud 100.100.100.200 (CGNAT), Azure 168.63.129.16.
+        || ip == Ipv4Addr::new(100, 100, 100, 200)
+        || ip == Ipv4Addr::new(168, 63, 129, 16)
         || a == 0
-        || (a == 192 && b == 0)
+        // Only 192.0.0.0/24 (IETF protocol assignments) is special-purpose;
+        // the rest of 192.0.0.0/16 is ordinary public space. 192.0.2.0/24
+        // (TEST-NET-1) is already covered by is_documentation().
+        || (a == 192 && b == 0 && c == 0)
         || (a == 198 && (18..=19).contains(&b))
         || a >= 240
 }
@@ -201,6 +208,12 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
         || (seg[0] == 0x2001 && seg[1] == 0x0002)
         || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+        // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765): translation prefix,
+        // never dialed directly; embedded v4 metadata is not decoded by
+        // to_ipv4_mapped, so block the whole prefix like 64:ff9b::/96.
+        || (seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0)
+        // AWS IMDS over IPv6 (ULA, otherwise PrivateAllowed-eligible).
+        || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
         || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
         || seg[0] == 0x2002
         || (seg[0] == 0x2001 && seg[1] == 0)
@@ -323,7 +336,13 @@ pub mod test_support {
         "0.0.0.0",
         "0.1.2.3",
         "169.254.169.254",
+        "192.0.0.8",
         "192.0.2.1",
+        "100.100.100.200",
+        "168.63.129.16",
+        "fd00:ec2::254",
+        "::ffff:0:8.8.8.8",
+        "::ffff:100.100.100.200",
         "198.51.100.1",
         "203.0.113.1",
         "198.18.0.1",
@@ -365,6 +384,7 @@ pub mod test_support {
     /// Dialed in every scope.
     pub const PUBLIC_IPS: &[&str] = &[
         "8.8.8.8",
+        "192.0.78.22",
         "1.1.1.1",
         "93.184.216.34",
         "172.32.0.1",
