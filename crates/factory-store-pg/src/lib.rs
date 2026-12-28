@@ -51,6 +51,7 @@ use factory_core::ports::{
 use sqlx::PgPool;
 
 use crate::db::map_sqlx_err;
+use crate::retry::retry_on_deadlock;
 pub use crate::events::{ListenerLiveness, PG_EVENTS_CHANNEL, PgEventBus};
 
 /// PostgreSQL-backed implementation of the run ports and `ArtifactStore`.
@@ -338,8 +339,13 @@ impl RunWorkerStore for PgStore {
         llm_debits: &[(uuid::Uuid, CostUsd)],
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.record_attempt_spend_impl(attempt_id, cost_usd, llm_debits, now)
-            .await
+        // The debit is one-shot (`cost_usd IS NULL`), so rerunning the
+        // whole transaction after a deadlock abort cannot double-count
+        // (#316.2).
+        retry_on_deadlock(|| {
+            self.record_attempt_spend_impl(attempt_id, cost_usd, llm_debits, now)
+        })
+        .await
     }
 
     async fn complete_task_fenced(

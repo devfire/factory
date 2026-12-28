@@ -121,6 +121,20 @@ impl StatusOutboxStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Lock `work_items` before `intake_status_outbox`: every other
+        // writer (run transitions via the sync trigger, dispatch, cancel,
+        // retry, archiving) takes the work item first, so taking the outbox
+        // first here would invert the order and deadlock with them (#316).
+        // `FOR NO KEY UPDATE` matches those writers' row locks, and the
+        // current `status_comment_id` lets us skip the write below when the
+        // id is unchanged.
+        let current_comment_id: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT status_comment_id FROM work_items WHERE id = $1 FOR NO KEY UPDATE",
+        )
+        .bind(work_item_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
         // Only the holder of `claim_token` may release the lease. If a newer
         // generation arrived during the outbound call, keep status = 'pending'
         // and reset next_attempt_at = NOW() for immediate re-delivery.
@@ -146,6 +160,7 @@ impl StatusOutboxStore for PgStore {
         // and was re-claimed must not overwrite the current holder's id.
         if released.rows_affected() == 1
             && let Some(comment_id) = status_comment_id
+            && current_comment_id != Some(Some(comment_id))
         {
             sqlx::query(
                 "UPDATE work_items SET status_comment_id = $1, updated_at = $2 \

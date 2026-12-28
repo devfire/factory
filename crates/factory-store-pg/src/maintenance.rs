@@ -383,16 +383,9 @@ impl PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        let locked_run: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM workflow_runs WHERE id = $1 AND status IN ('pending', 'running', 'waiting_approval') FOR UPDATE SKIP LOCKED",
-        )
-        .bind(rid.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        if locked_run.is_none() {
-            return Ok(false);
-        }
+        // Update attempts before locking the run (#316): spend recording
+        // locks (task, attempt, run), so updating attempts after the run
+        // lock would invert that pair and deadlock with it.
         sqlx::query(
             "UPDATE task_attempts SET status = $1, finished_at = $2 WHERE task_id = ANY($3) AND status = $4",
         )
@@ -403,6 +396,16 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        let locked_run: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM workflow_runs WHERE id = $1 AND status IN ('pending', 'running', 'waiting_approval') FOR UPDATE SKIP LOCKED",
+        )
+        .bind(rid.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if locked_run.is_none() {
+            return Ok(false);
+        }
         sqlx::query(
             "UPDATE workflow_tasks SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, lease_epoch = lease_epoch + 1, updated_at = $1 WHERE run_id = $2 AND status IN ('blocked', 'ready', 'running', 'waiting_approval', 'retry_scheduled')",
         )
