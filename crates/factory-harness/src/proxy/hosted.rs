@@ -53,21 +53,42 @@ pub(super) fn enforce(
     let Some(reason) = violation(provider, object) else {
         return Ok(());
     };
+    Err(reject(provider, grant, reason))
+}
+
+/// Limits generation features that the grant cannot track or price. This
+/// policy also applies when the operator has enabled hosted tools.
+pub(super) fn enforce_generation_limits(
+    provider: Provider,
+    body_json: Option<&Value>,
+    grant: &Grant,
+) -> Result<(), Response<Body>> {
+    if let Some(reason) = body_json
+        .and_then(Value::as_object)
+        .and_then(|body| generation_limit_violation(provider, body))
+    {
+        return Err(reject(provider, grant, reason));
+    }
+    Ok(())
+}
+
+fn reject(provider: Provider, grant: &Grant, reason: &'static str) -> Response<Body> {
     tracing::warn!(
         provider = provider.segment(),
         task = %grant.task_label,
         reason,
-        "credential proxy rejected provider-side capability"
+        "credential proxy rejected request"
     );
-    Err(error_response(
+    error_response(
         StatusCode::FORBIDDEN,
         &format!("{reason} not allowed for this task"),
-    ))
+    )
 }
 
-/// Why a generation request body is refused, or `None` when it only uses
-/// client-executed tools and inline content.
-fn violation(provider: Provider, body: &Map<String, Value>) -> Option<&'static str> {
+fn generation_limit_violation(
+    provider: Provider,
+    body: &Map<String, Value>,
+) -> Option<&'static str> {
     if provider == Provider::OpenAi {
         if body.get("background").and_then(Value::as_bool) == Some(true) {
             return Some("background response");
@@ -75,14 +96,23 @@ fn violation(provider: Provider, body: &Map<String, Value>) -> Option<&'static s
         if body.get("store").and_then(Value::as_bool) == Some(true) {
             return Some("stored response");
         }
-        if body
-            .get("service_tier")
-            .and_then(Value::as_str)
-            .is_some_and(|tier| !matches!(tier, "auto" | "default"))
-        {
-            return Some("premium service tier");
-        }
     }
+    let tier = body.get("service_tier").filter(|tier| !tier.is_null());
+    let allowed = match (provider, tier) {
+        (_, None) | (Provider::Google, _) => true,
+        (Provider::Anthropic, Some(tier)) => {
+            matches!(tier.as_str(), Some("auto" | "standard_only"))
+        }
+        (Provider::OpenAi | Provider::OpenRouter | Provider::Bedrock, Some(tier)) => {
+            matches!(tier.as_str(), Some("auto" | "default"))
+        }
+    };
+    (!allowed).then_some("premium service tier")
+}
+
+/// Why a generation request body is refused, or `None` when it only uses
+/// client-executed tools and inline content.
+fn violation(provider: Provider, body: &Map<String, Value>) -> Option<&'static str> {
     if CONNECTOR_FIELDS
         .iter()
         .any(|field| body.get(*field).is_some_and(|v| !is_blank(v)))
@@ -294,12 +324,6 @@ mod tests {
         for (provider, body) in denied {
             assert!(
                 violation(provider, body.as_object().unwrap()).is_some(),
-                "{body}"
-            );
-        }
-        for body in [json!({"background": true}), json!({"store": true})] {
-            assert!(
-                violation(OpenAi, body.as_object().unwrap()).is_some(),
                 "{body}"
             );
         }

@@ -43,28 +43,29 @@ fn decoded_query_key(raw: &str) -> String {
     String::from_utf8_lossy(&factory_core::percent_encoding::decode_rfc3986(raw)).into_owned()
 }
 
-/// Query string with every key parameter removed, case- and
-/// percent-encoding-insensitively (KEY= and %6bey= both strip), along with
-/// `$`-prefixed system parameters, which can override how Google reads the
-/// inspected body (`$ct`, `$httpMethod`).
-fn strip_api_key_query(provider: Provider, query: Option<&str>) -> Option<String> {
+/// Google accepts only the literal `alt` key recognized by route validation.
+/// Other providers retain their existing query parameters after credential
+/// and system parameters have been removed.
+fn upstream_query(provider: Provider, query: Option<&str>) -> Option<String> {
     let query = query?;
     let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {
             let raw_key = pair.split('=').next().unwrap_or(pair);
+            if provider == Provider::Google {
+                return raw_key == "alt";
+            }
             let key = decoded_query_key(raw_key);
-            !key.eq_ignore_ascii_case("key")
-                && !key.starts_with('$')
-                && (provider != Provider::Google || key.eq_ignore_ascii_case("alt"))
+            !key.eq_ignore_ascii_case("key") && !key.starts_with('$')
         })
         .collect();
     (!kept.is_empty()).then(|| kept.join("&"))
 }
 
 /// Builds upstream request headers: strips credential, hop-by-hop,
-/// `accept-encoding`, and `OpenAI` org/project headers, then injects the
-/// real provider credential.
+/// `accept-encoding`, and `OpenAI` org/project headers. Google receives only
+/// headers for content negotiation and client identification. The proxy
+/// injects the provider credential after filtering.
 pub(super) fn build_upstream_headers(
     headers: &HeaderMap,
     provider: Provider,
@@ -85,7 +86,10 @@ pub(super) fn build_upstream_headers(
             // out of the signed request.
             || (provider == Provider::Bedrock && lower.starts_with("x-amz-"))
             || (provider == Provider::Google
-                && matches!(lower, "x-goog-fieldmask" | "x-http-method-override"))
+                && !matches!(
+                    lower,
+                    "accept" | "content-type" | "user-agent" | "x-goog-api-client"
+                ))
         {
             continue;
         }
@@ -155,7 +159,7 @@ pub(super) fn build_upstream_target(
 ) -> Result<(url::Url, HeaderMap), Response<Body>> {
     let mut url = config.upstream_base.clone();
     url.set_path(&format!("{}/{}", url.path().trim_end_matches('/'), rest));
-    url.set_query(strip_api_key_query(provider, parts.uri.query()).as_deref());
+    url.set_query(upstream_query(provider, parts.uri.query()).as_deref());
     let mut upstream_headers = build_upstream_headers(&parts.headers, provider, config);
     // Every POST route takes JSON; the upstream must read the body the way
     // the proxy's model and hosted-tool checks did.

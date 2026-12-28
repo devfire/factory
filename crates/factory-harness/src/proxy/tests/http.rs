@@ -472,7 +472,6 @@ async fn google_drops_fieldmask_headers_and_non_alt_query_parameters() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
-        .and(query_param("alt", "json"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}
         })))
@@ -501,12 +500,102 @@ async fn google_drops_fieldmask_headers_and_non_alt_query_parameters() {
     let (status, _) = socket_request(
         socket.path(),
         "POST",
-        "/google/v1beta/models/gemini-2.5-flash:generateContent?alt=json&key=evil&foo=bar",
+        "/google/v1beta/models/gemini-2.5-flash:generateContent?alt=json&key=client&foo=bar",
         "{\"contents\":[]}",
         &[
-            ("x-goog-fieldmask", "usageMetadata"),
-            ("x-http-method-override", "GET"),
+            ("accept", "application/json"),
+            ("x-goog-api-key", guard.token()),
+            ("x-goog-fieldmask", "candidates,usageMetadata"),
+            ("x-http-method-override", "POST"),
         ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let requests = upstream
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    let request = requests.first().expect("forwarded Google request");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(request.url.query(), Some("alt=json"));
+    assert_eq!(request.headers["x-goog-api-key"], REAL_KEY);
+    assert_eq!(request.headers["accept"], "application/json");
+    assert_eq!(request.headers["content-type"], "application/json");
+    assert!(!request.headers.contains_key("x-goog-fieldmask"));
+    assert!(!request.headers.contains_key("x-http-method-override"));
+    assert!(!request.headers.contains_key("authorization"));
+}
+
+#[tokio::test]
+async fn rejects_openai_generation_limits_with_hosted_tools_enabled() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", format!("Bearer {REAL_KEY}")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::OpenAi,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::with_mcp_egress_policy(
+        &EgressNetworkPolicy::default(),
+        vec![Provider::OpenAi],
+    )
+    .expect("proxy with hosted tools");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("gpt-5.2".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+    for (field, value, reason) in [
+        ("background", serde_json::json!(true), "background response"),
+        ("store", serde_json::json!(true), "stored response"),
+        (
+            "service_tier",
+            serde_json::json!("priority"),
+            "premium service tier",
+        ),
+    ] {
+        let mut body = serde_json::json!({"model": "gpt-5.2", "input": "hello"});
+        body[field] = value;
+        let (status, raw) = socket_request(
+            socket.path(),
+            "POST",
+            "/openai/v1/responses",
+            &body.to_string(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{field}: {raw}");
+        assert!(raw.contains(reason), "{field}: {raw}");
+    }
+    assert!(
+        upstream
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty()
+    );
+
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"gpt-5.2","input":"hello","background":false,"store":false,"service_tier":"default","tools":[{"type":"web_search"}]}"#,
+        &[],
     )
     .await;
     assert_eq!(status, StatusCode::OK);

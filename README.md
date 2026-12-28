@@ -308,6 +308,22 @@ event was ignored, so check `outcome` in the response body:
 | `ignored_unauthorized` | Step 4 |
 | `ignored_unmatched` | No rule matches the label or mention |
 
+## Model pricing overrides
+
+Set `FACTORY_PRICING_JSON` in the server environment (or Compose's `.env`)
+and restart the service to update model rates without a release. Rates are
+integer micro-USD per million tokens. For example, for $3 input and $15 output:
+
+```sh
+FACTORY_PRICING_JSON='{"my-model":{"input":3000000,"output":15000000,"cache_read":300000,"cache_write":3750000,"cache_write_1h":6000000}}'
+```
+
+Use lowercase model IDs. A provider-qualified ID takes precedence over the bare
+ID and its undated base. Only `input` and `output` are required. Cache reads and
+short writes default to the input rate; one-hour writes default to twice that
+rate. Missing or invalid entries fall back to built-in pricing. An unknown
+model uses a conservative estimate and logs a warning once per grant.
+
 ## Run
 
 In a second terminal, connect the App to your tenant (tenant admin only):

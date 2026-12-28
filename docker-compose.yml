@@ -63,6 +63,7 @@ services:
       FACTORY_ALLOW_ANY_GITHUB_USER: "${FACTORY_ALLOW_ANY_GITHUB_USER:-false}"
       # Single-operator box: trust env-provided LLM keys for all runs.
       FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED: "true"
+      FACTORY_PRICING_JSON: "${FACTORY_PRICING_JSON:-}"
       # Optional: bring your own keys (or enroll providers in the UI instead).
       OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"

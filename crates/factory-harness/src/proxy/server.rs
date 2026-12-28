@@ -193,9 +193,17 @@ pub(crate) async fn process_request(
         return err_resp;
     }
 
-    let inspected = parts.method == Method::POST && !state.hosted_tools.contains(&provider);
-    if inspected && let Err(err_resp) = hosted::enforce(provider, body_json.as_ref(), &grant) {
-        return err_resp;
+    if parts.method == Method::POST {
+        if let Err(err_resp) =
+            hosted::enforce_generation_limits(provider, body_json.as_ref(), &grant)
+        {
+            return err_resp;
+        }
+        if !state.hosted_tools.contains(&provider)
+            && let Err(err_resp) = hosted::enforce(provider, body_json.as_ref(), &grant)
+        {
+            return err_resp;
+        }
     }
 
     let (body_bytes, estimate) =

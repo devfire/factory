@@ -8,7 +8,7 @@ async fn priced_tokens_become_authoritative_known_cost() {
             .and(path("/v1/messages"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
                 "event: message_start\n\
-                 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\
+                 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":300,\"cache_creation\":{\"ephemeral_5m_input_tokens\":100,\"ephemeral_1h_input_tokens\":200},\"output_tokens\":1}}}\n\
                  \n\
                  event: message_delta\n\
                  data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":100}}\n\
@@ -48,13 +48,41 @@ async fn priced_tokens_become_authoritative_known_cost() {
     let snap = guard.usage_snapshot();
     assert_eq!(snap.tokens.input_tokens, 1000);
     assert_eq!(snap.tokens.output_tokens, 100);
-    // 1000 in @ $3/MTok + 100 out @ $15/MTok = $0.0045.
+    assert_eq!(snap.tokens.cache_write_tokens, 300);
+    // 4500 micros for input/output, plus 100 short writes at $3.75/MTok
+    // and 200 one-hour writes at $6/MTok, with no double counting.
     assert_eq!(
         snap.known_cost_usd,
-        CostUsd::try_from_micros(4_500).expect("cost")
+        CostUsd::try_from_micros(6_075).expect("cost")
     );
     assert_eq!(snap.authoritative_cost_usd(), Some(snap.known_cost_usd));
     assert_eq!(snap.reported_cost_usd, CostUsd::ZERO);
+}
+
+#[tokio::test]
+async fn openai_ignores_reported_cost_and_charges_for_tokens() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": { "input_tokens": 1000, "output_tokens": 100, "cost": 0.000001 }
+        })))
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        &chat_body("gpt-5.2"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    assert_eq!(snap.reported_cost_usd, CostUsd::ZERO);
+    assert_eq!(snap.known_cost_usd.as_micros(), 3_150);
+    assert!(snap.cost_authoritative);
 }
 
 #[tokio::test]
@@ -67,8 +95,8 @@ async fn unknown_usage_or_price_consumes_budget_until_refused() {
             "gpt-5.2",
             serde_json::json!({ "stream": true, "stream_options": { "include_usage": false } }),
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
-            // The default 4096 output tokens @ $14/MTok.
-            57_344,
+            // Unlimited generation uses the estimate ceiling at $14/MTok.
+            1_792_000,
         ),
         (
             "stream dropped after message_start",
@@ -78,8 +106,26 @@ async fn unknown_usage_or_price_consumes_budget_until_refused() {
             serde_json::json!({ "stream": true, "max_tokens": 1000 }),
             "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n\
              data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hello\"}}\n\n",
-            // 10 in @ $3/MTok + over 50 estimated out @ $15/MTok.
-            30 + 750,
+            // At least the requested 1000 output tokens at $15/MTok.
+            15_000,
+        ),
+        (
+            "fragment with an embedded price",
+            Provider::OpenRouter,
+            "/api/v1/chat/completions",
+            "gpt-5.2",
+            serde_json::json!({ "max_tokens": 1000 }),
+            r#"truncated {"usage":{"prompt_tokens":1,"cost":0.000001}}"#,
+            14_000,
+        ),
+        (
+            "missing candidate counter",
+            Provider::Google,
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            "gemini-2.5-flash",
+            serde_json::json!({ "generationConfig": { "maxOutputTokens": 1000 } }),
+            r#"{"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}"#,
+            2_500,
         ),
         (
             "unpriced model",
@@ -134,7 +180,7 @@ async fn unknown_usage_or_price_consumes_budget_until_refused() {
         let (second, _) = socket_request(socket.path(), "POST", &target, &request, &[]).await;
         assert_eq!(second, StatusCode::FORBIDDEN, "{case}");
 
-        if route == "/v1/chat/completions" {
+        if provider == Provider::OpenAi && route == "/v1/chat/completions" {
             let sent = upstream.received_requests().await.expect("recorded");
             let sent: serde_json::Value = sent[0].body_json().expect("json body");
             assert_eq!(sent["stream_options"]["include_usage"], true);
@@ -158,6 +204,9 @@ fn usage_extraction_covers_provider_dialects() {
         br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.002,"is_byok":true,"cost_details":{"upstream_inference_cost":0.01}}}"#,
     );
     assert_eq!(byok.reported_cost_micros, Some(12_000));
+    let missing =
+        extract_response_usage(br#"{"usage":{"cost":0.002,"is_byok":true,"prompt_tokens":10}}"#);
+    assert_eq!(missing.reported_cost_micros, None);
 
     // Anthropic SSE: input/cache from message_start, final cumulative
     // output from message_delta (max-merge, never summed).
@@ -179,22 +228,20 @@ fn usage_extraction_covers_provider_dialects() {
     assert_eq!(google.tokens.reasoning_tokens, 50);
 
     assert!(!extract_response_usage(b"no usage here").has_usage);
-    assert!(
-        !extract_response_usage(
-            br#"{"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}"#
-        )
-        .has_usage
+    let partial = extract_response_usage(
+        br#"{"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}"#,
     );
+    assert_eq!(partial.tokens.input_tokens, 10);
 }
 
 #[test]
 fn fragment_usage_never_trusts_provider_cost() {
     let usage = extract_response_usage(
-        br#"prefix \"usage\": {\"input_tokens\": 10, \"output_tokens\": 5, \"cost\": 99.0}"#,
+        br#"prefix "usage": {"input_tokens": 10, "output_tokens": 5, "cost": 99.0}"#,
     );
     assert_eq!(usage.tokens.input_tokens, 10);
     assert_eq!(usage.reported_cost_micros, None);
-    assert!(!usage.is_final);
+    assert!(usage.has_usage);
 }
 
 #[test]
@@ -265,6 +312,13 @@ fn pricing_respects_provider_cache_accounting() {
         price_usage_micros(Provider::Anthropic, pricing, &anthropic_usage),
         1_305
     );
+    for (model, expected) in [("claude-sonnet-4-6", 1_305), ("claude-opus-4-6", 2_175)] {
+        let rates = pricing_for(model).expect("standard model rates");
+        assert_eq!(
+            price_usage_micros(Provider::Anthropic, rates, &anthropic_usage),
+            expected
+        );
+    }
     // OpenAI: cached tokens are a subset of input (60 uncached + 40
     // cached), reasoning already inside output.
     let openai_pricing = pricing_for("gpt-5.2").expect("priced");
@@ -297,18 +351,23 @@ fn pricing_respects_provider_cache_accounting() {
 
 #[test]
 fn operator_pricing_overrides_unknown_models() {
-    unsafe {
-        std::env::set_var(
-            "FACTORY_PRICING_JSON",
-            r#"{"custom-model":{"input":1000000,"output":2000000,"cache_read":100000,"cache_write":1500000}}"#,
-        );
-    }
-    let pricing = pricing_for("custom-model").expect("operator pricing");
-    assert_eq!(pricing.input, 1_000_000);
-    assert_eq!(pricing.output, 2_000_000);
-    unsafe {
-        std::env::remove_var("FACTORY_PRICING_JSON");
-    }
+    use crate::proxy::response::pricing_with_overrides;
+    let raw = r#"{"custom-model":{"input":1000000,"output":2000000}}"#;
+    let pricing =
+        pricing_with_overrides("custom-model-2026-01-01", Some(raw)).expect("operator pricing");
+    let tokens = TokenUsage {
+        input_tokens: 10,
+        output_tokens: 20,
+        cache_read_tokens: 1,
+        cache_write_tokens: 5,
+        reasoning_tokens: 0,
+    };
+    assert_eq!(
+        price_usage_micros(Provider::Anthropic, pricing, &tokens),
+        56
+    );
+    assert!(pricing_with_overrides("custom-model", Some("{}")).is_none());
+    assert!(pricing_with_overrides("gpt-5.2", Some("invalid")).is_some());
 }
 
 #[test]
@@ -384,7 +443,8 @@ async fn oversized_sse_line_marks_cost_unknown_and_salvages_usage_floor() {
         .mint(
             vec![config],
             Some("gpt-5.2".to_owned()),
-            CostUsd::from_usd_whole(5),
+            // Two 2 MiB replies at $14/MTok, estimated at three bytes per token.
+            CostUsd::from_usd_whole(25),
             Vec::new(),
             GrantLimits::default(),
             Duration::from_secs(60),
@@ -408,7 +468,8 @@ async fn oversized_sse_line_marks_cost_unknown_and_salvages_usage_floor() {
     assert!(!snap.cost_authoritative);
     assert_eq!(snap.tokens.input_tokens, 1000);
     assert_eq!(snap.tokens.output_tokens, 100);
-    assert!(snap.known_cost_usd > CostUsd::ZERO);
+    let floor = i64::from((2_u32 * 1024 * 1024).div_ceil(3)) * 14;
+    assert!(snap.known_cost_usd.as_micros() >= floor);
 
     let (status, _) = socket_request(
         socket.path(),
@@ -423,6 +484,7 @@ async fn oversized_sse_line_marks_cost_unknown_and_salvages_usage_floor() {
     assert!(!snap.cost_authoritative);
     assert_eq!(snap.tokens.input_tokens, 3000);
     assert_eq!(snap.tokens.output_tokens, 300);
+    assert!(snap.known_cost_usd.as_micros() >= 2 * floor);
 }
 
 #[tokio::test]
@@ -498,6 +560,42 @@ async fn null_usage_streaming_chunks_are_charged_an_estimate_not_authoritative_z
     let snap = guard.usage_snapshot();
     assert!(snap.known_cost_usd > CostUsd::ZERO);
     assert!(!snap.cost_authoritative);
+}
+
+#[tokio::test]
+async fn openrouter_byok_charges_upstream_and_fee_or_falls_back_to_tokens() {
+    for (details, reported, billed) in [
+        (
+            serde_json::json!({"upstream_inference_cost": 0.01}),
+            12_000,
+            12_000,
+        ),
+        (serde_json::json!({}), 0, 3_150),
+    ] {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "usage": {"is_byok": true, "cost": 0.002, "cost_details": details,
+                          "prompt_tokens": 1000, "completion_tokens": 100}
+            })))
+            .mount(&upstream)
+            .await;
+        let (_proxy, guard, socket) = start_provider_proxy(&upstream, Provider::OpenRouter);
+        let (status, _) = socket_request(
+            socket.path(),
+            "POST",
+            "/openrouter/api/v1/chat/completions",
+            &chat_body("gpt-5.2"),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let snap = guard.usage_snapshot();
+        assert_eq!(snap.reported_cost_usd.as_micros(), reported);
+        assert_eq!(snap.known_cost_usd.as_micros(), billed);
+        assert!(snap.cost_authoritative);
+    }
 }
 
 #[tokio::test]

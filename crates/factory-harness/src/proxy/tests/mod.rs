@@ -16,8 +16,15 @@ mod unit;
 pub(super) const REAL_KEY: &str = "sk-real-canary-key-1234567890";
 
 fn start_proxy(upstream: &MockServer) -> (CredentialProxy, TokenGuard, TaskSocket) {
+    start_provider_proxy(upstream, Provider::OpenAi)
+}
+
+fn start_provider_proxy(
+    upstream: &MockServer,
+    provider: Provider,
+) -> (CredentialProxy, TokenGuard, TaskSocket) {
     let config = ProviderConfig {
-        provider: Provider::OpenAi,
+        provider,
         upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
         api_key: SecretString::from(REAL_KEY),
         bedrock: None,

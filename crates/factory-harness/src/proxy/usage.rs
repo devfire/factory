@@ -78,6 +78,7 @@ pub(crate) struct GrantUsage {
     /// Some response lacked final usage or a known price, so
     /// `known_cost_micros` includes an estimate.
     pub(crate) cost_unknown: AtomicBool,
+    pub(super) fallback_warned: AtomicBool,
     pub(crate) input_tokens: AtomicU64,
     pub(crate) output_tokens: AtomicU64,
     pub(crate) cache_read_tokens: AtomicU64,
@@ -105,6 +106,7 @@ impl GrantUsage {
             known_cost_micros: AtomicU64::new(0),
             known_cost_micros_by_provider: std::array::from_fn(|_| AtomicU64::new(0)),
             cost_unknown: AtomicBool::new(false),
+            fallback_warned: AtomicBool::new(false),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
             cache_read_tokens: AtomicU64::new(0),

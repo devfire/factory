@@ -307,19 +307,19 @@ async fn concurrency_cap_refuses_parallel_overflow() {
 async fn soft_budget_blocks_after_provider_reported_cost_exceeds() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1/responses"))
+        .and(path("/api/v1/chat/completions"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({ "id": "r", "usage": { "cost": 6.0 } })),
         )
         .mount(&upstream)
         .await;
-    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let (_proxy, guard, socket) = start_provider_proxy(&upstream, Provider::OpenRouter);
     let auth = format!("Bearer {}", guard.token());
     let (first, _) = socket_request(
         socket.path(),
         "POST",
-        "/openai/v1/responses",
+        "/openrouter/api/v1/chat/completions",
         &chat_body("gpt-5.2"),
         &[("authorization", &auth)],
     )
@@ -334,7 +334,7 @@ async fn soft_budget_blocks_after_provider_reported_cost_exceeds() {
     let (second, _) = socket_request(
         socket.path(),
         "POST",
-        "/openai/v1/responses",
+        "/openrouter/api/v1/chat/completions",
         &chat_body("gpt-5.2"),
         &[("authorization", &auth)],
     )
