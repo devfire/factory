@@ -19,6 +19,34 @@ pub(super) fn forge_err(action: &str, err: &ForgeError) -> HarnessError {
     launch_err(format!("{action}: {err}"), err.is_transient())
 }
 
+/// Bounded in-place retry for repeatable forge API calls (#296): a single
+/// transient 502/429 must not fail a `git_publish` step that has not
+/// pushed anything yet. Only transient errors are retried; the backoff
+/// is fixed and short, so the step deadline still bounds the total wait.
+pub(super) async fn retry_forge<T, F, Fut>(mut op: F) -> Result<T, ForgeError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ForgeError>>,
+{
+    const MAX_ATTEMPTS: u32 = 3;
+    const BACKOFF: &[std::time::Duration] = &[
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(100),
+    ];
+    let mut attempt = 0;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if err.is_transient() && attempt + 1 < MAX_ATTEMPTS => {
+                let backoff = BACKOFF.get(usize::try_from(attempt).unwrap_or(0)).copied().unwrap_or(std::time::Duration::from_millis(100));
+                tokio::time::sleep(backoff).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Published {
     pub(super) revision: Option<PublishedRevision>,
@@ -73,8 +101,7 @@ impl Publication<'_> {
         let mut published = Published::default();
         if let Some(target_ref) = req.publish_revision_ref.as_ref().filter(|_| push) {
             let author = match (self.forge, &req.repository) {
-                (Some(forge), Some(_)) => forge
-                    .commit_author()
+                (Some(forge), Some(_)) => retry_forge(|| forge.commit_author())
                     .await
                     .map_err(|e| forge_err("cannot resolve the App's bot user", &e))?,
                 _ => CommitAuthor::default(),
@@ -83,6 +110,8 @@ impl Publication<'_> {
                 "factory: run {} task {}\n\n{trailer}",
                 req.run_id, req.task_id
             );
+            // From here on a push may happen: mark failures as
+            // side-effect-started so the worker does not blindly retry (#296).
             let commit = git::publish_revision(
                 self.workspace_dir,
                 &req.repo_url,
@@ -92,7 +121,8 @@ impl Publication<'_> {
                 auth,
                 self.remote_guard,
             )
-            .await?;
+            .await
+            .map_err(HarnessError::with_side_effect_started)?;
             published.revision = Some(PublishedRevision {
                 revision_ref: target_ref.clone(),
                 commit,
@@ -109,10 +139,11 @@ impl Publication<'_> {
                 Some(link) if !input.body().contains(&link) => format!("{link}\n\n{trailer}"),
                 _ => trailer.clone(),
             };
-            let created = forge
-                .create_change_request(auth.forge_token(), grant, input, &pr_trailer)
-                .await
-                .map_err(|e| forge_err("pull request creation failed", &e))?;
+            let created = retry_forge(|| {
+                forge.create_change_request(auth.forge_token(), grant, input, &pr_trailer)
+            })
+            .await
+            .map_err(|e| forge_err("pull request creation failed", &e).with_side_effect_started())?;
             published.change_request_url = Some(created.url);
         }
         Ok(published)

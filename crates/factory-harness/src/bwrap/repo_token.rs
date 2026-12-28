@@ -1,6 +1,6 @@
 //! Repository tokens that exist only while the step using them runs.
 
-use super::publish::forge_err;
+use super::publish::{forge_err, retry_forge};
 use super::{cancellable, launch_err};
 use crate::forge::GitAuth;
 use factory_core::error::HarnessError;
@@ -52,7 +52,7 @@ where
         let forge = Arc::clone(forge);
         let grant = grant.clone();
         async move {
-            let minted = forge.mint_token(&grant, scope).await;
+            let minted = retry_forge(|| forge.mint_token(&grant, scope)).await;
             let token = minted.as_ref().ok().cloned();
             // A cancelled step no longer receives, but a token minted for it
             // must still be revoked.
@@ -168,5 +168,32 @@ pub(super) mod tests {
 
         assert!(matches!(error.kind, HarnessErrorKind::Cancelled));
         assert_eq!(*forge.revoked.lock().unwrap(), ["minted"]);
+    }
+
+    /// Fails minting transiently once, then succeeds (#296).
+    #[derive(Debug, Default)]
+    struct FlakyMintForge {
+        calls: Mutex<u32>,
+    }
+
+    #[async_trait::async_trait]
+    impl ForgeTaskApi for FlakyMintForge {
+        async fn mint_token(&self, _grant: &RepositoryGrant, _scope: TokenScope) -> Result<ForgeToken, ForgeError> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 { Err(ForgeError::Api) } else { Ok(ForgeToken::new("minted".to_owned())) }
+        }
+        async fn revoke_token(&self, _token: &ForgeToken) {}
+        async fn commit_author(&self) -> Result<CommitAuthor, ForgeError> { unreachable!() }
+        async fn create_change_request(&self, _t: &ForgeToken, _g: &RepositoryGrant, _i: &ChangeRequestInput, _tr: &str) -> Result<ChangeRequestRef, ForgeError> { unreachable!() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_mint_failure_is_retried_in_place() {
+        let api: Arc<dyn ForgeTaskApi> = Arc::new(FlakyMintForge::default());
+        let grant = RepositoryGrant { host: "github.com".to_owned(), installation_id: 1, forge_repository_id: 1, owner: "acme".to_owned(), name: "app".to_owned() };
+        let cancel = CancellationToken::new();
+        let token = with_repository_token(Some(&api), Some(&grant), TokenScope::Read, tokio::time::Instant::now() + Duration::from_secs(60), &cancel, |auth| async move { Ok(auth.unwrap().token().to_owned()) }).await.unwrap();
+        assert_eq!(token, "minted");
     }
 }

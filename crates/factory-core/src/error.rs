@@ -245,6 +245,11 @@ impl From<ParseEnumError> for StoreError {
 pub struct HarnessError {
     #[source]
     pub kind: HarnessErrorKind,
+    /// Whether the harness may already have produced an outside effect
+    /// (e.g. a push). Set by the publish path once publication starts;
+    /// `false` means the failure predates any side effect and the task
+    /// is safe to repeat regardless of its idempotency policy (#296).
+    pub side_effect_started: bool,
     pub cost_usd: Option<CostUsd>,
     /// Per-connection known spend observed before the failure (issue #83):
     /// timeout/cancel paths carry the same breakdown as a completed
@@ -278,6 +283,7 @@ impl From<HarnessErrorKind> for HarnessError {
     fn from(kind: HarnessErrorKind) -> Self {
         Self {
             kind,
+            side_effect_started: false,
             cost_usd: None,
             llm_debits: Vec::new(),
         }
@@ -311,9 +317,19 @@ impl HarnessError {
     pub fn new(kind: HarnessErrorKind) -> Self {
         Self {
             kind,
+            side_effect_started: false,
             cost_usd: None,
             llm_debits: Vec::new(),
         }
+    }
+
+    /// Marks that an outside effect may already have happened, so a
+    /// `RequiresReconciliation` task must not be retried (#296). Chain
+    /// on the error returned by the effectful operation.
+    #[must_use]
+    pub fn with_side_effect_started(mut self) -> Self {
+        self.side_effect_started = true;
+        self
     }
 
     #[must_use]

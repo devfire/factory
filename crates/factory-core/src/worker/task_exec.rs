@@ -14,7 +14,7 @@ use super::lease::LeaseHeartbeater;
 use super::live_output::LiveOutput;
 use super::outcome::{FailureStage, OutcomeContext, handle_task_outcome};
 use crate::dsl_exec;
-use crate::error::{HarnessError, StoreError};
+use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::ids::ExternalExecutionId;
 use crate::model::{
     AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand,
@@ -348,7 +348,15 @@ pub(super) async fn execute_dsl_task_state(
             .await;
         // Flushed while the attempt still holds the lease.
         live.finish().await;
-        (FailureStage::Execution, executed)
+        // A launch/workspace failure before any side effect (e.g. a
+        // transient forge error minting the publish token, #296) is
+        // pre-flight: a `RequiresReconciliation` step may retry/catch it
+        // instead of ending as `OutcomeUnknown`.
+        let stage = match &executed {
+            Err(err) if !err.side_effect_started && matches!(err.kind, HarnessErrorKind::LaunchFailed { .. } | HarnessErrorKind::WorkspaceFailed { .. }) => FailureStage::PreFlight,
+            _ => FailureStage::Execution,
+        };
+        (stage, executed)
     };
     // Debit before the lease check: spend counts even if this worker lost
     // the right to commit the outcome. The heartbeater keeps running
