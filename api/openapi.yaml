@@ -540,6 +540,47 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/auth/tenants:
+    get:
+      tags:
+      - auth
+      summary: List the tenants the Bearer session's user belongs to, for tenant pickers.
+      operationId: list_tenants
+      responses:
+        "200":
+          description: Tenants the caller belongs to
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantListResponse"
+        "401":
+          description: Invalid or expired session
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+              description: Always `Bearer`
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   /v1/forge/connections:
     get:
       tags:
@@ -10441,6 +10482,16 @@ components:
       - retry_scheduled
       - outcome_unknown
       - cancelled
+    TenantListResponse:
+      type: object
+      description: "Response of `GET /v1/auth/tenants`: every tenant the caller belongs to."
+      required:
+      - tenants
+      properties:
+        tenants:
+          type: array
+          items:
+            $ref: "#/components/schemas/TenantMembershipDto"
     TenantMemberListResponse:
       type: object
       required:
@@ -10481,6 +10532,27 @@ components:
           type: string
           description: Numeric provider user id, or the local username.
         user_id:
+          type: string
+          format: uuid
+    TenantMembershipDto:
+      type: object
+      description: One tenant the caller belongs to, for tenant pickers.
+      required:
+      - tenant_id
+      - slug
+      - display_name
+      - kind
+      - role
+      properties:
+        display_name:
+          type: string
+        kind:
+          type: string
+        role:
+          $ref: "#/components/schemas/TenantRoleDto"
+        slug:
+          type: string
+        tenant_id:
           type: string
           format: uuid
     TenantRoleDto:
