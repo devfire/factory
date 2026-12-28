@@ -139,6 +139,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
                     },
                     prompt: "Approve?".to_owned(),
                     timeout: Duration::from_secs(60),
+                    use_output_revision: false,
                 },
             },
             t1,

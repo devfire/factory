@@ -11,8 +11,8 @@ use factory_core::model::{
     RunStatus, RunWorkflowSource,
 };
 use factory_core::ports::{
-    ArtifactStore, CompleteTaskTransition, FinishAttemptRequest, LeaseFence, NextRunAction,
-    PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore,
+    ArtifactStore, CompleteTaskTransition, FinishAttemptRequest, LeaseFence, NewWorkspaceRevision,
+    NextRunAction, PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore,
 };
 use factory_store_pg::PgStore;
 
@@ -156,7 +156,12 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                     lease_epoch: claimed.lease_epoch,
                 },
                 output_json: serde_json::json!({ "exit_code": 0 }),
-                output_revision: None,
+                output_revision: Some(NewWorkspaceRevision {
+                    repo_url: run.repo_url.clone(),
+                    base_commit_sha: run.base_commit_sha.clone(),
+                    revision_ref: "refs/factory/rev-1".to_owned(),
+                    parent_revision_id: claimed.task.input_revision_id,
+                }),
                 artifacts: Vec::new(),
                 active_seconds_delta: 5,
                 next: NextRunAction::WaitForApproval {
@@ -169,6 +174,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
                     },
                     prompt: "Approve plan?".to_owned(),
                     timeout: Duration::from_secs(3600),
+                    use_output_revision: true,
                 },
             },
             now,
@@ -224,11 +230,23 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     assert_eq!(approval.into_inner().status, ApprovalStatus::Approved);
 
     let tasks = store.list_tasks(&auth, run.id).await.unwrap();
-    assert!(
-        tasks
-            .iter()
-            .any(|t| t.state_name == StateName::parse("Implement").unwrap())
-    );
+    // The publishing step's revision must reach the gate and, after
+    // approval, the Implement task (#290).
+    let published = tasks
+        .iter()
+        .find(|t| t.state_name == StateName::parse("DraftPlan").unwrap())
+        .and_then(|t| t.output_revision_id)
+        .expect("DraftPlan must publish a revision");
+    let gate = tasks
+        .iter()
+        .find(|t| t.state_name == StateName::parse("WaitForApproval").unwrap())
+        .expect("gate task must exist");
+    assert_eq!(gate.input_revision_id, Some(published));
+    let implement = tasks
+        .iter()
+        .find(|t| t.state_name == StateName::parse("Implement").unwrap())
+        .expect("Implement task must be scheduled");
+    assert_eq!(implement.input_revision_id, Some(published));
 
     let events = store.list_events(&auth, run.id, 0, 100).await.unwrap();
     let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();

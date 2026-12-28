@@ -205,6 +205,10 @@ pub enum NextRunAction {
         binding: ApprovalBinding,
         prompt: String,
         timeout: Duration,
+        /// Carry the completing step's published revision (if any) into
+        /// the gate task, so the post-approval step checks out the
+        /// approved revision instead of the step's input revision.
+        use_output_revision: bool,
     },
     /// Finish the workflow run with a terminal status.
     FinishRun { status: RunStatus },

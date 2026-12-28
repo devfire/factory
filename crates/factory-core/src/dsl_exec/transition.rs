@@ -78,6 +78,7 @@ pub async fn resolve_next_action(
                 StateName::parse(target_name)?,
                 wait,
                 input.pending_artifacts,
+                input.use_output_revision,
             )
             .await
         }
@@ -110,6 +111,7 @@ pub async fn build_wait_for_approval_action(
     state_name: StateName,
     wait: &WaitForApprovalState,
     pending_artifacts: &[NewArtifact],
+    use_output_revision: bool,
 ) -> Result<NextRunAction, StoreError> {
     let (plan_artifact_id, plan_sha256) = find_artifact_ref_by_path(
         artifacts,
@@ -130,6 +132,7 @@ pub async fn build_wait_for_approval_action(
         binding,
         prompt: wait.prompt.clone(),
         timeout: Duration::from_secs(wait.timeout_secs),
+        use_output_revision,
     })
 }
 

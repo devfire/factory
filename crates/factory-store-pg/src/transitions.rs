@@ -221,12 +221,18 @@ impl PgStore {
                 binding,
                 prompt,
                 timeout,
+                use_output_revision,
             } => {
+                let gate_rev = if use_output_revision {
+                    output_rev_id.or(prev_input_rev)
+                } else {
+                    prev_input_rev
+                };
                 enter_approval_wait_tx(
                     &mut tx,
                     metrics.run_id,
                     &gate_state,
-                    prev_input_rev,
+                    gate_rev,
                     binding,
                     &prompt,
                     timeout,

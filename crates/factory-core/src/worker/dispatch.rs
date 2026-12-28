@@ -278,6 +278,7 @@ async fn execute_wait_for_approval_state(
         claimed.task.state_name.clone(),
         wait,
         &[],
+        false,
     )
     .await
     {
