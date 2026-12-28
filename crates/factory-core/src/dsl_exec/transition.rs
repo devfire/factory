@@ -1,13 +1,13 @@
+use super::choice_fields::restore_choice_fields;
 use crate::error::StoreError;
 use crate::identity::AuthContext;
 use crate::ids::{ArtifactId, RelativeArtifactPath, Sha256Hex, StateName};
 use crate::model::{ApprovalBinding, ClaimedTask, IdempotencyPolicy, RetryPolicy, RunStatus};
 use crate::ports::{ArtifactStore, NewArtifact, NextRunAction};
 use factory_dsl::{
-    CatchRule, ChoiceCondition, ChoiceState, ERROR_CODE_WILDCARD, RetryRule, StateDef,
+    CatchRule, ERROR_CODE_WILDCARD, RetryRule, StateDef,
     TaskErrorCode, TaskState, WaitForApprovalState, WorkflowDef,
 };
-use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -237,6 +237,13 @@ fn build_transition_input(
                             });
                         }
                     }
+                    restore_choice_fields(
+                        choice,
+                        src,
+                        pending_artifacts,
+                        &mut out,
+                        MAX_TRANSITION_FIELD_BYTES,
+                    )?;
                 }
             }
             StateDef::Succeed(_) => {
@@ -280,27 +287,6 @@ fn artifact_refs_value(pending_artifacts: &[NewArtifact]) -> Option<serde_json::
     Some(serde_json::Value::Array(refs))
 }
 
-    for rule in &choice.choices {
-    }
-}
-
-    condition: &'a ChoiceCondition,
-) {
-    match condition {
-        ChoiceCondition::And(items) | ChoiceCondition::Or(items) => {
-            for item in items {
-            }
-        }
-        ChoiceCondition::StringEquals { variable, .. }
-        | ChoiceCondition::NumericEquals { variable, .. }
-        | ChoiceCondition::NumericLessThan { variable, .. }
-        | ChoiceCondition::NumericGreaterThan { variable, .. }
-        | ChoiceCondition::BooleanEquals { variable, .. }
-        | ChoiceCondition::IsPresent { variable, .. } => {
-            }
-        }
-    }
-}
 
 struct BoundedCounter {
     remaining: usize,
@@ -320,7 +306,7 @@ impl Write for BoundedCounter {
     }
 }
 
-fn fits_byte_limit(value: &serde_json::Value, max_bytes: usize) -> bool {
+pub(super) fn fits_byte_limit(value: &serde_json::Value, max_bytes: usize) -> bool {
     let mut counter = BoundedCounter {
         remaining: max_bytes,
     };
