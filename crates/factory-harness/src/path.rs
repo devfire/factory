@@ -28,7 +28,9 @@ pub(crate) struct TailReadOutput {
     pub(crate) truncated: bool,
 }
 
-/// Fixed-capacity ring buffer that retains the trailing `max_bytes` of a byte stream.
+/// Fixed-capacity ring buffer that retains the trailing `max_bytes` plus `holdback` of a byte stream.
+/// The extra `holdback` bytes let redaction after eviction still match a secret that the
+/// eviction boundary split in two; callers re-truncate to `max_bytes` after redacting.
 pub(crate) struct TailBuffer {
     max_bytes: usize,
     buf: VecDeque<u8>,
@@ -36,9 +38,9 @@ pub(crate) struct TailBuffer {
 }
 
 impl TailBuffer {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize, holdback: usize) -> Self {
         Self {
-            max_bytes,
+            max_bytes: max_bytes.saturating_add(holdback),
             buf: VecDeque::new(),
             total_bytes: 0,
         }
@@ -87,17 +89,18 @@ impl TailBuffer {
 }
 
 /// Drains an async stream to EOF, retaining at most the trailing `max_bytes`
-/// in memory and passing every raw chunk to `on_chunk` before eviction.
+/// plus `holdback` in memory and passing every raw chunk to `on_chunk` before eviction.
 pub(crate) async fn read_tail_async<R, F>(
     mut reader: R,
     max_bytes: usize,
+    holdback: usize,
     mut on_chunk: F,
 ) -> Result<TailReadOutput, std::io::Error>
 where
     R: AsyncRead + Unpin,
     F: FnMut(&[u8]),
 {
-    let mut tail = TailBuffer::new(max_bytes);
+    let mut tail = TailBuffer::new(max_bytes, holdback);
     let mut chunk = vec![0_u8; 16 * 1024];
     loop {
         let n = reader.read(&mut chunk).await?;
@@ -475,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn read_tail_async_drains_all_chunks_and_keeps_bounded_tail() {
         let mut seen = Vec::new();
-        let out = read_tail_async(std::io::Cursor::new(b"0123456789".to_vec()), 5, |chunk| {
+        let out = read_tail_async(std::io::Cursor::new(b"0123456789".to_vec()), 5, 0, |chunk| {
             seen.extend_from_slice(chunk);
         })
         .await
@@ -490,7 +493,7 @@ mod tests {
     fn tail_buffer_skips_leading_utf8_continuation_bytes_when_truncated() {
         // "é" is 2 bytes (0xC3, 0xA9); keeping 4 bytes of "éabc" (5 bytes)
         // starts on 0xA9, which must be stripped so the tail is valid UTF-8.
-        let mut buf = TailBuffer::new(4);
+        let mut buf = TailBuffer::new(4, 0);
         buf.push("éabc".as_bytes());
         let out = buf.into_output();
         assert!(out.truncated);

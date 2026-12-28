@@ -148,15 +148,17 @@ fn spawn_output_readers(
     secrets: &[String],
     output: &OutputSink,
 ) -> (TailReaderTask, TailReaderTask) {
+    let holdback = redaction_holdback(secrets);
     let tap = LiveTap::new(output, ProcessStream::Stdout, secrets);
     let tap = match stdout_mode {
         StdoutMode::OmpJsonStream => tap.decoding_omp(),
         StdoutMode::Raw => tap,
     };
-    let stdout = spawn_tail_reader(child.stdout.take(), max_bytes, stdout_mode, tap);
+    let stdout = spawn_tail_reader(child.stdout.take(), max_bytes, holdback, stdout_mode, tap);
     let stderr = spawn_tail_reader(
         child.stderr.take(),
         max_bytes,
+        holdback,
         StdoutMode::Raw,
         LiveTap::new(output, ProcessStream::Stderr, secrets),
     );
@@ -293,9 +295,22 @@ pub(super) async fn run_bwrap_and_capture(
     })
 }
 
+/// Extra bytes the stored tail keeps past `max_bytes` so `finish_captured_output` can
+/// still redact a secret the eviction boundary split. Matches the `>= 4` floor of
+/// `redact_secrets`; callers re-truncate to `max_bytes` after redacting.
+fn redaction_holdback(secrets: &[String]) -> usize {
+    secrets
+        .iter()
+        .filter(|s| s.len() >= 4)
+        .map(String::len)
+        .max()
+        .map_or(0, |m| m - 1)
+}
+
 pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
     handle: Option<R>,
     max_bytes: usize,
+    holdback: usize,
     mode: StdoutMode,
     mut live: LiveTap,
 ) -> TailReaderTask {
@@ -315,7 +330,7 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
         };
         match mode {
             StdoutMode::Raw => {
-                let tail = read_tail_async(r, max_bytes, |chunk| live.push(chunk))
+                let tail = read_tail_async(r, max_bytes, holdback, |chunk| live.push(chunk))
                     .await
                     .map_err(|e| {
                         launch_err(format!("failed reading harness stream: {e}"), false)
@@ -328,7 +343,7 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
             }
             StdoutMode::OmpJsonStream => {
                 let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES.max(max_bytes));
-                let tail = read_tail_async(r, max_bytes, |chunk| {
+                let tail = read_tail_async(r, max_bytes, holdback, |chunk| {
                     parser.push(chunk);
                     live.push(chunk);
                 })
@@ -439,6 +454,7 @@ mod tests {
         let ok = super::spawn_tail_reader(
             Some(std::io::Cursor::new(b"hello".to_vec())),
             5,
+            0,
             super::StdoutMode::Raw,
             no_tap(),
         )
@@ -451,6 +467,7 @@ mod tests {
         let truncated = super::spawn_tail_reader(
             Some(std::io::Cursor::new(b"hello!".to_vec())),
             5,
+            0,
             super::StdoutMode::Raw,
             no_tap(),
         )
@@ -481,13 +498,13 @@ mod tests {
                 }
             ]
         });
-            format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.33}}}}\n{envelope}\n");
         let stream = format!(
             "{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"usage\":{{\"cost\":{{\"total\":0.33}}}}}}}}\n{envelope}\n"
         );
         let captured = super::spawn_tail_reader(
             Some(std::io::Cursor::new(stream.as_bytes().to_vec())),
             128,
+            0,
             super::StdoutMode::OmpJsonStream,
             no_tap(),
         )
@@ -505,6 +522,32 @@ mod tests {
             summary.structured_output,
             Some(serde_json::json!({"verdict": "approved"}))
         );
+    }
+
+    #[tokio::test]
+    async fn stored_tail_redacts_secret_split_by_eviction() {
+        let secret = "s3cr3t-value";
+        let secrets = [secret.to_owned()];
+        let holdback = super::redaction_holdback(&secrets);
+        let stream = format!("0123456789{secret}tail");
+        let captured = super::spawn_tail_reader(
+            Some(std::io::Cursor::new(stream.into_bytes())),
+            10,
+            holdback,
+            super::StdoutMode::Raw,
+            no_tap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let redacted = super::redact_secrets(
+            &String::from_utf8_lossy(&captured.tail.bytes),
+            &secrets,
+        );
+        assert!(redacted.contains("[REDACTED]"));
+        let stored = super::tail_truncate_str(redacted, 10);
+        assert!(!stored.contains("s3cr3t"), "stored tail leaked secret head: {stored:?}");
+        assert!(!stored.contains("value"), "stored tail leaked secret tail: {stored:?}");
     }
 
     #[test]
