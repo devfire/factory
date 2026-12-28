@@ -776,6 +776,15 @@ fn validate_condition(
 }
 
 fn validate_json_path(state_name: &str, variable: &str, issues: &mut Vec<String>) {
+    // `stdout` is deliberately withheld from Choice inputs at run time
+    // (`build_transition_input` in factory-core), so a condition on it
+    // can never match; point the author at fields that are provided.
+    if variable == "$.stdout" || variable.starts_with("$.stdout.") {
+        issues.push(format!(
+            "state `{state_name}`: choice variable `{variable}` reads `stdout`, which is never provided to Choice states (use `$.exit_code` or `$.structured_output.*` instead)"
+        ));
+        return;
+    }
     let valid = variable == "$"
         || variable.strip_prefix("$.").is_some_and(|rest| {
             !rest.is_empty()

@@ -747,3 +747,30 @@ fn grandfathered_definitions_parse_existing_but_not_strict() {
     );
     assert!(parse_and_validate_existing(&bad_value).is_err());
 }
+
+#[test]
+fn choice_on_stdout_is_rejected() {
+    // `stdout` never reaches a Choice state, so this workflow could
+    // never take the `no` branch; validation must refuse it.
+    let yaml = r#"
+version: "1"
+name: stdout-choice
+start_at: Decide
+states:
+  Decide:
+    type: choice
+    choices:
+      - condition:
+          string_equals:
+            variable: $.stdout
+            value: "no"
+        next: Done
+    default: Done
+  Done:
+    type: succeed
+"#;
+    let err = parse_and_validate(yaml).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("$.stdout"), "{msg}");
+    assert!(msg.contains("exit_code"), "{msg}");
+}
