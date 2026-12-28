@@ -280,37 +280,23 @@ fn artifact_refs_value(pending_artifacts: &[NewArtifact]) -> Option<serde_json::
     Some(serde_json::Value::Array(refs))
 }
 
-fn collect_choice_root_fields(choice: &ChoiceState) -> BTreeSet<&str> {
-    let mut fields = BTreeSet::new();
     for rule in &choice.choices {
-        collect_condition_root_fields(&rule.condition, &mut fields);
     }
-    fields
 }
 
-fn collect_condition_root_fields<'a>(
     condition: &'a ChoiceCondition,
-    fields: &mut BTreeSet<&'a str>,
 ) {
     match condition {
         ChoiceCondition::And(items) | ChoiceCondition::Or(items) => {
             for item in items {
-                collect_condition_root_fields(item, fields);
             }
         }
-        ChoiceCondition::Not(inner) => collect_condition_root_fields(inner, fields),
         ChoiceCondition::StringEquals { variable, .. }
         | ChoiceCondition::NumericEquals { variable, .. }
         | ChoiceCondition::NumericLessThan { variable, .. }
         | ChoiceCondition::NumericGreaterThan { variable, .. }
         | ChoiceCondition::BooleanEquals { variable, .. }
         | ChoiceCondition::IsPresent { variable, .. } => {
-            if let Some(root) = variable
-                .strip_prefix("$.")
-                .and_then(|rest| rest.split('.').next())
-                .filter(|seg| !seg.is_empty())
-            {
-                fields.insert(root);
             }
         }
     }
@@ -608,6 +594,67 @@ mod tests {
         assert_eq!(
             factory_dsl::eval_choice("ChooseMode", mode_choice, &msg_input).unwrap(),
             "ChooseTarget"
+        );
+    }
+
+    #[tokio::test]
+    async fn offloaded_structured_output_restores_choice_verdict() {
+        let yaml = include_str!("../../../../examples/plan-review-loop.yaml");
+        let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
+        let claimed = test_claimed_task(Utc::now());
+        let artifacts = EmptyArtifacts;
+
+        // Review offloads a >16 KiB structured_output: output_json carries
+        // null plus an artifact ref, the full JSON is the pending artifact.
+        let full = serde_json::json!({
+            "verdict": "approved",
+            "summary": "x".repeat(17 * 1024),
+        });
+        let artifact = NewArtifact::new(
+            RelativeArtifactPath::parse("logs/Review-task-structured-output.json").unwrap(),
+            "application/json",
+            serde_json::to_vec(&full).unwrap(),
+        )
+        .unwrap();
+        let review_output = serde_json::json!({
+            "exit_code": 0,
+            "structured_output": null,
+            "structured_output_artifact": {
+                "id": artifact.id().to_string(),
+                "logical_path": "logs/Review-task-structured-output.json",
+            },
+        });
+        let action = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                next_target: Some("Decide"),
+                end: false,
+                output_json: review_output,
+                use_output_revision: false,
+                pending_artifacts: &[artifact],
+            },
+        )
+        .await
+        .unwrap();
+        let NextRunAction::ScheduleTask { input_json, .. } = action else {
+            panic!("expected ScheduleTask for Decide");
+        };
+        assert_eq!(
+            input_json
+                .pointer("/structured_output/verdict")
+                .and_then(serde_json::Value::as_str),
+            Some("approved")
+        );
+        assert!(input_json.pointer("/structured_output/summary").is_none());
+        assert!(serde_json::to_vec(&input_json).unwrap().len() < 1024);
+        let StateDef::Choice(choice) = workflow.states.get("Decide").unwrap() else {
+            panic!("Decide must be a Choice state");
+        };
+        assert_eq!(
+            factory_dsl::eval_choice("Decide", choice, &input_json).unwrap(),
+            "ApprovePlan"
         );
     }
 }
