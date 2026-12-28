@@ -69,6 +69,7 @@ struct LoginTemplate {
     error: bool,
     local_error: bool,
     next: String,
+    next_encoded: String,
     local_login_enabled: bool,
     github_login_enabled: bool,
     csrf_token: String,
@@ -106,7 +107,10 @@ pub(crate) fn render_login_opts(
 ) -> Response {
     // Sanitize to a same-origin UI path and percent-encode so `&`/`#` in a
     // query/fragment cannot mangle the `?next=` parameter in login.html.
-    let next = factory_core::percent_encoding::encode_rfc3986(safe_next(Some(next)).as_bytes());
+    // Hidden form field takes the raw path (the browser percent-encodes the
+    // submission itself); only the GitHub link takes the encoded form.
+    let next = safe_next(Some(next));
+    let next_encoded = factory_core::percent_encoding::encode_rfc3986(next.as_bytes());
     let (csrf_seed, new_cookie) = if let Some(seed) = cookie_named(headers, LOGIN_CSRF_COOKIE) {
         (seed, None)
     } else {
@@ -119,6 +123,7 @@ pub(crate) fn render_login_opts(
         error,
         local_error,
         next,
+        next_encoded,
         local_login_enabled: auth.local_login_enabled,
         github_login_enabled: auth.github_login_enabled,
         csrf_token: csrf_token_for(&csrf_seed),
