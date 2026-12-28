@@ -239,7 +239,8 @@ impl<'a> Remote<'a> {
                 // Command-line options beat every ssh_config rewrite.
                 // `classify` limits `host` to shell-safe characters.
                 let ssh = format!(
-                    "core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
+                    "core.sshCommand=ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes \
+                     -o IdentityAgent=none -o StrictHostKeyChecking=yes \
                      -o HostName={ip} -o HostKeyAlias='{alias}' \
                      -o CanonicalizeHostname=no -o ControlPath=none"
                 );

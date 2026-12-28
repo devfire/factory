@@ -2,6 +2,17 @@ use super::*;
 use std::path::Path;
 use std::sync::Arc;
 
+/// `env_clear` must not leave curl/ssh free to read the operator's
+/// `~/.netrc` / `~/.ssh` (issue #295): the child's home is pinned.
+#[test]
+fn git_child_home_cannot_supply_credentials() {
+    let cmd = git_command(None, &["ls-remote"], None);
+    // `tokio::Command` exposes no env getter; its `Debug` (the wrapped
+    // `std::Command`) prints the configured env.
+    let debug = format!("{cmd:?}");
+    assert!(debug.contains("HOME=\"/dev/null\""), "{debug}");
+}
+
 /// Allows the loopback servers used below.
 fn local_http() -> RemoteGuard {
     RemoteGuard::unrestricted(Arc::new(SystemResolver))

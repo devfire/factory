@@ -78,6 +78,13 @@ fn git_command(cwd: Option<&Path>, args: &[&str], pinned: Option<&Pinned>) -> Co
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        // `env_clear` alone does not stop curl reading `~/.netrc` or ssh
+        // reading `~/.ssh`: both resolve home from the passwd entry when
+        // `HOME` is unset. Pinning it to `/dev/null` (like the global
+        // config above) makes those paths unreachable; git needs no
+        // writable home because its config is pinned and the credential
+        // helper is empty.
+        .env("HOME", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", pinned.map_or("file", |p| p.protocol))
         .env("GIT_TERMINAL_PROMPT", "0")
         // Env beats `core.askPass`; default fails closed.

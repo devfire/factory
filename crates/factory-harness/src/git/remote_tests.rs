@@ -277,6 +277,22 @@ async fn ssh_connects_to_the_checked_address() {
     assert!(hits.load(Ordering::SeqCst) >= 1);
 }
 
+/// SSH must not read the operator's ssh config or default identities
+/// (issue #295): `-F /dev/null` plus no agent/default keys.
+#[tokio::test]
+async fn ssh_pin_uses_no_user_config_or_default_identities() {
+    let guard = RemoteGuard::unrestricted(script(&[&["127.0.0.1"]]));
+    let pinned = Remote::parse("ssh://git@forge.test/o/r.git", None, &guard)
+        .unwrap()
+        .pin()
+        .await
+        .unwrap();
+    let ssh = pinned.config.join(" ");
+    for option in ["-F /dev/null", "IdentitiesOnly=yes", "IdentityAgent=none"] {
+        assert!(ssh.contains(option), "{ssh}");
+    }
+}
+
 #[test]
 fn urls_git_could_read_differently_are_rejected() {
     for url in [
