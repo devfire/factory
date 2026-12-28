@@ -79,19 +79,25 @@ pub async fn preflight_check_mcp_server(
                     .await
                     .map_err(|e| PreflightError::Retryable(e.to_string()))?;
                 let status = resp.status().as_u16();
+                // Classify first: a slow session cleanup must not turn a
+                // healthy server into a timeout.
+                let result = classify_status(status);
                 if let Some(session) = resp.headers().get("mcp-session-id").cloned() {
                     // Best-effort cleanup; stateless servers may 405/404.
-                    let _cleanup_result: Result<_, reqwest::Error> =
-                        request(reqwest::Method::DELETE)?
+                    if let Ok(cleanup) = request(reqwest::Method::DELETE) {
+                        let cleanup = cleanup
                             .headers(build_mcp_upstream_headers(
                                 &HeaderMap::new(),
                                 config.bearer_value(),
                             ))
                             .header("mcp-session-id", session)
-                            .send()
-                            .await;
+                            .send();
+                        drop(
+                            tokio::time::timeout(std::time::Duration::from_secs(2), cleanup).await,
+                        );
+                    }
                 }
-                classify_status(status)
+                result
             }
             McpTransport::Sse => {
                 let resp = request(reqwest::Method::GET)?

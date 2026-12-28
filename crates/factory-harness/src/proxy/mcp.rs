@@ -72,6 +72,41 @@ pub enum PolicyAction {
     },
 }
 
+/// Rebuild an allowed client frame from known fields only, so keys the
+/// policy never inspected cannot be reinterpreted by a looser upstream
+/// parser. `tools/call` params keep `name`, `arguments` and `_meta`.
+fn rebuild_client_frame(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    method: &str,
+) -> serde_json::Value {
+    let mut frame = serde_json::Map::new();
+    frame.insert(
+        "jsonrpc".to_owned(),
+        serde_json::Value::String("2.0".to_owned()),
+    );
+    if let Some(id) = obj.get("id") {
+        frame.insert("id".to_owned(), id.clone());
+    }
+    frame.insert(
+        "method".to_owned(),
+        serde_json::Value::String(method.to_owned()),
+    );
+    if let Some(params) = obj.get("params") {
+        if method == "tools/call" {
+            let mut kept = serde_json::Map::new();
+            for key in ["name", "arguments", "_meta"] {
+                if let Some(value) = params.get(key) {
+                    kept.insert(key.to_owned(), value.clone());
+                }
+            }
+            frame.insert("params".to_owned(), serde_json::Value::Object(kept));
+        } else {
+            frame.insert("params".to_owned(), params.clone());
+        }
+    }
+    serde_json::Value::Object(frame)
+}
+
 /// Closed client->server method allowlist (B4). Pure and unit-tested.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -111,11 +146,11 @@ pub fn evaluate_client_payload(
         let has_id = id.as_ref().is_some_and(|i| !i.is_null());
         let method = obj.get("method").and_then(serde_json::Value::as_str);
         let Some(method) = method else {
-            // A response or malformed frame from the client: pass through
-            // only if it carries no method (JSON-RPC response to upstream).
-            if obj.contains_key("result") || obj.contains_key("error") {
-                forward.push(item.clone());
-            } else if has_id {
+            // Fail closed: a client frame without a method is not a request
+            // or notification this proxy may forward. Content a looser
+            // upstream parser could reinterpret (e.g. result/error frames)
+            // must never pass through unchecked.
+            if has_id {
                 local.push(jsonrpc_error(
                     &id.unwrap_or_default(),
                     -32600,
@@ -172,7 +207,7 @@ pub fn evaluate_client_payload(
                 }
             }
         }
-        forward.push(item.clone());
+        forward.push(rebuild_client_frame(obj, method));
     }
     match (forward.is_empty(), local.is_empty()) {
         (true, true) => PolicyAction::Local(Vec::new()),
@@ -430,6 +465,20 @@ mod tests {
         assert!(
             matches!(evaluate_client_payload(&batch, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v.len() == 1)
         );
+    }
+
+    #[test]
+    fn client_frame_without_method_is_not_forwarded_and_unknown_keys_are_rebuilt() {
+        let allowed_tools = allowed();
+        let response = serde_json::json!({"jsonrpc":"2.0","id":5,"result":{"ok":true}});
+        assert!(
+            matches!(evaluate_client_payload(&response, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32600)
+        );
+        let sneaky = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{},"extra":"x"},"injected":"y"});
+        assert!(matches!(
+            evaluate_client_payload(&sneaky, Some(&allowed_tools), "t", "s"),
+            PolicyAction::Forward { items, .. } if items.len() == 1 && items[0].get("injected").is_none() && items[0]["params"].get("extra").is_none() && items[0]["params"]["name"] == "read"
+        ));
     }
 
     #[test]

@@ -169,6 +169,71 @@ async fn upstream_401_translated_without_www_authenticate() {
 }
 
 #[tokio::test]
+async fn non_identity_content_encoding_and_unparseable_json_are_refused() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_string("not really gzipped"),
+        )
+        .mount(&upstream)
+        .await;
+    let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!body.contains("not really gzipped"), "{body}");
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw("not json at all", "application/json"),
+        )
+        .mount(&upstream)
+        .await;
+    let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("-32603"), "{body}");
+    assert!(!body.contains("not json at all"), "{body}");
+}
+
+#[tokio::test]
+async fn hanging_session_delete_does_not_fail_preflight() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).insert_header("mcp-session-id", "s1"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&upstream)
+        .await;
+    let proxy = CredentialProxy::new().expect("proxy");
+    proxy.register_mcp_test_override("127.0.0.1", 443, upstream.address().to_owned());
+    let config = mcp_config(&upstream, McpTransport::Http);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &cancel)
+        .await
+        .expect("preflight");
+}
+
+#[tokio::test]
 async fn preflight_sends_json_content_type_and_authenticated_delete() {
     let upstream = MockServer::start().await;
     let auth = || header("authorization", "Bearer mcp-secret-token");

@@ -184,6 +184,8 @@ pub struct SseFrameTransformer {
     config: SseTransformConfig,
     buffer: Vec<u8>,
     scanner: EventScanner,
+    /// The stream-leading BOM has been settled (stripped or ruled out).
+    bom_checked: bool,
 }
 
 impl SseFrameTransformer {
@@ -197,6 +199,7 @@ impl SseFrameTransformer {
                 at_line_start: true,
                 after_cr: false,
             },
+            bom_checked: false,
         }
     }
 
@@ -205,6 +208,19 @@ impl SseFrameTransformer {
     /// Cross-origin/invalid endpoint or oversize event.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, SseTransformError> {
         self.buffer.extend_from_slice(chunk);
+        if !self.bom_checked {
+            // SSE clients strip a leading BOM; the filter must too, or the
+            // first `data:` line looks like an unknown line and is relayed
+            // unchecked.
+            if self.buffer.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                self.buffer.drain(..3);
+                self.bom_checked = true;
+            } else if self.buffer.len() < 3 && [0xEF, 0xBB, 0xBF].starts_with(&self.buffer) {
+                return Ok(Vec::new());
+            } else {
+                self.bom_checked = true;
+            }
+        }
         if self.buffer.len() > MAX_SSE_EVENT_BYTES {
             return Err(SseTransformError::TooLarge);
         }
@@ -225,8 +241,14 @@ impl SseFrameTransformer {
     /// # Errors
     /// Same as [`Self::feed`].
     pub fn finish(&mut self) -> Result<Vec<u8>, SseTransformError> {
-        let event = std::mem::take(&mut self.buffer);
+        let mut event = std::mem::take(&mut self.buffer);
         self.scanner.scanned = 0;
+        if !self.bom_checked {
+            self.bom_checked = true;
+            if event.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                event.drain(..3);
+            }
+        }
         // Nothing buffered, or only the `\n` of an already relayed `\r\n`.
         if event.iter().all(|byte| matches!(byte, b'\r' | b'\n')) {
             return Ok(Vec::new());
@@ -419,6 +441,16 @@ mod tests {
             .flat_map(|chunk| t.feed(chunk).unwrap())
             .collect();
         assert!(out == input.as_bytes());
+    }
+
+    #[test]
+    fn leading_bom_is_stripped_before_filtering() {
+        let mut t = SseFrameTransformer::new(cfg(McpTransport::Http));
+        let out = t
+            .feed(b"\xef\xbb\xbfdata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"read\"},{\"name\":\"write\"}]}}\n\n")
+            .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("read") && !s.contains("write"), "{s}");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use axum::body::{Body, to_bytes};
-use axum::http::{Method, Request, Response, StatusCode};
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use std::sync::Arc;
 
 use super::ProxyState;
@@ -241,6 +241,24 @@ pub(crate) async fn process_request(
     )
 }
 
+/// Fail closed on a non-identity Content-Encoding (including non-UTF-8
+/// header values) despite requesting identity: relaying compressed bytes
+/// would corrupt the sandbox stream and silently record $0 (reqwest here
+/// cannot decompress).
+pub(super) fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(axum::http::header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| {
+            value.to_str().map_or(true, |raw| {
+                !raw.split(',').all(|enc| {
+                    let enc = enc.trim();
+                    enc.is_empty() || enc.eq_ignore_ascii_case("identity")
+                })
+            })
+        })
+}
+
 fn build_upstream_response(
     upstream: reqwest::Response,
     grant: &Grant,
@@ -260,22 +278,7 @@ fn build_upstream_response(
         guard.refund();
     }
     let estimate = estimate.filter(|_| status.is_success());
-    // Fail closed on a non-identity Content-Encoding (including non-UTF-8
-    // header values) despite requesting identity: relaying compressed bytes
-    // would corrupt the sandbox stream and silently record $0 (reqwest here
-    // cannot decompress).
-    let non_identity_encoding = upstream
-        .headers()
-        .get_all(axum::http::header::CONTENT_ENCODING)
-        .iter()
-        .any(|value| {
-            value.to_str().map_or(true, |raw| {
-                !raw.split(',').all(|enc| {
-                    let enc = enc.trim();
-                    enc.is_empty() || enc.eq_ignore_ascii_case("identity")
-                })
-            })
-        });
+    let non_identity_encoding = has_non_identity_content_encoding(upstream.headers());
     if non_identity_encoding {
         // Refund first: the charge below is the same estimate, so the
         // two must not stack.

@@ -13,7 +13,7 @@ use super::mcp::{is_hop, jsonrpc_error};
 use super::mcp_sse::{
     SseFrameTransformer, SseTransformConfig, SseTransformError, transform_jsonrpc_payload,
 };
-use super::server::error_response;
+use super::server::{error_response, has_non_identity_content_encoding};
 use super::usage::try_increment_below;
 
 const MAX_MCP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -86,6 +86,12 @@ pub(super) async fn build_mcp_response(
         let body = jsonrpc_error(&request_id, -32001, "MCP upstream authentication failed");
         return json_response(StatusCode::BAD_GATEWAY, body.to_string());
     }
+    if has_non_identity_content_encoding(upstream.headers()) {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "MCP upstream returned an unsupported content encoding",
+        );
+    }
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = upstream
@@ -123,9 +129,12 @@ pub(super) async fn build_mcp_response(
     if buf.is_empty() && status.is_success() && !local_errors.is_empty() {
         return local_response(local_errors, true);
     }
-    if (content_type.contains("json") || !buf.is_empty())
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf)
-    {
+    if content_type.contains("json") && !buf.is_empty() {
+        // Fail closed: a JSON-typed body that does not parse is never
+        // relayed raw (the client would interpret it unchecked).
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+            return dropped_response(status, &request_id);
+        };
         let Some(v) = merge_json(&v, config, local_errors) else {
             return dropped_response(status, &request_id);
         };
