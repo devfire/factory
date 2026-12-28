@@ -399,3 +399,38 @@ async fn ambiguous_llm_provider_matches_fail_clearly() {
         String::from_utf8_lossy(&bind_out.stderr)
     );
 }
+
+/// `mcp-bindings` keeps stdout parseable as JSON; the unrestricted-tools
+/// notice goes to stderr (see #332 item 1).
+#[tokio::test]
+async fn mcp_bindings_notice_goes_to_stderr() {
+    let api = MockServer::start().await;
+    let wf_id = Uuid::from_u128(30);
+    let srv_id = Uuid::from_u128(31);
+    answer(
+        &api,
+        "GET",
+        &format!("/v1/workflows/{wf_id}/mcp-servers"),
+        json!({
+            "workflow_id": wf_id,
+            "bindings": [{
+                "workflow_id": wf_id,
+                "mcp_server_id": srv_id,
+                "name": "srv",
+                "allowed_tools": null,
+            }],
+        }),
+    )
+    .await;
+    let out = factory(&api, &["workflow", "mcp-bindings", &wf_id.to_string()]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["bindings"][0]["name"], "srv");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("All tools"), "{stderr}");
+}
