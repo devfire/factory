@@ -39,16 +39,17 @@ pub struct WorkflowReviewContext {
 }
 
 /// Resolves the argv a `command` state will execute: its own `argv`, else
-/// the run's `verify_command`, else the factory default. Single source for
-/// both execution ([`super::request`]) and review, so they cannot drift.
+/// the run's `verify_command`. `None` when neither source provides one;
+/// there is no factory default. Single source for both execution
+/// ([`super::request`]) and review, so they cannot drift.
 #[must_use]
-pub fn resolve_command_argv(action: &CommandAction, run: &WorkflowRun) -> Vec<String> {
+pub fn resolve_command_argv(action: &CommandAction, run: &WorkflowRun) -> Option<Vec<String>> {
     if !action.argv.is_empty() {
-        action.argv.clone()
+        Some(action.argv.clone())
     } else if !run.verify_command.is_empty() {
-        run.verify_command.clone()
+        Some(run.verify_command.clone())
     } else {
-        vec!["cargo".into(), "test".into(), "--all-targets".into()]
+        None
     }
 }
 
@@ -104,7 +105,7 @@ pub fn effective_commands(def: &WorkflowDef, run: &WorkflowRun) -> Vec<Effective
             };
             Some(EffectiveCommand {
                 state_name: name.clone(),
-                argv: resolve_command_argv(action, run),
+                argv: resolve_command_argv(action, run).unwrap_or_default(),
                 env: resolve_command_env(action, run),
             })
         })

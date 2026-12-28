@@ -147,6 +147,7 @@ impl PgStore {
         }
 
         let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&source.yaml)?;
+        dsl_exec::check_command_states_have_command(&workflow, &req.verify_command)?;
         if let RunTarget::Url(url) = &req.target {
             dsl_exec::check_bare_url_publication(&workflow, url)?;
         }

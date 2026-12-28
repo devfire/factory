@@ -39,7 +39,7 @@ pub enum HarnessCommand {
         /// Effective cap (bytes) on captured harness stdout and stderr, per stream.
         max_output_bytes: OutputByteLimit,
     },
-    /// Run a direct command array (e.g., `["cargo", "test", "--all-targets"]`)
+    /// Run a direct command array (e.g., `["python3", "-m", "unittest"]`)
     /// with optional deterministic environment variables.
     Command {
         argv: Vec<String>,

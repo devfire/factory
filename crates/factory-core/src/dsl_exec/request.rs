@@ -244,7 +244,16 @@ async fn prepare_command_action(
     let mut input_files = Vec::new();
     load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
     let merged_env = super::review_context::resolve_command_env(action, &claimed.run);
-    let resolved_argv = super::review_context::resolve_command_argv(action, &claimed.run);
+    let resolved_argv = super::review_context::resolve_command_argv(action, &claimed.run)
+        .ok_or_else(|| {
+            StoreError::Domain(DomainError::InvalidWorkflow {
+                reason: format!(
+                    "state `{}`: command step has no argv and the run has no verify_command \
+                     (no factory default command)",
+                    claimed.task.state_name
+                ),
+            })
+        })?;
 
     Ok(PreparedHarnessAction {
         workspace_mode: map_workspace(*workspace),

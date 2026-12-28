@@ -41,6 +41,40 @@ pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), StoreError
     Ok((def, sha))
 }
 
+/// Refuses a run whose `command` state would execute nothing: a state with
+/// no `argv` needs the run's `verify_command`, and there is no factory
+/// default command.
+///
+/// # Errors
+///
+/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` naming the
+/// first such state.
+pub fn check_command_states_have_command(
+    workflow: &WorkflowDef,
+    verify_command: &[String],
+) -> Result<(), StoreError> {
+    if !verify_command.is_empty() {
+        return Ok(());
+    }
+    for (name, state) in &workflow.states {
+        let StateDef::Task(task) = state else {
+            continue;
+        };
+        let factory_dsl::TaskAction::Command(action) = &task.action else {
+            continue;
+        };
+        if action.argv.is_empty() {
+            return Err(StoreError::Domain(DomainError::InvalidWorkflow {
+                reason: format!(
+                    "state `{name}`: command step has no argv and the run has no verify_command \\
+                     (no factory default command)"
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Returns the initial state name and idempotency policy for a validated workflow.
 ///
 /// # Errors
@@ -190,5 +224,17 @@ mod tests {
             panic!("expected omp_yolo");
         };
         assert!(prompt.contains(&sha.to_string()));
+    }
+
+    #[test]
+    fn bare_command_state_is_refused_without_verify_command() {
+        // Issue #281: no factory default command.
+        let yaml = "version: \"1\"\nname: bare\nstart_at: Verify\ndefault_max_output_bytes: 1024\nstates:\n  Verify:\n    type: task\n    action:\n      kind: command\n    end: true\n";
+        let (def, _) = parse_workflow(yaml).unwrap();
+        let err = check_command_states_have_command(&def, &[]).unwrap_err();
+        assert!(err.to_string().contains("`Verify`"), "{err}");
+        assert!(
+            check_command_states_have_command(&def, &["python3".to_owned()]).is_ok()
+        );
     }
 }
