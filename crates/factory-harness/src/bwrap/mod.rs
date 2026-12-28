@@ -89,3 +89,8 @@ pub(super) const SANDBOX_QUOTA_CHECK_INTERVAL: std::time::Duration =
 /// Longest pause between two quota watchdog checks, however slow a check is.
 pub(super) const SANDBOX_QUOTA_CHECK_INTERVAL_MAX: std::time::Duration =
     std::time::Duration::from_secs(5);
+/// Most entries (files, directories, symlinks) a quota walk visits before
+/// it stops and reports over quota. Bounds the walk of a tree full of tiny
+/// or empty files, which never trips a byte cap; also caps the number of
+/// inodes the sandbox can create inside the quota.
+pub(super) const SANDBOX_QUOTA_MAX_ENTRIES: u64 = 1_000_000;

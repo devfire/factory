@@ -146,7 +146,7 @@ async fn assert_within(trees: &[PathBuf], max_bytes: u64) -> Result<(), HarnessE
     let trees = trees.to_vec();
     let over = tokio::task::spawn_blocking(move || {
         for tree in &trees {
-            if dir_size_capped(tree, max_bytes)? > max_bytes {
+            if dir_size_capped(tree, max_bytes, u64::MAX)? > max_bytes {
                 return Ok(true);
             }
         }
