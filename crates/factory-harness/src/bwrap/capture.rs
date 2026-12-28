@@ -481,8 +481,10 @@ mod tests {
                 }
             ]
         });
-        let stream =
             format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.33}}}}\n{envelope}\n");
+        let stream = format!(
+            "{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"usage\":{{\"cost\":{{\"total\":0.33}}}}}}}}\n{envelope}\n"
+        );
         let captured = super::spawn_tail_reader(
             Some(std::io::Cursor::new(stream.as_bytes().to_vec())),
             128,

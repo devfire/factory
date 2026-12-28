@@ -151,7 +151,7 @@ impl OmpStreamParser {
         if trimmed.len() > STREAMING_THRESHOLD {
             if let Some((cost, structured, is_agent_end)) = streaming_summary(trimmed) {
                 if let Some(cost) = cost {
-                    self.cost_usd = Some(cost);
+                    self.cost_usd = Some(self.cost_usd.unwrap_or_default().saturating_add(cost));
                 }
                 // An agent_end always decides structured_output (even
                 // with no confirmed yield), matching the DOM path; other
@@ -168,7 +168,7 @@ impl OmpStreamParser {
         }
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) {
             if let Some(cost) = extract_cost(&val) {
-                self.cost_usd = Some(cost);
+                self.cost_usd = Some(self.cost_usd.unwrap_or_default().saturating_add(cost));
             }
             // An agent_end is terminal: events printed after it carry
             // no result and must not replace its answer.
@@ -185,9 +185,15 @@ impl OmpStreamParser {
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct StreamingUsage {
+struct StreamingUsageCost {
     #[serde(default)]
-    cost_usd: Option<f64>,
+    total: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamingMessageUsage {
+    #[serde(default)]
+    cost: Option<StreamingUsageCost>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -210,6 +216,8 @@ struct StreamingMessage {
     is_error: Option<bool>,
     #[serde(default)]
     details: Option<StreamingDetails>,
+    #[serde(default)]
+    usage: Option<StreamingMessageUsage>,
 }
 
 /// `messages` array deserialized by keeping only the confirmed yield
@@ -269,11 +277,7 @@ struct StreamingEnvelope {
     #[serde(default, rename = "type")]
     type_: Option<String>,
     #[serde(default)]
-    cost_usd: Option<f64>,
-    #[serde(default)]
-    total_cost_usd: Option<f64>,
-    #[serde(default)]
-    usage: Option<StreamingUsage>,
+    message: Option<StreamingMessage>,
     #[serde(default)]
     messages: YieldItemsOnly,
 }
@@ -286,9 +290,10 @@ struct StreamingEnvelope {
 fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json::Value>, bool)> {
     let env: StreamingEnvelope = serde_json::from_slice(bytes).ok()?;
     let cost = env
-        .cost_usd
-        .or(env.total_cost_usd)
-        .or_else(|| env.usage.and_then(|u| u.cost_usd))
+        .message
+        .and_then(|m| m.usage)
+        .and_then(|u| u.cost)
+        .and_then(|c| c.total)
         .and_then(|v| CostUsd::try_from_usd_f64(v).ok());
     let is_agent_end = env.type_.as_deref() == Some("agent_end");
     let structured = if is_agent_end {
@@ -332,7 +337,7 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if let Some(line_cost) = extract_cost(&val) {
-                cost = Some(line_cost);
+                cost = Some(cost.unwrap_or_default().saturating_add(line_cost));
             }
             let is_agent_end =
                 val.get("type").and_then(serde_json::Value::as_str) == Some("agent_end");
@@ -459,18 +464,15 @@ fn assemble_yield_output(items: &[YieldItem]) -> Option<serde_json::Value> {
         .and_then(|item| item.data.clone())
 }
 
+/// Cost of one `message_end` event: omp reports it at
+/// `message.usage.cost.total` (e.g. `{"input":0.003,"output":0.004,"total":0.007}`).
+/// Callers sum these per-event costs; there is no envelope-level total.
 fn extract_cost(val: &serde_json::Value) -> Option<CostUsd> {
-    val.get("cost_usd")
+    val.get("message")
+        .and_then(|m| m.get("usage"))
+        .and_then(|u| u.get("cost"))
+        .and_then(|c| c.get("total"))
         .and_then(serde_json::Value::as_f64)
-        .or_else(|| {
-            val.get("total_cost_usd")
-                .and_then(serde_json::Value::as_f64)
-        })
-        .or_else(|| {
-            val.get("usage")
-                .and_then(|u| u.get("cost_usd"))
-                .and_then(serde_json::Value::as_f64)
-        })
         .and_then(|v| CostUsd::try_from_usd_f64(v).ok())
 }
 
@@ -480,7 +482,9 @@ mod tests {
 
     #[test]
     fn parse_omp_jsonl_extracts_cost() {
-        let out = "{\"event\":\"start\"}\n{\"event\":\"done\",\"usage\":{\"cost_usd\":0.42}}\n";
+        // Real `omp --mode=json` shape: per-message cost at
+        // `message.usage.cost.total`, summed over `message_end` events.
+        let out = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"cost\":{\"input\":0.003,\"output\":0.004,\"total\":0.007}}}}\n{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"cost\":{\"input\":0.2,\"output\":0.213,\"total\":0.413}}}}\n";
         let (cost, obj) = parse_omp_json_stdout(out);
         assert_eq!(cost, Some(CostUsd::try_from_micros(420_000).unwrap()));
         assert!(obj.is_some());
@@ -562,8 +566,9 @@ mod tests {
             "type": "agent_end",
             "messages": messages,
         });
-        let out =
-            format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.15}}}}\n{envelope}\n");
+        let out = format!(
+            "{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"usage\":{{\"cost\":{{\"total\":0.15}}}}}}}}\n{envelope}\n"
+        );
         let (cost, obj) = parse_omp_json_stdout(&out);
         assert_eq!(cost, Some(CostUsd::try_from_micros(150_000).unwrap()));
         assert_eq!(obj, None);
@@ -589,8 +594,9 @@ mod tests {
                 }
             ]
         });
-        let stream =
-            format!("{{\"type\":\"turn_end\",\"usage\":{{\"cost_usd\":0.27}}}}\n{envelope}\n");
+        let stream = format!(
+            "{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"usage\":{{\"cost\":{{\"total\":0.27}}}}}}}}\n{envelope}\n"
+        );
         let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
         for chunk in stream.as_bytes().chunks(37) {
             parser.push(chunk);
@@ -608,10 +614,10 @@ mod tests {
 
     #[test]
     fn stream_parser_skips_oversized_line_and_keeps_parsing_subsequent_lines() {
-        let mut parser = OmpStreamParser::new(64);
+        let mut parser = OmpStreamParser::new(128);
         let huge_line = format!("{{\"noise\":\"{}\"}}\n", "a".repeat(200));
         parser.push(huge_line.as_bytes());
-        parser.push(b"{\"type\":\"turn_end\",\"usage\":{\"cost_usd\":0.05}}\n");
+        parser.push(b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"cost\":{\"total\":0.05}}}}\n");
         let summary = parser.finish();
         assert_eq!(
             summary.cost_usd,
@@ -661,7 +667,7 @@ mod tests {
                 ]
             });
             let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
-            parser.push(b"{\"type\":\"turn_end\",\"usage\":{\"cost_usd\":0.1}}\n");
+            parser.push(b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"cost\":{\"total\":0.1}}}}\n");
             parser.push(envelope.to_string().as_bytes());
             parser.push(b"\n");
             assert_eq!(
