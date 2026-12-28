@@ -26,9 +26,9 @@ use factory_core::ids::Sha256Hex;
 
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on `GET /v1/runs/{run_id}/plan` JSON responses: a legitimate
-/// `MAX_ARTIFACT_BYTES` plan plus JSON string escaping and `PlanResponse`
-/// envelope metadata (`approval`, `sha256`, `content_type`).
-pub(crate) const MAX_PLAN_RESPONSE_BYTES: usize = MAX_ARTIFACT_BYTES * 2 + 64 * 1024;
+/// `MAX_ARTIFACT_BYTES` plan plus JSON string escaping, the bound workflow
+/// YAML (at most 64 KiB, escaped), and `PlanResponse` envelope metadata.
+pub(crate) const MAX_PLAN_RESPONSE_BYTES: usize = MAX_ARTIFACT_BYTES * 2 + 256 * 1024;
 const IDEMPOTENCY_IN_PROGRESS_URN: &str = "urn:factory:error:idempotency-in-progress";
 
 /// Client-grade retry & timeout configuration (separate from worker `RetryPolicy`).

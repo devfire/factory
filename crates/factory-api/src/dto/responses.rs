@@ -253,6 +253,24 @@ pub struct RunDetailResponse {
     pub latest_approval: Option<ApprovalResponse>,
 }
 
+/// One workflow `command` state resolved exactly as it will execute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EffectiveCommandResponse {
+    pub state_name: String,
+    pub argv: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl From<factory_core::dsl_exec::EffectiveCommand> for EffectiveCommandResponse {
+    fn from(c: factory_core::dsl_exec::EffectiveCommand) -> Self {
+        Self {
+            state_name: c.state_name,
+            argv: c.argv,
+            env: c.env,
+        }
+    }
+}
+
 /// Response body for `GET /v1/runs/{run_id}/plan`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlanResponse {
@@ -262,6 +280,15 @@ pub struct PlanResponse {
     pub content_type: String,
     /// Lossy UTF-8 rendering of `plan.md`; exact raw bytes are available via the artifact download endpoint.
     pub body_utf8: String,
+    /// Canonical SHA-256 of the exact workflow revision bound to this run.
+    pub workflow_sha256: String,
+    /// Saved workflow revision number, when the run came from a saved workflow.
+    pub workflow_revision: Option<u32>,
+    /// Exact workflow YAML snapshotted on the run at creation.
+    pub workflow_yaml: String,
+    /// Effective command argv and env for every command state, resolved on
+    /// the host so reviewers can compare them against the plan.
+    pub effective_commands: Vec<EffectiveCommandResponse>,
 }
 
 /// Wire representation of an `ArtifactSummary` (no binary payload).

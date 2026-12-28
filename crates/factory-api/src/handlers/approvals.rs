@@ -32,16 +32,24 @@ pub async fn get_plan(
     Extension(auth): Extension<AuthContext>,
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<PlanResponse>, ApiError> {
-    let (approval, artifact) = state
+    let (approval, artifact, run) = state
         .approvals()
         .plan(&auth, RunId::from_uuid(run_id))
         .await?;
+    // Fail closed rather than show a plan beside a workflow revision that
+    // no longer hashes to the SHA the approval binds.
+    let ctx = factory_core::dsl_exec::build_workflow_review_context(&run)
+        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
 
     Ok(Json(PlanResponse {
         approval: approval.map(Into::into),
         sha256: artifact.sha256.as_str().to_owned(),
         content_type: artifact.content_type,
         body_utf8: String::from_utf8_lossy(&artifact.body).into_owned(),
+        workflow_sha256: ctx.workflow_sha256.as_str().to_owned(),
+        workflow_revision: ctx.workflow_revision,
+        workflow_yaml: ctx.workflow_yaml,
+        effective_commands: ctx.effective_commands.into_iter().map(Into::into).collect(),
     }))
 }
 

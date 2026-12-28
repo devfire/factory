@@ -8626,6 +8626,26 @@ components:
           type:
           - string
           - "null"
+    EffectiveCommandResponse:
+      type: object
+      description: One workflow `command` state resolved exactly as it will execute.
+      required:
+      - state_name
+      - argv
+      - env
+      properties:
+        argv:
+          type: array
+          items:
+            type: string
+        env:
+          type: object
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        state_name:
+          type: string
     EnrollLlmProviderRequest:
       type: object
       description: |-
@@ -9447,6 +9467,9 @@ components:
       - sha256
       - content_type
       - body_utf8
+      - workflow_sha256
+      - workflow_yaml
+      - effective_commands
       properties:
         approval:
           oneOf:
@@ -9460,8 +9483,28 @@ components:
             artifact download endpoint.
         content_type:
           type: string
+        effective_commands:
+          type: array
+          items:
+            $ref: "#/components/schemas/EffectiveCommandResponse"
+          description: |-
+            Effective command argv and env for every command state, resolved on
+            the host so reviewers can compare them against the plan.
         sha256:
           type: string
+        workflow_revision:
+          type:
+          - integer
+          - "null"
+          format: int32
+          description: Saved workflow revision number, when the run came from a saved workflow.
+          minimum: 0
+        workflow_sha256:
+          type: string
+          description: Canonical SHA-256 of the exact workflow revision bound to this run.
+        workflow_yaml:
+          type: string
+          description: Exact workflow YAML snapshotted on the run at creation.
     ProblemDetails:
       type: object
       description: RFC 9457 Problem Details response body (`application/problem+json`).

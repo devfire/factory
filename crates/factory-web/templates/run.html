@@ -51,6 +51,17 @@
               {% when ApprovalStatus::TimedOut %}Approval timed out
             {% endmatch %}</strong>
             <div>Plan SHA-256: <code>{{ approval_plan_sha256 }}</code></div>
+            <div>Workflow SHA-256: <code>{{ approval_workflow_sha256 }}</code>{% if let Some(rev) = approval_workflow_revision %} (revision {{ rev }}){% endif %}</div>
+            {% if !approval_effective_commands.is_empty() %}
+            <div>Effective commands:
+              <ul>
+                {% for cmd in approval_effective_commands %}<li><code>{{ cmd }}</code></li>{% endfor %}
+              </ul>
+            </div>
+            {% endif %}
+            {% if !approval_workflow_yaml.is_empty() %}
+            <details><summary>Bound workflow YAML</summary><pre>{{ approval_workflow_yaml }}</pre></details>
+            {% endif %}
           </div>
           {% if *status == ApprovalStatus::Pending %}
           <form method="post" action="/ui/runs/{{ line.id }}/decision">

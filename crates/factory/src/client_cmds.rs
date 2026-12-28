@@ -253,6 +253,36 @@ pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid, raw: bool) -> Re
         ),
         None => println!("# No approval requested (sha256: {})\n", plan.sha256),
     }
+    // The exact workflow revision this plan is approved against, with the
+    // effective commands that will execute; workflow-authored, so escaped
+    // like the plan unless `raw`.
+    let mut workflow_info = String::from("Workflow sha256: ");
+    workflow_info.push_str(&plan.workflow_sha256);
+    if let Some(revision) = plan.workflow_revision {
+        workflow_info.push_str(" (revision ");
+        workflow_info.push_str(&revision.to_string());
+        workflow_info.push(')');
+    }
+    workflow_info.push('\n');
+    for cmd in &plan.effective_commands {
+        workflow_info.push_str("Effective command ");
+        workflow_info.push_str(&cmd.state_name);
+        workflow_info.push_str(": argv=");
+        workflow_info
+            .push_str(&serde_json::to_string(&cmd.argv).unwrap_or_else(|_| "[]".to_owned()));
+        workflow_info.push_str(" env=");
+        workflow_info
+            .push_str(&serde_json::to_string(&cmd.env).unwrap_or_else(|_| "{}".to_owned()));
+        workflow_info.push('\n');
+    }
+    workflow_info.push_str("Workflow YAML:\n");
+    workflow_info.push_str(&plan.workflow_yaml);
+    if raw {
+        print!("{workflow_info}");
+    } else {
+        print_untrusted(&workflow_info);
+    }
+    println!("\nPlan:");
     if raw {
         print!("{}", plan.body_utf8);
     } else {

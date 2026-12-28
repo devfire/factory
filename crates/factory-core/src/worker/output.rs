@@ -190,6 +190,7 @@ mod tests {
             outputs: Vec::new(),
             require_approval_binding: false,
             publish_revision: false,
+            include_workflow_snapshot: false,
         });
         let chunk = format!(
             "{{\"type\":\"message_update\",\"delta\":\"{}\",\"token\":\"[REDACTED]\"}}\n",

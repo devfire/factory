@@ -155,6 +155,7 @@ async fn prepare_omp_yolo_action(
         outputs,
         require_approval_binding,
         publish_revision,
+        include_workflow_snapshot,
     } = action;
 
     let remaining_budget = claimed
@@ -175,6 +176,27 @@ async fn prepare_omp_yolo_action(
     if *require_approval_binding {
         let plan_artifact = verify_approval_binding(store, artifacts, claimed).await?;
         input_files.push((plan_artifact.logical_path, plan_artifact.body));
+    }
+    if *include_workflow_snapshot {
+        // Host-generated from the run's bound snapshot; fails closed when
+        // the snapshot no longer hashes to `workflow_sha256`, so a reviewer
+        // can never be shown a different revision than the one approved.
+        let ctx = super::build_workflow_review_context(&claimed.run)?;
+        for (path, body) in [
+            (
+                super::review_context::WORKFLOW_SNAPSHOT_PATH,
+                claimed.run.workflow_yaml.as_bytes(),
+            ),
+            (
+                super::review_context::WORKFLOW_REVIEW_PATH,
+                super::render_workflow_review_context(&ctx).as_bytes(),
+            ),
+        ] {
+            let rel = RelativeArtifactPath::parse(path)?;
+            if !input_files.iter().any(|(existing, _)| existing == &rel) {
+                input_files.push((rel, body.to_vec()));
+            }
+        }
     }
     load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
 
@@ -210,28 +232,19 @@ async fn prepare_command_action(
     action: &CommandAction,
 ) -> Result<PreparedHarnessAction, StoreError> {
     let CommandAction {
-        argv,
-        env,
         workspace,
         network,
         max_output_bytes: step_max_output_bytes,
         inputs,
         outputs,
         publish_revision,
+        ..
     } = action;
 
     let mut input_files = Vec::new();
     load_extra_inputs(artifacts, claimed, inputs, &mut input_files).await?;
-    // The repository's environment underlies the step's own.
-    let mut merged_env = claimed.run.environment.clone();
-    merged_env.extend(env.clone());
-    let resolved_argv = if !argv.is_empty() {
-        argv.clone()
-    } else if !claimed.run.verify_command.is_empty() {
-        claimed.run.verify_command.clone()
-    } else {
-        vec!["cargo".into(), "test".into(), "--all-targets".into()]
-    };
+    let merged_env = super::review_context::resolve_command_env(action, &claimed.run);
+    let resolved_argv = super::review_context::resolve_command_argv(action, &claimed.run);
 
     Ok(PreparedHarnessAction {
         workspace_mode: map_workspace(*workspace),
@@ -502,7 +515,9 @@ fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
     // Single pass over the template: substituted values are never
     // re-scanned, so a literal placeholder inside run.prompt, feedback, or
     // work item title cannot be expanded a second time.
-    let placeholders: [(&str, &str); 7] = [
+    let workflow_sha = claimed.run.workflow_sha256.as_str();
+    let placeholders: [(&str, &str); 8] = [
+        ("{{run.workflow_sha256}}", workflow_sha),
         ("{{run.prompt}}", &claimed.run.prompt),
         ("{{input.approval_feedback_section}}", &feedback_section),
         ("{{input.approval_feedback}}", feedback_raw),

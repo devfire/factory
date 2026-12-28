@@ -67,7 +67,14 @@ states:
       model: openrouter/deepseek/deepseek-v4.1-flash-1214
       prompt: |
         Review the implementation plan at /in/plan.md against the repo
-        at /workspace (read-only). Write detailed, actionable feedback
+        at /workspace (read-only). Also review the exact workflow revision
+        being approved: /in/workflow.yaml (bound workflow_sha256
+        {{run.workflow_sha256}}) and the host-generated effective commands
+        in /in/workflow-review.md. Compare every command, argument, and
+        environment variable the plan assumes (for example PYTHONPATH or
+        test-discovery flags) against those effective commands; a mismatch
+        between the plan and the effective verification commands is a
+        blocking finding. Write detailed, actionable feedback
         to /out/review.md using your file-writing tools, whether or not
         the plan is approved. Your final reply MUST be exactly the
         structured JSON verdict: {"verdict": "approved"} if the plan is
@@ -75,6 +82,7 @@ states:
         "summary" string if it is not.
       workspace: read_only
       network: enabled
+      include_workflow_snapshot: true
       inputs:
         - plan.md
       outputs:
@@ -116,7 +124,7 @@ states:
 
   ApprovePlan:
     type: wait_for_approval
-    prompt: Review /out/plan.md and approve to implement.
+    prompt: Review /out/plan.md and the bound workflow revision (workflow SHA and effective commands shown with the plan) and approve to implement.
     plan_artifact: plan.md
     timeout_secs: 86400
     on_approve: Implement

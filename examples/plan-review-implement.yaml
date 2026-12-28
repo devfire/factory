@@ -85,10 +85,20 @@ states:
         the plan is ready to implement, or {"verdict": "changes_requested"}
         with a "summary" string if it is not.
 
+        Also review the exact workflow revision being approved:
+        /in/workflow.yaml (bound workflow_sha256 {{run.workflow_sha256}})
+        and the host-generated effective commands in
+        /in/workflow-review.md. Compare every command, argument, and
+        environment variable the plan assumes (for example PYTHONPATH or
+        test-discovery flags) against those effective commands; a mismatch
+        between the plan and the effective verification commands is a
+        blocking finding.
+
         Request:
         {{run.prompt}}
       workspace: read_only
       network: enabled
+      include_workflow_snapshot: true
       # Review transcripts run verbose; allow up to 8 MiB for this step.
       max_output_bytes: 8388608
       inputs:
@@ -122,6 +132,10 @@ states:
         do not demand extra features, hardening or tests beyond it. List
         anything else under "Non-blocking notes"; notes alone never justify
         changes_requested.
+        The bound workflow revision is at /in/workflow.yaml
+        (workflow_sha256 {{run.workflow_sha256}}) with host-generated
+        effective commands in /in/workflow-review.md; a plan/effective
+        command mismatch remains a blocking finding.
         Write your findings to /out/review.md using your file-writing
         tools, whether or not the plan is approved. Your final reply MUST
         be exactly the structured JSON verdict: {"verdict": "approved"} if
@@ -132,6 +146,7 @@ states:
         {{run.prompt}}
       workspace: read_only
       network: enabled
+      include_workflow_snapshot: true
       # Review transcripts run verbose; allow up to 8 MiB for this step.
       max_output_bytes: 8388608
       inputs:
@@ -180,7 +195,9 @@ states:
     type: wait_for_approval
     prompt: >-
       The reviewer did not approve this plan. Read plan.md and review.md,
-      then approve to implement it as is, or reject with feedback.
+      check the bound workflow revision (workflow SHA and effective
+      commands shown with the plan), then approve to implement it as is,
+      or reject with feedback.
     plan_artifact: plan.md
     timeout_secs: 86400
     on_approve: Implement

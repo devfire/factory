@@ -230,6 +230,14 @@ pub struct OmpYoloAction {
     pub require_approval_binding: bool,
     #[serde(default)]
     pub publish_revision: bool,
+    /// When true, the host injects the run's bound workflow snapshot
+    /// (`workflow.yaml`) and a host-generated `workflow-review.md` listing
+    /// the workflow SHA-256 and effective command argv/env as input files,
+    /// so a reviewer approves the exact revision that will execute rather
+    /// than only the plan text. Skipped when false so existing workflow
+    /// canonical hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_workflow_snapshot: bool,
 }
 
 /// Payload of [`TaskAction::Command`].
@@ -279,6 +287,12 @@ pub struct GitPublishAction {
 
 const fn default_network_enabled() -> NetworkPolicy {
     NetworkPolicy::Enabled
+}
+
+// Signature fixed by `skip_serializing_if`, which passes `&bool`.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Executable task state with optional retry and catch policies.

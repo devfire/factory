@@ -101,9 +101,9 @@ pub use requests::{
 };
 pub use responses::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
-    EventListResponse, EventResponse, HealthResponse, PlanResponse, RUN_STREAM_DONE,
-    RUN_STREAM_EVENT, RunDetailResponse, RunLimitsResponse, RunListResponse, RunResponse,
-    RunStatusResponse, RunStreamDoneResponse, SNAPSHOT_STREAM_EVENT, TaskResponse,
+    EffectiveCommandResponse, EventListResponse, EventResponse, HealthResponse, PlanResponse,
+    RUN_STREAM_DONE, RUN_STREAM_EVENT, RunDetailResponse, RunLimitsResponse, RunListResponse,
+    RunResponse, RunStatusResponse, RunStreamDoneResponse, SNAPSHOT_STREAM_EVENT, TaskResponse,
     ValidateWorkflowApiResponse,
 };
 pub use task_logs::{

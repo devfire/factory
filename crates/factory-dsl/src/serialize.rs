@@ -94,6 +94,7 @@ fn prune_task_action(obj: &mut Map<String, Value>) {
             remove_if_empty_array(obj, "outputs");
             remove_if_false(obj, "require_approval_binding");
             remove_if_false(obj, "publish_revision");
+            remove_if_false(obj, "include_workflow_snapshot");
         }
         Some("command") => {
             remove_if_empty_array(obj, "argv");

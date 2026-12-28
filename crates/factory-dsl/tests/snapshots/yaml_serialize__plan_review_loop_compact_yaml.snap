@@ -9,7 +9,9 @@ states:
   ApprovePlan:
     on_approve: Implement
     on_reject: PlanRevise
-    prompt: Review /out/plan.md and approve to implement.
+    prompt: >-
+      Review /out/plan.md and the bound workflow revision (workflow SHA and effective
+      commands shown with the plan) and approve to implement.
     type: wait_for_approval
   Decide:
     choices:
@@ -133,6 +135,7 @@ states:
     type: task
   Review:
     action:
+      include_workflow_snapshot: true
       inputs:
       - plan.md
       kind: omp_yolo
@@ -142,7 +145,14 @@ states:
       - review.md
       prompt: |
         Review the implementation plan at /in/plan.md against the repo
-        at /workspace (read-only). Write detailed, actionable feedback
+        at /workspace (read-only). Also review the exact workflow revision
+        being approved: /in/workflow.yaml (bound workflow_sha256
+        {{run.workflow_sha256}}) and the host-generated effective commands
+        in /in/workflow-review.md. Compare every command, argument, and
+        environment variable the plan assumes (for example PYTHONPATH or
+        test-discovery flags) against those effective commands; a mismatch
+        between the plan and the effective verification commands is a
+        blocking finding. Write detailed, actionable feedback
         to /out/review.md using your file-writing tools, whether or not
         the plan is approved. Your final reply MUST be exactly the
         structured JSON verdict: {"verdict": "approved"} if the plan is

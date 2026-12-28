@@ -10,7 +10,7 @@ use factory_api::error::ApiError;
 use factory_api::handlers::artifacts::raw_artifact_response;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, ArtifactId, IdempotencyKey, RunId};
-use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus};
+use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus, WorkflowRun};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -61,6 +61,10 @@ struct RunTemplate {
     approval_id: String,
     approval_status: Option<ApprovalStatus>,
     approval_plan_sha256: String,
+    approval_workflow_sha256: String,
+    approval_workflow_revision: Option<u32>,
+    approval_effective_commands: Vec<String>,
+    approval_workflow_yaml: String,
     steps: Vec<StepRow>,
     events: Vec<EventRow>,
 }
@@ -132,6 +136,47 @@ async fn load_plan_render(
     }
 }
 
+/// The approval panel's bound-workflow fields; empty when the run's
+/// snapshotted workflow fails its bound-SHA check (logged, plan still shown).
+#[derive(Default)]
+struct WorkflowView {
+    sha256: String,
+    revision: Option<u32>,
+    effective_commands: Vec<String>,
+    yaml: String,
+}
+
+fn workflow_review_view(id: RunId, run: &WorkflowRun) -> WorkflowView {
+    let ctx = match factory_core::dsl_exec::build_workflow_review_context(run) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            tracing::warn!(
+                run_id = %id,
+                error = %err,
+                "failed to build workflow review context for run detail"
+            );
+            return WorkflowView::default();
+        }
+    };
+    WorkflowView {
+        sha256: ctx.workflow_sha256.as_str().to_owned(),
+        revision: ctx.workflow_revision,
+        effective_commands: ctx
+            .effective_commands
+            .iter()
+            .map(|cmd| {
+                format!(
+                    "{}: argv={} env={}",
+                    cmd.state_name,
+                    serde_json::to_string(&cmd.argv).unwrap_or_else(|_| "[]".to_owned()),
+                    serde_json::to_string(&cmd.env).unwrap_or_else(|_| "{}".to_owned()),
+                )
+            })
+            .collect(),
+        yaml: ctx.workflow_yaml,
+    }
+}
+
 /// # Errors
 ///
 /// Returns the store-derived `ApiError` when loading the run, its tasks,
@@ -151,6 +196,9 @@ pub async fn run_detail(
     let artifacts = state.api.artifacts().summaries(&auth, id).await?;
 
     let plan = load_plan_render(&state, &auth, id, approval.as_ref()).await;
+    // Same host-generated context the /v1 plan endpoint returns: the exact
+    // bound workflow revision and effective commands beside the plan.
+    let workflow_view = workflow_review_view(id, &run);
 
     let pipeline = Pipeline::new(&run, &tasks, &events);
     let definition = match factory_dsl::parse_and_validate_existing(&run.workflow_yaml) {
@@ -210,6 +258,10 @@ pub async fn run_detail(
             .as_ref()
             .map(|req| req.binding.plan_sha256.as_str().to_owned())
             .unwrap_or_default(),
+        approval_workflow_sha256: workflow_view.sha256,
+        approval_workflow_revision: workflow_view.revision,
+        approval_effective_commands: workflow_view.effective_commands,
+        approval_workflow_yaml: workflow_view.yaml,
         steps,
         // The detail list is the recent window; the full log stays on the
         // per-run SSE stream (`/ui/runs/{id}/events`).

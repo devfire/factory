@@ -1,9 +1,14 @@
 mod publication;
 mod request;
+pub mod review_context;
 mod transition;
 
 pub use publication::check_bare_url_publication;
 pub use request::build_task_harness_request;
+pub use review_context::{
+    EffectiveCommand, WorkflowReviewContext, build_workflow_review_context,
+    render_workflow_review_context,
+};
 pub use transition::{
     NextTransitionInput, build_wait_for_approval_action, matching_catch_rule,
     matching_catch_target, matching_retry_policy, resolve_next_action,
@@ -141,5 +146,49 @@ mod tests {
             env,
             BTreeMap::from([("PYTHONPATH".to_owned(), "src".to_owned())])
         );
+    }
+
+    #[tokio::test]
+    async fn review_task_receives_bound_workflow_and_effective_commands() {
+        // Issue #78 regression shape: the plan assumed PYTHONPATH=src but
+        // the bound Verify command does not set it; the reviewer input must
+        // show that exact argv/env and the bound workflow SHA.
+        let yaml = "version: \"1\"\nname: rev\ndefault_max_output_bytes: 1048576\nstart_at: Review\nstates:\n  Review:\n    type: task\n    action:\n      kind: omp_yolo\n      model: openrouter/meta/muse-ember-1.1\n      prompt: \"review sha={{run.workflow_sha256}}\"\n      include_workflow_snapshot: true\n    next: Verify\n  Verify:\n    type: task\n    action:\n      kind: command\n      argv: [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"]\n    end: true\n";
+        let (def, sha) = parse_workflow(yaml).unwrap();
+        let StateDef::Task(task_state) = def.states.get("Review").unwrap() else {
+            panic!("expected task state");
+        };
+        let mut claimed = test_claimed_task(Utc::now());
+        claimed.run.workflow_yaml = yaml.to_owned();
+        claimed.run.workflow_sha256 = sha.clone();
+        let req = build_task_harness_request(
+            Duration::from_secs(60),
+            &DummyStore,
+            &DummyStore,
+            &claimed,
+            def.default_max_output_bytes,
+            task_state,
+            &ExternalExecutionId::parse("exec-2").unwrap(),
+        )
+        .await
+        .unwrap();
+        let files: Vec<(String, String)> = req
+            .input_files
+            .iter()
+            .map(|(p, b)| (p.as_str().clone(), String::from_utf8_lossy(b).into_owned()))
+            .collect();
+        let review = files
+            .iter()
+            .find(|(p, _)| p == "workflow-review.md")
+            .map(|(_, b)| b.as_str())
+            .expect("workflow-review.md injected");
+        assert!(review.contains(&format!("workflow_sha256: {sha}")));
+        assert!(review.contains("[\"python3\",\"-m\",\"unittest\",\"discover\",\"-s\",\"tests\"]"));
+        assert!(!review.contains("\"PYTHONPATH\""));
+        assert!(files.iter().any(|(p, b)| p == "workflow.yaml" && b == yaml));
+        let crate::model::HarnessCommand::OmpYolo { prompt, .. } = req.command else {
+            panic!("expected omp_yolo");
+        };
+        assert!(prompt.contains(&sha.to_string()));
     }
 }

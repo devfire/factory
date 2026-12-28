@@ -75,21 +75,29 @@ impl ApprovalService {
         }
     }
 
-    /// The run's latest approval, if it requested one, and its plan.
+    /// The run's latest approval, if it requested one, its plan, and the run
+    /// itself (whose snapshotted workflow is what the approval binds).
     /// `404` when the run has no plan.
     pub async fn plan(
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<(Option<ApprovalRequest>, Artifact), ApiError> {
-        self.runs.get_run(auth, run_id).await?;
+    ) -> Result<
+        (
+            Option<ApprovalRequest>,
+            Artifact,
+            factory_core::model::WorkflowRun,
+        ),
+        ApiError,
+    > {
+        let run = self.runs.get_run(auth, run_id).await?;
         let approval = self.runs.get_latest_approval(auth, run_id).await?;
         let Some(artifact) = self.plan_artifact(auth, run_id, approval.as_ref()).await? else {
             return Err(ApiError::not_found(format!(
                 "no plan found for run {run_id}"
             )));
         };
-        Ok((approval, artifact))
+        Ok((approval, artifact, run))
     }
 
     /// The plan of a run the caller has already loaded: the artifact `approval`

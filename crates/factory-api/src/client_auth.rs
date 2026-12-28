@@ -333,6 +333,10 @@ mod tests {
             sha256: "a".repeat(64),
             content_type: "text/markdown".to_owned(),
             body_utf8: max_plan_body,
+            workflow_sha256: "b".repeat(64),
+            workflow_revision: Some(3),
+            workflow_yaml: "version: \"1\"\n".to_owned(),
+            effective_commands: Vec::new(),
         };
         Mock::given(method("GET"))
             .and(path(format!("/v1/runs/{run_id}/plan")))
