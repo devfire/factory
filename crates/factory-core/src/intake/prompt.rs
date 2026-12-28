@@ -54,45 +54,67 @@ pub fn render_work_item_prompt(
     // template skeleton, before wrapping it in its delimiter tags, so a
     // maximum-size body cannot push the closing tags or trusted template
     // text past the size cap.
-    let skeleton_len = [
+    let patterns = [
         "{{work_item.title}}",
         "{{work_item.body}}",
         "{{work_item.url}}",
         "{{work_item.comment}}",
-    ]
-    .iter()
-    .fold(effective_template.len(), |len, pat| {
-        len - effective_template.matches(pat).count() * pat.len()
+    ];
+    let skeleton_len = patterns.iter().fold(effective_template.len(), |len, pat| {
+        len.saturating_sub(
+            effective_template
+                .matches(pat)
+                .count()
+                .saturating_mul(pat.len()),
+        )
     });
-    let mut remaining = MAX_WORK_ITEM_PROMPT_BYTES.saturating_sub(skeleton_len);
-    let mut truncate_to_budget = |value: String, occurrences: usize, overhead: usize| -> String {
+    // Reserve every placeholder's delimiter overhead up front, so an
+    // early (e.g. body) value cannot spend the bytes a later (e.g.
+    // comment) value needs for its closing tag.
+    let overheads = [
+        "<untrusted_work_item_title>".len() + "</untrusted_work_item_title>".len(),
+        "<untrusted_work_item_body>\n".len() + "\n</untrusted_work_item_body>".len(),
+        0,
+        "<untrusted_work_item_comment>\n".len() + "\n</untrusted_work_item_comment>".len(),
+    ];
+    let reserved_overhead = patterns
+        .iter()
+        .zip(overheads)
+        .fold(0_usize, |sum, (pat, overhead)| {
+            sum.saturating_add(
+                effective_template
+                    .matches(pat)
+                    .count()
+                    .saturating_mul(overhead),
+            )
+        });
+    let mut remaining = MAX_WORK_ITEM_PROMPT_BYTES
+        .saturating_sub(skeleton_len)
+        .saturating_sub(reserved_overhead);
+    let mut truncate_to_budget = |value: String, occurrences: usize| -> String {
         if occurrences == 0 {
             return value;
         }
-        let budget = (remaining / occurrences).saturating_sub(overhead);
+        let budget = remaining / occurrences;
         let truncated = truncate_utf8_bytes(&value, budget).to_owned();
-        remaining -= (truncated.len() + overhead) * occurrences;
+        remaining = remaining.saturating_sub(truncated.len().saturating_mul(occurrences));
         truncated
     };
     let clean_title = truncate_to_budget(
         sanitize_untrusted_segment(title),
         effective_template.matches("{{work_item.title}}").count(),
-        "<untrusted_work_item_title>".len() + "</untrusted_work_item_title>".len(),
     );
     let clean_body = truncate_to_budget(
         sanitize_untrusted_segment(body),
         effective_template.matches("{{work_item.body}}").count(),
-        "<untrusted_work_item_body>\n".len() + "\n</untrusted_work_item_body>".len(),
     );
     let clean_url = truncate_to_budget(
         sanitize_untrusted_segment(external_url.unwrap_or("")),
         effective_template.matches("{{work_item.url}}").count(),
-        0,
     );
     let clean_comment = truncate_to_budget(
         sanitize_untrusted_segment(comment.unwrap_or("")),
         effective_template.matches("{{work_item.comment}}").count(),
-        "<untrusted_work_item_comment>\n".len() + "\n</untrusted_work_item_comment>".len(),
     );
     let delimited_title =
         format!("<untrusted_work_item_title>{clean_title}</untrusted_work_item_title>");
@@ -240,6 +262,21 @@ mod tests {
         );
         assert!(out.len() <= MAX_WORK_ITEM_PROMPT_BYTES);
         assert!(out.ends_with("</untrusted_work_item_body>\nNEVER touch CI secrets."));
+    }
+
+    #[test]
+    fn large_body_with_comment_never_panics_and_stays_within_cap() {
+        for size in [60_000, 65_400, MAX_WORK_ITEM_BODY_BYTES, MAX_WORK_ITEM_BODY_BYTES * 2] {
+            let out = render_work_item_prompt(
+                "",
+                "t",
+                &"a".repeat(size),
+                None,
+                Some("fix it"),
+            );
+            assert!(out.len() <= MAX_WORK_ITEM_PROMPT_BYTES, "size {size}");
+            assert!(out.contains("</untrusted_work_item_comment>"), "size {size}");
+        }
     }
 
     #[test]
