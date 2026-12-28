@@ -1,7 +1,7 @@
 # Tenant MCP servers and skills
 
 ## MCP (remote-only; no stdio servers)
-- Code: `factory-dsl/src/mcp.rs` (server refs on `omp_yolo`), `factory-core/src/{mcp/,mcp_oauth.rs,worker/mcp_credentials}`, `factory-store-pg/src/mcp_servers/`, `factory-api/src/mcp_oauth_client/`, `factory-web/src/{mcp_auth,mcp_engine}.rs`, `factory-harness/src/proxy/mcp*.rs`.
+- Code: `factory-dsl/src/mcp.rs` (server refs on `omp_yolo`), `factory-core/src/{mcp/,mcp_oauth.rs,worker/mcp_credentials}`, `factory-store-pg/src/mcp_servers/`, `factory-api/src/mcp_oauth_client/`, `factory-api/src/mcp_engine.rs`, `factory-web/src/mcp_auth.rs`, `factory-harness/src/proxy/mcp*.rs`.
 - Sandbox reaches MCP only through the host proxy: tool policy, per-grant request/concurrency caps, response deadline, SSE idle timeout, preflight.
 - Egress policy (`factory-core/src/egress.rs`, single source) must check the request URL (`scope_for_url`), not just DNS answers: resolvers never learn the port, and hyper-util skips them for IP literals. `McpHttpClient` (harness) and `McpOAuthHttpClient` (api) each hold a public-only and a private-allowed `reqwest::Client` and pick one per URL.
 - Credentials HPKE-sealed, snapshotted per run, refreshed by workers under generation/lease fencing. Never retire a private key while `mcp_servers`/`llm_providers` rows reference its `key_id`.

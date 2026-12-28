@@ -43,6 +43,7 @@ states:
 
         Request:
         {{run.prompt}}
+        {{input.approval_feedback_section}}
       workspace: read_only
       network: enabled
       inputs:

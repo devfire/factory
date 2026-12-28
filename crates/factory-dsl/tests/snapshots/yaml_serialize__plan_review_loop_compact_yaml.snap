@@ -121,6 +121,7 @@ states:
 
         Request:
         {{run.prompt}}
+        {{input.approval_feedback_section}}
     idempotency: safe_to_repeat
     next: Review
     retry:

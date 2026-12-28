@@ -300,10 +300,17 @@ fn build_http_router(
             .filter(|s| !s.expose_secret().trim().is_empty()),
         ..ApiConfig::default()
     };
-    let secret_sealer = match (
-        &opts.secret_encryption_pubkey,
-        &opts.secret_encryption_key_id,
-    ) {
+    let secret_encryption_pubkey = opts
+        .secret_encryption_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let secret_encryption_key_id = opts
+        .secret_encryption_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let secret_sealer = match (secret_encryption_pubkey, secret_encryption_key_id) {
         (Some(pubkey), Some(key_id)) => Some(
             factory_core::llm_crypto::SecretEncryption::from_base64(key_id, pubkey)
                 .context("invalid FACTORY_SECRET_ENCRYPTION_PUBKEY/KEY_ID")?,

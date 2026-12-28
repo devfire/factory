@@ -186,6 +186,9 @@ docker compose up -d --wait postgres
 cargo build --release
 
 export DATABASE_URL=postgres://factory:factory_dev_password@127.0.0.1:5432/factory
+export FACTORY_BIND=127.0.0.1:8888
+export FACTORY_PUBLIC_BASE_URL=http://127.0.0.1:8888
+export FACTORY_API_URL=http://127.0.0.1:8888
 export FACTORY_LOCAL_LOGIN=true # ...or the GitHub OAuth set:
 export FACTORY_GITHUB_CLIENT_ID=...
 export FACTORY_GITHUB_CLIENT_SECRET=...
@@ -288,8 +291,11 @@ docker compose exec factory factory tenant members add <github-user-id> --provid
 ### 5. Create an intake rule
 
 ```sh
+docker compose exec -T factory factory workflow create \
+  --file /dev/stdin < examples/plan-review-implement.yaml
 docker compose exec factory factory intake-rule create \
-  --repository <repository-id> --name label-trigger --label factory
+  --repository <repository-id> --name label-trigger --label factory \
+  --workflow plan-review-implement
 ```
 
 Instead of `--label`, use `--on-assign` (any assignee) or `--on-mention`
@@ -331,11 +337,11 @@ NOTE: You'll get back the connection ID - that's important for subsequent stages
 ```sh
 docker compose exec factory factory forge list                       # connection id
 docker compose exec factory factory repo add --connection <id> your-repo
-docker compose exec factory factory run \
+docker compose exec -T factory factory run \
   --repository <repository-id> \
   --base-commit main \
   --prompt "Describe the change you want" \
-  --workflow-file examples/plan-review-implement.yaml
+  --workflow-file /dev/stdin < examples/plan-review-implement.yaml
 ```
 
 For a registered repository the server resolves `--base-commit` (`HEAD`, a

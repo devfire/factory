@@ -1,9 +1,12 @@
 # Spec: Multi-tenancy + GitHub OAuth identity (replace API-key auth)
 
-Status: phases 1–2 implemented (identity core + tenant data scoping, incl. SSE
-60 s re-validation and the forge/local-repos gate); phase 3 (role enforcement,
-approval separation-of-duties, admin session revocation) pending. Depends on:
-nothing. Followed by: per-tenant LLM providers (separate issue).
+Status: historical — phases 1–3 are implemented (identity core, tenant data
+scoping incl. SSE 60 s re-validation and the forge/local-repos gate, plus role
+enforcement, approval separation-of-duties and admin session revocation), and
+local username/password login now coexists with GitHub OAuth (startup fails
+closed with neither provider). This document is kept only as design history;
+see `mem:identity` for the current behaviour. Depends on: nothing. Followed
+by: per-tenant LLM providers (separate issue).
 
 ## Problem
 

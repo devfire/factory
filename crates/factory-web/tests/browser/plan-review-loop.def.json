@@ -35,7 +35,7 @@
       "action": {
         "kind": "omp_yolo",
         "model": "openrouter/meta/muse-ember-1.1",
-        "prompt": "Revise the implementation plan at /in/plan.md addressing every\npoint in the reviewer feedback at /in/review.md. Write the\nrevised plan to /out/plan.md (overwrite) using your file-writing\ntools; do not only describe the changes in your reply text.\n\nRequest:\n{{run.prompt}}\n",
+        "prompt": "Revise the implementation plan at /in/plan.md addressing every\npoint in the reviewer feedback at /in/review.md. Write the\nrevised plan to /out/plan.md (overwrite) using your file-writing\ntools; do not only describe the changes in your reply text.\n\nRequest:\n{{run.prompt}}\n{{input.approval_feedback_section}}\n",
         "workspace": "read_only",
         "network": "enabled",
         "inputs": [

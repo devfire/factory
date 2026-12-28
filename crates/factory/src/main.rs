@@ -62,10 +62,10 @@ pub(crate) struct ServeArgs {
     /// Socket address to bind (defaults to loopback; remote exposure requires a TLS terminator).
     #[arg(long, env = "FACTORY_BIND", default_value = "127.0.0.1:8080")]
     pub bind: SocketAddr,
-    /// GitHub OAuth app client id (or `FACTORY_GITHUB_CLIENT_ID`); required, fail-closed.
+    /// GitHub OAuth app client id (or `FACTORY_GITHUB_CLIENT_ID`); optional unless GitHub login is used.
     #[arg(long, env = "FACTORY_GITHUB_CLIENT_ID")]
     pub github_client_id: Option<String>,
-    /// GitHub OAuth app client secret (or `FACTORY_GITHUB_CLIENT_SECRET`); required, fail-closed.
+    /// GitHub OAuth app client secret (or `FACTORY_GITHUB_CLIENT_SECRET`); optional unless GitHub login is used.
     #[arg(
         long,
         env = "FACTORY_GITHUB_CLIENT_SECRET",
@@ -399,7 +399,7 @@ enum Commands {
         #[arg(long)]
         raw: bool,
     },
-    /// Approve a pending plan gate (reviewer identity is derived from the API key principal).
+    /// Approve a pending plan gate (reviewer identity is derived from the authenticated session).
     Approve {
         #[command(flatten)]
         api: ApiClientArgs,
@@ -413,7 +413,7 @@ enum Commands {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
-    /// Reject a pending plan gate with feedback (reviewer identity is derived from the API key principal).
+    /// Reject a pending plan gate with feedback (reviewer identity is derived from the authenticated session).
     Reject {
         #[command(flatten)]
         api: ApiClientArgs,

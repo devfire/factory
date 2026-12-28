@@ -31,7 +31,7 @@
 cargo test -p factory-dsl -p factory-core -p factory-harness
 cargo test -p factory-web --lib
 cargo test -p factory --bin factory
-cargo test -p factory-api --test contract -- --skip openapi_problem
+cargo test -p factory-api --test contract
 cargo test --workspace --doc
 ```
 - OpenAPI snapshot & conformance: `cargo test -p factory-api --test contract openapi_yaml_snapshot_matches_generated_spec`; regenerate intentionally with `UPDATE_OPENAPI=1 cargo test -p factory-api --test contract`; lint with `api/spectral.yaml` and run `conformance_sweep`.

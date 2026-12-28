@@ -8,4 +8,4 @@
 - Worker mints single-repository tokens: read for checkout, write just before publish, revoked after use, never in the sandbox. Commits/PRs name requesting user and run.
 - Raw `repo_url` runs get no forge credential.
 - API `/v1/forge/connections`, `/v1/repositories` (+ `/bulk`); CLI `factory forge`, `factory repo`, `run --repository <id>`.
-- App config: `FACTORY_GITHUB_APP_{ID,SLUG,PRIVATE_KEY,PRIVATE_KEY_FILE,CLIENT_ID,CLIENT_SECRET,HOST}` (+ `FACTORY_GITHUB_WEBHOOK_SECRET` for `/webhooks/github`); separate from login OAuth `FACTORY_GITHUB_CLIENT_*`.
+- App config: `FACTORY_GITHUB_APP_{ID,SLUG,PRIVATE_KEY,PRIVATE_KEY_FILE,CLIENT_ID,CLIENT_SECRET,HOST}` (+ `FACTORY_GITHUB_APP_WEBHOOK_SECRET` for `/webhooks/github`); separate from login OAuth `FACTORY_GITHUB_CLIENT_*`.
