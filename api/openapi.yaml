@@ -9756,6 +9756,55 @@ components:
           maximum: 2592000
           minimum: 1
       additionalProperties: false
+    RunLimitsPatchDto:
+      type: object
+      description: |-
+        Field-by-field change to the run ceilings of a repository. An omitted field
+        leaves that ceiling unchanged; an explicit `null` clears it.
+      properties:
+        max_active_seconds:
+          type:
+          - integer
+          - "null"
+          format: int64
+          maximum: 86400
+          minimum: 1
+        max_agent_invocations:
+          type:
+          - integer
+          - "null"
+          format: int32
+          maximum: 200
+          minimum: 1
+        max_cost_micros_usd:
+          type:
+          - integer
+          - "null"
+          format: int64
+          maximum: 10000000000
+          minimum: 1
+        max_repair_iterations:
+          type:
+          - integer
+          - "null"
+          format: int32
+          maximum: 50
+          minimum: 0
+        max_transitions:
+          type:
+          - integer
+          - "null"
+          format: int32
+          maximum: 1000
+          minimum: 1
+        max_wall_clock_seconds:
+          type:
+          - integer
+          - "null"
+          format: int64
+          maximum: 2592000
+          minimum: 1
+      additionalProperties: false
     RunLimitsResponse:
       type: object
       description: Wire representation of `RunLimits`.
@@ -10561,8 +10610,8 @@ components:
         limits:
           oneOf:
           - type: "null"
-          - $ref: "#/components/schemas/RunLimitsApiDto"
-            description: Replaces the whole ceiling.
+          - $ref: "#/components/schemas/RunLimitsPatchDto"
+            description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
         max_concurrent_runs:
           type:
           - integer
