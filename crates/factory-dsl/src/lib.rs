@@ -6,6 +6,7 @@ pub mod hash;
 pub mod mcp;
 pub mod parser;
 pub mod serialize;
+pub mod task_error_code;
 pub mod validate;
 
 pub use ast::{
@@ -30,6 +31,7 @@ pub use parser::{
     parse_and_validate_reader, parse_reader, parse_str,
 };
 pub use serialize::to_yaml;
+pub use task_error_code::{ERROR_CODE_WILDCARD, TaskErrorCode};
 pub use validate::{
     MAX_CHANGE_REQUEST_TITLE_LEN, MAX_TASK_MCP_SERVERS, MAX_TASK_SKILLS, explicit_model_provider,
     is_valid_branch, is_valid_change_request_body, is_valid_change_request_title,

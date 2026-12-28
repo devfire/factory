@@ -5,7 +5,7 @@ use crate::error::StoreError;
 use crate::model::{AttemptErrorKind, ClaimedTask, TaskStatus};
 use crate::worker::WorkerDeps;
 use crate::worker::outcome::{FailureStage, OutcomeContext, TaskFailure, route_task_failure};
-use factory_dsl::{TaskState, WorkflowDef};
+use factory_dsl::{TaskErrorCode, TaskState, WorkflowDef};
 use tracing::warn;
 
 /// Releases the lease by scheduling a retry. Waiting for lease expiry instead
@@ -26,7 +26,7 @@ pub(super) async fn retry_transient_preflight(
         error = %err,
         "transient pre-flight failure"
     );
-    let error_code = AttemptErrorKind::PrepareFailed.as_db_str();
+    let error_code = TaskErrorCode::from(AttemptErrorKind::PrepareFailed);
     let retry_policy = dsl_exec::matching_retry_policy(&task_state.retry, error_code)
         .unwrap_or_else(|| deps.config.retry_policy.clone());
     route_task_failure(

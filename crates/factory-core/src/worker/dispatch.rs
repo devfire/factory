@@ -1,5 +1,7 @@
 use super::WorkerDeps;
-use super::commit::{complete_claimed, fail_claimed, fail_claimed_on_permanent};
+use super::commit::{
+    complete_claimed, fail_claimed, fail_claimed_custom, fail_claimed_on_permanent,
+};
 use super::outcome::TaskCompletion;
 use super::task_exec;
 use crate::dsl_exec;
@@ -7,7 +9,9 @@ use crate::error::StoreError;
 use crate::model::{ClaimedTask, RunStatus, TaskStatus};
 use crate::ports::NextRunAction;
 use chrono::{DateTime, Utc};
-use factory_dsl::{ChoiceState, PassState, StateDef, WaitForApprovalState, WorkflowDef};
+use factory_dsl::{
+    ChoiceState, PassState, StateDef, TaskErrorCode, WaitForApprovalState, WorkflowDef,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Validates transition budgets and workflow definitions, then dispatches a claimed task by state type.
@@ -24,7 +28,7 @@ pub(super) async fn execute_claimed_task(
             deps.store.as_ref(),
             &claimed,
             TaskStatus::Failed,
-            "BudgetExceeded",
+            TaskErrorCode::BudgetExceeded,
             reason,
             0,
             deps.clock.now(),
@@ -39,7 +43,7 @@ pub(super) async fn execute_claimed_task(
                 deps.store.as_ref(),
                 &claimed,
                 TaskStatus::Failed,
-                "InvalidWorkflow",
+                TaskErrorCode::InvalidWorkflow,
                 err.to_string(),
                 0,
                 deps.clock.now(),
@@ -53,7 +57,7 @@ pub(super) async fn execute_claimed_task(
             deps.store.as_ref(),
             &claimed,
             TaskStatus::Failed,
-            "UnknownState",
+            TaskErrorCode::UnknownState,
             format!("unsupported state `{state_name}`"),
             0,
             deps.clock.now(),
@@ -88,7 +92,7 @@ pub(super) async fn execute_claimed_task(
             .await
         }
         StateDef::Fail(fail) => {
-            fail_claimed(
+            fail_claimed_custom(
                 deps.store.as_ref(),
                 &claimed,
                 TaskStatus::Failed,
@@ -253,7 +257,7 @@ async fn execute_choice_state(
                 deps.store.as_ref(),
                 claimed,
                 TaskStatus::Failed,
-                "NoMatchingChoice",
+                TaskErrorCode::NoMatchingChoice,
                 err.to_string(),
                 0,
                 deps.clock.now(),

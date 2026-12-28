@@ -11,6 +11,7 @@ use crate::worker::commit::{claimed_fence, fail_claimed};
 use crate::worker::failure_report::FailureEvidence;
 use crate::worker::outcome::{FailureStage, OutcomeContext, TaskFailure, route_task_failure};
 use chrono::{DateTime, Utc};
+use factory_dsl::TaskErrorCode;
 use tracing::{info, warn};
 
 pub(super) async fn handle_harness_error(
@@ -59,7 +60,7 @@ pub(super) async fn handle_harness_error(
     }
 
     let retry_policy = herr.is_retryable().then(|| {
-        dsl_exec::matching_retry_policy(&ctx.task_state.retry, "HarnessError")
+        dsl_exec::matching_retry_policy(&ctx.task_state.retry, TaskErrorCode::HarnessError)
             .unwrap_or_else(|| deps.config.retry_policy.clone())
     });
     let repeatable = stage.is_repeatable(claimed.task.idempotency_policy);
@@ -80,7 +81,7 @@ pub(super) async fn handle_harness_error(
         &ctx,
         TaskFailure {
             stage,
-            error_code: "HarnessError",
+            error_code: TaskErrorCode::HarnessError,
             message: herr.to_string().into(),
             log: None,
             retry_policy,
@@ -116,7 +117,7 @@ async fn handle_shutdown_cancellation(
                 ScheduleRetryTransition {
                     fence: claimed_fence(claimed),
                     next_run_at: finished_at,
-                    error_code: "WorkerShutdown".to_owned(),
+                    error_code: TaskErrorCode::WorkerShutdown.name().to_owned(),
                     message: "worker shut down mid-task; requeued for reclaim"
                         .to_owned()
                         .into(),
@@ -133,7 +134,7 @@ async fn handle_shutdown_cancellation(
             deps.store.as_ref(),
             claimed,
             TaskStatus::OutcomeUnknown,
-            "WorkerShutdown",
+            TaskErrorCode::WorkerShutdown,
             "worker shut down mid-task; outcome unknown".to_owned(),
             ctx.active_delta,
             finished_at,

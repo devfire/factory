@@ -13,6 +13,7 @@ use factory_core::model::{
     AttemptErrorKind, AttemptStatus, RunLimits, RunStatus, TaskAttempt, TaskStatus,
 };
 use factory_core::ports::FinishAttemptRequest;
+use factory_dsl::TaskErrorCode;
 
 use crate::PgStore;
 use crate::db::{decode_json, lease_ttl_micros, map_sqlx_err, push_event_tx, set_run_status_tx};
@@ -98,7 +99,7 @@ impl PgStore {
                 &mut tx,
                 run_id,
                 &RunStatus::Failed {
-                    error_code: "BudgetExceeded".to_owned(),
+                    error_code: TaskErrorCode::BudgetExceeded.name().to_owned(),
                     message: reason.clone(),
                 },
                 now,
@@ -112,7 +113,7 @@ impl PgStore {
                 "TaskFailed",
                 serde_json::json!({
                     "task_status": TaskStatus::Failed.as_db_str(),
-                    "error_code": "BudgetExceeded",
+                    "error_code": TaskErrorCode::BudgetExceeded.name(),
                     "message": reason,
                 }),
                 now,

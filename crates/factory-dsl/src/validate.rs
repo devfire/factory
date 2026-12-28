@@ -5,6 +5,7 @@ use crate::ast::{
 };
 use crate::error::DslError;
 use crate::mcp::{MAX_MCP_ALLOWED_TOOLS, McpServerRef};
+use crate::task_error_code::{ERROR_CODE_WILDCARD, TaskErrorCode};
 use std::collections::{BTreeSet, VecDeque};
 
 pub const MAX_STATES: usize = 128;
@@ -280,6 +281,9 @@ fn validate_error_equals(
     issues: &mut Vec<String>,
 ) {
     for pattern in patterns {
+        if pattern == ERROR_CODE_WILDCARD {
+            continue;
+        }
         if pattern.trim().is_empty()
             || pattern.len() > MAX_ERROR_PATTERN_LEN
             || pattern.contains('\0')
@@ -288,6 +292,18 @@ fn validate_error_equals(
             issues.push(format!(
                 "state `{state_name}`: `{field}` entries must be non-empty, <= {MAX_ERROR_PATTERN_LEN} bytes, and control/NUL-free"
             ));
+            continue;
+        }
+        if TaskErrorCode::parse(pattern).is_none() {
+            match TaskErrorCode::suggest(pattern) {
+                Some(code) => issues.push(format!(
+                    "state `{state_name}`: `{field}` entry `{pattern}` is not a known error code; did you mean `{}`?",
+                    code.name()
+                )),
+                None => issues.push(format!(
+                    "state `{state_name}`: `{field}` entry `{pattern}` is not a known error code"
+                )),
+            }
         }
     }
 }

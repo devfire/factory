@@ -2,6 +2,7 @@ use crate::error::DomainError;
 use crate::ids::RelativeArtifactPath;
 use crate::model::{ClaimedTask, HarnessCommand};
 use crate::ports::{FailureMessage, NewArtifact};
+use factory_dsl::TaskErrorCode;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -69,7 +70,7 @@ pub(super) fn build_failure_artifact(
     logical_path: &str,
     claimed: &ClaimedTask,
     attempt_number: u32,
-    error_code: &str,
+    error_code: TaskErrorCode,
     message: &str,
     evidence: Option<&FailureEvidence<'_>>,
 ) -> Result<NewArtifact, DomainError> {
@@ -85,7 +86,7 @@ pub(super) fn build_failure_artifact(
         task_id: claimed.task.id.to_string(),
         visit_index: claimed.task.visit_index,
         attempt_number,
-        error_code,
+        error_code: error_code.name(),
         exit_code: evidence.and_then(|e| e.exit_code),
         command: evidence.and_then(|e| e.command),
         stdout_excerpt,
@@ -104,12 +105,15 @@ pub(super) fn build_failure_artifact(
 /// Builds a bounded `output_json` payload for a caught task completion.
 pub(super) fn build_catch_output_payload(
     state_name: &str,
-    error_code: &str,
+    error_code: TaskErrorCode,
     message: &str,
     artifacts: &[NewArtifact],
 ) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
-    obj.insert("error_code".to_owned(), serde_json::json!(error_code));
+    obj.insert(
+        "error_code".to_owned(),
+        serde_json::json!(error_code.name()),
+    );
     obj.insert("message".to_owned(), serde_json::json!(message));
     obj.insert("caught_from".to_owned(), serde_json::json!(state_name));
     if !artifacts.is_empty() {
@@ -198,7 +202,7 @@ mod tests {
             "verify-failure.json",
             &claimed,
             1,
-            "VerificationFailed",
+            TaskErrorCode::VerificationFailed,
             "step `Verify` exited with code 1",
             Some(&evidence),
         )

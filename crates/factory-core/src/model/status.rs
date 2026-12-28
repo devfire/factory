@@ -1,4 +1,5 @@
 use crate::ids::ApprovalId;
+use factory_dsl::TaskErrorCode;
 use serde::{Deserialize, Serialize};
 
 /// High-level status of a workflow run.
@@ -138,3 +139,13 @@ db_enum!(AttemptErrorKind, kind = "attempt_error_kind" {
     PrepareFailed => "PrepareFailed",
     HarnessError => "HarnessError",
 });
+
+impl From<AttemptErrorKind> for TaskErrorCode {
+    fn from(kind: AttemptErrorKind) -> Self {
+        match kind {
+            AttemptErrorKind::BudgetExceeded => TaskErrorCode::BudgetExceeded,
+            AttemptErrorKind::PrepareFailed => TaskErrorCode::PrepareFailed,
+            AttemptErrorKind::HarnessError => TaskErrorCode::HarnessError,
+        }
+    }
+}

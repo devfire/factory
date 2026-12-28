@@ -22,7 +22,7 @@ use crate::model::{
 };
 use crate::ports::FinishAttemptRequest;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use factory_dsl::{TaskState, WorkflowDef};
+use factory_dsl::{TaskErrorCode, TaskState, WorkflowDef};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -209,7 +209,7 @@ pub(super) async fn execute_dsl_task_state(
             deps.store.as_ref(),
             claimed,
             TaskStatus::Failed,
-            AttemptErrorKind::BudgetExceeded.as_db_str(),
+            TaskErrorCode::from(AttemptErrorKind::BudgetExceeded),
             "no remaining wall-clock or active-seconds budget for task execution".to_owned(),
             0,
             deps.clock.now(),
@@ -273,7 +273,7 @@ pub(super) async fn execute_dsl_task_state(
                 deps.store.as_ref(),
                 claimed,
                 TaskStatus::Failed,
-                error_kind.as_db_str(),
+                TaskErrorCode::from(error_kind),
                 message,
                 0,
                 deps.clock.now(),

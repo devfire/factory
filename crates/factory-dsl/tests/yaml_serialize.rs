@@ -1,8 +1,8 @@
 use factory_dsl::{
-    DslError, MAX_WORKFLOW_YAML_BYTES, PassState, StateDef, WorkflowDef, canonical_sha256,
-    parse_and_validate, to_yaml,
+    canonical_sha256, parse_and_validate, to_yaml, DslError, PassState, StateDef, WorkflowDef,
+    MAX_WORKFLOW_YAML_BYTES,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const PLAN_REVIEW_LOOP_YAML: &str = include_str!("../../../examples/plan-review-loop.yaml");
@@ -60,7 +60,7 @@ states:
       argv: ["echo", "hi"]
       network: enabled
     retry:
-      - error_equals: ["transient"]
+      - error_equals: ["HarnessError"]
         max_attempts: 5
         initial_interval_secs: 5
         max_interval_secs: 60

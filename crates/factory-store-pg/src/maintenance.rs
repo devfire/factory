@@ -5,6 +5,7 @@ use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
 use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunStatus};
 use factory_core::ports::SweepReport;
+use factory_dsl::TaskErrorCode;
 use uuid::Uuid;
 
 use crate::PgStore;
@@ -147,7 +148,7 @@ impl PgStore {
                     &mut tx,
                     rid,
                     &RunStatus::Failed {
-                        error_code: "OutcomeUnknown".to_owned(),
+                        error_code: TaskErrorCode::OutcomeUnknown.name().to_owned(),
                         message: "lease expired on non-idempotent task".to_owned(),
                     },
                     now,

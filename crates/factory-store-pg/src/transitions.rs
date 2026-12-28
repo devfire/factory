@@ -7,6 +7,7 @@ use factory_core::model::{
     ApprovalBinding, CostUsd, IdempotencyPolicy, RunLimits, RunStatus, TaskStatus,
 };
 use factory_core::ports::{CompleteTaskTransition, NextRunAction};
+use factory_dsl::TaskErrorCode;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -320,7 +321,7 @@ pub(crate) async fn fail_run_budget_exceeded_tx(
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     let status = RunStatus::Failed {
-        error_code: "BudgetExceeded".to_owned(),
+        error_code: TaskErrorCode::BudgetExceeded.name().to_owned(),
         message: reason.to_owned(),
     };
     finish_run_tx(tx, run_id, task_id, &status, now).await

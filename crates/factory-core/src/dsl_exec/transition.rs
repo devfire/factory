@@ -4,8 +4,8 @@ use crate::ids::{ArtifactId, RelativeArtifactPath, Sha256Hex, StateName};
 use crate::model::{ApprovalBinding, ClaimedTask, IdempotencyPolicy, RetryPolicy, RunStatus};
 use crate::ports::{ArtifactStore, NewArtifact, NextRunAction};
 use factory_dsl::{
-    CatchRule, ChoiceCondition, ChoiceState, RetryRule, StateDef, TaskState, WaitForApprovalState,
-    WorkflowDef,
+    CatchRule, ChoiceCondition, ChoiceState, ERROR_CODE_WILDCARD, RetryRule, StateDef,
+    TaskErrorCode, TaskState, WaitForApprovalState, WorkflowDef,
 };
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -92,7 +92,7 @@ pub async fn resolve_next_action(
                 target_state,
                 &input.output_json,
                 input.pending_artifacts,
-            )?, 
+            )?,
             use_output_revision: input.use_output_revision,
         }),
     }
@@ -133,17 +133,18 @@ pub async fn build_wait_for_approval_action(
     })
 }
 
-fn error_equals_matches(patterns: &[String], error_code: &str) -> bool {
-    patterns.iter().any(|pattern| {
-        pattern == "States.ALL"
-            || pattern == error_code
-            || (error_code == "VerificationFailed" && pattern == "NonZeroExitCode")
-    })
+fn error_equals_matches(patterns: &[String], error_code: TaskErrorCode) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| pattern == ERROR_CODE_WILDCARD || pattern == error_code.name())
 }
 
 /// Finds the first matching [`RetryRule`] for `error_code` and converts it into a [`RetryPolicy`].
 #[must_use]
-pub fn matching_retry_policy(rules: &[RetryRule], error_code: &str) -> Option<RetryPolicy> {
+pub fn matching_retry_policy(
+    rules: &[RetryRule],
+    error_code: TaskErrorCode,
+) -> Option<RetryPolicy> {
     let rule = rules
         .iter()
         .find(|r| error_equals_matches(&r.error_equals, error_code))?;
@@ -157,10 +158,10 @@ pub fn matching_retry_policy(rules: &[RetryRule], error_code: &str) -> Option<Re
 
 /// Finds the first matching [`CatchRule`] for `error_code`.
 #[must_use]
-pub fn matching_catch_rule<'a>(
-    task_state: &'a TaskState,
-    error_code: &str,
-) -> Option<&'a CatchRule> {
+pub fn matching_catch_rule(
+    task_state: &TaskState,
+    error_code: TaskErrorCode,
+) -> Option<&CatchRule> {
     task_state
         .catch
         .iter()
@@ -169,7 +170,7 @@ pub fn matching_catch_rule<'a>(
 
 /// Finds the first matching `Catch` target state for `error_code`.
 #[must_use]
-pub fn matching_catch_target<'a>(task_state: &'a TaskState, error_code: &str) -> Option<&'a str> {
+pub fn matching_catch_target(task_state: &TaskState, error_code: TaskErrorCode) -> Option<&str> {
     matching_catch_rule(task_state, error_code).map(|rule| rule.next.as_str())
 }
 

@@ -13,6 +13,7 @@ use crate::ports::{
     ScheduleRetryTransition,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use factory_dsl::TaskErrorCode;
 use factory_dsl::{TaskAction, TaskState, WorkflowDef};
 
 /// Shared context for recording the outcome or failure of a DSL task state.
@@ -56,7 +57,7 @@ impl FailureStage {
 /// Parameters for routing a task failure through retry → catch → fail.
 pub(super) struct TaskFailure<'a> {
     pub(super) stage: FailureStage,
-    pub(super) error_code: &'a str,
+    pub(super) error_code: TaskErrorCode,
     pub(super) message: FailureMessage,
     /// Full output that `message` could only excerpt.
     pub(super) log: Option<NewArtifact>,
@@ -95,7 +96,7 @@ pub(super) async fn route_task_failure(
                     ScheduleRetryTransition {
                         fence: claimed_fence(claimed),
                         next_run_at,
-                        error_code: failure.error_code.to_owned(),
+                        error_code: failure.error_code.name().to_owned(),
                         message: failure.message,
                         artifacts: failure.log.into_iter().collect(),
                         active_seconds_delta: ctx.active_delta,
@@ -128,7 +129,7 @@ pub(super) async fn route_task_failure(
             FailTaskTransition {
                 fence: claimed_fence(claimed),
                 task_status: failure.terminal_status,
-                error_code: failure.error_code.to_owned(),
+                error_code: failure.error_code.name().to_owned(),
                 message: failure.message,
                 artifacts: failure.log.into_iter().collect(),
                 active_seconds_delta: ctx.active_delta,
@@ -142,7 +143,7 @@ pub(super) async fn route_task_failure(
 pub(super) struct CatchTransition<'a> {
     pub(super) target: &'a str,
     pub(super) failure_artifact: Option<&'a str>,
-    pub(super) error_code: &'a str,
+    pub(super) error_code: TaskErrorCode,
     pub(super) message: FailureMessage,
     pub(super) log: Option<NewArtifact>,
     pub(super) evidence: Option<FailureEvidence<'a>>,
@@ -162,16 +163,22 @@ pub(super) async fn handle_task_outcome(
     ));
 
     if outcome.exit_code != 0 {
-        // Exit codes 3/4 are harness/LLM contract codes; only OmpYolo
-        // actions produce them. Command exits emit VerificationFailed
-        // (while legacy NonZeroExitCode catch/retry rules still match).
+        // The omp contract exit codes map to their own codes; only
+        // OmpYolo actions produce them.
         let error_code = match (&ctx.task_state.action, outcome.exit_code) {
-            (TaskAction::OmpYolo { .. }, 3) => "CostBudgetExceeded",
-            (TaskAction::OmpYolo { .. }, 4) => "OutputSchemaViolation",
-            (TaskAction::Command { .. }, _) => "VerificationFailed",
-            (TaskAction::OmpYolo { .. } | TaskAction::GitPublish { .. }, _) => "NonZeroExitCode",
+            (TaskAction::OmpYolo { .. }, TaskErrorCode::OMP_EXIT_COST_BUDGET_EXCEEDED) => {
+                TaskErrorCode::CostBudgetExceeded
+            }
+            (TaskAction::OmpYolo { .. }, TaskErrorCode::OMP_EXIT_OUTPUT_SCHEMA_VIOLATION) => {
+                TaskErrorCode::OutputSchemaViolation
+            }
+            (TaskAction::Command { .. }, _) => TaskErrorCode::VerificationFailed,
+            (TaskAction::OmpYolo { .. } | TaskAction::GitPublish { .. }, _) => {
+                TaskErrorCode::NonZeroExitCode
+            }
         };
-        metrics::counter!("factory_worker_tasks_total", "outcome" => error_code).increment(1);
+        metrics::counter!("factory_worker_tasks_total", "outcome" => error_code.name())
+            .increment(1);
         let (message, log) = match exit_failure(
             claimed,
             ctx.attempt_number,

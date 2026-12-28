@@ -5,6 +5,7 @@ use crate::error::StoreError;
 use crate::model::{ClaimedTask, TaskStatus};
 use crate::ports::{CompleteTaskTransition, FailTaskTransition, LeaseFence, RunWorkerStore};
 use chrono::{DateTime, Utc};
+use factory_dsl::TaskErrorCode;
 
 pub(super) fn claimed_fence(claimed: &ClaimedTask) -> LeaseFence {
     LeaseFence {
@@ -44,7 +45,7 @@ pub(super) async fn complete_claimed(
                 store,
                 claimed,
                 TaskStatus::Failed,
-                "InvalidData",
+                TaskErrorCode::InvalidData,
                 err.to_string(),
                 active_seconds_delta,
                 now,
@@ -57,6 +58,31 @@ pub(super) async fn complete_claimed(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed(
+    store: &dyn RunWorkerStore,
+    claimed: &ClaimedTask,
+    task_status: TaskStatus,
+    error_code: TaskErrorCode,
+    message: String,
+    active_seconds_delta: u64,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    fail_claimed_custom(
+        store,
+        claimed,
+        task_status,
+        error_code.name(),
+        message,
+        active_seconds_delta,
+        now,
+    )
+    .await
+}
+
+/// Fails a claimed task with a workflow-authored error code (a `fail`
+/// state's `error_code`), which is free-form text rather than a
+/// worker-emitted `TaskErrorCode`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fail_claimed_custom(
     store: &dyn RunWorkerStore,
     claimed: &ClaimedTask,
     task_status: TaskStatus,
@@ -117,9 +143,9 @@ pub(super) async fn fail_claimed_on_permanent(
         &err,
         StoreError::Domain(crate::error::DomainError::ArtifactTooLarge { .. })
     ) {
-        "ArtifactTooLarge"
+        TaskErrorCode::ArtifactTooLarge
     } else {
-        "InvalidTransition"
+        TaskErrorCode::InvalidTransition
     };
     let message = err.to_string();
     fail_claimed(
