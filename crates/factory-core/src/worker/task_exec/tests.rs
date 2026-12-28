@@ -4,7 +4,8 @@ use crate::ids::{AttemptId, LeaseEpoch, TaskId};
 use crate::model::TaskAttempt;
 use crate::model::{NetworkAccess, OutputByteLimit, WorkspaceMode};
 use crate::ports::{
-    HarnessRunner, RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SkillStore,
+    CompleteTaskTransition, FinishAttemptRequest, HarnessRunner, RunQueryStore, RunWorkerStore,
+    ScheduleRetryTransition, SkillStore,
 };
 use crate::skill::ResolvedSkillRef;
 use crate::skill::{Skill, SkillSnapshotEntry};
@@ -335,6 +336,172 @@ async fn preflight_blip_retries_tasks_that_require_reconciliation() {
 
         assert_eq!(*store.retries.lock().unwrap(), [error_code], "{action}");
     }
+}
+
+struct CommitBlipStore {
+    spend_calls: std::sync::atomic::AtomicUsize,
+    finish_calls: std::sync::atomic::AtomicUsize,
+    complete_calls: std::sync::atomic::AtomicUsize,
+    completed: std::sync::atomic::AtomicUsize,
+}
+
+impl CommitBlipStore {
+    fn new() -> Self {
+        Self {
+            spend_calls: std::sync::atomic::AtomicUsize::new(0),
+            finish_calls: std::sync::atomic::AtomicUsize::new(0),
+            complete_calls: std::sync::atomic::AtomicUsize::new(0),
+            completed: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn blip(count: &std::sync::atomic::AtomicUsize) -> Result<(), StoreError> {
+        if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Err(db_blip())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl StubRunQueryStore for CommitBlipStore {}
+
+#[async_trait]
+impl StubRunWorkerStore for CommitBlipStore {
+    async fn renew_lease(
+        &self,
+        _: TaskId,
+        _: &crate::ids::WorkerId,
+        _: LeaseEpoch,
+        _: Duration,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn record_attempt_started(
+        &self,
+        task_id: TaskId,
+        _: &crate::ids::WorkerId,
+        _: LeaseEpoch,
+        external_id: &ExternalExecutionId,
+        _kind: crate::model::AttemptKind,
+        started_at: DateTime<Utc>,
+    ) -> Result<TaskAttempt, StoreError> {
+        Ok(TaskAttempt {
+            id: AttemptId::new(),
+            task_id,
+            attempt_number: 1,
+            external_execution_id: external_id.clone(),
+            status: AttemptStatus::Running,
+            exit_code: None,
+            cost_usd: None,
+            error_kind: None,
+            started_at,
+            finished_at: None,
+        })
+    }
+
+    async fn record_attempt_spend(
+        &self,
+        _: AttemptId,
+        _: CostUsd,
+        _: &[(uuid::Uuid, CostUsd)],
+        _: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        Self::blip(&self.spend_calls)
+    }
+
+    async fn record_attempt_finished(
+        &self,
+        _: FinishAttemptRequest,
+        _: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        Self::blip(&self.finish_calls)
+    }
+
+    async fn complete_task_fenced(
+        &self,
+        _: CompleteTaskTransition,
+        _: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let res = Self::blip(&self.complete_calls);
+        if res.is_ok() {
+            self.completed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        res
+    }
+}
+
+struct CountingHarness {
+    executions: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl HarnessRunner for CountingHarness {
+    async fn execute(
+        &self,
+        _: crate::model::HarnessRequest,
+        _: Instant,
+        _: CancellationToken,
+        _: crate::model::OutputSink,
+    ) -> Result<crate::model::TaskOutcome, HarnessError> {
+        self.executions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(crate::model::TaskOutcome {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            cost_usd: None,
+            structured_output: None,
+            collected_artifacts: Vec::new(),
+            published_revision: None,
+            change_request_url: None,
+            llm_provider_costs: Vec::new(),
+            llm_provider_id: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn transient_blip_in_each_post_execution_call_still_completes_once() {
+    use std::sync::atomic::Ordering;
+    let store = Arc::new(CommitBlipStore::new());
+    let harness = Arc::new(CountingHarness {
+        executions: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let (mut deps, mut claimed, _) = test_deps(store.clone(), None);
+    deps.harness = harness.clone();
+    deps.config.commit_retry_policy = crate::model::RetryPolicy {
+        max_attempts: 5,
+        initial_interval: Duration::ZERO,
+        max_interval: Duration::ZERO,
+        backoff_multiplier: 1.0,
+    };
+    claimed.task.state_name = crate::ids::StateName::parse("Work").unwrap();
+    let (workflow, _) = dsl_exec::parse_workflow(
+        "version: \"1\"\nname: t\ndefault_max_output_bytes: 1024\nstart_at: Work\nstates:\n  Work:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      workspace: read_only\n      network: disabled\n    next: Done\n  Done:\n    type: succeed\n",
+    )
+    .unwrap();
+    let factory_dsl::StateDef::Task(task_state) = &workflow.states["Work"] else {
+        panic!("Work is a task state");
+    };
+
+    execute_dsl_task_state(
+        &deps,
+        &claimed,
+        &workflow,
+        task_state,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(harness.executions.load(Ordering::SeqCst), 1);
+    assert_eq!(store.spend_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(store.finish_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(store.complete_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(store.completed.load(Ordering::SeqCst), 1);
 }
 
 #[test]

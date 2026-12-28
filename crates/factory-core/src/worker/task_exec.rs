@@ -8,7 +8,7 @@ use self::preflight::retry_transient_preflight;
 use self::repository::resolve_repository_grant;
 use self::skills::resolve_and_record_task_skills;
 use super::WorkerDeps;
-use super::commit::{claimed_fence, fail_claimed};
+use super::commit::{claimed_fence, fail_claimed, retry_transient_commit};
 use super::failure_report::EffectiveCommand;
 use super::lease::LeaseHeartbeater;
 use super::live_output::LiveOutput;
@@ -40,20 +40,20 @@ async fn finish_failed_attempt(
     heartbeater: LeaseHeartbeater,
     now: DateTime<Utc>,
 ) -> Result<bool, StoreError> {
-    match deps
-        .store
-        .record_attempt_finished(
-            FinishAttemptRequest {
-                attempt_id,
-                fence: claimed_fence(claimed),
-                status: AttemptStatus::Failed,
-                exit_code: None,
-                error_kind: Some(error_kind),
-                llm_provider_id: None,
-            },
-            now,
-        )
-        .await
+    let finish = FinishAttemptRequest {
+        attempt_id,
+        fence: claimed_fence(claimed),
+        status: AttemptStatus::Failed,
+        exit_code: None,
+        error_kind: Some(error_kind),
+        llm_provider_id: None,
+    };
+    match retry_transient_commit(
+        &deps.config.commit_retry_policy,
+        "record_attempt_finished",
+        || deps.store.record_attempt_finished(finish.clone(), now),
+    )
+    .await
     {
         Ok(()) => {}
         Err(StoreError::StaleLease { .. }) => {
@@ -212,6 +212,7 @@ pub(super) async fn execute_dsl_task_state(
         }
         return fail_claimed(
             deps.store.as_ref(),
+            &deps.config.commit_retry_policy,
             claimed,
             TaskStatus::Failed,
             TaskErrorCode::from(AttemptErrorKind::BudgetExceeded),
@@ -276,6 +277,7 @@ pub(super) async fn execute_dsl_task_state(
             }
             return fail_claimed(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 claimed,
                 TaskStatus::Failed,
                 TaskErrorCode::from(error_kind),
@@ -349,18 +351,22 @@ pub(super) async fn execute_dsl_task_state(
         (FailureStage::Execution, executed)
     };
     // Debit before the lease check: spend counts even if this worker lost
-    // the right to commit the outcome.
-    let spend = record_spend(deps, &attempt, &outcome_res).await;
-    if heartbeater.stop_and_check_lost().await {
+    // the right to commit the outcome. The heartbeater keeps running
+    // until the commit below has succeeded, so a transient store error
+    // cannot expire the lease and discard the finished work.
+    if let Err(err) = record_spend(deps, &attempt, &outcome_res).await {
+        let _ = heartbeater.stop_and_check_lost().await;
+        return Err(err);
+    }
+    if heartbeater.is_lost() {
         warn!(
             run_id = %run_id,
             task_id = %task_id,
             "lease lost during execution; aborting commit"
         );
+        let _ = heartbeater.stop_and_check_lost().await;
         return Ok(());
     }
-
-    spend?;
 
     let finished_at = deps.clock.now();
     // Round up so sub-second executions still consume active time; the
@@ -371,35 +377,43 @@ pub(super) async fn execute_dsl_task_state(
         u64::try_from(whole_secs + i64::from(elapsed > ChronoDuration::seconds(whole_secs)))
             .unwrap_or(0);
 
-    match outcome_res {
+    let result = match outcome_res {
         Ok(outcome) => {
-            deps.store
-                .record_attempt_finished(
-                    FinishAttemptRequest {
-                        attempt_id: attempt.id,
-                        fence: claimed_fence(claimed),
-                        status: AttemptStatus::Completed,
-                        exit_code: Some(outcome.exit_code),
-                        error_kind: None,
-                        llm_provider_id: outcome.llm_provider_id,
-                    },
-                    finished_at,
-                )
-                .await?;
-            handle_task_outcome(
-                deps,
-                claimed,
-                OutcomeContext {
-                    workflow,
-                    task_state,
-                    attempt_number: attempt.attempt_number,
-                    active_delta,
-                    now: finished_at,
-                    effective_command,
+            let finish = FinishAttemptRequest {
+                attempt_id: attempt.id,
+                fence: claimed_fence(claimed),
+                status: AttemptStatus::Completed,
+                exit_code: Some(outcome.exit_code),
+                error_kind: None,
+                llm_provider_id: outcome.llm_provider_id,
+            };
+            if let Err(err) = retry_transient_commit(
+                &deps.config.commit_retry_policy,
+                "record_attempt_finished",
+                || {
+                    deps.store
+                        .record_attempt_finished(finish.clone(), finished_at)
                 },
-                outcome,
             )
             .await
+            {
+                Err(err)
+            } else {
+                handle_task_outcome(
+                    deps,
+                    claimed,
+                    OutcomeContext {
+                        workflow,
+                        task_state,
+                        attempt_number: attempt.attempt_number,
+                        active_delta,
+                        now: finished_at,
+                        effective_command,
+                    },
+                    outcome,
+                )
+                .await
+            }
         }
         Err(herr) => {
             handle_harness_error(
@@ -420,7 +434,12 @@ pub(super) async fn execute_dsl_task_state(
             )
             .await
         }
-    }
+    };
+    // The commit (including its transient retries) is done; only now
+    // stop renewing the lease. If it was lost in the meantime the
+    // fenced commit already failed safely.
+    let _ = heartbeater.stop_and_check_lost().await;
+    result
 }
 /// Persists whatever spend the harness observed, on success or failure.
 async fn record_spend(
@@ -432,14 +451,17 @@ async fn record_spend(
         Ok(outcome) => (outcome.cost_usd, outcome.llm_provider_costs.as_slice()),
         Err(herr) => (herr.observed_cost_usd(), herr.observed_llm_debits()),
     };
-    deps.store
-        .record_attempt_spend(
-            attempt.id,
-            cost_usd.unwrap_or(CostUsd::ZERO),
-            llm_debits,
-            deps.clock.now(),
-        )
-        .await
+    let cost = cost_usd.unwrap_or(CostUsd::ZERO);
+    let now = deps.clock.now();
+    retry_transient_commit(
+        &deps.config.commit_retry_policy,
+        "record_attempt_spend",
+        || {
+            deps.store
+                .record_attempt_spend(attempt.id, cost, llm_debits, now)
+        },
+    )
+    .await
 }
 
 /// Clamps the configured step timeout to the remaining wall-clock and

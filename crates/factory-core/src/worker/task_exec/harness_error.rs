@@ -7,7 +7,7 @@ use crate::model::{
     AttemptErrorKind, AttemptStatus, ClaimedTask, IdempotencyPolicy, TaskAttempt, TaskStatus,
 };
 use crate::ports::{FinishAttemptRequest, ScheduleRetryTransition};
-use crate::worker::commit::{claimed_fence, fail_claimed};
+use crate::worker::commit::{claimed_fence, fail_claimed, retry_transient_commit};
 use crate::worker::failure_report::FailureEvidence;
 use crate::worker::outcome::{FailureStage, OutcomeContext, TaskFailure, route_task_failure};
 use chrono::{DateTime, Utc};
@@ -35,23 +35,27 @@ pub(super) async fn handle_harness_error(
         "harness execution failed"
     );
     let shutdown_cancelled = shutdown_cancelled && matches!(herr.kind, HarnessErrorKind::Cancelled);
-    deps.store
-        .record_attempt_finished(
-            FinishAttemptRequest {
-                attempt_id: attempt.id,
-                fence: claimed_fence(claimed),
-                status: if shutdown_cancelled {
-                    AttemptStatus::Cancelled
-                } else {
-                    AttemptStatus::Failed
-                },
-                exit_code: None,
-                error_kind: Some(AttemptErrorKind::HarnessError),
-                llm_provider_id: None,
-            },
-            finished_at,
-        )
-        .await?;
+    let finish = FinishAttemptRequest {
+        attempt_id: attempt.id,
+        fence: claimed_fence(claimed),
+        status: if shutdown_cancelled {
+            AttemptStatus::Cancelled
+        } else {
+            AttemptStatus::Failed
+        },
+        exit_code: None,
+        error_kind: Some(AttemptErrorKind::HarnessError),
+        llm_provider_id: None,
+    };
+    retry_transient_commit(
+        &deps.config.commit_retry_policy,
+        "record_attempt_finished",
+        || {
+            deps.store
+                .record_attempt_finished(finish.clone(), finished_at)
+        },
+    )
+    .await?;
 
     if shutdown_cancelled
         && handle_shutdown_cancellation(deps, claimed, &ctx, attempt, finished_at).await?
@@ -112,26 +116,28 @@ async fn handle_shutdown_cancellation(
     if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
         && finished_at < claimed.run.wall_clock_deadline_at
     {
-        deps.store
-            .schedule_retry_fenced(
-                ScheduleRetryTransition {
-                    fence: claimed_fence(claimed),
-                    next_run_at: finished_at,
-                    error_code: TaskErrorCode::WorkerShutdown.name().to_owned(),
-                    message: "worker shut down mid-task; requeued for reclaim"
-                        .to_owned()
-                        .into(),
-                    artifacts: Vec::new(),
-                    active_seconds_delta: ctx.active_delta,
-                },
-                finished_at,
-            )
-            .await?;
+        let retry = ScheduleRetryTransition {
+            fence: claimed_fence(claimed),
+            next_run_at: finished_at,
+            error_code: TaskErrorCode::WorkerShutdown.name().to_owned(),
+            message: "worker shut down mid-task; requeued for reclaim"
+                .to_owned()
+                .into(),
+            artifacts: Vec::new(),
+            active_seconds_delta: ctx.active_delta,
+        };
+        retry_transient_commit(
+            &deps.config.commit_retry_policy,
+            "schedule_retry_fenced",
+            || deps.store.schedule_retry_fenced(retry.clone(), finished_at),
+        )
+        .await?;
         return Ok(true);
     }
     if claimed.task.idempotency_policy == IdempotencyPolicy::RequiresReconciliation {
         fail_claimed(
             deps.store.as_ref(),
+            &deps.config.commit_retry_policy,
             claimed,
             TaskStatus::OutcomeUnknown,
             TaskErrorCode::WorkerShutdown,

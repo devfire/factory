@@ -2,10 +2,12 @@
 
 use super::outcome::TaskCompletion;
 use crate::error::StoreError;
-use crate::model::{ClaimedTask, TaskStatus};
+use crate::model::{ClaimedTask, RetryPolicy, TaskStatus};
 use crate::ports::{CompleteTaskTransition, FailTaskTransition, LeaseFence, RunWorkerStore};
 use chrono::{DateTime, Utc};
 use factory_dsl::TaskErrorCode;
+use std::future::Future;
+use tracing::warn;
 
 pub(super) fn claimed_fence(claimed: &ClaimedTask) -> LeaseFence {
     LeaseFence {
@@ -16,33 +18,79 @@ pub(super) fn claimed_fence(claimed: &ClaimedTask) -> LeaseFence {
     }
 }
 
+/// Retries a post-execution store call on transient errors, with bounded
+/// backoff. By the time these calls run the harness has already finished,
+/// so giving up on one transient error would discard the completed work:
+/// the lease would expire and the task would re-execute (paid twice) or,
+/// for `RequiresReconciliation` steps, be marked `OutcomeUnknown`.
+///
+/// The caller keeps the lease heartbeater running across the retries, so
+/// the lease cannot expire mid-commit while the store is reachable again.
+/// A `StaleLease` after a transient error is treated as already done: the
+/// earlier attempt may have committed but lost its reply, and the fence
+/// now rejects the repeat because the task is no longer running under
+/// this lease. If the lease was genuinely taken over, aborting here is
+/// also correct, because the new owner owns the task.
+pub(super) async fn retry_transient_commit<F, Fut>(
+    policy: &RetryPolicy,
+    operation: &str,
+    mut op: F,
+) -> Result<(), StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+{
+    let max_attempts = policy.max_attempts.max(1);
+    let mut attempt: u32 = 1;
+    let mut saw_transient = false;
+    loop {
+        match op().await {
+            Ok(()) => return Ok(()),
+            Err(StoreError::StaleLease { .. }) if saw_transient => return Ok(()),
+            Err(err) if err.is_transient() && attempt < max_attempts => {
+                saw_transient = true;
+                warn!(
+                    operation,
+                    attempt,
+                    error = %err,
+                    "transient store error during post-execution commit; retrying"
+                );
+                tokio::time::sleep(policy.next_delay(attempt)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Commits a completion. A result the database rejects as invalid can never
 /// be stored, so the task is failed rather than left
 /// to be re-executed after lease expiry.
 pub(super) async fn complete_claimed(
     store: &dyn RunWorkerStore,
+    commit_retry: &RetryPolicy,
     claimed: &ClaimedTask,
     completion: TaskCompletion,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     let active_seconds_delta = completion.active_seconds_delta;
-    let result = store
-        .complete_task_fenced(
-            CompleteTaskTransition {
-                fence: claimed_fence(claimed),
-                output_json: completion.output_json,
-                output_revision: completion.output_revision,
-                artifacts: completion.artifacts,
-                active_seconds_delta,
-                next: completion.next,
-            },
-            now,
-        )
-        .await;
+    let transition = CompleteTaskTransition {
+        fence: claimed_fence(claimed),
+        output_json: completion.output_json,
+        output_revision: completion.output_revision,
+        artifacts: completion.artifacts,
+        active_seconds_delta,
+        next: completion.next,
+    };
+    let result = retry_transient_commit(commit_retry, "complete_task_fenced", || {
+        store.complete_task_fenced(transition.clone(), now)
+    })
+    .await;
     match result {
         Err(err @ StoreError::InvalidData { .. }) => {
             fail_claimed(
                 store,
+                commit_retry,
                 claimed,
                 TaskStatus::Failed,
                 TaskErrorCode::InvalidData,
@@ -59,6 +107,7 @@ pub(super) async fn complete_claimed(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed(
     store: &dyn RunWorkerStore,
+    commit_retry: &RetryPolicy,
     claimed: &ClaimedTask,
     task_status: TaskStatus,
     error_code: TaskErrorCode,
@@ -68,6 +117,7 @@ pub(super) async fn fail_claimed(
 ) -> Result<(), StoreError> {
     fail_claimed_custom(
         store,
+        commit_retry,
         claimed,
         task_status,
         error_code.name(),
@@ -84,6 +134,7 @@ pub(super) async fn fail_claimed(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed_custom(
     store: &dyn RunWorkerStore,
+    commit_retry: &RetryPolicy,
     claimed: &ClaimedTask,
     task_status: TaskStatus,
     error_code: &str,
@@ -91,19 +142,18 @@ pub(super) async fn fail_claimed_custom(
     active_seconds_delta: u64,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    store
-        .fail_task_fenced(
-            FailTaskTransition {
-                fence: claimed_fence(claimed),
-                task_status,
-                error_code: error_code.to_owned(),
-                message: message.into(),
-                artifacts: Vec::new(),
-                active_seconds_delta,
-            },
-            now,
-        )
-        .await
+    let failure = FailTaskTransition {
+        fence: claimed_fence(claimed),
+        task_status,
+        error_code: error_code.to_owned(),
+        message: message.into(),
+        artifacts: Vec::new(),
+        active_seconds_delta,
+    };
+    retry_transient_commit(commit_retry, "fail_task_fenced", || {
+        store.fail_task_fenced(failure.clone(), now)
+    })
+    .await
 }
 
 /// Returns `true` for deterministic transition/domain failures that retrying
@@ -131,6 +181,7 @@ pub(super) fn is_permanent_transition_error(err: &StoreError) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed_on_permanent(
     store: &dyn RunWorkerStore,
+    commit_retry: &RetryPolicy,
     claimed: &ClaimedTask,
     active_seconds_delta: u64,
     now: DateTime<Utc>,
@@ -150,6 +201,7 @@ pub(super) async fn fail_claimed_on_permanent(
     let message = err.to_string();
     fail_claimed(
         store,
+        commit_retry,
         claimed,
         TaskStatus::Failed,
         error_code,

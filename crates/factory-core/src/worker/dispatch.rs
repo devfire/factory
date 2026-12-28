@@ -26,6 +26,7 @@ pub(super) async fn execute_claimed_task(
     if let Some(reason) = pre_dispatch_budget_exceeded(&claimed, deps.clock.now()) {
         return fail_claimed(
             deps.store.as_ref(),
+            &deps.config.commit_retry_policy,
             &claimed,
             TaskStatus::Failed,
             TaskErrorCode::BudgetExceeded,
@@ -41,6 +42,7 @@ pub(super) async fn execute_claimed_task(
         Err(err) => {
             return fail_claimed(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 &claimed,
                 TaskStatus::Failed,
                 TaskErrorCode::InvalidWorkflow,
@@ -55,6 +57,7 @@ pub(super) async fn execute_claimed_task(
     let Some(state_def) = workflow.states.get(state_name.as_str()) else {
         return fail_claimed(
             deps.store.as_ref(),
+            &deps.config.commit_retry_policy,
             &claimed,
             TaskStatus::Failed,
             TaskErrorCode::UnknownState,
@@ -77,6 +80,7 @@ pub(super) async fn execute_claimed_task(
         StateDef::Succeed(_) => {
             complete_claimed(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 &claimed,
                 TaskCompletion {
                     output_json: claimed.task.input_json.clone(),
@@ -94,6 +98,7 @@ pub(super) async fn execute_claimed_task(
         StateDef::Fail(fail) => {
             fail_claimed_custom(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 &claimed,
                 TaskStatus::Failed,
                 &fail.error_code,
@@ -171,6 +176,7 @@ async fn execute_pass_state(
         Err(err) => {
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 claimed,
                 0,
                 deps.clock.now(),
@@ -181,6 +187,7 @@ async fn execute_pass_state(
     };
     complete_claimed(
         deps.store.as_ref(),
+        &deps.config.commit_retry_policy,
         claimed,
         TaskCompletion {
             output_json,
@@ -230,6 +237,7 @@ async fn execute_choice_state(
                 Err(err) => {
                     return fail_claimed_on_permanent(
                         deps.store.as_ref(),
+                        &deps.config.commit_retry_policy,
                         claimed,
                         0,
                         deps.clock.now(),
@@ -240,6 +248,7 @@ async fn execute_choice_state(
             };
             complete_claimed(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 claimed,
                 TaskCompletion {
                     output_json: serde_json::json!({ "chosen": target }),
@@ -255,6 +264,7 @@ async fn execute_choice_state(
         Err(err) => {
             fail_claimed(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 claimed,
                 TaskStatus::Failed,
                 TaskErrorCode::NoMatchingChoice,
@@ -286,6 +296,7 @@ async fn execute_wait_for_approval_state(
         Err(err) => {
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 claimed,
                 0,
                 deps.clock.now(),
@@ -296,6 +307,7 @@ async fn execute_wait_for_approval_state(
     };
     complete_claimed(
         deps.store.as_ref(),
+        &deps.config.commit_retry_policy,
         claimed,
         TaskCompletion {
             output_json: serde_json::json!({}),

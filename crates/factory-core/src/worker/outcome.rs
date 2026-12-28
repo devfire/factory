@@ -1,5 +1,7 @@
 use super::WorkerDeps;
-use super::commit::{claimed_fence, complete_claimed, fail_claimed_on_permanent};
+use super::commit::{
+    claimed_fence, complete_claimed, fail_claimed_on_permanent, retry_transient_commit,
+};
 use super::failure_report::{
     EffectiveCommand, FailureEvidence, build_catch_output_payload, build_failure_artifact,
     exit_failure,
@@ -90,20 +92,20 @@ pub(super) async fn route_task_failure(
             .checked_add_signed(ChronoDuration::milliseconds(delay_ms))
             && next_run_at < claimed.run.wall_clock_deadline_at
         {
-            return deps
-                .store
-                .schedule_retry_fenced(
-                    ScheduleRetryTransition {
-                        fence: claimed_fence(claimed),
-                        next_run_at,
-                        error_code: failure.error_code.name().to_owned(),
-                        message: failure.message,
-                        artifacts: failure.log.into_iter().collect(),
-                        active_seconds_delta: ctx.active_delta,
-                    },
-                    ctx.now,
-                )
-                .await;
+            let retry = ScheduleRetryTransition {
+                fence: claimed_fence(claimed),
+                next_run_at,
+                error_code: failure.error_code.name().to_owned(),
+                message: failure.message,
+                artifacts: failure.log.into_iter().collect(),
+                active_seconds_delta: ctx.active_delta,
+            };
+            return retry_transient_commit(
+                &deps.config.commit_retry_policy,
+                "schedule_retry_fenced",
+                || deps.store.schedule_retry_fenced(retry.clone(), ctx.now),
+            )
+            .await;
         }
     }
     if failure.allow_catch
@@ -124,19 +126,19 @@ pub(super) async fn route_task_failure(
         )
         .await;
     }
-    deps.store
-        .fail_task_fenced(
-            FailTaskTransition {
-                fence: claimed_fence(claimed),
-                task_status: failure.terminal_status,
-                error_code: failure.error_code.name().to_owned(),
-                message: failure.message,
-                artifacts: failure.log.into_iter().collect(),
-                active_seconds_delta: ctx.active_delta,
-            },
-            ctx.now,
-        )
-        .await
+    let failure_transition = FailTaskTransition {
+        fence: claimed_fence(claimed),
+        task_status: failure.terminal_status,
+        error_code: failure.error_code.name().to_owned(),
+        message: failure.message,
+        artifacts: failure.log.into_iter().collect(),
+        active_seconds_delta: ctx.active_delta,
+    };
+    retry_transient_commit(&deps.config.commit_retry_policy, "fail_task_fenced", || {
+        deps.store
+            .fail_task_fenced(failure_transition.clone(), ctx.now)
+    })
+    .await
 }
 
 /// Parameters for routing a caught task error to a DSL `Catch` target state.
@@ -189,6 +191,7 @@ pub(super) async fn handle_task_outcome(
             Err(err) => {
                 return fail_claimed_on_permanent(
                     deps.store.as_ref(),
+                    &deps.config.commit_retry_policy,
                     claimed,
                     ctx.active_delta,
                     ctx.now,
@@ -247,6 +250,7 @@ pub(super) async fn handle_task_outcome(
         Err(err) => {
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 claimed,
                 ctx.active_delta,
                 ctx.now,
@@ -276,6 +280,7 @@ pub(super) async fn handle_task_outcome(
         Err(err) => {
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 claimed,
                 ctx.active_delta,
                 ctx.now,
@@ -287,6 +292,7 @@ pub(super) async fn handle_task_outcome(
 
     complete_claimed(
         deps.store.as_ref(),
+        &deps.config.commit_retry_policy,
         claimed,
         TaskCompletion {
             output_json,
@@ -321,6 +327,7 @@ pub(super) async fn transition_to_catch(
             Err(err) => {
                 return fail_claimed_on_permanent(
                     deps.store.as_ref(),
+                    &deps.config.commit_retry_policy,
                     claimed,
                     ctx.active_delta,
                     ctx.now,
@@ -355,6 +362,7 @@ pub(super) async fn transition_to_catch(
         Err(err) => {
             return fail_claimed_on_permanent(
                 deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
                 claimed,
                 ctx.active_delta,
                 ctx.now,
@@ -365,6 +373,7 @@ pub(super) async fn transition_to_catch(
     };
     complete_claimed(
         deps.store.as_ref(),
+        &deps.config.commit_retry_policy,
         claimed,
         TaskCompletion {
             output_json: payload,

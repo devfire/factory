@@ -52,6 +52,12 @@ pub struct WorkerConfig {
     /// Backoff between failed claims. `max_attempts` is ignored: transient
     /// claim errors are retried for as long as the worker runs.
     pub claim_retry_policy: RetryPolicy,
+    /// Backoff for retrying post-execution store commits (spend, attempt
+    /// close, fenced transitions) on transient errors. The harness has
+    /// already run by then, so these calls are retried rather than left to
+    /// lease expiry, which would re-execute the task or mark it
+    /// `OutcomeUnknown`. Kept short enough to fit inside the lease TTL.
+    pub commit_retry_policy: RetryPolicy,
     /// Graceful-shutdown drain deadline: in-flight tasks get this long to
     /// finish after the loop stops claiming, then their execution token
     /// is cancelled (shutdown-cancelled tasks are requeued, not failed).
@@ -71,6 +77,12 @@ impl WorkerConfig {
             step_timeout: Duration::from_mins(15),
             retry_policy: RetryPolicy::default(),
             claim_retry_policy: RetryPolicy {
+                max_attempts: 5,
+                initial_interval: Duration::from_millis(250),
+                max_interval: Duration::from_secs(10),
+                backoff_multiplier: 2.0,
+            },
+            commit_retry_policy: RetryPolicy {
                 max_attempts: 5,
                 initial_interval: Duration::from_millis(250),
                 max_interval: Duration::from_secs(10),

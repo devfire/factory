@@ -117,6 +117,14 @@ impl LeaseHeartbeater {
         }
     }
 
+    /// Reports whether the lease was lost, without stopping the renewal
+    /// loop. Lets callers keep the heartbeater running across
+    /// post-execution commit retries and check the flag before
+    /// committing, instead of stopping the loop first.
+    pub(super) fn is_lost(&self) -> bool {
+        self.lease_lost.load(Ordering::SeqCst)
+    }
+
     /// Stops the background renewal loop, awaits its completion, and reports whether the lease was lost.
     pub(super) async fn stop_and_check_lost(mut self) -> bool {
         self.stop.cancel();
