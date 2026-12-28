@@ -9,7 +9,8 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RepositoryId, ScheduleId};
 use factory_core::intake::{
-    CronSchedule, DueSchedule, FireOutcome, MAX_SCHEDULES_PAGE, MAX_SCHEDULES_PER_TENANT, Schedule,
+    CronSchedule, DueSchedule, FireOutcome, MAX_SCHEDULES_PAGE, MAX_SCHEDULES_PAGE_QUERY,
+    MAX_SCHEDULES_PER_TENANT, Schedule,
     SchedulePatch, ScheduleSpec, ScheduleStore, validate_work_item_run_inputs,
 };
 use uuid::Uuid;
@@ -147,7 +148,7 @@ impl ScheduleStore for PgStore {
         ))
         .bind(auth.tenant_id)
         .bind(repository_id.map(|r| r.as_uuid()))
-        .bind(i64::from(limit.clamp(1, MAX_SCHEDULES_PAGE)))
+        .bind(i64::from(limit.clamp(1, MAX_SCHEDULES_PAGE_QUERY)))
         .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await

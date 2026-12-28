@@ -18,6 +18,12 @@ pub const MAX_INTAKE_RULES_PER_TENANT: u64 = 200;
 pub const MAX_SCHEDULES_PER_TENANT: u64 = 100;
 /// Largest page size returned when listing work items.
 pub const MAX_WORK_ITEMS_PAGE: u32 = 200;
+/// One above [`MAX_WORK_ITEMS_PAGE`] so a caller asking for `limit + 1` at
+/// the maximum public page size can still learn whether another page exists.
+pub const MAX_WORK_ITEMS_PAGE_QUERY: u32 = 201;
+/// One above the maximum public intake-rule page size (200, the handler
+/// validates against `MAX_WORK_ITEMS_LIMIT`), for the same `limit + 1` probe.
+pub const MAX_INTAKE_RULES_PAGE_QUERY: u32 = 201;
 /// Maximum length of a work item title (bytes).
 pub const MAX_WORK_ITEM_TITLE_BYTES: usize = 512;
 /// Maximum length of a work item body (bytes).

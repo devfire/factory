@@ -18,6 +18,9 @@ pub const MAX_CONSECUTIVE_SCHEDULE_FAILURES: u32 = 5;
 pub const SCHEDULE_MISFIRE_GRACE: TimeDelta = TimeDelta::minutes(5);
 /// Largest page returned when listing schedules.
 pub const MAX_SCHEDULES_PAGE: u32 = 200;
+/// One above [`MAX_SCHEDULES_PAGE`] so a caller asking for `limit + 1` at
+/// the maximum public page size can still learn whether another page exists.
+pub const MAX_SCHEDULES_PAGE_QUERY: u32 = 201;
 
 /// What to do when a firing finds the previous one still active.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

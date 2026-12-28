@@ -702,3 +702,94 @@ async fn work_items_pagination_and_finished_items_do_not_hide_backlog(pool: PgPo
         422
     );
 }
+
+/// #279: at the maximum limit the `limit + 1` probe must still find the
+/// next page instead of swallowing it in the store clamp.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn work_items_max_limit_pages_past_200_items(pool: PgPool) {
+    let w = world(pool.clone(), |_| {}).await;
+    let store = common::pg_store(pool);
+    let r = &w.router;
+
+    let (st, wf) = send(
+        r,
+        Method::POST,
+        "/v1/workflows",
+        &w.admin,
+        Some(json!({ "workflow_yaml": WORKFLOW })),
+    )
+    .await;
+    assert_eq!(st, 201, "{wf}");
+    let wf_id: Uuid = wf["workflow"]["id"].as_str().unwrap().parse().unwrap();
+    let repo_id = seed_repo(
+        &store,
+        w.admin_tenant,
+        w.admin_user,
+        602,
+        RunAccess::Members,
+    )
+    .await;
+
+    for i in 0..201 {
+        match store
+            .enqueue_work_item(
+                &NewWorkItem {
+                    tenant_id: w.admin_tenant,
+                    repository_id: RepositoryId::from_uuid(repo_id),
+                    rule_id: None,
+                    schedule_id: None,
+                    source_id: None,
+                    source_kind: WorkSourceKind::Manual,
+                    external_dedup_key: None,
+                    external_id: None,
+                    external_url: None,
+                    external_issue_number: None,
+                    trigger_comment_id: None,
+                    title: format!("item {i}"),
+                    body: String::new(),
+                    prompt: "Do it".to_owned(),
+                    target_ref: "main".to_owned(),
+                    workflow_id: factory_core::ids::WorkflowId::from_uuid(wf_id),
+                    verify_command: Vec::new(),
+                    limits: LimitCeiling::default(),
+                    priority: WorkPriority::Normal,
+                    initial_status: WorkItemStatus::Succeeded,
+                    triage_required: false,
+                    creator: WorkItemCreator::User {
+                        user_id: w.admin_user,
+                        login: "admin".to_owned(),
+                    },
+                },
+                common::fixed_now(),
+            )
+            .await
+            .unwrap()
+        {
+            EnqueueOutcome::Enqueued(_) => {}
+            EnqueueOutcome::Deduplicated(_) => panic!("unexpected dedup"),
+        }
+    }
+
+    let (st, page1) = send(
+        r,
+        Method::GET,
+        "/v1/work-items?status=succeeded&limit=200",
+        &w.admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{page1}");
+    assert_eq!(page1["work_items"].as_array().unwrap().len(), 200);
+    assert_eq!(page1["next_cursor"].as_str().unwrap(), "200");
+    let (st, page2) = send(
+        r,
+        Method::GET,
+        "/v1/work-items?status=succeeded&limit=200&cursor=200",
+        &w.admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{page2}");
+    assert_eq!(page2["work_items"].as_array().unwrap().len(), 1);
+    assert!(page2["next_cursor"].is_null());
+}

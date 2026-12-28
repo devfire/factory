@@ -6,7 +6,8 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IntakeRuleId, RepositoryId, WorkflowId};
 use factory_core::intake::{
-    IntakeRule, IntakeRulePatch, IntakeRuleStore, MAX_INTAKE_RULES_PER_TENANT, NewIntakeRule,
+    IntakeRule, IntakeRulePatch, IntakeRuleStore, MAX_INTAKE_RULES_PAGE_QUERY,
+    MAX_INTAKE_RULES_PER_TENANT, NewIntakeRule,
     TriggerFilter, TriggerKind, WorkPriority,
 };
 use factory_core::model::LimitCeiling;
@@ -215,7 +216,7 @@ impl IntakeRuleStore for PgStore {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<IntakeRule>, StoreError> {
-        let limit = i64::from(limit.clamp(1, 200));
+        let limit = i64::from(limit.clamp(1, MAX_INTAKE_RULES_PAGE_QUERY));
         let rows = sqlx::query_as::<_, IntakeRuleRow>(&format!(
             "SELECT {RULE_COLUMNS} FROM intake_rules \
              WHERE tenant_id = $1 AND archived_at IS NULL \

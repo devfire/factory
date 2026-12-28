@@ -14,14 +14,16 @@ pub use ports::{IntakeRuleStore, StatusOutboxStore, WorkItemStore};
 pub use prompt::{render_work_item_prompt, truncate_utf8_bytes, validate_work_item_run_inputs};
 pub use rules::{IntakeRule, IntakeRulePatch, NewIntakeRule, TriggerFilter, TriggerKind};
 pub use schedule::{
-    DueSchedule, FireOutcome, MAX_CONSECUTIVE_SCHEDULE_FAILURES, MAX_SCHEDULES_PAGE, MisfirePolicy,
-    OverlapPolicy, SCHEDULE_MISFIRE_GRACE, Schedule, SchedulePatch, ScheduleSpec, ScheduleStore,
+    DueSchedule, FireOutcome, MAX_CONSECUTIVE_SCHEDULE_FAILURES, MAX_SCHEDULES_PAGE,
+    MAX_SCHEDULES_PAGE_QUERY, MisfirePolicy, OverlapPolicy, SCHEDULE_MISFIRE_GRACE, Schedule,
+    SchedulePatch, ScheduleSpec, ScheduleStore,
 };
 pub use types::{
     ClaimedOutboxItem, DispatchCandidate, DispatchOutcome, EnqueueOutcome,
-    MAX_ACTIVE_WORK_ITEMS_PER_TENANT, MAX_INTAKE_RULES_PER_TENANT, MAX_SCHEDULES_PER_TENANT,
-    MAX_WORK_ITEM_BODY_BYTES, MAX_WORK_ITEM_PROMPT_BYTES, MAX_WORK_ITEM_TITLE_BYTES,
-    MAX_WORK_ITEMS_PAGE, NewWorkItem, RunWorkOrigin, WorkItem, WorkItemCreator, WorkItemFilter,
+    MAX_ACTIVE_WORK_ITEMS_PER_TENANT, MAX_INTAKE_RULES_PAGE_QUERY, MAX_INTAKE_RULES_PER_TENANT,
+    MAX_SCHEDULES_PER_TENANT, MAX_WORK_ITEM_BODY_BYTES, MAX_WORK_ITEM_PROMPT_BYTES,
+    MAX_WORK_ITEM_TITLE_BYTES, MAX_WORK_ITEMS_PAGE, MAX_WORK_ITEMS_PAGE_QUERY, NewWorkItem,
+    RunWorkOrigin, WorkItem, WorkItemCreator, WorkItemFilter,
     WorkItemPatch, WorkItemStatus, WorkPriority, WorkSourceKind,
 };
 pub use webhooks::{

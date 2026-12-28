@@ -8,7 +8,7 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{CommitSha, WorkItemId};
 use factory_core::intake::{
-    DispatchCandidate, DispatchOutcome, EnqueueOutcome, MAX_WORK_ITEMS_PAGE, NewWorkItem, WorkItem,
+    DispatchCandidate, DispatchOutcome, EnqueueOutcome, MAX_WORK_ITEMS_PAGE_QUERY, NewWorkItem, WorkItem,
     WorkItemFilter, WorkItemPatch, WorkItemStatus, WorkItemStore, WorkPriority, WorkSourceKind,
 };
 use uuid::Uuid;
@@ -55,7 +55,7 @@ impl WorkItemStore for PgStore {
         auth: &AuthContext,
         filter: &WorkItemFilter,
     ) -> Result<Vec<WorkItem>, StoreError> {
-        let limit = i64::from(filter.limit.clamp(1, MAX_WORK_ITEMS_PAGE));
+        let limit = i64::from(filter.limit.clamp(1, MAX_WORK_ITEMS_PAGE_QUERY));
         // Empty status list means every status; otherwise match any of them.
         let statuses: Option<Vec<String>> = (!filter.statuses.is_empty()).then(|| {
             filter
