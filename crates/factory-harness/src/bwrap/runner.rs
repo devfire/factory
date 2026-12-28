@@ -105,10 +105,11 @@ impl HarnessRunner for BubblewrapRunner {
                 &output,
             )
             .await;
-        // `TempDir::drop` recursively deletes the workspace (potentially
-        // multi-GiB incl. `target/`); offload it to the blocking pool so a
-        // Tokio worker is never stalled by the delete, on every exit path.
-        drop(tokio::task::spawn_blocking(move || drop(scratch)).await);
+        // Deleting the workspace (potentially multi-GiB incl. `target/`)
+        // is offloaded to the blocking pool so a Tokio worker is never
+        // stalled by it, on every exit path. `close_scratch` also handles
+        // read-only dirs a sandbox may leave behind (see #292).
+        drop(tokio::task::spawn_blocking(move || close_scratch(scratch)).await);
         drop(scratch_dir);
         result
     }
@@ -393,6 +394,50 @@ async fn prepare_sandbox_dirs_and_checkout(
     Ok(())
 }
 
+/// Delete a scratch dir, retrying once after making read-only dirs
+/// writable. A sandbox can leave directories without the write bit
+/// (e.g. Go's module cache), which a non-root worker cannot delete;
+/// `TempDir::drop` ignores that failure and silently leaks the tree
+/// until the disk fills. Log what still cannot be removed.
+fn close_scratch(scratch: tempfile::TempDir) {
+    let path = scratch.path().to_path_buf();
+    if scratch.close().is_err() {
+        make_dirs_writable(&path);
+        if let Err(error) = std::fs::remove_dir_all(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "failed to remove scratch dir");
+        }
+    }
+}
+
+/// Add `u+rwx` to every real directory under `root`, never following
+/// symlinks (so a symlink cannot redirect the chmod outside scratch).
+/// Best-effort: a chmod that fails here surfaces as a logged failure
+/// from the caller's `remove_dir_all` retry.
+fn make_dirs_writable(root: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            drop(std::fs::set_permissions(
+                &dir,
+                std::fs::Permissions::from_mode(mode | 0o700),
+            ));
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            stack.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::BubblewrapConfig;
@@ -472,6 +517,19 @@ mod tests {
         assert_eq!(published.revision_ref, target_ref);
         assert_eq!(published.commit.as_str(), head_sha);
         assert_eq!(sh_git(&["rev-parse", &target_ref]).trim(), head_sha);
+    }
+
+    #[test]
+    fn close_scratch_removes_read_only_dirs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().unwrap();
+        let read_only = scratch.path().join("ro");
+        fs::create_dir_all(&read_only).unwrap();
+        fs::write(read_only.join("f"), "x").unwrap();
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+        let path = scratch.path().to_path_buf();
+        super::close_scratch(scratch);
+        assert!(!path.exists());
     }
 
     #[test]
