@@ -5,8 +5,8 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{RunId, Sha256Hex, SkillId};
 use factory_core::ports::SkillStore;
 use factory_core::skill::{
-    CreateSkillRequest, MAX_SKILLS_PAGE_QUERY, MAX_SNAPSHOT_SKILLS, PatchSkillRequest, Skill,
-    SkillSnapshotEntry, parse_skill_markdown, render_skill_md,
+    CreateSkillRequest, MAX_SKILLS_PAGE_QUERY, MAX_SNAPSHOT_SKILLS, ParsedSkill, PatchSkillRequest,
+    Skill, SkillSnapshotEntry, parse_skill_markdown, render_skill_md,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -97,6 +97,27 @@ impl SkillStore for PgStore {
         let parsed = parse_skill_markdown(&req.markdown)?;
         let canonical = render_skill_md(&parsed)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Lock the tenant row so concurrent creates cannot race past the
+        // snapshot cap: a workflow omitting `skills` mounts every tenant
+        // skill, so the tenant must never hold more than the cap.
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM tenants WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(auth.tenant_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        let skill_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM skills WHERE tenant_id = $1")
+                .bind(auth.tenant_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        if usize::try_from(skill_count).unwrap_or(usize::MAX) >= MAX_SNAPSHOT_SKILLS {
+            return Err(StoreError::InvalidSkill {
+                reason: format!(
+                    "tenant already has {MAX_SNAPSHOT_SKILLS} skills, the maximum a run snapshot can capture"
+                ),
+            });
+        }
         let blob_id = upsert_blob_tx(&mut tx, auth.tenant_id, &canonical, now).await?;
         let skill_id = SkillId::new();
         let res = sqlx::query(
@@ -156,10 +177,8 @@ impl SkillStore for PgStore {
                     reason: "skill name is immutable".to_owned(),
                 });
             }
-            let canonical = render_skill_md(&parsed)?;
             description = parsed.description;
             body = parsed.body;
-            blob_id = upsert_blob_tx(&mut tx, auth.tenant_id, &canonical, now).await?;
         }
         if let Some(next) = &req.description {
             if next.len() > factory_core::skill::MAX_SKILL_DESCRIPTION_BYTES {
@@ -168,6 +187,16 @@ impl SkillStore for PgStore {
                 });
             }
             description = next.clone();
+        }
+        // Render once from the final fields: the blob digest must match the
+        // stored description and body, whichever patch fields were sent.
+        if req.markdown.is_some() || req.description.is_some() {
+            let canonical = render_skill_md(&ParsedSkill {
+                name: name.clone(),
+                description: description.clone(),
+                body: body.clone(),
+            })?;
+            blob_id = upsert_blob_tx(&mut tx, auth.tenant_id, &canonical, now).await?;
         }
         sqlx::query(
             "UPDATE skills SET description = $1, body = $2, blob_id = $3, updated_at = $4 \
