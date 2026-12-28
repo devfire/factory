@@ -566,3 +566,61 @@ async fn llm_providers_api_tenant_isolation_bindings_and_inline_runs(pool: PgPoo
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn deleted_connection_leaves_disabled_tombstone_for_run(pool: PgPool) {
+    // Issue #327: deleting a connection bound to a run must not make the
+    // run look unbound (which would bill deployment-global env keys).
+    let store = common::pg_store(pool);
+    let state = common::api_state_pg(store.clone(), false).await;
+    let app = common::build_router(state);
+    let alice = common::seeded_auth(&store, "111", "alice").await;
+    let now = common::fixed_now();
+
+    let conn_id = Uuid::new_v4();
+    store
+        .insert_connection(&alice, &conn(conn_id), now)
+        .await
+        .unwrap();
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/v1/runs",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "repo_url": "https://github.com/org/repo.git",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "prompt": "inline llm",
+            "workflow_name": "api-demo",
+            "workflow_yaml": WF,
+            "llm_provider_ids": [conn_id],
+        })),
+        Some("llm-tombstone-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let run_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+
+    let attached = store
+        .load_execution_connections(alice.tenant_id, None, run_id)
+        .await
+        .unwrap();
+    assert_eq!(attached.len(), 1);
+    assert!(attached[0].enabled);
+
+    store
+        .delete_connection(&alice, conn_id, now)
+        .await
+        .unwrap();
+
+    // The snapshot survives as a disabled tombstone: credential
+    // resolution sees a bound-but-unusable connection and fails closed.
+    let after_delete = store
+        .load_execution_connections(alice.tenant_id, None, run_id)
+        .await
+        .unwrap();
+    assert_eq!(after_delete.len(), 1);
+    assert_eq!(after_delete[0].id, conn_id);
+    assert!(!after_delete[0].enabled);
+    assert_eq!(after_delete[0].provider_ref(), attached[0].provider_ref());
+}

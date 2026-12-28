@@ -99,26 +99,6 @@ fn into_binding(row: &BindingRow) -> Result<LlmProviderBinding, StoreError> {
     })
 }
 
-async fn fetch_run_connections(
-    pool: &sqlx::PgPool,
-    tenant_id: Uuid,
-    run_id: Uuid,
-) -> Result<Vec<LlmProviderConnection>, StoreError> {
-    let rows = sqlx::query_as::<_, ConnectionRow>(&format!(
-        "SELECT {PREFIXED_CONNECTION_COLUMNS} FROM llm_providers c \
-         JOIN run_llm_providers r ON r.llm_provider_id = c.id AND r.tenant_id = c.tenant_id \
-         WHERE r.tenant_id = $1 AND r.run_id = $2 ORDER BY c.created_at, c.id"
-    ))
-    .bind(tenant_id)
-    .bind(run_id)
-    .fetch_all(pool)
-    .await
-    .map_err(map_sqlx_err)?;
-    rows.into_iter()
-        .map(ConnectionRow::into_connection)
-        .collect()
-}
-
 impl PgStore {
     pub(crate) async fn list_workflow_bindings_impl(
         &self,
@@ -420,12 +400,14 @@ impl PgStore {
     /// Execution-plane load (issue #52 Phase 2): full connection rows from
     /// the run's creation-time snapshot (`run_llm_providers`). Saved-workflow
     /// runs snapshot their bindings at creation, so a later admin rebind
-    /// cannot switch an in-flight run's billing. Runs created before
+    /// cannot switch an in-flight run's billing. A snapshotted connection
+    /// deleted mid-run surfaces as a disabled tombstone (issue #327),
+    /// so resolution fails closed instead of billing global env keys.
+    /// Runs created before
     /// snapshotting existed (`llm_providers_snapshotted = false`) have no
     /// snapshot and fall back to the workflow's live bindings; snapshotted
     /// runs never fall back — including when the snapshot is empty (a run
-    /// created with no bindings, or whose snapshotted provider was deleted
-    /// and cascaded) — so an in-flight run cannot silently switch billing
+    /// created with no bindings) — so an in-flight run cannot silently switch billing
     /// to newly bound providers (issue #83). Tenant-scoped by construction;
     /// callers pass the claimed run's tenant. No caching — workers call
     /// this at every task start.
@@ -435,7 +417,7 @@ impl PgStore {
         workflow_id: Option<Uuid>,
         run_id: Uuid,
     ) -> Result<Vec<LlmProviderConnection>, StoreError> {
-        let snapshot = fetch_run_connections(&self.pool, tenant_id, run_id).await?;
+        let snapshot = crate::llm_run_snapshot::fetch_run_connections(&self.pool, tenant_id, run_id).await?;
         if !snapshot.is_empty() {
             return Ok(snapshot);
         }

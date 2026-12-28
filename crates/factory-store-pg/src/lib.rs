@@ -13,6 +13,7 @@ mod leases;
 mod llm_bindings;
 mod llm_oauth;
 mod llm_providers;
+mod llm_run_snapshot;
 mod maintenance;
 mod mapping;
 mod mcp_servers;

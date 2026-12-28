@@ -259,9 +259,11 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<LlmProviderConnection, StoreError>;
 
-    /// Disconnect: deletes the row, cascading bindings. Returns whether a
-    /// row existed. (Provider-side revocation is the admin's action —
-    /// standard minted keys cannot self-revoke.)
+    /// Disconnect: deletes the row, cascading workflow bindings. Run
+    /// snapshots are retained as disabled tombstones (issue #327), so an
+    /// in-flight run fails closed instead of billing global env keys.
+    /// Returns whether a row existed. (Provider-side revocation is the
+    /// admin's action — standard minted keys cannot self-revoke.)
     async fn delete_connection(
         &self,
         auth: &AuthContext,
@@ -316,7 +318,9 @@ pub trait LlmProviderStore: Send + Sync + 'static {
 
     /// Execution-plane load for the worker (issue #52 Phase 2): full rows
     /// (including ciphertext) from the run's creation-time snapshot;
-    /// only legacy pre-snapshot saved-workflow runs
+    /// a snapshotted connection deleted mid-run surfaces as a disabled
+    /// tombstone so resolution fails closed (issue #327); only legacy
+    /// pre-snapshot saved-workflow runs
     /// (`llm_providers_snapshotted = false`) fall back to the workflow's
     /// live bindings — snapshotted runs never do (issue #83).
     /// Tenant-scoped by
