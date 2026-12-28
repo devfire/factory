@@ -148,8 +148,7 @@ impl StageEvent {
                 .and_then(serde_json::Value::as_str)
         })
         .filter(|value| !value.trim().is_empty())
-        .map(|value| value.chars().take(48).collect())
-        .unwrap_or_default();
+        .map_or_default(|value| value.chars().take(48).collect());
         Self {
             seq: event.seq,
             label,

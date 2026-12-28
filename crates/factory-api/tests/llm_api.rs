@@ -608,10 +608,7 @@ async fn deleted_connection_leaves_disabled_tombstone_for_run(pool: PgPool) {
     assert_eq!(attached.len(), 1);
     assert!(attached[0].enabled);
 
-    store
-        .delete_connection(&alice, conn_id, now)
-        .await
-        .unwrap();
+    store.delete_connection(&alice, conn_id, now).await.unwrap();
 
     // The snapshot survives as a disabled tombstone: credential
     // resolution sees a bound-but-unusable connection and fails closed.

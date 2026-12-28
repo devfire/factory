@@ -8,8 +8,9 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{CommitSha, WorkItemId};
 use factory_core::intake::{
-    DispatchCandidate, DispatchOutcome, EnqueueOutcome, MAX_WORK_ITEMS_PAGE_QUERY, NewWorkItem, WorkItem,
-    WorkItemFilter, WorkItemPatch, WorkItemStatus, WorkItemStore, WorkPriority, WorkSourceKind,
+    DispatchCandidate, DispatchOutcome, EnqueueOutcome, MAX_WORK_ITEMS_PAGE_QUERY, NewWorkItem,
+    WorkItem, WorkItemFilter, WorkItemPatch, WorkItemStatus, WorkItemStore, WorkPriority,
+    WorkSourceKind,
 };
 use uuid::Uuid;
 

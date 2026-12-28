@@ -7,8 +7,7 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{IntakeRuleId, RepositoryId, WorkflowId};
 use factory_core::intake::{
     IntakeRule, IntakeRulePatch, IntakeRuleStore, MAX_INTAKE_RULES_PAGE_QUERY,
-    MAX_INTAKE_RULES_PER_TENANT, NewIntakeRule,
-    TriggerFilter, TriggerKind, WorkPriority,
+    MAX_INTAKE_RULES_PER_TENANT, NewIntakeRule, TriggerFilter, TriggerKind, WorkPriority,
 };
 use factory_core::model::LimitCeiling;
 use sqlx::{FromRow, Postgres, Transaction};

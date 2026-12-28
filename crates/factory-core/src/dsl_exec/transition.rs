@@ -5,8 +5,8 @@ use crate::ids::{ArtifactId, RelativeArtifactPath, Sha256Hex, StateName};
 use crate::model::{ApprovalBinding, ClaimedTask, IdempotencyPolicy, RetryPolicy, RunStatus};
 use crate::ports::{ArtifactStore, NewArtifact, NextRunAction};
 use factory_dsl::{
-    CatchRule, ERROR_CODE_WILDCARD, RetryRule, StateDef,
-    TaskErrorCode, TaskState, WaitForApprovalState, WorkflowDef,
+    CatchRule, ERROR_CODE_WILDCARD, RetryRule, StateDef, TaskErrorCode, TaskState,
+    WaitForApprovalState, WorkflowDef,
 };
 use std::io::{self, Write};
 use std::time::Duration;
@@ -274,7 +274,6 @@ fn artifact_refs_value(pending_artifacts: &[NewArtifact]) -> Option<serde_json::
         .collect();
     Some(serde_json::Value::Array(refs))
 }
-
 
 struct BoundedCounter {
     remaining: usize,

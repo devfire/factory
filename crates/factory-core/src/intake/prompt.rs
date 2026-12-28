@@ -266,16 +266,18 @@ mod tests {
 
     #[test]
     fn large_body_with_comment_never_panics_and_stays_within_cap() {
-        for size in [60_000, 65_400, MAX_WORK_ITEM_BODY_BYTES, MAX_WORK_ITEM_BODY_BYTES * 2] {
-            let out = render_work_item_prompt(
-                "",
-                "t",
-                &"a".repeat(size),
-                None,
-                Some("fix it"),
-            );
+        for size in [
+            60_000,
+            65_400,
+            MAX_WORK_ITEM_BODY_BYTES,
+            MAX_WORK_ITEM_BODY_BYTES * 2,
+        ] {
+            let out = render_work_item_prompt("", "t", &"a".repeat(size), None, Some("fix it"));
             assert!(out.len() <= MAX_WORK_ITEM_PROMPT_BYTES, "size {size}");
-            assert!(out.contains("</untrusted_work_item_comment>"), "size {size}");
+            assert!(
+                out.contains("</untrusted_work_item_comment>"),
+                "size {size}"
+            );
         }
     }
 

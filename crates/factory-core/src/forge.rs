@@ -460,10 +460,7 @@ mod tests {
         assert_eq!(neutralize_forge_text("<!--"), "&lt;!--");
         assert_eq!(neutralize_forge_text("<img src=x>"), "&lt;img src=x>");
         // Entity-encoded `@` / `<` render as literal text, never a mention/tag.
-        assert_eq!(
-            neutralize_forge_text("&#64;user"),
-            "&amp;#\u{200B}64;user"
-        );
+        assert_eq!(neutralize_forge_text("&#64;user"), "&amp;#\u{200B}64;user");
         assert_eq!(neutralize_forge_text("&lt;"), "&amp;lt;");
         // `_` does not shield a mention; a word character still does.
         assert_eq!(neutralize_forge_text("_@user"), "_@\u{200B}user");

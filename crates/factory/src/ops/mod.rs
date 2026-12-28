@@ -35,7 +35,7 @@ pub(super) async fn connect_pg_store(
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(10))
         .idle_timeout(Duration::from_secs(600))
-        .max_lifetime(Duration::from_secs(1800))
+        .max_lifetime(Duration::from_mins(30))
         .after_connect(|conn, _meta| {
             Box::pin(async move {
                 conn.execute(

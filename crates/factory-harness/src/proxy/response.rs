@@ -134,9 +134,7 @@ fn usage_from_data_line(line: &[u8]) -> ResponseUsage {
     if data.is_empty() || data == "[DONE]" {
         return ResponseUsage::default();
     }
-    serde_json::from_str::<serde_json::Value>(data)
-        .map(|value| usage_from_json(&value))
-        .unwrap_or_default()
+    serde_json::from_str::<serde_json::Value>(data).map_or_default(|value| usage_from_json(&value))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

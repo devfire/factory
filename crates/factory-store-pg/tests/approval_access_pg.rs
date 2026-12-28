@@ -85,7 +85,12 @@ async fn admins_only_repository_refuses_member_decisions(pool: PgPool) {
         mcp_server_ids: vec![],
     };
     let run = store
-        .create_run_idempotent(&auth, &IdempotencyKey::parse("approval-access-run").unwrap(), &req, now)
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("approval-access-run").unwrap(),
+            &req,
+            now,
+        )
         .await
         .unwrap()
         .into_inner();

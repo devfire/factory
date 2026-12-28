@@ -2,9 +2,7 @@
 
 use chrono::{TimeZone, Utc};
 use factory_core::error::StoreError;
-use factory_core::identity::{
-    ExternalIdentity, GroupSync, IdentityStore, TenantRole,
-};
+use factory_core::identity::{ExternalIdentity, GroupSync, IdentityStore, TenantRole};
 use factory_core::identity_admin::IdentityAdminStore;
 use factory_core::ids::{
     ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
@@ -515,7 +513,10 @@ async fn pg_disabling_last_usable_admin_refused_when_other_admin_cannot_sign_in(
         .set_local_user_disabled(&auth, "alice", true, now)
         .await
         .unwrap_err();
-    assert!(matches!(err, StoreError::IdentityConflict { .. }), "{err:?}");
+    assert!(
+        matches!(err, StoreError::IdentityConflict { .. }),
+        "{err:?}"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -3,22 +3,18 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{
-    AttemptId, ExternalExecutionId, RunId, Sha256Hex, TaskId,
-};
+use factory_core::ids::{AttemptId, ExternalExecutionId, RunId, Sha256Hex, TaskId};
 use factory_core::model::{
     ApprovalRequest, AttemptErrorKind, AttemptStatus, CostUsd, RunEvent, RunSummary, TaskAttempt,
     WorkflowRun, WorkflowTask,
 };
+use factory_core::ports::{MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY};
 use sqlx::FromRow;
 use uuid::Uuid;
-use factory_core::ports::{MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY};
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
-use crate::mapping::{
-    ApprovalRow, EventRow, RunRow, RunSummaryRow, TaskRow, run_summary_query,
-};
+use crate::mapping::{ApprovalRow, EventRow, RunRow, RunSummaryRow, TaskRow, run_summary_query};
 
 #[derive(FromRow)]
 struct AttemptRow {
@@ -42,10 +38,7 @@ impl AttemptRow {
             .as_deref()
             .map(AttemptErrorKind::from_str)
             .transpose()?;
-        let cost_usd = self
-            .cost_usd
-            .map(CostUsd::try_from_micros)
-            .transpose()?;
+        let cost_usd = self.cost_usd.map(CostUsd::try_from_micros).transpose()?;
         Ok(TaskAttempt {
             id: AttemptId::from_uuid(self.id),
             task_id: TaskId::from_uuid(self.task_id),

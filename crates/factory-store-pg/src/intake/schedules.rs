@@ -10,8 +10,8 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{RepositoryId, ScheduleId};
 use factory_core::intake::{
     CronSchedule, DueSchedule, FireOutcome, MAX_SCHEDULES_PAGE, MAX_SCHEDULES_PAGE_QUERY,
-    MAX_SCHEDULES_PER_TENANT, Schedule,
-    SchedulePatch, ScheduleSpec, ScheduleStore, validate_work_item_run_inputs,
+    MAX_SCHEDULES_PER_TENANT, Schedule, SchedulePatch, ScheduleSpec, ScheduleStore,
+    validate_work_item_run_inputs,
 };
 use uuid::Uuid;
 

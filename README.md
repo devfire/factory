@@ -174,7 +174,7 @@ Everything else (database, encryption keys, the coding agent, sandboxes) is insi
 
 # Slooooowstart (advanced)
 
-You need Linux, Rust 1.89+, Docker, Bubblewrap, a systemd (254+) user session and [`omp`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.8) 19.8.8 at `~/.local/bin/omp`.
+You need Linux, Rust 1.101.0+, Docker, Bubblewrap, a systemd (254+) user session and [`omp`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.8) 19.8.8 at `~/.local/bin/omp`.
 
 Either use local login (`FACTORY_LOCAL_LOGIN=true`, same auto-provisioned
 account as above), or create a [GitHub OAuth app](https://github.com/settings/developers) with device flow enabled and callback URL `http://127.0.0.1:8888/auth/github/callback`.

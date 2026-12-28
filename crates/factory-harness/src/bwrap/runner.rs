@@ -131,10 +131,7 @@ impl BubblewrapRunner {
         let workspace_dir = workspace_dir.to_path_buf();
         let in_dir = in_dir.to_path_buf();
         let out_dir = out_dir.to_path_buf();
-        let scratch_dir = workspace_dir
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
+        let scratch_dir = workspace_dir.parent().map_or_default(Path::to_path_buf);
 
         self.checkout(&req, &workspace_dir, &in_dir, &out_dir, deadline, &cancel)
             .await?;

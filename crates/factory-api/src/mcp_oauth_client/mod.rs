@@ -213,8 +213,7 @@ impl McpOAuthHttpClient {
                 let client_id = form
                     .iter()
                     .find(|(k, _)| *k == "client_id")
-                    .map(|(_, v)| *v)
-                    .unwrap_or_default();
+                    .map_or_default(|(_, v)| *v);
                 req = req.basic_auth(
                     client_id,
                     client_secret.map(secrecy::ExposeSecret::expose_secret),

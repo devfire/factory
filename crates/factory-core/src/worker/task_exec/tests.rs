@@ -138,7 +138,7 @@ fn omp_request(skills: Option<Vec<String>>) -> crate::model::HarnessRequest {
             mcp_servers: Vec::new(),
             skills,
             max_cost_usd: CostUsd::from_usd_whole(5),
-            max_time: Duration::from_secs(60),
+            max_time: Duration::from_mins(1),
             output_schema: None,
             max_output_bytes: OutputByteLimit::try_new(1024).unwrap(),
         },
@@ -353,33 +353,33 @@ fn step_timeout_clamps_to_remaining_budgets() {
     .unwrap();
     claimed.run.active_seconds = 0;
     assert_eq!(
-        effective_step_timeout(&claimed, Duration::from_secs(900), now),
-        Duration::from_secs(60)
+        effective_step_timeout(&claimed, Duration::from_mins(15), now),
+        Duration::from_mins(1)
     );
     // Active-seconds remaining (10s) is tighter than wall (60s).
     claimed.run.active_seconds = 3590;
     assert_eq!(
-        effective_step_timeout(&claimed, Duration::from_secs(900), now),
+        effective_step_timeout(&claimed, Duration::from_mins(15), now),
         Duration::from_secs(10)
     );
     // Configured wins when budgets are ample.
     claimed.run.active_seconds = 0;
     claimed.run.wall_clock_deadline_at = now + ChronoDuration::hours(4);
     assert_eq!(
-        effective_step_timeout(&claimed, Duration::from_secs(900), now),
-        Duration::from_secs(900)
+        effective_step_timeout(&claimed, Duration::from_mins(15), now),
+        Duration::from_mins(15)
     );
     // Past the wall deadline clamps to zero.
     claimed.run.wall_clock_deadline_at = now - ChronoDuration::seconds(1);
     assert_eq!(
-        effective_step_timeout(&claimed, Duration::from_secs(900), now),
+        effective_step_timeout(&claimed, Duration::from_mins(15), now),
         Duration::ZERO
     );
     // Active budget exhausted clamps to zero.
     claimed.run.wall_clock_deadline_at = now + ChronoDuration::hours(4);
     claimed.run.active_seconds = 3600;
     assert_eq!(
-        effective_step_timeout(&claimed, Duration::from_secs(900), now),
+        effective_step_timeout(&claimed, Duration::from_mins(15), now),
         Duration::ZERO
     );
 }

@@ -172,7 +172,8 @@ impl OmpStreamParser {
             }
             // An agent_end is terminal: events printed after it carry
             // no result and must not replace its answer.
-            let is_agent_end = val.get("type").and_then(serde_json::Value::as_str) == Some("agent_end");
+            let is_agent_end =
+                val.get("type").and_then(serde_json::Value::as_str) == Some("agent_end");
             if is_agent_end || !self.seen_agent_end {
                 self.structured_output = normalize_structured_output(val);
             }
@@ -244,10 +245,16 @@ impl<'de> Deserialize<'de> for YieldItemsOnly {
                     if msg.role.as_deref() == Some("toolResult")
                         && msg.tool_name.as_deref() == Some("yield")
                         && msg.is_error != Some(true)
-                        && msg.details.as_ref().is_some_and(|d| d.status.as_deref() == Some("success"))
+                        && msg
+                            .details
+                            .as_ref()
+                            .is_some_and(|d| d.status.as_deref() == Some("success"))
                     {
                         let details = msg.details.unwrap_or_default();
-                        items.push(YieldItem { type_: details.type_, data: details.data });
+                        items.push(YieldItem {
+                            type_: details.type_,
+                            data: details.data,
+                        });
                     }
                 }
                 Ok(YieldItemsOnly(items))
@@ -327,7 +334,8 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
             if let Some(line_cost) = extract_cost(&val) {
                 cost = Some(line_cost);
             }
-            let is_agent_end = val.get("type").and_then(serde_json::Value::as_str) == Some("agent_end");
+            let is_agent_end =
+                val.get("type").and_then(serde_json::Value::as_str) == Some("agent_end");
             if is_agent_end || !seen_agent_end {
                 structured = normalize_structured_output(val);
             }
@@ -346,8 +354,12 @@ fn normalize_structured_output(value: serde_json::Value) -> Option<serde_json::V
     let items: Vec<YieldItem> = value
         .get("messages")
         .and_then(serde_json::Value::as_array)
-        .map(|messages| messages.iter().filter_map(yield_item_from_message).collect())
-        .unwrap_or_default();
+        .map_or_default(|messages| {
+            messages
+                .iter()
+                .filter_map(yield_item_from_message)
+                .collect()
+        });
     assemble_yield_output(&items)
 }
 
@@ -405,7 +417,8 @@ fn assemble_yield_output(items: &[YieldItem]) -> Option<serde_json::Value> {
         .iter()
         .rposition(|item| !is_incremental_type(item.type_.as_ref()) && item.data.is_some());
     let mut sections = serde_json::Map::new();
-    let mut section_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut section_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut has_sections = false;
     for item in items.iter().skip(complete_index.map_or(0, |i| i + 1)) {
         if !is_incremental_type(item.type_.as_ref()) {
@@ -428,7 +441,10 @@ fn assemble_yield_output(items: &[YieldItem]) -> Option<serde_json::Value> {
                     sections.insert(label.clone(), serde_json::Value::Array(list));
                 }
                 (_, Some(existing)) => {
-                    sections.insert(label.clone(), serde_json::Value::Array(vec![existing, value.clone()]));
+                    sections.insert(
+                        label.clone(),
+                        serde_json::Value::Array(vec![existing, value.clone()]),
+                    );
                 }
                 (_, None) => {}
             }
@@ -438,7 +454,9 @@ fn assemble_yield_output(items: &[YieldItem]) -> Option<serde_json::Value> {
     if has_sections {
         return Some(serde_json::Value::Object(sections));
     }
-    complete_index.and_then(|i| items.get(i)).and_then(|item| item.data.clone())
+    complete_index
+        .and_then(|i| items.get(i))
+        .and_then(|item| item.data.clone())
 }
 
 fn extract_cost(val: &serde_json::Value) -> Option<CostUsd> {
@@ -673,9 +691,13 @@ mod tests {
                 {"role": "toolResult", "toolName": "read", "details": {"status": "success", "data": {"x": 1}}},
             ],
         });
-        assert_eq!(parse_omp_json_stdout(&envelope.to_string()).1, Some(answer.clone()));
+        assert_eq!(
+            parse_omp_json_stdout(&envelope.to_string()).1,
+            Some(answer.clone())
+        );
         // (b) Another event is printed after agent_end (stream + stdout paths).
-        let stream = format!("{envelope}\n{{\"type\":\"tool_execution_update\",\"data\":{{\"x\":2}}}}\n");
+        let stream =
+            format!("{envelope}\n{{\"type\":\"tool_execution_update\",\"data\":{{\"x\":2}}}}\n");
         let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
         parser.push(stream.as_bytes());
         assert_eq!(parser.finish().structured_output, Some(answer.clone()));

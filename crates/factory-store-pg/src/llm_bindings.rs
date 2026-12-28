@@ -417,7 +417,8 @@ impl PgStore {
         workflow_id: Option<Uuid>,
         run_id: Uuid,
     ) -> Result<Vec<LlmProviderConnection>, StoreError> {
-        let snapshot = crate::llm_run_snapshot::fetch_run_connections(&self.pool, tenant_id, run_id).await?;
+        let snapshot =
+            crate::llm_run_snapshot::fetch_run_connections(&self.pool, tenant_id, run_id).await?;
         if !snapshot.is_empty() {
             return Ok(snapshot);
         }

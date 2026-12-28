@@ -272,16 +272,12 @@ pub async fn run_detail(
         plan_html: plan.html,
         plan_truncated: plan.truncated,
         plan_artifact_id: plan.artifact_id,
-        approval_id: approval
-            .as_ref()
-            .map(|req| req.id.to_string())
-            .unwrap_or_default(),
+        approval_id: approval.as_ref().map_or_default(|req| req.id.to_string()),
         approval_status: approval.as_ref().map(|req| req.status),
         can_decide,
         approval_plan_sha256: approval
             .as_ref()
-            .map(|req| req.binding.plan_sha256.as_str().to_owned())
-            .unwrap_or_default(),
+            .map_or_default(|req| req.binding.plan_sha256.as_str().to_owned()),
         approval_workflow_sha256: workflow_view.sha256,
         approval_workflow_revision: workflow_view.revision,
         approval_effective_commands: workflow_view.effective_commands,

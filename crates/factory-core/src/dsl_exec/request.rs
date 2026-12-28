@@ -462,10 +462,7 @@ fn work_item_template_values(
                 140,
             );
             let url = orig.external_url.clone().unwrap_or_default();
-            let issue_num = orig
-                .external_issue_number
-                .map(|n| n.to_string())
-                .unwrap_or_default();
+            let issue_num = orig.external_issue_number.map_or_default(|n| n.to_string());
             let close_kw = crate::forge::change_request_link_trailer(orig).unwrap_or_default();
             (title, url, issue_num, close_kw)
         }

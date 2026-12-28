@@ -68,7 +68,7 @@ impl WorkerConfig {
             sweep_interval: Duration::from_secs(5),
             fallback_interval: Duration::from_secs(30),
             lease_ttl: Duration::from_secs(60),
-            step_timeout: Duration::from_secs(900),
+            step_timeout: Duration::from_mins(15),
             retry_policy: RetryPolicy::default(),
             claim_retry_policy: RetryPolicy {
                 max_attempts: 5,

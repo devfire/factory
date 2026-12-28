@@ -272,7 +272,8 @@ pub fn build_task_diagnostics_with_attempts(
         .output_json
         .as_ref()
         .and_then(serde_json::Value::as_object);
-    let latest_attempt: Option<&TaskAttempt> = task_attempts.iter().max_by_key(|a| a.attempt_number);
+    let latest_attempt: Option<&TaskAttempt> =
+        task_attempts.iter().max_by_key(|a| a.attempt_number);
     let exit_code = output_obj
         .and_then(|o| o.get("exit_code"))
         .and_then(serde_json::Value::as_i64)
@@ -311,8 +312,10 @@ pub fn build_task_diagnostics_with_attempts(
             .map(|v| build_json_preview(v, MAX_API_JSON_PREVIEW_BYTES, false)),
         logs: build_task_log_metadata(task, task_artifacts),
         attempts: {
-            let mut wire: Vec<TaskAttemptResponse> =
-                task_attempts.iter().map(TaskAttemptResponse::from).collect();
+            let mut wire: Vec<TaskAttemptResponse> = task_attempts
+                .iter()
+                .map(TaskAttemptResponse::from)
+                .collect();
             wire.sort_by_key(|a| a.attempt_number);
             wire
         },

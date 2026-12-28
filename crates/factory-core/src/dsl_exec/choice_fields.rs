@@ -40,9 +40,7 @@ pub(super) fn restore_choice_fields(
         let Some(full) = full else {
             if src.contains_key(root) {
                 return Err(StoreError::InvalidTransition {
-                    reason: format!(
-                        "field `{root}` exceeds the {max_bytes} byte transition limit"
-                    ),
+                    reason: format!("field `{root}` exceeds the {max_bytes} byte transition limit"),
                 });
             }
             continue;
@@ -76,19 +74,14 @@ pub(super) fn restore_choice_fields(
             out.insert(root.to_owned(), projected_value);
         } else {
             return Err(StoreError::InvalidTransition {
-                reason: format!(
-                    "field `{root}` exceeds the {max_bytes} byte transition limit"
-                ),
+                reason: format!("field `{root}` exceeds the {max_bytes} byte transition limit"),
             });
         }
     }
     Ok(())
 }
 
-fn collect_condition_leaf_paths<'a>(
-    condition: &'a ChoiceCondition,
-    paths: &mut Vec<Vec<&'a str>>,
-) {
+fn collect_condition_leaf_paths<'a>(condition: &'a ChoiceCondition, paths: &mut Vec<Vec<&'a str>>) {
     match condition {
         ChoiceCondition::And(items) | ChoiceCondition::Or(items) => {
             for item in items {
@@ -123,7 +116,9 @@ fn structured_output_artifact_value(
         .and_then(serde_json::Value::as_str);
     let artifact = pending_artifacts.iter().find(|a| {
         ref_id.is_some_and(|id| a.id().to_string() == id)
-            || a.logical_path().as_str().ends_with("-structured-output.json")
+            || a.logical_path()
+                .as_str()
+                .ends_with("-structured-output.json")
     })?;
     serde_json::from_slice(artifact.body()).ok()
 }

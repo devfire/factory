@@ -2,11 +2,11 @@ use chrono::{Duration, TimeZone, Utc};
 use uuid::Uuid;
 
 use super::InMemoryIdentityStore;
+use crate::error::StoreError;
 use crate::identity::{
     AuthContext, DevicePoll, ExternalIdentity, GroupSync, IdentityStore, NewDeviceCode, NewSession,
     SessionKind, TenantRole,
 };
-use crate::error::StoreError;
 use crate::identity_admin::IdentityAdminStore;
 use crate::ids::Sha256Hex;
 
@@ -212,18 +212,33 @@ async fn local_only_admin_does_not_block_disabling_last_usable_admin() {
         .unwrap();
     // Alice can sign in; Bob is a local identity with no credential yet.
     store
-        .grant_tenant_access(&group.tenant_id.to_string(), "local", "alice", TenantRole::Admin, now)
+        .grant_tenant_access(
+            &group.tenant_id.to_string(),
+            "local",
+            "alice",
+            TenantRole::Admin,
+            now,
+        )
         .await
         .unwrap();
     store
-        .grant_tenant_access(&group.tenant_id.to_string(), "local", "bob", TenantRole::Admin, now)
+        .grant_tenant_access(
+            &group.tenant_id.to_string(),
+            "local",
+            "bob",
+            TenantRole::Admin,
+            now,
+        )
         .await
         .unwrap();
     let err = store
         .set_local_user_disabled(&actor, "alice", true, now)
         .await
         .unwrap_err();
-    assert!(matches!(err, StoreError::IdentityConflict { .. }), "got {err:?}");
+    assert!(
+        matches!(err, StoreError::IdentityConflict { .. }),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]

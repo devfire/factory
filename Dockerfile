@@ -7,8 +7,12 @@
 # digest from `docker buildx imagetools inspect <image>:<tag>`.
 
 # ---- Build the factory + netbridge binaries ------------------------------
-FROM rust:1.89-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS builder
+# rust:bookworm ships some recent compiler, but the actual version is pinned by
+# rust-toolchain.toml (copied below, single source of truth — the same 1.101.0
+# CI tests). rustup installs that toolchain on first cargo invocation.
+FROM rust:bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /src
+COPY rust-toolchain.toml ./
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY api ./api

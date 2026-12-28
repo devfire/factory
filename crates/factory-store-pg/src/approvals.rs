@@ -3,10 +3,10 @@ use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RepositoryId, RunId, TaskId};
-use factory_core::repository::RunAccess;
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotentOutcome, TaskStatus,
 };
+use factory_core::repository::RunAccess;
 
 use sqlx::{Postgres, Transaction};
 
@@ -79,7 +79,12 @@ impl PgStore {
 }
 
 /// Tenant, creator, separation-of-duties blocker, and repository of a run.
-type RunDecisionRow = (uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>, Option<uuid::Uuid>);
+type RunDecisionRow = (
+    uuid::Uuid,
+    Option<uuid::Uuid>,
+    Option<uuid::Uuid>,
+    Option<uuid::Uuid>,
+);
 
 /// Tenant scoping, repository run access, and separation of duties for
 /// deciding on `run_id`.

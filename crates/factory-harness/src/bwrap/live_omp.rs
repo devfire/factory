@@ -91,7 +91,7 @@ impl OmpText {
             "tool_execution_start" => {
                 let about = match field(event, "intent") {
                     intent if !intent.is_empty() => intent,
-                    _ => event.get("args").map(Value::to_string).unwrap_or_default(),
+                    _ => event.get("args").map_or_default(Value::to_string),
                 };
                 // Redacted before it is shortened: half a secret would no
                 // longer be recognised.
@@ -108,8 +108,7 @@ impl OmpText {
                 .get("message")
                 .map(|message| field(message, "errorMessage"))
                 .filter(|error| !error.is_empty())
-                .map(|error| format!("{lead}error: {error}\n"))
-                .unwrap_or_default(),
+                .map_or_default(|error| format!("{lead}error: {error}\n")),
             _ => String::new(),
         }
     }

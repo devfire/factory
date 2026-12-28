@@ -21,13 +21,11 @@ async fn openapi_yaml_snapshot_matches_generated_spec() {
     let apidoc_schemas: BTreeSet<&str> = apidoc
         .components
         .as_ref()
-        .map(|c| c.schemas.keys().map(String::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|c| c.schemas.keys().map(String::as_str).collect());
     let router_schemas: BTreeSet<&str> = openapi
         .components
         .as_ref()
-        .map(|c| c.schemas.keys().map(String::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|c| c.schemas.keys().map(String::as_str).collect());
     let missing_schemas: Vec<&str> = router_schemas
         .difference(&apidoc_schemas)
         .copied()

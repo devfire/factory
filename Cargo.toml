@@ -15,7 +15,7 @@ exclude = ["crates/factory-dsl/fuzz"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101.0"
 license = "LicenseRef-MITNC-1.0"
 
 [profile.release]

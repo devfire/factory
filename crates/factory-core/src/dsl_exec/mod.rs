@@ -234,8 +234,6 @@ mod tests {
         let (def, _) = parse_workflow(yaml).unwrap();
         let err = check_command_states_have_command(&def, &[]).unwrap_err();
         assert!(err.to_string().contains("`Verify`"), "{err}");
-        assert!(
-            check_command_states_have_command(&def, &["python3".to_owned()]).is_ok()
-        );
+        assert!(check_command_states_have_command(&def, &["python3".to_owned()]).is_ok());
     }
 }

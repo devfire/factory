@@ -687,13 +687,20 @@ mod tests {
             let request: UpdateRepositoryRequest = serde_json::from_value(body).unwrap();
             request.into_patch().unwrap().apply(current.clone()).limits
         };
-        let updated = patched(serde_json::json!({ "limits": { "max_cost_micros_usd": 7_500_000 } }));
+        let updated =
+            patched(serde_json::json!({ "limits": { "max_cost_micros_usd": 7_500_000 } }));
         assert_eq!(updated.max_transitions, Some(20));
         assert_eq!(updated.max_agent_invocations, Some(3));
-        assert_eq!(updated.max_cost_usd.map(CostUsd::as_micros), Some(7_500_000));
+        assert_eq!(
+            updated.max_cost_usd.map(CostUsd::as_micros),
+            Some(7_500_000)
+        );
         let cleared = patched(serde_json::json!({ "limits": { "max_agent_invocations": null } }));
         assert_eq!(cleared.max_transitions, Some(20));
         assert_eq!(cleared.max_agent_invocations, None);
-        assert_eq!(cleared.max_cost_usd.map(CostUsd::as_micros), Some(5_000_000));
+        assert_eq!(
+            cleared.max_cost_usd.map(CostUsd::as_micros),
+            Some(5_000_000)
+        );
     }
 }
