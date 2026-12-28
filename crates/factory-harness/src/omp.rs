@@ -288,7 +288,6 @@ fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json
 pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_json::Value>) {
     // Large single-object stdout: streaming extraction avoids a full DOM.
     if stdout.len() > STREAMING_THRESHOLD
-        && let Some(summary) = streaming_summary(stdout.trim().as_bytes())
         && let Some((cost, structured, _is_agent_end)) = streaming_summary(stdout.trim().as_bytes())
     {
         return (cost, structured);
