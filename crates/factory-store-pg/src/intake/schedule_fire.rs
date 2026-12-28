@@ -92,15 +92,18 @@ impl PgStore {
         let schedule = row.into_domain()?;
         let next = CronSchedule::parse(&schedule.spec.cron_expr)
             .ok()
-            .and_then(|cron| cron.next_after(now))
+            .and_then(|cron| cron.next_after(now.max(due.scheduled_for)))
             .ok_or_else(|| StoreError::InvalidIntakeRequest {
                 reason: "stored cron expression never fires".to_owned(),
             })?;
 
         let lateness = now.signed_duration_since(due.scheduled_for);
+        // Only a first attempt can misfire: a retry scheduled by
+        // record_fire_failure is late because of Factory's own backoff,
+        // not downtime, and must keep counting toward disabling (#318).
         let misfired = match schedule.spec.misfire_policy {
             MisfirePolicy::FireOnce => false,
-            MisfirePolicy::Skip => lateness > SCHEDULE_MISFIRE_GRACE,
+            MisfirePolicy::Skip => schedule.retry_at.is_none() && lateness > SCHEDULE_MISFIRE_GRACE,
         };
         // try_fire can only produce these three outcomes; NotDue/Failed are
         // decided by the caller, so the firing label is built here directly
@@ -133,8 +136,21 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if recorded.rows_affected() == 0 {
-            // Already handled: drop this attempt's work item with the tx.
-            tx.rollback().await.map_err(map_sqlx_err)?;
+            // Already handled by another firing row: drop this attempt's
+            // work item, but still advance past the handled occurrence so
+            // the schedule cannot stall on it forever (#318).
+            sqlx::query(
+                "UPDATE schedules SET next_fire_at = $1, retry_at = NULL, updated_at = $2 \
+                 WHERE tenant_id = $3 AND id = $4",
+            )
+            .bind(next)
+            .bind(now)
+            .bind(schedule.tenant_id)
+            .bind(schedule.id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            tx.commit().await.map_err(map_sqlx_err)?;
             return Ok(FireOutcome::NotDue);
         }
         sqlx::query(
@@ -192,7 +208,13 @@ impl PgStore {
         let reason = err.to_string();
         let short_reason = truncate_utf8_bytes(&reason, MAX_LAST_ERROR_BYTES);
         if gives_up {
-            let next = next_occurrence.unwrap_or(retry_at);
+            // Never replay missed occurrences one by one after downtime:
+            // resume at the first occurrence after now (#318).
+            let next = CronSchedule::parse(&cron_expr)
+                .ok()
+                .and_then(|cron| cron.next_after(now.max(due.scheduled_for)))
+                .or(next_occurrence)
+                .unwrap_or(retry_at);
             let enabled: Option<bool> = sqlx::query_scalar(
                 "UPDATE schedules SET \
                     consecutive_failures = consecutive_failures + $1, \

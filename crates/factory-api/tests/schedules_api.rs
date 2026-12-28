@@ -432,3 +432,180 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
     .unwrap();
     assert_eq!(outcome, "failed");
 }
+
+async fn make_schedule(
+    w: &common::driver::World,
+    repo_id: Uuid,
+    wf_id: Uuid,
+    name: &str,
+) -> (ScheduleId, chrono::DateTime<chrono::Utc>) {
+    let mut call = Call::new(Method::POST, "/v1/schedules", &w.admin);
+    call.body = Some(
+        json!({
+            "repository_id": repo_id, "workflow_id": wf_id, "name": name,
+            "cron_expr": "0 0 * * *", "prompt": "p", "misfire_policy": "skip",
+        })
+        .to_string(),
+    );
+    let (st, created) = call.send(&w.router).await;
+    assert_eq!(st, 201, "{created}");
+    (
+        ScheduleId::from_uuid(created["id"].as_str().unwrap().parse().unwrap()),
+        created["next_fire_at"].as_str().unwrap().parse().unwrap(),
+    )
+}
+
+/// Issue #318: a retried firing is not a misfire (failure count and error
+/// survive), a firing-row conflict still advances `next_fire_at`, and
+/// giving up after downtime resumes after now instead of replaying.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
+    let w = world(pool.clone(), |_| {}).await;
+    let store = common::pg_store(pool);
+    let auth = AuthContext {
+        user_id: w.admin_user,
+        tenant_id: w.admin_tenant,
+        tenant_slug: "org".to_owned(),
+        role: TenantRole::Admin,
+        login: "admin".to_owned(),
+    };
+    let installation = VerifiedInstallation {
+        installation_id: 7,
+        account_id: 7,
+        account_login: "acme".to_owned(),
+        account_type: ForgeAccountType::Organization,
+    };
+    let connection = store
+        .insert_connection(&auth, "github.com", &installation, common::fixed_now())
+        .await
+        .unwrap();
+    let repository = NewRepository {
+        connection_id: connection.id,
+        forge_repository_id: 70,
+        owner: "acme".to_owned(),
+        name: "app".to_owned(),
+        clone_url: "https://github.com/acme/app.git".to_owned(),
+        settings: RepositorySettings::default(),
+    };
+    let repo_id: Uuid = store
+        .create_repository(&auth, &repository, common::fixed_now())
+        .await
+        .unwrap()
+        .id
+        .as_uuid();
+    let mut call = Call::new(Method::POST, "/v1/workflows", &w.admin);
+    call.body = Some(json!({ "workflow_yaml": WORKFLOW }).to_string());
+    let (st, wf) = call.send(&w.router).await;
+    assert_eq!(st, 201, "{wf}");
+    let wf_id: Uuid = wf["workflow"]["id"].as_str().unwrap().parse().unwrap();
+
+    let (schedule_id, scheduled_for) = make_schedule(&w, repo_id, wf_id, "daily").await;
+    let due = DueSchedule {
+        schedule_id,
+        tenant_id: w.admin_tenant,
+        repository_id: RepositoryId::from_uuid(repo_id),
+        scheduled_for,
+    };
+    sqlx::query("UPDATE workflows SET archived_at = now() WHERE id = $1")
+        .bind(wf_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    // Fail at T, T+2m, then at T+6m (past the 5m misfire grace, but a retry).
+    let mut at = scheduled_for;
+    for _ in 0..3 {
+        let FireOutcome::Failed { disabled, .. } = store.fire_schedule(&due, at).await.unwrap()
+        else {
+            panic!("expected failure, not a misfire skip");
+        };
+        assert!(!disabled);
+        let retry_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT retry_at FROM schedules WHERE id = $1")
+                .bind(schedule_id.as_uuid())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        at = retry_at.expect("retry scheduled");
+    }
+    let (failures, last_error): (i32, Option<String>) =
+        sqlx::query_as("SELECT consecutive_failures, last_error FROM schedules WHERE id = $1")
+            .bind(schedule_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(failures, 3, "retries must keep counting toward disabling");
+    assert!(last_error.is_some());
+    let skipped: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM schedule_firings WHERE schedule_id = $1 AND outcome = 'skipped_misfire'",
+    )
+    .bind(schedule_id.as_uuid())
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(skipped, 0);
+
+    // Downtime: given up at the limit, next occurrence is after now.
+    let now = scheduled_for + chrono::Duration::days(10);
+    sqlx::query(
+        "UPDATE schedules SET consecutive_failures = 4, next_fire_at = $2, retry_at = $3 WHERE id = $1",
+    )
+    .bind(schedule_id.as_uuid())
+    .bind(scheduled_for)
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let FireOutcome::Failed { disabled, .. } = store.fire_schedule(&due, now).await.unwrap() else {
+        panic!("expected the firing to be given up at the failure limit");
+    };
+    assert!(disabled);
+    let next_fire_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT next_fire_at FROM schedules WHERE id = $1")
+            .bind(schedule_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(next_fire_at > now, "must not replay missed occurrences");
+
+    // Conflict: an existing firing row still advances next_fire_at.
+    sqlx::query("UPDATE workflows SET archived_at = NULL WHERE id = $1")
+        .bind(wf_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let (conflict_id, conflict_for) = make_schedule(&w, repo_id, wf_id, "daily2").await;
+    sqlx::query(
+        "INSERT INTO schedule_firings (schedule_id, scheduled_for, tenant_id, outcome, fired_at) \
+         VALUES ($1, $2, $3, 'enqueued', $4)",
+    )
+    .bind(conflict_id.as_uuid())
+    .bind(conflict_for)
+    .bind(w.admin_tenant)
+    .bind(conflict_for)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let conflict_due = DueSchedule {
+        schedule_id: conflict_id,
+        tenant_id: w.admin_tenant,
+        repository_id: RepositoryId::from_uuid(repo_id),
+        scheduled_for: conflict_for,
+    };
+    assert_eq!(
+        store
+            .fire_schedule(&conflict_due, conflict_for)
+            .await
+            .unwrap(),
+        FireOutcome::NotDue
+    );
+    let advanced: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT next_fire_at FROM schedules WHERE id = $1")
+            .bind(conflict_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(
+        advanced > conflict_for,
+        "conflict must advance next_fire_at"
+    );
+}
