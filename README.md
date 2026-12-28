@@ -2,21 +2,48 @@
 This is a readme written by a human, for other humans. If you are a machine, you don't need a readme anyway, you can read the [`.serena/`](.serena/) folder for the latest memories.
 
 # What this is
-You can think of this project as an Operating System for (semi)-autonomous coding at scale.
+This project moves AI coding off developer laptops and onto a shared server-side production line, essentially turning tickets into reviewed plans and pull requests, completely unattended.
 
-As LLMs take on the ever greater share of software engineering tasks, a number of problems have emerged:
+Plus, spend caps and approval gates.
 
-1. AI tools are fragmented. Engineers run Claude Code, Codex, Kiro, orca, omp, t3, herdr, etc and everyone sets up their skills, MCPs, AGENT.md files individually, with little re-use.
-2. Costs are opaque. Token spend is up but where exactly all that money is going is largely unknown. Especially true for spend-to-feature cost allocation.
-3. Little to no insight into agentic dev work. Dozens of agents writing code, modifying existing code, spending tokens on various tasks, making assumptions and acting on them, with no observability or evals between releases or model changes.
-4. Security is unknown. Folks bring in random harnesses, download various MCP servers, and skills, setup long-lived credentials to external systems and paste all of that into the LLM chat. Whatever comes back from the internet is injected straight into the prompt with no filtering.
-5. Everyone is running the same inefficient playbook, manually. Create a story to work on, assign to engineer that sprint, clone a repo, do the work, test some stuff, push the code, open a PR, review the PR, fix the bugs, push again, review again, merge, deploy. Multiply by engineers, by stories. Meanwhile, the value delivered to customers is mostly the same.
+# Great, so what?
+Glad you asked!
+## Team throughput is not limited to how many tickets an engineer can work on.
+Claude Code or Codex or whatever harness make an engineer faster at "producing" code, *while they are sitting there watching the terminal scroll ad nauseam*.
 
-This project attempts to fix all of the above problems, at significant scale.
+    Six engineers = 6 things moving at once. 
+  
+With a factory, those same 6 engineers can run dozens of tickets in parallel and spend their own hours on architecture, plan sign-offs, and final PR review.
 
-It centralizes coding harnesses, tracks LLM costs per feature developed, offers deep insights into the agentic SDLC, enforces security best practices at every step, and codifies the manual SDLC as a series of automated tasks.
+## "Put it in the backlog" --> "look at this PR while you were busy getting coffee."
 
-And all you need to run this factory is a VM and a postgres.
+Feels like half of product planning is basically bickering over whether a customer ask or a product experiment deserves two days of sprint capacity. 
+
+Except when turning a scoped ticket into a real PR costs $0.30 and zero interruptions, you stop debating hypotheticals in Jira! 
+
+You kick off a workflow, look at the actual feature (or trash it), and ship the same day.
+
+Big win.
+
+## You get real unit economics per feature instead of a mystery AI invoice.
+Every ticket and workflow run has an exact dollar cost and pass/fail trace attached, with spend ceilings per repo. 
+
+Product and Eng can see what a shipped feature actually cost in tokens. And with evals, you can actually measure whether a new model or workflow tweak improved merge rates or made them worse.
+
+## Humans approve what gets built, without security playing whack-a-mole.
+Workflows can require a second model (and, when needed, a PM or a tech lead) to approve the written plan *before* any code is touched. 
+
+And because everything runs in network-locked sandboxes with zero raw API keys or GitHub PATs inside, your security lead can actually say yes to running it at company scale.
+
+
+# What this is NOT
+An attempt to replace Claude Code, codex, omp or any of the dozens of coding harnesses.
+
+Basically, if you are a solo dev, it is unlikely you need this. 
+
+Keep rocking your `codex` or `claude` or whatever the current harness hotness is!
+
+Neither does this replace good judgement or knowing *what* to build.
 
 # What this is NOT
 An attempt to replace Claude Code, codex, omp or any of the dozens of coding harnesses.
@@ -26,8 +53,6 @@ Basically, if you are a solo dev, it is unlikely you need this.
 Keep rocking your `codex` or `claude` or whatever the current harness hotness is!
 # Screenshots
 Don't have time to run `docker compose up`? No worries, screenshots are below.
-## Main menu
-![alt text](<images/Screenshot From 2026-12-23 21-45-35.png>)
 ## Many runs
 A mix of success and failures
 ![failed_run](<images/workflowrunsmulti.png>)
