@@ -10,13 +10,12 @@ use factory_core::ids::{CommitSha, WorkItemId};
 use factory_core::intake::{
     DispatchCandidate, DispatchOutcome, EnqueueOutcome, MAX_WORK_ITEMS_PAGE_QUERY, NewWorkItem,
     WorkItem, WorkItemFilter, WorkItemPatch, WorkItemStatus, WorkItemStore, WorkPriority,
-    WorkSourceKind,
 };
 use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, work_item_status_values};
-use crate::intake::outbox::upsert_outbox_tx;
+use crate::intake::outbox::sync_outbox_tx;
 use crate::intake::work_item_rows::{
     WORK_ITEM_COLUMNS, WorkItemRow, check_active_enqueue_preconditions_tx, enqueue_work_item_tx,
 };
@@ -173,11 +172,7 @@ impl WorkItemStore for PgStore {
         .await
         .map_err(map_sqlx_err)?
         .into_domain()?;
-        if updated.source_kind == WorkSourceKind::GithubIssue
-            && updated.external_issue_number.is_some()
-        {
-            upsert_outbox_tx(&mut tx, auth.tenant_id, id).await?;
-        }
+        sync_outbox_tx(&mut tx, auth.tenant_id, id, &updated.source_kind, updated.external_issue_number).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(updated)
     }
@@ -285,9 +280,7 @@ impl WorkItemStore for PgStore {
             });
         };
         let item = row.into_domain()?;
-        if item.source_kind == WorkSourceKind::GithubIssue && item.external_issue_number.is_some() {
-            upsert_outbox_tx(&mut tx, auth.tenant_id, id).await?;
-        }
+        sync_outbox_tx(&mut tx, auth.tenant_id, id, &item.source_kind, item.external_issue_number).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(item)
     }
@@ -297,7 +290,7 @@ impl WorkItemStore for PgStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<DispatchCandidate>, StoreError> {
-        self.list_dispatch_candidates_impl(now, limit).await
+        self.list_dispatch_candidates_inner(now, limit).await
     }
 
     async fn dispatch_work_item(
@@ -306,7 +299,7 @@ impl WorkItemStore for PgStore {
         base_commit_sha: &CommitSha,
         now: DateTime<Utc>,
     ) -> Result<DispatchOutcome, StoreError> {
-        self.dispatch_work_item_impl(candidate, base_commit_sha, now)
+        self.dispatch_work_item_inner(candidate, base_commit_sha, now)
             .await
     }
 
@@ -330,7 +323,7 @@ impl WorkItemStore for PgStore {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.defer_dispatch_retry_impl(tenant_id, id, next_dispatch_at, reason, now)
+        self.defer_dispatch_retry_inner(tenant_id, id, next_dispatch_at, reason, now)
             .await
     }
 
@@ -341,7 +334,7 @@ impl WorkItemStore for PgStore {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.fail_dispatch_permanent_impl(tenant_id, id, reason, now)
+        self.fail_dispatch_permanent_inner(tenant_id, id, reason, now)
             .await
     }
 }

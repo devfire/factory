@@ -54,7 +54,7 @@ fn work_item_for(schedule: &Schedule) -> NewWorkItem {
 }
 
 impl PgStore {
-    pub(super) async fn fire_schedule_impl(
+    pub(super) async fn fire_schedule_inner(
         &self,
         due: &DueSchedule,
         now: DateTime<Utc>,

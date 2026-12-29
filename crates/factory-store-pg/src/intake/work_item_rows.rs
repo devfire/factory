@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::db::{
     decode_json, encode_json, map_sqlx_err, work_item_status_list_sql, work_item_status_values,
 };
-use crate::intake::outbox::upsert_outbox_tx;
+use crate::intake::outbox::sync_outbox_tx;
 use crate::intake::rules::validate_workflow_ref_tx;
 use crate::repositories::lock_repository_tx;
 
@@ -291,11 +291,7 @@ pub(crate) async fn enqueue_work_item_tx(
 
         if let Some(row) = inserted {
             let created = row.into_domain()?;
-            if created.source_kind == WorkSourceKind::GithubIssue
-                && created.external_issue_number.is_some()
-            {
-                upsert_outbox_tx(tx, created.tenant_id, created.id).await?;
-            }
+            sync_outbox_tx(tx, created.tenant_id, created.id, &created.source_kind, created.external_issue_number).await?;
             return Ok(EnqueueOutcome::Enqueued(Box::new(created)));
         }
 
@@ -343,11 +339,9 @@ pub(crate) async fn notify_cancelled_tx(
 ) -> Result<(), StoreError> {
     for (id, source_kind, issue_number) in cancelled {
         let work_item_id = WorkItemId::from_uuid(*id);
-        if WorkSourceKind::parse(source_kind) == Some(WorkSourceKind::GithubIssue)
-            && issue_number.is_some()
-        {
-            upsert_outbox_tx(tx, tenant_id, work_item_id).await?;
-        }
+        let Some(kind) = WorkSourceKind::parse(source_kind) else { continue };
+        let issue_number = issue_number.and_then(|n| u64::try_from(n).ok());
+        sync_outbox_tx(tx, tenant_id, work_item_id, &kind, issue_number).await?;
     }
     Ok(())
 }

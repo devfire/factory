@@ -14,8 +14,8 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
-use crate::intake::outbox::upsert_outbox_tx;
+use crate::db::{map_sqlx_err, run_status_values};
+use crate::intake::outbox::sync_outbox_tx;
 use crate::intake::work_item_rows::{WORK_ITEM_COLUMNS, WorkItemRow};
 use crate::repositories::lock_repository_for_no_key_update_tx;
 
@@ -31,7 +31,7 @@ struct CandidateRow {
 impl PgStore {
     /// Selects up to `limit` queued items ranked per repository so a single
     /// high-volume repository cannot starve other repositories.
-    pub(crate) async fn list_dispatch_candidates_impl(
+    pub(crate) async fn list_dispatch_candidates_inner(
         &self,
         now: DateTime<Utc>,
         limit: u32,
@@ -42,7 +42,7 @@ impl PgStore {
                  SELECT tenant_id, repository_id, COUNT(*)::int AS active_cnt \
                  FROM workflow_runs \
                  WHERE repository_id IS NOT NULL \
-                   AND status IN ('pending', 'running', 'waiting_approval') \
+                   AND status = ANY($3) \
                  GROUP BY tenant_id, repository_id \
              ), ranked AS ( \
                  SELECT w.id, w.tenant_id, w.repository_id, w.target_ref, w.dispatch_error_count, \
@@ -68,6 +68,7 @@ impl PgStore {
         )
         .bind(now)
         .bind(limit)
+        .bind(run_status_values())
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -97,7 +98,7 @@ impl PgStore {
     /// Canonical lock order: `repositories (FOR NO KEY UPDATE)` -> `work_items`
     /// -> insert new `workflow_runs` -> `intake_status_outbox`.
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn dispatch_work_item_impl(
+    pub(crate) async fn dispatch_work_item_inner(
         &self,
         candidate: &DispatchCandidate,
         base_commit_sha: &CommitSha,
@@ -121,10 +122,11 @@ impl PgStore {
         let active_runs: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM workflow_runs \
              WHERE tenant_id = $1 AND repository_id = $2 \
-               AND status IN ('pending', 'running', 'waiting_approval')",
+               AND status = ANY($3)",
         )
         .bind(candidate.tenant_id)
         .bind(candidate.repository_id.as_uuid())
+        .bind(run_status_values())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -282,15 +284,13 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        if item.source_kind == WorkSourceKind::GithubIssue && item.external_issue_number.is_some() {
-            upsert_outbox_tx(&mut tx, item.tenant_id, item.id).await?;
-        }
+        sync_outbox_tx(&mut tx, item.tenant_id, item.id, &item.source_kind, item.external_issue_number).await?;
 
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(DispatchOutcome::Dispatched(run.id))
     }
 
-    pub(crate) async fn defer_dispatch_retry_impl(
+    pub(crate) async fn defer_dispatch_retry_inner(
         &self,
         tenant_id: Uuid,
         id: WorkItemId,
@@ -315,7 +315,7 @@ impl PgStore {
         Ok(())
     }
 
-    pub(crate) async fn fail_dispatch_permanent_impl(
+    pub(crate) async fn fail_dispatch_permanent_inner(
         &self,
         tenant_id: Uuid,
         id: WorkItemId,
@@ -337,10 +337,10 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if let Some((kind, issue_num)) = row
-            && kind == WorkSourceKind::GithubIssue.as_str()
-            && issue_num.is_some()
+            && let Some(kind) = WorkSourceKind::parse(&kind)
         {
-            upsert_outbox_tx(&mut tx, tenant_id, id).await?;
+            let issue_num = issue_num.and_then(|n| u64::try_from(n).ok());
+            sync_outbox_tx(&mut tx, tenant_id, id, &kind, issue_num).await?;
         }
         tx.commit().await.map_err(map_sqlx_err)
     }
@@ -403,9 +403,7 @@ async fn fail_locked_item_tx(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-    if source_kind == WorkSourceKind::GithubIssue && external_issue_number.is_some() {
-        upsert_outbox_tx(tx, tenant_id, id).await?;
-    }
+    sync_outbox_tx(tx, tenant_id, id, &source_kind, external_issue_number).await?;
     Ok(())
 }
 

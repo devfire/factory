@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use async_trait::async_trait;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -6,14 +7,16 @@ use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{
-    CommitSha, IdempotencyKey, RepositoryId, RevisionId, RunId, Sha256Hex, StateName, TaskId,
-    WorkflowId,
+    ApprovalId, CommitSha, IdempotencyKey, RepositoryId, RevisionId, RunId, Sha256Hex, StateName,
+    TaskId, WorkflowId,
 };
 use factory_core::intake::RunWorkOrigin;
 use factory_core::llm_provider::LlmProviderKind;
+use factory_core::ports::RunControlStore;
 use factory_core::model::{
-    CostUsd, CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, RunCreator, RunEventKind,
-    RunLimits, RunStatus, RunTarget, RunWorkflowSource, TaskStatus, WorkflowRun,
+    ApprovalDecision, ApprovalRequest, CostUsd, CreateRunRequest, IdempotencyPolicy,
+    IdempotentOutcome, RunCreator, RunEventKind, RunLimits, RunStatus, RunTarget,
+    RunWorkflowSource, TaskStatus, WorkflowRun,
 };
 use factory_core::repository::WorkflowPolicy;
 use serde::Serialize;
@@ -64,8 +67,9 @@ fn run_fingerprint(req: &CreateRunRequest) -> Result<Sha256Hex, StoreError> {
     fingerprint_json(&(body, llm_provider_ids, mcp_server_ids))
 }
 
-impl PgStore {
-    pub(crate) async fn create_run_idempotent_impl(
+#[async_trait]
+impl RunControlStore for PgStore {
+    async fn create_run_idempotent(
         &self,
         auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
@@ -89,6 +93,21 @@ impl PgStore {
         .await
     }
 
+    async fn decide_approval_idempotent(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        run_id: RunId,
+        approval_id: ApprovalId,
+        decision: &ApprovalDecision,
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
+        self.decide_approval_idempotent_inner(auth, idempotency_key, run_id, approval_id, decision, now)
+            .await
+    }
+}
+
+impl PgStore {
     /// Creates a run idempotently inside an already-open caller transaction
     /// (used by backlog dispatch with scope `dispatch_work_item:{tenant_id}`).
     #[allow(clippy::too_many_arguments)]

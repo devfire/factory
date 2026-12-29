@@ -56,7 +56,7 @@ pub(crate) struct UpdatedRunBudgets {
 impl PgStore {
     // Cohesive single-transaction fenced task completion; splitting it would fragment the atomic SQL flow.
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn complete_task_fenced_impl(
+    pub(crate) async fn complete_task_fenced_inner(
         &self,
         transition: CompleteTaskTransition,
         now: DateTime<Utc>,
@@ -208,7 +208,6 @@ impl PgStore {
                     &mut tx,
                     metrics.run_id,
                     &next_state,
-                    existing_visits,
                     idempotency_policy,
                     next_rev,
                     input_json,
@@ -334,23 +333,64 @@ pub(crate) async fn fail_run_budget_exceeded_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Counts prior visits to `next_state` and inserts the next task for it.
+///
+/// The single definition shared by normal transitions
+/// ([`schedule_next_task_tx`]), entering an approval gate
+/// ([`enter_approval_wait_tx`]), and leaving one
+/// (`approvals::schedule_ready_next_tx`): every `#283` duplication of the
+/// count-visits-and-insert sequence had drifted apart (different visit
+/// indexes halved repair-loop budgets, gate-to-gate created two tasks).
+pub(crate) async fn insert_state_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: TaskId,
+    run_id: RunId,
+    next_state: &StateName,
+    status: TaskStatus,
+    policy: IdempotencyPolicy,
+    next_rev: Option<Uuid>,
+    input_json: serde_json::Value,
+    now: DateTime<Utc>,
+) -> Result<TaskId, StoreError> {
+    let existing_visits: i32 = sqlx::query_scalar(
+        "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
+         WHERE run_id = $1 AND state_name = $2",
+    )
+    .bind(run_id.as_uuid())
+    .bind(next_state.as_str())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    insert_workflow_task_tx(
+        tx,
+        task_id,
+        run_id,
+        next_state,
+        existing_visits.saturating_add(1),
+        status,
+        policy,
+        next_rev,
+        input_json,
+        now,
+    )
+    .await?;
+    Ok(task_id)
+}
+
 async fn schedule_next_task_tx(
     tx: &mut Transaction<'_, Postgres>,
     run_id: RunId,
     next_state: &StateName,
-    existing_visits: i32,
     policy: IdempotencyPolicy,
     next_rev: Option<Uuid>,
     input_json: serde_json::Value,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    let next_task_id = TaskId::new();
-    insert_workflow_task_tx(
+    insert_state_task_tx(
         tx,
-        next_task_id,
+        TaskId::new(),
         run_id,
         next_state,
-        existing_visits.saturating_add(1),
         TaskStatus::Ready,
         policy,
         next_rev,
@@ -377,22 +417,11 @@ pub(crate) async fn enter_approval_wait_tx(
     let gate_task_id = TaskId::new();
     let expires_at = checked_deadline(now, timeout, "approval")?;
 
-    let existing_visits: i32 = sqlx::query_scalar(
-        "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
-         WHERE run_id = $1 AND state_name = $2",
-    )
-    .bind(run_id.as_uuid())
-    .bind(gate_state.as_str())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
-
-    insert_workflow_task_tx(
+    insert_state_task_tx(
         tx,
         gate_task_id,
         run_id,
         gate_state,
-        existing_visits.saturating_add(1),
         TaskStatus::WaitingApproval,
         IdempotencyPolicy::SafeToRepeat,
         prev_input_rev,

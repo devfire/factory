@@ -353,7 +353,7 @@ impl PgStore {
         Ok(())
     }
 
-    pub(crate) async fn record_attempt_mcp_servers_impl(
+    pub(crate) async fn record_attempt_mcp_servers_inner(
         &self,
         attempt_id: AttemptId,
         fence: &LeaseFence,

@@ -20,7 +20,7 @@ use crate::workflow_rows::{
 };
 
 impl PgStore {
-    pub(crate) async fn list_workflow_runs_impl(
+    pub(crate) async fn list_workflow_runs_inner(
         &self,
         auth: &AuthContext,
         workflow_id: WorkflowId,

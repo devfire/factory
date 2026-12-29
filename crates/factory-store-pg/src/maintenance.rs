@@ -3,20 +3,20 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
-use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunEventKind, RunStatus};
+use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunEventKind, RunStatus, TaskStatus};
 use factory_core::ports::SweepReport;
 use factory_dsl::TaskErrorCode;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{due_in, map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::db::{due_in, map_sqlx_err, push_event_tx, run_status_values, set_run_status_tx, task_status_values};
 use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow};
 use crate::retry::retry_on_deadlock;
 use crate::transitions::{RunMetricsDelta, apply_run_metrics_tx};
 
 impl PgStore {
-    pub(crate) async fn sweep_maintenance_impl(
+    pub(crate) async fn sweep_maintenance_inner(
         &self,
         now: DateTime<Utc>,
         batch_limit: u32,
@@ -38,7 +38,7 @@ impl PgStore {
     /// The earliest time any time-based sweep step has work. The predicates
     /// mirror the steps of [`Self::sweep_maintenance_impl`]; `LEAST` skips
     /// the `NULL` of a step with nothing scheduled.
-    pub(crate) async fn next_maintenance_due_impl(
+    pub(crate) async fn next_maintenance_due_inner(
         &self,
         now: DateTime<Utc>,
     ) -> Result<Option<std::time::Duration>, StoreError> {
@@ -49,13 +49,14 @@ impl PgStore {
                  (SELECT MIN(next_run_at) - $1 FROM workflow_tasks t \
                   WHERE status = 'retry_scheduled' \
                     AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
-                                AND r.status IN ('pending', 'running', 'waiting_approval'))), \
+                                AND r.status = ANY($2))), \
                  (SELECT MIN(expires_at) - $1 FROM approval_requests WHERE status = 'pending'), \
                  (SELECT MIN(wall_clock_deadline_at) - $1 FROM workflow_runs \
-                  WHERE status IN ('pending', 'running', 'waiting_approval')) \
+                  WHERE status = ANY($2)) \
              )) * 1000)::BIGINT",
         )
         .bind(now)
+        .bind(run_status_values())
         .fetch_one(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -275,11 +276,12 @@ impl PgStore {
             "SELECT id, run_id FROM workflow_tasks t \
              WHERE status = 'retry_scheduled' AND next_run_at <= $1 \
                AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
-                           AND r.status IN ('pending', 'running', 'waiting_approval')) \
+                           AND r.status = ANY($3)) \
              ORDER BY next_run_at ASC FOR UPDATE SKIP LOCKED LIMIT $2",
         )
         .bind(now)
         .bind(limit)
+        .bind(run_status_values())
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -417,11 +419,12 @@ impl PgStore {
         report: &mut SweepReport,
     ) -> Result<(), StoreError> {
         let runs: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM workflow_runs WHERE status IN ('pending', 'running', 'waiting_approval') \
+            "SELECT id FROM workflow_runs WHERE status = ANY($3) \
              AND wall_clock_deadline_at <= $1 ORDER BY wall_clock_deadline_at ASC LIMIT $2",
         )
         .bind(now)
         .bind(limit)
+        .bind(run_status_values())
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -454,9 +457,10 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let task_ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM workflow_tasks WHERE run_id = $1 AND status IN ('blocked', 'ready', 'running', 'waiting_approval', 'retry_scheduled') FOR UPDATE",
+            "SELECT id FROM workflow_tasks WHERE run_id = $1 AND status = ANY($2) FOR UPDATE",
         )
         .bind(rid.as_uuid())
+        .bind(task_status_values(&TaskStatus::OPEN))
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -474,9 +478,10 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let locked_run: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM workflow_runs WHERE id = $1 AND status IN ('pending', 'running', 'waiting_approval') FOR UPDATE SKIP LOCKED",
+            "SELECT id FROM workflow_runs WHERE id = $1 AND status = ANY($2) FOR UPDATE SKIP LOCKED",
         )
         .bind(rid.as_uuid())
+        .bind(run_status_values())
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -484,10 +489,11 @@ impl PgStore {
             return Ok(false);
         }
         sqlx::query(
-            "UPDATE workflow_tasks SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, lease_epoch = lease_epoch + 1, updated_at = $1 WHERE run_id = $2 AND status IN ('blocked', 'ready', 'running', 'waiting_approval', 'retry_scheduled')",
+            "UPDATE workflow_tasks SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, lease_epoch = lease_epoch + 1, updated_at = $1 WHERE run_id = $2 AND status = ANY($3)",
         )
         .bind(now)
         .bind(rid.as_uuid())
+        .bind(task_status_values(&TaskStatus::OPEN))
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;

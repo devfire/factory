@@ -70,6 +70,16 @@ pub(crate) fn decode_json<T: DeserializeOwned>(
     })
 }
 
+/// DB strings for the active run-status list, for `status = ANY($n)` binds.
+pub(crate) fn run_status_values() -> Vec<String> {
+    RunStatus::ACTIVE_DB_STR.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// DB strings for the open task-status list, for `status = ANY($n)` binds.
+pub(crate) fn task_status_values(statuses: &[TaskStatus]) -> Vec<String> {
+    statuses.iter().map(|s| s.as_db_str().to_owned()).collect()
+}
+
 /// DB strings for a closed work-item status list, for `status = ANY($n)` binds.
 pub(crate) fn work_item_status_values(statuses: &[WorkItemStatus]) -> Vec<String> {
     statuses.iter().map(|s| s.as_str().to_owned()).collect()
@@ -387,12 +397,13 @@ pub(crate) async fn set_run_status_tx(
     let res = sqlx::query(
         "UPDATE workflow_runs \
          SET status = $1, status_detail_json = $2, updated_at = $3 \
-         WHERE id = $4 AND status IN ('pending', 'running', 'waiting_approval')",
+         WHERE id = $4 AND status = ANY($5)",
     )
     .bind(status_str)
     .bind(detail_json)
     .bind(now)
     .bind(run_id.as_uuid())
+    .bind(run_status_values())
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;

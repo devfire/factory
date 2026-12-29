@@ -6,6 +6,7 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::IdentityStore;
+use factory_core::llm_provider::LlmProviderStore as _;
 use factory_core::mcp::McpOAuthFlowStore as _;
 use factory_core::ports::SweepReport;
 
@@ -31,7 +32,7 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let batch = u32::try_from(PRUNE_BATCH).unwrap_or(u32::MAX);
         report.expired_sessions = self.purge_identity_transients(now, batch).await?;
-        self.purge_expired_llm_auth_requests_impl(now, batch)
+        self.purge_expired_llm_auth_requests(now, batch)
             .await?;
         self.purge_expired_mcp_oauth_requests(now, batch).await?;
         report.pruned_idempotency_keys = in_batches(|| self.prune_idempotency_keys(now)).await?;

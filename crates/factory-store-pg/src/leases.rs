@@ -10,18 +10,18 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, RunId};
 use factory_core::model::{
-    AttemptErrorKind, AttemptKind, AttemptStatus, RunEventKind, RunLimits, RunStatus, TaskAttempt,
+    AttemptErrorKind, AttemptKind, AttemptStatus, RunEventKind, RunLimits, TaskAttempt,
     TaskStatus,
 };
 use factory_core::ports::{FinishAttemptRequest, LeaseFence};
 use factory_dsl::TaskErrorCode;
 
 use crate::PgStore;
-use crate::db::{decode_json, lease_ttl_micros, map_sqlx_err, push_event_tx, set_run_status_tx};
+use crate::db::{decode_json, lease_ttl_micros, map_sqlx_err, push_event_tx};
 use crate::fence::{fence_task_tx, require_running_attempt};
 
 impl PgStore {
-    pub(crate) async fn renew_lease_impl(
+    pub(crate) async fn renew_lease_inner(
         &self,
         fence: &LeaseFence,
         lease_ttl: Duration,
@@ -48,7 +48,7 @@ impl PgStore {
 
     // Cohesive single-transaction attempt-start; splitting it would fragment the atomic SQL flow.
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn record_attempt_started_impl(
+    pub(crate) async fn record_attempt_started_inner(
         &self,
         fence: &LeaseFence,
         external_id: &ExternalExecutionId,
@@ -104,13 +104,11 @@ impl PgStore {
             .await
             .map_err(map_sqlx_err)?;
 
-            set_run_status_tx(
+            crate::transitions::fail_run_budget_exceeded_tx(
                 &mut tx,
                 run_id,
-                &RunStatus::Failed {
-                    error_code: TaskErrorCode::BudgetExceeded.name().to_owned(),
-                    message: reason.clone(),
-                },
+                task_id,
+                &reason,
                 now,
             )
             .await?;
@@ -125,17 +123,6 @@ impl PgStore {
                     "error_code": TaskErrorCode::BudgetExceeded.name(),
                     "message": reason,
                 }),
-                now,
-            )
-            .await?;
-
-            // Terminal event: the run ended failed on the budget.
-            push_event_tx(
-                &mut tx,
-                run_id,
-                Some(task_id),
-                RunEventKind::RunCompleted,
-                serde_json::json!({ "status": "failed" }),
                 now,
             )
             .await?;
@@ -196,7 +183,7 @@ impl PgStore {
         })
     }
 
-    pub(crate) async fn record_attempt_skills_impl(
+    pub(crate) async fn record_attempt_skills_inner(
         &self,
         attempt_id: factory_core::ids::AttemptId,
         fence: &LeaseFence,
@@ -227,7 +214,7 @@ impl PgStore {
         Ok(())
     }
 
-    pub(crate) async fn record_attempt_finished_impl(
+    pub(crate) async fn record_attempt_finished_inner(
         &self,
         finish: FinishAttemptRequest,
         now: DateTime<Utc>,

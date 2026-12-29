@@ -14,6 +14,27 @@ use uuid::Uuid;
 use crate::PgStore;
 use crate::db::{lease_ttl_micros, map_sqlx_err};
 
+/// Queues one coalesced status-outbox row for a GitHub-issue work item
+/// inside the caller's transaction, and is a no-op otherwise.
+///
+/// The single definition of the "if the item is a GitHub issue" guard that
+/// preceded every [`upsert_outbox_tx`] call site (#283): a status change
+/// that forgot the guard never reached GitHub.
+pub(crate) async fn sync_outbox_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    work_item_id: WorkItemId,
+    source_kind: &factory_core::intake::WorkSourceKind,
+    external_issue_number: Option<u64>,
+) -> Result<(), StoreError> {
+    if *source_kind == factory_core::intake::WorkSourceKind::GithubIssue
+        && external_issue_number.is_some()
+    {
+        upsert_outbox_tx(tx, tenant_id, work_item_id).await?;
+    }
+    Ok(())
+}
+
 /// Upserts the single coalesced outbox row for a GitHub-issue work item inside
 /// the caller's transaction, bumping `generation` without touching any active
 /// `lease_expires_at` or `claim_token`.

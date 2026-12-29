@@ -23,7 +23,7 @@ const FINISHED_OUTPUT_RETENTION: chrono::Duration = chrono::Duration::minutes(10
 const MAX_OUTPUT_QUERY: u32 = 500;
 
 impl PgStore {
-    pub(crate) async fn append_attempt_output_impl(
+    pub(crate) async fn append_attempt_output_inner(
         &self,
         attempt_id: AttemptId,
         fence: &LeaseFence,
@@ -109,7 +109,7 @@ impl PgStore {
         tx.commit().await.map_err(map_sqlx_err)
     }
 
-    pub(crate) async fn list_task_output_impl(
+    pub(crate) async fn list_task_output_inner(
         &self,
         auth: &AuthContext,
         run_id: RunId,
@@ -135,6 +135,9 @@ impl PgStore {
         rows.iter().map(chunk_from_row).collect()
     }
 
+}
+
+impl PgStore {
     /// Drops a batch of chunks of attempts that finished a while ago.
     pub(crate) async fn prune_task_output(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
         let Some(cutoff) = now.checked_sub_signed(FINISHED_OUTPUT_RETENTION) else {

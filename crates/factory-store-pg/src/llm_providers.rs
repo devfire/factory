@@ -337,12 +337,11 @@ impl LlmProviderStore for PgStore {
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(true)
     }
-
     async fn create_llm_auth_request(
         &self,
         request: &factory_core::llm_provider::NewLlmAuthRequest,
     ) -> Result<(), StoreError> {
-        self.create_llm_auth_request_impl(request).await
+        self.create_llm_auth_request_inner(request).await
     }
 
     async fn consume_llm_auth_request(
@@ -351,7 +350,7 @@ impl LlmProviderStore for PgStore {
         state_sha256: &factory_core::ids::Sha256Hex,
         now: DateTime<Utc>,
     ) -> Result<Option<factory_core::llm_provider::ConsumedLlmAuthRequest>, StoreError> {
-        self.consume_llm_auth_request_impl(auth, state_sha256, now)
+        self.consume_llm_auth_request_inner(auth, state_sha256, now)
             .await
     }
 
@@ -360,7 +359,7 @@ impl LlmProviderStore for PgStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        self.purge_expired_llm_auth_requests_impl(now, limit).await
+        self.purge_expired_llm_auth_requests_inner(now, limit).await
     }
 
     async fn list_workflow_bindings(
@@ -368,7 +367,7 @@ impl LlmProviderStore for PgStore {
         auth: &AuthContext,
         workflow_id: Uuid,
     ) -> Result<Vec<factory_core::llm_provider::LlmProviderBinding>, StoreError> {
-        self.list_workflow_bindings_impl(auth, workflow_id).await
+        self.list_workflow_bindings_inner(auth, workflow_id).await
     }
 
     async fn bind_workflow_llm_provider(
@@ -378,7 +377,7 @@ impl LlmProviderStore for PgStore {
         llm_provider_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<factory_core::llm_provider::LlmProviderBinding, StoreError> {
-        self.bind_workflow_llm_provider_impl(auth, workflow_id, llm_provider_id, now)
+        self.bind_workflow_llm_provider_inner(auth, workflow_id, llm_provider_id, now)
             .await
     }
 
@@ -389,7 +388,7 @@ impl LlmProviderStore for PgStore {
         llm_provider_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        self.unbind_workflow_llm_provider_impl(auth, workflow_id, llm_provider_id, now)
+        self.unbind_workflow_llm_provider_inner(auth, workflow_id, llm_provider_id, now)
             .await
     }
 
@@ -400,7 +399,7 @@ impl LlmProviderStore for PgStore {
         llm_provider_ids: &[Uuid],
         now: DateTime<Utc>,
     ) -> Result<Vec<factory_core::llm_provider::LlmProviderBinding>, StoreError> {
-        self.replace_workflow_bindings_impl(auth, workflow_id, llm_provider_ids, now)
+        self.replace_workflow_bindings_inner(auth, workflow_id, llm_provider_ids, now)
             .await
     }
 
@@ -410,7 +409,10 @@ impl LlmProviderStore for PgStore {
         workflow_id: Option<Uuid>,
         run_id: Uuid,
     ) -> Result<Vec<LlmProviderConnection>, StoreError> {
-        self.load_execution_connections_impl(tenant_id, workflow_id, run_id)
+        self.load_execution_connections_inner(tenant_id, workflow_id, run_id)
             .await
     }
 }
+
+
+

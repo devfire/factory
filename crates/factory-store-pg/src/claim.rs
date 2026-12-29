@@ -2,16 +2,23 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::ids::{RunId, TaskId, WorkerId};
-use factory_core::model::{ClaimedTask, RunEventKind, TaskStatus};
+use factory_core::ids::{AttemptId, ExternalExecutionId, RunId, TaskId, WorkerId};
+use factory_core::model::{
+    ClaimedTask, CostUsd, OutputChunk, RunEventKind, TaskAttempt, TaskStatus,
+};
+use factory_core::ports::{
+    CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, LeaseFence, RunWorkerStore,
+    ScheduleRetryTransition, SweepReport,
+};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{checked_deadline, lease_ttl_micros, map_sqlx_err, push_event_tx};
+use crate::db::{checked_deadline, lease_ttl_micros, map_sqlx_err, push_event_tx, run_status_values};
 use crate::mapping::{RevisionRow, RunRow, TaskRow};
 
 /// How long an undecodable task is skipped before a replica tries it again.
@@ -35,8 +42,9 @@ fn is_undecodable(err: &StoreError) -> bool {
     matches!(err, StoreError::Decode { .. } | StoreError::Domain(_))
 }
 
-impl PgStore {
-    pub(crate) async fn claim_next_task_impl(
+#[async_trait]
+impl RunWorkerStore for PgStore {
+    async fn claim_next_task(
         &self,
         worker_id: &WorkerId,
         lease_ttl: Duration,
@@ -56,6 +64,113 @@ impl PgStore {
         Ok(None)
     }
 
+    async fn renew_lease(&self, fence: &LeaseFence, lease_ttl: Duration) -> Result<(), StoreError> {
+        self.renew_lease_inner(fence, lease_ttl).await
+    }
+
+    async fn record_attempt_started(
+        &self,
+        fence: &LeaseFence,
+        external_id: &ExternalExecutionId,
+        kind: factory_core::model::AttemptKind,
+        now: DateTime<Utc>,
+    ) -> Result<TaskAttempt, StoreError> {
+        self.record_attempt_started_inner(fence, external_id, kind, now).await
+    }
+
+    async fn record_attempt_finished(
+        &self,
+        finish: FinishAttemptRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.record_attempt_finished_inner(finish, now).await
+    }
+
+    async fn record_attempt_skills(
+        &self,
+        attempt_id: AttemptId,
+        fence: &LeaseFence,
+        skills: &[factory_core::skill::ResolvedSkillRef],
+    ) -> Result<(), StoreError> {
+        self.record_attempt_skills_inner(attempt_id, fence, skills).await
+    }
+
+    async fn record_attempt_mcp_servers(
+        &self,
+        attempt_id: AttemptId,
+        fence: &LeaseFence,
+        servers: &[factory_core::mcp::ResolvedMcpServerRef],
+    ) -> Result<(), StoreError> {
+        self.record_attempt_mcp_servers_inner(attempt_id, fence, servers).await
+    }
+
+    async fn record_attempt_spend(
+        &self,
+        attempt_id: AttemptId,
+        cost_usd: CostUsd,
+        llm_debits: &[(uuid::Uuid, CostUsd)],
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        // The debit is one-shot (`cost_usd IS NULL`), so rerunning the
+        // whole transaction after a deadlock abort cannot double-count
+        // (#316.2).
+        crate::retry::retry_on_deadlock(|| {
+            self.record_attempt_spend_inner(attempt_id, cost_usd, llm_debits, now)
+        })
+        .await
+    }
+
+    async fn complete_task_fenced(
+        &self,
+        transition: CompleteTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.complete_task_fenced_inner(transition, now).await
+    }
+
+    async fn fail_task_fenced(
+        &self,
+        failure: FailTaskTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.fail_task_fenced_inner(failure, now).await
+    }
+
+    async fn schedule_retry_fenced(
+        &self,
+        retry: ScheduleRetryTransition,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.schedule_retry_fenced_inner(retry, now).await
+    }
+
+    async fn append_attempt_output(
+        &self,
+        attempt_id: AttemptId,
+        fence: &LeaseFence,
+        chunks: &[OutputChunk],
+        keep_bytes: usize,
+    ) -> Result<(), StoreError> {
+        self.append_attempt_output_inner(attempt_id, fence, chunks, keep_bytes).await
+    }
+
+    async fn next_maintenance_due(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Duration>, StoreError> {
+        self.next_maintenance_due_inner(now).await
+    }
+
+    async fn sweep_maintenance(
+        &self,
+        now: DateTime<Utc>,
+        batch_limit: u32,
+    ) -> Result<SweepReport, StoreError> {
+        self.sweep_maintenance_inner(now, batch_limit).await
+    }
+}
+
+impl PgStore {
     async fn try_claim(
         &self,
         worker_id: &WorkerId,
@@ -82,12 +197,13 @@ impl PgStore {
              LEFT JOIN tenant_claim_turns c ON c.tenant_id = r.tenant_id \
              WHERE t.status = 'ready' \
                AND (t.quarantined_until IS NULL OR t.quarantined_until <= $1) \
-               AND r.status IN ('pending', 'running', 'waiting_approval') \
+               AND r.status = ANY($2) \
              ORDER BY COALESCE(b.running, 0), c.turn NULLS FIRST, t.created_at, t.id \
              FOR UPDATE OF t SKIP LOCKED \
              LIMIT 1",
         )
         .bind(now)
+        .bind(run_status_values())
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;

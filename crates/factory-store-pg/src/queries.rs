@@ -1,14 +1,18 @@
 use std::str::FromStr;
 
+use async_trait::async_trait;
+
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{AttemptId, ExternalExecutionId, RunId, Sha256Hex, TaskId};
+use factory_core::ids::{AttemptId, ExternalExecutionId, RunId, Sha256Hex, TaskId, WorkflowId};
 use factory_core::model::{
-    ApprovalRequest, AttemptErrorKind, AttemptStatus, CostUsd, RunEvent, RunSummary, TaskAttempt,
-    WorkflowRun, WorkflowTask,
+    ApprovalRequest, AttemptErrorKind, AttemptStatus, CostUsd, LiveOutputChunk, RunEvent,
+    RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
-use factory_core::ports::{MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunListCursor};
+use factory_core::ports::{
+    MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunListCursor, RunQueryStore,
+};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -58,8 +62,9 @@ impl AttemptRow {
     }
 }
 
-impl PgStore {
-    pub(crate) async fn get_run_impl(
+#[async_trait]
+impl RunQueryStore for PgStore {
+    async fn get_run(
         &self,
         auth: &AuthContext,
         run_id: RunId,
@@ -76,7 +81,7 @@ impl PgStore {
         row.into_domain()
     }
 
-    pub(crate) async fn list_runs_impl(
+    async fn list_runs(
         &self,
         auth: &AuthContext,
         limit: u32,
@@ -98,7 +103,7 @@ impl PgStore {
         rows.into_iter().map(RunRow::into_domain).collect()
     }
 
-    pub(crate) async fn list_run_summaries_impl(
+    async fn list_run_summaries(
         &self,
         auth: &AuthContext,
         limit: u32,
@@ -114,7 +119,7 @@ impl PgStore {
         rows.into_iter().map(RunSummaryRow::into_domain).collect()
     }
 
-    pub(crate) async fn list_runs_by_workflow_sha_impl(
+    async fn list_runs_by_workflow_sha(
         &self,
         auth: &AuthContext,
         workflow_sha256: &Sha256Hex,
@@ -132,7 +137,7 @@ impl PgStore {
         rows.into_iter().map(RunSummaryRow::into_domain).collect()
     }
 
-    pub(crate) async fn count_distinct_inline_snapshot_shas_impl(
+    async fn count_distinct_inline_snapshot_shas(
         &self,
         auth: &AuthContext,
         limit: u32,
@@ -154,7 +159,7 @@ impl PgStore {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
-    pub(crate) async fn list_tasks_impl(
+    async fn list_tasks(
         &self,
         auth: &AuthContext,
         run_id: RunId,
@@ -173,7 +178,7 @@ impl PgStore {
         rows.into_iter().map(TaskRow::into_domain).collect()
     }
 
-    pub(crate) async fn list_attempts_impl(
+    async fn list_attempts(
         &self,
         auth: &AuthContext,
         run_id: RunId,
@@ -195,7 +200,7 @@ impl PgStore {
         rows.into_iter().map(AttemptRow::into_domain).collect()
     }
 
-    pub(crate) async fn get_task_impl(
+    async fn get_task(
         &self,
         auth: &AuthContext,
         run_id: RunId,
@@ -216,7 +221,7 @@ impl PgStore {
         row.into_domain()
     }
 
-    pub(crate) async fn get_latest_approval_impl(
+    async fn get_latest_approval(
         &self,
         auth: &AuthContext,
         run_id: RunId,
@@ -235,7 +240,7 @@ impl PgStore {
         row.map(ApprovalRow::into_domain).transpose()
     }
 
-    pub(crate) async fn list_events_impl(
+    async fn list_events(
         &self,
         auth: &AuthContext,
         run_id: RunId,
@@ -260,7 +265,7 @@ impl PgStore {
         rows.into_iter().map(EventRow::into_domain).collect()
     }
 
-    pub(crate) async fn list_recent_events_impl(
+    async fn list_recent_events(
         &self,
         auth: &AuthContext,
         run_id: RunId,
@@ -280,5 +285,25 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         rows.into_iter().rev().map(EventRow::into_domain).collect()
+    }
+
+    async fn list_workflow_runs(
+        &self,
+        auth: &AuthContext,
+        workflow_id: WorkflowId,
+        limit: u32,
+        after: Option<RunListCursor>,
+    ) -> Result<Vec<WorkflowRun>, StoreError> {
+        self.list_workflow_runs_inner(auth, workflow_id, limit, after).await
+    }
+
+    async fn list_task_output(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<LiveOutputChunk>, StoreError> {
+        self.list_task_output_inner(auth, run_id, after_seq, limit).await
     }
 }

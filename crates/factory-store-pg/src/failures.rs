@@ -15,7 +15,7 @@ use crate::transitions::{
 };
 
 impl PgStore {
-    pub(crate) async fn fail_task_fenced_impl(
+    pub(crate) async fn fail_task_fenced_inner(
         &self,
         failure: FailTaskTransition,
         now: DateTime<Utc>,
@@ -95,7 +95,7 @@ impl PgStore {
         Ok(())
     }
 
-    pub(crate) async fn schedule_retry_fenced_impl(
+    pub(crate) async fn schedule_retry_fenced_inner(
         &self,
         retry: ScheduleRetryTransition,
         now: DateTime<Utc>,

@@ -358,6 +358,6 @@ impl ScheduleStore for PgStore {
         due: &DueSchedule,
         now: DateTime<Utc>,
     ) -> Result<FireOutcome, StoreError> {
-        self.fire_schedule_impl(due, now).await
+        self.fire_schedule_inner(due, now).await
     }
 }

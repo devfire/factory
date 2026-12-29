@@ -13,7 +13,7 @@ use crate::PgStore;
 use crate::db::{map_sqlx_err, push_event_tx};
 
 impl PgStore {
-    pub(crate) async fn record_attempt_spend_impl(
+    pub(crate) async fn record_attempt_spend_inner(
         &self,
         attempt_id: AttemptId,
         cost_usd: CostUsd,

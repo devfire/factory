@@ -6,7 +6,7 @@ use factory_core::error::StoreError;
 use factory_core::ports::{QueueStats, QueueStatsStore};
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{map_sqlx_err, run_status_values};
 
 #[async_trait]
 impl QueueStatsStore for PgStore {
@@ -23,9 +23,10 @@ impl QueueStatsStore for PgStore {
                  WHERE status = 'ready' \
                    AND (quarantined_until IS NULL OR quarantined_until <= $1) \
                    AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = t.run_id \
-                               AND r.status IN ('pending', 'running', 'waiting_approval'))",
+                               AND r.status = ANY($2))",
             )
             .bind(now)
+            .bind(run_status_values())
             .fetch_one(&self.pool)
             .await
             .map_err(map_sqlx_err)?;

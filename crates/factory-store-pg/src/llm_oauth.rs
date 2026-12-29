@@ -15,7 +15,7 @@ use crate::db::{map_sqlx_err, purge_expired_rows};
 use crate::llm_providers::parse_llm_kind;
 
 impl PgStore {
-    pub(crate) async fn create_llm_auth_request_impl(
+    pub(crate) async fn create_llm_auth_request_inner(
         &self,
         request: &NewLlmAuthRequest,
     ) -> Result<(), StoreError> {
@@ -46,7 +46,7 @@ impl PgStore {
     /// an owner/admin of the tenant — demotion inside the 10-minute window
     /// fails closed with the row consumed. Another user's or tenant's state
     /// matches nothing and stays.
-    pub(crate) async fn consume_llm_auth_request_impl(
+    pub(crate) async fn consume_llm_auth_request_inner(
         &self,
         auth: &AuthContext,
         state_sha256: &Sha256Hex,
@@ -100,7 +100,7 @@ impl PgStore {
         .transpose()
     }
 
-    pub(crate) async fn purge_expired_llm_auth_requests_impl(
+    pub(crate) async fn purge_expired_llm_auth_requests_inner(
         &self,
         now: DateTime<Utc>,
         limit: u32,

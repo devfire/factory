@@ -100,7 +100,7 @@ fn into_binding(row: &BindingRow) -> Result<LlmProviderBinding, StoreError> {
 }
 
 impl PgStore {
-    pub(crate) async fn list_workflow_bindings_impl(
+    pub(crate) async fn list_workflow_bindings_inner(
         &self,
         auth: &AuthContext,
         workflow_id: Uuid,
@@ -121,7 +121,7 @@ impl PgStore {
         rows.iter().map(into_binding).collect()
     }
 
-    pub(crate) async fn bind_workflow_llm_provider_impl(
+    pub(crate) async fn bind_workflow_llm_provider_inner(
         &self,
         auth: &AuthContext,
         workflow_id: Uuid,
@@ -225,7 +225,7 @@ impl PgStore {
         })
     }
 
-    pub(crate) async fn unbind_workflow_llm_provider_impl(
+    pub(crate) async fn unbind_workflow_llm_provider_inner(
         &self,
         auth: &AuthContext,
         workflow_id: Uuid,
@@ -261,7 +261,7 @@ impl PgStore {
         Ok(true)
     }
 
-    pub(crate) async fn replace_workflow_bindings_impl(
+    pub(crate) async fn replace_workflow_bindings_inner(
         &self,
         auth: &AuthContext,
         workflow_id: Uuid,
@@ -411,7 +411,7 @@ impl PgStore {
     /// to newly bound providers (issue #83). Tenant-scoped by construction;
     /// callers pass the claimed run's tenant. No caching — workers call
     /// this at every task start.
-    pub(crate) async fn load_execution_connections_impl(
+    pub(crate) async fn load_execution_connections_inner(
         &self,
         tenant_id: Uuid,
         workflow_id: Option<Uuid>,

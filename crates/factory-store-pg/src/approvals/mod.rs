@@ -19,7 +19,7 @@ use sqlx::{Postgres, Transaction};
 
 use crate::PgStore;
 use crate::db::{
-    fingerprint_json, insert_workflow_task_tx, map_sqlx_err, push_event_tx, run_idempotent_tx,
+    fingerprint_json, map_sqlx_err, push_event_tx, run_idempotent_tx,
 };
 use crate::identity_helpers::CAN_SIGN_IN;
 use crate::mapping::{ApprovalRow, TaskStateInputRow};
@@ -42,7 +42,7 @@ struct DecisionRequest<'a> {
 }
 
 impl PgStore {
-    pub(crate) async fn decide_approval_idempotent_impl(
+    pub(crate) async fn decide_approval_idempotent_inner(
         &self,
         auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
@@ -281,21 +281,11 @@ async fn schedule_ready_next_tx(
     input_json: serde_json::Value,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    let cnt: i32 = sqlx::query_scalar(
-        "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
-         WHERE run_id = $1 AND state_name = $2",
-    )
-    .bind(run_id.as_uuid())
-    .bind(next_state.as_str())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_sqlx_err)?;
-    insert_workflow_task_tx(
+    crate::transitions::insert_state_task_tx(
         tx,
         TaskId::new(),
         run_id,
         next_state,
-        cnt.saturating_add(1),
         TaskStatus::Ready,
         policy,
         input_revision_id,

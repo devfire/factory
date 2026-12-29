@@ -15,6 +15,12 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Non-terminal statuses as DB strings: the single source for every SQL
+    /// status list over `workflow_runs` (claim, sweep, dispatch, stats).
+    /// `RunStatus` carries payloads, so the list is spelled with the
+    /// [`Self::as_db_str`] strings instead of enum values.
+    pub const ACTIVE_DB_STR: [&'static str; 3] = ["pending", "running", "waiting_approval"];
+
     /// Terminal statuses that `FinishRun` may carry.
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
@@ -63,6 +69,18 @@ db_enum!(TaskStatus, kind = "task_status" {
     OutcomeUnknown => "outcome_unknown",
     Cancelled => "cancelled",
 });
+
+impl TaskStatus {
+    /// Non-terminal task statuses: the single source for every SQL status
+    /// list over `workflow_tasks` (wall-clock deadline enforcement).
+    pub const OPEN: [Self; 5] = [
+        Self::Blocked,
+        Self::Ready,
+        Self::Running,
+        Self::WaitingApproval,
+        Self::RetryScheduled,
+    ];
+}
 
 /// Whether a task can be safely re-executed if a worker crashes mid-attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
