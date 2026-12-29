@@ -11,6 +11,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::fakes::FakeForge;
 use factory_api::{ApiState, forge_connect};
+use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
+use factory_core::repository::RepositoryStore;
 use factory_core::identity::{NewSession, SessionKind};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -334,6 +336,7 @@ async fn refs_resolve_only_for_callers_who_may_run_the_repository(pool: PgPool) 
 
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn available_repositories_discover_and_pick(pool: PgPool) {
+    let store = common::pg_store(pool.clone());
     let state = state(pool).await;
     let app = common::build_router(state.clone());
     let alice = common::seeded_auth_for(&state, "111", "alice").await;
@@ -384,6 +387,44 @@ async fn available_repositories_discover_and_pick(pool: PgPool) {
     // Registered repos no longer appear as available.
     let (_, _, available) = request(&app, "GET", &uri, common::ALICE_TOKEN, None).await;
     assert_eq!(available["repositories"].as_array().unwrap().len(), 0);
+
+    // A second connection does not see the first connection's
+    // registrations: the repository stays available there and can be
+    // registered again under it.
+    let second = store
+        .insert_connection(
+            &alice,
+            "github.com",
+            &VerifiedInstallation {
+                installation_id: 43,
+                account_id: 8,
+                account_login: "acme".to_owned(),
+                account_type: ForgeAccountType::Organization,
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    let uri2 = format!(
+        "/v1/forge/connections/{}/available-repositories",
+        second.id.as_uuid()
+    );
+    let (status, _, available) = request(&app, "GET", &uri2, common::ALICE_TOKEN, None).await;
+    assert_eq!(status, StatusCode::OK, "{available}");
+    assert_eq!(available["repositories"].as_array().unwrap().len(), 1);
+    let (status, _, created) = request(
+        &app,
+        "POST",
+        "/v1/repositories/bulk",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "connection_id": second.id.as_uuid(),
+            "names": ["listed"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["results"][0]["outcome"], "registered");
 
     let (status, _, _) = bulk(serde_json::json!([])).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
