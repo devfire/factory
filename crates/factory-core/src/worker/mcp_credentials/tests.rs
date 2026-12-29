@@ -203,6 +203,7 @@ fn fixture(expiry: Option<DateTime<Utc>>, refresh: Option<&str>, mode: RefreshMo
             token_endpoint_auth_method: Some("none".into()),
             scopes_requested: None,
             scopes_granted: None,
+            authorization_response_iss_parameter_supported: None,
         }),
         oauth_scopes: None,
         oauth_client_profile: None,

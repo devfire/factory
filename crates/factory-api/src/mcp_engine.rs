@@ -281,6 +281,7 @@ mod tests {
             token_endpoint_auth_method: Some("none".to_owned()),
             scopes_requested: None,
             scopes_granted: None,
+            authorization_response_iss_parameter_supported: None,
         }
     }
 

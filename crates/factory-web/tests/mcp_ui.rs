@@ -383,6 +383,7 @@ impl McpOAuthEngine for FakeEngine {
             // send_scopes=false profile: scope must be omitted entirely.
             scopes_requested: None,
             scopes_granted: None,
+            authorization_response_iss_parameter_supported: None,
         };
         *self.seen_scope_meta.lock().unwrap() = Some(meta.clone());
         Ok(ResolvedMcpOAuth {
@@ -928,6 +929,27 @@ async fn callback_after_reconfiguration_or_demotion_persists_nothing() {
         assert_eq!(st, expected);
         assert!(s.fake.stored.lock().unwrap().is_none());
     }
+    // A callback whose iss differs from the recorded issuer is refused (#309).
+    let (st, _, body) = req(
+        &router,
+        "POST",
+        &uri,
+        Some(session.clone()),
+        Some(format!("csrf_token={}", csrf())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let state = state_param(&body);
+    let (st, _, _) = req(
+        &router,
+        "GET",
+        &format!("/auth/mcp/callback?code=abc&state={state}&iss=https://attacker.example"),
+        Some(session.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(s.fake.stored.lock().unwrap().is_none());
 }
 
 fn web_state(s: &Setup) -> WebState {

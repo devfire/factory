@@ -514,7 +514,6 @@ async fn github_profile_short_circuit_and_exchange_200_error() {
     let endpoint = url::Url::parse(&format!("{}/mcp", server.uri())).unwrap();
     let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
         &test_client(&server),
-        &registry,
         &endpoint,
         Some(profile),
         None,
@@ -578,11 +577,7 @@ async fn discovery_prm_as_metadata_and_strict_profile_binding() {
     let client = test_client(&server);
     let endpoint = url::Url::parse(&format!("{base}/mcp")).unwrap();
     let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
-        &client,
-        &OperatorOAuthClientRegistry::empty(),
-        &endpoint,
-        None,
-        None,
+        &client, &endpoint, None, None,
     )
     .await
     .unwrap();
@@ -598,7 +593,6 @@ async fn discovery_prm_as_metadata_and_strict_profile_binding() {
     }]).to_string()).unwrap();
     let err = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
         &client,
-        &registry,
         &endpoint,
         registry.by_profile("github"),
         None,
@@ -606,6 +600,53 @@ async fn discovery_prm_as_metadata_and_strict_profile_binding() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("not advertised"), "{err}");
+}
+
+#[tokio::test]
+async fn prm_does_not_select_operator_profile() {
+    // Issue #309: a server's own PRM must not grant an operator profile. The
+    // registry knows a profile whose issuer the PRM advertises, but without an
+    // explicit admin selection the plan must come from discovery alone.
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "www-authenticate",
+            format!("Bearer resource_metadata=\"{base}/prm\""),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/prm"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"resource": format!("{base}/mcp"), "authorization_servers":[format!("{base}/as")]})))
+        .mount(&server).await;
+    Mock::given(method("GET")).and(path("/.well-known/oauth-authorization-server/as"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"issuer": format!("{base}/as"), "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token"), "code_challenge_methods_supported":["S256"], "authorization_response_iss_parameter_supported": true})))
+        .mount(&server).await;
+    let registry = OperatorOAuthClientRegistry::parse(&serde_json::json!([{
+        "profile":"github","issuer": format!("{base}/as"),
+        "authorization_endpoint":"https://auth.example/authorize",
+        "token_endpoint":"https://auth.example/token",
+        "client_id":"cid","client_secret":"shh","token_endpoint_auth_method":"client_secret_post"
+    }]).to_string()).unwrap();
+    assert!(registry.by_profile("github").is_some());
+    let endpoint = url::Url::parse(&format!("{base}/mcp")).unwrap();
+    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
+        &test_client(&server),
+        &endpoint,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.authorization_endpoint, format!("{base}/authorize"));
+    assert_eq!(plan.token_endpoint, format!("{base}/token"));
+    assert_eq!(plan.operator_profile, None);
+    assert_eq!(plan.client_id, None);
+    assert_eq!(
+        plan.authorization_response_iss_parameter_supported,
+        Some(true)
+    );
 }
 
 #[expect(
@@ -654,7 +695,6 @@ async fn discovery_survives_endless_probe_body_and_html_metadata() {
     );
     let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
         &client,
-        &OperatorOAuthClientRegistry::empty(),
         &url::Url::parse(&format!("{base}/mcp")).unwrap(),
         None,
         None,
