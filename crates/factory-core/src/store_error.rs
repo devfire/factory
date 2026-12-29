@@ -180,6 +180,30 @@ area_error!(
         RepositoryNotFound(RepositoryId),
         #[error("{reason}")]
         InvalidRepositoryRequest { reason: String },
+        #[error("LLM provider connection {0} not found")]
+        LlmProviderNotFound(Uuid),
+        #[error("LLM provider conflict: {reason}")]
+        LlmProviderConflict { reason: String },
+        #[error("MCP server {0} not found")]
+        McpServerNotFound(Uuid),
+        #[error("MCP server name `{name}` already exists")]
+        McpServerNameConflict { name: String },
+        #[error("invalid MCP server: {reason}")]
+        InvalidMcpServer { reason: String },
+        #[error("MCP server {0} is not connected")]
+        McpServerNotConnected(Uuid),
+        #[error("MCP server {0} was reconfigured while its login was in progress")]
+        McpServerConfigChanged(Uuid),
+        #[error("MCP server {0} is not bound to this workflow")]
+        McpServerNotBound(Uuid),
+        #[error("MCP tool `{tool}` is outside the workflow binding ceiling")]
+        McpToolOutsideBindingCeiling { tool: String },
+        #[error("skill {0} not found")]
+        SkillNotFound(SkillId),
+        #[error("skill name `{name}` already exists")]
+        SkillNameConflict { name: String },
+        #[error("invalid skill: {reason}")]
+        InvalidSkill { reason: String },
     }
 );
 
@@ -458,6 +482,18 @@ impl_store_from!(RunStoreError, {
     RunStoreError::WorkflowNameMismatch { workflow_id, expected, actual } => Self::WorkflowNameMismatch { workflow_id, expected, actual },
     RunStoreError::RepositoryNotFound(inner) => Self::RepositoryNotFound(inner),
     RunStoreError::InvalidRepositoryRequest { reason } => Self::InvalidRepositoryRequest { reason },
+    RunStoreError::LlmProviderNotFound(inner) => Self::LlmProviderNotFound(inner),
+    RunStoreError::LlmProviderConflict { reason } => Self::LlmProviderConflict { reason },
+    RunStoreError::McpServerNotFound(inner) => Self::McpServerNotFound(inner),
+    RunStoreError::McpServerNameConflict { name } => Self::McpServerNameConflict { name },
+    RunStoreError::InvalidMcpServer { reason } => Self::InvalidMcpServer { reason },
+    RunStoreError::McpServerNotConnected(inner) => Self::McpServerNotConnected(inner),
+    RunStoreError::McpServerConfigChanged(inner) => Self::McpServerConfigChanged(inner),
+    RunStoreError::McpServerNotBound(inner) => Self::McpServerNotBound(inner),
+    RunStoreError::McpToolOutsideBindingCeiling { tool } => Self::McpToolOutsideBindingCeiling { tool },
+    RunStoreError::SkillNotFound(inner) => Self::SkillNotFound(inner),
+    RunStoreError::SkillNameConflict { name } => Self::SkillNameConflict { name },
+    RunStoreError::InvalidSkill { reason } => Self::InvalidSkill { reason },
 });
 
 impl_store_from!(LlmProviderStoreError, {
@@ -515,7 +551,28 @@ impl From<RunStoreError> for IntakeStoreError {
             RunStoreError::StaleLease { task_id, expected } => {
                 Self::StaleLease { task_id, expected }
             }
-            other @ (RunStoreError::RunNotFound(_) | RunStoreError::TaskNotFound(_) | RunStoreError::ApprovalNotFound(_) | RunStoreError::ArtifactNotFound(_) | RunStoreError::WorkflowRevisionNotFound { .. } | RunStoreError::WorkflowNameConflict { .. } | RunStoreError::WorkflowRevisionConflict { .. } | RunStoreError::WorkflowNameMismatch { .. } | RunStoreError::RepositoryNotFound(_) | RunStoreError::InvalidRepositoryRequest { .. }) => Self::InvalidIntakeRequest {
+            other @ (RunStoreError::RunNotFound(_)
+            | RunStoreError::TaskNotFound(_)
+            | RunStoreError::ApprovalNotFound(_)
+            | RunStoreError::ArtifactNotFound(_)
+            | RunStoreError::WorkflowRevisionNotFound { .. }
+            | RunStoreError::WorkflowNameConflict { .. }
+            | RunStoreError::WorkflowRevisionConflict { .. }
+            | RunStoreError::WorkflowNameMismatch { .. }
+            | RunStoreError::RepositoryNotFound(_)
+            | RunStoreError::InvalidRepositoryRequest { .. }
+            | RunStoreError::LlmProviderNotFound(_)
+            | RunStoreError::LlmProviderConflict { .. }
+            | RunStoreError::McpServerNotFound(_)
+            | RunStoreError::McpServerNameConflict { .. }
+            | RunStoreError::InvalidMcpServer { .. }
+            | RunStoreError::McpServerNotConnected(_)
+            | RunStoreError::McpServerConfigChanged(_)
+            | RunStoreError::McpServerNotBound(_)
+            | RunStoreError::McpToolOutsideBindingCeiling { .. }
+            | RunStoreError::SkillNotFound(_)
+            | RunStoreError::SkillNameConflict { .. }
+            | RunStoreError::InvalidSkill { .. }) => Self::InvalidIntakeRequest {
                 reason: other.to_string(),
             },
         }
@@ -591,7 +648,29 @@ impl From<RunStoreError> for LlmProviderStoreError {
             RunStoreError::StaleLease { task_id, expected } => {
                 Self::StaleLease { task_id, expected }
             }
-            other @ (RunStoreError::RunNotFound(_) | RunStoreError::TaskNotFound(_) | RunStoreError::ApprovalNotFound(_) | RunStoreError::ArtifactNotFound(_) | RunStoreError::WorkflowRevisionNotFound { .. } | RunStoreError::WorkflowNameConflict { .. } | RunStoreError::WorkflowRevisionConflict { .. } | RunStoreError::WorkflowArchived(_) | RunStoreError::WorkflowNameMismatch { .. } | RunStoreError::RepositoryNotFound(_) | RunStoreError::InvalidRepositoryRequest { .. }) => Self::InvalidData {
+            other @ (RunStoreError::RunNotFound(_)
+            | RunStoreError::TaskNotFound(_)
+            | RunStoreError::ApprovalNotFound(_)
+            | RunStoreError::ArtifactNotFound(_)
+            | RunStoreError::WorkflowRevisionNotFound { .. }
+            | RunStoreError::WorkflowNameConflict { .. }
+            | RunStoreError::WorkflowRevisionConflict { .. }
+            | RunStoreError::WorkflowArchived(_)
+            | RunStoreError::WorkflowNameMismatch { .. }
+            | RunStoreError::RepositoryNotFound(_)
+            | RunStoreError::InvalidRepositoryRequest { .. }
+            | RunStoreError::LlmProviderNotFound(_)
+            | RunStoreError::LlmProviderConflict { .. }
+            | RunStoreError::McpServerNotFound(_)
+            | RunStoreError::McpServerNameConflict { .. }
+            | RunStoreError::InvalidMcpServer { .. }
+            | RunStoreError::McpServerNotConnected(_)
+            | RunStoreError::McpServerConfigChanged(_)
+            | RunStoreError::McpServerNotBound(_)
+            | RunStoreError::McpToolOutsideBindingCeiling { .. }
+            | RunStoreError::SkillNotFound(_)
+            | RunStoreError::SkillNameConflict { .. }
+            | RunStoreError::InvalidSkill { .. }) => Self::InvalidData {
                 message: other.to_string(),
             },
         }
@@ -665,7 +744,29 @@ impl From<RunStoreError> for McpStoreError {
             RunStoreError::StaleLease { task_id, expected } => {
                 Self::StaleLease { task_id, expected }
             }
-            other @ (RunStoreError::RunNotFound(_) | RunStoreError::TaskNotFound(_) | RunStoreError::ApprovalNotFound(_) | RunStoreError::ArtifactNotFound(_) | RunStoreError::WorkflowRevisionNotFound { .. } | RunStoreError::WorkflowNameConflict { .. } | RunStoreError::WorkflowRevisionConflict { .. } | RunStoreError::WorkflowArchived(_) | RunStoreError::WorkflowNameMismatch { .. } | RunStoreError::RepositoryNotFound(_) | RunStoreError::InvalidRepositoryRequest { .. }) => Self::InvalidData {
+            other @ (RunStoreError::RunNotFound(_)
+            | RunStoreError::TaskNotFound(_)
+            | RunStoreError::ApprovalNotFound(_)
+            | RunStoreError::ArtifactNotFound(_)
+            | RunStoreError::WorkflowRevisionNotFound { .. }
+            | RunStoreError::WorkflowNameConflict { .. }
+            | RunStoreError::WorkflowRevisionConflict { .. }
+            | RunStoreError::WorkflowArchived(_)
+            | RunStoreError::WorkflowNameMismatch { .. }
+            | RunStoreError::RepositoryNotFound(_)
+            | RunStoreError::InvalidRepositoryRequest { .. }
+            | RunStoreError::LlmProviderNotFound(_)
+            | RunStoreError::LlmProviderConflict { .. }
+            | RunStoreError::McpServerNotFound(_)
+            | RunStoreError::McpServerNameConflict { .. }
+            | RunStoreError::InvalidMcpServer { .. }
+            | RunStoreError::McpServerNotConnected(_)
+            | RunStoreError::McpServerConfigChanged(_)
+            | RunStoreError::McpServerNotBound(_)
+            | RunStoreError::McpToolOutsideBindingCeiling { .. }
+            | RunStoreError::SkillNotFound(_)
+            | RunStoreError::SkillNameConflict { .. }
+            | RunStoreError::InvalidSkill { .. }) => Self::InvalidData {
                 message: other.to_string(),
             },
         }

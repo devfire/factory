@@ -67,6 +67,20 @@ pub(crate) fn into_run_store_error(err: StoreError) -> RunStoreError {
         },
         StoreError::WorkflowArchived(inner) => RunStoreError::WorkflowArchived(inner),
         StoreError::RepositoryNotFound(inner) => RunStoreError::RepositoryNotFound(inner),
+        StoreError::LlmProviderNotFound(inner) => RunStoreError::LlmProviderNotFound(inner),
+        StoreError::LlmProviderConflict { reason } => RunStoreError::LlmProviderConflict { reason },
+        StoreError::McpServerNotFound(inner) => RunStoreError::McpServerNotFound(inner),
+        StoreError::McpServerNameConflict { name } => RunStoreError::McpServerNameConflict { name },
+        StoreError::InvalidMcpServer { reason } => RunStoreError::InvalidMcpServer { reason },
+        StoreError::McpServerNotConnected(inner) => RunStoreError::McpServerNotConnected(inner),
+        StoreError::McpServerConfigChanged(inner) => RunStoreError::McpServerConfigChanged(inner),
+        StoreError::McpServerNotBound(inner) => RunStoreError::McpServerNotBound(inner),
+        StoreError::McpToolOutsideBindingCeiling { tool } => {
+            RunStoreError::McpToolOutsideBindingCeiling { tool }
+        }
+        StoreError::SkillNotFound(inner) => RunStoreError::SkillNotFound(inner),
+        StoreError::SkillNameConflict { name } => RunStoreError::SkillNameConflict { name },
+        StoreError::InvalidSkill { reason } => RunStoreError::InvalidSkill { reason },
         StoreError::InvalidRepositoryRequest { reason } => {
             RunStoreError::InvalidRepositoryRequest { reason }
         }
@@ -90,19 +104,7 @@ pub(crate) fn into_run_store_error(err: StoreError) -> RunStoreError {
         | StoreError::IntakeRuleConflict { .. }
         | StoreError::ScheduleNotFound(_)
         | StoreError::ScheduleConflict { .. }
-        | StoreError::InvalidIntakeRequest { .. }
-        | StoreError::LlmProviderNotFound(_)
-        | StoreError::LlmProviderConflict { .. }
-        | StoreError::SkillNotFound(_)
-        | StoreError::SkillNameConflict { .. }
-        | StoreError::InvalidSkill { .. }
-        | StoreError::McpServerNotFound(_)
-        | StoreError::McpServerNameConflict { .. }
-        | StoreError::InvalidMcpServer { .. }
-        | StoreError::McpServerNotConnected(_)
-        | StoreError::McpServerConfigChanged(_)
-        | StoreError::McpServerNotBound(_)
-        | StoreError::McpToolOutsideBindingCeiling { .. }) => RunStoreError::InvalidData {
+        | StoreError::InvalidIntakeRequest { .. }) => RunStoreError::InvalidData {
             message: other.to_string(),
         },
     }
