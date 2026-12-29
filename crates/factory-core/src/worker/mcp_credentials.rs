@@ -29,7 +29,9 @@ mod refresh;
 
 const REFRESH_WINDOW_SECS: i64 = 60;
 const LEASE_TTL_SECS: i64 = 30;
-const CONTENDER_WAIT: Duration = Duration::from_secs(5);
+/// Grace added past the refresh-lease expiry before a contender gives up, so
+/// its next attempt is guaranteed to start after the lease can be re-claimed.
+const LEASE_EXPIRY_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) struct McpExecutionDeps {
     store: Arc<dyn McpExecutionStore>,
@@ -260,7 +262,11 @@ fn build_refresh_request(
 }
 
 /// Unified contender/fenced-out path: re-read, re-verify, use fresh token if
-/// present, else jittered bounded wait (<=5s), then retryable failure.
+/// present, else wait out the refresh lease. The wait budget is the lease
+/// expiry (from `refresh_lease_until`, falling back to the lease TTL) plus a
+/// grace, so a step whose lease holder crashed does not burn all its retries
+/// before the lease expires --- its next attempt can re-claim the lease.
+/// Only after that budget is a retryable failure returned.
 async fn contender_wait(
     deps: &McpExecutionDeps,
     tenant_id: Uuid,
@@ -271,6 +277,9 @@ async fn contender_wait(
 ) -> Result<McpServerGrantOffer, HarnessError> {
     let started = tokio::time::Instant::now();
     let mut tick: u64 = 0;
+    // Derive the budget from the re-read row's lease expiry when present;
+    // every iteration so a renewed lease extends the wait.
+    let mut budget = Duration::from_secs(LEASE_TTL_SECS.unsigned_abs()) + LEASE_EXPIRY_GRACE;
     loop {
         let row = deps
             .store
@@ -284,7 +293,15 @@ async fn contender_wait(
             warn_ttl(&row, now, step_timeout);
             return Ok(offer(&row, allowed, Some(bundle.access_token)));
         }
-        if started.elapsed() >= CONTENDER_WAIT {
+        if let Some(lease_until) = row.refresh_lease_until
+            && lease_until > now
+        {
+            let remaining = lease_until.signed_duration_since(now);
+            if let Ok(remaining) = remaining.to_std() {
+                budget = remaining + LEASE_EXPIRY_GRACE;
+            }
+        }
+        if started.elapsed() >= budget {
             return Err(retryable(format!(
                 "MCP server `{}` token still expiring after contender wait; another worker may be refreshing",
                 snap.name
