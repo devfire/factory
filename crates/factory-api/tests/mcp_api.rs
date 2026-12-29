@@ -603,6 +603,59 @@ async fn discovery_prm_as_metadata_and_strict_profile_binding() {
 }
 
 #[tokio::test]
+async fn discovery_omits_scope_when_only_as_lists_scopes() {
+    // Issue #307.5: AS scopes_supported must not become the requested scope.
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "www-authenticate",
+            format!("Bearer resource_metadata=\"{base}/prm\""),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/prm"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"resource": format!("{base}/mcp"), "authorization_servers":[format!("{base}/as")]})))
+        .mount(&server).await;
+    Mock::given(method("GET")).and(path("/.well-known/oauth-authorization-server/as"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"issuer": format!("{base}/as"), "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token"), "code_challenge_methods_supported":["S256"], "scopes_supported":["openid","admin:write"]})))
+        .mount(&server).await;
+    let client = test_client(&server);
+    let endpoint = url::Url::parse(&format!("{base}/mcp")).unwrap();
+    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
+        &client, &endpoint, None, None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.scopes, None);
+}
+
+#[tokio::test]
+async fn discovery_accepts_root_prm_naming_origin() {
+    // Issue #307.3: RFC 9728 root document names the origin, not the
+    // full endpoint path; it must be accepted for a path endpoint.
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"resource": base, "authorization_servers":[format!("{base}/as")]})))
+        .mount(&server).await;
+    Mock::given(method("GET")).and(path("/.well-known/oauth-authorization-server/as"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"issuer": format!("{base}/as"), "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token"), "code_challenge_methods_supported":["S256"]})))
+        .mount(&server).await;
+    let endpoint = url::Url::parse(&format!("{base}/mcp")).unwrap();
+    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
+        &test_client(&server), &endpoint, None, None,
+    ).await.unwrap();
+    assert_eq!(plan.resource, base);
+}
+
+#[tokio::test]
 async fn discovery_tries_appended_oidc_url_for_path_issuer() {
     // Issue #307.2: an issuer with a path must also be tried appended
     // (`<issuer>/.well-known/openid-configuration`), per OIDC Discovery 1.0.

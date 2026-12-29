@@ -318,7 +318,16 @@ pub(crate) fn parse_token_response(
         }
     };
     if let Some(err) = wire.error.as_deref().filter(|e| !e.is_empty()) {
-        let reason = wire.error_description.as_deref().unwrap_or(err);
+        // #307.9: error_description is remote-controlled and later stored
+        // in PostgreSQL TEXT: strip controls (NUL would reject the UPDATE
+        // and make a permanent rejection retryable) and bound its length.
+        let reason_raw = wire.error_description.as_deref().unwrap_or(err);
+        let reason_sanitized: String = reason_raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let reason = reason_sanitized.as_str();
         // 200-body errors (GitHub) and 400/401 are rejections; invalid_grant always rejected.
         if status.is_success()
             || err == "invalid_grant"

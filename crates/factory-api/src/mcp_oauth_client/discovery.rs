@@ -40,8 +40,6 @@ struct AsMetadata {
     registration_endpoint: Option<String>,
     #[serde(default)]
     code_challenge_methods_supported: Option<Vec<String>>,
-    #[serde(default)]
-    scopes_supported: Option<Vec<String>>,
     /// RFC 9207: whether the AS returns an iss parameter on the callback.
     #[serde(default)]
     authorization_response_iss_parameter_supported: Option<bool>,
@@ -110,8 +108,9 @@ async fn fetch_prm(
     let mut root = endpoint.clone();
     root.set_path("/.well-known/oauth-protected-resource");
     root.set_query(None);
-    if !candidates.contains(&root) {
-        candidates.push(root);
+    let is_root_candidate = !candidates.contains(&root);
+    if is_root_candidate {
+        candidates.push(root.clone());
     }
 
     let mut invalid = None;
@@ -124,10 +123,13 @@ async fn fetch_prm(
                 continue;
             }
         };
-        // RFC 9728 §3.3: resource must identify this endpoint.
+        // RFC 9728 §3.3: resource must identify this endpoint. The root
+        // document names the origin, which is a prefix of the endpoint.
         let want = endpoint.as_str().trim_end_matches('/');
         let got = prm.resource.trim_end_matches('/');
-        if got != want {
+        let origin = endpoint.origin().ascii_serialization();
+        let is_root = url == root;
+        if got != want && !(is_root && got == origin.trim_end_matches('/')) {
             return Err(McpOAuthError::Discovery(format!(
                 "protected resource metadata resource `{}` does not match endpoint `{endpoint}`",
                 prm.resource
@@ -295,7 +297,9 @@ pub(crate) async fn resolve_plan_inner(
     };
 
     let meta = fetch_as_metadata(client, &issuer).await?;
-    let scope_source = prm_scopes.clone().or(meta.scopes_supported.clone());
+    // #307.5: only the resource (PRM) scopes; AS scopes_supported describes
+    // everything the provider offers any client, not this resource.
+    let scope_source = prm_scopes.clone();
     let scopes = resolve_oauth_scopes(profile, server_scopes, scope_source.as_deref())
         .map_err(|e| McpOAuthError::Discovery(e.to_string()))?;
     Ok(McpOAuthPlan {

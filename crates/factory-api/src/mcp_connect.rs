@@ -20,7 +20,8 @@ use crate::ApiState;
 use crate::auth::hash_session_token;
 use crate::dto::OAuthAuthorizationResponse;
 use crate::error::ApiError;
-use crate::mcp_engine::{McpOAuth, ResolvedMcpOAuth};
+use crate::mcp_engine::{McpEngineError, McpOAuth, ResolvedMcpOAuth};
+use crate::mcp_oauth_client::McpOAuthError;
 use crate::pkce::Pkce;
 
 const CONNECT_TTL_SECS: i64 = 600;
@@ -40,7 +41,7 @@ fn callback_url(origin: &Url) -> Result<Url, ApiError> {
         .map_err(|_| ApiError::bad_request("cannot determine the callback URL"))
 }
 
-fn bad_gateway(detail: &str) -> ApiError {
+fn bad_gateway(detail: impl Into<String>) -> ApiError {
     ApiError::new(
         http::StatusCode::BAD_GATEWAY,
         "urn:factory:error:bad-gateway",
@@ -85,7 +86,7 @@ pub async fn start(
         .await
         .map_err(|err| {
             tracing::warn!(error = %err, "mcp oauth discovery failed");
-            bad_gateway("MCP OAuth discovery failed")
+            bad_gateway(format!("MCP OAuth discovery failed: {err}"))
         })?;
     let pkce = Pkce::generate();
     let authorize_url = authorize_url(&resolved, &callback, &pkce)
@@ -193,7 +194,11 @@ pub async fn complete(
         .await
         .map_err(|err| {
             tracing::warn!(error = %err, "mcp oauth exchange failed");
-            ApiError::unauthorized("MCP OAuth login failed")
+            if matches!(&err, McpEngineError::OAuth(McpOAuthError::Transient(_))) {
+                bad_gateway(format!("MCP OAuth login failed: {err}"))
+            } else {
+                ApiError::unauthorized(format!("MCP OAuth login failed: {err}"))
+            }
         })?;
     let has_refresh_token = exchanged.refresh_token.is_some();
     let bundle = McpOAuthSecretBundle {

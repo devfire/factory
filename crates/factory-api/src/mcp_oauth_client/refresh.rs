@@ -124,6 +124,18 @@ mod tests {
         assert_eq!(tok.expires_in, None);
     }
 
+    #[test]
+    fn token_error_description_is_bounded_and_control_free() {
+        // #307.9: remote error text is stored in PostgreSQL; NUL would
+        // reject the UPDATE and unbounded text bloats the column.
+        let long = "x".repeat(1000);
+        let body = serde_json::json!({"error": "invalid_grant", "error_description": format!("bad\u{0}token {long}")});
+        let Err(err) = parse_token_response(reqwest::StatusCode::BAD_REQUEST, body.to_string().as_bytes()) else { panic!("expected rejection") };
+        let reason = match err { TokenCallError::Rejected(r) => r, TokenCallError::Transient(_) => panic!("expected Rejected") };
+        assert!(!reason.chars().any(char::is_control), "{reason}");
+        assert!(reason.len() <= 220, "{}", reason.len());
+    }
+
     #[tokio::test]
     async fn client_secret_post_sends_grant_fields_with_the_secret() {
         let server = MockServer::start().await;
