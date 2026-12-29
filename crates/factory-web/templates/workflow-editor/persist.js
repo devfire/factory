@@ -12,7 +12,7 @@
     || Object.entries(saved.nodes).some(([n, p]) => { const q = S.layout.nodes[n]; return q && (q.x !== p.x || q.y !== p.y); });
   // A new workflow, or an older revision being restored, is publishable as is.
   const isBlank = () => !S.yaml.trim() && !Object.keys(S.def.states || {}).length;
-  const canSave = () => !init.archived && !isBlank() && (!isEdit || init.editingRevision !== init.latestRevision || isDirty());
+  const canSave = () => !S.saving && !init.archived && !isBlank() && (!isEdit || init.editingRevision !== init.latestRevision || isDirty());
   const snap = () => ({ def: clone(S.def), layout: clone(S.layout), yaml: S.yaml, visualDirty: S.visualDirty, yamlDirty: S.yamlDirty, yamlPending: S.yamlPending });
   // Each older revision opened for editing has its own draft. The latest one is
   // not numbered, so its draft still turns up (as a conflict) after a publish.
@@ -71,13 +71,13 @@
 
   const syncUndo = () => { $('btnUndo').disabled = !S.undo.length; $('btnRedo').disabled = !S.redo.length; };
   const push = () => { S.undo.push(snap()); if (S.undo.length > 50) S.undo.shift(); S.redo = []; syncUndo(); };
-  const markVisual = fn => { if (S.yamlPending) return; push(); fn(); S.visualDirty = true; S.regenNotice = true; S.idemKey = null; saveDraft(); render(); };
-  const markLayout = fn => { if (S.yamlPending) return; push(); fn(); S.layoutDirty = true; S.idemKey = null; saveDraft(); renderCanvas(); renderBanners(); };
+  const markVisual = fn => { if (S.yamlPending || S.saving) return; push(); fn(); S.visualDirty = true; S.regenNotice = true; S.idemKey = null; saveDraft(); render(); };
+  const markLayout = fn => { if (S.yamlPending || S.saving) return; push(); fn(); S.layoutDirty = true; S.idemKey = null; saveDraft(); renderCanvas(); renderBanners(); };
 
   async function saveWorkflow() {
     if (!canSave()) return;
-    S.saving = true; S.pendingSave = false;
-    try { await submitWorkflow(); } finally { S.saving = false; }
+    S.saving = true; S.pendingSave = false; renderBanners(); // inert while saving
+    try { await submitWorkflow(); } finally { S.saving = false; renderBanners(); }
   }
 
   async function submitWorkflow() {
@@ -95,9 +95,15 @@
     const d = await res.json().catch(() => ({}));
     if (res.status === 409) { S.conflict = d.detail || 'Conflict saving workflow.'; renderBanners(); return; }
     if (!res.ok) { S.validErr = d.detail || `Save failed (${res.status})`; renderBanners(); return; }
-    S.visualDirty = S.layoutDirty = S.yamlDirty = false; S.idemKey = null; saved = sent; saveDraft();
+    // Edits made while the save was in flight are not in `sent`; keep them
+    // dirty (and stay on the page) instead of silently discarding them (#330 §5).
+    const unchanged = canon(content()) === canon(sent);
+    if (unchanged) { S.visualDirty = S.layoutDirty = S.yamlDirty = false; S.idemKey = null; }
+    saved = sent; saveDraft();
     const id = isEdit ? init.workflowId : d.workflow?.id;
-    if (id) location.assign(`/ui/workflows/${id}`); else { S.statusMsg = 'Saved.'; renderBanners(); }
+    if (id && unchanged) location.assign(`/ui/workflows/${id}`);
+    else if (id) { S.statusMsg = 'Saved, but newer edits are still unsaved.'; renderBanners(); }
+    else { S.statusMsg = 'Saved.'; renderBanners(); }
   }
 
   async function refreshCsrf(retry) {

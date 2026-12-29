@@ -36,7 +36,7 @@ const layout = main => `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-
 </body></html>`;
 
 const indexPage = runs => layout(`${liveIndicator}
-<div id="workflow">${pipeline(runs[0])}</div>
+<div id="workflow">${runs[0] ? pipeline(runs[0]) : ''}</div>
 <input type="search" id="searchInput">
 <table><tbody id="runsTableBody">${runs.map((item, index) => `
   <tr data-run-id="${item.id}" data-status="${item.status_class}"${index ? '' : ' class="is-selected"'}>
@@ -54,7 +54,7 @@ const runPage = item => layout(`<div id="workflow">${pipeline(item)}</div>
 <section id="details" data-run-id="${item.id}">
   <div class="detail-header">${liveIndicator}</div>
   <nav class="detail-tabs"><a class="detail-tab" href="#plan">Plan</a><a class="detail-tab" href="#output">Live output</a></nav>
-  <div class="detail-body"><section id="plan">Plan</section><section id="output">
+  <div class="detail-body"><section id="plan">Plan<details class="step-section"><summary>Output</summary><p>preview</p></details></section><section id="approval"><form><input name="comment" aria-label="Comment"></form></section><section id="output">
     <p data-output-error hidden>Live output is unavailable. <button type="button" data-output-retry>Retry</button></p>
     <pre data-run-output></pre>
   </section></div>

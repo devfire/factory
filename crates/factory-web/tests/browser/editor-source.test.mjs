@@ -189,3 +189,13 @@ test('#169: Download saves the current graph, even while it is invalid', async t
   assert.equal(await page.evaluate('window.savedAs'), 'demo.yaml');
   assert.match(await page.evaluate('window.saved'), /State1/);
 });
+
+test('#330 §4 typing in the YAML view cannot discard visual edits being converted', async t => {
+  const { page } = await open(t);
+  // Both clicks in one evaluate, so the conversion timer cannot fire between them.
+  await page.evaluate(`window.seenReadOnly = (() => { ${click('btnAdd')}; ${mode('yaml')}; return document.getElementById('wfeYaml').readOnly; })()`);
+  assert.equal(await page.evaluate('window.seenReadOnly'), true);
+  await page.waitFor(`${yaml}.includes('State1')`);
+  assert.equal(await page.evaluate("document.getElementById('wfeYaml').readOnly"), false);
+  assert.match(await page.evaluate(yaml), /State1/);
+});

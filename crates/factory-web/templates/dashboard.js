@@ -243,6 +243,49 @@
     return saved;
   }
 
+  // A live swap replaces DOM nodes, which drops keyboard focus, the caret
+  // and the open state of <details> (#330 §1). Record both before the swap
+  // so the fresh nodes can be found and restored afterwards.
+  function detailsKey(node) {
+    const panel = node.closest('.step-panel');
+    const summary = node.querySelector('summary')?.textContent.trim().replace(/\s+/g, ' ') || '';
+    return `${panel?.dataset.step ?? ''}::${summary}`;
+  }
+  function captureSwapState(roots) {
+    const open = new Set();
+    for (const root of roots) if (root) for (const node of root.querySelectorAll('details[open]')) open.add(detailsKey(node));
+    const active = document.activeElement;
+    let focus = null;
+    if (active && roots.some(root => root?.contains(active))) {
+      focus = {
+        id: active.id || null, name: active.name || null, href: active.getAttribute?.('href') || null,
+        details: active.closest?.('details') ? detailsKey(active.closest('details')) : null,
+        summary: active.tagName === 'SUMMARY',
+        start: active.selectionStart ?? null, end: active.selectionEnd ?? null,
+      };
+    }
+    return { open, focus };
+  }
+  function restoreSwapState(roots, state) {
+    if (!state) return;
+    for (const root of roots) if (root) for (const node of root.querySelectorAll('details')) {
+      if (state.open.has(detailsKey(node))) node.open = true;
+    }
+    const { focus } = state;
+    if (!focus) return;
+    const find = sel => roots.filter(Boolean).map(root => root.querySelector(sel)).find(Boolean);
+    let el = focus.id ? find(`#${CSS.escape(focus.id)}`) : null;
+    if (!el && focus.name) el = find(`[name="${CSS.escape(focus.name)}"]`);
+    if (!el && focus.href) el = find(`[href="${CSS.escape(focus.href)}"]`);
+    if (!el && focus.details) {
+      const node = roots.filter(Boolean).flatMap(root => [...root.querySelectorAll('details')]).find(n => detailsKey(n) === focus.details);
+      el = focus.summary ? node?.querySelector('summary') : node;
+    }
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (focus.start != null && 'setSelectionRange' in el) { try { el.setSelectionRange(focus.start, focus.end); } catch { /* not a text control */ } }
+  }
+
   // Position every wheel (latest event centered, or the scroll position the
   // user had before a live swap replaced the DOM) and hook its paint loop.
   function enhanceWheels(root, saved = null) {
@@ -783,7 +826,10 @@
     const isStandalone = Boolean(standaloneDetails && standaloneDetails.dataset.runId === runId);
     const inPipeline = workflow?.querySelector('[data-line]')?.dataset.line === runId;
     const target = inDrawer ? drawer : isStandalone ? standaloneDetails : null;
-    if (!target && !inPipeline) return;
+    // On the index the pipeline can be empty or show another run; a refresh
+    // for the chosen run still loads into it (#330 §9).
+    const loadPipeline = inPipeline || isStandalone || (!target && Boolean(workflow));
+    if (!target && !loadPipeline) return;
 
     // Preserve in-progress approval comment, active tab, and scroll across
     // the swap; the refetched page knows nothing of them. A comment belongs
@@ -798,7 +844,11 @@
     const scrollTop = body?.scrollTop ?? 0;
     const winY = window.scrollY;
 
-    if (inPipeline || isStandalone) workflow.replaceChildren(newLine);
+    const swapState = captureSwapState([workflow, target]);
+    // Nothing changed: swapping would only drop focus and section state.
+    if (target && target.innerHTML === newDetails.innerHTML &&
+      (!inPipeline || workflow.querySelector('[data-line]')?.outerHTML === newLine.outerHTML)) return;
+    if (loadPipeline) workflow.replaceChildren(newLine);
     if (target) {
       if (inDrawer) newDetails.querySelector('#liveStatus')?.remove();
       target.replaceChildren(...newDetails.children);
@@ -810,7 +860,8 @@
       if (isStandalone) window.scrollTo(0, winY);
     }
 
-    if (inPipeline || isStandalone) {
+    restoreSwapState([workflow, target], swapState);
+    if (loadPipeline) {
       enhanceWheels(workflow, savedWheels);
       enhanceFsmCanvases(workflow);
     }
@@ -992,6 +1043,8 @@
     const swap = page => {
       const fresh = page.querySelectorAll('[data-live]');
       if (fresh.length !== liveRegions.length) return;
+      if (liveRegions.every((region, index) => region.innerHTML === fresh[index].innerHTML)) return;
+      const swapState = captureSwapState([...liveRegions]);
       const state = document.getElementById('liveStatus')?.dataset.state;
       liveRegions.forEach((region, index) => {
         // A choice the user has not submitted yet survives the swap.
@@ -1004,6 +1057,7 @@
           if (select) select.value = value;
         }
       });
+      restoreSwapState([...liveRegions], swapState);
       // The swap reset the indicator to its server-rendered state.
       if (state) updateLiveIndicator(state);
     };
@@ -1180,6 +1234,12 @@
       (!prevWatched || prevWatched.status_class !== nextWatched.status_class ||
         prevWatched.cost_usd !== nextWatched.cost_usd)) {
       scheduleRefresh(watchedRunId);
+    }
+    // The pipeline still shows an older run (the page opened with none, or
+    // the shown run left the window): load and watch the chosen one (#330 §9).
+    if (chosenId && chosenId !== workflow?.querySelector('[data-line]')?.dataset.line) {
+      watchRun(chosenId);
+      scheduleRefresh(chosenId, 0);
     }
   }
 

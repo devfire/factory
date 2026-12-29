@@ -67,7 +67,7 @@ export async function startEditorServer(initial = {}) {
         return valid ? reply(200, 'application/json', JSON.stringify({ valid, ...parts }))
           : reply(422, 'application/problem+json', JSON.stringify({ status: 422, detail: error, ...parts }));
       }
-      const saved = state.save(body);
+      const saved = await state.save(body);
       return reply(saved.status, 'application/json', JSON.stringify(saved.body));
     }
     if (pathname === '/ui/workflow-editor.js') return reply(200, 'text/javascript', script);

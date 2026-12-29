@@ -3,7 +3,7 @@
   // (`visualDirty`); typing or importing makes the text authoritative until the
   // server can read it back into a definition (`yamlPending`). Visual editing is
   // paused while text is pending, so neither side can overwrite the other.
-  Object.assign(S, { yamlPending: false, textRev: 0, lastTyped: 0, checkedDef: '', relayout: false, needsFit: false, importErr: '' });
+  Object.assign(S, { yamlPending: false, yamlConverting: false, textRev: 0, lastTyped: 0, checkedDef: '', relayout: false, needsFit: false, importErr: '' });
   const MAX_YAML_BYTES = 64 * 1024; // factory_dsl::MAX_WORKFLOW_YAML_BYTES
   let checkTimer;
 
@@ -20,11 +20,15 @@
     if (S.importErr) b.append(el('div', { class: 'wfe-banner err', text: S.importErr }));
     if (S.validErr) b.append(el('div', { class: 'wfe-banner err wfe-problems', text: S.validErr }));
     if (S.yamlPending && S.mode === 'visual') b.append(el('div', { class: 'wfe-banner warn wfe-paused', text: 'The YAML has not been applied to the graph, so visual editing is paused. Fix it in the YAML view, or Undo.' }));
+    if (S.visualDirty && !S.yamlConverting && S.mode === 'yaml') b.append(el('div', { class: 'wfe-banner warn', text: 'Visual edits are not in the YAML yet.' }, el('button', { class: 'btn btn-primary', type: 'button', text: 'Retry', onClick: () => syncAstToYaml() })));
     $('wfStatusBadge').textContent = S.validErr ? 'Invalid' : !isEdit || isDirty() ? 'Unsaved' : 'Saved';
     $('btnSave').disabled = !canSave();
-    $('wfeCanvas').inert = $('wfeInspector').inert = S.yamlPending;
+    $('wfeCanvas').inert = $('wfeInspector').inert = S.yamlPending || S.saving;
+    // Typing into the YAML before the visual edits are converted would make
+    // the old text authoritative and discard those edits (#330 §4).
+    $('wfeYaml').readOnly = Boolean(S.visualDirty && S.yamlConverting);
     // These edit the definition, which would leave the visible YAML behind.
-    for (const id of ['btnAdd', 'addKind', 'btnLayout', 'wfName', 'wfMaxOut']) $(id).inert = S.yamlPending || S.mode === 'yaml';
+    for (const id of ['btnAdd', 'addKind', 'btnLayout', 'wfName', 'wfMaxOut']) $(id).inert = S.yamlPending || S.saving || S.mode === 'yaml';
     scheduleCheck();
   }
 
@@ -34,7 +38,7 @@
     if (!S.visualDirty || S.yamlPending) return;
     const def = JSON.stringify(S.def);
     if (def === S.checkedDef) return;
-    S.checkedDef = def; clearTimeout(checkTimer); checkTimer = setTimeout(syncAstToYaml, 250);
+    S.checkedDef = def; S.yamlConverting = true; clearTimeout(checkTimer); checkTimer = setTimeout(syncAstToYaml, 250);
   }
 
   // A hidden canvas has no size, so a fit waits until it is shown.
@@ -79,10 +83,12 @@
 
   async function syncAstToYaml() {
     if (!S.visualDirty) return true;
+    S.yamlConverting = true;
     const rev = S.textRev, sent = JSON.stringify(S.def);
-    const res = await post('/ui/workflows/validate', { def: S.def }); if (!res) return false;
+    const res = await post('/ui/workflows/validate', { def: S.def });
+    if (!res) { S.yamlConverting = false; renderBanners(); return false; }
     const d = await res.json().catch(() => ({}));
-    if (rev !== S.textRev || sent !== JSON.stringify(S.def)) return false;
+    if (rev !== S.textRev || sent !== JSON.stringify(S.def)) { S.yamlConverting = false; return false; }
     const valid = res.ok && Boolean(d.valid);
     S.validErr = valid ? '' : d.detail || 'Validation failed';
     // A definition too malformed to convert is still shown, as JSON (which is
@@ -90,7 +96,7 @@
     S.yaml = d.yaml ?? JSON.stringify(S.def, null, 2);
     if (d.yaml) S.visualDirty = false;
     S.yamlDirty = true; $('wfeYaml').value = S.yaml;
-    saveDraft(); renderCanvas(); renderBanners(); return valid;
+    S.yamlConverting = false; saveDraft(); renderCanvas(); renderBanners(); return valid;
   }
 
   // Makes `text` the authoritative source until the server has read it.

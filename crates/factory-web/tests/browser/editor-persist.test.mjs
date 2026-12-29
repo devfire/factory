@@ -173,3 +173,16 @@ test('#175 saving a change leaves the page without a prompt', async t => {
   assert.equal(server.state.requests.at(-1).path, '/ui/workflows/wf1/revisions');
   assert.equal(await page.evaluate('sessionStorage.length'), 0);
 });
+
+test('#330 §5 the editor is inert while a save is in flight', async t => {
+  const { server, page } = await open(t, edit());
+  await click(page, 'btnAdd');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  server.state.save = async () => { await gate; return { status: 200, body: { workflow: { id: 'saved' } } }; };
+  await click(page, 'btnSave');
+  await page.waitFor("document.getElementById('wfeCanvas').inert");
+  assert.equal(await page.evaluate("document.getElementById('btnSave').disabled"), true);
+  release();
+  await page.waitFor("!document.getElementById('btnSave')");
+});

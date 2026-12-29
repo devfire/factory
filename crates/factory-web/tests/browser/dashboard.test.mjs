@@ -175,3 +175,35 @@ test('a refused output stream says so and can be retried', async t => {
   await subscribed(server, OUTPUT);
   await page.waitFor(`${failure}.hidden`);
 });
+
+test('#330 §1 a live update keeps focus, caret and open sections', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}#approval`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await page.evaluate(`{
+    const input = document.querySelector('#details input[name="comment"]');
+    input.value = 'looks good';
+    input.focus();
+    input.setSelectionRange(5, 5);
+    document.querySelector('#details details').open = true;
+  }`);
+
+  server.state.runs = [run(FIRST, 'completed')];
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor("document.querySelector('#workflow .status-pill.status-completed')");
+
+  assert.equal(await page.evaluate("document.querySelector('#details details').open"), true);
+  assert.equal(await page.evaluate("document.activeElement === document.querySelector('#details input[name=\"comment\"]')"), true);
+  assert.equal(await page.evaluate('document.activeElement.selectionStart'), 5);
+});
+
+test('#330 §9 a page opened with no runs loads the first run when it appears', async t => {
+  const { server, page } = await open(t, '/ui', []);
+  await subscribed(server, '/ui/events');
+
+  server.state.runs = [run(FIRST, 'running')];
+  server.send('/ui/events', 'runs', {
+    total: 1, success_rate: '100%', total_cost: '0.00', running: 1, runs: [run(FIRST, 'running')],
+  });
+  await page.waitFor(`document.querySelector('#workflow [data-line="${FIRST}"]')`);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+});
