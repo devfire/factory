@@ -51,7 +51,9 @@ impl McpTokenRefresher for HttpMcpTokenRefresher {
                 TokenCallError::Transient(reason) => McpRefreshError::Transient { reason },
             })?;
         Ok(McpRefreshedTokens {
-            token_expires_at: expires_at(tok.expires_in, Utc::now()),
+            // A refresh was just performed, so a refresh token is held by definition
+            // (the old one is preserved when the response does not rotate it).
+            token_expires_at: expires_at(tok.expires_in, true, Utc::now()),
             access_token: tok.access_token,
             // Preserve absence: caller keeps the old refresh token when none is rotated in.
             refresh_token: tok.refresh_token,
@@ -86,8 +88,24 @@ mod tests {
             let tok = parse_token_response(reqwest::StatusCode::OK, body.to_string().as_bytes())
                 .ok()
                 .unwrap();
-            assert_eq!(expires_at(tok.expires_in, now), Some(now + lifetime));
+            assert_eq!(
+                expires_at(tok.expires_in, tok.refresh_token.is_some(), now),
+                Some(now + lifetime)
+            );
         }
+    }
+
+    #[test]
+    fn missing_expires_in_with_refresh_token_gets_conservative_lifetime() {
+        let now = Utc::now();
+        // RFC 6749 makes `expires_in` optional: with a refresh token the
+        // token must still expire somewhere, or it is handed out forever.
+        assert_eq!(
+            expires_at(None, true, now),
+            Some(now + chrono::TimeDelta::hours(1))
+        );
+        // Without a refresh token there is nothing to refresh with.
+        assert_eq!(expires_at(None, false, now), None);
     }
 
     #[tokio::test]

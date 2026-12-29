@@ -359,9 +359,24 @@ pub(crate) async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, McpO
 /// Longest token lifetime taken from a token endpoint; larger values are capped, not rejected,
 /// because the code or refresh token that bought the response is already spent.
 const MAX_TOKEN_LIFETIME: TimeDelta = TimeDelta::days(3650);
+/// Conservative lifetime assumed when a token response omits `expires_in`
+/// but carries a refresh token (RFC 6749 makes the field optional).
+const DEFAULT_TOKEN_LIFETIME: TimeDelta = TimeDelta::hours(1);
 
-pub(crate) fn expires_at(expires_in: Option<u64>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let lifetime = i64::try_from(expires_in?)
+pub(crate) fn expires_at(
+    expires_in: Option<u64>,
+    has_refresh_token: bool,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    // RFC 6749 makes `expires_in` optional. Without it the token is not
+    // "never expiring": if a refresh token exists, assume a conservative
+    // lifetime so the worker actually refreshes it instead of handing out
+    // a dead token forever. Without a refresh token there is nothing to
+    // refresh with, so keep the unknown-expiry representation.
+    let Some(expires_in) = expires_in else {
+        return has_refresh_token.then(|| now + DEFAULT_TOKEN_LIFETIME);
+    };
+    let lifetime = i64::try_from(expires_in)
         .ok()
         .and_then(TimeDelta::try_seconds)
         .map_or(MAX_TOKEN_LIFETIME, |d| d.min(MAX_TOKEN_LIFETIME));
@@ -401,7 +416,7 @@ pub async fn exchange_authorization_code(
             TokenCallError::Transient(m) => McpOAuthError::Transient(m),
         })?;
     Ok(ExchangedTokens {
-        token_expires_at: expires_at(tok.expires_in, Utc::now()),
+        token_expires_at: expires_at(tok.expires_in, tok.refresh_token.is_some(), Utc::now()),
         access_token: tok.access_token,
         refresh_token: tok.refresh_token,
         scopes_granted: tok.scope,

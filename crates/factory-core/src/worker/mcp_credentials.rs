@@ -107,12 +107,19 @@ fn verify_identity(
 }
 
 fn is_expiring(row: &McpServerRecord, now: DateTime<Utc>) -> bool {
-    row.token_expires_at
-        .is_some_and(|e| e <= now + chrono::Duration::seconds(REFRESH_WINDOW_SECS))
+    // No stored expiry with a refresh token (stored before missing
+    // `expires_in` got a conservative default at issuance): treat as
+    // expiring so the refresh token is actually used.
+    row.token_expires_at.is_none() && row.has_refresh_token
+        || row
+            .token_expires_at
+            .is_some_and(|e| e <= now + chrono::Duration::seconds(REFRESH_WINDOW_SECS))
 }
 fn is_fresh(row: &McpServerRecord, now: DateTime<Utc>) -> bool {
     match row.token_expires_at {
-        None => true,
+        // Mirrors `is_expiring`: no stored expiry with a refresh token is
+        // not known-fresh.
+        None => !row.has_refresh_token,
         Some(e) => e > now + chrono::Duration::seconds(REFRESH_WINDOW_SECS),
     }
 }
