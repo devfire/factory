@@ -560,6 +560,56 @@ impl IdentityStore for PgStore {
         .map_err(map_sqlx_err)
     }
 
+    async fn insert_local_user_if_absent(
+        &self,
+        username: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Fast path check inside the transaction; the INSERT below is the
+        // race arbiter (ON CONFLICT DO NOTHING), so two first-start replicas
+        // cannot both insert. sync_login is idempotent for the same subject,
+        // so the losing replica's user/tenant creation is harmless.
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM local_credentials WHERE username = $1)",
+        )
+        .bind(username)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if exists {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(false);
+        }
+        let outcome = sync_login_in_tx(
+            &mut tx,
+            "local",
+            &ExternalIdentity {
+                subject: username.to_owned(),
+                login: username.to_owned(),
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO local_credentials (user_id, username, password_hash, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $4) ON CONFLICT (username) DO NOTHING",
+        )
+        .bind(outcome.user_id)
+        .bind(username)
+        .bind(password_hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .rows_affected();
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(inserted > 0)
+    }
+
     async fn has_local_user(&self) -> Result<bool, StoreError> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_credentials)")
             .fetch_one(&self.pool)

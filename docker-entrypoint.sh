@@ -8,7 +8,7 @@
 #    exactly once; watch `docker compose logs factory`.
 set -eu
 
-if [ -z "${FACTORY_SECRET_DECRYPTION_KEYS:-}" ]; then
+if [ -z "${FACTORY_SECRET_DECRYPTION_KEYS:-}" ] && [ -z "${FACTORY_SECRET_ENCRYPTION_PUBKEY:-}" ]; then
     keys_file=/data/secret-keys.env
     if [ ! -s "$keys_file" ]; then
         # Remove an empty file left by a failed attempt: `>` would keep its

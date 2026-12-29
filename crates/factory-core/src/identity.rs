@@ -481,6 +481,18 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
     /// `username`, or `None` if no such enabled local account exists.
     async fn local_password_hash(&self, username: &str) -> Result<Option<String>, StoreError>;
 
+    /// Creates the local account only if no such username exists, returning
+    /// whether this call inserted it. Unlike `upsert_local_user` it never
+    /// overwrites an existing credential or revokes sessions, so concurrent
+    /// first-start replicas cannot each print a generated password of which
+    /// only one works. Used by startup provisioning's generated-password path.
+    async fn insert_local_user_if_absent(
+        &self,
+        username: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+
     /// Whether any local account exists (startup provisioning only
     /// auto-generates a password when this is `false`, so restarts never
     /// rotate or re-log the credential).

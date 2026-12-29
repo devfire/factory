@@ -124,6 +124,19 @@ async fn provision_local_user(
         .await
         .context("failed to check local users")?
     {
+        // Some other account exists: the configured username must be it.
+        // Otherwise nobody passes require_operator for this deployment.
+        let configured_exists = store
+            .local_password_hash(&username)
+            .await
+            .context("failed to check local users")?
+            .is_some();
+        if !configured_exists {
+            anyhow::bail!(
+                "FACTORY_LOCAL_USERNAME is {username:?} but no such local account exists; \
+                 set FACTORY_LOCAL_PASSWORD to provision it (or fix FACTORY_LOCAL_USERNAME)"
+            );
+        }
         info!(%username, "local login enabled (existing account)");
         return Ok(());
     }
@@ -134,10 +147,16 @@ async fn provision_local_user(
             .await
             .context("password hashing task failed")??
     };
-    store
-        .upsert_local_user(&username, &hash, now)
+    // Insert-if-absent: a second replica racing first start must not
+    // overwrite this credential nor print its own password as the valid one.
+    let inserted = store
+        .insert_local_user_if_absent(&username, &hash, now)
         .await
         .context("failed to provision local user")?;
+    if !inserted {
+        info!(%username, "local login enabled (existing account)");
+        return Ok(());
+    }
     // The one place a plaintext password is ever printed: first startup,
     // operator's own stderr/docker log. Only the hash is persisted.
     eprintln!();
@@ -559,21 +578,57 @@ pub(crate) async fn run_serve(
     let mut bg_loops = srv.spawn_background_loops();
     let metrics_server = srv.metrics.start(srv.store, srv.clock)?;
     info!(%bind, "starting factory control-plane HTTP API & Web UI server");
-    let served = serve_with_graceful_shutdown(
+    let drain_timeout = srv.drain_timeout;
+    let mut served_fut = Box::pin(serve_with_graceful_shutdown(
         srv.listener,
         srv.router,
         srv.draining,
-        srv.drain_timeout,
+        drain_timeout,
         srv.cancel.clone(),
-    )
-    .await;
-    srv.cancel.cancel();
-    while let Some(res) = bg_loops.join_next().await {
-        if let Err(err) = res {
-            error!(error = %err, "control-plane background loop panicked");
+    ));
+    let mut bg_loop_failed = false;
+    let served = tokio::select! {
+        served = &mut served_fut => served,
+        res = bg_loops.join_next() => {
+            // A background loop ending while we are still serving is a fatal
+            // fault: schedules/status/dispatch would silently stop while
+            // /readyz stays green. Cancel (flips readiness, drains HTTP)
+            // and exit non-zero so the supervisor restarts the process.
+            if !srv.cancel.is_cancelled() {
+                bg_loop_failed = true;
+                match res {
+                    Some(Err(err)) => error!(error = %err, "control-plane background loop panicked; shutting down"),
+                    Some(Ok(())) => error!("control-plane background loop exited unexpectedly; shutting down"),
+                    None => {}
+                }
+                srv.cancel.cancel();
+            }
+            served_fut.await
         }
+    };
+    srv.cancel.cancel();
+    // Bounded join: background loops check cancellation between items, but
+    // shutdown must never wait forever for one stuck loop.
+    let join_res = tokio::time::timeout(drain_timeout, async {
+        while let Some(res) = bg_loops.join_next().await {
+            if let Err(err) = res {
+                error!(error = %err, "control-plane background loop panicked");
+            }
+        }
+    })
+    .await;
+    if join_res.is_err() {
+        error!(
+            ?drain_timeout,
+            "control-plane background loops did not stop within the drain deadline"
+        );
     }
     metrics_server.shutdown().await;
+    if bg_loop_failed {
+        anyhow::bail!(
+            "control-plane background loop exited unexpectedly; shutting down for supervisor restart"
+        );
+    }
     served.context("control-plane HTTP server exited with error")
 }
 
@@ -584,6 +639,28 @@ mod tests {
     use factory_core::ids::Sha256Hex;
 
     use super::*;
+
+    #[tokio::test]
+    async fn insert_local_user_if_absent_only_inserts_once() {
+        let store = InMemoryIdentityStore::new();
+        let now = Utc::now();
+        assert!(
+            store
+                .insert_local_user_if_absent("admin", "hash-one", now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .insert_local_user_if_absent("admin", "hash-two", now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.local_password_hash("admin").await.unwrap().as_deref(),
+            Some("hash-one")
+        );
+    }
 
     #[tokio::test]
     async fn restart_keeps_sessions_unless_the_password_changed() {

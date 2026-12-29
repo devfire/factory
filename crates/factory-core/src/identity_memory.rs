@@ -778,6 +778,41 @@ impl IdentityStore for InMemoryIdentityStore {
             .map(|c| c.password_hash.clone()))
     }
 
+    async fn insert_local_user_if_absent(
+        &self,
+        username: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let outcome = self
+            .sync_login(
+                "local",
+                &ExternalIdentity {
+                    subject: username.to_owned(),
+                    login: username.to_owned(),
+                    email: None,
+                },
+                &[],
+                now,
+            )
+            .await?;
+        let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
+        if inner.local_credentials.contains_key(username) {
+            return Ok(false);
+        }
+        inner.local_credentials.insert(
+            username.to_owned(),
+            LocalCredential {
+                user_id: outcome.user_id,
+                password_hash: password_hash.to_owned(),
+                disabled: false,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+        Ok(true)
+    }
+
     async fn has_local_user(&self) -> Result<bool, StoreError> {
         let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         Ok(!inner.local_credentials.is_empty())

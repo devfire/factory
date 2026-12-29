@@ -367,7 +367,10 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
         Some(url::Url::parse("https://factory.example.com").unwrap()),
         Arc::new(common::FixedClock),
     );
-    let sent = reporter.tick_once().await.unwrap();
+    let sent = reporter
+        .tick_once(&tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(sent, 1);
     let updated = store.get_work_item(&auth, item_id).await.unwrap();
     assert_eq!(updated.status_comment_id, Some(1));

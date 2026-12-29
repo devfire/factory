@@ -683,10 +683,8 @@ async fn run() -> Result<()> {
                 local_username,
                 role,
             } => {
-                let auto_migrate = !db.skip_migrations;
                 ops::run_tenant_grant(
                     &db.database_url,
-                    auto_migrate,
                     &tenant,
                     github_user_id.as_deref(),
                     local_username.as_deref(),

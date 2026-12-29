@@ -31,6 +31,26 @@ pub(super) async fn connect_pg_store(
     database_url: &SecretString,
     auto_migrate: bool,
 ) -> Result<Arc<PgStore>> {
+    if auto_migrate {
+        // Migrations run on a dedicated connection with no statement/lock
+        // timeouts: the runtime pool's 30s/10s limits would cancel any
+        // longer migration, and lock_timeout would fail a second replica
+        // waiting on sqlx's advisory lock. Default migrates on startup:
+        // sqlx serializes concurrent migrators with an advisory lock, and
+        // serving against a stale schema fails at row-decode time. Pass
+        // --skip-migrations for DDL-less runtime roles.
+        let migrate_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect(database_url.expose_secret())
+            .await
+            .context("failed to connect to PostgreSQL for migrations")?;
+        PgStore::new(migrate_pool.clone())
+            .migrate()
+            .await
+            .context("migration failed")?;
+        migrate_pool.close().await;
+    }
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(10))
@@ -48,14 +68,7 @@ pub(super) async fn connect_pg_store(
         .connect(database_url.expose_secret())
         .await
         .context("failed to connect to PostgreSQL")?;
-    let store = PgStore::new(pool);
-    if auto_migrate {
-        // Default migrates on startup: sqlx serializes concurrent migrators
-        // with an advisory lock, and serving against a stale schema fails at
-        // row-decode time. Pass --skip-migrations for DDL-less runtime roles.
-        store.migrate().await.context("migration failed")?;
-    }
-    Ok(Arc::new(store))
+    Ok(Arc::new(PgStore::new(pool)))
 }
 
 /// Resolves the `(provider, subject)` of an offline grant.
@@ -80,7 +93,6 @@ fn grant_subject(
 /// `factory tenant grant` — offline break-glass grant (DB-only, no HTTP).
 pub(crate) async fn run_tenant_grant(
     database_url: &SecretString,
-    auto_migrate: bool,
     tenant_ref: &str,
     github_user_id: Option<&str>,
     local_username: Option<&str>,
@@ -89,7 +101,10 @@ pub(crate) async fn run_tenant_grant(
     let role = TenantRole::parse(role.trim().to_ascii_lowercase().as_str())
         .with_context(|| format!("invalid role `{role}` (expected owner, admin, or member)"))?;
     let (provider, subject) = grant_subject(github_user_id, local_username)?;
-    let store = connect_pg_store(database_url, auto_migrate).await?;
+    // Break-glass must never migrate: upgrading the production schema as a
+    // side effect would break older serve/worker replicas on restart.
+    // Operators run factory migrate separately.
+    let store = connect_pg_store(database_url, false).await?;
     let user_id = store
         .grant_tenant_access(
             tenant_ref,
@@ -99,7 +114,7 @@ pub(crate) async fn run_tenant_grant(
             factory_core::ports::Clock::now(&SystemClock),
         )
         .await
-        .context("tenant grant failed")?;
+        .context("tenant grant failed; if the schema is too old, run factory migrate first")?;
     println!(
         "Granted {role:?} on tenant `{tenant_ref}` to {provider} user {subject} (user_id {user_id})"
     );
@@ -169,10 +184,21 @@ pub(crate) async fn run_dev(
     };
 
     let (srv_res, wrk_res) = tokio::join!(srv_fut, wrk_fut);
-    while let Some(res) = bg_loops.join_next().await {
-        if let Err(err) = res {
-            tracing::error!(error = %err, "control-plane background loop panicked");
+    let mut bg_loop_failed = false;
+    let joined = tokio::time::timeout(worker_drain_timeout + Duration::from_secs(10), async {
+        while let Some(res) = bg_loops.join_next().await {
+            if let Err(err) = res {
+                bg_loop_failed = true;
+                tracing::error!(error = %err, "control-plane background loop panicked");
+            }
         }
+    })
+    .await;
+    if joined.is_err() {
+        tracing::error!("control-plane background loops did not stop within the drain deadline");
+    }
+    if bg_loop_failed {
+        anyhow::bail!("control-plane background loop panicked; shutting down");
     }
     metrics_server.shutdown().await;
     srv_res?;

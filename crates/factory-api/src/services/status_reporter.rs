@@ -76,7 +76,7 @@ impl StatusReporter {
             if cancel.is_cancelled() {
                 break;
             }
-            match self.tick_once().await {
+            match self.tick_once(&cancel).await {
                 // A full batch may have left more due.
                 Ok(count) if u32::try_from(count).is_ok_and(|n| n >= BATCH_LIMIT) => continue,
                 Ok(_) => {}
@@ -105,13 +105,22 @@ impl StatusReporter {
     /// # Errors
     ///
     /// Returns store errors from claiming due outbox rows.
-    pub async fn tick_once(&self) -> Result<usize, factory_core::error::StoreError> {
+    pub async fn tick_once(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<usize, factory_core::error::StoreError> {
         let Some(forge_issues) = &self.forge_issues else {
             return Ok(0);
         };
         let claimed = self.outbox.claim_due_outbox(LEASE_TTL, BATCH_LIMIT).await?;
         let count = claimed.len();
         for item in claimed {
+            // Stop between items on shutdown so a batch cannot delay exit
+            // by a GitHub call per item; unclaimed rows keep their lease and
+            // are reclaimed after expiry.
+            if cancel.is_cancelled() {
+                break;
+            }
             self.deliver_one(forge_issues.as_ref(), &item).await;
         }
         Ok(count)
