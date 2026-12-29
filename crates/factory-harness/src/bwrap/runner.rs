@@ -17,7 +17,7 @@ use factory_core::forge::TokenScope;
 use factory_core::model::{HarnessCommand, HarnessRequest, OutputSink, TaskOutcome};
 use factory_core::ports::HarnessRunner;
 use secrecy::{ExposeSecret as _, SecretString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::sync::OnceCell;
@@ -71,6 +71,28 @@ impl BubblewrapRunner {
     }
 }
 
+/// One task's scratch tree: the root plus its workspace, input and output
+/// dirs. Built once in `execute` and passed through, instead of recomputing
+/// the root from `workspace_dir.parent()` at each use.
+#[derive(Debug, Clone)]
+pub(super) struct ScratchLayout {
+    pub(super) root: PathBuf,
+    pub(super) workspace_dir: PathBuf,
+    pub(super) in_dir: PathBuf,
+    pub(super) out_dir: PathBuf,
+}
+
+impl ScratchLayout {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            workspace_dir: root.join("workspace"),
+            in_dir: root.join("in"),
+            out_dir: root.join("out"),
+        }
+    }
+}
+
 #[async_trait]
 impl HarnessRunner for BubblewrapRunner {
     async fn execute(
@@ -90,27 +112,15 @@ impl HarnessRunner for BubblewrapRunner {
         }
         let scratch =
             tempdir().map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))?;
-        let workspace_dir = scratch.path().join("workspace");
-        let out_dir = scratch.path().join("out");
-        let in_dir = scratch.path().join("in");
-        let scratch_dir = scratch.path().to_path_buf();
+        let layout = ScratchLayout::new(scratch.path());
         let result = self
-            .execute_inner(
-                req,
-                &workspace_dir,
-                &in_dir,
-                &out_dir,
-                deadline,
-                cancel,
-                &output,
-            )
+            .execute_inner(req, &layout, deadline, cancel, &output)
             .await;
         // Deleting the workspace (potentially multi-GiB incl. `target/`)
         // is offloaded to the blocking pool so a Tokio worker is never
         // stalled by it, on every exit path. `close_scratch` also handles
         // read-only dirs a sandbox may leave behind (see #292).
         drop(tokio::task::spawn_blocking(move || close_scratch(scratch)).await);
-        drop(scratch_dir);
         result
     }
 }
@@ -121,20 +131,16 @@ impl BubblewrapRunner {
     async fn execute_inner(
         &self,
         req: HarnessRequest,
-        workspace_dir: &Path,
-        in_dir: &Path,
-        out_dir: &Path,
+        layout: &ScratchLayout,
         deadline: Instant,
         cancel: CancellationToken,
         output: &OutputSink,
     ) -> Result<TaskOutcome, HarnessError> {
-        let workspace_dir = workspace_dir.to_path_buf();
-        let in_dir = in_dir.to_path_buf();
-        let out_dir = out_dir.to_path_buf();
-        let scratch_dir = workspace_dir.parent().map_or_default(Path::to_path_buf);
+        let workspace_dir = layout.workspace_dir.clone();
+        let in_dir = layout.in_dir.clone();
+        let out_dir = layout.out_dir.clone();
 
-        self.checkout(&req, &workspace_dir, &in_dir, &out_dir, deadline, &cancel)
-            .await?;
+        self.checkout(&req, layout, deadline, &cancel).await?;
 
         let SandboxCommand {
             argv,
@@ -156,9 +162,9 @@ impl BubblewrapRunner {
             return Err(HarnessError::new(HarnessErrorKind::Timeout));
         }
         let mut session = self
-            .setup_proxy_session(&req, &scratch_dir, deadline, &cancel)
+            .setup_proxy_session(&req, &layout.root, deadline, &cancel)
             .await?;
-        let skills_dir = (!req.skills.is_empty()).then(|| scratch_dir.join("skills"));
+        let skills_dir = (!req.skills.is_empty()).then(|| layout.root.join("skills"));
         let cmd = build_bwrap_command(
             &self.config,
             &req,
@@ -175,7 +181,7 @@ impl BubblewrapRunner {
             },
         );
         let limits = self.config.resource_limits;
-        let limits_report = scratch_dir.join("limits");
+        let limits_report = layout.root.join("limits");
         let mut cmd = limits.wrap(cmd, &limits_report, &req.task_id.to_string());
         if let Some(stdin) = stdin {
             let stdin = memfd(c"factory-stdin", stdin.as_bytes())
@@ -223,9 +229,7 @@ impl BubblewrapRunner {
     async fn checkout(
         &self,
         req: &HarnessRequest,
-        workspace_dir: &Path,
-        in_dir: &Path,
-        out_dir: &Path,
+        layout: &ScratchLayout,
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<(), HarnessError> {
@@ -238,9 +242,7 @@ impl BubblewrapRunner {
             |auth| async move {
                 prepare_sandbox_dirs_and_checkout(
                     req,
-                    workspace_dir,
-                    in_dir,
-                    out_dir,
+                    layout,
                     auth.as_ref(),
                     &self.config.remote_guard,
                     &CheckoutPolicy {
@@ -249,6 +251,7 @@ impl BubblewrapRunner {
                         mirror: self.config.mirror_dir.as_deref().map(|root| MirrorSource {
                             root,
                             tenant: req.tenant_id,
+                            max_total_bytes: self.config.max_mirror_total_bytes,
                         }),
                     },
                 )
@@ -310,17 +313,15 @@ impl BubblewrapRunner {
 
 async fn prepare_sandbox_dirs_and_checkout(
     req: &HarnessRequest,
-    workspace_dir: &Path,
-    in_dir: &Path,
-    out_dir: &Path,
+    layout: &ScratchLayout,
     git_auth: Option<&GitAuth>,
     remote_guard: &RemoteGuard,
     policy: &CheckoutPolicy<'_>,
 ) -> Result<(), HarnessError> {
     // Directory creation + input-file writes are blocking FS I/O: run them
     // on the blocking pool, not a Tokio worker.
-    let out_dir = out_dir.to_path_buf();
-    let in_dir = in_dir.to_path_buf();
+    let out_dir = layout.out_dir.clone();
+    let in_dir = layout.in_dir.clone();
     let in_dir_for_dirs = in_dir.clone();
     tokio::task::spawn_blocking(move || {
         for (dir, label) in [(&out_dir, "/out"), (&in_dir_for_dirs, "/in")] {
@@ -335,7 +336,7 @@ async fn prepare_sandbox_dirs_and_checkout(
         &req.repo_url,
         &req.input_commit,
         req.input_ref.as_deref(),
-        workspace_dir,
+        &layout.workspace_dir,
         git_auth,
         remote_guard,
         policy,
@@ -362,10 +363,7 @@ async fn prepare_sandbox_dirs_and_checkout(
         // Skill names are validated at skill creation (single safe path
         // component); re-check here so a name can never escape the
         // skills dir even if a future caller bypasses that validation.
-        let skills_dir = in_dir
-            .parent()
-            .map(|p| p.join("skills"))
-            .ok_or_else(|| ws_err("skills dir has no parent".to_owned(), true))?;
+        let skills_dir = layout.root.join("skills");
         let skills = req.skills.clone();
         tokio::task::spawn_blocking(move || {
             for skill in &skills {

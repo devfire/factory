@@ -9,6 +9,9 @@ use std::sync::Arc;
 /// Default [`BubblewrapConfig::max_checkout_bytes`].
 pub const DEFAULT_MAX_CHECKOUT_BYTES: u64 = 10 << 30;
 
+/// Default [`BubblewrapConfig::max_mirror_total_bytes`].
+pub const DEFAULT_MAX_MIRROR_TOTAL_BYTES: u64 = 64 << 30;
+
 /// Configuration for the Bubblewrap (`bwrap`) sandbox harness.
 #[derive(Debug, Clone)]
 pub struct BubblewrapConfig {
@@ -57,6 +60,9 @@ pub struct BubblewrapConfig {
     pub mirror_dir: Option<PathBuf>,
     /// Largest mirror, git directory or worktree a checkout may produce.
     pub max_checkout_bytes: u64,
+    /// Largest total size of one tenant's mirrors. Beyond it, the least
+    /// recently used unlocked mirrors are evicted after a refresh.
+    pub max_mirror_total_bytes: u64,
     /// Memory, process-count and CPU limits for each sandbox.
     pub resource_limits: SandboxLimits,
     /// Seccomp filter and nested user namespace lockdown for each sandbox.
@@ -84,6 +90,7 @@ impl Default for BubblewrapConfig {
             toolchain_dir: None,
             mirror_dir: None,
             max_checkout_bytes: DEFAULT_MAX_CHECKOUT_BYTES,
+            max_mirror_total_bytes: DEFAULT_MAX_MIRROR_TOTAL_BYTES,
             resource_limits: SandboxLimits::default(),
             hardening: SandboxHardening::default(),
         }

@@ -15,7 +15,7 @@ use std::fs::{File, TryLockError};
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -26,6 +26,10 @@ const LOCK_RETRY: Duration = Duration::from_millis(100);
 pub struct MirrorSource<'a> {
     pub root: &'a Path,
     pub tenant: Uuid,
+    /// Largest total size of this tenant's mirrors. Once the tenant's
+    /// mirrors exceed it, the least recently used unlocked ones are
+    /// evicted. `0` disables eviction.
+    pub max_total_bytes: u64,
 }
 
 /// What bounds one checkout, and where its objects come from.
@@ -66,6 +70,135 @@ fn remove_tree(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         Ok(()) | Err(_) => Ok(()),
     }
+}
+
+/// Runs `work` on the blocking pool: mirror trees can be several GiB, so a
+/// synchronous delete or scan must never stall a Tokio worker thread.
+async fn blocking<T, F>(work: F) -> Result<T, HarnessError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| ws_err(format!("git mirror task panicked: {e}"), true))?
+        .map_err(|e| io_err(&e))
+}
+
+async fn remove_tree_async(path: PathBuf) -> Result<(), HarnessError> {
+    blocking(move || remove_tree(&path)).await
+}
+
+async fn ensure_dir_async(path: PathBuf) -> Result<(), HarnessError> {
+    blocking(move || {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+    })
+    .await
+}
+
+async fn write_marker_async(path: PathBuf) -> Result<(), HarnessError> {
+    blocking(move || std::fs::write(&path, [])).await
+}
+
+async fn clear_marker_async(path: PathBuf, warn_on_fail: bool) -> Result<(), HarnessError> {
+    let result = blocking(move || std::fs::remove_file(&path)).await;
+    if let Err(error) = &result
+        && warn_on_fail
+    {
+        // The kept mirror is still usable; a leftover marker only
+        // costs a recreate on the next refresh. Keep the real error.
+        tracing::warn!(%error, "cannot clear mirror dirty marker after failed refresh");
+        return Ok(());
+    }
+    result
+}
+
+async fn path_exists_async(path: PathBuf) -> bool {
+    blocking(move || Ok::<_, io::Error>(path.exists()))
+        .await
+        .unwrap_or(false)
+}
+
+async fn mirror_format_async(path: PathBuf) -> ObjectFormat {
+    blocking(move || Ok::<_, io::Error>(ObjectFormat::of_mirror(&path)))
+        .await
+        .unwrap_or(ObjectFormat::Sha1)
+}
+
+/// Last use of a mirror, for eviction order: its lock file's mtime (touched
+/// on every refresh), falling back to the mirror dir, then the epoch.
+fn last_used(mirror: &Path) -> SystemTime {
+    let lock = mirror.with_extension("lock");
+    lock.metadata()
+        .or_else(|_| mirror.metadata())
+        .and_then(|m| m.modified())
+        .unwrap_or(UNIX_EPOCH)
+}
+
+/// Whether some worker currently holds the mirror's lock.
+fn is_locked(mirror: &Path) -> bool {
+    match File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(mirror.with_extension("lock"))
+    {
+        Ok(file) => matches!(file.try_lock(), Err(TryLockError::WouldBlock)),
+        Err(_) => true,
+    }
+}
+
+/// Removes least recently used unlocked mirrors until the tenant's total
+/// is within `max_total_bytes`. Best effort: failures are logged, never
+/// propagated, and a locked mirror is always kept.
+fn evict_excess(tenant_dir: &Path, max_total_bytes: u64) {
+    if max_total_bytes == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(tenant_dir) else {
+        return;
+    };
+    let mut mirrors: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let size = dir_size_capped(&path, u64::MAX, u64::MAX).unwrap_or(0);
+        total = total.saturating_add(size);
+        mirrors.push((last_used(&path), path, size));
+    }
+    if total <= max_total_bytes {
+        return;
+    }
+    mirrors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, path, size) in mirrors {
+        if total <= max_total_bytes {
+            break;
+        }
+        if is_locked(&path) {
+            continue;
+        }
+        if let Err(error) = remove_tree(&path) {
+            tracing::warn!(%error, mirror = %path.display(), "cannot evict excess mirror");
+        } else {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+async fn evict_excess_async(tenant_dir: PathBuf, max_total_bytes: u64) {
+    drop(
+        blocking(move || {
+            evict_excess(&tenant_dir, max_total_bytes);
+            Ok::<_, io::Error>(())
+        })
+        .await,
+    );
 }
 
 async fn lock_exclusive(path: &Path) -> Result<File, HarnessError> {
@@ -146,29 +279,40 @@ pub(super) async fn refresh(
     format: ObjectFormat,
 ) -> Result<Mirror, HarnessError> {
     let tenant_dir = source.root.join(source.tenant.to_string());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&tenant_dir)
-        .map_err(|e| io_err(&e))?;
+    ensure_dir_async(tenant_dir.clone()).await?;
     let name = hex::encode(Sha256::digest(remote.url().as_bytes()));
     let path = tenant_dir.join(format!("{name}.git"));
     let lock = lock_exclusive(&path.with_extension("lock")).await?;
+    // Touch the lock file so eviction can order mirrors by last use.
+    drop(
+        blocking({
+            let lock_file = lock.try_clone();
+            move || {
+                if let Ok(file) = lock_file {
+                    drop(file.set_modified(SystemTime::now()));
+                }
+                Ok::<_, io::Error>(())
+            }
+        })
+        .await,
+    );
 
     // The marker outlives an update that failed or was killed, which may
     // have left git lock files or partial packs: start over then.
     let dirty = path.with_extension("dirty");
-    if dirty.exists() {
-        remove_tree(&path).map_err(|e| io_err(&e))?;
+    if path_exists_async(dirty.clone()).await {
+        remove_tree_async(path.clone()).await?;
     }
     // A mirror's object format is fixed at creation: one made for the
     // other algorithm cannot fetch this repository at all, so recreate it.
-    if path.join("HEAD").exists() && ObjectFormat::of_mirror(&path) != format {
-        remove_tree(&path).map_err(|e| io_err(&e))?;
+    if path_exists_async(path.join("HEAD")).await
+        && mirror_format_async(path.clone()).await != format
+    {
+        remove_tree_async(path.clone()).await?;
     }
-    std::fs::write(&dirty, []).map_err(|e| io_err(&e))?;
+    write_marker_async(dirty.clone()).await?;
     let path_arg = path.to_string_lossy();
-    if !path.join("HEAD").exists() {
+    if !path_exists_async(path.join("HEAD")).await {
         let init_format = format!("--object-format={}", format.as_str());
         run_git(
             None,
@@ -196,15 +340,14 @@ pub(super) async fn refresh(
     let fetched = capped(&trees, max_bytes, run_git_retrying(None, &fetch, remote)).await;
     if let Err(error) = fetched {
         if discard_mirror(&error) {
-            remove_tree(&path).map_err(|e| io_err(&e))?;
-        } else if let Err(marker) = std::fs::remove_file(&dirty) {
-            // The kept mirror is still usable; a leftover marker only
-            // costs a recreate on the next refresh. Keep the real error.
-            tracing::warn!(%marker, "cannot clear mirror dirty marker after failed refresh");
+            remove_tree_async(path.clone()).await?;
+        } else {
+            clear_marker_async(dirty.clone(), true).await?;
         }
         return Err(error);
     }
-    std::fs::remove_file(&dirty).map_err(|e| io_err(&e))?;
+    clear_marker_async(dirty.clone(), false).await?;
+    evict_excess_async(tenant_dir.clone(), source.max_total_bytes).await;
     Ok(Mirror { path, _lock: lock })
 }
 
@@ -286,6 +429,7 @@ mod tests {
         let source = MirrorSource {
             root: &mirrors,
             tenant: uuid::Uuid::new_v4(),
+            max_total_bytes: u64::MAX,
         };
         let policy = CheckoutPolicy {
             deadline: Instant::now() + Duration::from_secs(60),
@@ -343,6 +487,7 @@ mod tests {
             mirror: Some(MirrorSource {
                 root: &mirrors,
                 tenant: uuid::Uuid::new_v4(),
+                max_total_bytes: u64::MAX,
             }),
         };
         let dest = tmp.path().join("ws");
@@ -377,6 +522,7 @@ mod tests {
         let source = MirrorSource {
             root: &mirrors,
             tenant: uuid::Uuid::new_v4(),
+            max_total_bytes: u64::MAX,
         };
         let policy = CheckoutPolicy {
             deadline: Instant::now() + Duration::from_secs(60),
@@ -414,5 +560,40 @@ mod tests {
             .filter(|entry| entry.as_ref().unwrap().path().is_dir())
             .count();
         assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn eviction_removes_lru_unlocked_mirrors_and_keeps_locked() {
+        use crate::bwrap::quota::dir_size_capped;
+        use std::time::SystemTime;
+        let tmp = tempfile::tempdir().unwrap();
+        // Three mirrors of equal size; `a` is least recently used.
+        for (name, ago) in [("a", 3600), ("b", 1800), ("c", 0)] {
+            let mirror = tmp.path().join(format!("{name}.git"));
+            std::fs::create_dir(&mirror).unwrap();
+            std::fs::write(mirror.join("blob"), vec![0u8; 4096]).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(ago);
+            std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(tmp.path().join(format!("{name}.lock")))
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        // `c` is in use: its lock is held, so eviction must keep it.
+        let held = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(tmp.path().join("c.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+        let one = dir_size_capped(&tmp.path().join("a.git"), u64::MAX, u64::MAX).unwrap();
+        super::evict_excess(tmp.path(), one);
+        assert!(!tmp.path().join("a.git").exists());
+        assert!(!tmp.path().join("b.git").exists());
+        assert!(tmp.path().join("c.git").exists());
     }
 }
