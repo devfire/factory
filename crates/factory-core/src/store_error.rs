@@ -552,9 +552,13 @@ impl From<RepositoryStoreError> for IntakeStoreError {
             RepositoryStoreError::StaleLease { task_id, expected } => {
                 Self::StaleLease { task_id, expected }
             }
-            other @ (RepositoryStoreError::ForgeConnectionNotFound(_) | RepositoryStoreError::RepositoryConflict { .. } | RepositoryStoreError::InvalidRepositoryRequest { .. }) => Self::InvalidIntakeRequest {
-                reason: other.to_string(),
-            },
+            other @ (RepositoryStoreError::ForgeConnectionNotFound(_)
+            | RepositoryStoreError::RepositoryConflict { .. }
+            | RepositoryStoreError::InvalidRepositoryRequest { .. }) => {
+                Self::InvalidIntakeRequest {
+                    reason: other.to_string(),
+                }
+            }
         }
     }
 }
@@ -624,7 +628,9 @@ impl From<RepositoryStoreError> for RunStoreError {
             RepositoryStoreError::StaleLease { task_id, expected } => {
                 Self::StaleLease { task_id, expected }
             }
-            other @ (RepositoryStoreError::ForgeConnectionNotFound(_) | RepositoryStoreError::RepositoryConflict { .. } | RepositoryStoreError::InvalidRepositoryRequest { .. }) => Self::InvalidData {
+            other @ (RepositoryStoreError::ForgeConnectionNotFound(_)
+            | RepositoryStoreError::RepositoryConflict { .. }
+            | RepositoryStoreError::InvalidRepositoryRequest { .. }) => Self::InvalidData {
                 message: other.to_string(),
             },
         }

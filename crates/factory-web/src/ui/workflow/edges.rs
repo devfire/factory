@@ -206,8 +206,10 @@ fn coalesce_parallel_edges(raw: Vec<RawEdge>) -> Vec<RawEdge> {
                     } else if edge.kind == RawEdgeKind::Default {
                         "default".clone_into(&mut existing.label);
                     } else {
-                        existing.label =
-                            factory_core::text::truncate_ellipsis(&format!("{} / {}", existing.label, edge.label), 24);
+                        existing.label = factory_core::text::truncate_ellipsis(
+                            &format!("{} / {}", existing.label, edge.label),
+                            24,
+                        );
                     }
                 }
                 if !edge.tooltip.is_empty() {

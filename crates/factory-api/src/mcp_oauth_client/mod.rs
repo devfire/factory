@@ -119,14 +119,14 @@ impl McpOAuthHttpClient {
     ) -> Result<Self, McpOAuthError> {
         let http = |scope| {
             factory_egress::outbound_client(&factory_egress::ClientTimeouts {
-                    connect: Duration::from_secs(5),
-                    total: Some(Duration::from_secs(10)),
-                    read: None,
-                })
-                .dns_resolver(Arc::new(resolver(scope)))
-                .no_proxy()
-                .build()
-                .map_err(|e| McpOAuthError::Config(e.to_string()))
+                connect: Duration::from_secs(5),
+                total: Some(Duration::from_secs(10)),
+                read: None,
+            })
+            .dns_resolver(Arc::new(resolver(scope)))
+            .no_proxy()
+            .build()
+            .map_err(|e| McpOAuthError::Config(e.to_string()))
         };
         Ok(Self {
             public_http: http(AddressScope::Public)?,

@@ -47,16 +47,14 @@ pub async fn list_skills(
     let mut skills = Vec::new();
     let mut after = None;
     loop {
-        let page = state
-            .api
-            .skills()
-            .list(&auth, 200, after)
-            .await?;
+        let page = state.api.skills().list(&auth, 200, after).await?;
         let done = page.len() < 200;
-        after = page.last().map(|skill| factory_core::ports::SkillListCursor {
-            name: skill.name.clone(),
-            id: skill.id,
-        });
+        after = page
+            .last()
+            .map(|skill| factory_core::ports::SkillListCursor {
+                name: skill.name.clone(),
+                id: skill.id,
+            });
         skills.extend(page);
         if done {
             break;

@@ -37,13 +37,13 @@ impl McpHttpClient {
             #[cfg(not(any(test, feature = "test-support")))]
             let resolver = PinnedEgressResolver::new(scope);
             factory_egress::outbound_client(&factory_egress::ClientTimeouts {
-                    connect: Duration::from_secs(10),
-                    total: None,
-                    read: None,
-                })
-                .dns_resolver(Arc::new(resolver))
-                .no_proxy()
-                .build()
+                connect: Duration::from_secs(10),
+                total: None,
+                read: None,
+            })
+            .dns_resolver(Arc::new(resolver))
+            .no_proxy()
+            .build()
         };
         Ok(Self {
             public_http: http(AddressScope::Public)?,
