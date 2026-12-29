@@ -70,10 +70,6 @@ rules:
         notMatch: '/(^|\n)\s*#+\s*(Errors|Panics|Safety|Examples)\b|\[`|`\]|\bcrate::|\bSelf::/'
 
 overrides:
-  # An unready probe reports its health document, not a problem.
-  - files: ["**/openapi.yaml#/paths/~1readyz/get/responses/503"]
-    rules:
-      factory-problem-json: off
   # The `done` event of the run stream: clients decode it, but an event stream
   # body cannot reference its frames' schemas.
   - files: ["**/openapi.yaml#/components/schemas/RunStreamDoneResponse"]
