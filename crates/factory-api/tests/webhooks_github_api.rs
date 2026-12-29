@@ -19,8 +19,10 @@ use factory_core::forge::{
 };
 use factory_core::identity::{AuthContext, ExternalIdentity, IdentityStore, TenantRole};
 use factory_core::ids::{CommitSha, WorkItemId};
-use factory_core::intake::{DispatchOutcome, StatusOutboxStore, WorkItemStore};
-use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore, RunAccess};
+use factory_core::intake::{DispatchOutcome, IntakeRulePatch, StatusOutboxStore, WorkItemStore};
+use factory_core::repository::{
+    NewRepository, RepositorySettings, RepositorySettingsPatch, RepositoryStore, RunAccess,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -284,7 +286,7 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     assert_eq!(res["outcome"], "ignored_unmatched");
 
     // Admin creates matching rule; redelivering the SAME delivery_id now succeeds!
-    factory_core::intake::IntakeRuleStore::create_intake_rule(
+    let rule = factory_core::intake::IntakeRuleStore::create_intake_rule(
         store.as_ref(),
         &auth,
         &factory_core::intake::NewIntakeRule {
@@ -409,6 +411,96 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     let (st, canc) = send_webhook(r, "d-issue-43-unlabel", "issues", &unlabel, true).await;
     assert_eq!(st, 200, "{canc}");
     assert_eq!(canc["outcome"], "cancelled_queued");
+
+    // 7b. #317 §1: disabling a rule stops its queued items. Unlabeling an
+    // issue whose rule was disabled still cancels its queued item (the
+    // cancel path matches inactive rules), and dispatching the other
+    // queued item fails it permanently instead of running it.
+    // The step-5 run still holds the single default slot; raise the cap so
+    // dispatch reaches the liveness check instead of stopping at capacity.
+    store
+        .update_repository(
+            &auth,
+            repo.id,
+            RepositorySettingsPatch {
+                max_concurrent_runs: Some(10),
+                ..RepositorySettingsPatch::default()
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    for issue_num in [46_u64, 47] {
+        let payload =
+            issue_labeled_payload(901, 9010, 7001, "ghalice", "User", issue_num, "factory");
+        let (st, res) = send_webhook(
+            r,
+            &format!("d-issue-{issue_num}"),
+            "issues",
+            &payload,
+            true,
+        )
+        .await;
+        assert_eq!(st, 200, "{res}");
+        assert_eq!(res["outcome"], "accepted", "{res}");
+    }
+    factory_core::intake::IntakeRuleStore::update_intake_rule(
+        store.as_ref(),
+        &auth,
+        rule.id,
+        &IntakeRulePatch {
+            enabled: Some(false),
+            ..IntakeRulePatch::default()
+        },
+        common::fixed_now(),
+    )
+    .await
+    .unwrap();
+    let unlabel_46 = json!({
+        "action": "unlabeled",
+        "installation": { "id": 901 },
+        "repository": { "id": 9010 },
+        "sender": { "id": 7001, "login": "ghalice", "type": "User" },
+        "issue": { "id": 46000, "number": 46, "title": "Cancel me after disable" },
+        "label": { "name": "factory" },
+    });
+    let (st, canc46) = send_webhook(r, "d-issue-46-unlabel", "issues", &unlabel_46, true).await;
+    assert_eq!(st, 200, "{canc46}");
+    assert_eq!(canc46["outcome"], "cancelled_queued");
+    let candidates = store
+        .list_dispatch_candidates(common::fixed_now(), 10)
+        .await
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    let outcome = store
+        .dispatch_work_item(&candidates[0], &sha, common::fixed_now())
+        .await
+        .unwrap();
+    let DispatchOutcome::FailedPermanent { reason } = outcome else {
+        panic!("expected FailedPermanent, got {outcome:?}");
+    };
+    assert!(reason.contains("disabled or archived"), "{reason}");
+    let disabled_item = store
+        .get_work_item(&auth, candidates[0].work_item_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        disabled_item.status,
+        factory_core::intake::WorkItemStatus::Failed
+    );
+    // Re-enable for steps 8-10.
+    factory_core::intake::IntakeRuleStore::update_intake_rule(
+        store.as_ref(),
+        &auth,
+        rule.id,
+        &IntakeRulePatch {
+            enabled: Some(true),
+            ..IntakeRulePatch::default()
+        },
+        common::fixed_now(),
+    )
+    .await
+    .unwrap();
     // 8. #247: a failing live write check is 503, records no delivery
     // (never `ignored_unauthorized`), and the same delivery is accepted
     // once the forge recovers.
