@@ -92,6 +92,22 @@ fn check_triage_supported(triage_config_json: &serde_json::Value) -> Result<(), 
     Ok(())
 }
 
+/// Guard: rejects trigger filters with no matching engine until the
+/// corresponding webhook/source intake lands, so rules cannot be stored
+/// enabled but never fire (issue #317 §8).
+fn check_filter_supported(filter: &TriggerFilter) -> Result<(), StoreError> {
+    match filter {
+        TriggerFilter::GithubIssueLabeled { .. }
+        | TriggerFilter::GithubIssueAssigned { .. }
+        | TriggerFilter::GithubIssueCommentMention { .. } => Ok(()),
+        TriggerFilter::GithubSecurityAlert { .. } | TriggerFilter::ExternalSource { .. } => {
+            Err(StoreError::InvalidIntakeRequest {
+                reason: "github_security_alert and external_source intake rules are not yet supported".to_owned(),
+            })
+        }
+    }
+}
+
 pub(crate) async fn validate_workflow_ref_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
@@ -143,6 +159,7 @@ impl IntakeRuleStore for PgStore {
     ) -> Result<IntakeRule, StoreError> {
         auth.require_admin("creating intake rules")?;
         check_triage_supported(&rule.triage_config_json)?;
+        check_filter_supported(&rule.filter)?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Canonical lock order: repositories FOR SHARE first.
@@ -260,6 +277,9 @@ impl IntakeRuleStore for PgStore {
         auth.require_admin("updating intake rules")?;
         if let Some(triage) = &patch.triage_config_json {
             check_triage_supported(triage)?;
+        }
+        if let Some(filter) = &patch.filter {
+            check_filter_supported(filter)?;
         }
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let current = sqlx::query_as::<_, IntakeRuleRow>(&format!(
@@ -387,5 +407,25 @@ impl IntakeRuleStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         rows.into_iter().map(IntakeRuleRow::into_domain).collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use factory_core::ids::IntakeSourceId;
+
+    use super::check_filter_supported;
+
+    #[test]
+    fn unimplemented_filter_kinds_are_rejected() {
+        for filter in [
+            factory_core::intake::TriggerFilter::GithubSecurityAlert {
+                alert_types: vec!["dependabot".to_owned()],
+            },
+            factory_core::intake::TriggerFilter::ExternalSource {
+                source_id: IntakeSourceId::new(),
+            },
+        ] {
+            assert!(check_filter_supported(&filter).is_err(), "{filter:?}");
+        }
     }
 }
