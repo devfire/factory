@@ -21,6 +21,7 @@ pub enum WebhookOutcomeDto {
     IgnoredBot,
     IgnoredUnsupported,
     RejectedInvalid,
+    IgnoredWorkflowArchived,
 }
 
 impl From<WebhookOutcome> for WebhookOutcomeDto {
@@ -36,6 +37,7 @@ impl From<WebhookOutcome> for WebhookOutcomeDto {
             WebhookOutcome::IgnoredUnsupported => Self::IgnoredUnsupported,
             WebhookOutcome::CancelledQueued => Self::CancelledQueued,
             WebhookOutcome::RejectedInvalid => Self::RejectedInvalid,
+            WebhookOutcome::IgnoredWorkflowArchived => Self::IgnoredWorkflowArchived,
         }
     }
 }

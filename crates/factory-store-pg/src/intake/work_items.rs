@@ -204,7 +204,7 @@ impl WorkItemStore for PgStore {
                 ),
             });
         }
-        check_active_enqueue_preconditions_tx(
+        if check_active_enqueue_preconditions_tx(
             &mut tx,
             peeked.tenant_id,
             peeked.repository_id,
@@ -213,7 +213,12 @@ impl WorkItemStore for PgStore {
             &peeked.verify_command,
             &peeked.limits,
         )
-        .await?;
+        .await?
+        {
+            return Err(StoreError::WorkItemConflict {
+                reason: "tenant reached max active work items".to_owned(),
+            });
+        }
 
         let current = sqlx::query_as::<_, WorkItemRow>(&format!(
             "SELECT {WORK_ITEM_COLUMNS} FROM work_items \

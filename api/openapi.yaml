@@ -7799,7 +7799,10 @@ paths:
         required: true
       responses:
         "200":
-          description: Webhook delivery processed or deduplicated
+          description: >-
+            Webhook delivery processed, deduplicated, cancelled, or recorded as an ignored
+            outcome (`ignored_unregistered` or `ignored_workflow_archived` when the
+            repository or workflow became unavailable)
           headers:
             X-Request-Id:
               schema:
@@ -7872,8 +7875,8 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "503":
           description: >-
-            GitHub write-permission check unavailable; delivery not recorded, safe to
-            redeliver
+            GitHub write-permission check unavailable or tenant at max active work items;
+            delivery not recorded, safe to redeliver
           headers:
             X-Request-Id:
               schema:
@@ -11044,6 +11047,7 @@ components:
       - ignored_bot
       - ignored_unsupported
       - rejected_invalid
+      - ignored_workflow_archived
     WorkItemListResponse:
       type: object
       required:

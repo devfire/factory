@@ -119,6 +119,11 @@ impl PgStore {
                 EnqueueOutcome::Deduplicated(_) => {
                     (FireOutcome::SkippedOverlap, "skipped_overlap", None)
                 }
+                EnqueueOutcome::BacklogFull => {
+                    return Err(StoreError::WorkItemConflict {
+                        reason: "tenant reached max active work items".to_owned(),
+                    });
+                }
             }
         };
         let recorded = sqlx::query(

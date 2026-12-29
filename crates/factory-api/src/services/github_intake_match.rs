@@ -11,6 +11,7 @@ use factory_core::intake::{
 };
 
 use crate::dto::webhooks::{GithubIssuePayload, WebhookAckResponse, WebhookOutcomeDto};
+use crate::error::ApiError;
 
 const MAX_REPLAY_PAYLOAD_AGE_DAYS: i64 = 170;
 
@@ -32,19 +33,27 @@ pub(crate) fn validate_github_headers<'a>(
     Some((delivery_id, event))
 }
 
-pub(crate) fn map_ingest_outcome(outcome: &WebhookIngestOutcome) -> WebhookAckResponse {
+pub(crate) fn map_ingest_outcome(
+    outcome: &WebhookIngestOutcome,
+) -> Result<WebhookAckResponse, ApiError> {
     match outcome {
         WebhookIngestOutcome::Accepted { work_item_id } => {
-            WebhookAckResponse::accepted(work_item_id.as_uuid())
+            Ok(WebhookAckResponse::accepted(work_item_id.as_uuid()))
         }
         WebhookIngestOutcome::Deduplicated { work_item_id } => {
-            WebhookAckResponse::deduplicated(work_item_id.as_uuid())
+            Ok(WebhookAckResponse::deduplicated(work_item_id.as_uuid()))
         }
-        WebhookIngestOutcome::DuplicateDelivery => WebhookAckResponse::duplicate_delivery(),
+        WebhookIngestOutcome::DuplicateDelivery => Ok(WebhookAckResponse::duplicate_delivery()),
         WebhookIngestOutcome::CancelledQueued { .. } => {
-            WebhookAckResponse::simple(WebhookOutcomeDto::CancelledQueued)
+            Ok(WebhookAckResponse::simple(WebhookOutcomeDto::CancelledQueued))
         }
-        WebhookIngestOutcome::Ignored(o) => WebhookAckResponse::simple((*o).into()),
+        // Nothing was recorded for a backlog-full delivery, so answer 503
+        // and let GitHub redeliver once capacity frees up (#317.7).
+        WebhookIngestOutcome::BacklogFull => Err(ApiError::service_unavailable(
+            "tenant reached max active work items; delivery not recorded, safe to redeliver",
+        )
+        .with_retry_after(60)),
+        WebhookIngestOutcome::Ignored(o) => Ok(WebhookAckResponse::simple((*o).into())),
     }
 }
 
@@ -285,7 +294,25 @@ pub(crate) fn build_github_issue_work_item(
 
 #[cfg(test)]
 mod tests {
-    use super::comment_mentions_handle;
+    use axum::http::StatusCode;
+    use factory_core::intake::{WebhookIngestOutcome, WebhookOutcome};
+
+    use super::{comment_mentions_handle, map_ingest_outcome};
+    use crate::dto::webhooks::WebhookOutcomeDto;
+
+    #[test]
+    fn backlog_full_is_503_and_archived_workflow_is_recorded_ignore() {
+        // #317.7: at the cap nothing is recorded, so redelivery must be
+        // possible (503); an archived workflow is a recorded ignore (200).
+        let err = map_ingest_outcome(&WebhookIngestOutcome::BacklogFull).expect_err("backlog full");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        let ack = map_ingest_outcome(&WebhookIngestOutcome::Ignored(
+            WebhookOutcome::IgnoredWorkflowArchived,
+        ))
+        .expect("recorded ignore");
+        assert_eq!(ack.outcome, WebhookOutcomeDto::IgnoredWorkflowArchived);
+        assert!(!ack.duplicate);
+    }
 
     #[test]
     fn mentions_in_quotes_and_code_do_not_trigger() {

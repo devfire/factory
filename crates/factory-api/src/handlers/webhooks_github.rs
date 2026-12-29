@@ -67,13 +67,13 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiErro
     ),
     request_body(content = String, content_type = "application/json", description = "Raw GitHub webhook JSON payload"),
     responses(
-        (status = 200, description = "Webhook delivery processed or deduplicated", body = WebhookAckResponse),
+        (status = 200, description = "Webhook delivery processed, deduplicated, cancelled, or recorded as an ignored outcome (`ignored_unregistered` or `ignored_workflow_archived` when the repository or workflow became unavailable)", body = WebhookAckResponse),
         (status = 400, description = "Malformed headers or JSON payload", body = ProblemDetails),
         (status = 401, description = "Missing or invalid HMAC-SHA256 webhook signature", body = ProblemDetails),
         (status = 413, description = "Request body exceeds 1 MiB", body = ProblemDetails),
         (status = 429, description = "Per-sender trigger rate limit exceeded; delivery not recorded, GitHub can redeliver it", body = ProblemDetails),
         (status = 500, description = "Internal storage error", body = ProblemDetails),
-        (status = 503, description = "GitHub write-permission check unavailable; delivery not recorded, safe to redeliver", body = ProblemDetails),
+        (status = 503, description = "GitHub write-permission check unavailable or tenant at max active work items; delivery not recorded, safe to redeliver", body = ProblemDetails),
     )
 )]
 pub async fn github_webhook(

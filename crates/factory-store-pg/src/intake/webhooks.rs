@@ -305,7 +305,35 @@ impl WebhookDeliveryStore for PgStore {
                 tx.rollback().await.map_err(map_sqlx_err)?;
                 return Ok(WebhookIngestOutcome::DuplicateDelivery);
             }
-            let enqueue = enqueue_work_item_tx(&mut tx, item, now).await?;
+            // A refusal that leaves the delivery recorded (#317.7):
+            // an archived or missing workflow, or repository, is recorded
+            // as an ignored outcome (answered 200), never left unrecorded
+            // with the transaction rolled back.
+            let enqueue = match enqueue_work_item_tx(&mut tx, item, now).await {
+                Ok(outcome) => outcome,
+                Err(refusal @ (StoreError::WorkflowArchived(_) | StoreError::WorkflowNotFound(_) | StoreError::RepositoryNotFound(_))) => {
+                    let recorded = if matches!(refusal, StoreError::RepositoryNotFound(_)) {
+                        WebhookOutcome::IgnoredUnregistered
+                    } else {
+                        WebhookOutcome::IgnoredWorkflowArchived
+                    };
+                    sqlx::query(
+                        "UPDATE webhook_deliveries SET outcome = $1, work_item_id = NULL \
+                         WHERE source_scope = $2 AND delivery_id = $3",
+                    )
+                    .bind(recorded.as_str())
+                    .bind(&delivery.source_scope)
+                    .bind(&delivery.delivery_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    tx.commit().await.map_err(map_sqlx_err)?;
+                    return Ok(WebhookIngestOutcome::Ignored(recorded));
+                }
+                Err(other) => return Err(other),
+            };
+            // At the cap nothing is recorded (the delivery row is rolled
+            // back) so the caller can answer 503 and GitHub redelivers.
             let (final_outcome, wi_id, result) = match enqueue {
                 EnqueueOutcome::Enqueued(created) => (
                     WebhookOutcome::Accepted,
@@ -321,6 +349,10 @@ impl WebhookDeliveryStore for PgStore {
                         work_item_id: existing_id,
                     },
                 ),
+                EnqueueOutcome::BacklogFull => {
+                    tx.rollback().await.map_err(map_sqlx_err)?;
+                    return Ok(WebhookIngestOutcome::BacklogFull);
+                }
             };
             sqlx::query(
                 "UPDATE webhook_deliveries SET outcome = $1, work_item_id = $2 \

@@ -337,6 +337,8 @@ pub struct NewWorkItem {
 pub enum EnqueueOutcome {
     Enqueued(Box<WorkItem>),
     Deduplicated(WorkItemId),
+    /// The tenant is at the active-item cap; no item was created.
+    BacklogFull,
 }
 
 /// Filter parameters for listing tenant work items.

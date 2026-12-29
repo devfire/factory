@@ -98,6 +98,11 @@ pub async fn create_work_item(
             let existing = state.work_items().get(&auth, existing_id).await?;
             Ok((StatusCode::OK, Json(WorkItemResponse::from(existing))).into_response())
         }
+        EnqueueOutcome::BacklogFull => Err(ApiError::conflict(
+            "urn:factory:error:work-item-conflict",
+            "Work Item Conflict",
+            "tenant reached max active work items",
+        )),
     }
 }
 

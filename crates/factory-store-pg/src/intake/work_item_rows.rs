@@ -159,7 +159,9 @@ impl WorkItemRow {
 /// Shared preconditions for putting a work item into an active state
 /// (enqueue and retry): valid run inputs, a live repository share-locked
 /// against archiving, a non-archived workflow, and room under the
-/// per-tenant active-item cap.
+/// per-tenant active-item cap. Returns  when the tenant is at
+/// the cap (the caller decides which refusal that becomes), 
+/// when there is room.
 pub(crate) async fn check_active_enqueue_preconditions_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
@@ -168,7 +170,7 @@ pub(crate) async fn check_active_enqueue_preconditions_tx(
     prompt: &str,
     verify_command: &[String],
     limits: &LimitCeiling,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let _limits = validate_work_item_run_inputs(prompt, verify_command, limits)?;
     // Canonical lock order: repositories FOR SHARE first, preventing a race
     // with repository archiving that would strand a new item in `queued`.
@@ -184,20 +186,13 @@ pub(crate) async fn check_active_enqueue_preconditions_tx(
     .fetch_one(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-    if u64::try_from(active_count).unwrap_or(u64::MAX) >= MAX_ACTIVE_WORK_ITEMS_PER_TENANT {
-        return Err(StoreError::WorkItemConflict {
-            reason: format!(
-                "tenant reached max {MAX_ACTIVE_WORK_ITEMS_PER_TENANT} active work items"
-            ),
-        });
-    }
-    Ok(())
+    Ok(u64::try_from(active_count).unwrap_or(u64::MAX) >= MAX_ACTIVE_WORK_ITEMS_PER_TENANT)
 }
 
 async fn check_enqueue_preconditions_tx(
     tx: &mut Transaction<'_, Postgres>,
     item: &NewWorkItem,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     check_active_enqueue_preconditions_tx(
         tx,
         item.tenant_id,
@@ -217,7 +212,18 @@ pub(crate) async fn enqueue_work_item_tx(
     item: &NewWorkItem,
     now: DateTime<Utc>,
 ) -> Result<EnqueueOutcome, StoreError> {
-    check_enqueue_preconditions_tx(tx, item).await?;
+    // A redelivered trigger for an already-active issue must deduplicate
+    // even when the tenant is at the cap (#317.7): check the active
+    // duplicate before the preconditions (cap included).
+    if let Some(dedup_key) = item.external_dedup_key.as_deref()
+        && let Some(existing_id) =
+            find_active_dedup_id_tx(tx, item.tenant_id, item.repository_id, dedup_key).await?
+    {
+        return Ok(EnqueueOutcome::Deduplicated(existing_id));
+    }
+    if check_enqueue_preconditions_tx(tx, item).await? {
+        return Ok(EnqueueOutcome::BacklogFull);
+    }
 
     let issue_num_i64 = item
         .external_issue_number

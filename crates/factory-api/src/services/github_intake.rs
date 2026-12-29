@@ -424,7 +424,7 @@ impl GithubIntakeService {
                 now,
             )
             .await?;
-        Ok(map_ingest_outcome(&outcome))
+        map_ingest_outcome(&outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -483,7 +483,7 @@ impl GithubIntakeService {
                 now,
             )
             .await?;
-        Ok(map_ingest_outcome(&outcome))
+        map_ingest_outcome(&outcome)
     }
 
     async fn authorize_sender(
@@ -536,6 +536,6 @@ impl GithubIntakeService {
             .webhook_store
             .record_webhook_and_enqueue(record, None, now)
             .await?;
-        Ok(map_ingest_outcome(&outcome))
+        map_ingest_outcome(&outcome)
     }
 }

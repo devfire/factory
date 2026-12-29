@@ -32,6 +32,7 @@ pub enum WebhookOutcome {
     IgnoredUnsupported,
     CancelledQueued,
     RejectedInvalid,
+    IgnoredWorkflowArchived,
 }
 
 db_enum!(WebhookOutcome, parse_opt {
@@ -45,6 +46,7 @@ db_enum!(WebhookOutcome, parse_opt {
     IgnoredUnsupported => "ignored_unsupported",
     CancelledQueued => "cancelled_queued",
     RejectedInvalid => "rejected_invalid",
+    IgnoredWorkflowArchived => "ignored_workflow_archived",
 });
 
 impl WebhookOutcome {
@@ -60,6 +62,7 @@ impl WebhookOutcome {
                 | Self::IgnoredUnmatched
                 | Self::IgnoredBot
                 | Self::IgnoredUnsupported
+                | Self::IgnoredWorkflowArchived
         )
     }
 }
@@ -109,6 +112,10 @@ pub enum WebhookIngestOutcome {
     Deduplicated { work_item_id: WorkItemId },
     DuplicateDelivery,
     CancelledQueued { count: u64 },
+    /// The tenant is at the active-item cap. Nothing was recorded (the
+    /// delivery row was rolled back), so the caller answers 503 and GitHub
+    /// can redeliver once capacity frees up (issue #317.7).
+    BacklogFull,
     Ignored(WebhookOutcome),
 }
 
@@ -145,7 +152,11 @@ pub trait WebhookDeliveryStore: Send + Sync + 'static {
     /// `(source_scope, delivery_id)` and `(source_scope, body_sha256)`, while
     /// allowing previously `ignored_*` deliveries to be re-evaluated) and, when
     /// `work_item` is `Some`, enqueues the work item + coalesced status outbox
-    /// in the SAME transaction.
+    /// in the SAME transaction. At the tenant active-item cap it returns
+    /// [`WebhookIngestOutcome::BacklogFull`] without recording the delivery
+    /// (the caller answers 503 so it can be redelivered); when the target
+    /// workflow is archived the delivery is recorded as
+    /// `ignored_workflow_archived` and returned as [`WebhookIngestOutcome::Ignored`].
     async fn record_webhook_and_enqueue(
         &self,
         delivery: &WebhookDeliveryRecord,

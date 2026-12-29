@@ -395,6 +395,7 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
     {
         EnqueueOutcome::Enqueued(item) => item.id,
         EnqueueOutcome::Deduplicated(id) => id,
+        EnqueueOutcome::BacklogFull => panic!("unexpected backlog full"),
     };
     assert_eq!(
         send(
@@ -653,6 +654,7 @@ async fn work_items_pagination_and_finished_items_do_not_hide_backlog(pool: PgPo
                 }
             }
             EnqueueOutcome::Deduplicated(_) => panic!("unexpected dedup"),
+            EnqueueOutcome::BacklogFull => panic!("unexpected backlog full"),
         }
     }
     let _ = &auth;
@@ -784,6 +786,7 @@ async fn work_items_max_limit_pages_past_200_items(pool: PgPool) {
         {
             EnqueueOutcome::Enqueued(_) => {}
             EnqueueOutcome::Deduplicated(_) => panic!("unexpected dedup"),
+            EnqueueOutcome::BacklogFull => panic!("unexpected backlog full"),
         }
     }
 
