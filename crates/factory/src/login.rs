@@ -28,11 +28,14 @@ pub(crate) async fn cmd_login(api: &ApiClientArgs, public_base_url: Option<&str>
         .device_code()
         .await
         .context("failed to request device code")?;
-    println!(
-        "Open this URL in your browser to approve:\n  {}",
+    crate::terminal::print_untrusted(&format!(
+        "Open this URL in your browser to approve:\n  {}\n",
         browser_verification_url(&api_url, public_base_url, &code.verification_uri)
-    );
-    println!("Enter this user code:              {}", code.user_code);
+    ))?;
+    crate::terminal::print_untrusted(&format!(
+        "Enter this user code:              {}\n",
+        code.user_code
+    ))?;
     let access_token = poll_for_token(code.expires_in, code.interval, async || {
         client
             .device_token_poll(code.device_code.expose_secret())
@@ -41,7 +44,7 @@ pub(crate) async fn cmd_login(api: &ApiClientArgs, public_base_url: Option<&str>
     })
     .await?;
     crate::credentials::save(&access_token, &api_url).context("failed to store credentials")?;
-    println!("Logged in.");
+    crate::terminal::print_untrusted("Logged in.\n")?;
     Ok(())
 }
 
@@ -56,7 +59,7 @@ pub(crate) async fn cmd_login_local(api: &ApiClientArgs, username: &str) -> Resu
         .await
         .context("local login failed")?;
     crate::credentials::save(&access_token, &api_url).context("failed to store credentials")?;
-    println!("Logged in.");
+    crate::terminal::print_untrusted("Logged in.\n")?;
     Ok(())
 }
 

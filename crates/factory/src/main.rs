@@ -576,8 +576,21 @@ pub(crate) enum TenantCommand {
 }
 
 #[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) if terminal::is_broken_pipe(&err) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            // Server text in errors goes through the escaping writer, like
+            // normal output; a closed stderr must not panic either.
+            drop(terminal::write_untrusted_stderr(&format!("{err:#}\n")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)] // One flat command dispatch.
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)
@@ -590,10 +603,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Migrate { db } => ops::run_migrate(&db.database_url).await,
-        Commands::SecretKeygen { key_id } => {
-            client_cmds::cmd_secret_keygen(&key_id);
-            Ok(())
-        }
+        Commands::SecretKeygen { key_id } => client_cmds::cmd_secret_keygen(&key_id),
         Commands::Dev { db, serve, worker } => {
             ops::run_dev(&db.database_url, !db.skip_migrations, serve, worker).await
         }

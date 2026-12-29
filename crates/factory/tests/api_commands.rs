@@ -434,3 +434,76 @@ async fn mcp_bindings_notice_goes_to_stderr() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("All tools"), "{stderr}");
 }
+
+/// The assignee filter reaches the server, and `set-enabled` needs an
+/// explicit `--enabled` value (see #332 item 7).
+#[tokio::test]
+async fn intake_rule_assignee_filter_and_set_enabled_value() {
+    let api = MockServer::start().await;
+    let (repo, workflow, rule) = (
+        Uuid::from_u128(40),
+        Uuid::from_u128(41),
+        Uuid::from_u128(42),
+    );
+    let response = json!({
+        "id": rule, "repository_id": repo, "name": "r", "enabled": true,
+        "trigger_kind": "github_issue_assigned",
+        "filter": { "kind": "github_issue_assigned", "assignee": "octocat" },
+        "workflow_id": workflow, "target_ref": "HEAD", "priority": "normal",
+        "prompt_template": "", "verify_command": [],
+        "limits": { "max_transitions": null, "max_agent_invocations": null,
+            "max_repair_iterations": null, "max_cost_micros_usd": null,
+            "max_active_seconds": null, "max_wall_clock_seconds": null },
+        "created_at": "2030-01-01T00:00:00Z", "updated_at": "2030-01-01T00:00:00Z",
+    });
+    answer(&api, "POST", "/v1/intake-rules", response.clone()).await;
+    answer(&api, "PATCH", &format!("/v1/intake-rules/{rule}"), response).await;
+    let create = factory(
+        &api,
+        &[
+            "intake-rule",
+            "create",
+            "--repository",
+            &repo.to_string(),
+            "--name",
+            "r",
+            "--on-assign",
+            "octocat",
+            "--workflow",
+            &workflow.to_string(),
+        ],
+    )
+    .await;
+    assert!(
+        create.status.success(),
+        "{}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+    assert_eq!(
+        sent(&api, "/v1/intake-rules").await["filter"],
+        json!({ "kind": "github_issue_assigned", "assignee": "octocat" })
+    );
+
+    let missing = factory(&api, &["intake-rule", "set-enabled", &rule.to_string()]).await;
+    assert!(!missing.status.success());
+    let disabled = factory(
+        &api,
+        &[
+            "intake-rule",
+            "set-enabled",
+            &rule.to_string(),
+            "--enabled",
+            "false",
+        ],
+    )
+    .await;
+    assert!(
+        disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert_eq!(
+        sent(&api, &format!("/v1/intake-rules/{rule}")).await["enabled"],
+        false
+    );
+}
