@@ -37,13 +37,11 @@ And because everything runs in network-locked sandboxes with zero raw API keys o
 
 
 # What this is NOT
-An attempt to replace Claude Code, codex, omp or any of the dozens of coding harnesses.
-
-Basically, if you are a solo dev, it is unlikely you need this. 
-
-Keep rocking your `codex` or `claude` or whatever the current harness hotness is!
-
-Neither does this replace good judgement or knowing *what* to build.
+- An attempt to replace Claude Code, codex, omp or any of the dozens of coding harnesses.
+- An attempt to replace good judgement or knowing *what* to build.
+- A "dev team in a box". Real enterprises are way too complex for this.
+- The **entire** Product Development Lifecycle in a box. 
+- However, this is a significant piece of that puzzle (the SDLC piece).
 
 # Screenshots
 Don't have time to run `docker compose up`? No worries, screenshots are below.
@@ -72,6 +70,7 @@ Quite a few human-supplied decisions / constraints went into this:
 - **Locked-down sandboxes.** No direct network access and host tools are denied by default.
 - **Workflows in YAML.** with retries, review loops and human approvals. Basically, DAGs in YAML.
 - **API first.** The UI is a thin layer on top of the APIs, so everything is fully programmable. `/v1` and the Web UI call the same services (`factory_api::services`), so they share tenant scoping, RBAC, input limits and error bodies.
+- **NO polling.** Everything is event driven, streaming updates as they happen via `pg_notify` and SSE.
 - **MOAR COOL STUFF**. Too numerous to list but *trust me*.
 
 # Quickstart
