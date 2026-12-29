@@ -176,26 +176,30 @@ impl PgStore {
                     }
                 }
             }
-            WorkItemCreator::System { .. } => {
-                if let Some(reason) = inactive_automation_tx(&mut tx, &item).await? {
-                    fail_locked_item_tx(
-                        &mut tx,
-                        item.tenant_id,
-                        item.id,
-                        item.source_kind,
-                        item.external_issue_number,
-                        reason,
-                        now,
-                    )
-                    .await?;
-                    tx.commit().await.map_err(map_sqlx_err)?;
-                    return Ok(DispatchOutcome::FailedPermanent {
-                        reason: reason.to_owned(),
-                    });
-                }
-                None
-            }
+            WorkItemCreator::System { .. } => None,
         };
+
+        // 4b. Re-check that the automation which created the item is still
+        //     live (#317 §1). GitHub-issue items carry a `rule_id` but are
+        //     `User`-created, so this must run for every creator, not only
+        //     `System` items; otherwise disabling or deleting a rule never
+        //     stops the items it already queued.
+        if let Some(reason) = inactive_automation_tx(&mut tx, &item).await? {
+            fail_locked_item_tx(
+                &mut tx,
+                item.tenant_id,
+                item.id,
+                item.source_kind,
+                item.external_issue_number,
+                reason,
+                now,
+            )
+            .await?;
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(DispatchOutcome::FailedPermanent {
+                reason: reason.to_owned(),
+            });
+        }
 
         // 5. Build and validate CreateRunRequest from the locked item.
         let limits =

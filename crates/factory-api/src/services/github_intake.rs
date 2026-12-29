@@ -252,6 +252,7 @@ impl GithubIntakeService {
                         target.tenant_id,
                         target.repository_id,
                         TriggerKind::GithubIssueLabeled,
+                        false,
                     )
                     .await?;
                 self.authorize_and_enqueue(
@@ -275,6 +276,7 @@ impl GithubIntakeService {
                         target.tenant_id,
                         target.repository_id,
                         TriggerKind::GithubIssueAssigned,
+                        false,
                     )
                     .await?;
                 self.authorize_and_enqueue(
@@ -341,6 +343,7 @@ impl GithubIntakeService {
                 target.tenant_id,
                 target.repository_id,
                 TriggerKind::GithubIssueCommentMention,
+                false,
             )
             .await?;
         let matched = find_mention_rule(rules, &comment.body, default_slug);
@@ -454,6 +457,7 @@ impl GithubIntakeService {
                     target.tenant_id,
                     target.repository_id,
                     TriggerKind::GithubIssueLabeled,
+                    true,
                 )
                 .await?;
             let ids = find_labeled_rule_ids(rules, removed);

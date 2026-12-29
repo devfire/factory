@@ -145,12 +145,16 @@ pub trait IntakeRuleStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
-    /// System-scoped lookup of enabled rules for one repository and trigger kind.
+    /// System-scoped lookup of rules for one repository and trigger kind.
+    /// With `include_inactive`, disabled and archived rules are returned too:
+    /// the unlabel cancel path must still find the rule a queued item came
+    /// from after it was disabled (#317 §1). Trigger paths pass `false`.
     async fn match_rules_for_repository(
         &self,
         tenant_id: Uuid,
         repository_id: RepositoryId,
         trigger_kind: TriggerKind,
+        include_inactive: bool,
     ) -> Result<Vec<IntakeRule>, StoreError>;
 }
 

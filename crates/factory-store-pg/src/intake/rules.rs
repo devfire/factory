@@ -393,16 +393,18 @@ impl IntakeRuleStore for PgStore {
         tenant_id: Uuid,
         repository_id: RepositoryId,
         trigger_kind: TriggerKind,
+        include_inactive: bool,
     ) -> Result<Vec<IntakeRule>, StoreError> {
         let rows = sqlx::query_as::<_, IntakeRuleRow>(&format!(
             "SELECT {RULE_COLUMNS} FROM intake_rules \
              WHERE tenant_id = $1 AND repository_id = $2 AND trigger_kind = $3 \
-               AND enabled = true AND archived_at IS NULL \
+               AND ($4 OR (enabled = true AND archived_at IS NULL)) \
              ORDER BY priority DESC, created_at ASC, id ASC"
         ))
         .bind(tenant_id)
         .bind(repository_id.as_uuid())
         .bind(trigger_kind.as_str())
+        .bind(include_inactive)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
