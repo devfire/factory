@@ -106,6 +106,14 @@ impl WorkItemService {
                     "external_dedup_key must be 1..=255 printable characters",
                 ));
             }
+            // `gh:issue:<n>` and `schedule:<uuid>` are the dedup namespaces of
+            // GitHub-issue and schedule triggers; a manual item squatting on
+            // either would block the real trigger for that issue/schedule.
+            if key.starts_with("gh:issue:") || key.starts_with("schedule:") {
+                return Err(ApiError::unprocessable(
+                    "external_dedup_key must not use the reserved gh:issue: or schedule: prefix",
+                ));
+            }
         }
         let prompt = match input.prompt {
             Some(explicit) => explicit,
