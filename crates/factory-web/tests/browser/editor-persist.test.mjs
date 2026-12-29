@@ -88,6 +88,14 @@ test('#175 an unchanged workflow cannot be saved', async t => {
   assert.equal(server.state.requests.length, 0);
 });
 
+test('#330 a stored layout lacking a state opens as saved, not unsaved', async t => {
+  const def = { version: '1', name: 'demo', start_at: 'Start', states: { Start: { type: 'pass', next: 'Done' }, Done: { type: 'succeed' } } };
+  const { page } = await open(t, edit({ def, layout: { nodes: { Start: { x: 100, y: 100 } }, viewport: { x: 40, y: 40, zoom: 1 } } }));
+  assert.equal(await badge(page), 'Saved');
+  assert.equal(await saveDisabled(page), true);
+  assert.equal(await wouldPrompt(page), false);
+});
+
 test('#175 an older revision can be republished unchanged', async t => {
   const { page } = await open(t, edit({ editingRevision: 1 }));
   assert.equal(await saveDisabled(page), false);
