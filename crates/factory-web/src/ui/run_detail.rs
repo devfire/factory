@@ -330,6 +330,23 @@ pub(crate) async fn artifact_detail(
     })
 }
 
+/// Deterministic idempotency key for one approval decision from the UI.
+///
+/// The store scopes the key by tenant, user and run and fingerprints the
+/// full decision, so the same form submitted twice replays the first
+/// decision, while approve vs. reject (or a different approval) is a new key.
+fn ui_decision_idempotency_key(
+    approval_id: ApprovalId,
+    decision: &ApprovalDecision,
+) -> Result<IdempotencyKey, ApiError> {
+    let label = match decision {
+        ApprovalDecision::Approve { .. } => "approve",
+        ApprovalDecision::Reject { .. } => "reject",
+    };
+    IdempotencyKey::parse(&format!("ui-approval-{approval_id}-{label}"))
+        .map_err(|_| internal_error("failed to generate idempotency key"))
+}
+
 /// Records the decision of the run page's approval form.
 ///
 /// # Errors
@@ -359,9 +376,10 @@ pub async fn decide_approval(
         }
     };
 
-    // An HTML form cannot carry an `Idempotency-Key`; each post is one attempt.
-    let key = IdempotencyKey::parse(&format!("ui-{}-{}", run_id, Uuid::new_v4()))
-        .map_err(|_| internal_error("failed to generate idempotency key"))?;
+    // An HTML form cannot carry an `Idempotency-Key`, so derive one from the
+    // approval and the decision: a double submit (or a retried post) of the
+    // same form replays the first decision instead of erroring on the second.
+    let key = ui_decision_idempotency_key(ApprovalId::from_uuid(form.approval_id), &decision)?;
     state
         .api
         .approvals()
@@ -406,6 +424,20 @@ fn render_bounded_plan_markdown(body: &[u8]) -> (SanitizedHtml, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_decision_key_replays_same_decision_only() {
+        let approval = ApprovalId::new();
+        let approve = ApprovalDecision::Approve { comment: None };
+        let first = ui_decision_idempotency_key(approval, &approve).unwrap();
+        let replay = ui_decision_idempotency_key(approval, &approve).unwrap();
+        assert_eq!(first.as_str(), replay.as_str());
+        let reject = ApprovalDecision::Reject { feedback: String::new() };
+        assert_ne!(
+            first.as_str(),
+            ui_decision_idempotency_key(approval, &reject).unwrap().as_str()
+        );
+    }
 
     #[test]
     fn render_bounded_plan_markdown_caps_at_preview_limit() {
