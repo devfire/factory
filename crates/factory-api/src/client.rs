@@ -424,17 +424,11 @@ impl FactoryClient {
         req: &ConvertWorkflowApiRequest,
     ) -> Result<ConvertOutcome, ClientError> {
         let url = self.join_url("v1/workflows/convert")?;
-        let mut request = self
-            .http
-            .post(url.clone())
-            .timeout(self.policy.per_attempt_timeout)
-            .json(req);
-        if let Some(api_key) = &self.api_key {
-            request = request.header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
-        }
-        let response = request.send().await?;
-        let status = response.status();
-        let body = factory_egress::read_body_capped(response, MAX_JSON_RESPONSE_BYTES)
+        let (resp, _) = self
+            .send_with_retry_status(Method::POST, &url, None, |builder| builder.json(req))
+            .await?;
+        let status = resp.status();
+        let body = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
             .await
             .map_err(|e| map_body_error(MAX_JSON_RESPONSE_BYTES, e))?;
         if status.is_success() {
@@ -558,36 +552,25 @@ impl FactoryClient {
         raw_body: Vec<u8>,
     ) -> Result<Resp, ClientError> {
         let url = self.join_url(rel_path)?;
-        let mut req = self
-            .http
-            .post(url.clone())
-            .timeout(self.policy.per_attempt_timeout)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(raw_body);
-        for (name, value) in headers {
-            req = req.header(*name, *value);
-        }
-        let resp = req.send().await.map_err(ClientError::Transport)?;
+        let headers = headers.to_vec();
+        let (resp, _) = self
+            .send_with_retry_status(Method::POST, &url, None, |builder| {
+                let mut builder =
+                    builder.header(reqwest::header::CONTENT_TYPE, "application/json");
+                for (name, value) in &headers {
+                    builder = builder.header(*name, *value);
+                }
+                builder.body(raw_body.clone())
+            })
+            .await?;
         let status = resp.status();
         let bytes = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
             .await
             .map_err(|e| map_body_error(MAX_JSON_RESPONSE_BYTES, e))?;
         if status.is_success() {
             Ok(serde_json::from_slice(&bytes)?)
-        } else if let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&bytes) {
-            Err(ClientError::Api {
-                status,
-                method: "POST".to_owned(),
-                url: url.to_string(),
-                problem: Box::new(problem),
-            })
         } else {
-            Err(ClientError::UnexpectedStatus {
-                status,
-                method: "POST".to_owned(),
-                url: url.to_string(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-            })
+            Err(status_error(status, &Method::POST, &url, &bytes))
         }
     }
 
@@ -639,6 +622,68 @@ impl FactoryClient {
     where
         Req: Serialize + ?Sized,
     {
+        let (resp, saw_retryable_failure) = self
+            .send_with_retry_status(method.clone(), url, idempotency_key, |builder| {
+                match body {
+                    Some(payload) => builder.json(payload),
+                    None => builder,
+                }
+            })
+            .await?;
+        let status = resp.status();
+        // An earlier attempt of this call failed retryably: a DELETE that
+        // now answers 404 may be reporting its own earlier success.
+        if status.is_success()
+            || (status == StatusCode::NOT_FOUND
+                && method == Method::DELETE
+                && saw_retryable_failure)
+        {
+            return Ok(resp);
+        }
+        let bytes = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
+        Err(status_error(status, &method, url, &bytes))
+    }
+
+    /// The one request builder every send path goes through: auth and
+    /// per-attempt timeout live here (including the SSE connector's), so a
+    /// change to either is made once.
+    pub(crate) fn base_request(
+        &self,
+        method: Method,
+        url: &Url,
+        idempotency_key: Option<&IdempotencyKey>,
+        timeout: Duration,
+    ) -> reqwest::RequestBuilder {
+        let mut builder = self.http.request(method, url.clone()).timeout(timeout);
+        if let Some(api_key) = &self.api_key {
+            builder =
+                builder.header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
+        }
+        if let Some(key) = idempotency_key {
+            builder = builder.header(IDEMPOTENCY_KEY_HEADER.as_str(), key.as_str());
+        }
+        builder
+    }
+
+    /// The single send path for every client request: builds each attempt
+    /// with `build` over [`Self::base_request`], applies the retry/deadline
+    /// policy, and returns the final response for any status together with
+    /// whether an earlier attempt failed retryably. Callers map the status:
+    /// [`Self::execute_with_retry`] for JSON paths (non-success becomes an
+    /// error), or read the body themselves when a non-success status is an
+    /// outcome (`convert`'s `422`). The one exception is a `409` whose body
+    /// is read to classify an idempotency retry: a non-retryable one
+    /// answers with its error here, which is the same error the callers
+    /// would map the status to anyway.
+    async fn send_with_retry_status(
+        &self,
+        method: Method,
+        url: &Url,
+        idempotency_key: Option<&IdempotencyKey>,
+        build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<(Response, bool), ClientError> {
         let retry_allowed =
             method == Method::GET || method == Method::DELETE || idempotency_key.is_some();
         let max_attempts = if retry_allowed {
@@ -647,8 +692,6 @@ impl FactoryClient {
             1
         };
         let deadline = Instant::now() + self.policy.overall_deadline;
-        // An earlier attempt of this call failed retryably: a DELETE that
-        // now answers 404 may be reporting its own earlier success.
         let mut saw_retryable_failure = false;
 
         for attempt in 1..=max_attempts {
@@ -659,50 +702,58 @@ impl FactoryClient {
             let remaining = deadline.saturating_duration_since(now);
             let attempt_timeout = self.policy.per_attempt_timeout.min(remaining);
 
-            let mut req_builder = self
-                .http
-                .request(method.clone(), url.clone())
-                .timeout(attempt_timeout);
-            if let Some(api_key) = &self.api_key {
-                req_builder = req_builder
-                    .header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
-            }
-
-            if let Some(key) = idempotency_key {
-                req_builder = req_builder.header(IDEMPOTENCY_KEY_HEADER.as_str(), key.as_str());
-            }
-            if let Some(payload) = body {
-                req_builder = req_builder.json(payload);
-            }
+            let req_builder =
+                build(self.base_request(method.clone(), url, idempotency_key, attempt_timeout));
 
             match req_builder.send().await {
-                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) if resp.status().is_success() => {
+                    return Ok((resp, saw_retryable_failure));
+                }
                 Ok(resp) => {
                     let status = resp.status();
                     if status == StatusCode::NOT_FOUND
                         && method == Method::DELETE
                         && saw_retryable_failure
                     {
-                        return Ok(resp);
+                        return Ok((resp, saw_retryable_failure));
                     }
                     let retry_after = parse_retry_after(&resp);
-                    let bytes = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
-                        .await
-                        .unwrap_or_default();
-                    let problem = serde_json::from_slice::<ProblemDetails>(&bytes).ok();
-
-                    let is_retryable = is_retryable_status(status, problem.as_ref());
-                    if is_retryable && attempt < max_attempts {
+                    // Only a `409` needs its body to decide retryability
+                    // (the idempotency-in-progress marker).
+                    if status == StatusCode::CONFLICT {
+                        let bytes =
+                            factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
+                                .await
+                                .unwrap_or_default();
+                        let problem = serde_json::from_slice::<ProblemDetails>(&bytes).ok();
+                        if !is_retryable_status(status, problem.as_ref()) {
+                            return Err(status_error(status, &method, url, &bytes));
+                        }
+                        if attempt == max_attempts {
+                            return Err(status_error(status, &method, url, &bytes));
+                        }
                         saw_retryable_failure = true;
-                        let delay =
-                            retry_after.unwrap_or_else(|| self.policy.backoff_delay(attempt));
+                        let delay = retry_after
+                            .unwrap_or_else(|| self.policy.backoff_delay(attempt));
                         if !sleep_within_deadline(delay, deadline).await {
                             return Err(status_error(status, &method, url, &bytes));
                         }
                         continue;
                     }
-
-                    return Err(status_error(status, &method, url, &bytes));
+                    if is_retryable_status(status, None) && attempt < max_attempts {
+                        saw_retryable_failure = true;
+                        let delay = retry_after
+                            .unwrap_or_else(|| self.policy.backoff_delay(attempt));
+                        if !sleep_within_deadline(delay, deadline).await {
+                            let bytes =
+                                factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
+                                    .await
+                                    .unwrap_or_default();
+                            return Err(status_error(status, &method, url, &bytes));
+                        }
+                        continue;
+                    }
+                    return Ok((resp, saw_retryable_failure));
                 }
                 Err(err) => {
                     // Only retry transient connect/timeout errors — never

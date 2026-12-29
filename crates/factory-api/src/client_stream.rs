@@ -4,9 +4,8 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, AUTHORIZATION};
+use reqwest::header::ACCEPT;
 use reqwest::{Method, Response, StatusCode, Url};
-use secrecy::ExposeSecret;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
@@ -189,15 +188,11 @@ impl<'a> SseConnection<'a> {
         let url = self.url.clone();
         loop {
             // No request timeout: it would cut the stream off. Only the wait
-            // for the response headers is bounded.
-            let mut request = client
-                .http
-                .get(url.clone())
+            // for the response headers is bounded (shared with the other
+            // send paths via `base_request`).
+            let request = client
+                .base_request(Method::GET, &url, None, client.policy.per_attempt_timeout)
                 .header(ACCEPT, "text/event-stream");
-            if let Some(api_key) = &client.api_key {
-                request =
-                    request.header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
-            }
             let sent =
                 tokio::time::timeout(client.policy.per_attempt_timeout, request.send()).await;
             match sent {

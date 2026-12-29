@@ -64,46 +64,27 @@ pub struct ApiStateDeps {
 }
 
 /// Shared state injected into Axum handlers. Stores and adapters are private to
-/// this crate: other crates go through the services.
+/// this crate: other crates go through the services. The dependencies are held
+/// once in [`ApiStateDeps`]: a new dependency is added there, and handlers
+/// reach it through [`Deref`], so cloning the state into a request is one
+/// `Arc` clone.
 #[derive(Clone)]
 pub struct ApiState {
-    /// Run creation and approval decisions.
-    pub(crate) run_control: Arc<dyn RunControlStore>,
-    /// Tenant-scoped run reads.
-    pub(crate) run_store: Arc<dyn RunQueryStore>,
-    pub(crate) artifact_store: Arc<dyn ArtifactStore>,
-    pub(crate) identity_store: Arc<dyn IdentityStore>,
-    pub(crate) identity_provider: Arc<dyn IdentityProvider>,
-    pub(crate) allowlist: Arc<LoginAllowlist>,
-    pub(crate) workflow_store: Arc<dyn WorkflowStore>,
-    pub(crate) repository_store: Arc<dyn RepositoryStore>,
-    pub(crate) work_item_store: Arc<dyn WorkItemStore>,
-    pub(crate) intake_rule_store: Arc<dyn IntakeRuleStore>,
-    pub(crate) schedule_store: Arc<dyn ScheduleStore>,
-    pub(crate) webhook_store: Arc<dyn WebhookDeliveryStore>,
-    /// The deployment's GitHub App; `None` when unconfigured, in which case
-    /// connecting and registering answer `503`.
-    pub(crate) forge: Option<Arc<dyn ForgeConnectApi>>,
-    /// GitHub App issue-comment and live collaborator-permission adapter.
-    pub(crate) forge_issues: Option<Arc<dyn ForgeIssueApi>>,
-    /// Per-sender webhook trigger rate limiter shared across requests.
-    pub(crate) webhook_limiter: webhook_verify::WebhookTriggerRateLimiter,
-    pub(crate) skill_store: Arc<dyn SkillStore>,
-    pub(crate) llm_provider_store: Arc<dyn LlmProviderStore>,
-    pub(crate) mcp_store: Arc<dyn factory_core::mcp::McpAdminStore>,
-    /// MCP server OAuth wiring; `None` makes authorizing answer `503`.
-    pub(crate) mcp_oauth: Option<mcp_engine::McpOAuth>,
-    pub(crate) llm_enrollments: Arc<LlmEnrollmentRegistry>,
-    /// Serve-side HPKE sealer (public key only). `None` when
-    /// `FACTORY_SECRET_ENCRYPTION_PUBKEY` is unset: connect/callback
-    /// routes then refuse (503) while the rest of the API serves.
-    pub(crate) secret_sealer: Option<SecretEncryption>,
-    pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) readiness: Arc<dyn ReadinessCheck>,
-    pub config: ApiConfig,
-    /// Change bus, stream bulkheads and shutdown signal of the live streams.
-    pub streams: services::stream::StreamHub,
-    pub(crate) draining: Arc<AtomicBool>,
+    deps: Arc<ApiStateDeps>,
+}
+
+impl std::ops::Deref for ApiState {
+    type Target = ApiStateDeps;
+
+    fn deref(&self) -> &Self::Target {
+        &self.deps
+    }
+}
+
+impl std::ops::DerefMut for ApiState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.deps)
+    }
 }
 
 /// The parts of [`ApiState`] that browser login works with directly.
@@ -115,65 +96,11 @@ pub struct BrowserLogin {
 }
 
 impl ApiState {
-    /// Builds the state. The destructuring is exhaustive, so a new dependency
-    /// cannot be left out.
+    /// Builds the state.
     #[must_use]
     pub fn new(deps: ApiStateDeps) -> Self {
-        let ApiStateDeps {
-            run_control,
-            run_store,
-            artifact_store,
-            identity_store,
-            identity_provider,
-            allowlist,
-            workflow_store,
-            repository_store,
-            work_item_store,
-            intake_rule_store,
-            schedule_store,
-            webhook_store,
-            forge,
-            forge_issues,
-            webhook_limiter,
-            skill_store,
-            llm_provider_store,
-            mcp_store,
-            mcp_oauth,
-            llm_enrollments,
-            secret_sealer,
-            clock,
-            readiness,
-            config,
-            streams,
-            draining,
-        } = deps;
         Self {
-            run_control,
-            run_store,
-            artifact_store,
-            identity_store,
-            identity_provider,
-            allowlist,
-            workflow_store,
-            repository_store,
-            work_item_store,
-            intake_rule_store,
-            schedule_store,
-            webhook_store,
-            forge,
-            forge_issues,
-            webhook_limiter,
-            skill_store,
-            llm_provider_store,
-            mcp_store,
-            mcp_oauth,
-            llm_enrollments,
-            secret_sealer,
-            clock,
-            readiness,
-            config,
-            streams,
-            draining,
+            deps: Arc::new(deps),
         }
     }
 
@@ -234,24 +161,30 @@ impl ApiState {
     /// Replaces `forge` after construction.
     #[cfg(feature = "test-support")]
     pub fn set_forge(&mut self, forge: Option<Arc<dyn ForgeConnectApi>>) {
-        self.forge = forge;
+        Arc::make_mut(&mut self.deps).forge = forge;
     }
 
     /// Replaces `forge_issues` after construction.
     #[cfg(feature = "test-support")]
     pub fn set_forge_issues(&mut self, forge_issues: Option<Arc<dyn ForgeIssueApi>>) {
-        self.forge_issues = forge_issues;
+        Arc::make_mut(&mut self.deps).forge_issues = forge_issues;
     }
 
     /// Replaces `mcp_oauth` after construction.
     #[cfg(feature = "test-support")]
     pub fn set_mcp_oauth(&mut self, mcp_oauth: Option<mcp_engine::McpOAuth>) {
-        self.mcp_oauth = mcp_oauth;
+        Arc::make_mut(&mut self.deps).mcp_oauth = mcp_oauth;
     }
 
     /// Replaces `secret_sealer` after construction.
     #[cfg(feature = "test-support")]
     pub fn set_secret_sealer(&mut self, secret_sealer: Option<SecretEncryption>) {
-        self.secret_sealer = secret_sealer;
+        Arc::make_mut(&mut self.deps).secret_sealer = secret_sealer;
+    }
+
+    /// Replaces `streams` after construction.
+    #[cfg(feature = "test-support")]
+    pub fn set_streams(&mut self, streams: services::stream::StreamHub) {
+        Arc::make_mut(&mut self.deps).streams = streams;
     }
 }

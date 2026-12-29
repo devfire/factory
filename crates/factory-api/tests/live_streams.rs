@@ -57,7 +57,7 @@ async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
         .await
         .unwrap();
     let streams = StreamHub::new(bus, cancel.clone());
-    let w = world(pool.clone(), |state| state.streams = streams).await;
+    let w = world(pool.clone(), |state| state.set_streams(streams)).await;
     let store = common::pg_store(pool);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -344,7 +344,7 @@ async fn resource_lists_follow_writes(pool: PgPool) {
         .await
         .unwrap();
     let streams = StreamHub::new(bus, cancel.clone());
-    let w = world(pool.clone(), |state| state.streams = streams).await;
+    let w = world(pool.clone(), |state| state.set_streams(streams)).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let router = w.router.clone();
@@ -379,7 +379,7 @@ async fn streams_refuse_bad_parameters_and_exhausted_quotas(pool: PgPool) {
         .await
         .unwrap();
     let streams = StreamHub::new(bus, cancel.clone());
-    let w = world(pool, |state| state.streams = streams).await;
+    let w = world(pool, |state| state.set_streams(streams)).await;
     let get = |uri: &str| Call::new(axum::http::Method::GET, uri, &w.admin);
 
     for path in [
