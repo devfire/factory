@@ -129,11 +129,11 @@
       const meta = [message?.model, message?.provider, message?.stopReason, message?.usage?.totalTokens ? `${message.usage.totalTokens} tokens` : ''].filter(Boolean).join(' · ');
       if (meta) header.append(element('span', '', meta));
       article.append(header);
-      const contents = Array.isArray(message?.content) ? message.content : [];
+      const contents = Array.isArray(message?.content) ? message.content : typeof message?.content === 'string' ? [{ type: 'text', text: message.content }] : [];
       for (const item of contents) {
         const type = String(item?.type || 'data');
         if (type === 'text' || type === 'thinking') {
-          const text = String(item?.text || '');
+          const text = String(item?.thinking ?? item?.text ?? '');
           if (type === 'thinking' && !text) continue;
           const block = element(type === 'thinking' ? 'details' : 'div', type === 'thinking' ? 'llm-thinking' : 'llm-text');
           if (type === 'thinking') block.append(element('summary', '', 'Thinking'));
