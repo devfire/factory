@@ -1,5 +1,4 @@
 pub mod bedrock;
-mod body;
 pub(crate) mod bounded_json;
 pub mod bwrap;
 mod bwrap_env;

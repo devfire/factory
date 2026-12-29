@@ -314,7 +314,7 @@ pub(super) fn fits_byte_limit(value: &serde_json::Value, max_bytes: usize) -> bo
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    crate::intake::truncate_utf8_bytes(s, max_bytes).to_owned()
+    crate::text::truncate_bytes(s, max_bytes).to_owned()
 }
 
 async fn find_artifact_ref_by_path(

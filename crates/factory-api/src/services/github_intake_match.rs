@@ -7,8 +7,9 @@ use factory_core::ids::IntakeRuleId;
 use factory_core::intake::{
     IntakeRule, MAX_WORK_ITEM_BODY_BYTES, MAX_WORK_ITEM_TITLE_BYTES, NewWorkItem, TriggerFilter,
     WebhookIngestOutcome, WebhookRepoTarget, WorkItemCreator, WorkItemStatus, WorkSourceKind,
-    render_work_item_prompt, truncate_utf8_bytes,
+    render_work_item_prompt,
 };
+use factory_core::text::truncate_bytes;
 
 use crate::dto::webhooks::{GithubIssuePayload, WebhookAckResponse, WebhookOutcomeDto};
 use crate::error::ApiError;
@@ -231,13 +232,13 @@ pub(crate) fn build_github_issue_work_item(
     rule: IntakeRule,
     default_branch: Option<&str>,
 ) -> NewWorkItem {
-    let title = truncate_utf8_bytes(issue.title.trim(), MAX_WORK_ITEM_TITLE_BYTES);
+    let title = truncate_bytes(issue.title.trim(), MAX_WORK_ITEM_TITLE_BYTES);
     let title = if title.is_empty() {
         format!("Issue #{}", issue.number)
     } else {
         title.to_owned()
     };
-    let body = truncate_utf8_bytes(
+    let body = truncate_bytes(
         issue.body.as_deref().unwrap_or(""),
         MAX_WORK_ITEM_BODY_BYTES,
     )

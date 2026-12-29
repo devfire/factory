@@ -74,13 +74,13 @@ async fn read_capped_body(
     response: reqwest::Response,
     conn_id: &str,
 ) -> Result<Zeroizing<String>, CredentialResolveError> {
-    let raw = crate::body::read_body_capped(response, MAX_STS_RESPONSE_BYTES)
+    let raw = factory_egress::read_body_capped(response, MAX_STS_RESPONSE_BYTES)
         .await
         .map_err(|err| match err {
-            crate::body::BodyReadError::TooLarge => transient(format!(
+            factory_egress::BodyReadError::TooLarge => transient(format!(
                 "sts AssumeRole response for connection {conn_id} exceeds size cap"
             )),
-            crate::body::BodyReadError::Failed => transient(format!(
+            factory_egress::BodyReadError::Failed(_) => transient(format!(
                 "sts AssumeRole response for connection {conn_id} failed to read"
             )),
         })?;
@@ -160,11 +160,12 @@ impl BedrockFederatedSource {
         caller: AwsCallerCredentials,
         caller_region: AwsRegion,
     ) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(STS_CONNECT_TIMEOUT)
-            .timeout(STS_TIMEOUT)
-            .build()?;
+        let client = factory_egress::outbound_client(&factory_egress::ClientTimeouts {
+            connect: STS_CONNECT_TIMEOUT,
+            total: Some(STS_TIMEOUT),
+            read: None,
+        })
+        .build()?;
         Ok(Self {
             caller,
             caller_region,

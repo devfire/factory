@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::client::{
-    ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, read_bounded_bytes, redacted_url,
+    ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, redacted_url,
     summarize_body,
 };
 use crate::dto::{
@@ -158,7 +158,9 @@ impl FactoryClient {
                     }
                 })?;
             let status = resp.status();
-            let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+            let bytes = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
+            .await
+            .map_err(|e| crate::client::map_body_error(MAX_JSON_RESPONSE_BYTES, e))?;
             Ok((status, bytes))
         })
         .await

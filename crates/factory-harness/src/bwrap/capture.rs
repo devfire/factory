@@ -95,20 +95,22 @@ pub(super) fn finish_captured_output(
     // `[REDACTED]` can expand a stream that sat near the cap; tail-truncate
     // on a UTF-8 char boundary so artifact persistence always succeeds.
     // NUL replacement also expands (1 -> 3 bytes), so it precedes truncation.
-    let stdout = tail_truncate_str(
-        strip_nul(redact_secrets(
+    let stdout = factory_core::text::tail_bytes(
+        &strip_nul(redact_secrets(
             &String::from_utf8_lossy(&stdout_capture.tail.bytes),
             redaction_secrets,
         )),
         retained_cap,
-    );
-    let stderr = tail_truncate_str(
-        strip_nul(redact_secrets(
+    )
+    .to_owned();
+    let stderr = factory_core::text::tail_bytes(
+        &strip_nul(redact_secrets(
             &String::from_utf8_lossy(&stderr_capture.tail.bytes),
             redaction_secrets,
         )),
         retained_cap,
-    );
+    )
+    .to_owned();
 
     let (omp_cost, mut structured_output) = match stdout_mode {
         StdoutMode::OmpJsonStream => {
@@ -438,17 +440,6 @@ async fn join_tail_reader(
         .map_err(|e| launch_err(format!("{stream_name} task failed: {e}"), false))?
 }
 
-pub(super) fn tail_truncate_str(s: String, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut start = s.len().saturating_sub(max_bytes);
-    while !s.is_char_boundary(start) {
-        start = start.saturating_add(1);
-    }
-    s.get(start..).unwrap_or_default().to_owned()
-}
-
 pub(super) async fn kill_and_reap(child: &mut tokio::process::Child) {
     if let Err(err) = child.kill().await {
         tracing::warn!(error = %err, "failed to kill bwrap child process");
@@ -602,7 +593,7 @@ mod tests {
         let redacted =
             super::redact_secrets(&String::from_utf8_lossy(&captured.tail.bytes), &secrets);
         assert!(redacted.contains("[REDACTED]"));
-        let stored = super::tail_truncate_str(redacted, 10);
+        let stored = factory_core::text::tail_bytes(&redacted, 10);
         assert!(
             !stored.contains("s3cr3t"),
             "stored tail leaked secret head: {stored:?}"
@@ -614,8 +605,8 @@ mod tests {
     }
 
     #[test]
-    fn tail_truncate_str_respects_utf8_boundaries() {
-        assert_eq!(super::tail_truncate_str("hello".to_owned(), 5), "hello");
-        assert_eq!(super::tail_truncate_str("éabc".to_owned(), 4), "abc");
+    fn tail_bytes_respects_utf8_boundaries() {
+        assert_eq!(factory_core::text::tail_bytes("hello", 5), "hello");
+        assert_eq!(factory_core::text::tail_bytes("éabc", 4), "abc");
     }
 }

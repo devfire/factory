@@ -5,7 +5,7 @@ use factory_core::model::MAX_ARTIFACT_BYTES;
 use reqwest::Method;
 use uuid::Uuid;
 
-use crate::client::{ClientError, FactoryClient, read_bounded_bytes};
+use crate::client::{ClientError, FactoryClient};
 use crate::dto::TaskLogListResponse;
 
 impl FactoryClient {
@@ -62,7 +62,9 @@ impl FactoryClient {
         let resp = self
             .execute_with_retry(Method::GET, &url, None, None::<&()>)
             .await?;
-        read_bounded_bytes(resp, MAX_ARTIFACT_BYTES).await
+        factory_egress::read_body_capped(resp, MAX_ARTIFACT_BYTES)
+            .await
+            .map_err(|e| crate::client::map_body_error(MAX_ARTIFACT_BYTES, e))
     }
 }
 

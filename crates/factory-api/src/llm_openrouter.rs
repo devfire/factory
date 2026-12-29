@@ -14,7 +14,6 @@ use factory_core::llm_provider::{
 use serde::Deserialize;
 use url::Url;
 
-use crate::client::read_bounded_bytes;
 
 const AUTH_URL: &str = "https://openrouter.ai/auth";
 const KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
@@ -61,12 +60,13 @@ impl OpenRouterEnrollment {
     /// Returns [`LlmLoginError::ExchangeFailed`] if the HTTP client
     /// cannot be built.
     pub fn new() -> Result<Self, LlmLoginError> {
-        let client = reqwest::Client::builder()
-            .timeout(KEY_EXCHANGE_TIMEOUT)
-            .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("factory")
-            .build()
+        let client = factory_egress::outbound_client(&factory_egress::ClientTimeouts {
+            connect: Duration::from_secs(5),
+            total: Some(KEY_EXCHANGE_TIMEOUT),
+            read: None,
+        })
+        .user_agent("factory")
+        .build()
             .map_err(|_| LlmLoginError::ExchangeFailed {
                 reason: "failed to build HTTP client".to_owned(),
             })?;
@@ -142,7 +142,7 @@ impl LlmProviderEnrollment for OpenRouterEnrollment {
                 reason: format!("provider returned {}", response.status()),
             });
         }
-        let bytes = read_bounded_bytes(response, MAX_OAUTH_RESPONSE_BYTES)
+        let bytes = factory_egress::read_body_capped(response, MAX_OAUTH_RESPONSE_BYTES)
             .await
             .map_err(|_| LlmLoginError::InvalidResponse {
                 reason: "response was not the expected keys payload".to_owned(),

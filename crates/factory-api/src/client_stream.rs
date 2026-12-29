@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::client::{
-    ClientError, FactoryClient, MAX_LIST_RESPONSE_BYTES, parse_retry_after, read_bounded_bytes,
+    ClientError, FactoryClient, MAX_LIST_RESPONSE_BYTES, parse_retry_after,
     status_error,
 };
 use crate::client_intake::ListWorkItemsParams;
@@ -209,7 +209,7 @@ impl<'a> SseConnection<'a> {
                         .is_some_and(|value| value.starts_with("text/event-stream"));
                     if !is_event_stream {
                         let status = response.status();
-                        let body = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
+                        let body = factory_egress::read_body_capped(response, MAX_ERROR_BODY_BYTES)
                             .await
                             .unwrap_or_default();
                         return Err(status_error(status, &Method::GET, &url, &body));
@@ -220,7 +220,7 @@ impl<'a> SseConnection<'a> {
                 Ok(Ok(response)) => {
                     let status = response.status();
                     let retry_after = parse_retry_after(&response);
-                    let body = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
+                    let body = factory_egress::read_body_capped(response, MAX_ERROR_BODY_BYTES)
                         .await
                         .unwrap_or_default();
                     let error = status_error(status, &Method::GET, &url, &body);

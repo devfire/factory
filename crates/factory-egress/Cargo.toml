@@ -12,6 +12,10 @@ workspace = true
 [dependencies]
 factory-core.workspace = true
 reqwest.workspace = true
+secrecy.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+url.workspace = true
 
 [features]
 # Test-only DNS pins; never enabled in production builds.

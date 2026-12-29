@@ -116,19 +116,6 @@ pub fn attribution_trailer(requested_by: &str, run_id: RunId) -> String {
     format!("Requested-by: {login}\nFactory-Run: {run_id}")
 }
 
-/// UTF-8 char-boundary-safe truncation to at most `max_chars` scalar values.
-#[must_use]
-pub fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() && max_chars > 3 {
-        let head: String = truncated.chars().take(max_chars - 3).collect();
-        format!("{head}...")
-    } else {
-        truncated
-    }
-}
-
 /// Neutralizes untrusted forge text (issue titles, LLM decline reasons) so
 /// posting it into a GitHub PR body or issue comment cannot trigger accidental
 /// `@mentions`, markdown image tracking beacons `![...](...)`, GitHub

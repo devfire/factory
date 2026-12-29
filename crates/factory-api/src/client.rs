@@ -213,11 +213,13 @@ impl FactoryClient {
             parsed.set_path(&with_slash);
         }
 
-        let http = reqwest::Client::builder()
-            .connect_timeout(policy.connect_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| ClientError::Config(e.to_string()))?;
+        let http = factory_egress::outbound_client(&factory_egress::ClientTimeouts {
+            connect: policy.connect_timeout,
+            total: None,
+            read: None,
+        })
+        .build()
+        .map_err(|e| ClientError::Config(e.to_string()))?;
 
         Ok(Self {
             http,
@@ -384,7 +386,9 @@ impl FactoryClient {
         let resp = self
             .execute_with_retry(Method::GET, &url, None, None::<&()>)
             .await?;
-        read_bounded_bytes(resp, MAX_ARTIFACT_BYTES).await
+        factory_egress::read_body_capped(resp, MAX_ARTIFACT_BYTES)
+        .await
+        .map_err(|e| map_body_error(MAX_ARTIFACT_BYTES, e))
     }
 
     /// Validates a workflow via `POST /v1/workflows/validate`.
@@ -430,7 +434,9 @@ impl FactoryClient {
         }
         let response = request.send().await?;
         let status = response.status();
-        let body = read_bounded_bytes(response, MAX_JSON_RESPONSE_BYTES).await?;
+        let body = factory_egress::read_body_capped(response, MAX_JSON_RESPONSE_BYTES)
+            .await
+            .map_err(|e| map_body_error(MAX_JSON_RESPONSE_BYTES, e))?;
         if status.is_success() {
             Ok(ConvertOutcome::Converted(Box::new(serde_json::from_slice(
                 &body,
@@ -563,7 +569,9 @@ impl FactoryClient {
         }
         let resp = req.send().await.map_err(ClientError::Transport)?;
         let status = resp.status();
-        let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+        let bytes = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
+            .await
+            .map_err(|e| map_body_error(MAX_JSON_RESPONSE_BYTES, e))?;
         if status.is_success() {
             Ok(serde_json::from_slice(&bytes)?)
         } else if let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&bytes) {
@@ -615,7 +623,9 @@ impl FactoryClient {
         let resp = self
             .execute_with_retry(method, url, idempotency_key, body)
             .await?;
-        let bytes = read_bounded_bytes(resp, max_bytes).await?;
+        let bytes = factory_egress::read_body_capped(resp, max_bytes)
+            .await
+            .map_err(|e| map_body_error(max_bytes, e))?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -676,7 +686,7 @@ impl FactoryClient {
                         return Ok(resp);
                     }
                     let retry_after = parse_retry_after(&resp);
-                    let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES)
+                    let bytes = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
                         .await
                         .unwrap_or_default();
                     let problem = serde_json::from_slice::<ProblemDetails>(&bytes).ok();
@@ -805,21 +815,13 @@ async fn sleep_within_deadline(delay: Duration, deadline: Instant) -> bool {
     Instant::now() < deadline
 }
 
-pub(crate) async fn read_bounded_bytes(
-    mut resp: Response,
+/// Maps the shared capped-reader failure onto [`ClientError`].
+pub(crate) fn map_body_error(
     max_bytes: usize,
-) -> Result<Vec<u8>, ClientError> {
-    if let Some(declared) = resp.content_length()
-        && usize::try_from(declared).is_ok_and(|n| n > max_bytes)
-    {
-        return Err(ClientError::ResponseTooLarge { max_bytes });
+    err: factory_egress::BodyReadError,
+) -> ClientError {
+    match err {
+        factory_egress::BodyReadError::TooLarge => ClientError::ResponseTooLarge { max_bytes },
+        factory_egress::BodyReadError::Failed(e) => ClientError::Transport(e),
     }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(ClientError::ResponseTooLarge { max_bytes });
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
 }

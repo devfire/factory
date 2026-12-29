@@ -36,11 +36,13 @@ impl McpHttpClient {
                 PinnedEgressResolver::with_shared_overrides(scope, Arc::clone(overrides));
             #[cfg(not(any(test, feature = "test-support")))]
             let resolver = PinnedEgressResolver::new(scope);
-            reqwest::Client::builder()
+            factory_egress::outbound_client(&factory_egress::ClientTimeouts {
+                    connect: Duration::from_secs(10),
+                    total: None,
+                    read: None,
+                })
                 .dns_resolver(Arc::new(resolver))
-                .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
-                .connect_timeout(Duration::from_secs(10))
                 .build()
         };
         Ok(Self {

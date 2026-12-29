@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use factory_core::events::{ChangeEvent, ChangeSubscription, idle_delay, next_wake};
-use factory_core::forge::{ForgeIssueApi, neutralize_forge_text, truncate_chars};
+use factory_core::forge::{ForgeIssueApi, neutralize_forge_text};
+use factory_core::text::truncate_chars;
 use factory_core::intake::{
     ClaimedOutboxItem, OutboxRenderContext, StatusOutboxStore, WebhookDeliveryStore,
     WorkItemStatus, WorkSourceKind,

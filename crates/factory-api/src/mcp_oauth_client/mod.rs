@@ -118,12 +118,13 @@ impl McpOAuthHttpClient {
         resolver: impl Fn(AddressScope) -> PinnedEgressResolver,
     ) -> Result<Self, McpOAuthError> {
         let http = |scope| {
-            reqwest::Client::builder()
+            factory_egress::outbound_client(&factory_egress::ClientTimeouts {
+                    connect: Duration::from_secs(5),
+                    total: Some(Duration::from_secs(10)),
+                    read: None,
+                })
                 .dns_resolver(Arc::new(resolver(scope)))
-                .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|e| McpOAuthError::Config(e.to_string()))
         };
@@ -190,6 +191,7 @@ impl McpOAuthHttpClient {
     pub(crate) async fn post_token<'a>(
         &self,
         token_endpoint: &url::Url,
+        client_id: &'a str,
         mut form: Vec<(&'a str, &'a str)>,
         client_secret: Option<&'a SecretString>,
         auth_method: TokenEndpointAuthMethod,
@@ -207,12 +209,8 @@ impl McpOAuthHttpClient {
                 }
             }
             TokenEndpointAuthMethod::ClientSecretBasic => {
-                // client_id is in the form; reqwest basic auth needs it separately — caller
-                // duplicates it into the form, so pull it back out here.
-                let client_id = form
-                    .iter()
-                    .find(|(k, _)| *k == "client_id")
-                    .map_or_default(|(_, v)| *v);
+                // reqwest basic auth needs client_id separately from the
+                // form body, so callers pass it as an argument.
                 let (client_id, client_secret) = basic_auth_credentials(client_id, client_secret);
                 req = req.basic_auth(client_id, client_secret);
             }
@@ -362,24 +360,14 @@ pub(crate) fn parse_token_response(
 }
 
 pub(crate) async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, McpOAuthError> {
-    crate::client::read_bounded_bytes(resp, MAX_OAUTH_RESPONSE_BYTES)
+    factory_egress::read_body_capped(resp, MAX_OAUTH_RESPONSE_BYTES)
         .await
         .map_err(|err| match err {
-            crate::client::ClientError::ResponseTooLarge { .. } => {
+            factory_egress::BodyReadError::TooLarge => {
                 McpOAuthError::Transient("oauth response too large".to_owned())
             }
-            crate::client::ClientError::Transport(inner) => {
+            factory_egress::BodyReadError::Failed(inner) => {
                 McpOAuthError::Transient(inner.to_string())
-            }
-            crate::client::ClientError::InvalidUrl(_)
-            | crate::client::ClientError::Config(_)
-            | crate::client::ClientError::Decode(_)
-            | crate::client::ClientError::Api { .. }
-            | crate::client::ClientError::UnexpectedStatus { .. }
-            | crate::client::ClientError::DeviceFlow { .. }
-            | crate::client::ClientError::DeadlineExceeded
-            | crate::client::ClientError::StreamClosed => {
-                McpOAuthError::Transient("oauth response decode failed".to_owned())
             }
         })
 }
@@ -437,7 +425,7 @@ pub async fn exchange_authorization_code(
         form.push(("resource", r));
     }
     let tok = client
-        .post_token(token_endpoint, form, client_secret, auth_method)
+        .post_token(token_endpoint, client_id, form, client_secret, auth_method)
         .await
         .map_err(|e| match e {
             TokenCallError::Rejected(m) => McpOAuthError::Rejected(m),

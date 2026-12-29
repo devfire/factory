@@ -178,15 +178,16 @@ impl CredentialProxy {
             test_egress_dial: Mutex::new(HashMap::new()),
             // Never follow redirects: a redirected request would carry the
             // injected real provider key to an attacker-chosen host.
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
+            client: factory_egress::outbound_client(&factory_egress::ClientTimeouts {
+                connect: Duration::from_secs(10),
                 // Idle bound only (headers and each body chunk). No total
-                // `timeout`: it would cut off an active generation and lose
+                // timeout: it would cut off an active generation and lose
                 // its final usage event. The grant's `cancel` token (TTL or
                 // revocation) bounds the whole request instead.
-                .read_timeout(Duration::from_secs(60))
-                .build()?,
+                total: None,
+                read: Some(Duration::from_secs(60)),
+            })
+            .build()?,
         });
         Ok(Self { state })
     }

@@ -17,9 +17,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
-use crate::client::read_bounded_bytes;
 
-const AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const USER_URL: &str = "https://api.github.com/user";
 const MEMBERSHIPS_URL: &str = "https://api.github.com/user/memberships/orgs";
@@ -63,13 +61,14 @@ impl GithubProvider {
     /// Returns [`IdentityError::ClientBuildFailed`] if the HTTP client
     /// cannot be built.
     pub fn new(client_id: String, client_secret: SecretString) -> Result<Self, IdentityError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("factory")
-            .build()
-            .map_err(|_| IdentityError::ClientBuildFailed)?;
+        let client = factory_egress::outbound_client(&factory_egress::ClientTimeouts {
+            connect: Duration::from_secs(5),
+            total: Some(Duration::from_secs(10)),
+            read: None,
+        })
+        .user_agent("factory")
+        .build()
+        .map_err(|_| IdentityError::ClientBuildFailed)?;
         Ok(Self {
             client_id,
             client_secret,
@@ -82,7 +81,7 @@ async fn bounded_json<T: DeserializeOwned>(
     response: reqwest::Response,
     err: impl Fn(String) -> IdentityError,
 ) -> Result<T, IdentityError> {
-    let bytes = read_bounded_bytes(response, MAX_OAUTH_RESPONSE_BYTES)
+    let bytes = factory_egress::read_body_capped(response, MAX_OAUTH_RESPONSE_BYTES)
         .await
         .map_err(|e| err(e.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))
@@ -95,16 +94,13 @@ impl IdentityProvider for GithubProvider {
     }
 
     fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url {
-        // The base URL is a compile-time constant and must parse.
-        #[allow(clippy::expect_used)]
-        let mut url = Url::parse(AUTHORIZE_URL).expect("static authorize URL parses");
-        url.query_pairs_mut()
-            .append_pair("client_id", &self.client_id)
-            .append_pair("scope", SCOPES)
-            .append_pair("state", state)
-            .append_pair("code_challenge", pkce_challenge)
-            .append_pair("code_challenge_method", "S256");
-        url
+        factory_egress::github::authorize_url(
+            "https://github.com",
+            Some(&self.client_id),
+            Some(SCOPES),
+            state,
+            pkce_challenge,
+        )
     }
 
     async fn authenticate(
@@ -129,35 +125,17 @@ impl GithubProvider {
         code: &str,
         verifier: &str,
     ) -> Result<SecretString, IdentityError> {
-        let form = [
-            ("client_id", self.client_id.as_str()),
-            ("client_secret", self.client_secret.expose_secret()),
-            ("code", code),
-            ("code_verifier", verifier),
-        ];
-        let response = self
-            .client
-            .post(TOKEN_URL)
-            .header("Accept", "application/json")
-            .form(&form)
-            .send()
-            .await
-            .map_err(|_| IdentityError::ExchangeFailed)?;
-        if !response.status().is_success() {
-            return Err(IdentityError::ExchangeFailed);
-        }
-        let body: serde_json::Value =
-            bounded_json(response, |_| IdentityError::ExchangeFailed).await?;
-        // GitHub reports OAuth errors in a 200 JSON body (`error` field).
-        if body.get("error").is_some() {
-            return Err(IdentityError::ExchangeFailed);
-        }
-        let access_token = body
-            .get("access_token")
-            .and_then(serde_json::Value::as_str)
-            .filter(|token| !token.is_empty())
-            .ok_or(IdentityError::ExchangeFailed)?;
-        Ok(SecretString::from(access_token.to_owned()))
+        factory_egress::github::exchange_code(
+            &self.client,
+            TOKEN_URL,
+            &self.client_id,
+            &self.client_secret,
+            code,
+            verifier,
+            MAX_OAUTH_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(|_| IdentityError::ExchangeFailed)
     }
 
     async fn fetch_user(&self, token: &SecretString) -> Result<ExternalIdentity, IdentityError> {

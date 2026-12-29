@@ -76,6 +76,7 @@ pub mod percent_encoding;
 pub mod ports;
 pub mod repository;
 pub mod skill;
+pub mod text;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod worker;

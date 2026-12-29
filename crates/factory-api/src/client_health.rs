@@ -2,7 +2,7 @@
 
 use reqwest::Method;
 
-use crate::client::{ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, read_bounded_bytes};
+use crate::client::{ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES};
 use crate::dto::HealthResponse;
 
 impl FactoryClient {
@@ -43,7 +43,9 @@ impl FactoryClient {
         let response = self
             .execute_with_retry(Method::GET, &url, None, None::<&()>)
             .await?;
-        let bytes = read_bounded_bytes(response, MAX_JSON_RESPONSE_BYTES).await?;
+        let bytes = factory_egress::read_body_capped(response, MAX_JSON_RESPONSE_BYTES)
+            .await
+            .map_err(|e| crate::client::map_body_error(MAX_JSON_RESPONSE_BYTES, e))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }

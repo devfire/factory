@@ -99,15 +99,6 @@ fn format_condition_short(cond: &ChoiceCondition) -> String {
     }
 }
 
-fn truncate_label(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        return raw.to_owned();
-    }
-    let mut out: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
 pub(super) fn extract_raw_edges(def: &WorkflowDef) -> Vec<RawEdge> {
     let mut raw = Vec::new();
     for (name, state) in &def.states {
@@ -134,7 +125,7 @@ pub(super) fn extract_raw_edges(def: &WorkflowDef) -> Vec<RawEdge> {
                         from: name.clone(),
                         to: catch.next.clone(),
                         kind: RawEdgeKind::Catch,
-                        label: truncate_label(&err_label, 22),
+                        label: factory_core::text::truncate_ellipsis(&err_label, 22),
                         tooltip: format!("Catch ({all_errs}) → {}", catch.next),
                         is_back: false,
                     });
@@ -165,7 +156,7 @@ pub(super) fn extract_raw_edges(def: &WorkflowDef) -> Vec<RawEdge> {
                         from: name.clone(),
                         to: rule.next.clone(),
                         kind: RawEdgeKind::Choice,
-                        label: truncate_label(&full, 22),
+                        label: factory_core::text::truncate_ellipsis(&full, 22),
                         tooltip: format!("{full} → {}", rule.next),
                         is_back: false,
                     });
@@ -216,7 +207,7 @@ fn coalesce_parallel_edges(raw: Vec<RawEdge>) -> Vec<RawEdge> {
                         "default".clone_into(&mut existing.label);
                     } else {
                         existing.label =
-                            truncate_label(&format!("{} / {}", existing.label, edge.label), 24);
+                            factory_core::text::truncate_ellipsis(&format!("{} / {}", existing.label, edge.label), 24);
                     }
                 }
                 if !edge.tooltip.is_empty() {

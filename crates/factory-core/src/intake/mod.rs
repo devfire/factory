@@ -11,7 +11,7 @@ pub mod webhooks;
 
 pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES};
 pub use ports::{IntakeRuleStore, StatusOutboxStore, WorkItemStore};
-pub use prompt::{render_work_item_prompt, truncate_utf8_bytes, validate_work_item_run_inputs};
+pub use prompt::{render_work_item_prompt, validate_work_item_run_inputs};
 pub use rules::{
     IntakeRule, IntakeRuleListCursor, IntakeRulePatch, NewIntakeRule, TriggerFilter, TriggerKind,
 };

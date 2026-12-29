@@ -20,6 +20,7 @@ factory-egress.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 http.workspace = true
+ipnet.workspace = true
 metrics.workspace = true
 reqwest.workspace = true
 ring.workspace = true

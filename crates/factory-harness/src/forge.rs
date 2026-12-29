@@ -349,14 +349,9 @@ async fn send_capped(request: RequestBuilder, cap: usize) -> Result<Vec<u8>, Fai
         }
         return Err(Failed { status: Some(status), detail });
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Failed::none())? {
-        if body.len().saturating_add(chunk.len()) > cap {
-            return Err(Failed::none());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    factory_egress::read_body_capped(response, cap)
+        .await
+        .map_err(|_| Failed::none())
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, ForgeError> {
@@ -411,11 +406,13 @@ impl GitHubApp {
         .map_err(|_| bad_key())?;
         // No redirects (they could carry a token elsewhere), bounded waits,
         // and the User-Agent GitHub requires.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("factory-forge/", env!("CARGO_PKG_VERSION")))
-            .build()
+        let client = factory_egress::outbound_client(&factory_egress::ClientTimeouts {
+            connect: Duration::from_secs(20),
+            total: Some(Duration::from_secs(20)),
+            read: None,
+        })
+        .user_agent(concat!("factory-forge/", env!("CARGO_PKG_VERSION")))
+        .build()
             .map_err(|_| ForgeError::Configuration("HTTP client could not be built".to_owned()))?;
         Ok(Self {
             client,
@@ -589,35 +586,27 @@ impl GitHubApp {
         let oauth = self.oauth.as_ref().ok_or_else(|| {
             ForgeError::Configuration("the App's OAuth client is not configured".to_owned())
         })?;
-        let request = self
-            .client
-            .post(format!("{}/login/oauth/access_token", self.web_base))
-            .header("Accept", "application/json")
-            .form(&[
-                ("client_id", oauth.client_id.as_str()),
-                ("client_secret", oauth.client_secret.expose_secret()),
-                ("code", code),
-                ("code_verifier", verifier),
-            ]);
-        let body: Value = decode(
-            &send(request)
-                .await
-                .map_err(|e| e.into_error(ForgeError::Authorization))?,
-        )?;
-        // OAuth errors arrive as a 200 with no `access_token`.
-        body.get("access_token")
-            .and_then(Value::as_str)
-            .filter(|token| !token.is_empty())
-            .map(|token| ForgeToken::new(token.to_owned()))
-            .ok_or_else(|| {
-                // Only GitHub's error code: the rest of the body is not ours to log.
-                let code = body.get("error").and_then(Value::as_str);
-                tracing::warn!(
-                    github_error = code.unwrap_or("none"),
-                    "GitHub refused the App sign-in code exchange"
-                );
+        let token = factory_egress::github::exchange_code(
+            &self.client,
+            &format!("{}/login/oauth/access_token", self.web_base),
+            &oauth.client_id,
+            &oauth.client_secret,
+            code,
+            verifier,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(|err| match err {
+            factory_egress::github::GithubExchangeError::InvalidResponse => {
+                ForgeError::UnexpectedResponse
+            }
+            factory_egress::github::GithubExchangeError::Refused
+            | factory_egress::github::GithubExchangeError::Transport(_)
+            | factory_egress::github::GithubExchangeError::TooLarge => {
                 ForgeError::Authorization
-            })
+            }
+        })?;
+        Ok(ForgeToken::new(token.expose_secret().to_owned()))
     }
 }
 
@@ -732,19 +721,13 @@ impl ForgeConnectApi for GitHubApp {
     }
 
     fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url {
-        // The host was validated as a bare host name, so this parses.
-        #[allow(clippy::expect_used)]
-        let mut url = Url::parse(&format!("{}/login/oauth/authorize", self.web_base))
-            .expect("validated host forms a URL");
-        if let Some(oauth) = &self.oauth {
-            url.query_pairs_mut()
-                .append_pair("client_id", &oauth.client_id);
-        }
-        url.query_pairs_mut()
-            .append_pair("state", state)
-            .append_pair("code_challenge", pkce_challenge)
-            .append_pair("code_challenge_method", "S256");
-        url
+        factory_egress::github::authorize_url(
+            &self.web_base,
+            self.oauth.as_ref().map(|oauth| oauth.client_id.as_str()),
+            None,
+            state,
+            pkce_challenge,
+        )
     }
 
     fn install_url(&self) -> Url {

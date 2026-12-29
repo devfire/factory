@@ -41,6 +41,7 @@ impl McpTokenRefresher for HttpMcpTokenRefresher {
             .client
             .post_token(
                 req.token_endpoint.url(),
+                &req.client_id,
                 refresh_form(req),
                 req.client_secret.as_ref(),
                 req.token_endpoint_auth_method,
@@ -178,7 +179,7 @@ mod tests {
         // `refresh` only accepts https endpoints, so post its form to the mock directly.
         assert!(
             client
-                .post_token(&url, refresh_form(&req), secret, auth_method)
+                .post_token(&url, &req.client_id, refresh_form(&req), secret, auth_method)
                 .await
                 .is_ok()
         );

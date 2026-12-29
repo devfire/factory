@@ -305,14 +305,14 @@ fn prepare_git_publish_action(
         change_request_body,
     ) {
         (Some(base), Some(title), Some(body)) => {
-            let rendered_title = crate::forge::truncate_chars(
+            let rendered_title = crate::text::truncate_chars(
                 &render_work_item_placeholders(title, claimed.run.origin.as_ref())
                     .chars()
                     .filter(|c| !c.is_control())
                     .collect::<String>(),
                 200,
             );
-            let rendered_body = crate::intake::truncate_utf8_bytes(
+            let rendered_body = crate::text::truncate_bytes(
                 &render_work_item_placeholders(body, claimed.run.origin.as_ref()),
                 MAX_TEXT_LEN,
             )
@@ -470,7 +470,7 @@ fn work_item_template_values(
 ) -> (String, String, String, String) {
     match origin {
         Some(orig) => {
-            let title = crate::forge::truncate_chars(
+            let title = crate::text::truncate_chars(
                 &crate::forge::neutralize_forge_text(&orig.title),
                 140,
             );

@@ -39,7 +39,7 @@ pub mod webhook_verify;
 pub use state::{ApiState, ApiStateDeps, BrowserLogin};
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -91,9 +91,8 @@ pub trait ReadinessCheck: Send + Sync + 'static {
 /// request is a trusted reverse proxy whose `X-Forwarded-For` may be believed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpCidr {
-    /// Network address with host bits already masked off.
-    network: IpAddr,
-    prefix_len: u8,
+    /// The range, with host bits already masked off.
+    net: ipnet::IpNet,
 }
 
 impl IpCidr {
@@ -126,10 +125,13 @@ impl IpCidr {
         if prefix_len > max_prefix {
             return Err(IpCidrParseError(value.to_owned()));
         }
-        Ok(Self {
-            network: mask_ip(ip, prefix_len),
-            prefix_len,
-        })
+        let net = ipnet::IpNet::new(ip, prefix_len)
+            .map_err(|_| IpCidrParseError(value.to_owned()))?;
+        // Store the truncated network so equality matches the masked
+        // representation the hand-written parser produced.
+        let net = ipnet::IpNet::new(net.network(), prefix_len)
+            .map_err(|_| IpCidrParseError(value.to_owned()))?;
+        Ok(Self { net })
     }
 
     /// Whether `ip` falls in this range. IPv4-mapped IPv6 addresses
@@ -137,16 +139,7 @@ impl IpCidr {
     /// over a dual-stack socket still matches an IPv4 CIDR.
     #[must_use]
     pub fn contains(&self, ip: &IpAddr) -> bool {
-        let ip = normalize_ip(*ip);
-        match (self.network, ip) {
-            (IpAddr::V4(network), IpAddr::V4(ip)) => {
-                u32::from(network) == mask_v4(u32::from(ip), self.prefix_len)
-            }
-            (IpAddr::V6(network), IpAddr::V6(ip)) => {
-                u128::from(network) == mask_v6(u128::from(ip), self.prefix_len)
-            }
-            _ => false,
-        }
+        self.net.contains(&normalize_ip(*ip))
     }
 }
 
@@ -154,29 +147,6 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 @ IpAddr::V4(_) => v4,
-    }
-}
-
-fn mask_ip(ip: IpAddr, prefix_len: u8) -> IpAddr {
-    match normalize_ip(ip) {
-        IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(mask_v4(u32::from(v4), prefix_len))),
-        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(mask_v6(u128::from(v6), prefix_len))),
-    }
-}
-
-fn mask_v4(value: u32, prefix_len: u8) -> u32 {
-    if prefix_len == 0 {
-        0
-    } else {
-        value & (u32::MAX << (32 - prefix_len))
-    }
-}
-
-fn mask_v6(value: u128, prefix_len: u8) -> u128 {
-    if prefix_len == 0 {
-        0
-    } else {
-        value & (u128::MAX << (128 - prefix_len))
     }
 }
 

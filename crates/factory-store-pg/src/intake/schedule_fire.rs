@@ -7,8 +7,9 @@ use factory_core::error::StoreError;
 use factory_core::intake::{
     CronSchedule, DueSchedule, EnqueueOutcome, FireOutcome, MAX_CONSECUTIVE_SCHEDULE_FAILURES,
     MisfirePolicy, NewWorkItem, OverlapPolicy, SCHEDULE_MISFIRE_GRACE, Schedule, WorkItemCreator,
-    WorkItemStatus, WorkSourceKind, truncate_utf8_bytes,
+    WorkItemStatus, WorkSourceKind,
 };
+use factory_core::text::truncate_bytes;
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
@@ -211,7 +212,7 @@ impl PgStore {
         let at_limit = counts && i64::from(failures) + 1 >= limit;
         let gives_up = at_limit || next_occurrence.is_some_and(|next| retry_at >= next);
         let reason = err.to_string();
-        let short_reason = truncate_utf8_bytes(&reason, MAX_LAST_ERROR_BYTES);
+        let short_reason = truncate_bytes(&reason, MAX_LAST_ERROR_BYTES);
         if gives_up {
             // Never replay missed occurrences one by one after downtime:
             // resume at the first occurrence after now (#318).

@@ -7,19 +7,6 @@ use super::types::{
     MAX_VERIFY_COMMAND_ARG_BYTES, MAX_VERIFY_COMMAND_ARGS, MAX_WORK_ITEM_PROMPT_BYTES,
 };
 
-/// Truncates `text` to at most `max_bytes` along a valid UTF-8 char boundary.
-#[must_use]
-pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.get(..end).unwrap_or("")
-}
-
 /// Sanitizes an untrusted segment for embedding in the rendered prompt:
 /// strips NUL bytes and escapes `<` so the segment can never open or close
 /// a delimiter tag (any case/whitespace variant), keeping it inside its block.
@@ -96,7 +83,7 @@ pub fn render_work_item_prompt(
             return value;
         }
         let budget = remaining / occurrences;
-        let truncated = truncate_utf8_bytes(&value, budget).to_owned();
+        let truncated = crate::text::truncate_bytes(&value, budget).to_owned();
         remaining = remaining.saturating_sub(truncated.len().saturating_mul(occurrences));
         truncated
     };
@@ -146,7 +133,7 @@ pub fn render_work_item_prompt(
             break;
         }
     }
-    truncate_utf8_bytes(&rendered, MAX_WORK_ITEM_PROMPT_BYTES).to_owned()
+    crate::text::truncate_bytes(&rendered, MAX_WORK_ITEM_PROMPT_BYTES).to_owned()
 }
 
 /// Validates prompt, `verify_command`, and `LimitCeiling` bounds shared by

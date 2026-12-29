@@ -146,13 +146,13 @@ pub(super) async fn build_mcp_response(
 }
 
 async fn read_bounded(upstream: reqwest::Response) -> Result<Vec<u8>, Response<Body>> {
-    crate::body::read_body_capped(upstream, MAX_MCP_RESPONSE_BYTES)
+    factory_egress::read_body_capped(upstream, MAX_MCP_RESPONSE_BYTES)
         .await
         .map_err(|err| match err {
-            crate::body::BodyReadError::TooLarge => {
+            factory_egress::BodyReadError::TooLarge => {
                 error_response(StatusCode::BAD_GATEWAY, "MCP upstream response too large")
             }
-            crate::body::BodyReadError::Failed => {
+            factory_egress::BodyReadError::Failed(_) => {
                 error_response(StatusCode::BAD_GATEWAY, "MCP upstream read failed")
             }
         })
