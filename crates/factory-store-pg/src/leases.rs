@@ -133,18 +133,21 @@ impl PgStore {
         let attempt_num_i32 = cnt.saturating_add(1);
         let attempt_id = AttemptId::new();
 
-        sqlx::query(
+        // `started_at` is stamped on the database clock, like
+        // `last_heartbeat_at`: the reclaim sweep charges
+        // `last_heartbeat_at - started_at`, so both ends of that span must
+        // share one clock or worker/DB clock skew becomes active time.
+        let started_at: DateTime<Utc> = sqlx::query_scalar(
             "INSERT INTO task_attempts (id, task_id, attempt_number, external_execution_id, status, started_at, is_agent_invocation) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             VALUES ($1, $2, $3, $4, $5, NOW(), $6) RETURNING started_at",
         )
         .bind(attempt_id.as_uuid())
         .bind(task_id.as_uuid())
         .bind(attempt_num_i32)
         .bind(external_id.as_str())
         .bind(AttemptStatus::Running.as_db_str())
-        .bind(now)
         .bind(kind.is_agent())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
 
@@ -171,7 +174,7 @@ impl PgStore {
             exit_code: None,
             cost_usd: None,
             error_kind: None,
-            started_at: now,
+            started_at,
             finished_at: None,
         })
     }

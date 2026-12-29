@@ -803,11 +803,11 @@ async fn work_items_max_limit_pages_past_200_items(pool: PgPool) {
     .await;
     assert_eq!(st, 200, "{page1}");
     assert_eq!(page1["work_items"].as_array().unwrap().len(), 200);
-    assert_eq!(page1["next_cursor"].as_str().unwrap(), "200");
+    let cursor = page1["next_cursor"].as_str().unwrap().to_owned();
     let (st, page2) = send(
         r,
         Method::GET,
-        "/v1/work-items?status=succeeded&limit=200&cursor=200",
+        &format!("/v1/work-items?status=succeeded&limit=200&cursor={cursor}"),
         &w.admin,
         None,
     )

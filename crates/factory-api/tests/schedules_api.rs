@@ -417,9 +417,9 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
         scheduled_for: next.0,
         ..due
     };
-    let FireOutcome::Failed { disabled, .. } = store.fire_schedule(&due, next.0).await.unwrap()
-    else {
-        panic!("expected the firing to be given up at the failure limit");
+    let outcome = store.fire_schedule(&due, next.0).await.unwrap();
+    let FireOutcome::Failed { disabled, .. } = outcome else {
+        panic!("expected the firing to be given up at the failure limit, got {outcome:?}");
     };
     assert!(disabled);
     let outcome: String = sqlx::query_scalar(

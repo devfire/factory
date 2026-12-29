@@ -23,7 +23,7 @@ const HELPERS = `
   window.drag = (from, to, start = center(from)) => { fire(from, 'pointerdown', start); fire(window, 'pointermove', to); fire(window, 'pointerup', to); };
   window.click = n => n.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   window.key = (key, extra = {}) => (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
-  window.stored = () => JSON.parse(sessionStorage.getItem('factory:wf-draft:new'));
+  window.stored = () => JSON.parse(sessionStorage.getItem('factory:wf-draft:anon:new'));
   // Share of points along a wire at which the wire itself is what is on top.
   window.visible = path => {
     const length = path.getTotalLength(), m = path.getScreenCTM();
