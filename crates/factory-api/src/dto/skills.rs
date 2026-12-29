@@ -1,7 +1,7 @@
 //! Wire DTOs for tenant skill (`SKILL.md`) endpoints.
 
 use chrono::{DateTime, Utc};
-use factory_core::skill::{ParsedSkill, PatchSkillRequest, Skill, render_skill_md};
+use factory_core::skill::{ParsedSkill, PatchSkillRequest, Skill, SkillError, render_skill_md};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -79,25 +79,23 @@ pub struct SkillResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-impl From<&Skill> for SkillResponse {
-    fn from(skill: &Skill) -> Self {
-        // Rendering a persisted skill cannot fail (it was rendered from
-        // the same parts at creation); fall back to an empty document
-        // rather than panicking if that invariant is ever broken.
+impl TryFrom<&Skill> for SkillResponse {
+    type Error = SkillError;
+
+    fn try_from(skill: &Skill) -> Result<Self, Self::Error> {
         let markdown = render_skill_md(&ParsedSkill {
             name: skill.name.clone(),
             description: skill.description.clone(),
             body: skill.body.clone(),
-        })
-        .unwrap_or_default();
-        Self {
+        })?;
+        Ok(Self {
             id: skill.id.as_uuid(),
             name: skill.name.clone(),
             description: skill.description.clone(),
             markdown,
             created_at: skill.created_at,
             updated_at: skill.updated_at,
-        }
+        })
     }
 }
 
@@ -105,4 +103,31 @@ impl From<&Skill> for SkillResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct SkillListResponse {
     pub skills: Vec<SkillResponse>,
+}
+
+#[cfg(test)]
+mod tests {
+    use factory_core::ids::SkillId;
+
+    use super::*;
+
+    fn skill(name: &str) -> Skill {
+        let now = Utc::now();
+        Skill {
+            id: SkillId::new(),
+            name: name.to_owned(),
+            description: "desc".to_owned(),
+            body: "# body".to_owned(),
+            blob_id: Uuid::new_v4(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn unrenderable_skill_is_an_error_not_an_empty_document() {
+        let response = SkillResponse::try_from(&skill("ok-name")).unwrap();
+        assert!(response.markdown.contains("# body"));
+        assert!(SkillResponse::try_from(&skill("")).is_err());
+    }
 }

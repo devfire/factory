@@ -19,7 +19,7 @@ use crate::dto::{
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::work_items::work_item_filter;
 use crate::handlers::{ApiPath, ApiQuery, paginate, validate_limit};
-use crate::services::list_stream::{SnapshotItem, SnapshotStream};
+use crate::services::list_stream::SnapshotItem;
 use crate::services::stream::SessionRef;
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -50,7 +50,7 @@ pub struct StreamWorkItemsQuery {
 
 /// Frames each snapshot as a `snapshot` event carrying `wire(snapshot)`.
 pub(crate) fn sse<T, W>(
-    items: SnapshotStream<T>,
+    items: impl tokio_stream::Stream<Item = SnapshotItem<T>> + Send + 'static,
     wire: impl Fn(T) -> W + Send + 'static,
 ) -> Response
 where

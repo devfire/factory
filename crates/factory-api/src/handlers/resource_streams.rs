@@ -6,6 +6,7 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::RepositoryId;
 use factory_core::repository::MAX_REPOSITORIES_PAGE;
 use serde::Deserialize;
+use tokio_stream::StreamExt;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
@@ -19,7 +20,10 @@ use crate::dto::{
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::streams::sse;
 use crate::handlers::{ApiQuery, paginate, validate_limit};
-use crate::services::stream::SessionRef;
+use factory_core::error::StoreError;
+
+use crate::services::list_stream::SnapshotItem;
+use crate::services::stream::{SSE_MIN_READ_GAP, SessionRef};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -251,7 +255,19 @@ pub async fn stream_skills(
     Extension(session): Extension<SessionRef>,
 ) -> Result<Response, ApiError> {
     let items = state.follow_skills(auth, session).await?;
-    Ok(sse(items, |skills| SkillListResponse {
-        skills: skills.iter().map(SkillResponse::from).collect(),
-    }))
+    let items = items.map(|item| match item {
+        SnapshotItem::Snapshot(skills) => match skills
+            .iter()
+            .map(|skill| SkillResponse::try_from(skill).map_err(StoreError::from))
+            .collect::<Result<Vec<_>, StoreError>>()
+        {
+            Ok(skills) => SnapshotItem::Snapshot(SkillListResponse { skills }),
+            Err(err) => {
+                tracing::warn!(error = %err, "skills snapshot render failed; retrying stream");
+                SnapshotItem::Retry(SSE_MIN_READ_GAP)
+            }
+        },
+        SnapshotItem::Retry(delay) => SnapshotItem::Retry(delay),
+    });
+    Ok(sse(items, |response: SkillListResponse| response))
 }

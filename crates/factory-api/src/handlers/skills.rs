@@ -6,6 +6,7 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::SkillId;
 use uuid::Uuid;
@@ -32,9 +33,11 @@ pub async fn list_skills(
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<SkillListResponse>, ApiError> {
     let skills = state.skills().list(&auth).await?;
-    Ok(Json(SkillListResponse {
-        skills: skills.iter().map(SkillResponse::from).collect(),
-    }))
+    let skills = skills
+        .iter()
+        .map(|skill| SkillResponse::try_from(skill).map_err(StoreError::from))
+        .collect::<Result<_, _>>()?;
+    Ok(Json(SkillListResponse { skills }))
 }
 
 /// Parse a `SKILL.md` document and render it canonically, storing nothing.
@@ -71,7 +74,8 @@ pub async fn create_skill(
     ApiJson(body): ApiJson<CreateSkillApiRequest>,
 ) -> Result<Response, ApiError> {
     let skill = state.skills().create(&auth, body.markdown).await?;
-    Ok((StatusCode::CREATED, Json(SkillResponse::from(&skill))).into_response())
+    let skill = SkillResponse::try_from(&skill).map_err(StoreError::from)?;
+    Ok((StatusCode::CREATED, Json(skill)).into_response())
 }
 
 /// Fetch one skill in the caller's tenant.
@@ -90,7 +94,8 @@ pub async fn get_skill(
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<SkillResponse>, ApiError> {
     let skill = state.skills().get(&auth, SkillId::from_uuid(id)).await?;
-    Ok(Json(SkillResponse::from(&skill)))
+    let skill = SkillResponse::try_from(&skill).map_err(StoreError::from)?;
+    Ok(Json(skill))
 }
 
 /// Patch a skill's description and/or document (tenant admin only).
@@ -116,7 +121,8 @@ pub async fn patch_skill(
         .skills()
         .patch(&auth, SkillId::from_uuid(id), body.into())
         .await?;
-    Ok(Json(SkillResponse::from(&skill)))
+    let skill = SkillResponse::try_from(&skill).map_err(StoreError::from)?;
+    Ok(Json(skill))
 }
 
 /// Delete one skill in the caller's tenant (tenant admin only). Run
