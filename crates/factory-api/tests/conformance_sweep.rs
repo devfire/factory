@@ -43,6 +43,12 @@ async fn every_documented_refusal(pool: PgPool) {
     };
     let mut mismatches = Vec::new();
     let spec = Spec::checked_in();
+    // Methods each path serves, to pick one it does not for the 405 case.
+    let mut path_methods: std::collections::HashMap<&str, Vec<Method>> =
+        std::collections::HashMap::new();
+    for op in spec.operations() {
+        path_methods.entry(op.path).or_default().push(op.method.clone());
+    }
     for op in spec.operations() {
         let admin = call(
             &op,
@@ -55,8 +61,10 @@ async fn every_documented_refusal(pool: PgPool) {
             s.iter()
                 .all(|r| r.as_object().is_some_and(serde_json::Map::is_empty))
         });
-        for status in [400_u16, 401, 403, 404, 413, 415] {
-            if !documents(&op, status) || NEEDS_A_RESOURCE.contains(&(op.id, status)) {
+        for status in [400_u16, 401, 403, 404, 405, 413, 415, 422] {
+            // 405 is undocumented by design (axum answers it for every path),
+            // so it runs for every operation; the rest only when documented.
+            if status != 405 && (!documents(&op, status) || NEEDS_A_RESOURCE.contains(&(op.id, status))) {
                 continue;
             }
             let mut request = admin.clone();
@@ -149,6 +157,31 @@ async fn every_documented_refusal(pool: PgPool) {
                         Some("a".repeat(factory_api::webhook_verify::MAX_WEBHOOK_BODY_BYTES + 1));
                 }
                 413 => request.body = Some("a".repeat(256 * 1024 + 1)),
+                405 => {
+                    // A method the path does not serve: the router must answer
+                    // 405 (the conforming router skips undocumented 405s).
+                    let served = path_methods.get(op.path).cloned().unwrap_or_default();
+                    for candidate in [
+                        Method::GET,
+                        Method::POST,
+                        Method::PUT,
+                        Method::PATCH,
+                        Method::DELETE,
+                    ] {
+                        if !served.contains(&candidate) {
+                            request.method = candidate;
+                            break;
+                        }
+                    }
+                }
+                // Schema-invalid JSON data (valid syntax, wrong shape) is a
+                // 422 from ApiJson; query-only 422s are covered elsewhere.
+                // A JSON string, not an array: serde reads [] as an
+                // all-default struct.
+                422 if request.body.is_some() => {
+                    request.body = Some("\"not an object\"".to_owned());
+                }
+                422 => continue,
                 _ => request
                     .headers
                     .push(("content-type", "text/plain".to_owned())),

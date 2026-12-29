@@ -73,7 +73,7 @@ pub async fn list_workflow_revisions(
     security(("bearer" = [])),
     params(
         ("workflow_id" = Uuid, Path, description = "Workflow UUID"),
-        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per principal and workflow")
+        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per principal and workflow (1..=128 printable ASCII, no spaces)", min_length = 1, max_length = 128, pattern = "^[!-~]{1,128}$")
     ),
     request_body = CreateWorkflowRevisionApiRequest,
     responses(

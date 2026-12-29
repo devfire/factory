@@ -136,17 +136,14 @@ impl From<CreateMcpServerRequest> for McpServerDraft {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchMcpServerRequest {
-    #[serde(default)]
-    #[schema(
-        min_length = 1,
-        max_length = 64,
-        pattern = "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
-    )]
+    #[serde(default, deserialize_with = "super::non_null_option")]
+    #[schema(value_type = String, min_length = 1, max_length = 64, pattern = "^[A-Za-z0-9][A-Za-z0-9_.-]*$")]
     pub name: Option<String>,
-    #[serde(default)]
-    #[schema(format = "uri", min_length = 1, max_length = 2048)]
+    #[serde(default, deserialize_with = "super::non_null_option")]
+    #[schema(value_type = String, format = "uri", min_length = 1, max_length = 2048)]
     pub endpoint_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::non_null_option")]
+    #[schema(value_type = McpTransportDto)]
     pub transport: Option<McpTransportDto>,
     #[serde(
         default,
@@ -162,7 +159,8 @@ pub struct PatchMcpServerRequest {
     )]
     #[schema(value_type = Option<String>, max_length = 2048)]
     pub oauth_scopes: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::non_null_option")]
+    #[schema(value_type = bool)]
     pub enabled: Option<bool>,
 }
 impl From<PatchMcpServerRequest> for McpServerChanges {

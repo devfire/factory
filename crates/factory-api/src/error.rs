@@ -138,6 +138,16 @@ impl ApiError {
     }
 
     #[must_use]
+    pub fn method_not_allowed(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "urn:factory:error:method-not-allowed",
+            "Method Not Allowed",
+            detail,
+        )
+    }
+
+    #[must_use]
     pub fn unprocessable(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,

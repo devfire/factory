@@ -51,7 +51,7 @@ pub struct ListWorkItemsQuery {
     tag = "work-items",
     security(("bearer" = [])),
     params(
-        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per authenticated principal"),
+        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per authenticated principal (1..=128 printable ASCII, no spaces)", min_length = 1, max_length = 128, pattern = "^[!-~]{1,128}$"),
     ),
     request_body = CreateWorkItemRequest,
     responses(
@@ -201,6 +201,7 @@ pub async fn get_work_item(
         (status = 200, description = "Updated work item", body = WorkItemResponse),
         (status = 403, description = "Not permitted to modify this work item", body = ProblemDetails),
         (status = 404, description = "Work item not found", body = ProblemDetails),
+        (status = 422, description = "Validation error", body = ProblemDetails),
     )
 )]
 pub async fn update_work_item(

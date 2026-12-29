@@ -75,3 +75,9 @@ overrides:
   - files: ["**/openapi.yaml#/components/schemas/RunStreamDoneResponse"]
     rules:
       oas3-unused-component: off
+  - files: ["**/openapi.yaml#/components/schemas/TaskOutputResponse"]
+    rules:
+      oas3-unused-component: off
+  - files: ["**/openapi.yaml#/components/schemas/ProcessStreamDto"]
+    rules:
+      oas3-unused-component: off

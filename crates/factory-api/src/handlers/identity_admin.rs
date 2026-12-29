@@ -282,7 +282,8 @@ pub async fn enable_local_user(
         (status = 404, description = "Local login is not enabled", body = ProblemDetails),
         (status = 409, description = "The account changed concurrently", body = ProblemDetails),
         (status = 422, description = "Invalid new password", body = ProblemDetails),
-        (status = 429, description = "Attempt limit reached", body = ProblemDetails),
+        (status = 429, description = "Attempt limit reached", body = ProblemDetails,
+            headers(("Retry-After" = i64, description = "Seconds to wait before retrying"))),
     )
 )]
 pub async fn change_password(
@@ -318,7 +319,8 @@ pub async fn change_password(
         (status = 413, description = "Request body exceeds 256 KiB", body = ProblemDetails),
         (status = 415, description = "Body is not `application/json`", body = ProblemDetails),
         (status = 422, description = "Invalid request body", body = ProblemDetails),
-        (status = 429, description = "Attempt limit reached", body = ProblemDetails),
+        (status = 429, description = "Attempt limit reached", body = ProblemDetails,
+            headers(("Retry-After" = i64, description = "Seconds to wait before retrying"))),
         (status = 500, description = "Unexpected failure", body = ProblemDetails),
         (status = 503, description = "Overloaded", body = ProblemDetails),
         (status = 504, description = "Timed out", body = ProblemDetails),

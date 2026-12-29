@@ -270,19 +270,22 @@ impl From<RunLimitsPatchDto> for RunLimitsApiDto {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateRepositoryRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(schema_with = schema::optional_environment)]
+    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::environment)]
     pub environment: Option<BTreeMap<String, String>>,
     /// Field-by-field ceiling change: omitted ceilings stay, explicit null clears one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = RunLimitsPatchDto)]
     pub limits: Option<RunLimitsPatchDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = RunAccessDto)]
     pub run_access: Option<RunAccessDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WorkflowPolicyDto)]
     pub workflow_policy: Option<WorkflowPolicyDto>,
     /// Maximum active runs before backlog dispatch pauses (`1..=50`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(minimum = 1, maximum = 50)]
+    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = u32, minimum = 1, maximum = 50)]
     pub max_concurrent_runs: Option<u32>,
 }
 
@@ -619,7 +622,7 @@ pub struct BulkCreateRepositoriesResponse {
 pub struct BulkCreateRepositoriesRequest {
     pub connection_id: Uuid,
     /// Repository names within the connection's account.
-    #[schema(min_length = 1, max_length = 100, max_items = 100)]
+    #[schema(min_length = 1, max_length = 100, min_items = 1, max_items = 100)]
     pub names: Vec<String>,
 }
 

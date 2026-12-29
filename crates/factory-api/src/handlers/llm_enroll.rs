@@ -12,15 +12,12 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use factory_core::identity::AuthContext;
-use factory_core::llm_provider::{LlmProviderKind, NewLlmProviderConnection};
+use factory_core::llm_provider::LlmProviderKind;
 use url::Url;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::dto::{
-    EnrollLlmProviderRequest, LlmProviderResponse, MAX_DISPLAY_NAME_BYTES,
-    OAuthAuthorizationResponse, json_contains_nul,
-};
+use crate::dto::{EnrollLlmProviderRequest, LlmProviderResponse, OAuthAuthorizationResponse};
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{ApiJson, ApiPath};
 use crate::llm_connect::{self, LoginTarget};
@@ -124,87 +121,11 @@ pub async fn enroll_llm_provider(
     ApiPath(kind): ApiPath<String>,
     ApiJson(body): ApiJson<EnrollLlmProviderRequest>,
 ) -> Result<Json<LlmProviderResponse>, ApiError> {
-    auth.require_admin("enrolling LLM provider connections")?;
     let kind = LlmProviderKind::parse(&kind)
         .map_err(|_| ApiError::not_found(format!("unknown LLM provider kind `{kind}`")))?;
-    let enrollment = state
-        .llm_enrollments
-        .get(kind.as_str())
-        .ok_or_else(|| ApiError::not_found(format!("unknown LLM provider kind `{kind}`")))?;
-    if enrollment.supports_interactive_login() {
-        return Err(ApiError::unprocessable(format!(
-            "provider kind `{kind}` uses interactive login; \
-             use POST /v1/llm-providers/{kind}/authorize"
-        )));
-    }
-    let connection_id = Uuid::new_v4();
-    let mut config = body.config;
-    if !config.is_object() {
-        return Err(ApiError::unprocessable("config must be a JSON object"));
-    }
-    // Bedrock: the confused-deputy `external_id` is server-owned and
-    // bound to `(tenant_id, connection_id)`. A caller-supplied value
-    // would let a tenant admin impersonate another connection's
-    // `AssumeRole` (cross-tenant role assumption through Factory's
-    // shared caller identity), so it is rejected outright and always
-    // generated here with high CSPRNG entropy (their role trust policy
-    // must require the returned value).
-    if kind.as_str() == LlmProviderKind::BEDROCK {
-        let Some(object) = config.as_object_mut() else {
-            return Err(ApiError::unprocessable(
-                "bedrock config must be a JSON object",
-            ));
-        };
-        if object.contains_key("external_id") {
-            return Err(ApiError::unprocessable(
-                "bedrock `external_id` is server-generated and must not be supplied",
-            ));
-        }
-        object.insert(
-            "external_id".to_owned(),
-            serde_json::Value::String(factory_core::llm_bedrock::generate_external_id(
-                auth.tenant_id,
-                connection_id,
-            )),
-        );
-    }
-    if json_contains_nul(&config) {
-        return Err(ApiError::unprocessable("config must not contain NUL bytes"));
-    }
-    enrollment
-        .validate_config(&config)
-        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    let display_name = match body.display_name {
-        Some(name) if name.contains('\0') => {
-            return Err(ApiError::unprocessable(
-                "display_name must not contain NUL bytes",
-            ));
-        }
-        Some(name) if !name.trim().is_empty() && name.len() <= MAX_DISPLAY_NAME_BYTES => name,
-        Some(_) => {
-            return Err(ApiError::unprocessable(format!(
-                "display_name must be 1..={MAX_DISPLAY_NAME_BYTES} bytes"
-            )));
-        }
-        None => format!("{} connection", kind.as_str()),
-    };
     let conn = state
-        .llm_provider_store
-        .insert_connection(
-            &auth,
-            &NewLlmProviderConnection {
-                id: connection_id,
-                kind: kind.clone(),
-                display_name,
-                key_label: None,
-                account_label: None,
-                config_json: config,
-                secret_encrypted: None,
-                key_id: None,
-                provider_expires_at: None,
-            },
-            state.clock.now(),
-        )
+        .llm_providers()
+        .enroll(&auth, &kind, body.display_name, body.config)
         .await?;
     Ok(Json(LlmProviderResponse::from(&conn)))
 }

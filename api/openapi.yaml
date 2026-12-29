@@ -316,6 +316,11 @@ paths:
         "429":
           description: Attempt limit reached
           headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+              description: Seconds to wait before retrying
             X-Request-Id:
               schema:
                 type: string
@@ -809,6 +814,17 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Connection not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Forge access revoked
           headers:
             X-Request-Id:
               schema:
@@ -2698,6 +2714,11 @@ paths:
         "429":
           description: Attempt limit reached
           headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+              description: Seconds to wait before retrying
             X-Request-Id:
               schema:
                 type: string
@@ -3396,10 +3417,15 @@ paths:
       parameters:
       - name: Idempotency-Key
         in: header
-        description: Client-generated idempotency key scoped per authenticated principal
+        description: >-
+          Client-generated idempotency key scoped per authenticated principal (1..=128
+          printable ASCII, no spaces)
         required: true
         schema:
           type: string
+          maxLength: 128
+          minLength: 1
+          pattern: ^[!-~]{1,128}$
       requestBody:
         content:
           application/json:
@@ -3524,12 +3550,13 @@ paths:
           format: uuid
       - name: limit
         in: query
-        description: Number of newest runs in each snapshot.
+        description: Number of newest runs in each snapshot (1..=200, default 50).
         required: false
         schema:
           type: integer
           format: int32
-          minimum: 0
+          maximum: 200
+          minimum: 1
       responses:
         "200":
           description: Event stream
@@ -3662,10 +3689,13 @@ paths:
           format: uuid
       - name: Idempotency-Key
         in: header
-        description: Client-generated idempotency key
+        description: Client-generated idempotency key (1..=128 printable ASCII, no spaces)
         required: true
         schema:
           type: string
+          maxLength: 128
+          minLength: 1
+          pattern: ^[!-~]{1,128}$
       requestBody:
         content:
           application/json:
@@ -5782,10 +5812,15 @@ paths:
       parameters:
       - name: Idempotency-Key
         in: header
-        description: Client-generated idempotency key scoped per authenticated principal
+        description: >-
+          Client-generated idempotency key scoped per authenticated principal (1..=128
+          printable ASCII, no spaces)
         required: true
         schema:
           type: string
+          maxLength: 128
+          minLength: 1
+          pattern: ^[!-~]{1,128}$
       requestBody:
         content:
           application/json:
@@ -6085,6 +6120,17 @@ paths:
           $ref: "#/components/responses/PayloadTooLarge"
         "415":
           $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Validation error
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -6368,10 +6414,15 @@ paths:
       parameters:
       - name: Idempotency-Key
         in: header
-        description: Client-generated idempotency key scoped per authenticated principal
+        description: >-
+          Client-generated idempotency key scoped per authenticated principal (1..=128
+          printable ASCII, no spaces)
         required: true
         schema:
           type: string
+          maxLength: 128
+          minLength: 1
+          pattern: ^[!-~]{1,128}$
       requestBody:
         content:
           application/json:
@@ -7542,10 +7593,15 @@ paths:
           format: uuid
       - name: Idempotency-Key
         in: header
-        description: Client-generated idempotency key scoped per principal and workflow
+        description: >-
+          Client-generated idempotency key scoped per principal and workflow (1..=128
+          printable ASCII, no spaces)
         required: true
         schema:
           type: string
+          maxLength: 128
+          minLength: 1
+          pattern: ^[!-~]{1,128}$
       requestBody:
         content:
           application/json:
@@ -7780,7 +7836,16 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "413":
-          $ref: "#/components/responses/PayloadTooLarge"
+          description: Request body exceeds 1 MiB
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "500":
           description: Internal storage error
           headers:
@@ -8026,6 +8091,7 @@ components:
             minLength: 1
           description: Repository names within the connection's account.
           maxItems: 100
+          minItems: 1
       additionalProperties: false
     BulkCreateRepositoriesResponse:
       type: object
@@ -9437,9 +9503,7 @@ components:
       description: Local-policy patch fields only; secret material rotates via relogin.
       properties:
         config_json:
-          type:
-          - object
-          - "null"
+          type: object
           description: Non-secret federation config replacement (validated per kind enrollment).
         display_name:
           type:
@@ -9449,9 +9513,7 @@ components:
           maxLength: 128
           minLength: 1
         enabled:
-          type:
-          - boolean
-          - "null"
+          type: boolean
         local_expires_at:
           type:
           - string
@@ -9470,20 +9532,14 @@ components:
       type: object
       properties:
         enabled:
-          type:
-          - boolean
-          - "null"
+          type: boolean
         endpoint_url:
-          type:
-          - string
-          - "null"
+          type: string
           format: uri
           maxLength: 2048
           minLength: 1
         name:
-          type:
-          - string
-          - "null"
+          type: string
           maxLength: 64
           minLength: 1
           pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
@@ -9498,9 +9554,7 @@ components:
           - "null"
           maxLength: 2048
         transport:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/McpTransportDto"
+          $ref: "#/components/schemas/McpTransportDto"
       additionalProperties: false
     PatchSkillApiRequest:
       type: object
@@ -9595,6 +9649,12 @@ components:
         type:
           type: string
           description: Stable URN identifying the error category.
+    ProcessStreamDto:
+      type: string
+      description: Which stream of the step's process wrote the output.
+      enum:
+      - stdout
+      - stderr
     RemoveTenantMemberResponse:
       type: object
       required:
@@ -10403,6 +10463,33 @@ components:
           type: integer
           format: int64
           minimum: 0
+    TaskOutputResponse:
+      type: object
+      description: A piece of a running step's redacted output.
+      required:
+      - seq
+      - task_id
+      - attempt_id
+      - state_name
+      - stream
+      - content
+      properties:
+        attempt_id:
+          type: string
+          format: uuid
+        content:
+          type: string
+        seq:
+          type: integer
+          format: int64
+          description: Increases per run. A jump means output was discarded in between.
+        state_name:
+          type: string
+        stream:
+          $ref: "#/components/schemas/ProcessStreamDto"
+        task_id:
+          type: string
+          format: uuid
     TaskResponse:
       type: object
       description: Wire representation of a `WorkflowTask`.
@@ -10738,9 +10825,7 @@ components:
         are unchanged.
       properties:
         environment:
-          type:
-          - object
-          - "null"
+          type: object
           description: Non-secret environment for `command` steps.
           additionalProperties:
             type: string
@@ -10752,26 +10837,18 @@ components:
             pattern: ^[A-Za-z_][A-Za-z0-9_]*$
           maxProperties: 64
         limits:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/RunLimitsPatchDto"
-            description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
+          $ref: "#/components/schemas/RunLimitsPatchDto"
+          description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
         max_concurrent_runs:
-          type:
-          - integer
-          - "null"
+          type: integer
           format: int32
           description: Maximum active runs before backlog dispatch pauses (`1..=50`).
           maximum: 50
           minimum: 1
         run_access:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/RunAccessDto"
+          $ref: "#/components/schemas/RunAccessDto"
         workflow_policy:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/WorkflowPolicyDto"
+          $ref: "#/components/schemas/WorkflowPolicyDto"
       additionalProperties: false
     UpdateScheduleRequest:
       type: object

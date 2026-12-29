@@ -461,6 +461,7 @@ fn assemble_router(
 
     let v1_protected = v1_router
         .with_state(state.clone())
+        .method_not_allowed_fallback(method_not_allowed)
         .route_layer(axum_mw::from_fn_with_state(auth_state, require_bearer_auth));
 
     let spec_yaml = Arc::new(
@@ -514,6 +515,15 @@ fn assemble_router(
 /// Fallback for unmatched routes: a bare Axum 404 names neither the route
 /// attempted nor the request, so render the same problem-details body as
 /// handler errors with both.
+async fn method_not_allowed(req: Request) -> Response {
+    ApiError::method_not_allowed(format!(
+        "method {} is not allowed on {}; check the allowed methods in the Allow header",
+        req.method(),
+        req.uri().path()
+    ))
+    .into_response()
+}
+
 async fn route_not_found(req: Request) -> Response {
     ApiError::not_found(format!(
         "no Factory route matches {} {}; check the request path and any base-URL path prefix",

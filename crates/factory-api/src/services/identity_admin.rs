@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use factory_core::identity::{AuthContext, IdentityStore, ProviderKind, TenantRole};
+use factory_core::identity::{AuthContext, IdentityStore, MembershipAuditEvent, ProviderKind, TenantRole};
 use factory_core::identity_admin::{LocalUser, PasswordChange, RemovedMembership, TenantMember};
 use factory_core::local_auth::{hash_password, normalize_username, validate_password};
 use factory_core::ports::Clock;
@@ -250,5 +250,39 @@ impl IdentityAdminService {
                 self.clock.now(),
             )
             .await?)
+    }
+
+    fn own_tenant(auth: &AuthContext, tenant_id: Uuid) -> Result<(), ApiError> {
+        // Cross-tenant answers 404 (no existence oracle).
+        if tenant_id == auth.tenant_id {
+            Ok(())
+        } else {
+            Err(ApiError::not_found("tenant not found"))
+        }
+    }
+
+    /// Revoke every live session of a tenant member (tenant admin only).
+    pub async fn revoke_sessions(
+        &self,
+        auth: &AuthContext,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<u64, ApiError> {
+        Self::own_tenant(auth, tenant_id)?;
+        Ok(self
+            .store
+            .revoke_user_sessions(auth, user_id, self.clock.now())
+            .await?)
+    }
+
+    /// List membership audit events of the caller's tenant, newest first.
+    pub async fn membership_audit(
+        &self,
+        auth: &AuthContext,
+        tenant_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<MembershipAuditEvent>, ApiError> {
+        Self::own_tenant(auth, tenant_id)?;
+        Ok(self.store.list_membership_audit(auth, limit).await?)
     }
 }

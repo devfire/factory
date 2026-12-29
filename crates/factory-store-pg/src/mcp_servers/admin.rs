@@ -4,8 +4,8 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{McpServerId, WorkflowId};
 use factory_core::mcp::{
-    McpAdminStore, McpAuthMode, McpAuthStatus, McpServerPatch, McpServerRecord, NewMcpServer,
-    WorkflowMcpBinding, validate_binding_ceiling,
+    MAX_MCP_SERVERS_PER_SET, McpAdminStore, McpAuthMode, McpAuthStatus, McpServerPatch,
+    McpServerRecord, NewMcpServer, WorkflowMcpBinding, validate_binding_ceiling,
 };
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -272,6 +272,30 @@ impl McpAdminStore for PgStore {
         validate_binding_ceiling(allowed_tools.as_deref())?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_workflow_tx(&mut tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id)).await?;
+        let already_bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workflow_mcp_servers WHERE tenant_id=$1 AND workflow_id=$2 AND mcp_server_id=$3)",
+        )
+        .bind(auth.tenant_id)
+        .bind(workflow_id)
+        .bind(mcp_server_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if !already_bound {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM workflow_mcp_servers WHERE tenant_id=$1 AND workflow_id=$2",
+            )
+            .bind(auth.tenant_id)
+            .bind(workflow_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            if count >= i64::try_from(MAX_MCP_SERVERS_PER_SET).unwrap_or(i64::MAX) {
+                return Err(StoreError::InvalidMcpServer {
+                    reason: format!("too many MCP bindings (max {MAX_MCP_SERVERS_PER_SET})"),
+                });
+            }
+        }
         let name: String =
             sqlx::query_scalar("SELECT name FROM mcp_servers WHERE tenant_id=$1 AND id=$2")
                 .bind(auth.tenant_id)

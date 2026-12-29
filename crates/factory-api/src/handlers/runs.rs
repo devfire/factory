@@ -69,7 +69,7 @@ pub struct ListEventsQuery {
     tag = "runs",
     security(("bearer" = [])),
     params(
-        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per authenticated principal")
+        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per authenticated principal (1..=128 printable ASCII, no spaces)", min_length = 1, max_length = 128, pattern = "^[!-~]{1,128}$")
     ),
     request_body = CreateRunApiRequest,
     responses(

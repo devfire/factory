@@ -139,6 +139,7 @@ pub async fn create_repository(
         (status = 200, description = "Available repositories", body = AvailableRepositoriesResponse),
         (status = 403, description = "Tenant admin role required", body = ProblemDetails),
         (status = 404, description = "Connection not found", body = ProblemDetails),
+        (status = 409, description = "Forge access revoked", body = ProblemDetails),
         (status = 503, description = "GitHub unavailable or no App configured", body = ProblemDetails),
     )
 )]

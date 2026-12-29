@@ -69,7 +69,7 @@ pub async fn get_plan(
     security(("bearer" = [])),
     params(
         ("run_id" = Uuid, Path, description = "Workflow run UUID"),
-        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key")
+        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key (1..=128 printable ASCII, no spaces)", min_length = 1, max_length = 128, pattern = "^[!-~]{1,128}$")
     ),
     request_body = DecideApprovalApiRequest,
     responses(

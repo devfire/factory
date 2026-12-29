@@ -28,7 +28,8 @@ use crate::services::stream::SessionRef;
 pub struct StreamRunsQuery {
     /// Only runs of this saved workflow.
     pub workflow_id: Option<Uuid>,
-    /// Number of newest runs in each snapshot.
+    /// Number of newest runs in each snapshot (1..=200, default 50).
+    #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
 }
 

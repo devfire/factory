@@ -433,3 +433,31 @@ async fn available_repositories_discover_and_pick(pool: PgPool) {
     let (status, _, _) = request(&app, "GET", &uri, common::BOB_TOKEN, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn available_repositories_revoked_access_is_conflict(pool: PgPool) {
+    let store = common::pg_store(pool.clone());
+    let state = state(pool).await;
+    let app = common::build_router(state.clone());
+    let alice = common::seeded_auth_for(&state, "111", "alice").await;
+    let revoked = store
+        .insert_connection(
+            &alice,
+            "github.com",
+            &VerifiedInstallation {
+                installation_id: 999,
+                account_id: 9,
+                account_login: "acme".to_owned(),
+                account_type: ForgeAccountType::Organization,
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    let uri = format!(
+        "/v1/forge/connections/{}/available-repositories",
+        revoked.id.as_uuid()
+    );
+    let (status, _, body) = request(&app, "GET", &uri, common::ALICE_TOKEN, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}

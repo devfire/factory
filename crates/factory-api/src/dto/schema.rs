@@ -51,7 +51,3 @@ fn environment_of(schema_type: SchemaType) -> Object {
 pub(super) fn environment() -> Object {
     environment_of(Type::Object.into())
 }
-
-pub(super) fn optional_environment() -> Object {
-    environment_of(SchemaType::from_iter([Type::Object, Type::Null]))
-}

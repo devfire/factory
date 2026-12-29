@@ -6,7 +6,7 @@ use std::sync::Arc;
 use factory_core::identity::AuthContext;
 use factory_core::llm_provider::{
     LlmEnrollmentRegistry, LlmProviderBinding, LlmProviderConnection, LlmProviderKind,
-    LlmProviderPatch, LlmProviderStore, MAX_LLM_PROVIDER_IDS,
+    LlmProviderPatch, LlmProviderStore, NewLlmProviderConnection, MAX_LLM_PROVIDER_IDS,
 };
 use factory_core::ports::Clock;
 use uuid::Uuid;
@@ -255,5 +255,89 @@ impl LlmProviderService {
             .unbind_workflow_llm_provider(auth, workflow_id, provider_id, self.clock.now())
             .await?;
         Ok(())
+    }
+
+    /// Enrolls a federation connection (admin only): validates the kind's
+    /// non-secret config and persists a secret-less connection row.
+    pub async fn enroll(
+        &self,
+        auth: &AuthContext,
+        kind: &LlmProviderKind,
+        display_name: Option<String>,
+        mut config: serde_json::Value,
+    ) -> Result<LlmProviderConnection, ApiError> {
+        auth.require_admin("enrolling LLM provider connections")?;
+        let enrollment = self
+            .enrollments
+            .get(kind.as_str())
+            .ok_or_else(|| ApiError::not_found(format!("unknown LLM provider kind `{}`", kind.as_str())))?;
+        if enrollment.supports_interactive_login() {
+            return Err(ApiError::unprocessable(format!(
+                "provider kind `{}` uses interactive login; use POST /v1/llm-providers/{kind}/authorize",
+                kind.as_str()
+            )));
+        }
+        let connection_id = Uuid::new_v4();
+        if !config.is_object() {
+            return Err(ApiError::unprocessable("config must be a JSON object"));
+        }
+        // Bedrock: the confused-deputy external_id is server-owned and
+        // bound to (tenant_id, connection_id). A caller-supplied value
+        // would let a tenant admin impersonate another connection's
+        // AssumeRole, so it is rejected outright and always generated
+        // here with high CSPRNG entropy.
+        if kind.as_str() == LlmProviderKind::BEDROCK {
+            let Some(object) = config.as_object_mut() else {
+                return Err(ApiError::unprocessable("bedrock config must be a JSON object"));
+            };
+            if object.contains_key("external_id") {
+                return Err(ApiError::unprocessable(
+                    "bedrock `external_id` is server-generated and must not be supplied",
+                ));
+            }
+            object.insert(
+                "external_id".to_owned(),
+                serde_json::Value::String(factory_core::llm_bedrock::generate_external_id(
+                    auth.tenant_id,
+                    connection_id,
+                )),
+            );
+        }
+        if json_contains_nul(&config) {
+            return Err(ApiError::unprocessable("config must not contain NUL bytes"));
+        }
+        enrollment
+            .validate_config(&config)
+            .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+        let display_name = match display_name {
+            Some(name) if name.contains('\0') => {
+                return Err(ApiError::unprocessable("display_name must not contain NUL bytes"));
+            }
+            Some(name) if !name.trim().is_empty() && name.len() <= MAX_DISPLAY_NAME_BYTES => name,
+            Some(_) => {
+                return Err(ApiError::unprocessable(format!(
+                    "display_name must be 1..={MAX_DISPLAY_NAME_BYTES} bytes"
+                )));
+            }
+            None => format!("{} connection", kind.as_str()),
+        };
+        Ok(self
+            .providers
+            .insert_connection(
+                auth,
+                &NewLlmProviderConnection {
+                    id: connection_id,
+                    kind: kind.clone(),
+                    display_name,
+                    key_label: None,
+                    account_label: None,
+                    config_json: config,
+                    secret_encrypted: None,
+                    key_id: None,
+                    provider_expires_at: None,
+                },
+                self.clock.now(),
+            )
+            .await?)
     }
 }

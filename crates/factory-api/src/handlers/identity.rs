@@ -61,10 +61,9 @@ pub async fn revoke_user_sessions(
     Extension(auth): Extension<AuthContext>,
     ApiPath((tenant_id, user_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Json<RevokeSessionsResponse>, ApiError> {
-    own_tenant(&auth, tenant_id)?;
     let revoked = state
-        .identity_store
-        .revoke_user_sessions(&auth, user_id, state.clock.now())
+        .identity_admin()
+        .revoke_sessions(&auth, tenant_id, user_id)
         .await?;
     Ok(Json(RevokeSessionsResponse { revoked }))
 }
@@ -89,15 +88,14 @@ pub async fn list_membership_audit(
     ApiPath(tenant_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<MembershipAuditQuery>,
 ) -> Result<Json<MembershipAuditListResponse>, ApiError> {
-    own_tenant(&auth, tenant_id)?;
     let limit = validate_limit(
         query.limit,
         DEFAULT_MEMBERSHIP_AUDIT_LIMIT,
         MAX_MEMBERSHIP_AUDIT_LIMIT,
     )?;
     let events = state
-        .identity_store
-        .list_membership_audit(&auth, limit)
+        .identity_admin()
+        .membership_audit(&auth, tenant_id, limit)
         .await?;
     Ok(Json(MembershipAuditListResponse {
         events: events.iter().map(Into::into).collect(),
