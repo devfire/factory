@@ -450,6 +450,34 @@ async fn contender_reread_disabled_or_relogin_fails_closed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn contender_waits_out_crashed_holders_lease_then_next_attempt_reclaims() {
+    // Lease holder crashed: the lease is held and no fresh token ever
+    // appears. The contender must wait out the 30s lease (plus grace)
+    // instead of failing after 5s and burning retries inside the lease.
+    let f = fixture(None, Some("r"), RefreshMode::Success);
+    {
+        let mut g = f.store.inner.lock().unwrap();
+        g.row.as_mut().unwrap().token_expires_at = Some(f.now + chrono::Duration::seconds(10));
+        g.lease_held = true;
+    }
+    let started = tokio::time::Instant::now();
+    let err = resolve(&f).await.unwrap_err();
+    assert!(err.is_retryable(), "{err}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(LEASE_TTL_SECS.unsigned_abs()),
+        "contender gave up before the lease expired: {:?}",
+        started.elapsed()
+    );
+    // Lease now expired: the next attempt re-claims it and refreshes.
+    f.store.inner.lock().unwrap().lease_held = false;
+    let offers = resolve(&f).await.unwrap();
+    assert_eq!(
+        offers[0].access_token.as_ref().unwrap().expose_secret(),
+        "new-access"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn identity_drift_and_tool_outside_ceiling_fail_closed() {
     let f = fixture(Some(Utc::now()), Some("r"), RefreshMode::Never);
     f.store
