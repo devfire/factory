@@ -112,6 +112,8 @@ pub(crate) struct ExpiredLeaseRow {
     pub id: Uuid,
     pub run_id: Uuid,
     pub idempotency_policy: String,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub attempt_started_at: Option<DateTime<Utc>>,
 }
 
 #[derive(FromRow)]

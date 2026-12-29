@@ -418,3 +418,82 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
     ));
     assert_ne!(again.into_inner().id, run1.id);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_reclaimed_lease_charges_active_time_to_run(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let auth = test_auth(&store).await;
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let run = store
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("reclaim-active-run").unwrap(),
+            &CreateRunRequest {
+                workflow: RunWorkflowSource::Inline {
+                    workflow_name: "w".to_owned(),
+                    workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
+                        .to_owned(),
+                },
+                target: factory_core::model::RunTarget::Url("/r".to_owned()),
+                base_commit_sha: factory_core::ids::CommitSha::parse(
+                    "abc0000000000000000000000000000000000000",
+                )
+                .unwrap(),
+                prompt: "p".to_owned(),
+                verify_command: vec!["true".to_owned()],
+                limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
+            },
+            t0,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let w1 = WorkerId::parse("w1").unwrap();
+    let claimed = store
+        .claim_next_task(&w1, Duration::from_secs(30), t0)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .record_attempt_started(
+            claimed.task.id,
+            &w1,
+            claimed.lease_epoch,
+            &ExternalExecutionId::fresh(),
+            AttemptKind::Agent,
+            t0,
+        )
+        .await
+        .unwrap();
+    // Pin the attempt window so the charge is deterministic: the claim stamps
+    // heartbeat with the database clock, which the fake t0 does not match.
+    sqlx::query(
+        "UPDATE task_attempts SET started_at = $1 WHERE task_id = $2 AND status = 'running'",
+    )
+    .bind(t0)
+    .bind(claimed.task.id.as_uuid())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE workflow_tasks SET last_heartbeat_at = $1 WHERE id = $2")
+        .bind(t0 + chrono::Duration::seconds(42))
+        .bind(claimed.task.id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    expire_leases(&store).await;
+    assert_eq!(
+        store
+            .sweep_maintenance(t0 + chrono::Duration::seconds(31), 50)
+            .await
+            .unwrap()
+            .reclaimed_ready,
+        1
+    );
+    assert_eq!(
+        store.get_run(&auth, run.id).await.unwrap().active_seconds,
+        42
+    );
+}
