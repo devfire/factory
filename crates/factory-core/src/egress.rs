@@ -311,7 +311,6 @@ impl EgressNetworkPolicy {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum EgressResolveError {
     #[error("egress blocked: no allowed addresses for host")]
     Blocked,

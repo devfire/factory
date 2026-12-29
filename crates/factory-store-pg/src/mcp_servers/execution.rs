@@ -298,8 +298,7 @@ impl PgStore {
                 let ceiling = super::parse_tools_opt(bound.allowed_tools_json.as_ref())?;
                 effective_step_allowed_tools(ceiling.as_deref(), step_tools.as_deref()).map_err(
                     |e| {
-                        // Foreign `#[non_exhaustive]` enum: single-variant
-                        // extraction instead of a wildcard match arm.
+                        // Single-variant extraction instead of a wildcard match arm.
                         if let factory_core::mcp::McpValidationError::ToolOutsideBindingCeiling(t) =
                             &e
                         {

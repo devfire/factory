@@ -25,7 +25,6 @@ impl JsonError {
 
 /// Errors returned while parsing, validating, or evaluating a workflow DSL definition.
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum DslError {
     #[error("workflow YAML exceeds maximum size of {max_bytes} bytes")]
     InputTooLarge { max_bytes: usize },

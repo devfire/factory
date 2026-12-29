@@ -96,7 +96,6 @@ pub struct AuthenticatedIdentity {
 }
 
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum IdentityError {
     #[error("OAuth code exchange failed")]
     ExchangeFailed,

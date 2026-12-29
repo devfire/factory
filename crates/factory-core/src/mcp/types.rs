@@ -46,7 +46,6 @@ pub fn validate_allowed_tools(tools: Option<&[String]>) -> Result<(), McpValidat
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum McpValidationError {
     #[error("invalid MCP server name `{0}`")]
     InvalidServerName(String),

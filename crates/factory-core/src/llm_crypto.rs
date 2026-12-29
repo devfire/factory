@@ -30,7 +30,6 @@ const ENCAPPED_KEY_LEN: usize = 32;
 /// Errors from sealing/opening stored provider secrets. Messages never
 /// include key material or plaintext.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum LlmCryptoError {
     #[error("invalid {what} key: {reason}")]
     InvalidKey { what: &'static str, reason: String },

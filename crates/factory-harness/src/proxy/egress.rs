@@ -218,12 +218,11 @@ async fn validated_addrs(
         .await
         .map_err(|e| match e {
             factory_core::egress::EgressResolveError::Blocked => ResolveFailure::Blocked,
-            // `EgressResolveError` is `#[non_exhaustive]`: `Dns`/`Timeout`/
-            // `InvalidHost` and any future variants are lookup failures,
-            // hence the trailing wildcard alongside the known variants.
+            // `Dns`/`Timeout`/`InvalidHost` are lookup failures. The
+            // exhaustive match is deliberate: a new variant must be
+            // classified here explicitly (issue #284).
             factory_core::egress::EgressResolveError::Dns(_)
             | factory_core::egress::EgressResolveError::Timeout
-            | factory_core::egress::EgressResolveError::InvalidHost
-            | _ => ResolveFailure::Lookup,
+            | factory_core::egress::EgressResolveError::InvalidHost => ResolveFailure::Lookup,
         })
 }

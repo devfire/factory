@@ -7,7 +7,6 @@ use uuid::Uuid;
 
 /// Domain validation errors for IDs, paths, and invariants.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum DomainError {
     #[error("identifier `{kind}` is empty")]
     EmptyIdentifier { kind: &'static str },
@@ -49,7 +48,6 @@ pub struct ParseEnumError {
 
 /// Persistence and coordination errors returned by the run ports and `ArtifactStore`.
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum StoreError {
     #[error("tenant `{0}` not found")]
     TenantNotFound(String),
@@ -265,7 +263,6 @@ pub struct HarnessError {
 
 /// Classification of harness execution failures.
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum HarnessErrorKind {
     #[error("harness launch failed: {message}")]
     LaunchFailed { message: String, retryable: bool },

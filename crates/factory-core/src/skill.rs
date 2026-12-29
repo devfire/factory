@@ -34,7 +34,6 @@ pub const MAX_TOTAL_MOUNTED_SKILL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors returned by [`parse_skill_markdown`] and [`render_skill_md`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum SkillError {
     #[error("skill markdown exceeds max size of {max_bytes} bytes")]
     TooLarge { max_bytes: usize },

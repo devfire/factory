@@ -67,7 +67,6 @@ impl std::fmt::Debug for OperatorOAuthClient {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum OperatorRegistryError {
     #[error("invalid FACTORY_MCP_OAUTH_CLIENTS JSON: {0}")]
     InvalidJson(String),
@@ -239,7 +238,6 @@ impl OperatorOAuthClientRegistry {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum McpScopeError {
     #[error("oauth scopes configured but profile `{profile}` has send_scopes=false")]
     ScopesSentButDisabled { profile: String },
@@ -293,7 +291,6 @@ pub struct McpOperatorConfig {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum McpOperatorConfigError {
     #[error("invalid FACTORY_MCP_PRIVATE_ALLOWLIST: {0}")]
     PrivateAllowlist(String),
@@ -374,7 +371,6 @@ impl std::fmt::Debug for McpRefreshedTokens {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum McpRefreshError {
     /// Provider rejected the refresh (e.g. revoked token) — non-retryable.
     #[error("oauth refresh rejected: {reason}")]

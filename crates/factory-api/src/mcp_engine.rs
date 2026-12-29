@@ -62,7 +62,6 @@ impl McpOAuth {
 
 /// Why a [`McpOAuthEngine`] could not plan or exchange.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum McpEngineError {
     #[error("configured operator OAuth profile is not available")]
     ProfileUnavailable,

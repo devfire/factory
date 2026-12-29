@@ -389,14 +389,6 @@ impl ApiError {
                 );
                 Self::internal("an internal storage error occurred")
             }
-            other => {
-                error!(
-                    error = %other,
-                    request_id = request_id.as_deref().unwrap_or(""),
-                    "unhandled store error variant"
-                );
-                Self::internal("an internal error occurred")
-            }
         };
         api_err.request_id = request_id;
         api_err

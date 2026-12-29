@@ -290,7 +290,6 @@ pub struct ChangeRequestRef {
 
 /// Forge errors; never carry token material.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ForgeError {
     #[error("invalid branch name for change request")]
     InvalidBranch,

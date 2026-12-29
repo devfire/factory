@@ -93,7 +93,6 @@ impl std::fmt::Display for LlmProviderKind {
 /// Errors from provider login/enrollment. Messages are operator-safe: no
 /// secret material, no raw provider response bodies.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum LlmLoginError {
     #[error("unknown LLM provider kind `{0}`")]
     InvalidKind(String),
@@ -280,7 +279,6 @@ impl std::fmt::Debug for ResolvedCredential {
 
 /// Errors resolving stored/federated material into a task credential.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum CredentialResolveError {
     #[error("stored credential could not be decrypted: {0}")]
     Decrypt(#[from] LlmCryptoError),

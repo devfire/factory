@@ -27,7 +27,6 @@ pub const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 use factory_egress::PinnedEgressResolver;
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum McpOAuthError {
     #[error("mcp oauth discovery failed: {0}")]
     Discovery(String),

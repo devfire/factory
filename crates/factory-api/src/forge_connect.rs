@@ -123,7 +123,14 @@ impl From<ForgeError> for ApiError {
         match err {
             ForgeError::NotInstalled
             | ForgeError::RepositoryNotAccessible
-            | ForgeError::RefNotFound => Self::unprocessable(detail),
+            | ForgeError::RefNotFound
+            // `Rejected` is a 422 whose bounded reason GitHub stated, so
+            // it is client-visible like the invalid-input variants. It
+            // previously fell into the wildcard and became a 500.
+            | ForgeError::Rejected(_)
+            | ForgeError::InvalidBranch
+            | ForgeError::InvalidTitle
+            | ForgeError::InvalidBody => Self::unprocessable(detail),
             ForgeError::NotAdministrator => Self::forbidden(detail),
             ForgeError::Authorization => Self::bad_request(detail),
             ForgeError::AccessRevoked => Self::conflict(
@@ -132,12 +139,7 @@ impl From<ForgeError> for ApiError {
                 detail,
             ),
             ForgeError::Api => Self::service_unavailable(detail),
-            ForgeError::InvalidBranch
-            | ForgeError::InvalidTitle
-            | ForgeError::InvalidBody
-            | ForgeError::UnexpectedResponse
-            | ForgeError::Configuration(_)
-            | _ => {
+            ForgeError::UnexpectedResponse | ForgeError::Configuration(_) => {
                 tracing::error!(error = %detail, "forge error");
                 Self::internal("an internal forge error occurred")
             }
