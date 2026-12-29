@@ -6,7 +6,8 @@ use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::model::{
     AttemptErrorKind, AttemptStatus, ClaimedTask, IdempotencyPolicy, TaskAttempt, TaskStatus,
 };
-use crate::ports::{FinishAttemptRequest, ScheduleRetryTransition};
+use crate::ids::RelativeArtifactPath;
+use crate::ports::{FinishAttemptRequest, NewArtifact, ScheduleRetryTransition};
 use crate::worker::commit::{claimed_fence, fail_claimed, retry_transient_commit};
 use crate::worker::failure_report::FailureEvidence;
 use crate::worker::outcome::{FailureStage, OutcomeContext, TaskFailure, route_task_failure};
@@ -73,12 +74,19 @@ pub(super) async fn handle_harness_error(
     } else {
         TaskStatus::OutcomeUnknown
     };
-    let evidence = ctx.effective_command.as_ref().map(|cmd| FailureEvidence {
-        exit_code: None,
-        stdout: "",
-        stderr: "",
-        command: Some(cmd),
+    // Captured output rides on the error (#334.2): a resource-limit
+    // breach must not discard the step's stdout/stderr/exit code.
+    let output = herr.output.as_deref();
+    let has_output = output.is_some_and(|o| {
+        o.exit_code.is_some() || !o.stdout.is_empty() || !o.stderr.is_empty()
     });
+    let evidence = (ctx.effective_command.is_some() || has_output).then_some(FailureEvidence {
+        exit_code: output.and_then(|o| o.exit_code),
+        stdout: output.map_or("", |o| o.stdout.as_str()),
+        stderr: output.map_or("", |o| o.stderr.as_str()),
+        command: ctx.effective_command.as_ref(),
+    });
+    let log = captured_output_log(claimed.task.id, attempt.attempt_number, &herr);
     route_task_failure(
         deps,
         claimed,
@@ -87,7 +95,7 @@ pub(super) async fn handle_harness_error(
             stage,
             error_code: TaskErrorCode::HarnessError,
             message: herr.to_string().into(),
-            log: None,
+            log,
             retry_policy,
             allow_catch: repeatable,
             terminal_status,
@@ -95,6 +103,43 @@ pub(super) async fn handle_harness_error(
         },
     )
     .await
+}
+
+/// Builds the downloadable log artifact for a harness failure that
+/// carried captured output, mirroring `exit_failure` for non-zero
+/// exits. Returns `None` when there is no output or the combined
+/// output exceeds the artifact size limit (the failure evidence
+/// excerpts are still stored via the catch path).
+fn captured_output_log(
+    task_id: crate::ids::TaskId,
+    attempt_number: u32,
+    herr: &HarnessError,
+) -> Option<NewArtifact> {
+    let output = herr.output.as_deref()?;
+    if output.stdout.is_empty() && output.stderr.is_empty() {
+        return None;
+    }
+    let mut body = String::new();
+    if !output.stdout.is_empty() {
+        body.push_str("--- stdout ---\n");
+        body.push_str(&output.stdout);
+        if !output.stdout.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    if !output.stderr.is_empty() {
+        body.push_str("--- stderr ---\n");
+        body.push_str(&output.stderr);
+    }
+    let path = format!("logs/{task_id}-attempt-{attempt_number}.log");
+    let rel_path = RelativeArtifactPath::parse(&path).ok()?;
+    match NewArtifact::new(rel_path, "text/plain; charset=utf-8", body.into_bytes()) {
+        Ok(artifact) => Some(artifact),
+        Err(err) => {
+            warn!(task_id = %task_id, error = %err, "captured output log exceeds artifact limit; storing evidence excerpts only");
+            None
+        }
+    }
 }
 
 /// Worker shutdown cancelled this execution: that is not a task failure.

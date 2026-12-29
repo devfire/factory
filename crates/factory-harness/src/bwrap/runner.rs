@@ -205,7 +205,12 @@ impl BubblewrapRunner {
         )
         .await?;
         limits
-            .check(&limits_report, captured.exit_code, &captured.stderr)
+            .check(
+                &limits_report,
+                captured.exit_code,
+                &captured.stdout,
+                &captured.stderr,
+            )
             .map_err(|e| with_grant_spend(e, captured.usage_snapshot.as_ref(), &session))?;
         finish_after_capture(PostCapture {
             req: &req,

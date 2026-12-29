@@ -363,7 +363,7 @@ async fn schedule_next_task_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn enter_approval_wait_tx(
+pub(crate) async fn enter_approval_wait_tx(
     tx: &mut Transaction<'_, Postgres>,
     run_id: RunId,
     gate_state: &StateName,

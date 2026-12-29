@@ -112,6 +112,7 @@ impl SandboxLimits {
         self,
         report: &Path,
         exit_code: i32,
+        stdout: &str,
         stderr: &str,
     ) -> Result<(), HarnessError> {
         if self == Self::Disabled {
@@ -138,11 +139,14 @@ impl SandboxLimits {
             }
         }
         match breached {
-            Some(resource) if exit_code != 0 => {
-                Err(HarnessError::new(HarnessErrorKind::ResourceLimitExceeded {
-                    resource,
-                }))
-            }
+            Some(resource) if exit_code != 0 => Err(HarnessError::new(
+                HarnessErrorKind::ResourceLimitExceeded { resource },
+            )
+            .with_captured_output(
+                stdout.to_owned(),
+                stderr.to_owned(),
+                Some(exit_code),
+            )),
             Some(resource) => {
                 tracing::warn!(resource, "sandbox hit a resource limit but exited zero");
                 Ok(())
@@ -168,6 +172,7 @@ impl SandboxLimits {
         self.check(
             &report,
             output.status.code().unwrap_or(1),
+            "",
             &String::from_utf8_lossy(&output.stderr),
         )
     }
@@ -179,6 +184,24 @@ mod tests {
     use factory_core::error::HarnessErrorKind;
     use std::num::{NonZeroU32, NonZeroU64};
     use tokio::process::Command;
+
+    #[test]
+    fn resource_limit_error_preserves_captured_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("limits");
+        std::fs::write(&report, "oom_kill 1\n").unwrap();
+        let err = SandboxLimits::default()
+            .check(&report, 137, "partial stdout", "killed: out of memory")
+            .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            HarnessErrorKind::ResourceLimitExceeded { resource: "memory" }
+        ));
+        let output = err.output.as_deref().expect("output must be preserved");
+        assert_eq!(output.stdout, "partial stdout");
+        assert_eq!(output.stderr, "killed: out of memory");
+        assert_eq!(output.exit_code, Some(137));
+    }
 
     #[tokio::test]
     #[ignore = "requires a systemd user session with cgroup delegation"]
@@ -204,11 +227,15 @@ mod tests {
             inner.args(["-c", script]);
             let out = limits.wrap(inner, &report, "test").output().await.unwrap();
             let code = out.status.code().unwrap_or(1);
-            let err = limits.check(&report, code, "").unwrap_err();
+            let err = limits.check(&report, code, "out", "err").unwrap_err();
             assert!(
                 matches!(err.kind, HarnessErrorKind::ResourceLimitExceeded { resource } if resource == expected),
                 "{err:?}"
             );
+            let output = err.output.as_deref().expect("output must be preserved");
+            assert_eq!(output.stdout, "out");
+            assert_eq!(output.stderr, "err");
+            assert_eq!(output.exit_code, Some(code));
         }
     }
 }

@@ -259,6 +259,20 @@ pub struct HarnessError {
     /// `llm_providers.spent_micros_usd`. Empty when no proxy spend was
     /// observed or all spend was env-global (no connection to debit).
     pub llm_debits: Vec<(Uuid, CostUsd)>,
+    /// Captured process output for failures that happen after the
+    /// sandbox ran (e.g. a resource-limit breach, #334.2), so the
+    /// worker can store it as failure evidence/log instead of
+    /// discarding it. `None` when no output was captured. Boxed so
+    /// `HarnessError` stays small enough for `Result` returns.
+    pub output: Option<Box<CapturedOutput>>,
+}
+
+/// Process output captured before a harness failure (#334.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
 }
 
 /// Classification of harness execution failures.
@@ -287,6 +301,7 @@ impl From<HarnessErrorKind> for HarnessError {
             side_effect_started: false,
             cost_usd: None,
             llm_debits: Vec::new(),
+            output: None,
         }
     }
 }
@@ -321,7 +336,26 @@ impl HarnessError {
             side_effect_started: false,
             cost_usd: None,
             llm_debits: Vec::new(),
+            output: None,
         }
+    }
+
+    /// Attaches the captured process output, so a failure after the
+    /// sandbox ran (e.g. `ResourceLimitExceeded`) does not discard
+    /// the step's stdout/stderr/exit code.
+    #[must_use]
+    pub fn with_captured_output(
+        mut self,
+        stdout: String,
+        stderr: String,
+        exit_code: Option<i32>,
+    ) -> Self {
+        self.output = Some(Box::new(CapturedOutput {
+            stdout,
+            stderr,
+            exit_code,
+        }));
+        self
     }
 
     /// Marks that an outside effect may already have happened, so a
