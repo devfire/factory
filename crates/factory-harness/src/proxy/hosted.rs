@@ -74,6 +74,11 @@ fn violation(provider: Provider, body: &Map<String, Value>) -> Option<&'static s
     {
         return Some("provider connector or plugin field");
     }
+    // Background mode answers immediately and finishes at the provider, so
+    // its usage is never seen here and revoking the grant cannot stop it.
+    if body.get("background") == Some(&Value::Bool(true)) {
+        return Some("background generation");
+    }
     let routed = body
         .get("models")
         .and_then(Value::as_array)
@@ -282,5 +287,29 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn background_generation_is_refused() {
+        for provider in [Provider::OpenAi, Provider::OpenRouter] {
+            assert!(
+                violation(
+                    provider,
+                    json!({"model": "m", "background": true})
+                        .as_object()
+                        .unwrap()
+                )
+                .is_some()
+            );
+        }
+        assert_eq!(
+            violation(
+                Provider::OpenAi,
+                json!({"model": "m", "background": false})
+                    .as_object()
+                    .unwrap()
+            ),
+            None
+        );
     }
 }

@@ -67,8 +67,8 @@ async fn unknown_usage_or_price_consumes_budget_until_refused() {
             "gpt-5.2",
             serde_json::json!({ "stream": true, "stream_options": { "include_usage": false } }),
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
-            // The default 4096 output tokens @ $14/MTok.
-            57_344,
+            // The default 128000 output tokens @ $14/MTok.
+            1_792_000,
         ),
         (
             "stream dropped after message_start",

@@ -8,10 +8,12 @@ use super::usage::TokenUsage;
 
 /// Prose and code run at 3 to 4 bytes per token; the low end overestimates.
 const BYTES_PER_TOKEN: u64 = 3;
-/// Output assumed for a generation request that sets no limit of its own.
-const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4_096;
-/// Ceiling on a requested output limit. The sandbox picks that number, so an
-/// absurd one must not drain the tenant connection's spend ledger.
+/// Ceiling on a requested output limit, and the output assumed for a
+/// generation request that sets no limit of its own: reasoning models can
+/// produce far more than a chat default, so a low guess under-bills spend
+/// that the provider may still charge once the response is cut off.
+/// The sandbox picks that number, so an absurd one must not drain the
+/// tenant connection's spend ledger.
 const MAX_OUTPUT_TOKENS: u64 = 128_000;
 
 /// Upper estimate of the tokens encoded in `bytes`.
@@ -65,7 +67,7 @@ impl RequestEstimate {
 /// spellings can only raise the estimate, never lower it.
 fn requested_output_tokens(body_json: Option<&Value>) -> u64 {
     let Some(body) = body_json else {
-        return DEFAULT_MAX_OUTPUT_TOKENS;
+        return MAX_OUTPUT_TOKENS;
     };
     [
         "/max_tokens",
@@ -76,7 +78,7 @@ fn requested_output_tokens(body_json: Option<&Value>) -> u64 {
     .into_iter()
     .filter_map(|pointer| body.pointer(pointer).and_then(Value::as_u64))
     .max()
-    .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+    .unwrap_or(MAX_OUTPUT_TOKENS)
     .min(MAX_OUTPUT_TOKENS)
 }
 
