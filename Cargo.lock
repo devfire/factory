@@ -948,6 +948,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "http",
+ "ipnet",
  "jsonschema",
  "metrics",
  "reqwest",
@@ -1022,8 +1023,11 @@ version = "0.1.0"
 dependencies = [
  "factory-core",
  "reqwest",
+ "secrecy",
+ "serde_json",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
