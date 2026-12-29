@@ -176,7 +176,7 @@ async fn long_history_keeps_newest_events_and_old_snapshot_links(pool: PgPool) {
 
     sqlx::query(
         "INSERT INTO run_events (seq, run_id, event_type, payload_json, created_at) \
-         SELECT s, $1, CASE WHEN s = 6000 THEN 'NewestEvent' ELSE 'Filler' END, '{}', now() \
+         SELECT s, $1, CASE WHEN s = 6000 THEN 'RunCompleted' ELSE 'StepCompleted' END, '{}', now() \
          FROM generate_series(100, 6000) AS s",
     )
     .bind(run.id.as_uuid())
@@ -202,7 +202,7 @@ async fn long_history_keeps_newest_events_and_old_snapshot_links(pool: PgPool) {
     let editor_uri = format!("/ui/workflows/new?from_snapshot={}", run.workflow_sha256);
     let run_id = run.id.to_string();
     for (uri, expected) in [
-        (&run_uri, "NewestEvent"),
+        (&run_uri, "RunCompleted"),
         (&snapshot_uri, run_id.as_str()),
         (&editor_uri, "walking-skeleton"),
     ] {
