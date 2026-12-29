@@ -29,7 +29,8 @@ pub struct ManualWorkItemInput {
     pub limits: LimitCeiling,
     pub priority: WorkPriority,
     pub external_dedup_key: Option<String>,
-    /// Client idempotency key; used as the dedup key when `external_dedup_key` is unset.
+    /// Client idempotency key; used as the dedup key when `external_dedup_key` is
+    /// unset. Scoped per repository among active items, not per principal (#317 §6).
     pub idempotency_key: IdempotencyKey,
 }
 

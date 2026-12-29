@@ -42,16 +42,18 @@ pub struct ListWorkItemsQuery {
 /// Enqueue a new work item into the prioritised backlog.
 ///
 /// Requires an `Idempotency-Key` header. When `external_dedup_key` is set it
-/// is the deduplication key; otherwise the idempotency key is. When the key
-/// matches an already-active work item on the same repository, returns
+/// is the deduplication key; otherwise the idempotency key is. The key is
+/// scoped per repository among active work items (not per principal): when
+/// it matches an already-active work item on the same repository, returns
 /// `200 OK` with that existing active item instead of creating a duplicate.
+/// Once that item finishes, the key may be reused for a new item (#317 §6).
 #[utoipa::path(
     post,
     path = "/v1/work-items",
     tag = "work-items",
     security(("bearer" = [])),
     params(
-        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per authenticated principal (1..=128 printable ASCII, no spaces)", min_length = 1, max_length = 128, pattern = "^[!-~]{1,128}$"),
+        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key, scoped per repository among active work items (1..=128 printable ASCII, no spaces)", min_length = 1, max_length = 128, pattern = "^[!-~]{1,128}$"),
     ),
     request_body = CreateWorkItemRequest,
     responses(

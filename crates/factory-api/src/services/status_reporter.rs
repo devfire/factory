@@ -27,7 +27,15 @@ use url::Url;
 const FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_IDLE: Duration = Duration::from_millis(500);
 const LEASE_TTL: Duration = Duration::from_secs(60);
-const BATCH_LIMIT: u32 = 20;
+/// Claim one row per send: a batch claimed together ages behind the
+/// earlier sends and can outlive the shared lease, letting a second
+/// replica create a duplicate status comment (#317 §3).
+const CLAIM_LIMIT: u32 = 1;
+/// Upper bound for one whole send (render + GitHub upsert + bookkeeping).
+/// Must stay below `LEASE_TTL` so the lease is still held when the send
+/// finishes; on timeout the row is retried after lease expiry and the
+/// upsert converges on the existing comment once one was created.
+const SEND_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_ATTEMPTS: u32 = 10;
 /// Shared jittered backoff (core `RetryPolicy`) for outbox delivery retries.
 const BACKOFF_POLICY: RetryPolicy = RetryPolicy {
@@ -78,7 +86,7 @@ impl StatusReporter {
             }
             match self.tick_once(&cancel).await {
                 // A full batch may have left more due.
-                Ok(count) if u32::try_from(count).is_ok_and(|n| n >= BATCH_LIMIT) => continue,
+                Ok(count) if u32::try_from(count).is_ok_and(|n| n >= CLAIM_LIMIT) => continue,
                 Ok(_) => {}
                 Err(err) => warn!(error = %err, "status reporter tick failed"),
             }
@@ -100,7 +108,7 @@ impl StatusReporter {
         })
     }
 
-    /// Processes up to [`BATCH_LIMIT`] due outbox items once (useful in tests).
+    /// Processes up to `CLAIM_LIMIT` due outbox items once (useful in tests).
     ///
     /// # Errors
     ///
@@ -112,16 +120,25 @@ impl StatusReporter {
         let Some(forge_issues) = &self.forge_issues else {
             return Ok(0);
         };
-        let claimed = self.outbox.claim_due_outbox(LEASE_TTL, BATCH_LIMIT).await?;
+        let claimed = self.outbox.claim_due_outbox(LEASE_TTL, CLAIM_LIMIT).await?;
         let count = claimed.len();
         for item in claimed {
-            // Stop between items on shutdown so a batch cannot delay exit
-            // by a GitHub call per item; unclaimed rows keep their lease and
-            // are reclaimed after expiry.
             if cancel.is_cancelled() {
                 break;
             }
-            self.deliver_one(forge_issues.as_ref(), &item).await;
+            // Bound the whole send below the lease TTL: a send that
+            // outlives its lease could race another replica creating a
+            // second status comment (#317 §3). On timeout the row stays
+            // claimed and is retried after expiry.
+            if tokio::time::timeout(SEND_TIMEOUT, self.deliver_one(forge_issues.as_ref(), &item))
+                .await
+                .is_err()
+            {
+                warn!(
+                    work_item_id = %item.work_item_id,
+                    "status delivery exceeded send timeout; leaving for retry after lease expiry"
+                );
+            }
         }
         Ok(count)
     }
@@ -420,5 +437,182 @@ mod tests {
         assert!(!comment.contains("connection refused"));
         assert!(comment.contains("The run failed."));
         assert!(comment.contains(&format!("/ui/runs/{run_id}")));
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeOutbox {
+        claim_limits: std::sync::Mutex<Vec<u32>>,
+        delivered: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl StatusOutboxStore for FakeOutbox {
+        async fn claim_due_outbox(
+            &self,
+            _lease_ttl: Duration,
+            limit: u32,
+        ) -> Result<Vec<ClaimedOutboxItem>, factory_core::error::StoreError> {
+            self.claim_limits.lock().unwrap().push(limit);
+            Ok((0..limit.min(2))
+                .map(|i| ClaimedOutboxItem {
+                    work_item_id: WorkItemId::from_uuid(Uuid::from_u128(10 + u128::from(i))),
+                    tenant_id: Uuid::from_u128(1),
+                    generation: 1,
+                    claim_token: Uuid::from_u128(100 + u128::from(i)),
+                    attempts: 0,
+                })
+                .collect())
+        }
+
+        async fn next_outbox_due(
+            &self,
+        ) -> Result<Option<Duration>, factory_core::error::StoreError> {
+            Ok(None)
+        }
+
+        async fn mark_delivered(
+            &self,
+            _work_item_id: WorkItemId,
+            _claim_token: Uuid,
+            _claimed_generation: i64,
+            _status_comment_id: Option<i64>,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), factory_core::error::StoreError> {
+            *self.delivered.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        async fn reschedule_retry(
+            &self,
+            _work_item_id: WorkItemId,
+            _claim_token: Uuid,
+            _claimed_generation: i64,
+            _next_attempt_at: chrono::DateTime<chrono::Utc>,
+            _error: &str,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), factory_core::error::StoreError> {
+            Ok(())
+        }
+
+        async fn mark_dead_letter(
+            &self,
+            _work_item_id: WorkItemId,
+            _claim_token: Uuid,
+            _claimed_generation: i64,
+            _error: &str,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), factory_core::error::StoreError> {
+            Ok(())
+        }
+    }
+
+    struct FakeWebhooks;
+
+    #[async_trait::async_trait]
+    impl WebhookDeliveryStore for FakeWebhooks {
+        async fn find_repository_by_forge_ids(
+            &self,
+            _installation_id: i64,
+            _forge_repository_id: i64,
+        ) -> Result<Option<factory_core::intake::WebhookRepoTarget>, factory_core::error::StoreError>
+        {
+            Ok(None)
+        }
+
+        async fn resolve_github_sender_auth(
+            &self,
+            _tenant_id: Uuid,
+            _github_user_id: i64,
+        ) -> Result<Option<factory_core::identity::AuthContext>, factory_core::error::StoreError>
+        {
+            Ok(None)
+        }
+
+        async fn record_webhook_and_enqueue(
+            &self,
+            _delivery: &factory_core::intake::WebhookDeliveryRecord,
+            _work_item: Option<&factory_core::intake::NewWorkItem>,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<factory_core::intake::WebhookIngestOutcome, factory_core::error::StoreError>
+        {
+            Ok(factory_core::intake::WebhookIngestOutcome::DuplicateDelivery)
+        }
+
+        async fn record_webhook_and_cancel(
+            &self,
+            _delivery: &factory_core::intake::WebhookDeliveryRecord,
+            _tenant_id: Uuid,
+            _repository_id: factory_core::ids::RepositoryId,
+            _dedup_key: &str,
+            _reason: &str,
+            _rule_ids: Option<&[factory_core::ids::IntakeRuleId]>,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<factory_core::intake::WebhookIngestOutcome, factory_core::error::StoreError>
+        {
+            Ok(factory_core::intake::WebhookIngestOutcome::DuplicateDelivery)
+        }
+
+        async fn load_outbox_render_context(
+            &self,
+            _tenant_id: Uuid,
+            _work_item_id: WorkItemId,
+        ) -> Result<Option<OutboxRenderContext>, factory_core::error::StoreError> {
+            std::future::pending().await
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeForgeIssues;
+
+    #[async_trait::async_trait]
+    impl factory_core::forge::ForgeIssueApi for FakeForgeIssues {
+        async fn upsert_issue_comment(
+            &self,
+            _grant: &RepositoryGrant,
+            _issue_number: u64,
+            _work_item_id: WorkItemId,
+            _existing_comment_id: Option<i64>,
+            _body: &str,
+        ) -> Result<i64, factory_core::forge::ForgeError> {
+            Ok(1)
+        }
+
+        async fn sender_has_repo_write_access(
+            &self,
+            _grant: &RepositoryGrant,
+            _username: &str,
+        ) -> Result<bool, factory_core::forge::ForgeError> {
+            Ok(true)
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeClock;
+
+    impl Clock for FakeClock {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now()
+        }
+    }
+
+    // #317 §3: one claim per send, and a send that never finishes is
+    // abandoned before its lease expires instead of racing a second
+    // replica into a duplicate status comment. The render-context load
+    // pends forever, so only the send timeout can end the tick; paused
+    // time makes that timeout elapse without real waiting.
+    #[tokio::test(start_paused = true)]
+    async fn tick_claims_one_row_and_bounds_the_send_below_the_lease() {
+        let outbox = Arc::new(FakeOutbox::default());
+        let reporter = StatusReporter::new(
+            outbox.clone(),
+            Arc::new(FakeWebhooks),
+            Some(Arc::new(FakeForgeIssues)),
+            None,
+            Arc::new(FakeClock),
+        );
+        let claimed = reporter.tick_once(&CancellationToken::new()).await.unwrap();
+        assert_eq!(claimed, 1);
+        assert_eq!(outbox.claim_limits.lock().unwrap().as_slice(), [1]);
+        assert_eq!(*outbox.delivered.lock().unwrap(), 0);
     }
 }

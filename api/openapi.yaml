@@ -5805,16 +5805,18 @@ paths:
       summary: Enqueue a new work item into the prioritised backlog.
       description: |-
         Requires an `Idempotency-Key` header. When `external_dedup_key` is set it
-        is the deduplication key; otherwise the idempotency key is. When the key
-        matches an already-active work item on the same repository, returns
+        is the deduplication key; otherwise the idempotency key is. The key is
+        scoped per repository among active work items (not per principal): when
+        it matches an already-active work item on the same repository, returns
         `200 OK` with that existing active item instead of creating a duplicate.
+        Once that item finishes, the key may be reused for a new item (#317 §6).
       operationId: create_work_item
       parameters:
       - name: Idempotency-Key
         in: header
         description: >-
-          Client-generated idempotency key scoped per authenticated principal (1..=128
-          printable ASCII, no spaces)
+          Client-generated idempotency key, scoped per repository among active work items
+          (1..=128 printable ASCII, no spaces)
         required: true
         schema:
           type: string
