@@ -4864,6 +4864,22 @@ paths:
       - skills
       summary: List the caller's tenant skills (name-ordered).
       operationId: list_skills
+      parameters:
+      - name: limit
+        in: query
+        description: Maximum number of skills to return (1..=200, default 50).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 200
+          minimum: 1
+      - name: cursor
+        in: query
+        description: Opaque cursor returned as `next_cursor` by the previous page.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Own tenant's skills
@@ -4876,8 +4892,21 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SkillListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -5262,6 +5291,12 @@ paths:
           format: int32
           maximum: 200
           minimum: 1
+      - name: cursor
+        in: query
+        description: Opaque cursor returned as `next_cursor` by the previous page.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Membership audit events
@@ -6373,6 +6408,12 @@ paths:
           format: int32
           maximum: 200
           minimum: 1
+      - name: cursor
+        in: query
+        description: Opaque cursor returned as `next_cursor` by the previous page.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Active workflows
@@ -7534,6 +7575,12 @@ paths:
           format: int32
           maximum: 200
           minimum: 1
+      - name: cursor
+        in: query
+        description: Opaque cursor returned as `next_cursor` by the previous page.
+        required: false
+        schema:
+          type: string
       responses:
         "200":
           description: Workflow revisions
@@ -9445,6 +9492,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/MembershipAuditEventResponse"
+        next_cursor:
+          type:
+          - string
+          - "null"
+          description: Opaque cursor for the next page, or `None` when this is the last page.
     MisfirePolicyDto:
       type: string
       enum:
@@ -10272,6 +10324,11 @@ components:
       required:
       - skills
       properties:
+        next_cursor:
+          type:
+          - string
+          - "null"
+          description: Opaque cursor for the next page, or `None` when this is the last page.
         skills:
           type: array
           items:
@@ -11239,6 +11296,11 @@ components:
       required:
       - workflows
       properties:
+        next_cursor:
+          type:
+          - string
+          - "null"
+          description: Opaque cursor for the next page, or `None` when this is the last page.
         workflows:
           type: array
           items:
@@ -11317,6 +11379,11 @@ components:
       required:
       - revisions
       properties:
+        next_cursor:
+          type:
+          - string
+          - "null"
+          description: Opaque cursor for the next page, or `None` when this is the last page.
         revisions:
           type: array
           items:
