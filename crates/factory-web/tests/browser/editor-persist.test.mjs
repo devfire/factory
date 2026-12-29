@@ -56,6 +56,14 @@ test('#174 a restored draft is announced, a fresh page is not', async t => {
   assert.match(await banners(page), /Restored an unsaved draft/);
 });
 
+test('#330 a draft is not offered to a different user or tenant', async t => {
+  const { page, reopen } = await open(t, edit({ draftScope: 'user-a:tenant-a' }));
+  await click(page, 'btnAdd');
+  await reopen({ draftScope: 'user-b:tenant-b' });
+  assert.doesNotMatch(await banners(page), /Restored/);
+  assert.equal(await nodeCount(page), 1);
+});
+
 test('#174 the conflict warning survives further edits to a stale draft', async t => {
   const { page, reopen } = await open(t, edit());
   await click(page, 'btnAdd');

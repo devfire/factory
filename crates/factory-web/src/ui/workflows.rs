@@ -638,7 +638,7 @@ pub async fn workflow_new(
         None => ("New Workflow".to_owned(), "/ui/workflows".to_owned()),
     };
     let mcp_servers = editor_mcp_payload(&state, &auth, None).await?;
-    let payload = json!({ "mode": "new", "csrfToken": csrf.0, "yaml": yaml, "def": def, "defError": def_error, "layout": null, "name": name, "description": "", "archived": false, "fromSnapshot": from_snapshot, "mcpServers": mcp_servers });
+    let payload = json!({ "mode": "new", "draftScope": format!("{}:{}", auth.user_id, auth.tenant_id), "csrfToken": csrf.0, "yaml": yaml, "def": def, "defError": def_error, "layout": null, "name": name, "description": "", "archived": false, "fromSnapshot": from_snapshot, "mcpServers": mcp_servers });
     editor_page(
         csrf.0,
         tenant_switcher(&state, &auth).await,
@@ -665,7 +665,7 @@ pub async fn workflow_edit(
     let def = parsed.as_ref().ok();
     let def_error = parsed.as_ref().err().map(ToString::to_string);
     let mcp_servers = editor_mcp_payload(&state, &auth, Some(id)).await?;
-    let payload = json!({ "mode": "edit", "workflowId": id, "csrfToken": csrf.0, "name": detail.workflow.name, "description": detail.workflow.description, "editingRevision": rev.revision, "latestRevision": detail.workflow.latest_revision, "latestSha256": detail.revision.workflow_sha256.as_str(), "archived": detail.workflow.archived_at.is_some(), "yaml": rev.workflow_yaml, "def": def, "defError": def_error, "layout": rev.layout.map(WorkflowLayoutDto::from), "mcpServers": mcp_servers });
+    let payload = json!({ "mode": "edit", "draftScope": format!("{}:{}", auth.user_id, auth.tenant_id), "workflowId": id, "csrfToken": csrf.0, "name": detail.workflow.name, "description": detail.workflow.description, "editingRevision": rev.revision, "latestRevision": detail.workflow.latest_revision, "latestSha256": detail.revision.workflow_sha256.as_str(), "archived": detail.workflow.archived_at.is_some(), "yaml": rev.workflow_yaml, "def": def, "defError": def_error, "layout": rev.layout.map(WorkflowLayoutDto::from), "mcpServers": mcp_servers });
     editor_page(
         csrf.0,
         tenant_switcher(&state, &auth).await,
