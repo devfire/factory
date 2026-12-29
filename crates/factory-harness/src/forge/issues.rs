@@ -8,13 +8,16 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Failed, GitHubApp, decode, is_path_segment, send};
+use super::{Failed, GitHubApp, decode, is_path_segment, send, send_capped};
 
-/// Issue-comment scan page size (GitHub's maximum).
-const COMMENT_PAGE_SIZE: usize = 100;
+/// Issue-comment scan page size. A comment body may be 64 KiB, so 100
+/// comments can exceed even a large cap; 30 fit under `SCAN_CAP_BYTES`.
+const COMMENT_PAGE_SIZE: usize = 30;
 /// Scan cap, in pages: bounds the marker search on very busy issues instead
-/// of paging without limit.
-const MAX_COMMENT_PAGES: u32 = 34;
+/// of paging without limit (100 pages still cover ~3000 comments).
+const MAX_COMMENT_PAGES: u32 = 100;
+/// Response cap for one scan page: 30 comments at the 64 KiB maximum.
+const SCAN_CAP_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct IssueComment {
@@ -45,9 +48,6 @@ impl ForgeIssueApi for GitHubApp {
         existing_comment_id: Option<i64>,
         body: &str,
     ) -> Result<i64, ForgeError> {
-        if !is_path_segment(&grant.owner) || !is_path_segment(&grant.name) {
-            return Err(ForgeError::RepositoryNotAccessible);
-        }
         let token = self.mint_token(grant, TokenScope::IssueComment).await?;
         let result = self
             .upsert_issue_comment_with_token(
@@ -69,16 +69,13 @@ impl ForgeIssueApi for GitHubApp {
         grant: &RepositoryGrant,
         username: &str,
     ) -> Result<bool, ForgeError> {
-        if !is_path_segment(&grant.owner)
-            || !is_path_segment(&grant.name)
-            || !is_path_segment(username)
-        {
+        if !is_path_segment(username) {
             return Ok(false);
         }
         let token = self.mint_token(grant, TokenScope::Read).await?;
         let path = format!(
-            "/repos/{}/{}/collaborators/{username}/permission",
-            grant.owner, grant.name
+            "/repositories/{}/collaborators/{username}/permission",
+            grant.forge_repository_id
         );
         let request = self.request(Method::GET, &path).bearer_auth(token.expose());
         let answer = send(request).await;
@@ -91,7 +88,7 @@ impl ForgeIssueApi for GitHubApp {
                     "admin" | "maintain" | "write"
                 ))
             }
-            Err(Failed(Some(StatusCode::NOT_FOUND))) => Ok(false),
+            Err(Failed { status: Some(StatusCode::NOT_FOUND), .. }) => Ok(false),
             Err(failed) => Err(failed.into_error(ForgeError::AccessRevoked)),
         }
     }
@@ -110,8 +107,8 @@ impl GitHubApp {
         // 1. Fast path: update the stored comment ID if present.
         if let Some(comment_id) = existing_comment_id {
             let patch_path = format!(
-                "/repos/{}/{}/issues/comments/{comment_id}",
-                grant.owner, grant.name
+                "/repositories/{}/issues/comments/{comment_id}",
+                grant.forge_repository_id
             );
             let req = self
                 .request(Method::PATCH, &patch_path)
@@ -123,7 +120,7 @@ impl GitHubApp {
                     return Ok(updated.id);
                 }
                 // Deleted externally; fall through to marker scan / create.
-                Err(Failed(Some(StatusCode::NOT_FOUND))) => {}
+                Err(Failed { status: Some(StatusCode::NOT_FOUND), .. }) => {}
                 Err(failed) => return Err(failed.into_error(ForgeError::AccessRevoked)),
             }
         }
@@ -133,8 +130,8 @@ impl GitHubApp {
         //    untrusted users from spoofing the marker to hijack comment updates.
         let marker = format!("<!-- factory:work-item:{work_item_id} -->");
         let list_path = format!(
-            "/repos/{}/{}/issues/{issue_number}/comments",
-            grant.owner, grant.name
+            "/repositories/{}/issues/{issue_number}/comments",
+            grant.forge_repository_id
         );
         // Follow pagination: on a busy issue the marker can sit past the
         // first 100 (oldest) comments; stopping there would create a
@@ -148,7 +145,7 @@ impl GitHubApp {
                 ])
                 .bearer_auth(token);
             let comments: Vec<IssueComment> = decode(
-                &send(list_req)
+                &send_capped(list_req, SCAN_CAP_BYTES)
                     .await
                     .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
             )?;
@@ -160,8 +157,8 @@ impl GitHubApp {
                     && c.body.contains(&marker)
             }) {
                 let patch_path = format!(
-                    "/repos/{}/{}/issues/comments/{}",
-                    grant.owner, grant.name, found.id
+                    "/repositories/{}/issues/comments/{}",
+                    grant.forge_repository_id, found.id
                 );
                 let req = self
                     .request(Method::PATCH, &patch_path)

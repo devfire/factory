@@ -147,6 +147,7 @@ async fn publish_resolves_again_and_refuses_a_rebound_name() {
             &factory_core::forge::CommitAuthor::default(),
             None,
             &guard("", &["192.168.0.10"]),
+            false,
         )
         .await
         .unwrap_err();

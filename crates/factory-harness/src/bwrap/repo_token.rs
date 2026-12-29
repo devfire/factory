@@ -123,7 +123,10 @@ pub(super) mod tests {
             self.revoked.lock().unwrap().push(token.expose().to_owned());
         }
 
-        async fn commit_author(&self) -> Result<CommitAuthor, ForgeError> {
+        async fn commit_author(
+            &self,
+            _token: Option<&ForgeToken>,
+        ) -> Result<CommitAuthor, ForgeError> {
             unreachable!("the step is cancelled first")
         }
 
@@ -192,7 +195,10 @@ pub(super) mod tests {
             }
         }
         async fn revoke_token(&self, _token: &ForgeToken) {}
-        async fn commit_author(&self) -> Result<CommitAuthor, ForgeError> {
+        async fn commit_author(
+            &self,
+            _token: Option<&ForgeToken>,
+        ) -> Result<CommitAuthor, ForgeError> {
             unreachable!()
         }
         async fn create_change_request(

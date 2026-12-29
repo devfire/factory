@@ -104,9 +104,11 @@ impl Publication<'_> {
         let mut published = Published::default();
         if let Some(target_ref) = req.publish_revision_ref.as_ref().filter(|_| push) {
             let author = match (self.forge, &req.repository) {
-                (Some(forge), Some(_)) => retry_forge(|| forge.commit_author())
-                    .await
-                    .map_err(|e| forge_err("cannot resolve the App's bot user", &e))?,
+                (Some(forge), Some(_)) => {
+                    retry_forge(|| forge.commit_author(auth.map(GitAuth::forge_token)))
+                        .await
+                        .map_err(|e| forge_err("cannot resolve the App's bot user", &e))?
+                }
                 _ => CommitAuthor::default(),
             };
             let message = format!(
@@ -123,6 +125,7 @@ impl Publication<'_> {
                 &author,
                 auth,
                 self.remote_guard,
+                req.change_request.is_some(),
             )
             .await
             .map_err(HarnessError::with_side_effect_started)?;

@@ -205,14 +205,14 @@ async fn change_requests_are_attributed_and_reused() {
     let server = MockServer::start().await;
     let pull = json!({ "html_url": "https://github.com/o/r/pull/3", "number": 3 });
     Mock::given(method("GET"))
-        .and(path("/repos/o/r/pulls"))
+        .and(path("/repositories/99/pulls"))
         .and(query_param("head", "o:factory/run-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
         .up_to_n_times(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/repos/o/r/pulls"))
+        .and(path("/repositories/99/pulls"))
         .and(body_json(json!({
             "title": "t",
             "body": "b\n\n---\nRequested-by: alice",
@@ -223,7 +223,7 @@ async fn change_requests_are_attributed_and_reused() {
         .expect(1)
         .mount(&server)
         .await;
-    respond(&server, "GET", "/repos/o/r/pulls", 200, json!([pull])).await;
+    respond(&server, "GET", "/repositories/99/pulls", 200, json!([pull])).await;
     let app = app(&server);
     let input = ChangeRequestInput::new(
         "factory/run-1".into(),
@@ -276,7 +276,7 @@ async fn refs_resolve_with_a_read_token_for_one_repository() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/repos/o/r/commits/heads/release%231"))
+        .and(path("/repositories/99/commits/heads/release%231"))
         .and(header("accept", "application/vnd.github.sha"))
         .and(header("authorization", "Bearer ghs_x"))
         .respond_with(ResponseTemplate::new(200).set_body_string("a".repeat(40)))
@@ -392,7 +392,7 @@ async fn status_comment_marker_on_second_page_is_updated_not_duplicated() {
         .await;
     let work_item_id = WorkItemId::from_uuid(uuid::Uuid::from_u128(3));
     let marker = format!("<!-- factory:work-item:{work_item_id} -->");
-    let page1: Vec<Value> = (0_i64..100)
+    let page1: Vec<Value> = (0_i64..30)
         .map(|i| json!({ "id": i + 1, "body": "noise", "performed_via_github_app": { "id": 42 } }))
         .collect();
     for (page_no, body) in [
@@ -403,15 +403,15 @@ async fn status_comment_marker_on_second_page_is_updated_not_duplicated() {
         ),
     ] {
         Mock::given(method("GET"))
-            .and(path("/repos/o/r/issues/5/comments"))
-            .and(query_param("per_page", "100"))
+            .and(path("/repositories/99/issues/5/comments"))
+            .and(query_param("per_page", "30"))
             .and(query_param("page", page_no.to_string()))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(&server)
             .await;
     }
     Mock::given(method("PATCH"))
-        .and(path("/repos/o/r/issues/comments/777"))
+        .and(path("/repositories/99/issues/comments/777"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 777, "body": "new" })))
         .expect(1)
         .mount(&server)
@@ -432,4 +432,77 @@ async fn status_comment_marker_on_second_page_is_updated_not_duplicated() {
         created, 0,
         "second-page marker must be updated, not duplicated"
     );
+}
+
+/// #314: a secondary rate limit (403 + Retry-After, or its body wording)
+/// is transient, not revoked access.
+#[tokio::test]
+async fn secondary_rate_limits_are_transient() {
+    for response in [
+        ResponseTemplate::new(403).insert_header("retry-after", "60"),
+        ResponseTemplate::new(403).set_body_json(json!({ "message": "You have exceeded a secondary rate limit" })),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let err = app(&server)
+            .mint_token(&grant(), TokenScope::Read)
+            .await
+            .unwrap_err();
+        assert!(err.is_transient(), "{err:?}");
+    }
+}
+
+/// #314: a 422 on PR creation names GitHub's reason instead of a generic
+/// unexpected-response error.
+#[tokio::test]
+async fn rejected_change_requests_name_githubs_reason() {
+    let server = MockServer::start().await;
+    respond(&server, "GET", "/repositories/99/pulls", 200, json!([])).await;
+    respond(
+        &server,
+        "POST",
+        "/repositories/99/pulls",
+        422,
+        json!({ "message": "Validation Failed", "errors": [{ "message": "No commits between main and factory/run-1" }] }),
+    )
+    .await;
+    let input = ChangeRequestInput::new(
+        "factory/run-1".into(),
+        "main".into(),
+        "t".into(),
+        "b".into(),
+    )
+    .unwrap();
+    let err = app(&server)
+        .create_change_request(&ForgeToken::new("ghs_x".to_owned()), &grant(), &input, "")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ForgeError::Rejected("No commits between main and factory/run-1".to_owned())
+    );
+}
+
+/// #314: the bot-user lookup uses the minted token when one is given.
+#[tokio::test]
+async fn commit_author_lookup_is_authenticated() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/users/factory-test%5Bbot%5D"))
+        .and(header("authorization", "Bearer ghs_x"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 123, "login": "factory-test[bot]", "type": "Bot",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let author = app(&server)
+        .commit_author(Some(&ForgeToken::new("ghs_x".to_owned())))
+        .await
+        .unwrap();
+    assert_eq!(author.name, "factory-test[bot]");
+    assert_eq!(author.email, "123+factory-test[bot]@users.noreply.github.com");
 }

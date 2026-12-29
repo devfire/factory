@@ -148,6 +148,7 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
         &factory_core::forge::CommitAuthor::default(),
         None,
         &RemoteGuard::default(),
+        false,
     )
     .await
     .unwrap();
@@ -209,6 +210,7 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
         &factory_core::forge::CommitAuthor::default(),
         None,
         &RemoteGuard::default(),
+        false,
     )
     .await;
     assert!(!marker.exists(), "nested repository config was executed");

@@ -256,39 +256,103 @@ struct PullRequest {
     number: u64,
 }
 
-/// A failed call: the HTTP status when GitHub answered with one.
-struct Failed(Option<StatusCode>);
+/// A failed call: the HTTP status when GitHub answered with one, plus the
+/// bounded reason GitHub gave, when it sent one.
+struct Failed {
+    status: Option<StatusCode>,
+    detail: Option<String>,
+}
 
 impl Failed {
+    fn none() -> Self {
+        Self { status: None, detail: None }
+    }
+
     /// Maps a refusal to `refused`; anything that may pass later stays
-    /// [`ForgeError::Api`].
+    /// `ForgeError::Api`. Redirects are never transient: with redirects
+    /// disabled a 3xx means the stored path is stale (e.g. a rename).
     fn into_error(self, refused: ForgeError) -> ForgeError {
-        match self.0 {
-            Some(
-                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY,
-            ) => refused,
+        match self.status {
+            Some(status) if status.is_redirection() => ForgeError::UnexpectedResponse,
+            Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY) => refused,
             Some(StatusCode::UNAUTHORIZED) => ForgeError::Authorization,
             _ => ForgeError::Api,
         }
     }
+
+    /// For a refusal GitHub explained (422): the typed error names the cause.
+    fn into_rejected(self) -> ForgeError {
+        match self.status {
+            Some(StatusCode::UNPROCESSABLE_ENTITY) if self.detail.is_some() => {
+                ForgeError::Rejected(self.detail.unwrap_or_default())
+            }
+            _ => self.into_error(ForgeError::UnexpectedResponse),
+        }
+    }
+}
+
+/// GitHub's reason for a refusal: the first `errors[].message`, else its
+/// message, bounded to 512 chars. Never carries token material.
+fn error_detail(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    // The specific reason lives in errors[].message; the top-level
+    // message is usually a generic "Validation Failed".
+    let message = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+        .and_then(|first| first.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })?;
+    let bounded: String = message.chars().take(512).collect();
+    (!bounded.trim().is_empty()).then_some(bounded)
 }
 
 async fn send(request: RequestBuilder) -> Result<Vec<u8>, Failed> {
-    let mut response = request.send().await.map_err(|_| Failed(None))?;
+    send_capped(request, MAX_RESPONSE_BYTES).await
+}
+
+/// send with an explicit response cap: the issue-comment scan needs more
+/// than the default (a page of comments can legitimately exceed it).
+async fn send_capped(request: RequestBuilder, cap: usize) -> Result<Vec<u8>, Failed> {
+    let mut response = request.send().await.map_err(|_| Failed::none())?;
     let status = response.status();
-    // A rate limit is a 403 too, and passes.
+    // A rate limit is a 403 too, and passes: primary (429, or remaining 0)
+    // and secondary (403 with Retry-After; the body form is detected below).
     let limited = status == StatusCode::TOO_MANY_REQUESTS
-        || response
-            .headers()
-            .get("x-ratelimit-remaining")
-            .is_some_and(|v| v.as_bytes() == b"0");
+        || response.headers().get("x-ratelimit-remaining").is_some_and(|v| v.as_bytes() == b"0")
+        || response.headers().contains_key("retry-after");
     if !status.is_success() {
-        return Err(Failed((!limited).then_some(status)));
+        // Read a bounded slice of the error body for GitHub's reason.
+        let mut error_body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Failed::none())? {
+            if error_body.len().saturating_add(chunk.len()) > 16 * 1024 {
+                break;
+            }
+            error_body.extend_from_slice(&chunk);
+        }
+        let detail = error_detail(&error_body);
+        let secondary = detail.as_deref().is_some_and(|text| {
+            text.to_ascii_lowercase().contains("secondary rate limit")
+        });
+        if let Some(detail) = &detail {
+            tracing::warn!(%status, github_detail = %detail, "GitHub refused the request");
+        }
+        if limited || secondary {
+            return Err(Failed::none());
+        }
+        return Err(Failed { status: Some(status), detail });
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Failed(None))? {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(Failed(None));
+    while let Some(chunk) = response.chunk().await.map_err(|_| Failed::none())? {
+        if body.len().saturating_add(chunk.len()) > cap {
+            return Err(Failed::none());
         }
         body.extend_from_slice(&chunk);
     }
@@ -513,7 +577,7 @@ impl GitHubApp {
                         Ok((membership.state == "active" && membership.role == "admin")
                             .then_some(ForgeAccountType::Organization))
                     }
-                    Err(Failed(Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND))) => Ok(None),
+                    Err(Failed { status: Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), .. }) => Ok(None),
                     Err(failed) => Err(failed.into_error(ForgeError::NotAdministrator)),
                 }
             }
@@ -585,11 +649,17 @@ impl ForgeTaskApi for GitHubApp {
         }
     }
 
-    async fn commit_author(&self) -> Result<CommitAuthor, ForgeError> {
+    async fn commit_author(
+        &self,
+        token: Option<&ForgeToken>,
+    ) -> Result<CommitAuthor, ForgeError> {
         self.author
             .get_or_try_init(|| async {
                 let name = format!("{}[bot]", self.slug);
-                let request = self.request(Method::GET, &format!("/users/{}%5Bbot%5D", self.slug));
+                let mut request = self.request(Method::GET, &format!("/users/{}%5Bbot%5D", self.slug));
+                if let Some(token) = token {
+                    request = request.bearer_auth(token.expose());
+                }
                 let bot: Account = decode(
                     &send(request)
                         .await
@@ -611,7 +681,9 @@ impl ForgeTaskApi for GitHubApp {
         input: &ChangeRequestInput,
         trailer: &str,
     ) -> Result<ChangeRequestRef, ForgeError> {
-        let path = format!("/repos/{}/{}/pulls", grant.owner, grant.name);
+        // By immutable repository id: a rename/transfer changes owner/name
+        // (and the old path 301s) but never the id.
+        let path = format!("/repositories/{}/pulls", grant.forge_repository_id);
         // Idempotency: reuse an open pull request for the head branch.
         let list = self
             .request(Method::GET, &path)
@@ -637,11 +709,7 @@ impl ForgeTaskApi for GitHubApp {
                     "head": input.head_branch(),
                     "base": input.base_branch(),
                 }));
-            decode(
-                &send(create)
-                    .await
-                    .map_err(|e| e.into_error(ForgeError::UnexpectedResponse))?,
-            )?
+            decode(&send(create).await.map_err(Failed::into_rejected)?)?
         };
         if !Url::parse(&pull.html_url).is_ok_and(|u| u.scheme() == "https") {
             return Err(ForgeError::UnexpectedResponse);
@@ -796,8 +864,8 @@ impl ForgeConnectApi for GitHubApp {
             return Err(ForgeError::RefNotFound);
         }
         let mut url = Url::parse(&format!(
-            "{}/repos/{}/{}/commits",
-            self.api_base, grant.owner, grant.name
+            "{}/repositories/{}/commits",
+            self.api_base, grant.forge_repository_id
         ))
         .map_err(|_| ForgeError::UnexpectedResponse)?;
         url.path_segments_mut()
@@ -812,7 +880,7 @@ impl ForgeConnectApi for GitHubApp {
             .bearer_auth(token.expose());
         let answer = send(request).await;
         self.revoke_token(&token).await;
-        let body = answer.map_err(|failed| match failed.0 {
+        let body = answer.map_err(|failed| match failed.status {
             // 409 is an empty repository.
             Some(
                 StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT,

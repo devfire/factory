@@ -318,6 +318,9 @@ pub enum ForgeError {
     UnexpectedResponse,
     #[error("invalid GitHub App configuration: {0}")]
     Configuration(String),
+    /// The forge refused the request and stated why (bounded GitHub message).
+    #[error("forge rejected the request: {0}")]
+    Rejected(String),
 }
 
 impl ForgeError {
@@ -341,8 +344,13 @@ pub trait ForgeTaskApi: fmt::Debug + Send + Sync + 'static {
     /// Revokes a minted token. Best effort: tokens also expire by themselves.
     async fn revoke_token(&self, token: &ForgeToken);
 
-    /// The bot identity commits are authored as.
-    async fn commit_author(&self) -> Result<CommitAuthor, ForgeError>;
+    /// The bot identity commits are authored as. token is an installation
+    /// token when one is already minted, so the lookup is authenticated
+    /// (anonymous calls fail on private GHES and share a 60 req/h quota).
+    async fn commit_author(
+        &self,
+        token: Option<&ForgeToken>,
+    ) -> Result<CommitAuthor, ForgeError>;
 
     /// Returns the open change request for the head branch, creating it if
     /// there is none. `trailer` is appended to a created request's body.

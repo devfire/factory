@@ -261,6 +261,9 @@ async fn head_commit(worktree: &Path) -> Result<String, HarnessError> {
 ///
 /// `WorkspaceFailed` on invalid/credentialed args, a `repo_url` host that
 /// `guard` refuses, a nested repository in the worktree, or git failure.
+// Eight context arguments, all fixed at the one call site; a params
+// struct would not make the call clearer.
+#[allow(clippy::too_many_arguments)]
 pub async fn publish_revision(
     worktree: &Path,
     repo_url: &str,
@@ -269,6 +272,7 @@ pub async fn publish_revision(
     author: &CommitAuthor,
     auth: Option<&GitAuth>,
     guard: &RemoteGuard,
+    require_changes: bool,
 ) -> Result<CommitSha, HarnessError> {
     if target_ref.starts_with('-') || repo_url.starts_with('-') || url_embeds_credentials(repo_url)
     {
@@ -285,6 +289,11 @@ pub async fn publish_revision(
         &["status", "--porcelain", "--ignore-submodules=all"],
     )
     .await?;
+    // For a change request, pushing the untouched base commit as the head
+    // would make GitHub reject the PR (422); say so before pushing.
+    if require_changes && status.trim().is_empty() {
+        return Err(ws_err("no changes to publish", false));
+    }
     if !status.trim().is_empty() {
         run_git(Some(worktree), &["add", "-A"]).await?;
         let user_name = format!("user.name={}", author.name);
