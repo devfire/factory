@@ -2,8 +2,7 @@
 //! bulkheads, periodic session revalidation and the change-driven read loop.
 //! The HTTP layers own only the SSE framing.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -18,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::ApiError;
+use crate::services::keyed_quota::{KeyedPermit, KeyedQuota};
 use crate::services::runs::RunService;
 
 pub const SSE_CHANNEL_CAPACITY: usize = 32;
@@ -93,22 +93,6 @@ fn quota_err(detail: &'static str) -> ApiError {
     ApiError::service_unavailable(detail)
 }
 
-fn lock_counts(
-    counts: &Mutex<HashMap<Uuid, usize>>,
-) -> std::sync::MutexGuard<'_, HashMap<Uuid, usize>> {
-    counts
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn lock_session_counts(
-    counts: &Mutex<HashMap<String, usize>>,
-) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
-    counts
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Global + per-tenant + per-session SSE admission control.
 ///
 /// A single global semaphore alone lets one tenant (or one session)
@@ -118,8 +102,8 @@ fn lock_session_counts(
 /// by live streams, not by every tenant/session ever seen.
 pub struct SseQuota {
     global: Arc<Semaphore>,
-    tenants: Mutex<HashMap<Uuid, usize>>,
-    sessions: Mutex<HashMap<String, usize>>,
+    tenants: Arc<KeyedQuota<Uuid>>,
+    sessions: Arc<KeyedQuota<String>>,
 }
 
 impl SseQuota {
@@ -127,8 +111,8 @@ impl SseQuota {
     pub fn new() -> Self {
         Self {
             global: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
-            tenants: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
+            tenants: KeyedQuota::new(MAX_SSE_PER_TENANT),
+            sessions: KeyedQuota::new(MAX_SSE_PER_SESSION),
         }
     }
 
@@ -150,39 +134,20 @@ impl SseQuota {
             .clone()
             .try_acquire_owned()
             .map_err(|_| quota_err("too many SSE connections, retry later"))?;
-        {
-            let mut tenants = lock_counts(&self.tenants);
-            if tenants.get(&auth.tenant_id).copied().unwrap_or(0) >= MAX_SSE_PER_TENANT {
-                return Err(quota_err(
-                    "too many SSE connections for this tenant, retry later",
-                ));
-            }
-            *tenants.entry(auth.tenant_id).or_insert(0) += 1;
-        }
-        {
-            let mut sessions = lock_session_counts(&self.sessions);
-            if sessions.get(&session_key).copied().unwrap_or(0) >= MAX_SSE_PER_SESSION {
-                drop(sessions);
-                // Roll back the tenant increment above; the global
-                // permit drops with the error return.
-                let mut tenants = lock_counts(&self.tenants);
-                if let Some(count) = tenants.get_mut(&auth.tenant_id) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        tenants.remove(&auth.tenant_id);
-                    }
-                }
-                return Err(quota_err(
-                    "too many SSE connections for this session, retry later",
-                ));
-            }
-            *sessions.entry(session_key.clone()).or_insert(0) += 1;
-        }
+        // Guards release their slot on drop, so a failed admission
+        // below needs no manual rollback of the quotas taken so far.
+        let tenant = self
+            .tenants
+            .try_acquire(auth.tenant_id)
+            .ok_or_else(|| quota_err("too many SSE connections for this tenant, retry later"))?;
+        let session_guard = self
+            .sessions
+            .try_acquire(session_key)
+            .ok_or_else(|| quota_err("too many SSE connections for this session, retry later"))?;
         Ok(SsePermit {
-            quota: Arc::clone(self),
-            tenant_id: auth.tenant_id,
-            session_key,
             _global: global,
+            tenant,
+            _session: session_guard,
         })
     }
 }
@@ -196,37 +161,16 @@ impl Default for SseQuota {
 /// One admitted SSE stream; dropping it releases the global permit and
 /// the per-tenant/per-session counters.
 pub struct SsePermit {
-    quota: Arc<SseQuota>,
-    tenant_id: Uuid,
-    session_key: String,
     _global: OwnedSemaphorePermit,
+    tenant: KeyedPermit<Uuid>,
+    _session: KeyedPermit<String>,
 }
 
 impl std::fmt::Debug for SsePermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SsePermit")
-            .field("tenant_id", &self.tenant_id)
+            .field("tenant_id", self.tenant.key())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for SsePermit {
-    fn drop(&mut self) {
-        let mut tenants = lock_counts(&self.quota.tenants);
-        if let Some(count) = tenants.get_mut(&self.tenant_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                tenants.remove(&self.tenant_id);
-            }
-        }
-        drop(tenants);
-        let mut sessions = lock_session_counts(&self.quota.sessions);
-        if let Some(count) = sessions.get_mut(&self.session_key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                sessions.remove(&self.session_key);
-            }
-        }
     }
 }
 
