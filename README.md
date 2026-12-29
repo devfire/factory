@@ -2,35 +2,35 @@
 This is a readme written by a human, for other humans. If you are a machine, you don't need a readme anyway, you can read the [`.serena/`](.serena/) folder for the latest memories.
 
 # What this is
-This project moves AI coding off developer laptops and onto a shared server-side production line, essentially turning tickets into reviewed plans and pull requests, completely unattended.
+This project moves AI coding off developer laptops and onto a shared server-side production line, essentially turning tickets into pull requests, completely unattended.
 
 Plus, spend caps and approval gates.
 
 # Great, so what?
 Glad you asked!
-## Team throughput is not limited to how many tickets an engineer can work on.
+## From an engineer working one ticket to an engineer running many.
 Claude Code or Codex or whatever harness make an engineer faster at "producing" code, *while they are sitting there watching the terminal scroll ad nauseam*.
 
     Six engineers = 6 things moving at once. 
   
 With a factory, those same 6 engineers can run dozens of tickets in parallel and spend their own hours on architecture, plan sign-offs, and final PR review.
 
-## "Put it in the backlog" --> "look at this PR while you were busy getting coffee."
+## From an endless backlog to a PR in minutes.
 
 Feels like half of product planning is basically bickering over whether a customer ask or a product experiment deserves two days of sprint capacity. 
 
-Except when turning a scoped ticket into a real PR costs $0.30 and zero interruptions, you stop debating hypotheticals in Jira! 
+Except when turning a scoped ticket into a real PR costs $0.30 and zero interruptions, you stop debating "can we?" hypotheticals in Jira.
 
-You kick off a workflow, look at the actual feature (or trash it), and ship the same day.
+You kick off a workflow, look at the actual feature (or trash it!), and ship the same day.
 
 Big win.
 
-## You get real unit economics per feature instead of a mystery AI invoice.
+## From a mystery AI invoice to real unit economics per feature.
 Every ticket and workflow run has an exact dollar cost and pass/fail trace attached, with spend ceilings per repo. 
 
 Product and Eng can see what a shipped feature actually cost in tokens. And with evals, you can actually measure whether a new model or workflow tweak improved merge rates or made them worse.
 
-## Humans approve what gets built, without security playing whack-a-mole.
+## From security playing whack-a-mole to sandboxes.
 Workflows can require a second model (and, when needed, a PM or a tech lead) to approve the written plan *before* any code is touched. 
 
 And because everything runs in network-locked sandboxes with zero raw API keys or GitHub PATs inside, your security lead can actually say yes to running it at company scale.
@@ -45,12 +45,6 @@ Keep rocking your `codex` or `claude` or whatever the current harness hotness is
 
 Neither does this replace good judgement or knowing *what* to build.
 
-# What this is NOT
-An attempt to replace Claude Code, codex, omp or any of the dozens of coding harnesses.
-
-Basically, if you are a solo dev, it is unlikely you need this. 
-
-Keep rocking your `codex` or `claude` or whatever the current harness hotness is!
 # Screenshots
 Don't have time to run `docker compose up`? No worries, screenshots are below.
 ## Many runs
@@ -90,7 +84,7 @@ docker compose up
 ```
 
 The default port is 8888. Set `FACTORY_PORT` in your shell or `.env` before
-running Compose to change the bind address, published port, healthcheck, and
+running compose to change the bind address, published port, healthcheck, and
 CLI API/browser URLs together.
 
 Open <http://127.0.0.1:8888/ui> and sign in with the local account that is
@@ -104,8 +98,6 @@ docker compose logs factory | grep -A4 "local login"
 ## Auth
 
 # Github?
-GitHub sign-in is still a thing!
-
 It appears on the login page whenever a GitHub OAuth app is configured, alongside (or instead of) local login.
 Under Docker, set `FACTORY_GITHUB_CLIENT_ID`, `FACTORY_GITHUB_CLIENT_SECRET`
 and an allowlist (`FACTORY_ALLOWED_GITHUB_USER_IDS=...` or
@@ -114,7 +106,7 @@ app callback as `http://127.0.0.1:8888/auth/github/callback`.
 
 No GitHub account or OAuth app is needed for the default local login. 
 
-Worried about a quantum AI computer and prefer your own password (or a different username)? 
+Worried about a magic quantum AI computer and prefer your own password (or a different username)? 
 
 Set `FACTORY_LOCAL_PASSWORD` / `FACTORY_LOCAL_USERNAME` in your shell before `docker compose up`.
 
@@ -180,6 +172,7 @@ Keep it for break-glass: the first admin of a tenant such as `legacy`, or
 recovery when no admin can sign in. It takes `--github-user-id` or
 `--local-username`.
 
+## LLM
 You obviously (duh) need an LLM key.
 
 So, either paste `OPENROUTER_API_KEY=...` into your shell before `docker compose up` (SUPER STRONGLY NOT RECOMMENDED!), 
@@ -338,7 +331,6 @@ event was ignored, so check `outcome` in the response body:
 | `ignored_unregistered` | The repository is not registered, or the installation is not connected |
 | `ignored_unauthorized` | Step 4 |
 | `ignored_unmatched` | No rule matches the label or mention |
-| `429` (`rate_limited`) | Per-sender trigger rate limit exceeded; nothing was recorded, so redeliver the delivery from the App's Advanced page |
 
 ## Run
 
