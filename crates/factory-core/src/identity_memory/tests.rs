@@ -271,3 +271,81 @@ async fn tenant_display_name_follows_idp_rename() {
     assert!(names.contains(&("personal", "Alice New")), "got {names:?}");
     assert!(names.contains(&("group", "Acme New")), "got {names:?}");
 }
+
+#[tokio::test]
+async fn memory_store_matches_postgres_ordering_and_audit() {
+    let store = InMemoryIdentityStore::new();
+    let now = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+    let group = |id: &str| GroupSync {
+        external_group_id: id.to_owned(),
+        name: id.to_owned(),
+        role: TenantRole::Member,
+    };
+    // Same-role memberships come back by slug, not HashMap order.
+    let carol = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: "carol".to_owned(),
+                login: "carol".to_owned(),
+                email: None,
+            },
+            &[group("acme-b"), group("acme-a")],
+            now,
+        )
+        .await
+        .unwrap();
+    let slugs: Vec<_> = carol.memberships.iter().map(|m| m.slug.as_str()).collect();
+    assert_eq!(
+        slugs,
+        [
+            "github-user-carol",
+            "github-org-acme-a",
+            "github-org-acme-b"
+        ]
+    );
+    // Members sort by role before provider/subject (PostgreSQL order).
+    let acme_a = carol
+        .memberships
+        .iter()
+        .find(|m| m.slug == "github-org-acme-a")
+        .unwrap()
+        .tenant_id;
+    store
+        .grant_tenant_access(
+            &acme_a.to_string(),
+            "github",
+            "carol",
+            TenantRole::Admin,
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .grant_tenant_access(&acme_a.to_string(), "aaa", "dave", TenantRole::Member, now)
+        .await
+        .unwrap();
+    let actor = AuthContext {
+        user_id: carol.user_id,
+        tenant_id: acme_a,
+        tenant_slug: "github-org-acme-a".to_owned(),
+        role: TenantRole::Owner,
+        login: "carol".to_owned(),
+    };
+    let members = store.list_members(&actor).await.unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].subject, "carol");
+    assert_eq!(members[0].role, TenantRole::Admin);
+    // Creating a local user audits the personal membership grant.
+    let alice = store
+        .create_local_user(&actor, "alice", "hash", now)
+        .await
+        .unwrap();
+    let audit = store.inner.lock().unwrap().audit.clone();
+    assert!(
+        audit.iter().any(|e| e.event_type == "membership_granted"
+            && e.target_user_id == alice.user_id
+            && e.role == Some(TenantRole::Owner)),
+        "got {audit:?}"
+    );
+}

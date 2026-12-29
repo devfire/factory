@@ -185,7 +185,17 @@ impl IdentityAdminStore for InMemoryIdentityStore {
             .filter(|(t, _)| *t == actor.tenant_id)
             .map(|(t, u)| inner.member(*t, *u))
             .collect::<Result<Vec<_>, _>>()?;
-        out.sort_by(|a, b| (&a.provider, &a.subject).cmp(&(&b.provider, &b.subject)));
+        out.sort_by(|a, b| {
+            let rank = |role: TenantRole| match role {
+                TenantRole::Owner => 0,
+                TenantRole::Admin => 1,
+                TenantRole::Member => 2,
+            };
+            rank(a.role)
+                .cmp(&rank(b.role))
+                .then_with(|| a.provider.cmp(&b.provider))
+                .then_with(|| a.subject.cmp(&b.subject))
+        });
         Ok(out)
     }
 
@@ -353,7 +363,25 @@ impl IdentityAdminStore for InMemoryIdentityStore {
             login: username.to_owned(),
             email: None,
         };
-        upsert_personal_tenant(&mut inner, "local", &identity, user_id);
+        // Mirror PostgreSQL `sync_login_in_tx`: a newly granted personal
+        // membership writes a `membership_granted` audit row (actor is the
+        // user themself, as in the membership audit diff).
+        let personal_slug = format!("local-user-{username}");
+        let had_personal = inner.tenants.iter().any(|(tenant_id, rec)| {
+            rec.slug == personal_slug && inner.memberships.contains_key(&(*tenant_id, user_id))
+        });
+        let personal_tenant_id = upsert_personal_tenant(&mut inner, "local", &identity, user_id);
+        if !had_personal {
+            push_audit(
+                &mut inner,
+                personal_tenant_id,
+                Some(user_id),
+                user_id,
+                "membership_granted",
+                Some(TenantRole::Owner),
+                now,
+            );
+        }
         inner.local_credentials.insert(
             username.to_owned(),
             LocalCredential {

@@ -172,10 +172,16 @@ impl InMemoryIdentityStore {
                 })
             })
             .collect();
-        out.sort_by_key(|m| match m.role {
-            TenantRole::Owner => 0,
-            TenantRole::Admin => 1,
-            TenantRole::Member => 2,
+        out.sort_by(|a, b| {
+            let rank = |role: TenantRole| match role {
+                TenantRole::Owner => 0,
+                TenantRole::Admin => 1,
+                TenantRole::Member => 2,
+            };
+            rank(a.role)
+                .cmp(&rank(b.role))
+                .then_with(|| a.slug.cmp(&b.slug))
+                .then_with(|| a.tenant_id.cmp(&b.tenant_id))
         });
         out
     }
