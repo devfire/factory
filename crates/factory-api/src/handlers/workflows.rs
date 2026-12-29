@@ -18,7 +18,8 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails, RequestId};
 use crate::handlers::{
-    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
+    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, decode_workflow_cursor, encode_workflow_cursor,
+    idempotent_json, keyset_page, validate_limit,
 };
 use crate::services::workflows::{DraftSource, RejectedDraft, check_draft};
 
@@ -31,6 +32,8 @@ pub struct ListWorkflowsQuery {
     /// Maximum number of workflows to return (1..=200, default 50).
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
+    /// Opaque cursor returned as `next_cursor` by the previous page.
+    pub cursor: Option<String>,
 }
 
 /// Validate a workflow DSL YAML document and compute its canonical SHA-256 digest.
@@ -218,12 +221,15 @@ pub async fn list_workflows(
         DEFAULT_WORKFLOWS_LIST_LIMIT,
         MAX_WORKFLOWS_LIST_LIMIT,
     )?;
+    let after = decode_workflow_cursor(query.cursor.as_deref())?;
     let workflows = state
         .workflows()
-        .list(&auth, query.name.as_deref(), limit)
+        .list(&auth, query.name.as_deref(), limit + 1, after)
         .await?;
+    let (workflows, next_cursor) = keyset_page(workflows, limit, encode_workflow_cursor);
     Ok(Json(WorkflowListResponse {
         workflows: workflows.into_iter().map(WorkflowResponse::from).collect(),
+        next_cursor,
     }))
 }
 

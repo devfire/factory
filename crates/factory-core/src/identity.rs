@@ -244,6 +244,14 @@ pub fn membership_audit_diff<S1: BuildHasher, S2: BuildHasher>(
     out
 }
 
+/// Keyset cursor for membership audit lists ordered by `created_at DESC, id
+/// DESC`: the sort key and id of the last row of the previous page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MembershipAuditCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: i64,
+}
+
 /// One membership audit row (migration `0011`); `actor_user_id` is `None`
 /// only for the offline grant. `role` is the post-change role, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,10 +453,14 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
     ) -> Result<u64, StoreError>;
 
     /// Admin-only: newest-first membership audit events for the actor's tenant.
+    ///
+    /// Ordered by `created_at DESC, id DESC`. `after` is the keyset cursor
+    /// of the last row of the previous page (`None` for the first page).
     async fn list_membership_audit(
         &self,
         actor: &AuthContext,
         limit: u32,
+        after: Option<MembershipAuditCursor>,
     ) -> Result<Vec<MembershipAuditEvent>, StoreError>;
 
     /// Deletes expired sessions/auth-requests/device-codes (bounded), returning

@@ -79,6 +79,7 @@ impl SkillStore for FakeSkillStore {
         &self,
         _: &crate::identity::AuthContext,
         _: u32,
+        _: Option<crate::ports::SkillListCursor>,
     ) -> Result<Vec<Skill>, StoreError> {
         unimplemented!()
     }

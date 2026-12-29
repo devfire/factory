@@ -15,7 +15,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::common::{
-    TenantSwitcher, all_repositories, fmt_ts, render_html, require_csrf, tenant_switcher,
+    TenantSwitcher, all_repositories, all_workflows, fmt_ts, render_html, require_csrf,
+    tenant_switcher,
 };
 use crate::WebState;
 use crate::auth::CsrfToken;
@@ -112,10 +113,7 @@ pub async fn list_schedules(
             label: format!("{}/{}", repo.owner, repo.name),
         })
         .collect();
-    let workflows: Vec<WorkflowOption> = state
-        .api
-        .workflows()
-        .list(&auth, None, 200)
+    let workflows: Vec<WorkflowOption> = all_workflows(state.api.workflows(), &auth)
         .await?
         .into_iter()
         .map(|wf| WorkflowOption {

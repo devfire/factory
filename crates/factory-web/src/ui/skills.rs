@@ -44,7 +44,24 @@ pub async fn list_skills(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let skills = state.api.skills().list(&auth).await?;
+    let mut skills = Vec::new();
+    let mut after = None;
+    loop {
+        let page = state
+            .api
+            .skills()
+            .list(&auth, 200, after)
+            .await?;
+        let done = page.len() < 200;
+        after = page.last().map(|skill| factory_core::ports::SkillListCursor {
+            name: skill.name.clone(),
+            id: skill.id,
+        });
+        skills.extend(page);
+        if done {
+            break;
+        }
+    }
     render_html(&SkillsTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,

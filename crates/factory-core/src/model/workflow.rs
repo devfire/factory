@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 pub const MAX_WORKFLOW_DESCRIPTION_BYTES: usize = 4 * 1024;
 /// Maximum accepted serialized workflow layout JSON size in bytes (32 KiB).
 pub const MAX_WORKFLOW_LAYOUT_BYTES: usize = 32 * 1024;
-/// Maximum rows returned by workflow/revision list queries.
-pub const MAX_WORKFLOWS_PAGE_QUERY: u32 = 200;
+/// Maximum rows fetched by workflow/revision list queries: the API page
+/// limit (200) plus one pad row, so a `limit + 1` fetch can tell whether a
+/// further page exists.
+pub const MAX_WORKFLOWS_PAGE_QUERY: u32 = 201;
 
 pub const MIN_COORD: f64 = -100_000.0;
 pub const MAX_COORD: f64 = 100_000.0;

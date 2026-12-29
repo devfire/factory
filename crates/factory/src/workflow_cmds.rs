@@ -194,7 +194,7 @@ pub(crate) async fn resolve_workflow_id(client: &FactoryClient, target: &str) ->
         return Ok(id);
     }
     let resp = client
-        .list_workflows(Some(target), Some(2))
+        .list_workflows(Some(target), Some(2), None)
         .await
         .with_context(|| format!("failed to look up workflow `{target}`"))?;
     match resp.workflows.as_slice() {
@@ -312,7 +312,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             watch: false,
         } => {
             let resp = client
-                .list_workflows(name.as_deref(), limit)
+                .list_workflows(name.as_deref(), limit, None)
                 .await
                 .context("failed to list workflows")?;
             print_json(&resp)?;
@@ -478,7 +478,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
         WorkflowCommand::Revisions { target, limit } => {
             let id = resolve_workflow_id(&client, &target).await?;
             let resp = client
-                .list_workflow_revisions(id, limit)
+                .list_workflow_revisions(id, limit, None)
                 .await
                 .context("failed to list workflow revisions")?;
             print_json(&resp)?;

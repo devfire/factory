@@ -9,7 +9,7 @@ use factory_core::model::{
     MAX_WORKFLOWS_PAGE_QUERY, RunSummary, UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail,
     WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, validate_workflow_description,
 };
-use factory_core::ports::WorkflowStore;
+use factory_core::ports::{WorkflowListCursor, WorkflowStore};
 
 use crate::PgStore;
 use crate::db::{fingerprint_json, map_sqlx_err, notify_change_tx, run_idempotent_tx};
@@ -372,15 +372,20 @@ impl WorkflowStore for PgStore {
         auth: &AuthContext,
         name: Option<&str>,
         limit: u32,
+        after: Option<WorkflowListCursor>,
     ) -> Result<Vec<Workflow>, StoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
+        let (after_at, after_id) = after.map_or((None, None), |c| (Some(c.updated_at), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, WorkflowRow>(
             "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
              FROM workflows WHERE archived_at IS NULL AND tenant_id = $1 AND ($2::text IS NULL OR name = $2) \
-             ORDER BY updated_at DESC, id ASC LIMIT $3",
+             AND ($3::timestamptz IS NULL OR updated_at < $3 OR (updated_at = $3 AND id > $4)) \
+             ORDER BY updated_at DESC, id ASC LIMIT $5",
         )
         .bind(auth.tenant_id)
         .bind(name)
+        .bind(after_at)
+        .bind(after_id)
         .bind(limit_i64)
         .fetch_all(&self.pool)
         .await
@@ -393,16 +398,25 @@ impl WorkflowStore for PgStore {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
+        after: Option<u32>,
     ) -> Result<Vec<WorkflowRevisionSummary>, StoreError> {
         ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
+        let after_i32 = after.map(i32::try_from).transpose().map_err(|_| {
+            StoreError::WorkflowRevisionNotFound {
+                workflow_id,
+                revision: after.unwrap_or(u32::MAX),
+            }
+        })?;
         let rows = sqlx::query_as::<_, RevisionSummaryRow>(
             "SELECT revision, workflow_sha256, created_by, created_at \
              FROM workflow_revisions WHERE workflow_id = $1 AND tenant_id = $2 \
-             ORDER BY revision DESC LIMIT $3",
+             AND ($3::int IS NULL OR revision < $3) \
+             ORDER BY revision DESC LIMIT $4",
         )
         .bind(workflow_id.as_uuid())
         .bind(auth.tenant_id)
+        .bind(after_i32)
         .bind(limit_i64)
         .fetch_all(&self.pool)
         .await

@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use factory_core::identity::AuthContext;
 use factory_core::ids::SkillId;
-use factory_core::ports::{Clock, SkillStore};
+use factory_core::ports::{Clock, SkillListCursor, SkillStore};
 use factory_core::skill::{
     CreateSkillRequest, MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_MARKDOWN_BYTES,
-    MAX_SKILLS_PAGE_QUERY, ParsedSkill, PatchSkillRequest, Skill, parse_skill_markdown,
+    ParsedSkill, PatchSkillRequest, Skill, parse_skill_markdown,
     render_skill_md,
 };
 
@@ -49,8 +49,13 @@ impl SkillService {
     }
 
     /// The tenant's skills, name-ordered.
-    pub async fn list(&self, auth: &AuthContext) -> Result<Vec<Skill>, ApiError> {
-        Ok(self.skills.list_skills(auth, MAX_SKILLS_PAGE_QUERY).await?)
+    pub async fn list(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+        after: Option<SkillListCursor>,
+    ) -> Result<Vec<Skill>, ApiError> {
+        Ok(self.skills.list_skills(auth, limit, after).await?)
     }
 
     pub async fn get(&self, auth: &AuthContext, id: SkillId) -> Result<Skill, ApiError> {

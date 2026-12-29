@@ -63,7 +63,7 @@ async fn resolve_skill_id(client: &FactoryClient, target: &str) -> Result<Uuid> 
         return Ok(id);
     }
     client
-        .list_skills()
+        .list_skills(None, None)
         .await
         .context("failed to list skills")?
         .skills
@@ -76,7 +76,7 @@ async fn resolve_skill_id(client: &FactoryClient, target: &str) -> Result<Uuid> 
 pub(crate) async fn cmd_skill(api: &ApiClientArgs, command: SkillCommand) -> Result<()> {
     let client = build_client(api)?;
     match command {
-        SkillCommand::List { watch: false } => print_json(&client.list_skills().await?),
+        SkillCommand::List { watch: false } => print_json(&client.list_skills(None, None).await?),
         SkillCommand::List { watch: true } => print_snapshots(client.stream_skills().await?).await,
         SkillCommand::Get { target } => {
             let id = resolve_skill_id(&client, &target).await?;

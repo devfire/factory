@@ -17,27 +17,58 @@ use crate::dto::{
     SkillListResponse, SkillResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath};
+use serde::Deserialize;
+use utoipa::IntoParams;
+
+use crate::handlers::{
+    ApiJson, ApiPath, ApiQuery, decode_skill_cursor, encode_skill_cursor, keyset_page, validate_limit,
+};
 use crate::services::skills::parse_import;
+
+/// Query parameters for the skills list.
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ListSkillsQuery {
+    /// Maximum number of skills to return (1..=200, default 50).
+    #[param(minimum = 1, maximum = 200)]
+    pub limit: Option<u32>,
+    /// Opaque cursor returned as `next_cursor` by the previous page.
+    pub cursor: Option<String>,
+}
 
 /// List the caller's tenant skills (name-ordered).
 #[utoipa::path(
     get, path = "/v1/skills", tag = "skills",
     security(("bearer" = [])),
+    params(ListSkillsQuery),
     responses(
         (status = 200, description = "Own tenant's skills", body = SkillListResponse),
+        (status = 422, description = "Invalid query parameter", body = ProblemDetails)
     )
 )]
 pub async fn list_skills(
     State(state): State<ApiState>,
     Extension(auth): Extension<AuthContext>,
+    ApiQuery(query): ApiQuery<ListSkillsQuery>,
 ) -> Result<Json<SkillListResponse>, ApiError> {
-    let skills = state.skills().list(&auth).await?;
+    // The store fetches one pad row beyond the API page limit.
+    let limit = validate_limit(
+        query.limit,
+        50,
+        factory_core::skill::MAX_SKILLS_PAGE_QUERY - 1,
+    )?;
+    let after = decode_skill_cursor(query.cursor.as_deref())?;
+    let skills = state.skills().list(&auth, limit + 1, after).await?;
+    let (skills, next_cursor) = keyset_page(skills, limit, encode_skill_cursor);
     let skills = skills
         .iter()
         .map(|skill| SkillResponse::try_from(skill).map_err(StoreError::from))
         .collect::<Result<_, _>>()?;
-    Ok(Json(SkillListResponse { skills }))
+    Ok(Json(SkillListResponse {
+        skills,
+        next_cursor,
+    }))
 }
 
 /// Parse a `SKILL.md` document and render it canonically, storing nothing.

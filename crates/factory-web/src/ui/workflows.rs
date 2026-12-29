@@ -288,7 +288,7 @@ pub async fn workflows(
     let saved = state
         .api
         .workflows()
-        .list(&auth, None, MAX_WORKFLOWS_LIST_LIMIT)
+        .list(&auth, None, MAX_WORKFLOWS_LIST_LIMIT, None)
         .await?
         .into_iter()
         .map(|w| SavedRow {
@@ -500,7 +500,7 @@ pub async fn workflow_detail(
     let revisions = state
         .api
         .workflows()
-        .revisions(&auth, wf_id, MAX_WORKFLOWS_LIST_LIMIT)
+        .revisions(&auth, wf_id, MAX_WORKFLOWS_LIST_LIMIT, None)
         .await?
         .into_iter()
         .map(|r| RevisionRow {

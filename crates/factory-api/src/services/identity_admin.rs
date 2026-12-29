@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
-use factory_core::identity::{AuthContext, IdentityStore, MembershipAuditEvent, ProviderKind, TenantRole};
+use factory_core::identity::{
+    AuthContext, IdentityStore, MembershipAuditCursor, MembershipAuditEvent, ProviderKind, TenantRole,
+};
 use factory_core::identity_admin::{LocalUser, PasswordChange, RemovedMembership, TenantMember};
 use factory_core::local_auth::{hash_password, normalize_username, validate_password};
 use factory_core::ports::Clock;
@@ -281,8 +283,9 @@ impl IdentityAdminService {
         auth: &AuthContext,
         tenant_id: Uuid,
         limit: u32,
+        after: Option<MembershipAuditCursor>,
     ) -> Result<Vec<MembershipAuditEvent>, ApiError> {
         Self::own_tenant(auth, tenant_id)?;
-        Ok(self.store.list_membership_audit(auth, limit).await?)
+        Ok(self.store.list_membership_audit(auth, limit, after).await?)
     }
 }

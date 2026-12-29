@@ -97,6 +97,28 @@ impl SanitizedHtml {
     }
 }
 
+/// Every active workflow, paging past the single-page limit so pickers
+/// never hide workflows beyond the first page.
+pub(super) async fn all_workflows(
+    service: factory_api::services::workflows::WorkflowService,
+    auth: &factory_core::identity::AuthContext,
+) -> Result<Vec<factory_core::model::Workflow>, ApiError> {
+    let mut all = Vec::new();
+    let mut after = None;
+    loop {
+        let page = service.list(auth, None, 200, after).await?;
+        let done = page.len() < 200;
+        after = page.last().map(|wf| factory_core::ports::WorkflowListCursor {
+            updated_at: wf.updated_at,
+            id: wf.id,
+        });
+        all.extend(page);
+        if done {
+            return Ok(all);
+        }
+    }
+}
+
 /// Every registered repository, paging past the single-page limit so
 /// pickers never hide repositories beyond the first page.
 pub(super) async fn all_repositories(

@@ -188,19 +188,28 @@ pub trait WorkflowStore: Send + Sync + 'static {
     ) -> Result<WorkflowDetail, StoreError>;
 
     /// Lists active (non-archived) workflows, optionally filtered by exact `name`.
+    ///
+    /// Ordered by `updated_at DESC, id ASC`. `after` is the keyset cursor
+    /// of the last row of the previous page (`None` for the first page), so
+    /// rows inserted or removed between pages cannot shift the window.
     async fn list_workflows(
         &self,
         auth: &AuthContext,
         name: Option<&str>,
         limit: u32,
+        after: Option<WorkflowListCursor>,
     ) -> Result<Vec<Workflow>, StoreError>;
 
     /// Lists revision summaries for a workflow in descending revision order.
+    ///
+    /// `after` is the last revision number already returned (`None` for the
+    /// first page); only revisions below it are returned.
     async fn list_workflow_revisions(
         &self,
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
+        after: Option<u32>,
     ) -> Result<Vec<WorkflowRevisionSummary>, StoreError>;
 
     /// Fetches a specific immutable revision of a workflow.
@@ -218,6 +227,22 @@ pub trait WorkflowStore: Send + Sync + 'static {
         workflow_id: WorkflowId,
         limit: u32,
     ) -> Result<Vec<RunSummary>, StoreError>;
+}
+
+/// Keyset cursor for workflow lists ordered by `updated_at DESC, id ASC`:
+/// the sort key and id of the last row of the previous page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkflowListCursor {
+    pub updated_at: DateTime<Utc>,
+    pub id: WorkflowId,
+}
+
+/// Keyset cursor for skill lists ordered by `name ASC, id ASC`: the sort
+/// key and id of the last row of the previous page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillListCursor {
+    pub name: String,
+    pub id: SkillId,
 }
 
 /// Persistence port for `SKILL.md` skills.
@@ -257,7 +282,15 @@ pub trait SkillStore: Send + Sync + 'static {
     async fn get_skill(&self, auth: &AuthContext, skill_id: SkillId) -> Result<Skill, StoreError>;
 
     /// Lists skills in the caller's tenant, name-ordered and page-bounded.
-    async fn list_skills(&self, auth: &AuthContext, limit: u32) -> Result<Vec<Skill>, StoreError>;
+    ///
+    /// Ordered by `name ASC, id ASC`. `after` is the keyset cursor of the
+    /// last row of the previous page (`None` for the first page).
+    async fn list_skills(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+        after: Option<SkillListCursor>,
+    ) -> Result<Vec<Skill>, StoreError>;
 
     /// Loads the immutable skill snapshot captured for `run_id` at run
     /// creation, name-ordered. Empty when the run captured no skills.

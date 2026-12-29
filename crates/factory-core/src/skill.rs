@@ -24,7 +24,7 @@ pub const MAX_SKILL_FRONTMATTER_BYTES: usize = 16 * 1024;
 /// Maximum skill description size (bytes).
 pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 1024;
 /// Maximum page size for `list_skills` (server-clamped).
-pub const MAX_SKILLS_PAGE_QUERY: u32 = 200;
+pub const MAX_SKILLS_PAGE_QUERY: u32 = 201;
 /// Maximum number of skills captured in one run snapshot.
 pub const MAX_SNAPSHOT_SKILLS: usize = 64;
 /// Maximum number of skills mounted into one `omp` task.

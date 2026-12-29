@@ -25,6 +25,13 @@ pub mod work_items;
 pub mod workflow_revisions;
 pub mod workflows;
 
+mod keyset;
+
+pub(crate) use keyset::{
+    decode_audit_cursor, decode_revision_cursor, decode_skill_cursor, decode_workflow_cursor,
+    encode_audit_cursor, encode_skill_cursor, encode_workflow_cursor, keyset_page,
+};
+
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};

@@ -14,7 +14,9 @@ use factory_core::model::LimitCeiling;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{TenantSwitcher, all_repositories, render_html, require_csrf, tenant_switcher};
+use super::common::{
+    TenantSwitcher, all_repositories, all_workflows, render_html, require_csrf, tenant_switcher,
+};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -57,10 +59,7 @@ pub async fn run_new(
             label: format!("{}/{}", repo.owner, repo.name),
         })
         .collect();
-    let workflows = state
-        .api
-        .workflows()
-        .list(&auth, None, 200)
+    let workflows = all_workflows(state.api.workflows(), &auth)
         .await?
         .into_iter()
         .map(|wf| WorkflowOption {

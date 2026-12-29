@@ -576,6 +576,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: &AuthContext,
         _: Option<&str>,
         _: u32,
+        _: Option<factory_core::ports::WorkflowListCursor>,
     ) -> Result<Vec<Workflow>, StoreError> {
         Ok(vec![self.detail.workflow.clone()])
     }
@@ -584,6 +585,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
+        _: Option<u32>,
     ) -> Result<Vec<WorkflowRevisionSummary>, StoreError> {
         Ok(Vec::new())
     }
@@ -1036,7 +1038,7 @@ async fn ui_pages_status_ceiling_and_xss_escaping() {
         "Connected (relogin required upon expiry)"
     );
     let ws = web_state(&s);
-    let wf_id = ws.api.workflows().list(&s.ctx, None, 10).await.unwrap()[0].id;
+    let wf_id = ws.api.workflows().list(&s.ctx, None, 10, None).await.unwrap()[0].id;
     let router = axum::Router::new()
         .ui_route("/ui/mcp-servers", get(ui::list_mcp_servers))
         .ui_route("/ui/workflows/{id}", get(ui::workflow_detail))

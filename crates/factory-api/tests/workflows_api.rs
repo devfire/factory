@@ -161,7 +161,7 @@ async fn workflows_end_to_end_via_client(pool: PgPool) {
     client.delete_workflow(wf_id).await.unwrap();
     assert!(
         client
-            .list_workflows(None, None)
+            .list_workflows(None, None, None)
             .await
             .unwrap()
             .workflows

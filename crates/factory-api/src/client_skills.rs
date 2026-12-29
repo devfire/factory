@@ -16,8 +16,22 @@ impl FactoryClient {
     /// # Errors
     ///
     /// Returns [`ClientError`] on HTTP or decode failure.
-    pub async fn list_skills(&self) -> Result<SkillListResponse, ClientError> {
-        self.get_json_capped("v1/skills", MAX_SKILL_LIST_BYTES)
+    pub async fn list_skills(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<SkillListResponse, ClientError> {
+        let mut url = self.join_url("v1/skills")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(l) = limit {
+                pairs.append_pair("limit", &l.to_string());
+            }
+            if let Some(c) = cursor {
+                pairs.append_pair("cursor", c);
+            }
+        }
+        self.get_json_url_with_cap(&url, MAX_SKILL_LIST_BYTES)
             .await
     }
 

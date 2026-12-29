@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::{
     AuthContext, ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync,
-    IdentityStore, MembershipAuditEvent, NewAuthRequest, NewDeviceCode, NewSession,
+    IdentityStore, MembershipAuditCursor, MembershipAuditEvent, NewAuthRequest, NewDeviceCode, NewSession,
     ResolvedSession, SyncOutcome, TenantMembershipInfo, TenantRole,
 };
 use factory_core::ids::Sha256Hex;
@@ -481,6 +481,7 @@ impl IdentityStore for PgStore {
         &self,
         actor: &AuthContext,
         limit: u32,
+        after: Option<MembershipAuditCursor>,
     ) -> Result<Vec<MembershipAuditEvent>, StoreError> {
         type AuditRow = (
             i64,
@@ -492,7 +493,8 @@ impl IdentityStore for PgStore {
             DateTime<Utc>,
         );
         actor.require_admin("listing membership audit")?;
-        let rows = sqlx::query_as::<_, AuditRow>("SELECT id, tenant_id, actor_user_id, target_user_id, event_type, role, created_at FROM tenant_membership_audit_events WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2").bind(actor.tenant_id).bind(i64::from(limit.clamp(1, 200))).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+        let (after_at, after_id) = after.map_or((None, None), |c| (Some(c.created_at), Some(c.id)));
+        let rows = sqlx::query_as::<_, AuditRow>("SELECT id, tenant_id, actor_user_id, target_user_id, event_type, role, created_at FROM tenant_membership_audit_events WHERE tenant_id = $1 AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3)) ORDER BY created_at DESC, id DESC LIMIT $4").bind(actor.tenant_id).bind(after_at).bind(after_id).bind(i64::from(limit.clamp(1, 201))).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(rows
             .into_iter()
             .map(

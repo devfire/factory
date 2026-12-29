@@ -103,6 +103,8 @@ impl TryFrom<&Skill> for SkillResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct SkillListResponse {
     pub skills: Vec<SkillResponse>,
+    /// Opaque cursor for the next page, or `None` when this is the last page.
+    pub next_cursor: Option<String>,
 }
 
 #[cfg(test)]

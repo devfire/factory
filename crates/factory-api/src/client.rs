@@ -502,14 +502,16 @@ impl FactoryClient {
         &self,
         url: &Url,
     ) -> Result<Resp, ClientError> {
-        self.request_json_url_capped::<(), Resp>(
-            Method::GET,
-            url,
-            None,
-            None,
-            MAX_LIST_RESPONSE_BYTES,
-        )
-        .await
+        self.get_json_url_with_cap(url, MAX_LIST_RESPONSE_BYTES).await
+    }
+
+    pub(crate) async fn get_json_url_with_cap<Resp: DeserializeOwned>(
+        &self,
+        url: &Url,
+        max_bytes: usize,
+    ) -> Result<Resp, ClientError> {
+        self.request_json_url_capped::<(), Resp>(Method::GET, url, None, None, max_bytes)
+            .await
     }
 
     pub(crate) async fn post_json<Req: Serialize + ?Sized, Resp: DeserializeOwned>(

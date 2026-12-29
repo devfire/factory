@@ -279,17 +279,29 @@ impl WorkflowStore for FakeStore {
         _auth: &AuthContext,
         _name: Option<&str>,
         limit: u32,
+        after: Option<factory_core::ports::WorkflowListCursor>,
     ) -> Result<Vec<Workflow>, StoreError> {
         self.list_workflows_calls.fetch_add(1, Ordering::SeqCst);
         let state = self.state.lock().unwrap();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        Ok(state.workflows.iter().take(limit).cloned().collect())
+        let mut workflows: Vec<Workflow> = state
+            .workflows
+            .iter()
+            .filter(|w| {
+                after.is_none_or(|c| (w.updated_at, std::cmp::Reverse(w.id)) < (c.updated_at, std::cmp::Reverse(c.id)))
+            })
+            .cloned()
+            .collect();
+        workflows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        workflows.truncate(limit);
+        Ok(workflows)
     }
     async fn list_workflow_revisions(
         &self,
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
+        _: Option<u32>,
     ) -> Result<Vec<WorkflowRevisionSummary>, StoreError> {
         unimplemented!()
     }

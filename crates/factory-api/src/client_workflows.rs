@@ -33,6 +33,7 @@ impl FactoryClient {
         &self,
         name: Option<&str>,
         limit: Option<u32>,
+        cursor: Option<&str>,
     ) -> Result<WorkflowListResponse, ClientError> {
         let mut url = self.join_url("v1/workflows")?;
         {
@@ -42,6 +43,9 @@ impl FactoryClient {
             }
             if let Some(l) = limit {
                 pairs.append_pair("limit", &l.to_string());
+            }
+            if let Some(c) = cursor {
+                pairs.append_pair("cursor", c);
             }
         }
         self.get_json_url(&url).await
@@ -93,10 +97,17 @@ impl FactoryClient {
         &self,
         workflow_id: Uuid,
         limit: Option<u32>,
+        cursor: Option<&str>,
     ) -> Result<WorkflowRevisionListResponse, ClientError> {
         let mut url = self.join_url(&format!("v1/workflows/{workflow_id}/revisions"))?;
-        if let Some(l) = limit {
-            url.query_pairs_mut().append_pair("limit", &l.to_string());
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(l) = limit {
+                pairs.append_pair("limit", &l.to_string());
+            }
+            if let Some(c) = cursor {
+                pairs.append_pair("cursor", c);
+            }
         }
         self.get_json_url(&url).await
     }

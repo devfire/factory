@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use factory_core::ids::WorkflowId;
 use factory_core::model::RunSummary;
 use factory_core::model::{
-    MAX_WORKFLOWS_PAGE_QUERY, NodePosition, RunWorkflowSource, Viewport, Workflow, WorkflowDetail,
+    NodePosition, RunWorkflowSource, Viewport, Workflow, WorkflowDetail,
     WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary,
 };
 use factory_dsl::WorkflowDef;
@@ -21,7 +21,7 @@ use crate::services::runs::WorkflowSnapshot;
 use crate::services::workflows::{RevisionDraft, WorkflowDraft};
 
 pub const DEFAULT_WORKFLOWS_LIST_LIMIT: u32 = 50;
-pub const MAX_WORKFLOWS_LIST_LIMIT: u32 = MAX_WORKFLOWS_PAGE_QUERY;
+pub const MAX_WORKFLOWS_LIST_LIMIT: u32 = 200;
 
 /// Validates mutually exclusive saved vs inline workflow fields on `POST /v1/runs`.
 pub(crate) fn resolve_run_workflow_source(
@@ -250,6 +250,8 @@ impl From<Workflow> for WorkflowResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WorkflowListResponse {
     pub workflows: Vec<WorkflowResponse>,
+    /// Opaque cursor for the next page, or `None` when this is the last page.
+    pub next_cursor: Option<String>,
 }
 
 /// Wire representation of a workflow revision summary (without YAML/layout).
@@ -276,6 +278,8 @@ impl From<WorkflowRevisionSummary> for WorkflowRevisionSummaryResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WorkflowRevisionListResponse {
     pub revisions: Vec<WorkflowRevisionSummaryResponse>,
+    /// Opaque cursor for the next page, or `None` when this is the last page.
+    pub next_cursor: Option<String>,
 }
 
 /// Wire representation of a full immutable `WorkflowRevision`.

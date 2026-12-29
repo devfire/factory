@@ -69,4 +69,6 @@ impl From<&MembershipAuditEvent> for MembershipAuditEventResponse {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct MembershipAuditListResponse {
     pub events: Vec<MembershipAuditEventResponse>,
+    /// Opaque cursor for the next page, or `None` when this is the last page.
+    pub next_cursor: Option<String>,
 }

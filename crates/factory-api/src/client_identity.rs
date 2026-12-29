@@ -143,11 +143,17 @@ impl FactoryClient {
         &self,
         tenant_id: Uuid,
         limit: Option<u32>,
+        cursor: Option<&str>,
     ) -> Result<MembershipAuditListResponse, ClientError> {
         let mut url = self.join_url(&format!("v1/tenants/{tenant_id}/membership-audit"))?;
-        if let Some(limit) = limit {
-            url.query_pairs_mut()
-                .append_pair("limit", &limit.to_string());
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(limit) = limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(cursor) = cursor {
+                pairs.append_pair("cursor", cursor);
+            }
         }
         self.get_json_url(&url).await
     }

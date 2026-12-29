@@ -37,7 +37,7 @@ impl ApiState {
             move |event| matches_workflow(event, tenant),
             move || {
                 let (service, auth, name) = (service.clone(), auth.clone(), name.clone());
-                async move { service.list(&auth, name.as_deref(), limit).await }
+                async move { service.list(&auth, name.as_deref(), limit, None).await }
             },
         )
         .await
@@ -172,7 +172,11 @@ impl ApiState {
             move |event| matches_resource(event, tenant, ResourceKind::Skill),
             move || {
                 let (service, auth) = (service.clone(), auth.clone());
-                async move { service.list(&auth).await }
+                async move {
+                    service
+                        .list(&auth, factory_core::skill::MAX_SKILLS_PAGE_QUERY, None)
+                        .await
+                }
             },
         )
         .await

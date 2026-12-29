@@ -9,7 +9,7 @@ use factory_core::model::{
     UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail, WorkflowLayout, WorkflowRevision,
     WorkflowRevisionSummary, validate_workflow_description,
 };
-use factory_core::ports::{Clock, WorkflowStore};
+use factory_core::ports::{Clock, WorkflowListCursor, WorkflowStore};
 use factory_dsl::WorkflowDef;
 use serde_json::Value;
 
@@ -237,11 +237,12 @@ impl WorkflowService {
         auth: &AuthContext,
         name: Option<&str>,
         limit: u32,
+        after: Option<WorkflowListCursor>,
     ) -> Result<Vec<Workflow>, ApiError> {
         if let Some(name) = name {
             reject_nul(name, "name")?;
         }
-        Ok(self.workflows.list_workflows(auth, name, limit).await?)
+        Ok(self.workflows.list_workflows(auth, name, limit, after).await?)
     }
 
     pub async fn get(
@@ -257,10 +258,11 @@ impl WorkflowService {
         auth: &AuthContext,
         id: WorkflowId,
         limit: u32,
+        after: Option<u32>,
     ) -> Result<Vec<WorkflowRevisionSummary>, ApiError> {
         Ok(self
             .workflows
-            .list_workflow_revisions(auth, id, limit)
+            .list_workflow_revisions(auth, id, limit, after)
             .await?)
     }
 

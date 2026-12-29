@@ -14,7 +14,8 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{
-    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, idempotent_json, validate_limit,
+    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, decode_revision_cursor, idempotent_json,
+    keyset_page, validate_limit,
 };
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -24,6 +25,8 @@ pub struct ListRevisionsQuery {
     /// Maximum number of revisions to return (1..=200, default 50).
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
+    /// Opaque cursor returned as `next_cursor` by the previous page.
+    pub cursor: Option<String>,
 }
 
 /// List revision summaries for a workflow in descending revision order.
@@ -53,15 +56,18 @@ pub async fn list_workflow_revisions(
         DEFAULT_WORKFLOWS_LIST_LIMIT,
         MAX_WORKFLOWS_LIST_LIMIT,
     )?;
+    let after = decode_revision_cursor(query.cursor.as_deref())?;
     let revisions = state
         .workflows()
-        .revisions(&auth, WorkflowId::from_uuid(workflow_id), limit)
+        .revisions(&auth, WorkflowId::from_uuid(workflow_id), limit + 1, after)
         .await?;
+    let (revisions, next_cursor) = keyset_page(revisions, limit, |summary| summary.revision.to_string());
     Ok(Json(WorkflowRevisionListResponse {
         revisions: revisions
             .into_iter()
             .map(WorkflowRevisionSummaryResponse::from)
             .collect(),
+        next_cursor,
     }))
 }
 

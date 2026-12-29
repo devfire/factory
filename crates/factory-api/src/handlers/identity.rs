@@ -10,7 +10,9 @@ use crate::dto::{
     MembershipAuditListResponse, RevokeSessionsResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiPath, ApiQuery, validate_limit};
+use crate::handlers::{
+    ApiPath, ApiQuery, decode_audit_cursor, encode_audit_cursor, keyset_page, validate_limit,
+};
 
 /// Returns the caller's user/tenant/role for the Bearer CLI session.
 #[utoipa::path(
@@ -33,6 +35,8 @@ pub struct MembershipAuditQuery {
     /// Maximum number of events to return (1..=200, default 50).
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u32>,
+    /// Opaque cursor returned as `next_cursor` by the previous page.
+    pub cursor: Option<String>,
 }
 pub(crate) fn own_tenant(auth: &AuthContext, tenant_id: Uuid) -> Result<(), ApiError> {
     // Cross-tenant answers 404 (no existence oracle, phase-2 rule).
@@ -93,11 +97,14 @@ pub async fn list_membership_audit(
         DEFAULT_MEMBERSHIP_AUDIT_LIMIT,
         MAX_MEMBERSHIP_AUDIT_LIMIT,
     )?;
+    let after = decode_audit_cursor(query.cursor.as_deref())?;
     let events = state
         .identity_admin()
-        .membership_audit(&auth, tenant_id, limit)
+        .membership_audit(&auth, tenant_id, limit + 1, after)
         .await?;
+    let (events, next_cursor) = keyset_page(events, limit, encode_audit_cursor);
     Ok(Json(MembershipAuditListResponse {
         events: events.iter().map(Into::into).collect(),
+        next_cursor,
     }))
 }

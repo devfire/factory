@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RunId, Sha256Hex, SkillId};
-use factory_core::ports::SkillStore;
+use factory_core::ports::{SkillListCursor, SkillStore};
 use factory_core::skill::{
     CreateSkillRequest, MAX_SKILLS_PAGE_QUERY, MAX_SNAPSHOT_SKILLS, ParsedSkill, PatchSkillRequest,
     Skill, SkillSnapshotEntry, parse_skill_markdown, render_skill_md,
@@ -267,13 +267,23 @@ impl SkillStore for PgStore {
             .collect())
     }
 
-    async fn list_skills(&self, auth: &AuthContext, limit: u32) -> Result<Vec<Skill>, StoreError> {
+    async fn list_skills(
+        &self,
+        auth: &AuthContext,
+        limit: u32,
+        after: Option<SkillListCursor>,
+    ) -> Result<Vec<Skill>, StoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_SKILLS_PAGE_QUERY));
+        let (after_name, after_id) = after.map_or((None, None), |c| (Some(c.name), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, SkillRow>(
             "SELECT id, name, description, body, blob_id, created_at, updated_at \
-             FROM skills WHERE tenant_id = $1 ORDER BY name ASC, id ASC LIMIT $2",
+             FROM skills WHERE tenant_id = $1 \
+             AND ($2::text IS NULL OR name > $2 OR (name = $2 AND id > $3)) \
+             ORDER BY name ASC, id ASC LIMIT $4",
         )
         .bind(auth.tenant_id)
+        .bind(after_name)
+        .bind(after_id)
         .bind(limit_i64)
         .fetch_all(&self.pool)
         .await

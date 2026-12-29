@@ -19,7 +19,9 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::streams::sse;
-use crate::handlers::{ApiQuery, paginate, validate_limit};
+use crate::handlers::{
+    ApiQuery, encode_skill_cursor, encode_workflow_cursor, keyset_page, paginate, validate_limit,
+};
 use factory_core::error::StoreError;
 
 use crate::services::list_stream::SnapshotItem;
@@ -84,10 +86,14 @@ pub async fn stream_workflows(
         MAX_WORKFLOWS_LIST_LIMIT,
     )?;
     let items = state
-        .follow_workflows(auth, session, query.name, limit)
+        .follow_workflows(auth, session, query.name, limit + 1)
         .await?;
-    Ok(sse(items, |workflows| WorkflowListResponse {
-        workflows: workflows.into_iter().map(WorkflowResponse::from).collect(),
+    Ok(sse(items, move |workflows| {
+        let (workflows, next_cursor) = keyset_page(workflows, limit, encode_workflow_cursor);
+        WorkflowListResponse {
+            workflows: workflows.into_iter().map(WorkflowResponse::from).collect(),
+            next_cursor,
+        }
     }))
 }
 
@@ -256,17 +262,24 @@ pub async fn stream_skills(
 ) -> Result<Response, ApiError> {
     let items = state.follow_skills(auth, session).await?;
     let items = items.map(|item| match item {
-        SnapshotItem::Snapshot(skills) => match skills
-            .iter()
-            .map(|skill| SkillResponse::try_from(skill).map_err(StoreError::from))
-            .collect::<Result<Vec<_>, StoreError>>()
-        {
-            Ok(skills) => SnapshotItem::Snapshot(SkillListResponse { skills }),
-            Err(err) => {
-                tracing::warn!(error = %err, "skills snapshot render failed; retrying stream");
-                SnapshotItem::Retry(SSE_MIN_READ_GAP)
+        SnapshotItem::Snapshot(skills) => {
+            let (skills, next_cursor) =
+                keyset_page(skills, factory_core::skill::MAX_SKILLS_PAGE_QUERY - 1, encode_skill_cursor);
+            match skills
+                .iter()
+                .map(|skill| SkillResponse::try_from(skill).map_err(StoreError::from))
+                .collect::<Result<Vec<_>, StoreError>>()
+            {
+                Ok(skills) => SnapshotItem::Snapshot(SkillListResponse {
+                    skills,
+                    next_cursor,
+                }), 
+                Err(err) => {
+                    tracing::warn!(error = %err, "skills snapshot render failed; retrying stream");
+                    SnapshotItem::Retry(SSE_MIN_READ_GAP)
+                }
             }
-        },
+        }
         SnapshotItem::Retry(delay) => SnapshotItem::Retry(delay),
     });
     Ok(sse(items, |response: SkillListResponse| response))

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::error::StoreError;
 use crate::identity::{
     AuthContext, ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync,
-    IdentityStore, MembershipAuditEvent, NewAuthRequest, NewDeviceCode, NewSession,
+    IdentityStore, MembershipAuditCursor, MembershipAuditEvent, NewAuthRequest, NewDeviceCode, NewSession,
     ResolvedSession, SessionKind, SyncOutcome, TenantMembershipInfo, TenantRole,
 };
 use crate::ids::Sha256Hex;
@@ -718,6 +718,7 @@ impl IdentityStore for InMemoryIdentityStore {
         &self,
         actor: &AuthContext,
         limit: u32,
+        after: Option<MembershipAuditCursor>,
     ) -> Result<Vec<MembershipAuditEvent>, StoreError> {
         actor.require_admin("listing membership audit")?;
         let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
@@ -725,10 +726,13 @@ impl IdentityStore for InMemoryIdentityStore {
             .audit
             .iter()
             .filter(|e| e.tenant_id == actor.tenant_id)
+            .filter(|e| {
+                after.is_none_or(|c| (e.created_at, e.id) < (c.created_at, c.id))
+            })
             .cloned()
             .collect();
-        out.reverse();
-        out.truncate(usize::try_from(limit.clamp(1, 200)).unwrap_or(200));
+        out.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
+        out.truncate(usize::try_from(limit.clamp(1, 201)).unwrap_or(201));
         Ok(out)
     }
 

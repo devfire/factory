@@ -118,7 +118,7 @@ impl List {
             }
             Self::Workflows(workflows) => {
                 let saved = workflows
-                    .list(sse.auth(), None, MAX_WORKFLOWS_LIST_LIMIT)
+                    .list(sse.auth(), None, MAX_WORKFLOWS_LIST_LIMIT, None)
                     .await
                     .map_err(|err| failed("list_workflows")(err.detail))?;
                 // Snapshots are derived from the run list (any inline run adds
