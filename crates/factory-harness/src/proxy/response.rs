@@ -175,6 +175,29 @@ fn json_u64(value: Option<&serde_json::Value>) -> u64 {
     value.and_then(serde_json::Value::as_u64).unwrap_or(0)
 }
 
+/// Provider-reported USD in micro-USD. `OpenRouter` with the tenant's own
+/// key (`is_byok`) reports only its fee in `cost`; the model spend is in
+/// `cost_details.upstream_inference_cost`. Without that field the fee
+/// alone would under-record the spend, so the cost is ignored and the
+/// caller prices from the table instead.
+fn reported_cost_micros(usage: &serde_json::Value) -> Option<u64> {
+    let cost = usage
+        .get("cost")
+        .or_else(|| usage.get("total_cost"))
+        .and_then(serde_json::Value::as_f64)
+        .map(usd_f64_to_micros);
+    if usage.get("is_byok") == Some(&serde_json::Value::Bool(true)) {
+        let upstream = usage
+            .get("cost_details")
+            .and_then(|details| details.get("upstream_inference_cost"))
+            .and_then(serde_json::Value::as_f64)
+            .map(usd_f64_to_micros)?;
+        Some(cost.unwrap_or(0).saturating_add(upstream))
+    } else {
+        cost
+    }
+}
+
 /// Extracts normalized usage from one JSON payload in any provider
 /// dialect: Anthropic `usage` (`message.usage` in `message_start`),
 /// OpenAI/OpenRouter `usage` (incl. `*_tokens_details`), Google
@@ -257,16 +280,7 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                     .and_then(|d| d.get("reasoning_tokens")),
             ),
         },
-        reported_cost_micros: usage
-            .get("cost")
-            .or_else(|| usage.get("total_cost"))
-            .and_then(serde_json::Value::as_f64)
-            .map(usd_f64_to_micros)
-            // OpenRouter with the tenant's own key: 0 is OpenRouter's fee,
-            // not the price of the generation.
-            .filter(|micros| {
-                *micros > 0 || usage.get("is_byok") != Some(&serde_json::Value::Bool(true))
-            }),
+        reported_cost_micros: reported_cost_micros(usage),
         has_usage: true,
         is_final,
     }
@@ -837,7 +851,7 @@ pub(crate) fn price_usage_micros(
 #[cfg(test)]
 mod tests {
     use super::super::provider::Provider;
-    use super::{strip_date_suffix, usd_f64_to_micros};
+    use super::{extract_response_usage, strip_date_suffix, usd_f64_to_micros};
 
     #[test]
     fn strip_date_suffix_never_panics_on_multibyte_input() {
@@ -856,6 +870,18 @@ mod tests {
         assert_eq!(usd_f64_to_micros(f64::NAN), 0);
         assert_eq!(usd_f64_to_micros(f64::INFINITY), 0);
         assert_eq!(usd_f64_to_micros(f64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn byok_cost_includes_upstream_inference_cost() {
+        let with_upstream = extract_response_usage(
+            br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.01,"is_byok":true,"cost_details":{"upstream_inference_cost":0.05}}}"#,
+        );
+        assert_eq!(with_upstream.reported_cost_micros, Some(60_000));
+        let without_upstream = extract_response_usage(
+            br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.01,"is_byok":true}}"#,
+        );
+        assert_eq!(without_upstream.reported_cost_micros, None);
     }
 
     #[test]
