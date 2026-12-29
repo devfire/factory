@@ -108,6 +108,22 @@ mod tests {
         assert_eq!(expires_at(None, false, now), None);
     }
 
+    #[test]
+    fn string_expires_in_is_accepted_and_odd_types_are_absent() {
+        // #307.8: a numeric-string `expires_in` must not discard a valid
+        // token response; any other odd type is treated as absent.
+        let body = br#"{"access_token":"at","refresh_token":"rt","expires_in":"3600"}"#;
+        let tok = parse_token_response(reqwest::StatusCode::OK, body)
+            .ok()
+            .unwrap();
+        assert_eq!(tok.expires_in, Some(3600));
+        let body = br#"{"access_token":"at","expires_in":true}"#;
+        let tok = parse_token_response(reqwest::StatusCode::OK, body)
+            .ok()
+            .unwrap();
+        assert_eq!(tok.expires_in, None);
+    }
+
     #[tokio::test]
     async fn client_secret_post_sends_grant_fields_with_the_secret() {
         let server = MockServer::start().await;

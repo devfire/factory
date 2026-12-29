@@ -244,10 +244,26 @@ pub(crate) struct TokenResponse {
     pub scope: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// Accepts `expires_in` as a number or a numeric string (some providers
+/// send `"3600"`); anything else is treated as absent rather than
+/// discarding an otherwise valid token response.
+fn de_lenient_expires_in<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+        Some(_) | None => None,
+    })
+}
+
+#[derive(Deserialize, Default)]
 struct TokenWire {
     access_token: Option<String>,
     refresh_token: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_expires_in")]
     expires_in: Option<u64>,
     scope: Option<String>,
     error: Option<String>,
@@ -277,9 +293,13 @@ pub(crate) fn parse_token_response(
     status: reqwest::StatusCode,
     bytes: &[u8],
 ) -> Result<TokenResponse, TokenCallError> {
-    // GitHub may return form-encoded on some paths; support it as fallback.
-    let wire: TokenWire = if let Ok(w) = serde_json::from_slice::<TokenWire>(bytes) {
-        w
+    // GitHub may return form-encoded on some paths; support it as
+    // fallback, but only for non-JSON bodies: a JSON body that does not
+    // fit TokenWire is not form data, and re-parsing it as such would
+    // report a valid response as missing its access token.
+    let is_json = serde_json::from_slice::<serde_json::Value>(bytes).is_ok();
+    let wire: TokenWire = if is_json {
+        serde_json::from_slice(bytes).unwrap_or_default()
     } else {
         let text = String::from_utf8_lossy(bytes);
         let mut map = HashMap::new();
