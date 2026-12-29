@@ -214,10 +214,8 @@ impl McpOAuthHttpClient {
                     .iter()
                     .find(|(k, _)| *k == "client_id")
                     .map_or_default(|(_, v)| *v);
-                req = req.basic_auth(
-                    client_id,
-                    client_secret.map(secrecy::ExposeSecret::expose_secret),
-                );
+                let (client_id, client_secret) = basic_auth_credentials(client_id, client_secret);
+                req = req.basic_auth(client_id, client_secret);
             }
         }
         // `form()` replaces the whole body, so call it once, with every field in place.
@@ -254,6 +252,25 @@ struct TokenWire {
     scope: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
+}
+
+/// Form-encodes credentials for `Authorization: Basic` (RFC 6749 §2.3.1:
+/// both values are `application/x-www-form-urlencoded` before the header
+/// is built). reqwest's `basic_auth` base64s the raw values, so a `:`,
+/// `+`, `/`, `=` or space in either value would corrupt the `user:pass`
+/// split or be misread by the server. RFC 3986 percent-encoding is a
+/// valid form encoding here: every byte a form decoder must recover is
+/// either left unreserved or percent-escaped.
+fn basic_auth_credentials(
+    client_id: &str,
+    client_secret: Option<&SecretString>,
+) -> (String, Option<String>) {
+    (
+        factory_core::percent_encoding::encode_rfc3986(client_id.as_bytes()),
+        client_secret.map(|secret| {
+            factory_core::percent_encoding::encode_rfc3986(secret.expose_secret().as_bytes())
+        }),
+    )
 }
 
 pub(crate) fn parse_token_response(
@@ -389,4 +406,24 @@ pub async fn exchange_authorization_code(
         refresh_token: tok.refresh_token,
         scopes_granted: tok.scope,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_credentials_are_form_encoded() {
+        let secret = SecretString::from("s3cr3t:with+special/chars= and space");
+        let (id, secret) = basic_auth_credentials("id:with:colons", Some(&secret));
+        assert_eq!(id, "id%3Awith%3Acolons");
+        assert_eq!(
+            secret.as_deref(),
+            Some("s3cr3t%3Awith%2Bspecial%2Fchars%3D%20and%20space")
+        );
+        assert_eq!(
+            basic_auth_credentials("plain-id_1", None),
+            ("plain-id_1".to_owned(), None)
+        );
+    }
 }
