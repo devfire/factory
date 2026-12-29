@@ -150,8 +150,21 @@ async fn fetch_as_metadata(
     let issuer_url =
         Url::parse(issuer).map_err(|_| McpOAuthError::Discovery("invalid issuer".into()))?;
     let mut invalid = None;
-    for kind in ["oauth-authorization-server", "openid-configuration"] {
-        let url = well_known_url(&issuer_url, kind);
+    // RFC 8414 inserts `/.well-known/<kind>` before the issuer path;
+    // OIDC Discovery 1.0 instead appends it, so a path issuer such as
+    // `https://idp.example/realms/acme` needs that third candidate too.
+    let mut candidates = vec![
+        well_known_url(&issuer_url, "oauth-authorization-server"),
+        well_known_url(&issuer_url, "openid-configuration"),
+    ];
+    let issuer_path = issuer_url.path().trim_end_matches('/');
+    if !issuer_path.is_empty() {
+        let mut appended = issuer_url.clone();
+        appended.set_path(&format!("{issuer_path}/.well-known/openid-configuration"));
+        appended.set_query(None);
+        candidates.push(appended);
+    }
+    for url in candidates {
         let meta: AsMetadata = match fetch_metadata(client, &url).await {
             Ok(Some(meta)) => meta,
             Ok(None) => continue,
