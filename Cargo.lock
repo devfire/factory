@@ -1023,6 +1023,7 @@ dependencies = [
  "factory-core",
  "reqwest",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
