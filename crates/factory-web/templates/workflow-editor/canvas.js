@@ -157,7 +157,7 @@
           renderEdges();
         };
         const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); if (moved) { S.layoutDirty = true; S.idemKey = null; saveDraft(); renderBanners(); } };
-        window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up);
+        window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
       });
       cards.set(name, card); nodesDiv.append(card);
     }
@@ -204,7 +204,7 @@
     const sx = ev.clientX, sy = ev.clientY, ox = S.layout.viewport.x, oy = S.layout.viewport.y;
     const mv = e => { S.layout.viewport.x = ox + e.clientX - sx; S.layout.viewport.y = oy + e.clientY - sy; applyViewport(); };
     const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); };
-    window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up);
+    window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
   });
   window.addEventListener('pointermove', e => {
     if (!draftWire) return;
