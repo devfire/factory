@@ -11,7 +11,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{McpExecutionDeps, non_retryable, retryable};
-use crate::error::{HarnessError, McpStoreError, StoreError};
+use crate::error::{HarnessError, McpStoreError};
 use crate::llm_crypto::canonical_mcp_aad;
 use crate::mcp::{McpOAuthSecretBundle, McpServerRecord};
 use crate::mcp_oauth::{McpRefreshError, McpTokenRefreshRequest, McpTokenRefresher};
@@ -75,9 +75,7 @@ impl LeasedRefresh<'_> {
                         summary.clone(),
                     )
                     .await
-                    .map_err(|e| {
-                        StoreError::from(e).as_harness_error("failed to record MCP refresh failure")
-                    })?;
+                    .map_err(|e| e.as_harness_error("failed to record MCP refresh failure"))?;
                 return Err(non_retryable(format!("MCP server `{name}` {summary}")));
             }
             Err(McpRefreshError::Transient { reason }) => {
@@ -101,9 +99,7 @@ impl LeasedRefresh<'_> {
                 bundle.has_refresh_token(),
             )
             .await
-            .map_err(|e| {
-                StoreError::from(e).as_harness_error("failed to commit refreshed MCP tokens")
-            })?;
+            .map_err(|e| e.as_harness_error("failed to commit refreshed MCP tokens"))?;
         Ok(committed.then_some(CommittedToken {
             access_token: bundle.access_token,
             expires_at: new_tokens.token_expires_at,

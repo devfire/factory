@@ -92,7 +92,7 @@ async fn missing_approval_in_store_is_rejected() {
         .unwrap_err();
     assert!(matches!(
         err,
-        StoreError::Domain(DomainError::ApprovalBindingMismatch { .. })
+        RunStoreError::Domain(DomainError::ApprovalBindingMismatch { .. })
     ));
 }
 
@@ -107,7 +107,7 @@ async fn malformed_binding_is_a_permanent_failure() {
     let err = verify_approval_binding(&store, &artifacts, &claimed)
         .await
         .unwrap_err();
-    assert!(matches!(err, StoreError::Decode { .. }), "{err}");
+    assert!(matches!(err, RunStoreError::Decode { .. }), "{err}");
     assert!(!err.is_transient());
 }
 
@@ -148,7 +148,7 @@ async fn plan_artifact_from_another_run_is_rejected() {
         .unwrap_err();
     assert!(matches!(
         err,
-        StoreError::Domain(DomainError::ApprovalBindingMismatch { .. })
+        RunStoreError::Domain(DomainError::ApprovalBindingMismatch { .. })
     ));
 }
 
@@ -188,7 +188,10 @@ async fn merged_environment_over_the_cap_is_refused_before_launch() {
         panic!("merged environment over the cap must be refused");
     };
     assert!(
-        matches!(err, StoreError::Domain(DomainError::InvalidWorkflow { .. })),
+        matches!(
+            err,
+            RunStoreError::Domain(DomainError::InvalidWorkflow { .. })
+        ),
         "{err}"
     );
 }

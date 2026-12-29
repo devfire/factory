@@ -264,7 +264,7 @@ async fn execute_wait_for_approval_state(
                 claimed,
                 0,
                 deps.clock.now(),
-                err,
+                err.into(),
             )
             .await;
         }

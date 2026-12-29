@@ -252,13 +252,13 @@ pub(super) async fn execute_dsl_task_state(
     {
         Ok(req) => req,
         Err(err) => {
-            if matches!(err, StoreError::StaleLease { .. }) {
+            if matches!(err, RunStoreError::StaleLease { .. }) {
                 // Lease already lost: abort without failing the task; the
                 // new owner owns the attempt row.
                 let _ = heartbeater.stop_and_check_lost().await;
                 return Ok(());
             }
-            let (error_kind, message) = if let StoreError::BudgetExceeded { reason } = &err {
+            let (error_kind, message) = if let RunStoreError::BudgetExceeded { reason } = &err {
                 (AttemptErrorKind::BudgetExceeded, reason.clone())
             } else {
                 (AttemptErrorKind::PrepareFailed, err.to_string())

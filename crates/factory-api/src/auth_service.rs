@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::{IdentityStoreError, StoreError};
+use factory_core::error::IdentityStoreError;
 use factory_core::identity::{
     DevicePoll, ExternalIdentity, IdentityStore, NewDeviceCode, NewSession, ProviderKind,
     ResolvedSession, SessionKind, TenantMembershipInfo,
@@ -68,13 +68,7 @@ pub enum AuthError {
     #[error("session expiry out of range")]
     ExpiryOutOfRange,
     #[error(transparent)]
-    Store(#[from] StoreError),
-}
-
-impl From<IdentityStoreError> for AuthError {
-    fn from(err: IdentityStoreError) -> Self {
-        Self::Store(err.into())
-    }
+    Store(#[from] IdentityStoreError),
 }
 
 /// Checks `password` against the stored hash, or against a dummy hash when the

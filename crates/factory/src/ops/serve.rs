@@ -180,7 +180,7 @@ struct PgStoreReadiness(Arc<PgStore>);
 #[async_trait]
 impl ReadinessCheck for PgStoreReadiness {
     async fn check_ready(&self) -> Result<(), StoreError> {
-        self.0.ping().await
+        self.0.ping().await.map_err(Into::into)
     }
 }
 

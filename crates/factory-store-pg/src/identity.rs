@@ -630,6 +630,18 @@ impl IdentityStore for PgStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, IdentityStoreError> {
+        self.purge_identity_transients_inner(now, limit)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+impl PgStore {
+    pub(crate) async fn purge_identity_transients_inner(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, factory_core::error::SharedStoreError> {
         let sessions =
             purge_expired_rows(&self.pool, "sessions", "token_sha256", now, limit).await?;
         purge_expired_rows(

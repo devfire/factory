@@ -26,8 +26,7 @@ use uuid::Uuid;
 use crate::PgStore;
 use crate::db::{
     IdempotencyClaim, checked_deadline, claim_idempotency_tx, complete_idempotency_tx, encode_json,
-    fingerprint_json, insert_workflow_task_tx, into_run_store_error, map_sqlx_err, push_event_tx,
-    run_idempotent_tx,
+    fingerprint_json, insert_workflow_task_tx, map_sqlx_err, push_event_tx, run_idempotent_tx,
 };
 use crate::llm_providers::parse_llm_kind;
 use crate::repositories::lock_repository_tx;
@@ -165,8 +164,7 @@ impl PgStore {
         // deletion from surfacing as a raw FK 23503 on insert below.
         let mut validated_llm = self
             .validate_conn_ids_tx(tx, tenant_id, req.llm_provider_ids.as_slice())
-            .await
-            .map_err(|e| into_run_store_error(e.into()))?;
+            .await?;
 
         let target = resolve_run_target_tx(tx, &creator, req).await?;
         let source = resolve_workflow_source_tx(tx, tenant_id, &req.workflow).await?;
@@ -174,22 +172,18 @@ impl PgStore {
             validated_llm.extend(bound_llm_providers_tx(tx, tenant_id, saved_workflow_id).await?);
         }
 
-        let (workflow, workflow_sha256) =
-            dsl_exec::parse_workflow(&source.yaml).map_err(into_run_store_error)?;
-        dsl_exec::check_command_states_have_command(&workflow, &req.verify_command)
-            .map_err(into_run_store_error)?;
+        let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&source.yaml)?;
+        dsl_exec::check_command_states_have_command(&workflow, &req.verify_command)?;
         if let RunTarget::Url(url) = &req.target {
-            dsl_exec::check_bare_url_publication(&workflow, url).map_err(into_run_store_error)?;
+            dsl_exec::check_bare_url_publication(&workflow, url)?;
         }
-        let (initial_state, initial_policy) =
-            dsl_exec::initial_state_for(&workflow).map_err(into_run_store_error)?;
+        let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
         // Resolve tenant skills inside the creation transaction so the
         // snapshot below captures exactly what the workflow referenced
         // (or every tenant skill when a task omits `skills`).
         let skill_entries = self
             .resolve_run_snapshot_entries_tx(tx, tenant_id, &workflow)
-            .await
-            .map_err(|e| into_run_store_error(e.into()))?;
+            .await?;
 
         let wall_clock_deadline_at = checked_deadline(
             now,
@@ -237,13 +231,11 @@ impl PgStore {
                 now,
             },
         )
-        .await
-        .map_err(|e| into_run_store_error(e.into()))?;
+        .await?;
         self.insert_run_llm_providers_tx(tx, tenant_id, run.id.as_uuid(), &validated_llm, now)
             .await?;
         self.snapshot_run_skills_tx(tx, tenant_id, run.id, &skill_entries, now)
-            .await
-            .map_err(|e| into_run_store_error(e.into()))?;
+            .await?;
 
         seed_first_task_tx(tx, &run, &initial_state, initial_policy).await?;
         Ok(run)
@@ -276,9 +268,7 @@ async fn resolve_run_target_tx(
         }
         RunTarget::Repository(id) => *id,
     };
-    let found = lock_repository_tx(tx, creator.tenant_id(), id)
-        .await
-        .map_err(|e| into_run_store_error(e.into()))?;
+    let found = lock_repository_tx(tx, creator.tenant_id(), id).await?;
     let settings = &found.settings;
     // Interactive user runs enforce `run_access`; system runs
     // (schedules, security alerts, external sources) are already

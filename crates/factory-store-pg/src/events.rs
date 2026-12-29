@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use factory_core::error::StoreError;
+use factory_core::error::SharedStoreError;
 use factory_core::events::{BroadcastEventBus, ChangeEvent, ChangeSubscription, EventBus};
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
@@ -62,9 +62,12 @@ impl PgEventBus {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] if the initial listener connection or
+    /// Returns [`SharedStoreError::Backend`] if the initial listener connection or
     /// `LISTEN` command fails.
-    pub async fn connect(pool: PgPool, cancel: CancellationToken) -> Result<Arc<Self>, StoreError> {
+    pub async fn connect(
+        pool: PgPool,
+        cancel: CancellationToken,
+    ) -> Result<Arc<Self>, SharedStoreError> {
         Self::connect_with_liveness(pool, cancel, ListenerLiveness::default()).await
     }
 
@@ -77,7 +80,7 @@ impl PgEventBus {
         pool: PgPool,
         cancel: CancellationToken,
         liveness: ListenerLiveness,
-    ) -> Result<Arc<Self>, StoreError> {
+    ) -> Result<Arc<Self>, SharedStoreError> {
         let listener = connect_listener(&pool).await.map_err(map_sqlx_err)?;
 
         let inner = BroadcastEventBus::default();

@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, run_status_values};
+use crate::intake::map_dispatch_run_error;
 use crate::intake::outbox::sync_outbox_tx;
 use crate::intake::work_item_rows::{WORK_ITEM_COLUMNS, WorkItemRow};
 use crate::repositories::lock_repository_for_no_key_update_tx;
@@ -266,7 +267,8 @@ impl PgStore {
         // 6. Create run in this transaction under the dedicated dispatch scope.
         let run = self
             .create_run_in_tx(&mut tx, creator, &scope, &key, &req, Some(origin), now)
-            .await?;
+            .await
+            .map_err(map_dispatch_run_error)?;
 
         // 7. Transition work item to running and record run link.
         sqlx::query(

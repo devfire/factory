@@ -1,5 +1,5 @@
 use super::transition::fits_byte_limit;
-use crate::error::StoreError;
+use crate::error::RunStoreError;
 use crate::ports::NewArtifact;
 use factory_dsl::{ChoiceCondition, ChoiceState};
 use std::collections::BTreeSet;
@@ -16,7 +16,7 @@ pub(super) fn restore_choice_fields(
     pending_artifacts: &[NewArtifact],
     out: &mut serde_json::Map<String, serde_json::Value>,
     max_bytes: usize,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let mut leaf_paths: Vec<Vec<&str>> = Vec::new();
     for rule in &choice.choices {
         collect_condition_leaf_paths(&rule.condition, &mut leaf_paths);
@@ -39,7 +39,7 @@ pub(super) fn restore_choice_fields(
         };
         let Some(full) = full else {
             if src.contains_key(root) {
-                return Err(StoreError::InvalidTransition {
+                return Err(RunStoreError::InvalidTransition {
                     reason: format!("field `{root}` exceeds the {max_bytes} byte transition limit"),
                 });
             }
@@ -73,7 +73,7 @@ pub(super) fn restore_choice_fields(
         if fits_byte_limit(&projected_value, max_bytes) {
             out.insert(root.to_owned(), projected_value);
         } else {
-            return Err(StoreError::InvalidTransition {
+            return Err(RunStoreError::InvalidTransition {
                 reason: format!("field `{root}` exceeds the {max_bytes} byte transition limit"),
             });
         }

@@ -30,7 +30,7 @@ mod transitions;
 mod workflow_rows;
 mod workflows;
 
-use factory_core::error::StoreError;
+use factory_core::error::SharedStoreError;
 use sqlx::PgPool;
 
 use crate::db::map_sqlx_err;
@@ -57,13 +57,13 @@ impl PgStore {
     ///
     /// # Errors
     ///
-    /// Returns `StoreError::Backend` wrapping the migration error when the
+    /// Returns `SharedStoreError::Backend` wrapping the migration error when the
     /// embedded migrations fail to run against the configured database.
-    pub async fn migrate(&self) -> Result<(), StoreError> {
+    pub async fn migrate(&self) -> Result<(), SharedStoreError> {
         sqlx::migrate!("./migrations")
             .run(&self.pool)
             .await
-            .map_err(|e| StoreError::Backend {
+            .map_err(|e| SharedStoreError::Backend {
                 message: format!("database migration failed: {e}"),
                 source: Some(Box::new(e)),
             })
@@ -73,21 +73,21 @@ impl PgStore {
     ///
     /// # Errors
     ///
-    /// Returns `StoreError` when the count query fails.
-    pub async fn count_tenants(&self) -> Result<i64, StoreError> {
+    /// Returns `SharedStoreError` when the count query fails.
+    pub async fn count_tenants(&self) -> Result<i64, SharedStoreError> {
         sqlx::query_scalar("SELECT COUNT(*) FROM tenants")
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| map_sqlx_err(e).into())
+            .map_err(map_sqlx_err)
     }
 
     /// Lightweight connectivity check for `/readyz`.
     ///
     /// # Errors
     ///
-    /// Returns `StoreError` when the `SELECT 1` connectivity probe fails,
+    /// Returns `SharedStoreError` when the `SELECT 1` connectivity probe fails,
     /// for example because the database is unreachable.
-    pub async fn ping(&self) -> Result<(), StoreError> {
+    pub async fn ping(&self) -> Result<(), SharedStoreError> {
         sqlx::query("SELECT 1")
             .execute(&self.pool)
             .await

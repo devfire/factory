@@ -362,7 +362,9 @@ impl LlmProviderStore for PgStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, LlmProviderStoreError> {
-        self.purge_expired_llm_auth_requests_inner(now, limit).await
+        self.purge_expired_llm_auth_requests_inner(now, limit)
+            .await
+            .map_err(Into::into)
     }
 
     async fn list_workflow_bindings(

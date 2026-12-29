@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::{IntakeStoreError, RunStoreError, SharedStoreError};
+use factory_core::error::{IntakeStoreError, SharedStoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IntakeRuleId, RepositoryId, WorkflowId};
 use factory_core::intake::{
@@ -115,7 +115,7 @@ pub(crate) async fn validate_workflow_ref_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     workflow_id: WorkflowId,
-) -> Result<(), RunStoreError> {
+) -> Result<(), IntakeStoreError> {
     let active: Option<bool> = sqlx::query_scalar(
         "SELECT archived_at IS NULL FROM workflows WHERE tenant_id = $1 AND id = $2 FOR SHARE",
     )
@@ -125,8 +125,8 @@ pub(crate) async fn validate_workflow_ref_tx(
     .await
     .map_err(map_sqlx_err)?;
     match active {
-        None => Err(RunStoreError::WorkflowNotFound(workflow_id)),
-        Some(false) => Err(RunStoreError::WorkflowArchived(workflow_id)),
+        None => Err(IntakeStoreError::WorkflowNotFound(workflow_id)),
+        Some(false) => Err(IntakeStoreError::WorkflowArchived(workflow_id)),
         Some(true) => Ok(()),
     }
 }
@@ -144,7 +144,7 @@ pub(crate) async fn validate_workflow_ref_for_patch_tx(
     was_enabled: bool,
     now_enabled: bool,
     workflow_named_in_patch: bool,
-) -> Result<(), RunStoreError> {
+) -> Result<(), IntakeStoreError> {
     if (now_enabled && !was_enabled) || workflow_named_in_patch {
         validate_workflow_ref_tx(tx, tenant_id, workflow_id).await
     } else {

@@ -3,7 +3,7 @@ use std::str::FromStr;
 use async_trait::async_trait;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::{RunStoreError, SharedStoreError};
+use factory_core::error::RunStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{AttemptId, ExternalExecutionId, RunId, Sha256Hex, TaskId, WorkflowId};
 use factory_core::model::{
@@ -36,15 +36,11 @@ struct AttemptRow {
 
 impl AttemptRow {
     fn into_domain(self) -> Result<TaskAttempt, RunStoreError> {
-        let status = AttemptStatus::from_str(self.status.as_str())
-            .map_err(|e| RunStoreError::from(SharedStoreError::from(e)))?;
+        let status = AttemptStatus::from_str(self.status.as_str())?;
         let error_kind = self
             .error_kind
             .as_deref()
-            .map(|s| {
-                AttemptErrorKind::from_str(s)
-                    .map_err(|e| RunStoreError::from(SharedStoreError::from(e)))
-            })
+            .map(AttemptErrorKind::from_str)
             .transpose()?;
         let cost_usd = self.cost_usd.map(CostUsd::try_from_micros).transpose()?;
         Ok(TaskAttempt {

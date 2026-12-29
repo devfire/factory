@@ -124,15 +124,6 @@ impl From<DomainError> for HarnessError {
     }
 }
 
-impl StoreError {
-    /// Classifies this error as a harness launch failure: transient store
-    /// errors are retryable, definite answers fail closed.
-    #[must_use]
-    pub fn as_harness_error(&self, context: &str) -> HarnessError {
-        HarnessError::launch_failed(format!("{context}: {self}"), self.is_transient())
-    }
-}
-
 impl HarnessError {
     /// A launch/pre-flight failure; `retryable` schedules a retry of the
     /// same task rather than failing it.
@@ -259,5 +250,13 @@ mod tests {
             reason: "cap".to_owned(),
         };
         assert!(!definite.as_harness_error("load").is_retryable());
+
+        let area_backend = McpStoreError::Backend {
+            message: "down".to_owned(),
+            source: None,
+        };
+        assert!(area_backend.as_harness_error("mcp").is_retryable());
+        let area_definite = McpStoreError::McpServerNotConnected(Uuid::nil());
+        assert!(!area_definite.as_harness_error("mcp").is_retryable());
     }
 }

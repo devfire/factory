@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use factory_core::error::RunStoreError;
+use factory_core::error::{LlmProviderStoreError, McpStoreError, RunStoreError, SharedStoreError};
 use factory_core::ids::{Sha256Hex, WorkflowId};
 use factory_core::model::{Workflow, WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary};
 use sqlx::{FromRow, Postgres, Transaction};
@@ -185,11 +185,42 @@ pub(crate) async fn resolve_saved_workflow_tx(
     })
 }
 
+/// Narrow error returned by workflow existence and row-lock checks shared across
+/// workflow, LLM-binding, and MCP-binding persistence. Every variant maps
+/// losslessly into each caller's area error.
+pub(crate) enum WorkflowLookupError {
+    NotFound(WorkflowId),
+    Shared(SharedStoreError),
+}
+
+impl From<SharedStoreError> for WorkflowLookupError {
+    fn from(err: SharedStoreError) -> Self {
+        Self::Shared(err)
+    }
+}
+
+macro_rules! impl_from_workflow_lookup {
+    ($($target:ident),+ $(,)?) => {
+        $(
+            impl From<WorkflowLookupError> for $target {
+                fn from(err: WorkflowLookupError) -> Self {
+                    match err {
+                        WorkflowLookupError::NotFound(id) => Self::WorkflowNotFound(id),
+                        WorkflowLookupError::Shared(shared) => Self::from(shared),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_from_workflow_lookup!(RunStoreError, LlmProviderStoreError, McpStoreError);
+
 pub(crate) async fn ensure_workflow_exists<'e, E: sqlx::PgExecutor<'e>>(
     exec: E,
     tenant_id: Uuid,
     workflow_id: WorkflowId,
-) -> Result<(), RunStoreError> {
+) -> Result<(), WorkflowLookupError> {
     let exists: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1 AND tenant_id = $2")
             .bind(workflow_id.as_uuid())
@@ -198,7 +229,7 @@ pub(crate) async fn ensure_workflow_exists<'e, E: sqlx::PgExecutor<'e>>(
             .await
             .map_err(map_sqlx_err)?;
     if exists.is_none() {
-        return Err(RunStoreError::WorkflowNotFound(workflow_id));
+        return Err(WorkflowLookupError::NotFound(workflow_id));
     }
     Ok(())
 }
@@ -212,7 +243,7 @@ pub(crate) async fn lock_workflow_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     workflow_id: WorkflowId,
-) -> Result<(), RunStoreError> {
+) -> Result<(), WorkflowLookupError> {
     let exists: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
             .bind(workflow_id.as_uuid())
@@ -221,7 +252,7 @@ pub(crate) async fn lock_workflow_tx(
             .await
             .map_err(map_sqlx_err)?;
     if exists.is_none() {
-        return Err(RunStoreError::WorkflowNotFound(workflow_id));
+        return Err(WorkflowLookupError::NotFound(workflow_id));
     }
     Ok(())
 }

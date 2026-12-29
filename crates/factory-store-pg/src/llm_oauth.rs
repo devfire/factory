@@ -104,7 +104,7 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<u64, LlmProviderStoreError> {
+    ) -> Result<u64, factory_core::error::SharedStoreError> {
         purge_expired_rows(
             &self.pool,
             "llm_oauth_auth_requests",
@@ -113,6 +113,5 @@ impl PgStore {
             limit,
         )
         .await
-        .map_err(Into::into)
     }
 }

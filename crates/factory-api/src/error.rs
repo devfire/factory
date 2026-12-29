@@ -493,3 +493,92 @@ impl IntoResponse for ApiError {
         response
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_core::ids::{RepositoryId, WorkflowId};
+    use uuid::Uuid;
+
+    fn shape(err: impl Into<ApiError>) -> (StatusCode, &'static str, String) {
+        let api_err = err.into();
+        (api_err.status, api_err.error_type, api_err.detail)
+    }
+
+    #[test]
+    fn shared_entity_variants_map_to_identical_http_errors_across_areas() {
+        let wf = WorkflowId::new();
+        assert_eq!(
+            shape(RunStoreError::WorkflowNotFound(wf)),
+            shape(IntakeStoreError::WorkflowNotFound(wf))
+        );
+        assert_eq!(
+            shape(RunStoreError::WorkflowNotFound(wf)),
+            shape(LlmProviderStoreError::WorkflowNotFound(wf))
+        );
+        assert_eq!(
+            shape(RunStoreError::WorkflowNotFound(wf)),
+            shape(McpStoreError::WorkflowNotFound(wf))
+        );
+        assert_eq!(
+            shape(RunStoreError::WorkflowArchived(wf)),
+            shape(IntakeStoreError::WorkflowArchived(wf))
+        );
+
+        let repo = RepositoryId::new();
+        assert_eq!(
+            shape(RepositoryStoreError::RepositoryNotFound(repo)),
+            shape(RunStoreError::RepositoryNotFound(repo))
+        );
+        assert_eq!(
+            shape(RepositoryStoreError::RepositoryNotFound(repo)),
+            shape(IntakeStoreError::RepositoryNotFound(repo))
+        );
+        assert_eq!(
+            shape(RepositoryStoreError::InvalidRepositoryRequest {
+                reason: "bad repo".to_owned(),
+            }),
+            shape(RunStoreError::InvalidRepositoryRequest {
+                reason: "bad repo".to_owned(),
+            })
+        );
+
+        let id = Uuid::from_u128(42);
+        assert_eq!(
+            shape(LlmProviderStoreError::LlmProviderNotFound(id)),
+            shape(RunStoreError::LlmProviderNotFound(id))
+        );
+        assert_eq!(
+            shape(LlmProviderStoreError::LlmProviderConflict {
+                reason: "dup kind".to_owned(),
+            }),
+            shape(RunStoreError::LlmProviderConflict {
+                reason: "dup kind".to_owned(),
+            })
+        );
+        assert_eq!(
+            shape(McpStoreError::McpServerNotFound(id)),
+            shape(RunStoreError::McpServerNotFound(id))
+        );
+        assert_eq!(
+            shape(McpStoreError::McpServerNotConnected(id)),
+            shape(RunStoreError::McpServerNotConnected(id))
+        );
+        assert_eq!(
+            shape(McpStoreError::McpToolOutsideBindingCeiling {
+                tool: "write".to_owned(),
+            }),
+            shape(RunStoreError::McpToolOutsideBindingCeiling {
+                tool: "write".to_owned(),
+            })
+        );
+        assert_eq!(
+            shape(SkillStoreError::InvalidSkill {
+                reason: "unknown skill".to_owned(),
+            }),
+            shape(RunStoreError::InvalidSkill {
+                reason: "unknown skill".to_owned(),
+            })
+        );
+    }
+}

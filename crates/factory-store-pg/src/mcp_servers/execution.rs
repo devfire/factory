@@ -47,14 +47,12 @@ impl McpExecutionStore for PgStore {
                 Ok(RunMcpServerSnapshotEntry {
                     mcp_server_id: McpServerId::from_uuid(r.mcp_server_id),
                     name: r.name,
-                    transport: factory_core::mcp::McpTransport::from_str(r.transport.as_str())
-                        .map_err(SharedStoreError::from)?,
+                    transport: factory_core::mcp::McpTransport::from_str(r.transport.as_str())?,
                     endpoint_url: factory_core::mcp::McpEndpointUrl::parse(&r.endpoint_url)
                         .map_err(|e| McpStoreError::InvalidMcpServer {
                             reason: e.to_string(),
                         })?,
-                    auth_mode: McpAuthMode::from_str(r.auth_mode.as_str())
-                        .map_err(SharedStoreError::from)?,
+                    auth_mode: McpAuthMode::from_str(r.auth_mode.as_str())?,
                     connected_by_user_id: r.connected_by_user_id,
                     oauth_client_id: r.oauth_client_id,
                     oauth_resource: r.oauth_resource,
@@ -176,14 +174,14 @@ struct BoundRow {
 }
 
 impl BoundRow {
-    fn check_connected(&self) -> Result<(), McpStoreError> {
+    fn check_connected(&self) -> Result<(), RunStoreError> {
         if !self.enabled {
-            return Err(McpStoreError::InvalidMcpServer {
+            return Err(RunStoreError::InvalidMcpServer {
                 reason: format!("MCP server `{}` is disabled", self.name),
             });
         }
         if self.auth_mode == "oauth2" && !self.has_secret {
-            return Err(McpStoreError::McpServerNotConnected(self.mcp_server_id));
+            return Err(RunStoreError::McpServerNotConnected(self.mcp_server_id));
         }
         Ok(())
     }
@@ -252,7 +250,7 @@ impl PgStore {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         params: &RunMcpSnapshotParams<'_>,
-    ) -> Result<(), McpStoreError> {
+    ) -> Result<(), RunStoreError> {
         let RunMcpSnapshotParams {
             tenant_id,
             caller,
@@ -272,7 +270,7 @@ impl PgStore {
             match caller {
                 Some(auth) => auth.require_admin("attaching MCP servers to inline runs")?,
                 None => {
-                    return Err(McpStoreError::Forbidden {
+                    return Err(RunStoreError::Forbidden {
                         reason: "system-originated runs cannot attach inline MCP servers"
                             .to_owned(),
                     });
@@ -293,7 +291,7 @@ impl PgStore {
         if is_saved {
             for (name, step_tools) in &refs {
                 let Some(bound) = bound_rows.iter().find(|r| &r.name == name) else {
-                    return Err(McpStoreError::InvalidMcpServer {
+                    return Err(RunStoreError::InvalidMcpServer {
                         reason: format!("MCP server `{name}` is not bound to this workflow"),
                     });
                 };
@@ -305,9 +303,9 @@ impl PgStore {
                         if let factory_core::mcp::McpValidationError::ToolOutsideBindingCeiling(t) =
                             &e
                         {
-                            McpStoreError::McpToolOutsideBindingCeiling { tool: t.clone() }
+                            RunStoreError::McpToolOutsideBindingCeiling { tool: t.clone() }
                         } else {
-                            McpStoreError::InvalidMcpServer {
+                            RunStoreError::InvalidMcpServer {
                                 reason: e.to_string(),
                             }
                         }
@@ -332,7 +330,7 @@ impl PgStore {
         };
         for id in mcp_server_ids {
             let Some(row) = attached_rows.iter().find(|r| &r.mcp_server_id == id) else {
-                return Err(McpStoreError::McpServerNotFound(*id));
+                return Err(RunStoreError::McpServerNotFound(*id));
             };
             row.check_connected()?;
             if !snapshots.iter().any(|s| s.mcp_server_id == *id) {
@@ -345,7 +343,7 @@ impl PgStore {
                 .iter()
                 .find(|(name, _)| !attached_rows.iter().any(|r| &r.name == name))
         {
-            return Err(McpStoreError::InvalidMcpServer {
+            return Err(RunStoreError::InvalidMcpServer {
                 reason: format!("MCP server `{name}` is not in mcp_server_ids for this inline run"),
             });
         }

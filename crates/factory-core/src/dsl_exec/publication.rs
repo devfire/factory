@@ -1,6 +1,6 @@
 //! Whether a run on a bare URL can do the publishing its workflow asks for.
 
-use crate::error::StoreError;
+use crate::error::RunStoreError;
 use factory_dsl::{
     CommandAction, GitPublishAction, OmpYoloAction, StateDef, TaskAction, WorkflowDef,
     WorkspaceAccess,
@@ -55,11 +55,11 @@ fn is_http_url(url: &str) -> bool {
 ///
 /// # Errors
 ///
-/// `StoreError::InvalidRepositoryRequest` naming the first such state.
+/// `RunStoreError::InvalidRepositoryRequest` naming the first such state.
 pub fn check_bare_url_publication(
     workflow: &WorkflowDef,
     repo_url: &str,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     for (name, state) in &workflow.states {
         let action = match state {
             StateDef::Task(task) => &task.action,
@@ -74,7 +74,7 @@ pub fn check_bare_url_publication(
             Publishes::Ref if is_http_url(repo_url) => "pushes over HTTP(S)",
             Publishes::Ref | Publishes::Nothing => continue,
         };
-        return Err(StoreError::InvalidRepositoryRequest {
+        return Err(RunStoreError::InvalidRepositoryRequest {
             reason: format!(
                 "state `{name}` {needs}, which needs a registered repository's credentials; \
                  submit the run with that repository instead of a bare URL"

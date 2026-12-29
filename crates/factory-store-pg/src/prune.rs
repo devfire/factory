@@ -5,9 +5,6 @@
 
 use chrono::{DateTime, Utc};
 use factory_core::error::RunStoreError;
-use factory_core::identity::IdentityStore;
-use factory_core::llm_provider::LlmProviderStore as _;
-use factory_core::mcp::McpOAuthFlowStore as _;
 use factory_core::ports::SweepReport;
 
 use crate::PgStore;
@@ -31,24 +28,16 @@ impl PgStore {
         report: &mut SweepReport,
     ) -> Result<(), RunStoreError> {
         let batch = u32::try_from(PRUNE_BATCH).unwrap_or(u32::MAX);
-        report.expired_sessions = self
-            .purge_identity_transients(now, batch)
-            .await
-            .map_err(|e| crate::db::into_run_store_error(e.into()))?;
-        self.purge_expired_llm_auth_requests(now, batch)
-            .await
-            .map_err(|e| crate::db::into_run_store_error(e.into()))?;
-        self.purge_expired_mcp_oauth_requests(now, batch)
-            .await
-            .map_err(|e| crate::db::into_run_store_error(e.into()))?;
+        report.expired_sessions = self.purge_identity_transients_inner(now, batch).await?;
+        self.purge_expired_llm_auth_requests_inner(now, batch)
+            .await?;
+        self.purge_expired_mcp_oauth_requests_inner(now, batch)
+            .await?;
         report.pruned_idempotency_keys = in_batches(|| self.prune_idempotency_keys(now)).await?;
         in_batches(|| self.prune_webhook_deliveries(now)).await?;
         in_batches(|| self.prune_schedule_firings(now)).await?;
         in_batches(|| self.prune_task_output(now)).await?;
-        report.pruned_skill_blobs = self
-            .prune_skill_blobs(batch)
-            .await
-            .map_err(|e| crate::db::into_run_store_error(e.into()))?;
+        report.pruned_skill_blobs = self.prune_skill_blobs(batch).await?;
         Ok(())
     }
 

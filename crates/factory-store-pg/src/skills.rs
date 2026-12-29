@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::SkillStoreError;
+use factory_core::error::{RunStoreError, SharedStoreError, SkillStoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RunId, Sha256Hex, SkillId};
 use factory_core::ports::{SkillListCursor, SkillStore};
@@ -315,7 +315,7 @@ impl PgStore {
     ///
     /// # Errors
     ///
-    /// Returns [`SkillStoreError::InvalidSkill`] when the snapshot exceeds the
+    /// Returns [`RunStoreError::InvalidSkill`] when the snapshot exceeds the
     /// cap, or a backend error when the run does not exist.
     pub async fn snapshot_run_skills_tx(
         &self,
@@ -324,9 +324,9 @@ impl PgStore {
         run_id: RunId,
         entries: &[SkillSnapshotEntry],
         now: DateTime<Utc>,
-    ) -> Result<(), SkillStoreError> {
+    ) -> Result<(), RunStoreError> {
         if entries.len() > MAX_SNAPSHOT_SKILLS {
-            return Err(SkillStoreError::InvalidSkill {
+            return Err(RunStoreError::InvalidSkill {
                 reason: format!(
                     "too many skills in run snapshot: {} exceeds {MAX_SNAPSHOT_SKILLS}",
                     entries.len()
@@ -368,14 +368,14 @@ impl PgStore {
     ///
     /// # Errors
     ///
-    /// Returns [`SkillStoreError::InvalidSkill`] when an explicitly referenced
+    /// Returns [`RunStoreError::InvalidSkill`] when an explicitly referenced
     /// skill is absent or the tenant has more skills than the snapshot cap.
     pub async fn resolve_run_snapshot_entries_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         tenant_id: Uuid,
         workflow: &factory_dsl::WorkflowDef,
-    ) -> Result<Vec<SkillSnapshotEntry>, SkillStoreError> {
+    ) -> Result<Vec<SkillSnapshotEntry>, RunStoreError> {
         let requirements = factory_core::skill::snapshot_requirements(workflow);
         if !requirements.all && requirements.names.is_empty() {
             return Ok(Vec::new());
@@ -415,7 +415,7 @@ impl PgStore {
             })
             .collect();
         if entries.len() > MAX_SNAPSHOT_SKILLS {
-            return Err(SkillStoreError::InvalidSkill {
+            return Err(RunStoreError::InvalidSkill {
                 reason: format!(
                     "tenant has {} skills, exceeding the run snapshot cap of {MAX_SNAPSHOT_SKILLS}",
                     entries.len()
@@ -430,7 +430,7 @@ impl PgStore {
                 .filter(|name| !entries.iter().any(|e| &e.name == name))
                 .collect();
             if !missing.is_empty() {
-                return Err(SkillStoreError::InvalidSkill {
+                return Err(RunStoreError::InvalidSkill {
                     reason: format!(
                         "workflow references unknown skill(s): {}",
                         missing.join(", ")
@@ -449,7 +449,7 @@ impl PgStore {
     /// # Errors
     ///
     /// Returns a backend error on failure.
-    pub async fn prune_skill_blobs(&self, limit: u32) -> Result<u64, SkillStoreError> {
+    pub async fn prune_skill_blobs(&self, limit: u32) -> Result<u64, SharedStoreError> {
         let limit_i64 = i64::from(limit.clamp(1, 500));
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let candidates = sqlx::query_scalar::<_, Uuid>(

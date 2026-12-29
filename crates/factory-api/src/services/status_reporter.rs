@@ -117,7 +117,7 @@ impl StatusReporter {
     pub async fn tick_once(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<usize, factory_core::error::StoreError> {
+    ) -> Result<usize, factory_core::error::IntakeStoreError> {
         let Some(forge_issues) = &self.forge_issues else {
             return Ok(0);
         };

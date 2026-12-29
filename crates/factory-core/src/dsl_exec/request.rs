@@ -1,4 +1,4 @@
-use crate::error::{DomainError, StoreError};
+use crate::error::{DomainError, RunStoreError};
 use crate::identity::AuthContext;
 use crate::ids::{ExternalExecutionId, RelativeArtifactPath};
 use crate::model::{
@@ -30,8 +30,8 @@ fn resolve_max_output_bytes(
     step_value: Option<u64>,
     workflow_default: Option<u64>,
     state_name: &str,
-) -> Result<OutputByteLimit, StoreError> {
-    let invalid = |reason: String| StoreError::Domain(DomainError::InvalidWorkflow { reason });
+) -> Result<OutputByteLimit, RunStoreError> {
+    let invalid = |reason: String| RunStoreError::Domain(DomainError::InvalidWorkflow { reason });
     let effective = step_value.or(workflow_default).ok_or_else(|| {
         invalid(format!(
             "state `{state_name}`: max_output_bytes must be set on the step or as workflow \
@@ -50,9 +50,9 @@ fn resolve_max_output_bytes(
 ///
 /// # Errors
 ///
-/// Returns `StoreError::BudgetExceeded` when the run's remaining cost budget is
-/// zero, `StoreError` when loading/verifying a referenced input or approval-plan
-/// artifact fails, `StoreError::Domain(DomainError::InvalidWorkflow)` when the
+/// Returns `RunStoreError::BudgetExceeded` when the run's remaining cost budget is
+/// zero, `RunStoreError` when loading/verifying a referenced input or approval-plan
+/// artifact fails, `RunStoreError::Domain(DomainError::InvalidWorkflow)` when the
 /// step has no `max_output_bytes` and the workflow sets no
 /// `default_max_output_bytes` (or the effective value exceeds the factory
 /// maximum), and propagates `DomainError` when an expected output artifact
@@ -65,7 +65,7 @@ pub async fn build_task_harness_request(
     default_max_output_bytes: Option<u64>,
     task_state: &TaskState,
     external_id: &ExternalExecutionId,
-) -> Result<HarnessRequest, StoreError> {
+) -> Result<HarnessRequest, RunStoreError> {
     let input_commit = claimed
         .input_revision
         .as_ref()
@@ -140,7 +140,7 @@ async fn prepare_omp_yolo_action(
     claimed: &ClaimedTask,
     default_max_output_bytes: Option<u64>,
     action: &OmpYoloAction,
-) -> Result<PreparedHarnessAction, StoreError> {
+) -> Result<PreparedHarnessAction, RunStoreError> {
     let OmpYoloAction {
         prompt,
         model,
@@ -164,7 +164,7 @@ async fn prepare_omp_yolo_action(
         .max_cost_usd()
         .saturating_sub(claimed.run.cost_usd);
     if remaining_budget.is_zero() {
-        return Err(StoreError::BudgetExceeded {
+        return Err(RunStoreError::BudgetExceeded {
             reason: format!(
                 "max_cost_usd exceeded ({} / {})",
                 claimed.run.cost_usd,
@@ -230,7 +230,7 @@ async fn prepare_command_action(
     claimed: &ClaimedTask,
     default_max_output_bytes: Option<u64>,
     action: &CommandAction,
-) -> Result<PreparedHarnessAction, StoreError> {
+) -> Result<PreparedHarnessAction, RunStoreError> {
     let CommandAction {
         workspace,
         network,
@@ -249,7 +249,7 @@ async fn prepare_command_action(
     // the same cap to the merged map; refuse here, before the harness
     // launch, instead of failing opaquely inside it.
     if merged_env.len() > MAX_ENV_VARS {
-        return Err(StoreError::Domain(DomainError::InvalidWorkflow {
+        return Err(RunStoreError::Domain(DomainError::InvalidWorkflow {
             reason: format!(
                 "state `{}`: merged environment has {} entries (maximum {MAX_ENV_VARS})",
                 claimed.task.state_name,
@@ -259,7 +259,7 @@ async fn prepare_command_action(
     }
     let resolved_argv = super::review_context::resolve_command_argv(action, &claimed.run)
         .ok_or_else(|| {
-            StoreError::Domain(DomainError::InvalidWorkflow {
+            RunStoreError::Domain(DomainError::InvalidWorkflow {
                 reason: format!(
                     "state `{}`: command step has no argv and the run has no verify_command \
                      (no factory default command)",
@@ -290,7 +290,7 @@ async fn prepare_command_action(
 fn prepare_git_publish_action(
     claimed: &ClaimedTask,
     action: &GitPublishAction,
-) -> Result<PreparedHarnessAction, StoreError> {
+) -> Result<PreparedHarnessAction, RunStoreError> {
     let GitPublishAction {
         network,
         change_request_base,
@@ -325,7 +325,7 @@ fn prepare_git_publish_action(
                     rendered_body,
                 )
                 .map_err(|e| {
-                    StoreError::Domain(DomainError::InvalidWorkflow {
+                    RunStoreError::Domain(DomainError::InvalidWorkflow {
                         reason: e.to_string(),
                     })
                 })?,
@@ -333,7 +333,7 @@ fn prepare_git_publish_action(
         }
         (None, None, None) => None,
         _ => {
-            return Err(StoreError::Domain(DomainError::InvalidWorkflow {
+            return Err(RunStoreError::Domain(DomainError::InvalidWorkflow {
                 reason: "git_publish change-request fields must be set together".to_owned(),
             }));
         }
@@ -354,14 +354,14 @@ async fn verify_approval_binding(
     store: &dyn RunQueryStore,
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
-) -> Result<Artifact, StoreError> {
+) -> Result<Artifact, RunStoreError> {
     let binding_val = claimed
         .task
         .input_json
         .get("binding")
         .cloned()
         .ok_or_else(|| {
-            StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            RunStoreError::Domain(DomainError::ApprovalBindingMismatch {
                 reason: format!(
                     "missing approval binding on task `{}`",
                     claimed.task.state_name
@@ -369,7 +369,7 @@ async fn verify_approval_binding(
             })
         })?;
     let binding: ApprovalBinding =
-        serde_json::from_value(binding_val).map_err(|e| StoreError::Decode {
+        serde_json::from_value(binding_val).map_err(|e| RunStoreError::Decode {
             entity: "approval_binding",
             message: e.to_string(),
             source: Some(Box::new(e)),
@@ -382,47 +382,61 @@ async fn verify_approval_binding(
         .get_latest_approval(&auth, claimed.run.id)
         .await?
         .ok_or_else(|| {
-            StoreError::Domain(DomainError::ApprovalBindingMismatch {
+            RunStoreError::Domain(DomainError::ApprovalBindingMismatch {
                 reason: format!("no approval request found for run `{}`", claimed.run.id),
             })
         })?;
     if approval.run_id != claimed.run.id {
-        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-            reason: "approval belongs to a different run".to_owned(),
-        }));
+        return Err(RunStoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "approval belongs to a different run".to_owned(),
+            },
+        ));
     }
     if approval.status != ApprovalStatus::Approved {
-        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-            reason: format!("approval `{}` is not approved", approval.id),
-        }));
+        return Err(RunStoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: format!("approval `{}` is not approved", approval.id),
+            },
+        ));
     }
     if approval.binding != binding {
-        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-            reason: "approval binding does not match task input binding".to_owned(),
-        }));
+        return Err(RunStoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "approval binding does not match task input binding".to_owned(),
+            },
+        ));
     }
     if binding.base_commit_sha != claimed.run.base_commit_sha {
-        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-            reason: "base_commit_sha changed since approval".to_owned(),
-        }));
+        return Err(RunStoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "base_commit_sha changed since approval".to_owned(),
+            },
+        ));
     }
     if binding.workflow_sha256 != claimed.run.workflow_sha256 {
-        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-            reason: "workflow_sha256 changed since approval".to_owned(),
-        }));
+        return Err(RunStoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "workflow_sha256 changed since approval".to_owned(),
+            },
+        ));
     }
     let plan_artifact = artifacts
         .get_artifact(&auth, binding.plan_artifact_id)
         .await?;
     if plan_artifact.run_id != claimed.run.id {
-        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-            reason: "plan artifact belongs to a different run".to_owned(),
-        }));
+        return Err(RunStoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "plan artifact belongs to a different run".to_owned(),
+            },
+        ));
     }
     if plan_artifact.sha256 != binding.plan_sha256 {
-        return Err(StoreError::Domain(DomainError::ApprovalBindingMismatch {
-            reason: "plan artifact sha256 does not match approval binding".to_owned(),
-        }));
+        return Err(RunStoreError::Domain(
+            DomainError::ApprovalBindingMismatch {
+                reason: "plan artifact sha256 does not match approval binding".to_owned(),
+            },
+        ));
     }
     Ok(plan_artifact)
 }
@@ -432,7 +446,7 @@ async fn load_extra_inputs(
     claimed: &ClaimedTask,
     inputs: &[String],
     out: &mut Vec<(RelativeArtifactPath, Vec<u8>)>,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     if inputs.is_empty() {
         return Ok(());
     }
@@ -449,7 +463,7 @@ async fn load_extra_inputs(
             .iter()
             .rev()
             .find(|s| s.logical_path == rel)
-            .ok_or_else(|| StoreError::InvalidTransition {
+            .ok_or_else(|| RunStoreError::InvalidTransition {
                 reason: format!("required input artifact `{path_str}` not found for run"),
             })?;
         let full = artifacts.get_artifact(&auth, summary.id).await?;
@@ -458,10 +472,10 @@ async fn load_extra_inputs(
     Ok(())
 }
 
-fn parse_artifact_paths(paths: &[String]) -> Result<Vec<RelativeArtifactPath>, StoreError> {
+fn parse_artifact_paths(paths: &[String]) -> Result<Vec<RelativeArtifactPath>, RunStoreError> {
     paths
         .iter()
-        .map(|p| RelativeArtifactPath::parse(p).map_err(StoreError::from))
+        .map(|p| RelativeArtifactPath::parse(p).map_err(RunStoreError::from))
         .collect()
 }
 

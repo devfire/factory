@@ -93,15 +93,9 @@ impl McpOAuthFlowStore for PgStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, McpStoreError> {
-        purge_expired_rows(
-            &self.pool,
-            "mcp_oauth_auth_requests",
-            "state_sha256",
-            now,
-            limit,
-        )
-        .await
-        .map_err(McpStoreError::from)
+        self.purge_expired_mcp_oauth_requests_inner(now, limit)
+            .await
+            .map_err(McpStoreError::from)
     }
 
     async fn store_mcp_oauth_tokens(
@@ -156,5 +150,22 @@ impl McpOAuthFlowStore for PgStore {
         .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         row.into_record().map_err(McpStoreError::from)
+    }
+}
+
+impl PgStore {
+    pub(crate) async fn purge_expired_mcp_oauth_requests_inner(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, factory_core::error::SharedStoreError> {
+        purge_expired_rows(
+            &self.pool,
+            "mcp_oauth_auth_requests",
+            "state_sha256",
+            now,
+            limit,
+        )
+        .await
     }
 }

@@ -335,8 +335,7 @@ async fn advance_past_gate_tx(
             .fetch_one(&mut **tx)
             .await
             .map_err(map_sqlx_err)?;
-    let (workflow, _) =
-        dsl_exec::parse_workflow(&workflow_yaml).map_err(crate::db::into_run_store_error)?;
+    let (workflow, _) = dsl_exec::parse_workflow(&workflow_yaml)?;
 
     let (approved, input_json, event_type) = match decision {
         ApprovalDecision::Approve { .. } => (
@@ -357,8 +356,7 @@ async fn advance_past_gate_tx(
         ),
     };
     let (next_state_name, next_policy) =
-        dsl_exec::approval_decision_target(&workflow, &gate.state_name, approved)
-            .map_err(crate::db::into_run_store_error)?;
+        dsl_exec::approval_decision_target(&workflow, &gate.state_name, approved)?;
 
     // Gate-to-gate (#334.7): enter the next gate's waiting state
     // directly instead of inserting a `Ready` task that a worker

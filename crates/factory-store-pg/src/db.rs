@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use factory_core::error::{RunStoreError, SharedStoreError, StoreError};
+use factory_core::error::{RunStoreError, SharedStoreError};
 use factory_core::events::ChangeEvent;
 use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, StateName, TaskId};
 use factory_core::intake::WorkItemStatus;
@@ -13,102 +13,6 @@ use uuid::Uuid;
 
 use crate::events::PG_EVENTS_CHANNEL;
 use crate::mapping::{IdempotencyKeyRow, encode_run_status};
-
-/// Composes a foreign store error into the run area: shared and run variants
-/// keep their identity; another area's variants have no run equivalent, so
-/// they surface as invalid data carrying the original message.
-pub(crate) fn into_run_store_error(err: StoreError) -> RunStoreError {
-    match err {
-        StoreError::Domain(inner) => RunStoreError::Domain(inner),
-        StoreError::Decode {
-            entity,
-            message,
-            source,
-        } => RunStoreError::Decode {
-            entity,
-            message,
-            source,
-        },
-        StoreError::InvalidData { message } => RunStoreError::InvalidData { message },
-        StoreError::Backend { message, source } => RunStoreError::Backend { message, source },
-        StoreError::Forbidden { reason } => RunStoreError::Forbidden { reason },
-        StoreError::IdempotencyConflict { scope, key } => {
-            RunStoreError::IdempotencyConflict { scope, key }
-        }
-        StoreError::IdempotencyInProgress { scope, key } => {
-            RunStoreError::IdempotencyInProgress { scope, key }
-        }
-        StoreError::InvalidTransition { reason } => RunStoreError::InvalidTransition { reason },
-        StoreError::BudgetExceeded { reason } => RunStoreError::BudgetExceeded { reason },
-        StoreError::StaleLease { task_id, expected } => {
-            RunStoreError::StaleLease { task_id, expected }
-        }
-        StoreError::RunNotFound(inner) => RunStoreError::RunNotFound(inner),
-        StoreError::TaskNotFound(inner) => RunStoreError::TaskNotFound(inner),
-        StoreError::ApprovalNotFound(inner) => RunStoreError::ApprovalNotFound(inner),
-        StoreError::ArtifactNotFound(inner) => RunStoreError::ArtifactNotFound(inner),
-        StoreError::WorkflowNotFound(inner) => RunStoreError::WorkflowNotFound(inner),
-        StoreError::WorkflowRevisionNotFound {
-            workflow_id,
-            revision,
-        } => RunStoreError::WorkflowRevisionNotFound {
-            workflow_id,
-            revision,
-        },
-        StoreError::WorkflowNameConflict { name } => RunStoreError::WorkflowNameConflict { name },
-        StoreError::WorkflowRevisionConflict {
-            workflow_id,
-            expected,
-            actual,
-        } => RunStoreError::WorkflowRevisionConflict {
-            workflow_id,
-            expected,
-            actual,
-        },
-        StoreError::WorkflowArchived(inner) => RunStoreError::WorkflowArchived(inner),
-        StoreError::RepositoryNotFound(inner) => RunStoreError::RepositoryNotFound(inner),
-        StoreError::LlmProviderNotFound(inner) => RunStoreError::LlmProviderNotFound(inner),
-        StoreError::LlmProviderConflict { reason } => RunStoreError::LlmProviderConflict { reason },
-        StoreError::McpServerNotFound(inner) => RunStoreError::McpServerNotFound(inner),
-        StoreError::McpServerNameConflict { name } => RunStoreError::McpServerNameConflict { name },
-        StoreError::InvalidMcpServer { reason } => RunStoreError::InvalidMcpServer { reason },
-        StoreError::McpServerNotConnected(inner) => RunStoreError::McpServerNotConnected(inner),
-        StoreError::McpServerConfigChanged(inner) => RunStoreError::McpServerConfigChanged(inner),
-        StoreError::McpServerNotBound(inner) => RunStoreError::McpServerNotBound(inner),
-        StoreError::McpToolOutsideBindingCeiling { tool } => {
-            RunStoreError::McpToolOutsideBindingCeiling { tool }
-        }
-        StoreError::SkillNotFound(inner) => RunStoreError::SkillNotFound(inner),
-        StoreError::SkillNameConflict { name } => RunStoreError::SkillNameConflict { name },
-        StoreError::InvalidSkill { reason } => RunStoreError::InvalidSkill { reason },
-        StoreError::InvalidRepositoryRequest { reason } => {
-            RunStoreError::InvalidRepositoryRequest { reason }
-        }
-        StoreError::WorkflowNameMismatch {
-            workflow_id,
-            expected,
-            actual,
-        } => RunStoreError::WorkflowNameMismatch {
-            workflow_id,
-            expected,
-            actual,
-        },
-        other @ (StoreError::TenantNotFound(_)
-        | StoreError::IdentityNotFound(_)
-        | StoreError::IdentityConflict { .. }
-        | StoreError::ForgeConnectionNotFound(_)
-        | StoreError::RepositoryConflict { .. }
-        | StoreError::WorkItemNotFound(_)
-        | StoreError::WorkItemConflict { .. }
-        | StoreError::IntakeRuleNotFound(_)
-        | StoreError::IntakeRuleConflict { .. }
-        | StoreError::ScheduleNotFound(_)
-        | StoreError::ScheduleConflict { .. }
-        | StoreError::InvalidIntakeRequest { .. }) => RunStoreError::InvalidData {
-            message: other.to_string(),
-        },
-    }
-}
 
 pub(crate) fn map_sqlx_err(err: sqlx::Error) -> SharedStoreError {
     if matches!(
@@ -353,7 +257,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
     fingerprint: &Sha256Hex,
     now: DateTime<Utc>,
     cached_label: &str,
-) -> Result<IdempotencyClaim<T>, SharedStoreError> {
+) -> Result<IdempotencyClaim<T>, RunStoreError> {
     // Insert, then resolve the existing row. `prune_idempotency_keys`
     // may delete an expired row between the conflicting insert and the
     // SELECT, so `fetch_optional` + one insert retry: a `None` is a
@@ -393,7 +297,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
         // A second miss means another claimant owns the key.
         attempt += 1;
         if attempt > 1 {
-            return Err(SharedStoreError::IdempotencyInProgress {
+            return Err(RunStoreError::IdempotencyInProgress {
                 scope: scope.to_owned(),
                 key: idempotency_key.as_str().to_owned(),
             });
@@ -401,7 +305,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
     };
 
     if existing.request_fingerprint != fingerprint.as_str() {
-        return Err(SharedStoreError::IdempotencyConflict {
+        return Err(RunStoreError::IdempotencyConflict {
             scope: scope.to_owned(),
             key: idempotency_key.as_str().to_owned(),
         });
@@ -410,7 +314,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
     if existing.state == "completed"
         && let Some(val) = existing.response_json
     {
-        let cached: T = serde_json::from_value(val).map_err(|e| SharedStoreError::Decode {
+        let cached: T = serde_json::from_value(val).map_err(|e| RunStoreError::Decode {
             entity: "idempotency_key",
             message: format!("cached {cached_label} decode failed: {e}"),
             source: Some(Box::new(e)),
@@ -418,7 +322,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
         return Ok(IdempotencyClaim::Replay(cached));
     }
 
-    Err(SharedStoreError::IdempotencyInProgress {
+    Err(RunStoreError::IdempotencyInProgress {
         scope: scope.to_owned(),
         key: idempotency_key.as_str().to_owned(),
     })
@@ -430,8 +334,8 @@ pub(crate) async fn complete_idempotency_tx<T: Serialize>(
     idempotency_key: &IdempotencyKey,
     response: &T,
     label: &str,
-) -> Result<(), SharedStoreError> {
-    let response_json = serde_json::to_value(response).map_err(|e| SharedStoreError::Backend {
+) -> Result<(), RunStoreError> {
+    let response_json = serde_json::to_value(response).map_err(|e| RunStoreError::Backend {
         message: format!("{label} serialize failed: {e}"),
         source: Some(Box::new(e)),
     })?;

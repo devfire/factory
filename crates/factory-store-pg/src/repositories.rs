@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::{RepositoryStoreError, SharedStoreError};
+use factory_core::error::{
+    IntakeStoreError, RepositoryStoreError, RunStoreError, SharedStoreError,
+};
 use factory_core::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
@@ -153,19 +155,50 @@ macro_rules! select_repository {
     };
 }
 
+/// Narrow error returned by [`lock_repository_tx`], shared across repository,
+/// intake, and run-creation transactions. Every variant maps losslessly into
+/// each caller's area error.
+pub(crate) enum RepositoryLookupError {
+    NotFound(RepositoryId),
+    Shared(SharedStoreError),
+}
+
+impl From<SharedStoreError> for RepositoryLookupError {
+    fn from(err: SharedStoreError) -> Self {
+        Self::Shared(err)
+    }
+}
+
+macro_rules! impl_from_repository_lookup {
+    ($($target:ident),+ $(,)?) => {
+        $(
+            impl From<RepositoryLookupError> for $target {
+                fn from(err: RepositoryLookupError) -> Self {
+                    match err {
+                        RepositoryLookupError::NotFound(id) => Self::RepositoryNotFound(id),
+                        RepositoryLookupError::Shared(shared) => Self::from(shared),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_from_repository_lookup!(RepositoryStoreError, IntakeStoreError, RunStoreError);
+
 /// An active repository of `tenant_id`, share-locked against archiving.
 pub(crate) async fn lock_repository_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     id: RepositoryId,
-) -> Result<Repository, RepositoryStoreError> {
+) -> Result<Repository, RepositoryLookupError> {
     sqlx::query_as::<_, RepositoryRow>(select_repository!("AND r.id = $2 FOR SHARE OF r"))
         .bind(tenant_id)
         .bind(id.as_uuid())
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(RepositoryStoreError::RepositoryNotFound(id))?
+        .ok_or(RepositoryLookupError::NotFound(id))?
         .into_domain()
         .map_err(Into::into)
 }

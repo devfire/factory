@@ -156,7 +156,7 @@ pub(super) async fn advance_claimed(
                 claimed,
                 spec.active_seconds_delta,
                 spec.now,
-                err,
+                err.into(),
             )
             .await;
         }

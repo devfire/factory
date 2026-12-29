@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use factory_core::error::{DomainError, LlmProviderStoreError, SharedStoreError};
+use factory_core::error::{DomainError, LlmProviderStoreError, RunStoreError, SharedStoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkflowId;
 use factory_core::llm_provider::{
@@ -74,16 +74,16 @@ fn check_id_count(llm_provider_ids: &[Uuid]) -> Result<(), SharedStoreError> {
 fn validate_conn_rows(
     llm_provider_ids: &[Uuid],
     rows: Vec<KindRow>,
-) -> Result<Vec<(Uuid, LlmProviderKind)>, LlmProviderStoreError> {
+) -> Result<Vec<(Uuid, LlmProviderKind)>, RunStoreError> {
     let by_id: HashMap<Uuid, KindRow> = rows.into_iter().map(|r| (r.id, r)).collect();
     let mut seen_kinds: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(llm_provider_ids.len());
     for id in llm_provider_ids {
         let Some(row) = by_id.get(id).filter(|r| r.enabled) else {
-            return Err(LlmProviderStoreError::LlmProviderNotFound(*id));
+            return Err(RunStoreError::LlmProviderNotFound(*id));
         };
         if !seen_kinds.insert(row.kind.clone()) {
-            return Err(LlmProviderStoreError::LlmProviderConflict {
+            return Err(RunStoreError::LlmProviderConflict {
                 reason: format!("multiple `{}` LLM providers selected", row.kind),
             });
         }
@@ -357,7 +357,7 @@ impl PgStore {
         tx: &mut Transaction<'_, Postgres>,
         tenant_id: Uuid,
         llm_provider_ids: &[Uuid],
-    ) -> Result<Vec<(Uuid, LlmProviderKind)>, LlmProviderStoreError> {
+    ) -> Result<Vec<(Uuid, LlmProviderKind)>, RunStoreError> {
         check_id_count(llm_provider_ids)?;
         if llm_provider_ids.is_empty() {
             return Ok(Vec::new());

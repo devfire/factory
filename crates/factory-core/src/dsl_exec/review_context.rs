@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use factory_dsl::{CommandAction, StateDef, TaskAction, WorkflowDef};
 
-use crate::error::{DomainError, StoreError};
+use crate::error::{DomainError, SharedStoreError};
 use crate::ids::Sha256Hex;
 use crate::model::WorkflowRun;
 
@@ -67,15 +67,15 @@ pub fn resolve_command_env(action: &CommandAction, run: &WorkflowRun) -> BTreeMa
 ///
 /// # Errors
 ///
-/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when the
+/// Returns `SharedStoreError::Domain(DomainError::InvalidWorkflow)` when the
 /// snapshotted YAML fails to parse/validate or its canonical SHA-256 does
 /// not match the bound SHA.
 pub fn build_workflow_review_context(
     run: &WorkflowRun,
-) -> Result<WorkflowReviewContext, StoreError> {
+) -> Result<WorkflowReviewContext, SharedStoreError> {
     let (def, sha) = super::parse_workflow(&run.workflow_yaml)?;
     if sha != run.workflow_sha256 {
-        return Err(StoreError::Domain(DomainError::InvalidWorkflow {
+        return Err(SharedStoreError::Domain(DomainError::InvalidWorkflow {
             reason: format!(
                 "workflow snapshot sha256 {sha} does not match bound workflow_sha256 {}",
                 run.workflow_sha256

@@ -15,7 +15,7 @@ pub use transition::{
     matching_catch_target, matching_retry_policy, resolve_next_action,
 };
 
-use crate::error::{DomainError, StoreError};
+use crate::error::{DomainError, SharedStoreError};
 use crate::ids::{Sha256Hex, StateName};
 use crate::model::IdempotencyPolicy;
 use factory_dsl::{StateDef, WorkflowDef};
@@ -24,17 +24,17 @@ use factory_dsl::{StateDef, WorkflowDef};
 ///
 /// # Errors
 ///
-/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when `yaml` fails DSL
+/// Returns `SharedStoreError::Domain(DomainError::InvalidWorkflow)` when `yaml` fails DSL
 /// parsing/validation or canonical hashing, and propagates `DomainError` from
 /// `Sha256Hex::parse` if the canonical digest is not valid lowercase hex.
-pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), StoreError> {
+pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), SharedStoreError> {
     let def = factory_dsl::parse_and_validate(yaml).map_err(|err| {
-        StoreError::Domain(DomainError::InvalidWorkflow {
+        SharedStoreError::Domain(DomainError::InvalidWorkflow {
             reason: err.to_string(),
         })
     })?;
     let hex = factory_dsl::canonical_sha256(&def).map_err(|err| {
-        StoreError::Domain(DomainError::InvalidWorkflow {
+        SharedStoreError::Domain(DomainError::InvalidWorkflow {
             reason: err.to_string(),
         })
     })?;
@@ -48,12 +48,12 @@ pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), StoreError
 ///
 /// # Errors
 ///
-/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` naming the
+/// Returns `SharedStoreError::Domain(DomainError::InvalidWorkflow)` naming the
 /// first such state.
 pub fn check_command_states_have_command(
     workflow: &WorkflowDef,
     verify_command: &[String],
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     if !verify_command.is_empty() {
         return Ok(());
     }
@@ -65,7 +65,7 @@ pub fn check_command_states_have_command(
             continue;
         };
         if action.argv.is_empty() {
-            return Err(StoreError::Domain(DomainError::InvalidWorkflow {
+            return Err(SharedStoreError::Domain(DomainError::InvalidWorkflow {
                 reason: format!(
                     "state `{name}`: command step has no argv and the run has no verify_command \\
                      (no factory default command)"
@@ -80,14 +80,14 @@ pub fn check_command_states_have_command(
 ///
 /// # Errors
 ///
-/// Returns `StoreError::Domain(DomainError::InvalidWorkflow)` when `workflow.start_at`
+/// Returns `SharedStoreError::Domain(DomainError::InvalidWorkflow)` when `workflow.start_at`
 /// is absent from `workflow.states`, and propagates `DomainError` from
 /// `StateName::parse` if the start state name is not a valid identifier.
 pub fn initial_state_for(
     workflow: &WorkflowDef,
-) -> Result<(StateName, IdempotencyPolicy), StoreError> {
+) -> Result<(StateName, IdempotencyPolicy), SharedStoreError> {
     let start_state = workflow.states.get(&workflow.start_at).ok_or_else(|| {
-        StoreError::Domain(DomainError::InvalidWorkflow {
+        SharedStoreError::Domain(DomainError::InvalidWorkflow {
             reason: format!("start_at `{}` missing from states", workflow.start_at),
         })
     })?;
@@ -100,17 +100,17 @@ pub fn initial_state_for(
 ///
 /// # Errors
 ///
-/// Returns `StoreError::InvalidTransition` when `gate_state_name` is not a
-/// `wait_for_approval` state, `StoreError::Domain(DomainError::InvalidWorkflow)`
+/// Returns `SharedStoreError::InvalidTransition` when `gate_state_name` is not a
+/// `wait_for_approval` state, `SharedStoreError::Domain(DomainError::InvalidWorkflow)`
 /// when the approve/reject target is missing from the workflow, and propagates
 /// `DomainError` from `StateName::parse` for an invalid target name.
 pub fn approval_decision_target(
     workflow: &WorkflowDef,
     gate_state_name: &str,
     approved: bool,
-) -> Result<(StateName, IdempotencyPolicy), StoreError> {
+) -> Result<(StateName, IdempotencyPolicy), SharedStoreError> {
     let Some(StateDef::WaitForApproval(wait)) = workflow.states.get(gate_state_name) else {
-        return Err(StoreError::InvalidTransition {
+        return Err(SharedStoreError::InvalidTransition {
             reason: format!(
                 "state `{gate_state_name}` is not a wait_for_approval state in workflow `{}`",
                 workflow.name
@@ -123,7 +123,7 @@ pub fn approval_decision_target(
         wait.on_reject.as_str()
     };
     let target_state = workflow.states.get(target_name).ok_or_else(|| {
-        StoreError::Domain(DomainError::InvalidWorkflow {
+        SharedStoreError::Domain(DomainError::InvalidWorkflow {
             reason: format!("approval target state `{target_name}` missing from workflow"),
         })
     })?;

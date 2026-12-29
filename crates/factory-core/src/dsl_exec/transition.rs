@@ -1,5 +1,5 @@
 use super::choice_fields::restore_choice_fields;
-use crate::error::StoreError;
+use crate::error::RunStoreError;
 use crate::identity::AuthContext;
 use crate::ids::{ArtifactId, RelativeArtifactPath, Sha256Hex, StateName};
 use crate::model::{ApprovalBinding, ClaimedTask, IdempotencyPolicy, RetryPolicy, RunStatus};
@@ -41,7 +41,7 @@ pub struct NextTransitionInput<'a> {
 ///
 /// # Errors
 ///
-/// Returns `StoreError::InvalidTransition` when neither `next` nor `end` is set or
+/// Returns `RunStoreError::InvalidTransition` when neither `next` nor `end` is set or
 /// the next state is unknown, propagates artifact-store errors while resolving a
 /// `wait_for_approval` plan artifact, and propagates `DomainError` from
 /// `StateName::parse` for an invalid target name.
@@ -50,14 +50,14 @@ pub async fn resolve_next_action(
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
     input: NextTransitionInput<'_>,
-) -> Result<NextRunAction, StoreError> {
+) -> Result<NextRunAction, RunStoreError> {
     if input.end {
         return Ok(NextRunAction::FinishRun {
             status: RunStatus::Succeeded,
         });
     }
     let Some(target_name) = input.next_target else {
-        return Err(StoreError::InvalidTransition {
+        return Err(RunStoreError::InvalidTransition {
             reason: format!(
                 "state `{}` has neither `next` nor `end`",
                 claimed.task.state_name
@@ -68,7 +68,7 @@ pub async fn resolve_next_action(
         workflow
             .states
             .get(target_name)
-            .ok_or_else(|| StoreError::InvalidTransition {
+            .ok_or_else(|| RunStoreError::InvalidTransition {
                 reason: format!("unknown next state `{target_name}`"),
             })?;
 
@@ -106,8 +106,8 @@ pub async fn resolve_next_action(
 ///
 /// # Errors
 ///
-/// Propagates artifact-store errors and returns `StoreError::InvalidTransition`
-/// or `StoreError::Domain` when the plan artifact path is invalid or missing.
+/// Propagates artifact-store errors and returns `RunStoreError::InvalidTransition`
+/// or `RunStoreError::Domain` when the plan artifact path is invalid or missing.
 pub async fn build_wait_for_approval_action(
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
@@ -116,7 +116,7 @@ pub async fn build_wait_for_approval_action(
     wait: &WaitForApprovalState,
     pending_artifacts: &[NewArtifact],
     use_output_revision: bool,
-) -> Result<NextRunAction, StoreError> {
+) -> Result<NextRunAction, RunStoreError> {
     let (plan_artifact_id, plan_sha256) = find_artifact_ref_by_path(
         artifacts,
         claimed.tenant_id,
@@ -198,13 +198,13 @@ pub fn matching_catch_target(task_state: &TaskState, error_code: TaskErrorCode) 
 ///
 /// # Errors
 ///
-/// Returns `StoreError::InvalidTransition` when a Choice-referenced field
+/// Returns `RunStoreError::InvalidTransition` when a Choice-referenced field
 /// present in `source` exceeds [`MAX_TRANSITION_FIELD_BYTES`].
 fn build_transition_input(
     target_state: &StateDef,
     source: &serde_json::Value,
     pending_artifacts: &[NewArtifact],
-) -> Result<serde_json::Value, StoreError> {
+) -> Result<serde_json::Value, RunStoreError> {
     let mut out = serde_json::Map::new();
 
     if let Some(src) = source.as_object() {
@@ -323,7 +323,7 @@ async fn find_artifact_ref_by_path(
     run_id: crate::ids::RunId,
     path_str: &str,
     pending_artifacts: &[NewArtifact],
-) -> Result<(ArtifactId, Sha256Hex), StoreError> {
+) -> Result<(ArtifactId, Sha256Hex), RunStoreError> {
     let rel = RelativeArtifactPath::parse(path_str)?;
     if let Some(found) = pending_artifacts
         .iter()
@@ -338,7 +338,7 @@ async fn find_artifact_ref_by_path(
         .iter()
         .rev()
         .find(|s| s.logical_path == rel)
-        .ok_or_else(|| StoreError::InvalidTransition {
+        .ok_or_else(|| RunStoreError::InvalidTransition {
             reason: format!("wait_for_approval artifact `{path_str}` was not produced"),
         })?;
     Ok((summary.id, summary.sha256.clone()))
